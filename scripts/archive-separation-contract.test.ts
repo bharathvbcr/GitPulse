@@ -33,8 +33,12 @@ function acceptedFields(source: string, fn: string): string[] {
 
 describe("the store the record describes", () => {
   it("stores the flag and the completion time as generated columns over the body", () => {
-    expect(migration).toMatch(/ALTER TABLE work_items ADD COLUMN archived INTEGER\s+GENERATED ALWAYS AS \(coalesce\(json_extract\(body,'\$\.archived'\),0\)\) VIRTUAL;/);
-    expect(migration).toMatch(/ALTER TABLE work_items ADD COLUMN completed_at INTEGER\s+GENERATED ALWAYS AS \(coalesce\(json_extract\(body,'\$\.completed_at'\),0\)\) VIRTUAL;/);
+    expect(migration).toMatch(
+      /ALTER TABLE work_items ADD COLUMN archived INTEGER\s+GENERATED ALWAYS AS \(coalesce\(json_extract\(body,'\$\.archived'\),0\)\) VIRTUAL;/,
+    );
+    expect(migration).toMatch(
+      /ALTER TABLE work_items ADD COLUMN completed_at INTEGER\s+GENERATED ALWAYS AS \(coalesce\(json_extract\(body,'\$\.completed_at'\),0\)\) VIRTUAL;/,
+    );
     expect(record).toContain("VIRTUAL");
   });
 
@@ -47,7 +51,10 @@ describe("the store the record describes", () => {
   // Every row, not only Done ones, so a task written before the upgrade reads
   // in the same shape as one written after.
   it("gives every row the new keys, as a schema 11 write would", () => {
-    const update = migration.slice(migration.indexOf("UPDATE work_items SET body=json_set(body,"), migration.indexOf("UPDATE work_meta"));
+    const update = migration.slice(
+      migration.indexOf("UPDATE work_items SET body=json_set(body,"),
+      migration.indexOf("UPDATE work_meta"),
+    );
     expect(update).not.toMatch(/\bWHERE status='done';/);
     for (const key of ["$.archived", "$.completed_at", "$.checklist", "$.links"]) expect(update).toContain(`'${key}'`);
     expect(record).toContain("gives **every other row** the same keys");
@@ -62,7 +69,17 @@ describe("the store the record describes", () => {
 
   it("filters and orders a list the way the record says", () => {
     const fields = acceptedFields(store, "list_items");
-    expect(fields).toEqual(["limit", "cursor", "workspace_id", "repository_id", "status", "query", "archived", "order", "deleted"]);
+    expect(fields).toEqual([
+      "limit",
+      "cursor",
+      "workspace_id",
+      "repository_id",
+      "status",
+      "query",
+      "archived",
+      "order",
+      "deleted",
+    ]);
     for (const order of ["board", "completed", "updated"]) {
       expect(store).toContain(`Some("${order}")`);
       expect(record).toContain(`\`${order}\``);
@@ -99,7 +116,9 @@ describe("the seam", () => {
 
   it("keeps every function the record names", () => {
     for (const owner of ["isArchived", "archiveAction", "restoreAction", "ARCHIVE_RULE", "refreshPages"]) {
-      expect(archive, `taskArchive.ts must export ${owner}`).toMatch(new RegExp(`export (?:async )?(?:const|function) ${owner}\\b`));
+      expect(archive, `taskArchive.ts must export ${owner}`).toMatch(
+        new RegExp(`export (?:async )?(?:const|function) ${owner}\\b`),
+      );
       expect(record, `the record must account for ${owner}`).toContain(owner);
     }
     // Retired with the coupling to the Done column; the record says so.

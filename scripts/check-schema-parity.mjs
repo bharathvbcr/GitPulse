@@ -109,7 +109,9 @@ export function withoutComments(text, blankStrings = false) {
     if (!blankStrings || (/^"\d+"$/.test(literal) && /=\s*$/.test(before))) return literal;
     const open = literal.indexOf('"');
     const close = literal.lastIndexOf('"');
-    return close <= open ? literal : literal.slice(0, open + 1) + literal.slice(open + 1, close).replace(/[^\n]/g, " ") + literal.slice(close);
+    return close <= open
+      ? literal
+      : literal.slice(0, open + 1) + literal.slice(open + 1, close).replace(/[^\n]/g, " ") + literal.slice(close);
   };
   let out = "";
   let i = 0;
@@ -122,9 +124,16 @@ export function withoutComments(text, blankStrings = false) {
       let depth = 0;
       do {
         const pair = text.slice(i, i + 2);
-        if (pair === "/*") { depth++; i += 2; }
-        else if (pair === "*/") { depth--; i += 2; }
-        else { if (text[i] === "\n") out += "\n"; i++; }
+        if (pair === "/*") {
+          depth++;
+          i += 2;
+        } else if (pair === "*/") {
+          depth--;
+          i += 2;
+        } else {
+          if (text[i] === "\n") out += "\n";
+          i++;
+        }
       } while (depth > 0 && i < text.length);
       out += " ";
     } else if (text[i] === "r" && /^r(#*)"/.test(text.slice(i, i + 40)) && !/[A-Za-z0-9_]/.test(text[i - 1] ?? "")) {
@@ -199,7 +208,9 @@ export function rustConstant(text, constant) {
   text = withoutTestItems(withoutComments(text, true));
   const integer = String.raw`[iu](?:8|16|32|64|size)\s*=\s*(\d+)`;
   const string = String.raw`&(?:'static\s+)?str\s*=\s*"(\d+)"`;
-  const found = [...text.matchAll(new RegExp(String.raw`pub const ${constant}:\s*(?:${integer}|${string})\s*;`, "g"))].map((match) => Number(match[1] ?? match[2]));
+  const found = [
+    ...text.matchAll(new RegExp(String.raw`pub const ${constant}:\s*(?:${integer}|${string})\s*;`, "g")),
+  ].map((match) => Number(match[1] ?? match[2]));
   if (found.length === 0 || found.some((value) => value !== found[0] || !Number.isSafeInteger(value))) return null;
   return found[0];
 }
@@ -249,7 +260,11 @@ function schemasInTree(root, prefix) {
  * @returns {Schemas}
  */
 export function schemasAt(devcouncil, rev, run = spawnSync) {
-  const exists = run("git", ["cat-file", "-e", `${rev}^{commit}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  const exists = run("git", ["cat-file", "-e", `${rev}^{commit}`], {
+    cwd: devcouncil,
+    encoding: "utf8",
+    timeout: 15_000,
+  });
   if (exists.error || exists.status !== 0) {
     throw new Error(`DevCouncil has no commit ${rev} here; fetch it to check this pin`);
   }
@@ -257,7 +272,11 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
   const out = {};
   for (const key of ALL_KEYS) {
     const { constant, file } = SCHEMAS[key];
-    const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${file}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+    const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${file}`], {
+      cwd: devcouncil,
+      encoding: "utf8",
+      timeout: 15_000,
+    });
     if (shown.error) throw new Error(`git show ${rev}:${OWNER_PREFIX}/${file} failed: ${shown.error.message}`);
     // A nonzero exit here means the path does not exist at that commit.
     const value = shown.status === 0 ? rustConstant(String(shown.stdout), constant) : null;
@@ -328,11 +347,16 @@ export function gitpulseToolNames(source) {
 export function toolNamesRow(gitpulse, upstream) {
   const reader = TOOL_NAMES_READER;
   if (gitpulse === null) return { reader, verdict: "unverifiable", detail: `no tool list in ${GITPULSE_TOOLS_FILE}` };
-  if ("error" in upstream) return { reader, verdict: "unverifiable", detail: `upstream tool list unreadable: ${upstream.error}` };
+  if ("error" in upstream)
+    return { reader, verdict: "unverifiable", detail: `upstream tool list unreadable: ${upstream.error}` };
   const published = new Set(upstream.names);
   const missing = gitpulse.filter((name) => !published.has(name));
   if (missing.length > 0) {
-    return { reader, verdict: "stale", detail: `${missing.join(", ")} not in devmap-serve TOOL_NAMES; GitPulse serves a tool upstream does not` };
+    return {
+      reader,
+      verdict: "stale",
+      detail: `${missing.join(", ")} not in devmap-serve TOOL_NAMES; GitPulse serves a tool upstream does not`,
+    };
   }
   return { reader, verdict: "match", detail: `${gitpulse.length} of upstream's ${upstream.names.length} tools` };
 }
@@ -356,12 +380,21 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
   }
   const ours = gitpulse === null ? null : gitpulseToolNames(gitpulse);
   if (rev === null) return toolNamesRow(ours, { error: "VENDOR.json names no DevCouncil commit for devmap-query" });
-  const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  const shown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], {
+    cwd: devcouncil,
+    encoding: "utf8",
+    timeout: 15_000,
+  });
   if (shown.error || shown.status !== 0) {
-    return toolNamesRow(ours, { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}` });
+    return toolNamesRow(ours, {
+      error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(shown.error?.message || String(shown.stderr)).trim()}`,
+    });
   }
   const names = upstreamToolNames(String(shown.stdout));
-  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+  return toolNamesRow(
+    ours,
+    names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names },
+  );
 }
 
 /**
@@ -373,7 +406,8 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
 export function vendoredDevmapRev() {
   try {
     const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, VENDORED_PREFIX, "VENDOR.json"), "utf8"));
-    const commit = manifest?.crates?.find((/** @type {{ name?: string }} */ c) => c?.name === "devmap-query")?.origin?.commit;
+    const commit = manifest?.crates?.find((/** @type {{ name?: string }} */ c) => c?.name === "devmap-query")?.origin
+      ?.commit;
     return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
   } catch {
     return null;
@@ -463,12 +497,19 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
   try {
     rev = parse(readFileSync(full, "utf8"));
   } catch (err) {
-    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      reader,
+      keys: ALL_KEYS,
+      error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   if (rev === null) return { reader, keys: ALL_KEYS, error: `${file} names no DevCouncil commit` };
   if (devcouncil === null) return { reader, keys: ALL_KEYS, error: "no DevCouncil checkout to read the pin from" };
   try {
-    const note = rev === head ? `pins DevCouncil HEAD ${rev.slice(0, 8)}` : `pins ${rev.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`;
+    const note =
+      rev === head
+        ? `pins DevCouncil HEAD ${rev.slice(0, 8)}`
+        : `pins ${rev.slice(0, 8)}, DevCouncil HEAD is ${head.slice(0, 8)}`;
     return { reader, keys: ALL_KEYS, schemas: schemasAt(devcouncil, rev), note };
   } catch (err) {
     return { reader, keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) };
@@ -495,7 +536,11 @@ export function contractRow(reader, copy, ownerCheckout) {
   if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
-    : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+    : {
+        reader,
+        verdict: "stale",
+        detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it`,
+      };
 }
 
 /**
@@ -515,7 +560,11 @@ export function protocolManifestReading(devcouncil) {
   try {
     doc = JSON.parse(readFileSync(file, "utf8"));
   } catch (err) {
-    return { reader, keys: ALL_KEYS, error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}` };
+    return {
+      reader,
+      keys: ALL_KEYS,
+      error: `${file} is unreadable: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   /** @type {Schemas} */
   const schemas = {};
@@ -553,7 +602,8 @@ export function protocolManifestReading(devcouncil) {
 export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
   if (bin === null || !existsSync(bin)) return { reader, keys: ALL_KEYS, absent };
   const probe = await probeServer(bin, timeoutMs, opts);
-  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
+  if (probe.error !== null && probe.storeSchema === null)
+    return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
   /** @type {Schemas} */
   const schemas = {};
   if (probe.storeSchema !== null) schemas.store = probe.storeSchema;
@@ -605,7 +655,9 @@ export function devmapReading(cli = resolveOnPath("devmap") === null ? null : re
     reader,
     keys,
     schemas,
-    ...(unprinted.length > 0 ? { note: `devmap --version does not print ${unprinted.join(" or ")}; DevCouncil must add it` } : {}),
+    ...(unprinted.length > 0
+      ? { note: `devmap --version does not print ${unprinted.join(" or ")}; DevCouncil must add it` }
+      : {}),
   };
 }
 
@@ -620,7 +672,12 @@ function dcstoreReading() {
   const bin = resolveOnPath("dcstore");
   if (bin === null) return { reader, keys: ["workbench"], absent: "not on PATH" };
   const out = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
-  if (out.error || out.status !== 0) return { reader, keys: ["workbench"], error: `${bin} --version failed: ${(out.stderr || out.error?.message || "").toString().trim()}` };
+  if (out.error || out.status !== 0)
+    return {
+      reader,
+      keys: ["workbench"],
+      error: `${bin} --version failed: ${(out.stderr || out.error?.message || "").toString().trim()}`,
+    };
   try {
     const parsed = JSON.parse(String(out.stdout).trim().split("\n").pop() ?? "");
     const workbench = parsed?.workbench_schema;
@@ -651,23 +708,41 @@ function checkout(name, override) {
 export async function collect({ app, timeoutMs, env = process.env }) {
   const devcouncil = checkout("DevCouncil", env.WAYLODE_DEVCOUNCIL_ROOT ?? env.GITPULSE_DEVCOUNCIL_ROOT);
   if (devcouncil === null) {
-    return { owner: null, ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)", devcouncil, rows: [] };
+    return {
+      owner: null,
+      ownerError: "no DevCouncil checkout (set WAYLODE_DEVCOUNCIL_ROOT or GITPULSE_DEVCOUNCIL_ROOT)",
+      devcouncil,
+      rows: [],
+    };
   }
   /** @type {Required<Schemas>} */
   let owner;
   try {
     owner = schemasInTree(devcouncil, OWNER_PREFIX);
   } catch (err) {
-    return { owner: null, ownerError: `DevCouncil's schema constants are unreadable: ${err instanceof Error ? err.message : String(err)}`, devcouncil, rows: [] };
+    return {
+      owner: null,
+      ownerError: `DevCouncil's schema constants are unreadable: ${err instanceof Error ? err.message : String(err)}`,
+      devcouncil,
+      rows: [],
+    };
   }
   const head = headOf(devcouncil);
 
   /** @type {Reading[]} */
   const readings = [];
   try {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX) });
+    readings.push({
+      reader: "Waylode vendored crates",
+      keys: ALL_KEYS,
+      schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX),
+    });
   } catch (err) {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
+    readings.push({
+      reader: "Waylode vendored crates",
+      keys: ALL_KEYS,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
   readings.push(protocolManifestReading(devcouncil));
   readings.push(devmapReading());
@@ -676,45 +751,71 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
   const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);
   if (legacyOnPath !== null && !sameRealPath(legacyOnPath, waylodeOnPath)) {
-    readings.push(await serverReading(
-      `${LEGACY_SERVER_BIN} (PATH, distinct legacy binary)`,
-      legacyOnPath,
-      "not on PATH",
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
+    readings.push(
+      await serverReading(
+        `${LEGACY_SERVER_BIN} (PATH, distinct legacy binary)`,
+        legacyOnPath,
+        "not on PATH",
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ),
+    );
   }
-  readings.push(await serverReading(
-    `Waylode.app (its bundled ${SERVER_BIN})`,
-    path.join(app, "Contents", "MacOS", SERVER_BIN),
-    `no ${app}`,
-    timeoutMs,
-  ));
+  readings.push(
+    await serverReading(
+      `Waylode.app (its bundled ${SERVER_BIN})`,
+      path.join(app, "Contents", "MacOS", SERVER_BIN),
+      `no ${app}`,
+      timeoutMs,
+    ),
+  );
   const legacyApp = env.WAYLODE_LEGACY_APP ?? DEFAULT_LEGACY_APP;
   const legacyAppBin = path.join(legacyApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
   if (existsSync(legacyAppBin)) {
-    readings.push(await serverReading(
-      `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyAppBin,
-      `no ${legacyApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
+    readings.push(
+      await serverReading(
+        `GitPulse.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+        legacyAppBin,
+        `no ${legacyApp}`,
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ),
+    );
   }
   const legacyLabsApp = env.WAYLODE_LEGACY_LABS_APP ?? env.GITPULSE_LABS_APP ?? DEFAULT_LEGACY_LABS_APP;
   const legacyLabsBin = path.join(legacyLabsApp, "Contents", "MacOS", LEGACY_SERVER_BIN);
   if (existsSync(legacyLabsBin)) {
-    readings.push(await serverReading(
-      `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
-      legacyLabsBin,
-      `no ${legacyLabsApp}`,
-      timeoutMs,
-      { allowLegacyManifestUri: true },
-    ));
+    readings.push(
+      await serverReading(
+        `GitPulse-Labs.app (legacy bundled ${LEGACY_SERVER_BIN})`,
+        legacyLabsBin,
+        `no ${legacyLabsApp}`,
+        timeoutMs,
+        { allowLegacyManifestUri: true },
+      ),
+    );
   }
   const manvi = checkout("Manvi", env.WAYLODE_MANVI_ROOT ?? env.GITPULSE_MANVI_ROOT);
-  readings.push(pinReading("Manvi pin (scripts/module-pins.txt)", devcouncil, head, manvi, path.join("scripts", "module-pins.txt"), manviPin));
-  readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
+  readings.push(
+    pinReading(
+      "Manvi pin (scripts/module-pins.txt)",
+      devcouncil,
+      head,
+      manvi,
+      path.join("scripts", "module-pins.txt"),
+      manviPin,
+    ),
+  );
+  readings.push(
+    pinReading(
+      "Jarvis pin (upstream.lock.json)",
+      devcouncil,
+      head,
+      checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT),
+      "upstream.lock.json",
+      jarvisPin,
+    ),
+  );
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
@@ -725,7 +826,8 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 export function usage() {
   return formatUsage({
     name: "check-schema-parity",
-    summary: "Ask every installed reader which DevCouncil schemas it reads, and compare them with what DevCouncil writes.",
+    summary:
+      "Ask every installed reader which DevCouncil schemas it reads, and compare them with what DevCouncil writes.",
     flags: [
       { flag: "--app <path>", description: "The Waylode.app bundle to ask (default /Applications/Waylode.app)" },
       { flag: "--timeout <ms>", description: `Per-server handshake budget (default ${DEFAULT_TIMEOUT_MS})` },
@@ -750,7 +852,8 @@ export function parseArgs(argv) {
     else if (arg === "--app" && argv[i + 1]) app = argv[++i];
     else if (arg === "--timeout" && argv[i + 1]) {
       timeoutMs = Number(argv[++i]);
-      if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return { error: "--timeout takes a positive whole number of milliseconds" };
+      if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
+        return { error: "--timeout takes a positive whole number of milliseconds" };
     } else return { error: `unknown option ${JSON.stringify(arg)}` };
   }
   return { app, timeoutMs, json };

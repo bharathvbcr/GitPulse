@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  buildStackNavigationTable,
-  planStackPrChain,
-  upsertStackNavigationBody,
-} from "./submitStack";
+import { buildStackNavigationTable, planStackPrChain, upsertStackNavigationBody } from "./submitStack";
 import type { StackedBranchNode } from "./types";
 import type { PullRequestInfo } from "../github/types";
 

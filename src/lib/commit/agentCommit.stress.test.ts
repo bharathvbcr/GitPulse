@@ -91,10 +91,7 @@ describe("agentCommit stress testing & hardening", () => {
       for (const name of ["agy", "claude"]) {
         const script = join(bin, name);
         // NUL-separated argv, plus the directory the shell actually reached.
-        writeFileSync(
-          script,
-          '#!/bin/sh\nout="$GP_ARGV_OUT"\npwd > "$out.cwd"\nprintf \'%s\\0\' "$@" > "$out"\n',
-        );
+        writeFileSync(script, '#!/bin/sh\nout="$GP_ARGV_OUT"\npwd > "$out.cwd"\nprintf \'%s\\0\' "$@" > "$out"\n');
         chmodSync(script, 0o755);
       }
     });
@@ -207,7 +204,7 @@ describe("agentCommit stress testing & hardening", () => {
 
     for (const prompt of hostilePrompts) {
       const snippet = getAgentCommitSdkSnippet("agy", prompt, '/repo/with"quote');
-      expect(snippet).toContain('from google_antigravity import Agent');
+      expect(snippet).toContain("from google_antigravity import Agent");
       // The snippet must safely stringify prompt and path
       expect(snippet).toContain(JSON.stringify(prompt));
       expect(snippet).toContain(JSON.stringify('/repo/with"quote'));
@@ -272,7 +269,7 @@ describe("agentCommit stress testing & hardening", () => {
     const byteLength = new TextEncoder().encode(prompt).byteLength;
     expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
 
-    // Decoding must succeed cleanly without replacement character 
+    // Decoding must succeed cleanly without replacement character
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(prompt));
     expect(decoded).toBe(prompt);
   });

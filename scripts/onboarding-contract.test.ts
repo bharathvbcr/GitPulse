@@ -3,9 +3,11 @@ import { describe, expect, it } from "vitest";
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 describe("onboarding integration and native permission purposes", () => {
-  it.each(["Desktop", "Documents", "Downloads"])("explains repository access to %s", folder => {
+  it.each(["Desktop", "Documents", "Downloads"])("explains repository access to %s", (folder) => {
     const plist = read("src-tauri/Info.plist");
-    const purpose = plist.match(new RegExp(`<key>NS${folder}FolderUsageDescription</key>\\s*<string>([^<]+)</string>`))?.[1];
+    const purpose = plist.match(
+      new RegExp(`<key>NS${folder}FolderUsageDescription</key>\\s*<string>([^<]+)</string>`),
+    )?.[1];
     expect(purpose).toContain("repositories you open");
     expect(purpose).toContain("Git operations you request");
   });
@@ -32,9 +34,9 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
     expect(app).toContain("onTasks={() => interfaceStore.setTasksOpen(true)}");
-    expect(app).toContain('repoStore.setActiveTab(view)');
-    expect(app).toContain('repositoryPath={$repoStore.currentPath}');
-    expect(app).toContain('settingsOpen={isSettingsModalOpen}');
+    expect(app).toContain("repoStore.setActiveTab(view)");
+    expect(app).toContain("repositoryPath={$repoStore.currentPath}");
+    expect(app).toContain("settingsOpen={isSettingsModalOpen}");
     const repoTabs = read("src/lib/components/RepoTabBar.svelte");
     expect(repoTabs).toContain('data-tour="repository"');
     expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');
@@ -64,8 +66,6 @@ describe("onboarding integration and native permission purposes", () => {
     expect(settings).toContain("onReplayTour={replayWalkthrough}");
     // Settings has to close before the guide opens: the tour renders below
     // this dialog by design, and its live steps point at controls it covers.
-    expect(settings).toMatch(
-      /function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/,
-    );
+    expect(settings).toMatch(/function replayWalkthrough\(\) \{\s*onClose\?\.\(\);\s*productTour\.open\(\);\s*\}/);
   });
 });

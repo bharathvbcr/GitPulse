@@ -33,8 +33,7 @@ const ADVICE: Partial<Record<CommitGraphState, { title: string; detail: string }
   },
   stale: {
     title: "Commit-graph is out of date",
-    detail:
-      "HEAD is newer than the commit-graph, so the newest history is walked without it.",
+    detail: "HEAD is newer than the commit-graph, so the newest history is walked without it.",
   },
   no_bloom: {
     title: "Commit-graph has no changed-path Bloom filters",

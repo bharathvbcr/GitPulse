@@ -39,9 +39,7 @@ const cargoToml = readFileSync(join(REPO_ROOT, "src-tauri/Cargo.toml"), "utf8");
 const tauriConf = readFileSync(join(REPO_ROOT, "src-tauri/tauri.conf.json"), "utf8");
 const tauriRunner = readFileSync(join(REPO_ROOT, "scripts/tauri.mjs"), "utf8");
 
-const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(
-  (match) => match[1],
-);
+const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map((match) => match[1]);
 const MAIN_BINARY = /"mainBinaryName"\s*:\s*"([^"]+)"/.exec(tauriConf)?.[1] ?? "";
 const helpers = declaredBinaries.filter((bin) => bin !== MAIN_BINARY);
 
@@ -49,10 +47,7 @@ function withRecorder<T>(run: (dir: string, env: NodeJS.ProcessEnv) => T): T {
   const dir = mkdtempSync(join(tmpdir(), "waylode-codesign-"));
   try {
     const recorder = join(dir, "recorder");
-    writeFileSync(
-      recorder,
-      ["#!/usr/bin/env bash", 'echo "$@" >> "$RECORD"', "exit 0", ""].join("\n"),
-    );
+    writeFileSync(recorder, ["#!/usr/bin/env bash", 'echo "$@" >> "$RECORD"', "exit 0", ""].join("\n"));
     chmodSync(recorder, 0o755);
     return run(dir, { RECORD: join(dir, "log"), WAYLODE_REAL_CODESIGN: recorder });
   } finally {
@@ -101,9 +96,7 @@ describe("universal-build codesign shim", () => {
       .filter((line) => !/^\s*#/.test(line))
       .join("\n");
     for (const name of helpers) {
-      expect(code, `scripts/bin/codesign hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(
-        name,
-      );
+      expect(code, `scripts/bin/codesign hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(name);
     }
     expect(code, "the shim no longer reads the cargo manifest").toContain("Cargo.toml");
     expect(code, "the shim no longer reads the bundler's main binary name").toContain("mainBinaryName");
@@ -114,7 +107,9 @@ describe("universal-build codesign shim", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
         execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
 
       expect(recorded).toHaveLength(declaredBinaries.length);
@@ -136,7 +131,9 @@ describe("universal-build codesign shim", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
         execFileSync(shimPath, signArgs(join(dir, helper)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
       expect(recorded[0].endsWith(`/${helper}`) || recorded[0].endsWith(` ${helper}`)).toBe(true);
@@ -146,7 +143,9 @@ describe("universal-build codesign shim", () => {
       const recorded = withRecorder((dir, env) => {
         writeSiblingBins(dir, declaredBinaries);
         execFileSync(shimPath, ["-d", "-v", join(dir, MAIN_BINARY)], { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
       expect(recorded[0]).toContain("-d");
@@ -156,7 +155,9 @@ describe("universal-build codesign shim", () => {
       const recorded = withRecorder((dir, env) => {
         writeFileSync(join(dir, MAIN_BINARY), "");
         execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
       expect(recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`)).toBe(true);

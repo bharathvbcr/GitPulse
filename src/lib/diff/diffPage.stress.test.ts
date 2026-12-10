@@ -51,7 +51,7 @@ const NASTY_LINES = [
   "",
   " ",
   "\t\tdeep\tindent",
-  "const s = \"unterminated",
+  'const s = "unterminated',
   "/* unclosed",
   "emoji 🚀 é 中文 \u0000",
   "-- looks like a deletion",
@@ -174,10 +174,7 @@ describe("split rows never lose or duplicate a line", () => {
       expect(row).toBeLessThan(model.rows.length);
       // The row really does render this line.
       const entry = model.rows[row];
-      const shown =
-        entry.kind === "span"
-          ? [entry.index]
-          : [entry.leftIndex, entry.rightIndex].filter((n) => n >= 0);
+      const shown = entry.kind === "span" ? [entry.index] : [entry.leftIndex, entry.rightIndex].filter((n) => n >= 0);
       expect(shown, `line ${i}`).toContain(i);
       // Round trip: the row's anchor line maps back to the same row.
       expect(splitRowForLine(model, lineForSplitRow(model, row))).toBe(row);
@@ -519,26 +516,30 @@ describe("search cannot hang or over-report", () => {
     }
   });
 
-  it("stops at a wall-clock deadline instead of freezing the window", () => {
-    // Through the accessor, so two million lines cost no memory: the claim is
-    // that the loop is bounded by time, not that the machine can hold them.
-    const lines = {
-      length: 2_000_000,
-      at: (i: number) => `line ${i} of text with several words in it`,
-    };
-    const started = Date.now();
-    const result = findMatches(lines, "\\bwords?\\b", {
-      regex: true,
-      maxMatches: 10_000_000,
-      maxMillis: 5,
-    });
-    const elapsed = Date.now() - started;
-    expect(result.truncated).toBe(true);
-    expect(result.matches.length).toBeLessThan(2_000_000);
-    // Generous, because the deadline is only checked every 256 lines and the
-    // claim is boundedness rather than precision.
-    expect(elapsed).toBeLessThan(wallClockBudget(5_000));
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "stops at a wall-clock deadline instead of freezing the window",
+    () => {
+      // Through the accessor, so two million lines cost no memory: the claim is
+      // that the loop is bounded by time, not that the machine can hold them.
+      const lines = {
+        length: 2_000_000,
+        at: (i: number) => `line ${i} of text with several words in it`,
+      };
+      const started = Date.now();
+      const result = findMatches(lines, "\\bwords?\\b", {
+        regex: true,
+        maxMatches: 10_000_000,
+        maxMillis: 5,
+      });
+      const elapsed = Date.now() - started;
+      expect(result.truncated).toBe(true);
+      expect(result.matches.length).toBeLessThan(2_000_000);
+      // Generous, because the deadline is only checked every 256 lines and the
+      // claim is boundedness rather than precision.
+      expect(elapsed).toBeLessThan(wallClockBudget(5_000));
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("reports a cap as a floor rather than as a total", () => {
     const lines = Array.from({ length: 10_000 }, () => "aaaaaaaaaa");
@@ -560,13 +561,9 @@ describe("span composition reproduces the line, always", () => {
           : line.type === "ctx" && line.content.startsWith(" ")
             ? line.content.slice(1)
             : line.content;
-      const spans = composeLineSpans(
-        text,
-        language,
-        line.segments,
-        line.type === "del" ? "Removed" : "Added",
-        [{ start: 2, end: 7 }],
-      );
+      const spans = composeLineSpans(text, language, line.segments, line.type === "del" ? "Removed" : "Added", [
+        { start: 2, end: 7 },
+      ]);
       expect(spans.map((s) => s.text).join("")).toBe(text);
     }
   });

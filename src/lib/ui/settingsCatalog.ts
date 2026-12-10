@@ -1,7 +1,4 @@
-import {
-  SETTINGS_SECTIONS,
-  type SettingsSectionId,
-} from "./settingsSections";
+import { SETTINGS_SECTIONS, type SettingsSectionId } from "./settingsSections";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 
 /**
@@ -54,12 +51,22 @@ export interface SettingEntry {
  * is a filter result that hides everything. Neither can ship.
  */
 export const SETTINGS_CATALOG: readonly SettingEntry[] = [
-  { id: "status-icon", section: "layout", label: "Menu bar status icon",
-    keywords: "tray background close hide window repository conflicts menu bar stash pulse fleet terminal dock launch login autostart counts" },
+  {
+    id: "status-icon",
+    section: "layout",
+    label: "Menu bar status icon",
+    keywords:
+      "tray background close hide window repository conflicts menu bar stash pulse fleet terminal dock launch login autostart counts",
+  },
   // macOS-only: the activation-policy path behind it is compiled only there,
   // and Windows and Linux have no Dock to hide.
-  { id: "hide-dock", section: "layout", label: "Hide Dock icon while closed",
-    keywords: "dock accessory menu bar hide closed window", requires: "dockHiding" },
+  {
+    id: "hide-dock",
+    section: "layout",
+    label: "Hide Dock icon while closed",
+    keywords: "dock accessory menu bar hide closed window",
+    requires: "dockHiding",
+  },
   {
     id: "keybindings-editor",
     section: "keybindings",
@@ -72,35 +79,117 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Export / import Waylode config JSON",
     keywords: "dotfiles export import config json backup keybindings editor notifications recipes",
   },
-  { id: "status-icon-counts", section: "layout", label: "Show counts beside the icon",
-    keywords: "tray title counts conflicts changed menu bar" },
-  { id: "launch-at-login", section: "layout", label: "Open at login",
-    keywords: "autostart launch agent login item startup background" },
+  {
+    id: "status-icon-counts",
+    section: "layout",
+    label: "Show counts beside the icon",
+    keywords: "tray title counts conflicts changed menu bar",
+  },
+  {
+    id: "launch-at-login",
+    section: "layout",
+    label: "Open at login",
+    keywords: "autostart launch agent login item startup background",
+  },
   {
     id: "session-alerts",
     section: "agents",
     label: "Agent session notifications",
-    keywords: "notification notifications banner alert agent session terminal claude codex bell osc permission idle finished quiet hours sound hook socket attention desktop notify",
+    keywords:
+      "notification notifications banner alert agent session terminal claude codex bell osc permission idle finished quiet hours sound hook socket attention desktop notify",
   },
-  { id: "bell-asks", section: "agents", label: "Count a terminal bell as waiting for you", keywords: "bell osc notice signalled needs you waiting codex cursor hookless tray board count" },
+  {
+    id: "bell-asks",
+    section: "agents",
+    label: "Count a terminal bell as waiting for you",
+    keywords: "bell osc notice signalled needs you waiting codex cursor hookless tray board count",
+  },
   {
     id: "agent-defaults",
     section: "agents",
     label: "Agent launch defaults",
-    keywords: "agent default permission mode terminal launch claude codex grok antigravity skip permissions bypass sandbox plan ask accept edits preapproved auto review dangerously authority yolo",
+    keywords:
+      "agent default permission mode terminal launch claude codex grok antigravity skip permissions bypass sandbox plan ask accept edits preapproved auto review dangerously authority yolo",
   },
-  { id: "agent-live-runs", section: "agents", label: "Agents running at once", keywords: "concurrent parallel simultaneous many multiple agents sessions tasks attempts at once limit capacity managed manvi worktree" },
-  { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
-  { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
-  { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
-  { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
-  { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
-  { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
-  { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
-  { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
-  { id: "crash-reports", section: "agents", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
-  { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
-  { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
+  {
+    id: "agent-live-runs",
+    section: "agents",
+    label: "Agents running at once",
+    keywords:
+      "concurrent parallel simultaneous many multiple agents sessions tasks attempts at once limit capacity managed manvi worktree",
+  },
+  {
+    id: "terminal-sessions",
+    section: "agents",
+    label: "Terminal sessions open at once",
+    keywords:
+      "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals",
+  },
+  {
+    id: "keep-terminals",
+    section: "agents",
+    label: "Keep managed agent runs running when Waylode quits",
+    keywords:
+      "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt",
+  },
+  {
+    id: "agent-shell-reads",
+    section: "agents",
+    label: "Allow agents to read repository shell outputs",
+    keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in",
+  },
+  {
+    id: "agent-setting-sources",
+    section: "agents",
+    label: "Claude Code settings files",
+    keywords:
+      "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced",
+  },
+  {
+    id: "agent-models",
+    section: "agents",
+    label: "Agent models",
+    keywords:
+      "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel",
+  },
+  {
+    id: "custom-launchers",
+    section: "agents",
+    label: "Custom CLI launchers",
+    keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness",
+  },
+  {
+    id: "workspace-importer",
+    section: "agents",
+    label: "Import from Cursor, VS Code, or GitKraken",
+    keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate",
+  },
+  {
+    id: "diagnostics-bundle",
+    section: "agents",
+    label: "Redacted diagnostics support bundle",
+    keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting",
+  },
+  {
+    id: "crash-reports",
+    section: "agents",
+    label: "Offer to report crashes",
+    keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send",
+  },
+  {
+    id: "hygiene-defaults",
+    section: "hygiene",
+    label: "Hygiene defaults",
+    keywords:
+      "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview",
+  },
+  {
+    id: "global-cleaner",
+    section: "hygiene",
+    label: "Global build cleaner",
+    keywords:
+      "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes",
+  },
   {
     id: "awake-session-control",
     section: "awake",
@@ -336,8 +425,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "density",
     section: "appearance",
     label: "Density",
-    keywords:
-      "density compact comfortable spacious rows spacing padding branch spacing lanes height graph tight airy",
+    keywords: "density compact comfortable spacious rows spacing padding branch spacing lanes height graph tight airy",
   },
   {
     id: "motion",
@@ -355,8 +443,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-option-as-meta",
     section: "appearance",
     label: "Option as Meta in terminals",
-    keywords:
-      "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
+    keywords: "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
     requires: "macos",
   },
   {
@@ -388,8 +475,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-scrollback",
     section: "appearance",
     label: "Terminal scrollback",
-    keywords:
-      "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
+    keywords: "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
   },
   {
     id: "timestamps",
@@ -414,8 +500,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "walkthrough-replay",
     section: "appearance",
     label: "Guided walkthrough",
-    keywords:
-      "tour guided replay onboarding walkthrough tutorial restart again header title bar",
+    keywords: "tour guided replay onboarding walkthrough tutorial restart again header title bar",
   },
   {
     id: "status-bar",
@@ -469,7 +554,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "harness-badges",
     section: "layout",
     label: "Manvi status",
-    keywords: "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
+    keywords:
+      "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
   },
   {
     id: "view-visibility",
@@ -505,7 +591,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "features-background",
     section: "features",
     label: "Turn background work off",
-    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+    keywords:
+      "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
   },
   {
     id: "graph-width",
@@ -565,7 +652,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "preferred-editor",
     section: "diff",
     label: "External editor",
-    keywords: "open in editor external ide vs code vscode antigravity cursor zed line goto launch preferred default auto",
+    keywords:
+      "open in editor external ide vs code vscode antigravity cursor zed line goto launch preferred default auto",
   },
   {
     id: "auto-github-alerts",
@@ -589,13 +677,15 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "agent-isolation",
     section: "agents",
     label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+    keywords:
+      "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
   {
     id: "trusted-folders",
     section: "agents",
     label: "Trusted folders",
-    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
+    keywords:
+      "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
   },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.
@@ -610,31 +700,36 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "lappi",
     section: "agents",
     label: "Lappi",
-    keywords: "lappi decision model commit type conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
+    keywords:
+      "lappi decision model commit type conventional ambiguous classifier suggest record caller data local held out privacy socket qd",
   },
   {
     id: "host-load",
     section: "agents",
     label: "Host load",
-    keywords: "host load memory pressure swap compressor thrash sessions agents sampler sensor governor kill switch memguard orphan crash stability reset defaults thresholds command gate hook heavy build test cargo refuse advise enforce",
+    keywords:
+      "host load memory pressure swap compressor thrash sessions agents sampler sensor governor kill switch memguard orphan crash stability reset defaults thresholds command gate hook heavy build test cargo refuse advise enforce",
   },
   {
     id: "idle-memory",
     section: "agents",
     label: "Idle memory efficiency",
-    keywords: "idle memory efficiency shed shedding hibernate hibernation webview gpu webgl ram footprint background balanced aggressive off ptyd wake skeleton",
+    keywords:
+      "idle memory efficiency shed shedding hibernate hibernation webview gpu webgl ram footprint background balanced aggressive off ptyd wake skeleton",
   },
   {
     id: "host-load-swap",
     section: "agents",
     label: "Host load: swap used",
-    keywords: "host load swap memory spill disk refuse launches slow background governor threshold crash hang overloaded",
+    keywords:
+      "host load swap memory spill disk refuse launches slow background governor threshold crash hang overloaded",
   },
   {
     id: "host-load-compressor",
     section: "agents",
     label: "Host load: memory compressor",
-    keywords: "host load compressor segment limit full thrash memory refuse launches slow background governor threshold panic",
+    keywords:
+      "host load compressor segment limit full thrash memory refuse launches slow background governor threshold panic",
   },
   {
     id: "host-load-cpu",
@@ -646,7 +741,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "host-load-thermal",
     section: "agents",
     label: "Host load: heat",
-    keywords: "host load thermal heat hot temperature throttle fan serious critical refuse launches slow background governor",
+    keywords:
+      "host load thermal heat hot temperature throttle fan serious critical refuse launches slow background governor",
   },
   {
     id: "host-load-battery",
@@ -658,44 +754,51 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "host-load-disk",
     section: "agents",
     label: "Host load: free disk space",
-    keywords: "host load disk space free full storage low gib refuse launches slow background governor threshold swap memory automatic floor",
+    keywords:
+      "host load disk space free full storage low gib refuse launches slow background governor threshold swap memory automatic floor",
   },
   {
     id: "host-load-disk-fill",
     section: "agents",
     label: "Host load: disk filling fast",
-    keywords: "host load disk filling fast fill rate falling minutes until full projection coverage build output refuse launches slow background governor horizon",
+    keywords:
+      "host load disk filling fast fill rate falling minutes until full projection coverage build output refuse launches slow background governor horizon",
   },
   {
     id: "host-load-disk-coverage",
     section: "agents",
     label: "Host load: coverage build headroom",
-    keywords: "host load coverage build headroom cargo llvm-cov instrumented output free disk refuse command gate hook gib",
+    keywords:
+      "host load coverage build headroom cargo llvm-cov instrumented output free disk refuse command gate hook gib",
   },
   {
     id: "watch-scope",
     section: "agents",
     label: "Watch scope",
-    keywords: "watch scope narrow whole worktree fsevents fseventsd file events macos build target node_modules ignored folders cpu cargo nested worktrees",
+    keywords:
+      "watch scope narrow whole worktree fsevents fseventsd file events macos build target node_modules ignored folders cpu cargo nested worktrees",
     requires: "macos",
   },
   {
     id: "manvi-policy",
     section: "agents",
     label: "Manvi policy",
-    keywords: "manvi policy connection gate guard reconnect protocol posture mutation approval blocked unguarded harness capability boundary scoped action runner interactive shell pty terminal health coverage ci local shortcuts",
+    keywords:
+      "manvi policy connection gate guard reconnect protocol posture mutation approval blocked unguarded harness capability boundary scoped action runner interactive shell pty terminal health coverage ci local shortcuts",
   },
   {
     id: "local-model-servers",
     section: "agents",
     label: "Local model servers",
-    keywords: "local model servers ollama lm studio llama.cpp vllm endpoint scan discover pick pin select model manvi claude anthropic api key keychain loopback chat completion tools context window",
+    keywords:
+      "local model servers ollama lm studio llama.cpp vllm endpoint scan discover pick pin select model manvi claude anthropic api key keychain loopback chat completion tools context window",
   },
   {
     id: "manvi-steward",
     section: "agents",
     label: "Manvi system steward",
-    keywords: "manvi steward monitor system stats periodic interval cloud local message agents slow critical throttle pace clean storage cargo cache disk memory pressure global repository override",
+    keywords:
+      "manvi steward monitor system stats periodic interval cloud local message agents slow critical throttle pace clean storage cargo cache disk memory pressure global repository override",
   },
   {
     id: "external-tools",
@@ -713,7 +816,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "permissions-macos",
     section: "permissions",
     label: "Operating system permissions",
-    keywords: "privacy security macos tcc files folders desktop documents downloads notifications full disk access automation login items system settings",
+    keywords:
+      "privacy security macos tcc files folders desktop documents downloads notifications full disk access automation login items system settings",
   },
   {
     id: "permissions-repo-trust",
@@ -725,7 +829,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "permissions-privacy-label",
     section: "permissions",
     label: "What Waylode never requests",
-    keywords: "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
+    keywords:
+      "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
   },
   {
     id: "update-check",
@@ -743,13 +848,15 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "workspace-chrome",
     section: "layout",
     label: "Workspace layout & status bar widgets",
-    keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
+    keywords:
+      "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
   },
   {
     id: "view-sections",
     section: "views",
     label: "View order, sections & global surfaces",
-    keywords: "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
+    keywords:
+      "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
   },
   {
     id: "mods-manager",
@@ -773,7 +880,8 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords:
+      "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
     id: "profiles-presets",
@@ -795,9 +903,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
 ];
 
-export const SECTION_RESET_FIELDS: Partial<
-  Record<SettingsSectionId, ReadonlyArray<keyof InterfacePrefs>>
-> = {
+export const SECTION_RESET_FIELDS: Partial<Record<SettingsSectionId, ReadonlyArray<keyof InterfacePrefs>>> = {
   appearance: [
     "accent",
     "customAccent",
@@ -859,10 +965,7 @@ export const SECTION_RESET_FIELDS: Partial<
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 
-export function isSectionModified(
-  section: SettingsSectionId,
-  prefs: InterfacePrefs,
-): boolean {
+export function isSectionModified(section: SettingsSectionId, prefs: InterfacePrefs): boolean {
   switch (section) {
     case "views":
       return (
@@ -907,9 +1010,9 @@ export function unsupportedSettingIds(
   capabilities: Readonly<Record<SettingRequirement, boolean>>,
 ): ReadonlySet<string> {
   return new Set(
-    SETTINGS_CATALOG.filter(
-      (entry) => entry.requires !== undefined && !capabilities[entry.requires],
-    ).map((entry) => entry.id),
+    SETTINGS_CATALOG.filter((entry) => entry.requires !== undefined && !capabilities[entry.requires]).map(
+      (entry) => entry.id,
+    ),
   );
 }
 
@@ -938,10 +1041,7 @@ export interface SettingsMatch {
  * keeps all of its controls: searching "graph" should show the Graph panel
  * intact, not just the two rows with "graph" in their label.
  */
-export function matchSettings(
-  query: string,
-  unsupported: ReadonlySet<string> = new Set(),
-): SettingsMatch {
+export function matchSettings(query: string, unsupported: ReadonlySet<string> = new Set()): SettingsMatch {
   const supported = SETTINGS_CATALOG.filter((entry) => !unsupported.has(entry.id));
   const words = terms(query);
   if (words.length === 0) {
@@ -953,21 +1053,17 @@ export function matchSettings(
   }
 
   const sectionText = new Map<SettingsSectionId, string>(
-    SETTINGS_SECTIONS.map((entry) => [
-      entry.id,
-      `${entry.label} ${entry.summary}`.toLowerCase(),
-    ]),
+    SETTINGS_SECTIONS.map((entry) => [entry.id, `${entry.label} ${entry.summary}`.toLowerCase()]),
   );
   const wholeSections = new Set<SettingsSectionId>(
-    SETTINGS_SECTIONS.filter((entry) =>
-      words.every((word) => (sectionText.get(entry.id) ?? "").includes(word)),
-    ).map((entry) => entry.id),
+    SETTINGS_SECTIONS.filter((entry) => words.every((word) => (sectionText.get(entry.id) ?? "").includes(word))).map(
+      (entry) => entry.id,
+    ),
   );
 
   const settings = supported.filter((entry) => {
     if (wholeSections.has(entry.section)) return true;
-    const haystack =
-      `${entry.label} ${entry.keywords} ${sectionText.get(entry.section) ?? ""}`.toLowerCase();
+    const haystack = `${entry.label} ${entry.keywords} ${sectionText.get(entry.section) ?? ""}`.toLowerCase();
     return words.every((word) => haystack.includes(word));
   });
 
@@ -976,9 +1072,7 @@ export function matchSettings(
     all: false,
     // Ordered by the rail, not by match order, so filtering never reshuffles
     // the categories under the reader's cursor.
-    sections: SETTINGS_SECTIONS.filter((entry) => sections.has(entry.id)).map(
-      (entry) => entry.id,
-    ),
+    sections: SETTINGS_SECTIONS.filter((entry) => sections.has(entry.id)).map((entry) => entry.id),
     settings: settings.map((entry) => entry.id),
   };
 }

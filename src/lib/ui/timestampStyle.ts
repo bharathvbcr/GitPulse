@@ -35,14 +35,8 @@ export function formatAbsoluteDate(timestampSec: number): string {
  * `formatRelativeTime`, so a caller's `|| fallback` keeps working when the
  * preference flips.
  */
-export function formatTimestamp(
-  timestampSec: number,
-  style: TimestampStyle,
-  nowSec?: number,
-): string {
-  return style === "absolute"
-    ? formatAbsoluteDate(timestampSec)
-    : formatRelativeTime(timestampSec, nowSec);
+export function formatTimestamp(timestampSec: number, style: TimestampStyle, nowSec?: number): string {
+  return style === "absolute" ? formatAbsoluteDate(timestampSec) : formatRelativeTime(timestampSec, nowSec);
 }
 
 /**
@@ -52,13 +46,7 @@ export function formatTimestamp(
  * local date and time under a relative label, and how long ago under a date.
  * Neither style loses information the other carried.
  */
-export function timestampTitle(
-  timestampSec: number,
-  style: TimestampStyle,
-  nowSec?: number,
-): string {
+export function timestampTitle(timestampSec: number, style: TimestampStyle, nowSec?: number): string {
   if (!timestampSec) return "";
-  return style === "absolute"
-    ? formatRelativeTime(timestampSec, nowSec)
-    : formatDate(timestampSec);
+  return style === "absolute" ? formatRelativeTime(timestampSec, nowSec) : formatDate(timestampSec);
 }

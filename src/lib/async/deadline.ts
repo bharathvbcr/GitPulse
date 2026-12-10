@@ -68,7 +68,10 @@ export function withDeadline<T>(
     // resolve/reject calls, and the late rejection is consumed here.
     Promise.resolve()
       .then(typeof work === "function" ? work : () => work)
-      .then((value) => finish(() => resolve(value)), (error: unknown) => finish(() => reject(error)));
+      .then(
+        (value) => finish(() => resolve(value)),
+        (error: unknown) => finish(() => reject(error)),
+      );
   });
 }
 

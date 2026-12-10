@@ -64,10 +64,7 @@ describe("native Cursor plugin package", () => {
     expect(path.isAbsolute(rel), "logo must be package-relative").toBe(false);
 
     const resolved = path.resolve(PLUGIN, rel);
-    expect(
-      resolved.startsWith(PLUGIN + path.sep),
-      "logo must stay inside the package",
-    ).toBe(true);
+    expect(resolved.startsWith(PLUGIN + path.sep), "logo must stay inside the package").toBe(true);
     expect(existsSync(resolved), `${rel} exists`).toBe(true);
 
     const bytes = readFileSync(resolved);

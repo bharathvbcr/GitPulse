@@ -28,7 +28,7 @@ const GROUPS = [null, null, "core", "agents"];
 
 function randomWorkspace(seed: number) {
   const next = rng(seed);
-  const pick = <T,>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
+  const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)];
   const count = 1 + Math.floor(next() * 14);
   const tabs: OpenRepoTab[] = [];
   for (let i = 0; i < count; i += 1) {
@@ -122,9 +122,7 @@ function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOp
   const active = tabs.find((t) => t.isActive);
   if (active) {
     const pill = layout.visibleTabs.some((t) => t.id === active.id);
-    const header = layout.visibleItems.some(
-      (item) => item.kind === "stack-header" && item.current.id === active.id,
-    );
+    const header = layout.visibleItems.some((item) => item.kind === "stack-header" && item.current.id === active.id);
     const group = layout.visibleItems.some(
       (item) => item.kind === "group-header" && item.isCollapsed && item.hasActiveTab,
     );
@@ -195,9 +193,7 @@ describe("strip navigation fuzz", () => {
         if (op < 0.45) {
           const delta = next() < 0.5 ? -1 : 1;
           const order = moveUnit(layout, unit, delta);
-          expect(order !== null, `seed ${seed}: canMove disagrees with move`).toBe(
-            canMoveUnit(layout, unit, delta),
-          );
+          expect(order !== null, `seed ${seed}: canMove disagrees with move`).toBe(canMoveUnit(layout, unit, delta));
           if (!order) continue;
           const carried = unitIds(layout, unit);
           tabs = apply(tabs, order);
@@ -226,7 +222,8 @@ describe("strip navigation fuzz", () => {
           // Only the dragged unit may change group, and only to the plan's group.
           for (const tab of tabs) {
             const was = groupsBefore.get(tab.id);
-            if (carried.includes(tab.id) && plan.group !== undefined) expect(tab.group ?? null, `seed ${seed}`).toBe(plan.group);
+            if (carried.includes(tab.id) && plan.group !== undefined)
+              expect(tab.group ?? null, `seed ${seed}`).toBe(plan.group);
             else expect(tab.group ?? null, `seed ${seed}`).toBe(was);
           }
           if (plan.group === undefined) {

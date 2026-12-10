@@ -5,8 +5,11 @@ import { codeGraphThemeFromTokens } from "../themeFromCss";
 describe("codeGraphThemeFromTokens", () => {
   it("wraps bare triplets in rgb() with the alpha each role needs", () => {
     const tokens: Record<string, string> = {
-      "--c-text": "233 237 248", "--c-text-muted": "148 161 190", "--c-surface": "20 26 41",
-      "--c-accent": "128 158 255", "--c-status-red": "153 27 27",
+      "--c-text": "233 237 248",
+      "--c-text-muted": "148 161 190",
+      "--c-surface": "20 26 41",
+      "--c-accent": "128 158 255",
+      "--c-status-red": "153 27 27",
     };
     const theme = codeGraphThemeFromTokens((name) => tokens[name] ?? "");
     expect(theme.label).toBe("rgb(233 237 248 / 0.9)");

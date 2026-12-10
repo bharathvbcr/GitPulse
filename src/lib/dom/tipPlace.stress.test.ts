@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  placeTooltipBubble,
-  preferredTipSide,
-  tipCoversAnchor,
-  type TipRect,
-  type TipSide,
-} from "./tipPlace";
+import { placeTooltipBubble, preferredTipSide, tipCoversAnchor, type TipRect, type TipSide } from "./tipPlace";
 
 const VIEW = { width: 1200, height: 800 };
 const BUBBLE = { width: 180, height: 28 };

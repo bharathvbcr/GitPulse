@@ -48,8 +48,7 @@ function listed(items: string[], separator: string): string {
  * never counts it as left broken. The outcome cannot detect this, so any
  * rename line that is shown carries it.
  */
-export const DOCS_RENAME_ESCAPED_NAME_LIMIT =
-  "links to notes whose names contain #, ? or % are not checked";
+export const DOCS_RENAME_ESCAPED_NAME_LIMIT = "links to notes whose names contain #, ? or % are not checked";
 
 export function docsRenameHonesty(outcome: DocRenameOutcome | null | undefined): string | null {
   if (!outcome) return null;
@@ -67,12 +66,18 @@ export function docsRenameHonesty(outcome: DocRenameOutcome | null | undefined):
   }
   if (outcome.failed.length > 0) {
     parts.push(
-      `${outcome.failed.length} note(s) couldn't be rewritten: ${listed(outcome.failed.map((f) => `${f.path} (${f.error})`), "; ")}`,
+      `${outcome.failed.length} note(s) couldn't be rewritten: ${listed(
+        outcome.failed.map((f) => `${f.path} (${f.error})`),
+        "; ",
+      )}`,
     );
   }
   if (outcome.leftBroken.length > 0) {
     parts.push(
-      `${outcome.leftBroken.length} link(s) were left pointing at the old path: ${listed(outcome.leftBroken.map((l) => `${l.source} -> ${l.target}`), ", ")}`,
+      `${outcome.leftBroken.length} link(s) were left pointing at the old path: ${listed(
+        outcome.leftBroken.map((l) => `${l.source} -> ${l.target}`),
+        ", ",
+      )}`,
     );
   }
   if (parts.length === 0) return null;
@@ -82,10 +87,7 @@ export function docsRenameHonesty(outcome: DocRenameOutcome | null | undefined):
   return `${lead}: ${parts.join(" · ")} · Not covered: ${DOCS_RENAME_ESCAPED_NAME_LIMIT}`;
 }
 
-export function docsSearchHonesty(
-  hits: DocsSearchHit[],
-  limit: number = DOCS_SEARCH_DEFAULT_LIMIT,
-): string | null {
+export function docsSearchHonesty(hits: DocsSearchHit[], limit: number = DOCS_SEARCH_DEFAULT_LIMIT): string | null {
   if (hits.length === 0) return null;
   if (hits.length >= limit) {
     return `Showing ${hits.length} hits (limit ${limit}). More matches may exist.`;
@@ -133,11 +135,7 @@ export function docsSearchPrompt(
  * stay (editing is not searching, and a failed search keeps the earlier hits),
  * so they must say which query they answer rather than pass as this one's.
  */
-export function docsHitsStale(
-  query: string,
-  searchedQuery: string | null,
-  hitCount: number,
-): boolean {
+export function docsHitsStale(query: string, searchedQuery: string | null, hitCount: number): boolean {
   return hitCount > 0 && searchedQuery !== null && searchedQuery !== query.trim();
 }
 

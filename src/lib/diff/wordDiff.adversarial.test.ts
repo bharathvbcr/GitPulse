@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  annotateAround,
-  annotateRange,
-  parseUnifiedDiff,
-  replacementBlock,
-  type AnnotatedDiffLine,
-} from "./wordDiff";
+import { annotateAround, annotateRange, parseUnifiedDiff, replacementBlock, type AnnotatedDiffLine } from "./wordDiff";
 
 /** Small seeded PRNG (mulberry32) so failures reproduce. */
 function rng(seed: number): () => number {
@@ -27,8 +21,9 @@ function randomHunk(next: () => number, runs: number): string {
     const kind = Math.floor(next() * 3); // 0 ctx, 1 del, 2 add
     const n = 1 + Math.floor(next() * 6);
     for (let i = 0; i < n; i += 1) {
-      const text = Array.from({ length: 1 + Math.floor(next() * 5) }, () =>
-        WORDS[Math.floor(next() * WORDS.length)]
+      const text = Array.from(
+        { length: 1 + Math.floor(next() * 5) },
+        () => WORDS[Math.floor(next() * WORDS.length)],
       ).join(" ");
       out.push((kind === 0 ? " " : kind === 1 ? "-" : "+") + text);
     }
@@ -63,9 +58,7 @@ describe("annotateAround equals annotateRange over the whole block (seeded oracl
           // Every row that was rendered must carry what the old whole-block
           // pass gave it.
           for (const i of viewed) {
-            expect(lines[i].segments ?? null, `seed ${seed} row ${i}\n${raw}`).toEqual(
-              oracle[i].segments ?? null
-            );
+            expect(lines[i].segments ?? null, `seed ${seed} row ${i}\n${raw}`).toEqual(oracle[i].segments ?? null);
           }
         }
       }

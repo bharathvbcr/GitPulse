@@ -2,17 +2,8 @@ import { get } from "svelte/store";
 import { normalizeEditorChoice, type EditorChoice } from "../desktop/editorChoice";
 import { notificationRoutingStore, type NotificationRoutingPrefs } from "../notifications/routing";
 import { interfaceStore } from "../stores/interfaceStore";
-import {
-  keymapStore,
-  sanitizeUserKeysConfig,
-  type KeymapPresetId,
-  type UserKeysConfig,
-} from "../stores/keymapStore";
-import {
-  sanitizeSavedSplitRecipes,
-  splitRecipesStore,
-  type SavedSplitRecipe,
-} from "../terminal/splitRecipes";
+import { keymapStore, sanitizeUserKeysConfig, type KeymapPresetId, type UserKeysConfig } from "../stores/keymapStore";
+import { sanitizeSavedSplitRecipes, splitRecipesStore, type SavedSplitRecipe } from "../terminal/splitRecipes";
 
 export const WAYLODE_CONFIG_VERSION = 1;
 
@@ -104,8 +95,7 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
       ? (obj.keybindings as Record<string, unknown>)
       : {};
   const preset: KeymapPresetId = kbRaw.preset === "vim-triage" ? "vim-triage" : "default";
-  const leaderKey =
-    typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
+  const leaderKey = typeof kbRaw.leaderKey === "string" ? kbRaw.leaderKey.trim() : keymapStore.getState().leaderKey;
   const keys = kbRaw.keys ? sanitizeUserKeysConfig(kbRaw.keys) : keymapStore.getState().keys;
 
   const editorRaw =
@@ -125,8 +115,7 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
 
   const currentRouting = get(notificationRoutingStore);
   const routing: NotificationRoutingPrefs = {
-    focusDnd:
-      typeof routingRaw.focusDnd === "boolean" ? routingRaw.focusDnd : currentRouting.focusDnd,
+    focusDnd: typeof routingRaw.focusDnd === "boolean" ? routingRaw.focusDnd : currentRouting.focusDnd,
     allowBlockingInFocus:
       typeof routingRaw.allowBlockingInFocus === "boolean"
         ? routingRaw.allowBlockingInFocus

@@ -4,7 +4,17 @@ import { get, writable } from "svelte/store";
 const openRepo = vi.fn();
 const setTerminalOpen = vi.fn();
 const setGlobalSurface = vi.fn();
-const repoState = writable<{ currentPath: string | null; openTabs?: { id: string; path: string; trustRequired?: boolean; missing?: boolean; family?: string | null; familyRoot?: string | null }[] }>({ currentPath: "/work/current" });
+const repoState = writable<{
+  currentPath: string | null;
+  openTabs?: {
+    id: string;
+    path: string;
+    trustRequired?: boolean;
+    missing?: boolean;
+    family?: string | null;
+    familyRoot?: string | null;
+  }[];
+}>({ currentPath: "/work/current" });
 // The repository family of a checkout, as repoStore.familyOf answers it. None by default: a checkout stands alone.
 const familyOf = vi.fn();
 const activateTab = vi.fn();
@@ -17,10 +27,28 @@ const openRefusal = (path: string): string | null => {
     ? "Too many open repositories (max 24). Close a tab to open another."
     : null;
 };
-vi.mock("../stores/repoStore", () => ({ repoStore: { subscribe: repoState.subscribe, openRepo: (...args: unknown[]) => openRepo(...args), setTerminalOpen: (...args: unknown[]) => setTerminalOpen(...args), activateTab: (...args: unknown[]) => activateTab(...args), trustTab: (...args: unknown[]) => trustTab(...args), trustRepo: (...args: unknown[]) => trustRepo(...args), openRefusal: (path: string) => openRefusal(path), familyOf: (...args: unknown[]) => familyOf(...args) } }));
-vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setGlobalSurface: (...args: unknown[]) => setGlobalSurface(...args) } }));
+vi.mock("../stores/repoStore", () => ({
+  repoStore: {
+    subscribe: repoState.subscribe,
+    openRepo: (...args: unknown[]) => openRepo(...args),
+    setTerminalOpen: (...args: unknown[]) => setTerminalOpen(...args),
+    activateTab: (...args: unknown[]) => activateTab(...args),
+    trustTab: (...args: unknown[]) => trustTab(...args),
+    trustRepo: (...args: unknown[]) => trustRepo(...args),
+    openRefusal: (path: string) => openRefusal(path),
+    familyOf: (...args: unknown[]) => familyOf(...args),
+  },
+}));
+vi.mock("../stores/interfaceStore", () => ({
+  interfaceStore: { setGlobalSurface: (...args: unknown[]) => setGlobalSurface(...args) },
+}));
 const findConversation = vi.fn();
-vi.mock("./client", async (importOriginal) => ({ ...(await importOriginal<typeof import("./client")>()), findConversation: (...args: unknown[]) => findConversation(...args), explainError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)), launchManagedRun: vi.fn() }));
+vi.mock("./client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./client")>()),
+  findConversation: (...args: unknown[]) => findConversation(...args),
+  explainError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+  launchManagedRun: vi.fn(),
+}));
 const resolveGitRoot = vi.fn();
 vi.mock("../desktop/nativeShell", () => ({ resolveGitRoot: (...args: unknown[]) => resolveGitRoot(...args) }));
 // The approval read an attempt's start makes (`cmd_repository_trust`): what a
@@ -28,13 +56,34 @@ vi.mock("../desktop/nativeShell", () => ({ resolveGitRoot: (...args: unknown[]) 
 const trustScope = vi.fn((_path: string): string => "repository");
 const invokeIpc = vi.fn(async (command: string, args?: { repoPath?: string }) => {
   if (command !== "cmd_repository_trust") throw new Error(`unexpected command ${command}`);
-  return { path: args?.repoPath ?? "", git_dir: "/g", common_dir: "/g", identity: "i", scope: trustScope(args?.repoPath ?? ""), worktrees: 1 };
+  return {
+    path: args?.repoPath ?? "",
+    git_dir: "/g",
+    common_dir: "/g",
+    identity: "i",
+    scope: trustScope(args?.repoPath ?? ""),
+    worktrees: 1,
+  };
 });
-vi.mock("../ipc/invoke", async (importOriginal) => ({ ...(await importOriginal<typeof import("../ipc/invoke")>()), invoke: (...args: [string, { repoPath?: string }?]) => invokeIpc(...args) }));
+vi.mock("../ipc/invoke", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ipc/invoke")>()),
+  invoke: (...args: [string, { repoPath?: string }?]) => invokeIpc(...args),
+}));
 const focusTerminalSession = vi.fn();
-vi.mock("../terminal/sessionFocus", () => ({ focusTerminalSession: (...args: unknown[]) => focusTerminalSession(...args) }));
+vi.mock("../terminal/sessionFocus", () => ({
+  focusTerminalSession: (...args: unknown[]) => focusTerminalSession(...args),
+}));
 
-const { ATTEMPT_HOST_STEP_MS, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, showTaskTerminal, startTaskTerminal, trustAttemptCheckout } = await import("./taskTerminal");
+const {
+  ATTEMPT_HOST_STEP_MS,
+  openAttemptCheckout,
+  queuedTerminalNote,
+  resumeTaskConversation,
+  showAttemptTerminal,
+  showTaskTerminal,
+  startTaskTerminal,
+  trustAttemptCheckout,
+} = await import("./taskTerminal");
 const { consumeTaskTerminalRequest, taskTerminalRequests } = await import("../terminal/taskLaunches");
 const { terminalSessions } = await import("../terminal/sessionRegistry");
 
@@ -43,21 +92,37 @@ const SESSION = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
 
 const slots: { release(): void }[] = [];
 function liveSession(fields: { key: string; taskRunId?: string; continuesRunId?: string; reveal?: boolean }) {
-  slots.push(terminalSessions.reserve({
-    key: fields.key, repoPath: "/work/a", label: "Claude Code", status: "running", close: async () => {},
-    ...(fields.taskRunId ? { taskRunId: fields.taskRunId } : {}),
-    ...(fields.continuesRunId ? { continuesRunId: fields.continuesRunId } : {}),
-    ...(fields.reveal === false ? {} : { reveal: () => {} }),
-  }));
+  slots.push(
+    terminalSessions.reserve({
+      key: fields.key,
+      repoPath: "/work/a",
+      label: "Claude Code",
+      status: "running",
+      close: async () => {},
+      ...(fields.taskRunId ? { taskRunId: fields.taskRunId } : {}),
+      ...(fields.continuesRunId ? { continuesRunId: fields.continuesRunId } : {}),
+      ...(fields.reveal === false ? {} : { reveal: () => {} }),
+    }),
+  );
 }
 
 beforeEach(() => {
   repoState.set({ currentPath: "/work/current" });
-  openRepo.mockReset(); activateTab.mockReset(); trustTab.mockReset(); trustRepo.mockReset(); setTerminalOpen.mockReset(); setGlobalSurface.mockReset(); findConversation.mockReset(); focusTerminalSession.mockReset();
+  openRepo.mockReset();
+  activateTab.mockReset();
+  trustTab.mockReset();
+  trustRepo.mockReset();
+  setTerminalOpen.mockReset();
+  setGlobalSurface.mockReset();
+  findConversation.mockReset();
+  focusTerminalSession.mockReset();
   // A checkout root resolves to itself.
-  resolveGitRoot.mockReset(); resolveGitRoot.mockImplementation(async (path: string) => path);
-  familyOf.mockReset(); familyOf.mockResolvedValue(null);
-  trustScope.mockReset(); trustScope.mockReturnValue("repository");
+  resolveGitRoot.mockReset();
+  resolveGitRoot.mockImplementation(async (path: string) => path);
+  familyOf.mockReset();
+  familyOf.mockResolvedValue(null);
+  trustScope.mockReset();
+  trustScope.mockReturnValue("repository");
 });
 afterEach(() => {
   for (const request of get(taskTerminalRequests)) consumeTaskTerminalRequest(request);
@@ -97,7 +162,13 @@ describe("startTaskTerminal", () => {
     expect(openRepo).toHaveBeenCalledWith("/work/a", { activate: true, deferTrust: true });
     expect(setGlobalSurface).not.toHaveBeenCalled();
     expect(setTerminalOpen).not.toHaveBeenCalled();
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: "/work/a",
+      mode: "ask",
+      reason: "saved",
+    });
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "started" });
     expect(openRepo).toHaveBeenLastCalledWith("/work/a", { activate: true, deferTrust: true });
   });
@@ -110,17 +181,36 @@ describe("startTaskTerminal", () => {
     const A_PROMPT = "CI failed on `build`; $(rm -rf /) -- --settings {}\nRun: https://example.test/run/1";
 
     it("carries the prompt on the request, verbatim, and nothing else changes", async () => {
-      findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
+      findConversation.mockResolvedValueOnce({
+        resumable: true,
+        sessionId: SESSION,
+        cwd: "/work/a",
+        mode: "ask",
+        reason: "saved",
+      });
       openRepo.mockResolvedValue(true);
-      expect(await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background", A_PROMPT)).toEqual({ outcome: "started" });
-      expect(get(taskTerminalRequests)).toEqual([{
-        runId: "a", repoPath: "/work/a", provider: "claude", title: "Fix",
-        resume: { sessionId: SESSION, mode: "ask", runId: "a", prompt: A_PROMPT },
-      }]);
+      expect(await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background", A_PROMPT)).toEqual({
+        outcome: "started",
+      });
+      expect(get(taskTerminalRequests)).toEqual([
+        {
+          runId: "a",
+          repoPath: "/work/a",
+          provider: "claude",
+          title: "Fix",
+          resume: { sessionId: SESSION, mode: "ask", runId: "a", prompt: A_PROMPT },
+        },
+      ]);
     });
 
     it("sends no prompt key at all when there is none", async () => {
-      findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
+      findConversation.mockResolvedValueOnce({
+        resumable: true,
+        sessionId: SESSION,
+        cwd: "/work/a",
+        mode: "ask",
+        reason: "saved",
+      });
       openRepo.mockResolvedValue(true);
       await resumeTaskConversation({ id: "a", task_title: "Fix" });
       expect(get(taskTerminalRequests)[0].resume).toEqual({ sessionId: SESSION, mode: "ask", runId: "a" });
@@ -144,7 +234,13 @@ describe("startTaskTerminal", () => {
     });
 
     it("will not queue a second prompted resume behind one that is waiting", async () => {
-      findConversation.mockResolvedValue({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
+      findConversation.mockResolvedValue({
+        resumable: true,
+        sessionId: SESSION,
+        cwd: "/work/a",
+        mode: "ask",
+        reason: "saved",
+      });
       openRepo.mockResolvedValue(false);
       await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background");
       const second = await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background", A_PROMPT);
@@ -156,13 +252,24 @@ describe("startTaskTerminal", () => {
 
   it("keeps the terminal waiting, and says for which checkout, when an open is answered without a reason", async () => {
     openRepo.mockResolvedValueOnce(false);
-    expect(await startTaskTerminal(run("c", "/work/c"))).toEqual({ kind: "waiting", reason: "checkout", checkout: "/work/c" });
-    expect(get(taskTerminalRequests)).toEqual([{ runId: "c", repoPath: "/work/c", provider: "claude", title: "Task c" }]);
+    expect(await startTaskTerminal(run("c", "/work/c"))).toEqual({
+      kind: "waiting",
+      reason: "checkout",
+      checkout: "/work/c",
+    });
+    expect(get(taskTerminalRequests)).toEqual([
+      { runId: "c", repoPath: "/work/c", provider: "claude", title: "Task c" },
+    ]);
   });
 
   it("keeps each attempt's request when launches overlap", async () => {
     let release: (value: boolean) => void = () => {};
-    openRepo.mockImplementationOnce(() => new Promise<boolean>((resolve) => { release = resolve; }));
+    openRepo.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release = resolve;
+        }),
+    );
     openRepo.mockResolvedValueOnce(true);
     const first = startTaskTerminal(run("a", "/work/a"));
     const second = startTaskTerminal(run("b", "/work/b"));
@@ -178,7 +285,9 @@ describe("startTaskTerminal", () => {
     // The start used to await the root walk, the family lookup and the open
     // with no limit; one host call that never answered held the launch — and
     // the sheet that made it — for good.
-    afterEach(() => { vi.useRealTimers(); });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
     const never = () => new Promise<never>(() => {});
 
     it("reports an open that never answers as waiting, and keeps the request", async () => {
@@ -215,7 +324,12 @@ describe("startTaskTerminal", () => {
     it("absorbs an open that fails after the bound instead of leaving it unhandled", async () => {
       vi.useFakeTimers();
       let fail: (cause: Error) => void = () => {};
-      openRepo.mockImplementationOnce(() => new Promise<boolean>((_, reject) => { fail = reject; }));
+      openRepo.mockImplementationOnce(
+        () =>
+          new Promise<boolean>((_, reject) => {
+            fail = reject;
+          }),
+      );
       const outcome = startTaskTerminal(run("l", "/work/l"));
       await vi.advanceTimersByTimeAsync(ATTEMPT_HOST_STEP_MS);
       expect(await outcome).toEqual({ kind: "waiting", reason: "checkout", checkout: "/work/l" });
@@ -241,7 +355,9 @@ describe("an attempt whose directory is below its checkout's root", () => {
   it("opens the checkout that contains it, and queues the terminal for that checkout", async () => {
     resolveGitRoot.mockImplementation(async (path: string) => (path === SUB ? "/work/a" : path));
     openRepo.mockImplementation(async (path: string) => {
-      expect(get(taskTerminalRequests)).toEqual([{ runId: "a", repoPath: "/work/a", provider: "claude", title: "Task a", startDir: "packages/web" }]);
+      expect(get(taskTerminalRequests)).toEqual([
+        { runId: "a", repoPath: "/work/a", provider: "claude", title: "Task a", startDir: "packages/web" },
+      ]);
       return path === "/work/a";
     });
     expect(await startTaskTerminal(run("a", SUB))).toEqual({ kind: "started" });
@@ -250,13 +366,22 @@ describe("an attempt whose directory is below its checkout's root", () => {
 
   it("shows it the same way", async () => {
     resolveGitRoot.mockImplementation(async (path: string) => (path === SUB ? "/work/a" : path));
-    openRepo.mockImplementation(async (path: string, options: { onReady: () => void }) => { if (path === "/work/a") options.onReady(); return path === "/work/a"; });
+    openRepo.mockImplementation(async (path: string, options: { onReady: () => void }) => {
+      if (path === "/work/a") options.onReady();
+      return path === "/work/a";
+    });
     expect(await showTaskTerminal(run("a", SUB))).toBe("opened");
   });
 
   it("resumes a conversation in the subdirectory it ran in, inside the checkout's tab", async () => {
     resolveGitRoot.mockImplementation(async (path: string) => (path === SUB ? "/work/a" : path));
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: SUB, mode: "ask", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: SUB,
+      mode: "ask",
+      reason: "saved",
+    });
     openRepo.mockImplementation(async (path: string) => path === "/work/a");
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "started" });
     expect(get(taskTerminalRequests)[0]).toMatchObject({ repoPath: "/work/a", startDir: "packages/web" });
@@ -267,7 +392,13 @@ describe("an attempt whose directory is below its checkout's root", () => {
     // directory naming the same checkout through the link is the root itself,
     // not a reason to refuse the resume.
     resolveGitRoot.mockResolvedValue("/private/tmp/repo");
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/tmp/repo", mode: "ask", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: "/tmp/repo",
+      mode: "ask",
+      reason: "saved",
+    });
     openRepo.mockResolvedValue(true);
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "started" });
     expect(get(taskTerminalRequests)[0]).toMatchObject({ repoPath: "/private/tmp/repo" });
@@ -287,7 +418,10 @@ describe("an attempt whose directory is below its checkout's root", () => {
 describe("openAttemptCheckout", () => {
   it("opens the attempt's checkout as the active tab, in front, without touching its terminal", async () => {
     resolveGitRoot.mockImplementation(async (path: string) => (path === "/work/a/pkg" ? "/work/a" : path));
-    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => { options.onReady(); return true; });
+    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => {
+      options.onReady();
+      return true;
+    });
     expect(await openAttemptCheckout({ cwd: "/work/a/pkg" })).toBe(true);
     expect(openRepo).toHaveBeenCalledWith("/work/a", expect.objectContaining({ activate: true }));
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
@@ -330,7 +464,10 @@ describe("showTaskTerminal", () => {
   it("falls back to the checkout when the session cannot be focused", async () => {
     liveSession({ key: "tab-1", taskRunId: "a" });
     focusTerminalSession.mockResolvedValueOnce({ ok: false, reason: "unavailable" });
-    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => { options.onReady(); return true; });
+    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => {
+      options.onReady();
+      return true;
+    });
     expect(await showTaskTerminal(run("a", "/work/a"))).toBe("opened");
     expect(openRepo).toHaveBeenCalledTimes(1);
   });
@@ -350,26 +487,49 @@ describe("showTaskTerminal", () => {
   });
 
   it("says where the waiting terminal will start", () => {
-    expect(queuedTerminalNote("/work/repo/.gitpulse/worktrees/fix-a1b2c3d4")).toMatch(/^Waiting for fix-a1b2c3d4 to open\./);
+    expect(queuedTerminalNote("/work/repo/.gitpulse/worktrees/fix-a1b2c3d4")).toMatch(
+      /^Waiting for fix-a1b2c3d4 to open\./,
+    );
     expect(queuedTerminalNote("C:\\work\\repo\\")).toMatch(/^Waiting for repo to open\./);
   });
 });
 
 describe("resumeTaskConversation", () => {
   it("resumes the saved conversation in the background by default, in the attempt's mode", async () => {
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/work/a/.gitpulse/worktrees/fix-1", mode: "inspect", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: "/work/a/.gitpulse/worktrees/fix-1",
+      mode: "inspect",
+      reason: "saved",
+    });
     openRepo.mockResolvedValueOnce(true);
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "started" });
     expect(openRepo).toHaveBeenCalledWith("/work/a/.gitpulse/worktrees/fix-1", { activate: false, deferTrust: true });
     expect(setGlobalSurface).not.toHaveBeenCalled();
     expect(get(taskTerminalRequests)).toEqual([
-      { runId: "a", repoPath: "/work/a/.gitpulse/worktrees/fix-1", provider: "claude", title: "Fix", resume: { sessionId: SESSION, mode: "inspect", runId: "a" } },
+      {
+        runId: "a",
+        repoPath: "/work/a/.gitpulse/worktrees/fix-1",
+        provider: "claude",
+        title: "Fix",
+        resume: { sessionId: SESSION, mode: "inspect", runId: "a" },
+      },
     ]);
   });
 
   it("shows the resumed conversation when asked to, focusing one already open", async () => {
-    findConversation.mockResolvedValue({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
-    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => { options.onReady(); return true; });
+    findConversation.mockResolvedValue({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: "/work/a",
+      mode: "ask",
+      reason: "saved",
+    });
+    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => {
+      options.onReady();
+      return true;
+    });
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" }, "show")).toEqual({ outcome: "opened" });
     expect(setGlobalSurface).toHaveBeenCalledWith("repository");
     liveSession({ key: "tab-2", continuesRunId: "a" });
@@ -380,18 +540,39 @@ describe("resumeTaskConversation", () => {
   });
 
   it("opens nothing when there is nothing to resume, and says why", async () => {
-    findConversation.mockResolvedValueOnce({ resumable: false, reason: "Claude Code has no saved conversation for this attempt." });
-    expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "unavailable", reason: "Claude Code has no saved conversation for this attempt." });
+    findConversation.mockResolvedValueOnce({
+      resumable: false,
+      reason: "Claude Code has no saved conversation for this attempt.",
+    });
+    expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({
+      outcome: "unavailable",
+      reason: "Claude Code has no saved conversation for this attempt.",
+    });
     expect(openRepo).not.toHaveBeenCalled();
     expect(get(taskTerminalRequests)).toEqual([]);
   });
 
   it("resumes an ended Antigravity conversation with its saved provider and initial prompt", async () => {
-    findConversation.mockResolvedValueOnce({ resumable: true, provider: "agy", sessionId: SESSION, cwd: "/work/a", mode: "edit", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      provider: "agy",
+      sessionId: SESSION,
+      cwd: "/work/a",
+      mode: "edit",
+      reason: "saved",
+    });
     openRepo.mockResolvedValueOnce(true);
-    expect(await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background", "Please address CI failure")).toEqual({ outcome: "started" });
+    expect(
+      await resumeTaskConversation({ id: "a", task_title: "Fix" }, "background", "Please address CI failure"),
+    ).toEqual({ outcome: "started" });
     expect(get(taskTerminalRequests)).toEqual([
-      { runId: "a", repoPath: "/work/a", provider: "agy", title: "Fix", resume: { sessionId: SESSION, mode: "edit", runId: "a", prompt: "Please address CI failure" } },
+      {
+        runId: "a",
+        repoPath: "/work/a",
+        provider: "agy",
+        title: "Fix",
+        resume: { sessionId: SESSION, mode: "edit", runId: "a", prompt: "Please address CI failure" },
+      },
     ]);
   });
 });
@@ -402,7 +583,10 @@ describe("an open the repository store will refuse", () => {
   it("is a failure with the reason when every tab slot is taken, and queues nothing", async () => {
     // Pre-fix this was "queued": a request that waited for a tab the store
     // would refuse to open for as long as the slots stayed full.
-    repoState.set({ currentPath: "/work/current", openTabs: full(Array.from({ length: 24 }, (_, i) => `/other/${i}`)) });
+    repoState.set({
+      currentPath: "/work/current",
+      openTabs: full(Array.from({ length: 24 }, (_, i) => `/other/${i}`)),
+    });
     openRepo.mockResolvedValue(false);
     const outcome = await startTaskTerminal(run("a", "/work/a"));
     expect(outcome).toMatchObject({ kind: "failed", checkout: "/work/a" });
@@ -410,12 +594,21 @@ describe("an open the repository store will refuse", () => {
     expect(get(taskTerminalRequests)).toEqual([]);
     expect(openRepo).not.toHaveBeenCalled();
     await expect(showTaskTerminal(run("a", "/work/a"))).rejects.toThrow(/Couldn't open a\. Too many open repositories/);
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: "/work/a", mode: "ask", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: "/work/a",
+      mode: "ask",
+      reason: "saved",
+    });
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toMatchObject({ outcome: "unavailable" });
   });
 
   it("is not refused for capacity when the checkout already has a tab", async () => {
-    repoState.set({ currentPath: "/work/current", openTabs: full(["/work/a", ...Array.from({ length: 23 }, (_, i) => `/other/${i}`)]) });
+    repoState.set({
+      currentPath: "/work/current",
+      openTabs: full(["/work/a", ...Array.from({ length: 23 }, (_, i) => `/other/${i}`)]),
+    });
     openRepo.mockResolvedValue(true);
     expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "started" });
   });
@@ -424,10 +617,17 @@ describe("an open the repository store will refuse", () => {
 describe("a checkout that opened waiting to be trusted", () => {
   it("is what the start waits for, and the trust button asks on its tab", async () => {
     openRepo.mockImplementation(async () => {
-      repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: true }] });
+      repoState.set({
+        currentPath: "/work/current",
+        openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: true }],
+      });
       return true;
     });
-    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a",
+    });
     expect(get(taskTerminalRequests).map((r) => r.runId)).toEqual(["a"]);
     await trustAttemptCheckout({ cwd: "/work/a" });
     // Trust is asked for in place: the repository behind the task sheet stays put.
@@ -452,7 +652,11 @@ describe("a checkout that opened waiting to be trusted", () => {
   it("shows the same answer when the reader asks to see the terminal", async () => {
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: true }] });
     openRepo.mockResolvedValue(true);
-    expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a",
+    });
   });
 });
 
@@ -466,7 +670,11 @@ describe("a checkout that is admitted but not approved (inert)", () => {
     trustScope.mockReturnValue("inert");
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
     openRepo.mockResolvedValue(true);
-    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a",
+    });
     expect(get(taskTerminalRequests)).toMatchObject([{ runId: "a", trustPending: true }]);
     expect(requestFor(get(taskTerminalRequests), "/work/a", { caseInsensitive: false })).toBeUndefined();
   });
@@ -475,15 +683,26 @@ describe("a checkout that is admitted but not approved (inert)", () => {
     trustScope.mockReturnValue("inert");
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
     openRepo.mockResolvedValue(true);
-    expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a",
+    });
   });
 
   it("waits for a worktree hosted by another open checkout of an approved repository's inert sibling too", async () => {
     trustScope.mockImplementation((path) => (path === "/work/a/.wt/x" ? "inert" : "repository"));
-    repoState.set({ currentPath: "/work/a", openTabs: [{ id: "main", path: "/work/a", family: "/work/a/.git", familyRoot: "/work/a" }] });
+    repoState.set({
+      currentPath: "/work/a",
+      openTabs: [{ id: "main", path: "/work/a", family: "/work/a/.git", familyRoot: "/work/a" }],
+    });
     familyOf.mockResolvedValue("/work/a/.git");
     resolveGitRoot.mockImplementation(async (path: string) => path);
-    expect(await startTaskTerminal(run("w", "/work/a/.wt/x"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a/.wt/x" });
+    expect(await startTaskTerminal(run("w", "/work/a/.wt/x"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a/.wt/x",
+    });
     expect(openRepo).not.toHaveBeenCalled();
     expect(get(taskTerminalRequests)).toMatchObject([{ runId: "w", trustPending: true }]);
   });
@@ -492,7 +711,11 @@ describe("a checkout that is admitted but not approved (inert)", () => {
     invokeIpc.mockRejectedValueOnce(new Error("boom"));
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
     openRepo.mockResolvedValue(true);
-    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({
+      kind: "waiting",
+      reason: "trust",
+      checkout: "/work/a",
+    });
   });
 
   it("starts once the grant is confirmed, and not when the prompt was declined", async () => {
@@ -613,7 +836,12 @@ describe("an agent in a worktree of a repository that is already open", () => {
   const wt = (name: string) => `/work/a/.gitpulse/worktrees/${name}`;
   const fullStrip = () => [
     { id: "main", path: "/work/a", family: FAMILY, familyRoot: "/work/a" },
-    ...Array.from({ length: 23 }, (_, i) => ({ id: `o${i}`, path: `/other/${i}`, family: `/other/${i}/.git`, familyRoot: `/other/${i}` })),
+    ...Array.from({ length: 23 }, (_, i) => ({
+      id: `o${i}`,
+      path: `/other/${i}`,
+      family: `/other/${i}/.git`,
+      familyRoot: `/other/${i}`,
+    })),
   ];
 
   it("starts in that repository's tab without opening one, even with every tab slot taken", async () => {
@@ -625,13 +853,22 @@ describe("an agent in a worktree of a repository that is already open", () => {
     expect(openRepo).not.toHaveBeenCalled();
     const queued = get(taskTerminalRequests);
     expect(queued).toHaveLength(30);
-    expect(queued[0]).toEqual({ runId: "r0", repoPath: wt("w0"), provider: "claude", title: "Task r0", family: FAMILY });
+    expect(queued[0]).toEqual({
+      runId: "r0",
+      repoPath: wt("w0"),
+      provider: "claude",
+      title: "Task r0",
+      family: FAMILY,
+    });
   });
 
   it("shows it in that repository's tab, never the worktree's", async () => {
     repoState.set({ currentPath: "/other/1", openTabs: fullStrip() });
     familyOf.mockResolvedValue(FAMILY);
-    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => { options.onReady(); return true; });
+    openRepo.mockImplementation(async (_path: string, options: { onReady: () => void }) => {
+      options.onReady();
+      return true;
+    });
     expect(await showAttemptTerminal(run("a", wt("w")))).toEqual({ kind: "opened" });
     expect(openRepo).toHaveBeenCalledTimes(1);
     expect(openRepo.mock.calls[0][0]).toBe("/work/a");
@@ -641,14 +878,27 @@ describe("an agent in a worktree of a repository that is already open", () => {
   it("resumes a conversation there too, carrying the worktree it ran in", async () => {
     repoState.set({ currentPath: "/work/a", openTabs: fullStrip() });
     familyOf.mockResolvedValue(FAMILY);
-    findConversation.mockResolvedValueOnce({ resumable: true, sessionId: SESSION, cwd: wt("w"), mode: "edit", reason: "saved" });
+    findConversation.mockResolvedValueOnce({
+      resumable: true,
+      sessionId: SESSION,
+      cwd: wt("w"),
+      mode: "edit",
+      reason: "saved",
+    });
     expect(await resumeTaskConversation({ id: "a", task_title: "Fix" })).toEqual({ outcome: "started" });
     expect(openRepo).not.toHaveBeenCalled();
-    expect(get(taskTerminalRequests)[0]).toMatchObject({ repoPath: wt("w"), family: FAMILY, resume: { sessionId: SESSION } });
+    expect(get(taskTerminalRequests)[0]).toMatchObject({
+      repoPath: wt("w"),
+      family: FAMILY,
+      resume: { sessionId: SESSION },
+    });
   });
 
   it("opens the worktree as before when no checkout of its repository is open, or its family is unknown", async () => {
-    repoState.set({ currentPath: "/other/1", openTabs: [{ id: "o1", path: "/other/1", family: "/other/1/.git", familyRoot: "/other/1" }] });
+    repoState.set({
+      currentPath: "/other/1",
+      openTabs: [{ id: "o1", path: "/other/1", family: "/other/1/.git", familyRoot: "/other/1" }],
+    });
     familyOf.mockResolvedValue(FAMILY);
     openRepo.mockResolvedValue(true);
     expect(await startTaskTerminal(run("a", wt("w")))).toEqual({ kind: "started" });
@@ -656,17 +906,23 @@ describe("an agent in a worktree of a repository that is already open", () => {
     expect(get(taskTerminalRequests)[0]).not.toHaveProperty("family");
 
     openRepo.mockClear();
-    repoState.set({ currentPath: "/work/a", openTabs: [{ id: "main", path: "/work/a", family: FAMILY, familyRoot: "/work/a" }] });
+    repoState.set({
+      currentPath: "/work/a",
+      openTabs: [{ id: "main", path: "/work/a", family: FAMILY, familyRoot: "/work/a" }],
+    });
     familyOf.mockResolvedValue(null);
     expect(await startTaskTerminal(run("b", wt("v")))).toEqual({ kind: "started" });
     expect(openRepo).toHaveBeenCalledWith(wt("v"), { activate: false, deferTrust: true });
   });
 
   it("is not hosted by a sibling the reader has not trusted, or one deleted from disk", async () => {
-    repoState.set({ currentPath: "/work/a", openTabs: [
-      { id: "main", path: "/work/a", family: FAMILY, familyRoot: "/work/a", trustRequired: true },
-      { id: "gone", path: wt("old"), family: FAMILY, familyRoot: "/work/a", missing: true },
-    ] });
+    repoState.set({
+      currentPath: "/work/a",
+      openTabs: [
+        { id: "main", path: "/work/a", family: FAMILY, familyRoot: "/work/a", trustRequired: true },
+        { id: "gone", path: wt("old"), family: FAMILY, familyRoot: "/work/a", missing: true },
+      ],
+    });
     familyOf.mockResolvedValue(FAMILY);
     openRepo.mockResolvedValue(true);
     await startTaskTerminal(run("a", wt("w")));
@@ -674,7 +930,10 @@ describe("an agent in a worktree of a repository that is already open", () => {
   });
 
   it("asks nothing about the family when the worktree's own tab is open", async () => {
-    repoState.set({ currentPath: "/work/a", openTabs: [{ id: "w", path: wt("w"), family: FAMILY, familyRoot: "/work/a" }] });
+    repoState.set({
+      currentPath: "/work/a",
+      openTabs: [{ id: "w", path: wt("w"), family: FAMILY, familyRoot: "/work/a" }],
+    });
     openRepo.mockResolvedValue(true);
     await startTaskTerminal(run("a", wt("w")));
     expect(familyOf).not.toHaveBeenCalled();

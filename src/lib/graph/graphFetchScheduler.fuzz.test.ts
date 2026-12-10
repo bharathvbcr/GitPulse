@@ -29,9 +29,7 @@ function createFakeClock() {
     advance(ms: number): void {
       const target = now + ms;
       for (;;) {
-        const due = jobs
-          .filter((j) => j.at <= target)
-          .sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
+        const due = jobs.filter((j) => j.at <= target).sort((a, b) => a.at - b.at || a.seq - b.seq)[0];
         if (!due) break;
         jobs = jobs.filter((j) => j !== due);
         now = Math.max(now, due.at);
@@ -125,9 +123,7 @@ function fuzzIteration(seed: number): void {
   let opIndex = -1;
 
   const fail = (msg: string): never => {
-    throw new Error(
-      `[seed=${seed} op=${opIndex}] ${msg}\nrecent ops: ${journal.slice(-8).join(" | ")}`
-    );
+    throw new Error(`[seed=${seed} op=${opIndex}] ${msg}\nrecent ops: ${journal.slice(-8).join(" | ")}`);
   };
 
   function onLoad(rec: LoadRecord): void {
@@ -139,7 +135,7 @@ function fuzzIteration(seed: number): void {
         p.path === rec.req.path &&
         p.query === rec.req.query &&
         p.revision === rec.req.revision &&
-        (p.refScope ?? "named") === rec.req.refScope
+        (p.refScope ?? "named") === rec.req.refScope,
     );
     if (!wasPresented) {
       fail(`ARG INTEGRITY violated: loaded ${JSON.stringify(rec.req)} was never presented`);
@@ -181,7 +177,7 @@ function fuzzIteration(seed: number): void {
 
   function doSync(req: GraphFetchRequest): void {
     journal.push(
-      `${opIndex}:sync(${req.path ?? "null"},${JSON.stringify(req.query)},${String(req.revision)},${req.refScope ?? "named"})`
+      `${opIndex}:sync(${req.path ?? "null"},${JSON.stringify(req.query)},${String(req.revision)},${req.refScope ?? "named"})`,
     );
     if (!req.path) {
       scheduler.sync(req); // delegates to reset() internally
@@ -221,7 +217,7 @@ function fuzzIteration(seed: number): void {
     const sinceArm = loads.filter((l) => l.at > latestArmTime!);
     if (sinceArm.length !== 1) {
       fail(
-        `NO-LOSS violated: deadline passed for latest key but ${sinceArm.length} loads settled since its arm (expected exactly 1)`
+        `NO-LOSS violated: deadline passed for latest key but ${sinceArm.length} loads settled since its arm (expected exactly 1)`,
       );
     }
     if (sinceArm[0]!.key !== latestKey) {
@@ -239,7 +235,7 @@ function fuzzIteration(seed: number): void {
     ) {
       fail(
         `NO-LOSS violated: deadline passed for ${JSON.stringify(want)} but the settled load ` +
-          `was ${JSON.stringify(settled)} — the request key does not distinguish them`
+          `was ${JSON.stringify(settled)} — the request key does not distinguish them`,
       );
     }
     if (scheduler.armed) {
@@ -298,6 +294,6 @@ describe("createGraphFetchScheduler fuzz", () => {
       // Tripwire against pathological blowups, not an SLA: this suite shares
       // the machine with Rust builds.
       expect(performance.now() - startedAt).toBeLessThan(wallClockBudget(5000));
-    }
+    },
   );
 });

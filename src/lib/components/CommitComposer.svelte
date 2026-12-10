@@ -25,11 +25,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
   import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
-  import {
-    composeLayeredImpacts,
-    emptyComposedBlast,
-    type ComposedBlastRadius,
-  } from "../codeintel/blastCompose";
+  import { composeLayeredImpacts, emptyComposedBlast, type ComposedBlastRadius } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
   import { loadBlastRadiusPanel } from "./lazyLoaders";
@@ -40,11 +36,7 @@
   import { fileGlance, markerForHonesty } from "../codeintel/previewSummary";
   import { formatPathParts } from "../files/formatPath";
   import { capFanout, omittedLayeredImpact } from "../codeintel/fanout";
-  import {
-    appleIntelligenceStatus,
-    appleReady,
-    type AppleIntelligenceStatus,
-  } from "../ai/appleIntelligence";
+  import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
 
   let stagedFiles = $derived($repoStore.statuses.filter((s) => s.is_staged));
   let dirtyCount = $derived($repoStore.statuses.length);
@@ -81,12 +73,8 @@
 
   let quickCommit = $derived(includeUnstaged && !isAmending);
   let commitCount = $derived(quickCommit ? dirtyCount : stagedFiles.length);
-  let nothingToCommit = $derived(
-    quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
-  );
-  let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
-  );
+  let nothingToCommit = $derived(quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending);
+  let commitDisabled = $derived(!commitMessage.trim() || conflictedCount > 0 || nothingToCommit);
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
@@ -140,10 +128,7 @@
       void getImpactLayeredMany(repo, kept, 800, cancelToken)
         .then((results) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
+          blast = composeLayeredImpacts([...results, ...omitted.map(omittedLayeredImpact)], paths);
           blastLoading = false;
         })
         .catch(() => {
@@ -296,9 +281,9 @@
           ? `Write a message for the staged diff with ${aiTarget}`
           : $aiReadiness.target === "cloud"
             ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
-          : appleReady(apple)
-            ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
-            : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
+            : appleReady(apple)
+              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
+              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
       class="gp-btn"
       data-size="sm"
     >
@@ -314,10 +299,7 @@
 
   {#if stagedFiles.length > 0}
     <!-- A1: what this commit breaks — every PreviewReport honesty field. -->
-    <div
-      class="flex flex-col gap-1 rounded-lg bg-background p-2"
-      data-testid="commit-preview-breaks"
-    >
+    <div class="flex flex-col gap-1 rounded-lg bg-background p-2" data-testid="commit-preview-breaks">
       <div class="flex items-center justify-between gap-2">
         <span class="gp-label">What this commit breaks</span>
         {#if $previewStore.loading}
@@ -378,14 +360,10 @@
              evidence behind it. -->
         {#if $previewSummary.files.length > 0}
           <details class="mt-1">
-            <summary class="cursor-pointer text-micro text-textMuted hover:text-textPrimary">
-              Preview details
-            </summary>
+            <summary class="cursor-pointer text-micro text-textMuted hover:text-textPrimary"> Preview details </summary>
             <ul class="mt-1 flex max-h-40 flex-col gap-1 overflow-y-auto gp-scroll">
               {#each $previewSummary.files as file (file.file_path)}
-                <li
-                  class="rounded bg-surface px-1.5 py-1 font-mono text-micro leading-relaxed text-textMuted"
-                >
+                <li class="rounded bg-surface px-1.5 py-1 font-mono text-micro leading-relaxed text-textMuted">
                   <div class="truncate text-textSecondary" title={file.file_path}>
                     {file.file_path}
                   </div>
@@ -401,9 +379,7 @@
                   <div>
                     bodies not compared={file.bodies_not_compared}
                     · ambiguous callers={file.ambiguous_callers}
-                    · broken={file.broken_shown}/{file.broken_total}{file.broken_truncated
-                      ? " (truncated)"
-                      : ""}
+                    · broken={file.broken_shown}/{file.broken_total}{file.broken_truncated ? " (truncated)" : ""}
                   </div>
                   {#if file.walk_incomplete}
                     {@const walk = tooltipWalkIncomplete([file.walk_incomplete])}
@@ -430,9 +406,10 @@
       props={{
         blast,
         loading: blastLoading,
-        title: stagedFiles.length === 1
-          ? "Blast radius · 1 staged file"
-          : `Blast radius · all ${stagedFiles.length} staged files`,
+        title:
+          stagedFiles.length === 1
+            ? "Blast radius · 1 staged file"
+            : `Blast radius · all ${stagedFiles.length} staged files`,
       }}
     />
   {/if}
@@ -446,9 +423,10 @@
     aria-describedby={keysId}
     placeholder="Commit message (e.g. feat: add auth)…"
     rows="3"
-    class="gp-field-multi w-full resize-none font-mono"
-  ></textarea>
-  <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
+    class="gp-field-multi w-full resize-none font-mono"></textarea>
+  <span id={keysId} class="sr-only">
+    Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.
+  </span>
 
   {#if generation}
     <!-- Provenance for the suggestion: which model wrote it, against how much
@@ -495,7 +473,10 @@
           data-size="sm"
           data-variant="danger"
           title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
-          onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, true); }}
+          onclick={() => {
+            commitError = null;
+            void handleCommit(lastAttemptQuick, true);
+          }}
         >
           Commit anyway
         </button>
@@ -504,7 +485,10 @@
           class="gp-btn"
           data-size="sm"
           data-variant="ghost"
-          onclick={() => { commitError = null; void focusMessage(); }}
+          onclick={() => {
+            commitError = null;
+            void focusMessage();
+          }}
         >
           Dismiss
         </button>
@@ -512,17 +496,20 @@
     </div>
   {:else if commitError?.kind === "identity_missing"}
     <IdentityPrompt
-      onSaved={() => { commitError = null; void handleCommit(); void focusMessage(); }}
-      onDismiss={() => { commitError = null; void focusMessage(); }}
+      onSaved={() => {
+        commitError = null;
+        void handleCommit();
+        void focusMessage();
+      }}
+      onDismiss={() => {
+        commitError = null;
+        void focusMessage();
+      }}
     />
   {:else if commitError}
     <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
-    <div
-      class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'
-        ? 'text-warn'
-        : 'text-textMuted'}"
-    >
+    <div class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked' ? 'text-warn' : 'text-textMuted'}">
       <div class="flex items-start gap-1">
         {#if lastVerdict.checked}
           <ShieldCheck size={11} class="mt-px shrink-0" />
@@ -531,10 +518,7 @@
         {/if}
         <span>{verdictLabel(lastVerdict)}</span>
       </div>
-      <MarkdownBody
-        source={verdictDetail(lastVerdict)}
-        class="text-micro text-textMuted pl-4"
-      />
+      <MarkdownBody source={verdictDetail(lastVerdict)} class="text-micro text-textMuted pl-4" />
     </div>
   {/if}
 
@@ -545,16 +529,9 @@
   <div class="flex flex-col gap-1.5">
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5 min-w-0">
       <span class="shrink-0 whitespace-nowrap">
-        <Checkbox
-          label="Amend"
-          checked={isAmending}
-          onchange={(next) => repoStore.setAmending(next)}
-        />
+        <Checkbox label="Amend" checked={isAmending} onchange={(next) => repoStore.setAmending(next)} />
       </span>
-      <span
-        class="shrink-0 whitespace-nowrap"
-        title="Stage remaining files and commit them together (quick commit)"
-      >
+      <span class="shrink-0 whitespace-nowrap" title="Stage remaining files and commit them together (quick commit)">
         <Checkbox
           label="Include unstaged"
           ariaLabel="Include unstaged files in this commit"

@@ -96,12 +96,15 @@
 
 <div class="space-y-2" data-testid="host-load-leases">
   {#if error}
-    <p class="text-warn">{error.headline}{#if error.detail} {error.detail}{/if}</p>
+    <p class="text-warn">
+      {error.headline}{#if error.detail}
+        {error.detail}{/if}
+    </p>
   {/if}
 
   {#if leases}
     <h4 class="gp-label">Build slots</h4>
-    <p class="{leases.capacity.refuses ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-capacity">
+    <p class={leases.capacity.refuses ? "text-warn" : "text-textMuted"} data-testid="host-load-lease-capacity">
       {capacityLine(leases)}
     </p>
     {#if leases.error}
@@ -144,10 +147,16 @@
       </HealthTable>
     {/if}
 
-    <p class="{leases.misses === null || leases.misses > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-misses">
+    <p
+      class={leases.misses === null || leases.misses > 0 ? "text-warn" : "text-textMuted"}
+      data-testid="host-load-lease-misses"
+    >
       {missesLine(leases)}
     </p>
-    <p class="{leases.unleased_running === null || leases.unleased_running > 0 ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-lease-unleased">
+    <p
+      class={leases.unleased_running === null || leases.unleased_running > 0 ? "text-warn" : "text-textMuted"}
+      data-testid="host-load-lease-unleased"
+    >
       {unleasedLine(leases)}
     </p>
   {/if}
@@ -158,9 +167,9 @@
       <p class="text-warn" data-testid="host-load-idle-error">Sessions couldn't be classified: {idle.error}.</p>
     {:else}
       <p class="text-textMuted" data-testid="host-load-idle-summary">
-        {idle.idle} idle for {Math.round(idle.idle_after_s / 60)} min or more, {idle.unknown} not known either way.
-        A session is idle only when it reported that it is waiting, its processes are nearly still and its terminal
-        is quiet; anything Waylode couldn't read counts as not known.
+        {idle.idle} idle for {Math.round(idle.idle_after_s / 60)} min or more, {idle.unknown} not known either way. A session
+        is idle only when it reported that it is waiting, its processes are nearly still and its terminal is quiet; anything
+        Waylode couldn't read counts as not known.
       </p>
     {/if}
     {#if idle.sessions.length > 0}
@@ -193,9 +202,9 @@
         {/each}
       </HealthTable>
       <p class="text-textMuted">
-        Park is offered once a session has been idle for {Math.round(idle.park_after_s / 60)} min. It closes the
-        terminal after you confirm in a system dialog, and keeps the conversation so Resume can reopen it. Nothing
-        is parked on its own.
+        Park is offered once a session has been idle for {Math.round(idle.park_after_s / 60)} min. It closes the terminal
+        after you confirm in a system dialog, and keeps the conversation so Resume can reopen it. Nothing is parked on its
+        own.
       </p>
     {/if}
     {#if outcome}

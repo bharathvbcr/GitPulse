@@ -5,11 +5,7 @@ import type {
   CommitGraphWriteOutcome,
   CommitGraphWritePlan,
 } from "../storage/types";
-import {
-  createCommitGraphWriteFlow,
-  offersCommitGraphWrite,
-  type CommitGraphWriteStep,
-} from "./commitGraphWrite";
+import { createCommitGraphWriteFlow, offersCommitGraphWrite, type CommitGraphWriteStep } from "./commitGraphWrite";
 
 function report(state: CommitGraphState): CommitGraphReport {
   return { state, layout: "none", layers: 0, commits: null, bloom: null, head_covered: null, note: null };

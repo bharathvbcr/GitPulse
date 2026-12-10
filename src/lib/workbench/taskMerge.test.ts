@@ -8,11 +8,20 @@ describe("when the board offers Merge", () => {
   it("needs two or more cards in one repository, each linked to it alone", () => {
     expect(mergeEligibility([card("r")])).toMatchObject({ ok: false });
     expect(mergeEligibility([card("r"), card("r")])).toEqual({ ok: true, repositoryId: "r" });
-    expect(mergeEligibility([card("r"), card("s")])).toMatchObject({ ok: false, reason: expect.stringContaining("different repositories") });
+    expect(mergeEligibility([card("r"), card("s")])).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("different repositories"),
+    });
     // The merge refuses a shared task — deleting it would delete it everywhere —
     // so the board must not offer one, wherever it sits in the selection.
-    expect(mergeEligibility([card("r", "s"), card("r")])).toMatchObject({ ok: false, reason: expect.stringContaining("several repositories") });
-    expect(mergeEligibility([card("r"), card("r", "s")])).toMatchObject({ ok: false, reason: expect.stringContaining("several repositories") });
+    expect(mergeEligibility([card("r", "s"), card("r")])).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("several repositories"),
+    });
+    expect(mergeEligibility([card("r"), card("r", "s")])).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining("several repositories"),
+    });
     expect(mergeEligibility([card(), card()])).toMatchObject({ ok: false });
   });
 

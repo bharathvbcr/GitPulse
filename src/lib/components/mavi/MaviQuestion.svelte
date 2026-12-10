@@ -50,7 +50,12 @@
     picks[index] = { labels: multi ? current.labels : value.trim() ? [] : current.labels, other: value };
   }
 
-  let answers = $derived(buildAnswers(questions, questions.map((_, i) => picks[i])));
+  let answers = $derived(
+    buildAnswers(
+      questions,
+      questions.map((_, i) => picks[i]),
+    ),
+  );
 
   async function run(action: () => Promise<void>) {
     if (busy) return;
@@ -116,7 +121,9 @@
           />
         </div>
       {:else if given}
-        <p class="mt-1 text-xs text-textSecondary select-text">{given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}</p>
+        <p class="mt-1 text-xs text-textSecondary select-text">
+          {given.find((g) => g.question === q.question)?.answer ?? "No answer recorded"}
+        </p>
       {/if}
     </fieldset>
   {/each}

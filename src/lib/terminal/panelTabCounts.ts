@@ -9,9 +9,7 @@ import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../r
  * surfaces like `TerminalPill` know when a repository's dock has open tabs
  * without live PTYs so an open Browser/File dock is never described as empty.
  */
-export function createPanelTabCounts(
-  defaultOptions: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
-) {
+export function createPanelTabCounts(defaultOptions: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() }) {
   const counts = new Map<string, number>();
   const store = writable<ReadonlyMap<string, number>>(new Map());
   const publish = () => store.set(new Map(counts));

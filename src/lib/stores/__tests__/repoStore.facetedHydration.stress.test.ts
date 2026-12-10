@@ -10,12 +10,7 @@
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
-import {
-  createRepoStore,
-  facetForChange,
-  mergeFacets,
-  type InvokeFn,
-} from "../repoStore";
+import { createRepoStore, facetForChange, mergeFacets, type InvokeFn } from "../repoStore";
 import type { RepoChange } from "../../repos/events";
 import { memoryStorage } from "../../repos/persist";
 
@@ -24,12 +19,9 @@ type CommandCounters = {
   history: { cmd: string; time: number }[];
 };
 
-function makeHarness(config: {
-  failMetadata?: boolean;
-  failStatus?: boolean;
-  failBranches?: boolean;
-  statusDelayMs?: number;
-} = {}) {
+function makeHarness(
+  config: { failMetadata?: boolean; failStatus?: boolean; failBranches?: boolean; statusDelayMs?: number } = {},
+) {
   const counters: CommandCounters = { calls: {}, history: [] };
 
   const invoke: InvokeFn = async (cmd, args) => {
@@ -369,7 +361,9 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(facetForChange({ kinds: [], paths: [], paths_truncated: false })).toBe("all");
       expect(facetForChange({ kinds: ["worktree"], paths: ["a.ts"], paths_truncated: false })).toBe("status");
       expect(facetForChange({ kinds: ["index"], paths: ["b.ts"], paths_truncated: false })).toBe("status");
-      expect(facetForChange({ kinds: ["documents", "ignore"], paths: [".gitignore"], paths_truncated: false })).toBe("status");
+      expect(facetForChange({ kinds: ["documents", "ignore"], paths: [".gitignore"], paths_truncated: false })).toBe(
+        "status",
+      );
       expect(facetForChange({ kinds: ["refs"], paths: ["heads"], paths_truncated: false })).toBe("branches");
       expect(facetForChange({ kinds: ["git_state"], paths: ["MERGE_HEAD"], paths_truncated: false })).toBe("branches");
       expect(facetForChange({ kinds: ["objects"], paths: ["pack"], paths_truncated: false })).toBe("branches");

@@ -66,7 +66,12 @@ export function threadProgress(state: Pick<ThreadState, "items" | "backgroundTas
     });
   }
   for (const task of state.backgroundTasks) {
-    items.push({ id: `bg:${task.id}`, kind: "background", label: backgroundLabel(task.description, task.type), since: task.since });
+    items.push({
+      id: `bg:${task.id}`,
+      kind: "background",
+      label: backgroundLabel(task.description, task.type),
+      since: task.since,
+    });
   }
   if (items.length === 0) return EMPTY;
   items.sort((a, b) => (a.since ?? Number.POSITIVE_INFINITY) - (b.since ?? Number.POSITIVE_INFINITY));

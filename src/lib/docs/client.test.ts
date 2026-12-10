@@ -1,13 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import {
-  docsRefresh,
-  docsStatus,
-  docsSearch,
-  docsBrokenLinks,
-  docsBacklinks,
-  docsGraph,
-  docsRename,
-} from "./client";
+import { docsRefresh, docsStatus, docsSearch, docsBrokenLinks, docsBacklinks, docsGraph, docsRename } from "./client";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({

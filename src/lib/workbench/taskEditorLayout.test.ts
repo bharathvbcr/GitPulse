@@ -19,15 +19,7 @@ function ids(saved: boolean): EditorSectionId[] {
 
 describe("editorSections", () => {
   it("gives a draft notes before title, so dictation lands in the fields below", () => {
-    expect(ids(false)).toEqual([
-      "repositories",
-      "assist",
-      "title",
-      "criteria",
-      "logs",
-      "schedule",
-      "relations",
-    ]);
+    expect(ids(false)).toEqual(["repositories", "assist", "title", "criteria", "logs", "schedule", "relations"]);
     const assist = editorSections(false).find((section) => section.id === "assist");
     const title = editorSections(false).find((section) => section.id === "title");
     expect(assist?.n).toBe(2);
@@ -38,15 +30,7 @@ describe("editorSections", () => {
   });
 
   it("gives a saved task the title before the model, and never calls that section Quick add", () => {
-    expect(ids(true)).toEqual([
-      "repositories",
-      "title",
-      "criteria",
-      "assist",
-      "logs",
-      "schedule",
-      "relations",
-    ]);
+    expect(ids(true)).toEqual(["repositories", "title", "criteria", "assist", "logs", "schedule", "relations"]);
     const sections = editorSections(true);
     const title = sections.find((section) => section.id === "title");
     const assist = sections.find((section) => section.id === "assist");

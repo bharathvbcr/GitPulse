@@ -141,7 +141,10 @@ describe("githubSync & outbox", () => {
     expect(accepted.revision).toBe(3);
 
     native.mockResolvedValueOnce(
-      JSON.stringify({ ok: true, item: { ...proposal, revision: 4, pending_proposal: null, last_dismissed_digest: "deadbeef" } }),
+      JSON.stringify({
+        ok: true,
+        item: { ...proposal, revision: 4, pending_proposal: null, last_dismissed_digest: "deadbeef" },
+      }),
     );
     const dismissed = await dismissGitHubProposal({
       id: "sync-1",

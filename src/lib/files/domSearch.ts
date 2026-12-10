@@ -139,11 +139,7 @@ export function applyDomHighlights(
  * Updates the active match styling across rendered `<mark>` hits and optionally
  * scrolls the active hit into view.
  */
-export function setActiveDomHighlight(
-  marks: readonly HTMLElement[],
-  activeIdx: number,
-  scroll = false,
-): void {
+export function setActiveDomHighlight(marks: readonly HTMLElement[], activeIdx: number, scroll = false): void {
   for (let i = 0; i < marks.length; i += 1) {
     const mark = marks[i];
     if (i === activeIdx) {

@@ -18,13 +18,7 @@ import { hasUnboundedNesting } from "../text/lineSearch";
 
 export type FileQueryKind = "all" | "substring" | "glob" | "regex" | "fuzzy";
 
-export type FileStatusScope =
-  | "all"
-  | "staged"
-  | "unstaged"
-  | "untracked"
-  | "conflict"
-  | "modified";
+export type FileStatusScope = "all" | "staged" | "unstaged" | "untracked" | "conflict" | "modified";
 
 export interface FileQuery {
   kind: FileQueryKind;
@@ -117,7 +111,10 @@ interface UnwrappedPathCandidate {
   column: number | null;
 }
 
-function stripLocationSuffix(input: string, allowBareWord: boolean): {
+function stripLocationSuffix(
+  input: string,
+  allowBareWord: boolean,
+): {
   text: string;
   line: number | null;
   column: number | null;
@@ -175,8 +172,7 @@ function unwrapPathCandidate(trimmed: string): UnwrappedPathCandidate {
   // Handle matching outer quotes around the entire string: `"..."` or `'...'`.
   if (
     text.length >= 2 &&
-    ((text.startsWith('"') && text.endsWith('"')) ||
-      (text.startsWith("'") && text.endsWith("'")))
+    ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'")))
   ) {
     wasQuoted = true;
     text = text.slice(1, -1).trim();
@@ -190,8 +186,7 @@ function unwrapPathCandidate(trimmed: string): UnwrappedPathCandidate {
     if (quotedWithLoc) {
       const inner = (quotedWithLoc[1] ?? quotedWithLoc[2] ?? "").trim();
       const parsedLine = Number.parseInt(quotedWithLoc[3], 10);
-      const parsedCol =
-        quotedWithLoc[4] !== undefined ? Number.parseInt(quotedWithLoc[4], 10) : null;
+      const parsedCol = quotedWithLoc[4] !== undefined ? Number.parseInt(quotedWithLoc[4], 10) : null;
       if (
         inner &&
         Number.isSafeInteger(parsedLine) &&
@@ -229,9 +224,7 @@ function unwrapPathCandidate(trimmed: string): UnwrappedPathCandidate {
 function normalizePathSlashes(path: string): string {
   const replaced = path.replace(/\\/g, "/");
   const isUnc = replaced.startsWith("//") && replaced.length > 2 && replaced[2] !== "/";
-  const collapsed = isUnc
-    ? "//" + replaced.slice(2).replace(/\/{2,}/g, "/")
-    : replaced.replace(/\/{2,}/g, "/");
+  const collapsed = isUnc ? "//" + replaced.slice(2).replace(/\/{2,}/g, "/") : replaced.replace(/\/{2,}/g, "/");
   if (collapsed === "/" || collapsed === "~") return collapsed;
   if (collapsed === "~/") return "~";
   if (/^[A-Za-z]:\/$/.test(collapsed)) return collapsed;
@@ -254,10 +247,7 @@ function isParentRelativePath(path: string): boolean {
   return path === ".." || path.startsWith("../") || path.startsWith("..\\");
 }
 
-function isPosixAbsolutePath(
-  candidate: UnwrappedPathCandidate,
-  originalTrimmed: string,
-): boolean {
+function isPosixAbsolutePath(candidate: UnwrappedPathCandidate, originalTrimmed: string): boolean {
   if (!candidate.text.startsWith("/")) return false;
   if (candidate.wasFileUri) return true;
   if (!candidate.wasQuoted && parseRegexLiteral(originalTrimmed)) return false;
@@ -269,9 +259,7 @@ function isPosixAbsolutePath(
 
 function pathDisplayParts(cleanedPath: string): { displayFolder: string; displayName: string } {
   const trimmed =
-    cleanedPath.length > 1 && !/^[A-Za-z]:\/$/.test(cleanedPath)
-      ? cleanedPath.replace(/\/+$/, "")
-      : cleanedPath;
+    cleanedPath.length > 1 && !/^[A-Za-z]:\/$/.test(cleanedPath) ? cleanedPath.replace(/\/+$/, "") : cleanedPath;
   if (!trimmed || trimmed === "/" || trimmed === "~" || /^[A-Za-z]:\/$/.test(trimmed)) {
     return { displayFolder: trimmed, displayName: trimmed };
   }
@@ -296,8 +284,7 @@ function stripRootPrefix(normalizedPath: string, currentRoot: string | null): st
   if (!normalizedRoot) return null;
 
   // Fold Windows drive letter casing so `c:/repo/a.ts` matches `C:/repo`.
-  const foldDrive = (p: string): string =>
-    /^[A-Za-z]:\//.test(p) ? p[0].toLowerCase() + p.slice(1) : p;
+  const foldDrive = (p: string): string => (/^[A-Za-z]:\//.test(p) ? p[0].toLowerCase() + p.slice(1) : p);
   const cmpPath = foldDrive(normalizedPath);
   const cmpRoot = foldDrive(normalizedRoot);
 
@@ -346,10 +333,7 @@ function hasFilterModifierToken(trimmed: string): boolean {
  * intent, or returns `null` when the input is an ordinary filter query (empty,
  * regex, fuzzy, glob, status/ext filter, or plain filename/substring search).
  */
-export function classifyExplorerPathInput(
-  raw: string,
-  currentRoot: string | null,
-): ExplorerPathIntent | null {
+export function classifyExplorerPathInput(raw: string, currentRoot: string | null): ExplorerPathIntent | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_PATH_CHARS) return null;
 
@@ -369,14 +353,10 @@ export function classifyExplorerPathInput(
   if (isExternalStyle) {
     const cleaned = normalizePathSlashes(candidate.text);
     const relativeInsideRoot =
-      !isHomePath(candidate.text) && !isParentRelativePath(cleaned)
-        ? stripRootPrefix(cleaned, currentRoot)
-        : null;
+      !isHomePath(candidate.text) && !isParentRelativePath(cleaned) ? stripRootPrefix(cleaned, currentRoot) : null;
 
     if (relativeInsideRoot !== null) {
-      const display = relativeInsideRoot
-        ? pathDisplayParts(relativeInsideRoot)
-        : pathDisplayParts(cleaned);
+      const display = relativeInsideRoot ? pathDisplayParts(relativeInsideRoot) : pathDisplayParts(cleaned);
       return {
         kind: "in-root",
         rawPath: cleaned,
@@ -427,7 +407,9 @@ export function classifyExplorerPathInput(
   if (!relativePath) {
     // Bare `./` refers to the current root.
     if (candidate.text === "." || candidate.text === "./" || candidate.text === ".\\") {
-      const display = currentRoot ? pathDisplayParts(normalizePathSlashes(currentRoot)) : { displayFolder: "", displayName: "" };
+      const display = currentRoot
+        ? pathDisplayParts(normalizePathSlashes(currentRoot))
+        : { displayFolder: "", displayName: "" };
       return {
         kind: "in-root",
         rawPath: "",
@@ -478,11 +460,7 @@ export function emptyFileQuery(): FileQuery {
   };
 }
 
-function queryFromPathIntent(
-  intent: ExplorerPathIntent,
-  status: FileStatusScope,
-  ext: string | null,
-): FileQuery {
+function queryFromPathIntent(intent: ExplorerPathIntent, status: FileStatusScope, ext: string | null): FileQuery {
   if (intent.kind === "in-root") {
     const rel = intent.relativePath ?? "";
     if (!rel) {
@@ -712,10 +690,7 @@ export function filterPathsByFileQuery(
  * it, so the one search surface that scans the most strings was the one left
  * unguarded.
  */
-function compileRegex(
-  body: string,
-  flags: string,
-): { regex: RegExp | null; error: string | null } {
+function compileRegex(body: string, flags: string): { regex: RegExp | null; error: string | null } {
   if (!body) return { regex: null, error: "Empty regular expression" };
   if (hasUnboundedNesting(body)) {
     return {

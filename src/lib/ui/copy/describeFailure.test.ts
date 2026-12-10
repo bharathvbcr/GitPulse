@@ -119,7 +119,9 @@ describe("describeFailure detail", () => {
   });
 
   it("strips ANSI colour codes and control characters", () => {
-    expect(describeFailure(fetchBranches, "\u001b[31merror\u001b[0m: bad\u0000ref\u0007").detail).toBe("error: bad ref");
+    expect(describeFailure(fetchBranches, "\u001b[31merror\u001b[0m: bad\u0000ref\u0007").detail).toBe(
+      "error: bad ref",
+    );
   });
 
   it("caps a very long backend error at the default and ends it with an ellipsis", () => {
@@ -176,7 +178,11 @@ describe("the error template itself is clean copy", () => {
 describe("confirmDestructive", () => {
   it("builds the title, body and danger button from the template", () => {
     expect(
-      confirmDestructive({ verb: "Delete", object: "branch feature/x", consequence: "This removes the branch and its 3 unmerged commits" }),
+      confirmDestructive({
+        verb: "Delete",
+        object: "branch feature/x",
+        consequence: "This removes the branch and its 3 unmerged commits",
+      }),
     ).toEqual({
       title: "Delete branch feature/x?",
       body: "This removes the branch and its 3 unmerged commits.",
@@ -281,7 +287,9 @@ describe("failureLine", () => {
     );
   });
   it("keeps a reason's own closing punctuation and flattens its lines", () => {
-    expect(failureLine("Couldn't push", "rejected:\n  non-fast-forward?")).toBe("Couldn't push. Rejected: non-fast-forward?");
+    expect(failureLine("Couldn't push", "rejected:\n  non-fast-forward?")).toBe(
+      "Couldn't push. Rejected: non-fast-forward?",
+    );
   });
   it("says the action did not finish when no reason came back", () => {
     for (const reason of [undefined, null, "", "  \n "]) {
@@ -295,7 +303,9 @@ describe("describeError and runtime faults", () => {
 
   function recorded(): readonly string[] {
     let entries: readonly { message: string }[] = [];
-    diagnostics.subscribe((next) => { entries = next; })();
+    diagnostics.subscribe((next) => {
+      entries = next;
+    })();
     return entries.map((entry) => entry.message);
   }
 
@@ -303,7 +313,12 @@ describe("describeError and runtime faults", () => {
   afterEach(() => diagnostics.clear());
 
   it("never returns a JavaScript runtime fault verbatim, and records it in Diagnostics", () => {
-    for (const fault of [new TypeError(RAW), new ReferenceError("x is not defined"), new RangeError("Invalid array length"), new SyntaxError("Unexpected token")]) {
+    for (const fault of [
+      new TypeError(RAW),
+      new ReferenceError("x is not defined"),
+      new RangeError("Invalid array length"),
+      new SyntaxError("Unexpected token"),
+    ]) {
       diagnostics.clear();
       const text = describeError(fault, "test-source");
       expect(text).toBe(INTERNAL_ERROR_COPY);

@@ -92,8 +92,6 @@ export async function runBootSequence(
 
   // Registered last but reached even when every earlier step threw.
   await guarded("repo-changed-listen", async () => {
-    deps.track(
-      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
-    );
+    deps.track(await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)));
   });
 }

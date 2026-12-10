@@ -67,7 +67,6 @@
     </div>
   {/if}
   <ViewSectionPanel {view} {section}>
-
     {#if section === "coverage"}
       <LazyView load={loadCoverage} name="Coverage" />
     {:else if section === "health"}

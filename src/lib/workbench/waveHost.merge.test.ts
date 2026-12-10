@@ -38,7 +38,11 @@ describe("the wave's merge", () => {
     // The member's own task id is not what the verification is filed under; the run's is.
     const landed = await wave.merge({ taskId: "member-task", runId: "run-1", cwd: "/wt/a", head: "h1" });
     expect(mocks.getTaskRun).toHaveBeenCalledWith("run-1");
-    expect(mocks.mergeVerifiedAttempt).toHaveBeenCalledWith({ id: "run-1", cwd: "/wt/a", state: "exited", expires_at: 0 }, "h1", "task-from-run");
+    expect(mocks.mergeVerifiedAttempt).toHaveBeenCalledWith(
+      { id: "run-1", cwd: "/wt/a", state: "exited", expires_at: 0 },
+      "h1",
+      "task-from-run",
+    );
     expect(landed).toEqual({ message: "merged", beforeOid: "b0", afterOid: "b1" });
   });
 
@@ -54,7 +58,9 @@ describe("the wave's merge", () => {
     mocks.mergeVerifiedAttempt.mockClear();
     mocks.getTaskRun.mockRejectedValue(new Error("run not found"));
     const wave = await deps();
-    await expect(wave.merge({ taskId: "t", runId: "run-3", cwd: "/wt/c", head: "h3" })).rejects.toThrow("run not found");
+    await expect(wave.merge({ taskId: "t", runId: "run-3", cwd: "/wt/c", head: "h3" })).rejects.toThrow(
+      "run not found",
+    );
     expect(mocks.mergeVerifiedAttempt).not.toHaveBeenCalled();
   });
 

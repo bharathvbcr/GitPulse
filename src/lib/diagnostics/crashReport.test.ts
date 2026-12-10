@@ -172,20 +172,35 @@ describe("the report", () => {
 
   it("fences content that itself contains backticks with a longer fence", () => {
     const tick = "`";
-    const text = buildReport(view({ marker: marker({ message: tick.repeat(3) + " closes a fence " + tick.repeat(3) }) }), { includeLogs: false });
+    const text = buildReport(
+      view({ marker: marker({ message: tick.repeat(3) + " closes a fence " + tick.repeat(3) }) }),
+      { includeLogs: false },
+    );
     expect(text).toContain("\n" + tick.repeat(4) + "\n");
   });
 
   it("an unclean exit carries no backtrace section", () => {
-    const text = buildReport(view({ marker: marker({ kind: "unclean_exit", message: "ended without the normal quit path", location: "", backtrace: [] }) }), {
-      includeLogs: false,
-    });
+    const text = buildReport(
+      view({
+        marker: marker({
+          kind: "unclean_exit",
+          message: "ended without the normal quit path",
+          location: "",
+          backtrace: [],
+        }),
+      }),
+      {
+        includeLogs: false,
+      },
+    );
     expect(text).not.toContain("Backtrace");
     expect(text).toContain("Session started");
   });
 
   it("is bounded for a huge payload and never splits a character", () => {
-    const huge = view({ marker: marker({ message: "日".repeat(200_000), backtrace: Array.from({ length: 5000 }, () => "é".repeat(500)) }) });
+    const huge = view({
+      marker: marker({ message: "日".repeat(200_000), backtrace: Array.from({ length: 5000 }, () => "é".repeat(500)) }),
+    });
     const text = buildReport(huge, { includeLogs: true });
     expect(utf8Length(text)).toBeLessThanOrEqual(MAX_BODY_BYTES);
     expect(() => encodeURIComponent(text)).not.toThrow();
@@ -197,12 +212,17 @@ describe("the report", () => {
     expect(section).toContain("line 999");
     expect(section).not.toContain("line 700 ");
     expect(utf8Length(section)).toBeLessThan(MAX_REPORT_LOG_BYTES + 400);
-    expect(logsSection(view({ log_tail: [], log_note: "No log lines from that session were found." }))).toContain("(none)");
+    expect(logsSection(view({ log_tail: [], log_note: "No log lines from that session were found." }))).toContain(
+      "(none)",
+    );
   });
 
   it("scrubs a Windows home folder in either separator", () => {
     const text = buildReport(
-      view({ home_dir: "C:\\Users\\ann", marker: marker({ backtrace: ["at C:\\Users\\ann\\src\\a.rs", "at C:/Users/ann/src/b.rs"] }) }),
+      view({
+        home_dir: "C:\\Users\\ann",
+        marker: marker({ backtrace: ["at C:\\Users\\ann\\src\\a.rs", "at C:/Users/ann/src/b.rs"] }),
+      }),
       { includeLogs: false },
     );
     expect(text).not.toMatch(/Users[\\/]ann/);
@@ -233,7 +253,14 @@ describe("the prefilled issue link", () => {
     expect(truncated).toBe(false);
     expect(url.startsWith(`${REPOSITORY_URL}/issues/new?template=bug_report.yml&title=`)).toBe(true);
     const params = new URL(url).searchParams;
-    expect([...params.keys()]).toEqual(["template", "title", "what-happened", "reproduction", "version", "diagnostics"]);
+    expect([...params.keys()]).toEqual([
+      "template",
+      "title",
+      "what-happened",
+      "reproduction",
+      "version",
+      "diagnostics",
+    ]);
     expect(params.get("version")).toBe("0.2.0-beta.1");
     const diagnostics = params.get("diagnostics") ?? "";
     expect(diagnostics.startsWith(FOOTER)).toBe(true);

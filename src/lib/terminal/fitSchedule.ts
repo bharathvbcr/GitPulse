@@ -297,7 +297,13 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
           return;
         }
         scheduler.hold("observer", FIT_BURST_QUIET_MS);
-      } else if (observedDefer > 0 && !held && !dragging && timer === null && (!viewport || viewport() !== fittedViewport)) {
+      } else if (
+        observedDefer > 0 &&
+        !held &&
+        !dragging &&
+        timer === null &&
+        (!viewport || viewport() !== fittedViewport)
+      ) {
         // Leave room for a window event that follows this report; its `hold` drops the wait.
         pendingCause = "observer";
         const wait = Math.max(observedDefer, lastRun + minInterval - at);

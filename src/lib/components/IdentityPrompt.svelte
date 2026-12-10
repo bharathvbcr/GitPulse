@@ -48,19 +48,23 @@
     const shownWith = document.activeElement;
     // Prefill whatever half is already known, so a missing email does not
     // also make the user retype a name git already has.
-    void repoStore.gitIdentity().then((identity) => {
-      if (!identity) return;
-      if (!name && identity.name) name = identity.name;
-      if (!email && identity.email) email = identity.email;
-    }).catch(() => {}).then(async () => {
-      // The prompt appears under a Commit button that keeps focus, so a
-      // keyboard user would get no signal at all. Wait for the prefill so the
-      // cursor lands on what is actually missing — unless they have already
-      // moved on themselves, into this form or anywhere else.
-      await tick();
-      if (!focusUnmoved(shownWith, document.activeElement)) return;
-      (firstEmptyField(name, email) === "name" ? nameEl : emailEl)?.focus({ preventScroll: true });
-    });
+    void repoStore
+      .gitIdentity()
+      .then((identity) => {
+        if (!identity) return;
+        if (!name && identity.name) name = identity.name;
+        if (!email && identity.email) email = identity.email;
+      })
+      .catch(() => {})
+      .then(async () => {
+        // The prompt appears under a Commit button that keeps focus, so a
+        // keyboard user would get no signal at all. Wait for the prefill so the
+        // cursor lands on what is actually missing — unless they have already
+        // moved on themselves, into this form or anywhere else.
+        await tick();
+        if (!focusUnmoved(shownWith, document.activeElement)) return;
+        (firstEmptyField(name, email) === "name" ? nameEl : emailEl)?.focus({ preventScroll: true });
+      });
   });
 
   async function save() {
@@ -74,24 +78,55 @@
   }
 </script>
 
-<form class="rounded-lg border border-edge bg-background p-2.5 space-y-2 text-meta" onsubmit={(event) => { event.preventDefault(); void save(); }}>
-  <p class="flex items-center gap-1.5 font-medium text-textPrimary"><UserRound size={12} /> Who should commits be recorded as?</p>
+<form
+  class="rounded-lg border border-edge bg-background p-2.5 space-y-2 text-meta"
+  onsubmit={(event) => {
+    event.preventDefault();
+    void save();
+  }}
+>
+  <p class="flex items-center gap-1.5 font-medium text-textPrimary">
+    <UserRound size={12} /> Who should commits be recorded as?
+  </p>
   <p class="text-micro text-textMuted">Git needs a name and an email for every commit. Nothing was committed yet.</p>
-  <label class="block"><span class="sr-only">Name</span>
-    <input class="gp-field w-full" placeholder="Your name" autocomplete="name" bind:this={nameEl} bind:value={name} disabled={saving} />
+  <label class="block">
+    <span class="sr-only">Name</span>
+    <input
+      class="gp-field w-full"
+      placeholder="Your name"
+      autocomplete="name"
+      bind:this={nameEl}
+      bind:value={name}
+      disabled={saving}
+    />
   </label>
-  <label class="block"><span class="sr-only">Email</span>
-    <input class="gp-field w-full" type="email" placeholder="you@example.org" autocomplete="email" bind:this={emailEl} bind:value={email} disabled={saving} />
+  <label class="block">
+    <span class="sr-only">Email</span>
+    <input
+      class="gp-field w-full"
+      type="email"
+      placeholder="you@example.org"
+      autocomplete="email"
+      bind:this={emailEl}
+      bind:value={email}
+      disabled={saving}
+    />
   </label>
   <fieldset class="flex flex-wrap gap-x-3 gap-y-1" disabled={saving}>
     <legend class="sr-only">Where to save it</legend>
-    <label class="inline-flex items-center gap-1.5"><input type="radio" name="identity-scope" value="global" bind:group={scope} />Every repository (global)</label>
-    <label class="inline-flex items-center gap-1.5"><input type="radio" name="identity-scope" value="repo" bind:group={scope} />This repository only</label>
+    <label class="inline-flex items-center gap-1.5">
+      <input type="radio" name="identity-scope" value="global" bind:group={scope} />Every repository (global)
+    </label>
+    <label class="inline-flex items-center gap-1.5">
+      <input type="radio" name="identity-scope" value="repo" bind:group={scope} />This repository only
+    </label>
   </fieldset>
   {#if error}<p role="alert" class="text-danger whitespace-pre-wrap">{error}</p>
   {:else if problem && (name || email)}<p class="text-micro text-warn">{problem}</p>{/if}
   <div class="flex justify-end gap-2">
     <button type="button" class="gp-btn" disabled={saving} onclick={onDismiss}>Not now</button>
-    <button type="submit" class="gp-btn-primary" disabled={saving || !!problem}>{saving ? "Saving…" : "Save and commit"}</button>
+    <button type="submit" class="gp-btn-primary" disabled={saving || !!problem}>
+      {saving ? "Saving…" : "Save and commit"}
+    </button>
   </div>
 </form>

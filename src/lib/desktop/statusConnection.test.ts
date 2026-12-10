@@ -8,8 +8,7 @@ describe("status window connection", () => {
     const stop = vi.fn();
     const snapshot = statusFixture("changes");
     const read = vi.fn().mockResolvedValue(snapshot);
-    const subscribe = vi.fn().mockRejectedValueOnce(new Error("bridge starting"))
-      .mockResolvedValue(stop);
+    const subscribe = vi.fn().mockRejectedValueOnce(new Error("bridge starting")).mockResolvedValue(stop);
     const apply = vi.fn();
     const failed = vi.fn();
     const connection = createStatusConnection({ read, subscribe, apply, failed });
@@ -29,8 +28,17 @@ describe("status window connection", () => {
     let reject: ((error: Error) => void) | undefined;
     const conflicts = statusFixture("conflicts");
     const clean = statusFixture("clean");
-    const read = vi.fn(() => new Promise<MenuState>((yes, no) => { resolve = yes; reject = no; }));
-    const subscribe = vi.fn(async (callback: (snapshot: MenuState) => void) => { receive = callback; return vi.fn(); });
+    const read = vi.fn(
+      () =>
+        new Promise<MenuState>((yes, no) => {
+          resolve = yes;
+          reject = no;
+        }),
+    );
+    const subscribe = vi.fn(async (callback: (snapshot: MenuState) => void) => {
+      receive = callback;
+      return vi.fn();
+    });
     const apply = vi.fn();
     const failed = vi.fn();
     const connection = createStatusConnection({ read, subscribe, apply, failed });
@@ -52,8 +60,13 @@ describe("status window connection", () => {
     const read = vi.fn();
     const apply = vi.fn();
     const connection = createStatusConnection({
-      read, apply, failed: vi.fn(),
-      subscribe: () => new Promise((resolve) => { attach = resolve; }),
+      read,
+      apply,
+      failed: vi.fn(),
+      subscribe: () =>
+        new Promise((resolve) => {
+          attach = resolve;
+        }),
     });
     const connecting = connection.connect();
     connection.dispose();

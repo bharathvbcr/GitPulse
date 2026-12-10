@@ -3,7 +3,13 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { SMOOTH_SCROLL_MS, attachScrollGuard, isScrolledBack, scrollFeelOptions, shouldLeaveBottom } from "./scrollFeel";
+import {
+  SMOOTH_SCROLL_MS,
+  attachScrollGuard,
+  isScrolledBack,
+  scrollFeelOptions,
+  shouldLeaveBottom,
+} from "./scrollFeel";
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require("@xterm/xterm") as {
@@ -69,7 +75,9 @@ describe("a scrolled-back view while output streams (real xterm buffer)", () => 
 });
 
 describe("the wheel guard", () => {
-  const terminal = (over: Partial<{ viewportY: number; baseY: number; type: "normal" | "alternate"; mouse: string }> = {}) => ({
+  const terminal = (
+    over: Partial<{ viewportY: number; baseY: number; type: "normal" | "alternate"; mouse: string }> = {},
+  ) => ({
     buffer: { active: { viewportY: over.viewportY ?? 100, baseY: over.baseY ?? 100, type: over.type ?? "normal" } },
     modes: { mouseTrackingMode: over.mouse ?? "none" },
   });
@@ -89,7 +97,8 @@ describe("the wheel guard", () => {
   it("scrolls one row up on the first upward wheel event, in the capture phase, and detaches", () => {
     const listeners: Array<{ type: string; fn: (event: WheelEvent) => void; options: AddEventListenerOptions }> = [];
     const element = {
-      addEventListener: (type: string, fn: (event: WheelEvent) => void, options: AddEventListenerOptions) => listeners.push({ type, fn, options }),
+      addEventListener: (type: string, fn: (event: WheelEvent) => void, options: AddEventListenerOptions) =>
+        listeners.push({ type, fn, options }),
       removeEventListener: (type: string, fn: (event: WheelEvent) => void) => {
         const at = listeners.findIndex((entry) => entry.type === type && entry.fn === fn);
         if (at >= 0) listeners.splice(at, 1);
@@ -97,7 +106,12 @@ describe("the wheel guard", () => {
     } as unknown as HTMLElement;
     const moved: Array<[number, number | undefined]> = [];
     const options = { smoothScrollDuration: 150 as number | undefined };
-    const detach = attachScrollGuard({ ...terminal(), element, options, scrollLines: (amount) => moved.push([amount, options.smoothScrollDuration]) });
+    const detach = attachScrollGuard({
+      ...terminal(),
+      element,
+      options,
+      scrollLines: (amount) => moved.push([amount, options.smoothScrollDuration]),
+    });
     expect(listeners).toHaveLength(1);
     expect(listeners[0].options).toMatchObject({ capture: true, passive: true });
     listeners[0].fn({ deltaY: -100 } as WheelEvent);
@@ -110,7 +124,13 @@ describe("the wheel guard", () => {
   });
 
   it("does nothing for a terminal that is not open", () => {
-    const detach = attachScrollGuard({ ...terminal(), options: {}, scrollLines: () => { throw new Error("must not scroll"); } });
+    const detach = attachScrollGuard({
+      ...terminal(),
+      options: {},
+      scrollLines: () => {
+        throw new Error("must not scroll");
+      },
+    });
     expect(() => detach()).not.toThrow();
   });
 });

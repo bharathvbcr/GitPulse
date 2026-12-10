@@ -194,10 +194,7 @@ describe("metric freshness", () => {
   it("measures once for many subscribers and shares the result", async () => {
     const c = fakeClock();
     const source = counting([42]);
-    const metric = createMetric(
-      { name: "loc", measure: source.measure, debounceMs: 100, minIntervalMs: 500 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 100, minIntervalMs: 500 }, c.clock);
 
     const a: MetricSnapshot<number>[] = [];
     const b: MetricSnapshot<number>[] = [];
@@ -215,10 +212,7 @@ describe("metric freshness", () => {
   it("a concurrent refresh joins the in-flight measurement instead of starting a second", async () => {
     const c = fakeClock();
     const d = deferredMeasure<number>();
-    const metric = createMetric(
-      { name: "storage", measure: d.measure, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "storage", measure: d.measure, debounceMs: 0, minIntervalMs: 0 }, c.clock);
 
     const first = metric.refresh(REPO);
     const second = metric.refresh(REPO);
@@ -285,10 +279,7 @@ describe("metric freshness", () => {
   it("marks a snapshot stale the instant the repository changes, before any refresh runs", async () => {
     const c = fakeClock();
     const source = counting([1, 2]);
-    const metric = createMetric(
-      { name: "loc", measure: source.measure, debounceMs: 300, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 300, minIntervalMs: 0 }, c.clock);
     metric.subscribe(REPO, () => {});
     await Promise.resolve();
     await Promise.resolve();
@@ -342,8 +333,14 @@ describe("metric freshness", () => {
     const storage = counting();
     const registry = createMetricRegistry();
     const c = fakeClock();
-    const locMetric = createMetric({ name: "loc", measure: loc.measure, debounceMs: 0, minIntervalMs: 0, dependsOn: dependsOnWorktreeContent }, c.clock);
-    const storageMetric = createMetric({ name: "storage", measure: storage.measure, debounceMs: 0, minIntervalMs: 0, dependsOn: dependsOnStorage }, c.clock);
+    const locMetric = createMetric(
+      { name: "loc", measure: loc.measure, debounceMs: 0, minIntervalMs: 0, dependsOn: dependsOnWorktreeContent },
+      c.clock,
+    );
+    const storageMetric = createMetric(
+      { name: "storage", measure: storage.measure, debounceMs: 0, minIntervalMs: 0, dependsOn: dependsOnStorage },
+      c.clock,
+    );
     registry.register(locMetric as never);
     registry.register(storageMetric as never);
     locMetric.subscribe(REPO, () => {});
@@ -360,10 +357,7 @@ describe("metric freshness", () => {
   it("coalesces a storm of change events into one refresh", async () => {
     const c = fakeClock();
     const source = counting();
-    const metric = createMetric(
-      { name: "loc", measure: source.measure, debounceMs: 200, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 200, minIntervalMs: 0 }, c.clock);
     metric.subscribe(REPO, () => {});
     await Promise.resolve();
     await Promise.resolve();
@@ -470,10 +464,7 @@ describe("metric freshness", () => {
 
   it("a listener that throws does not stop the other listeners updating", async () => {
     const c = fakeClock();
-    const metric = createMetric(
-      { name: "loc", measure: async () => 5, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: async () => 5, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     const seen: number[] = [];
     metric.subscribe(REPO, () => {
       throw new Error("render blew up");
@@ -487,10 +478,7 @@ describe("metric freshness", () => {
 
   it("unsubscribing stops delivery and does not disturb other subscribers", async () => {
     const c = fakeClock();
-    const metric = createMetric(
-      { name: "loc", measure: async () => 3, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: async () => 3, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     const gone: unknown[] = [];
     const kept: unknown[] = [];
     const off = metric.subscribe(REPO, (s) => gone.push(s));
@@ -509,10 +497,7 @@ describe("metric freshness", () => {
   it("invalidating an untracked repository does not create state from watcher noise", () => {
     const c = fakeClock();
     const source = counting();
-    const metric = createMetric(
-      { name: "loc", measure: source.measure, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     for (let i = 0; i < 1_000; i += 1) metric.invalidate(`/repos/noise-${i}`);
     expect(metric.trackedRepos).toHaveLength(0);
     expect(source.calls).toHaveLength(0);
@@ -575,10 +560,7 @@ describe("metric freshness", () => {
   it("forget drops a repository and discards its in-flight measurement", async () => {
     const c = fakeClock();
     const d = deferredMeasure<number>();
-    const metric = createMetric(
-      { name: "loc", measure: d.measure, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: d.measure, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     const run = metric.refresh(REPO);
     metric.forget(REPO);
     await d.settle(5);
@@ -590,10 +572,7 @@ describe("metric freshness", () => {
   it("dispose cancels pending timers and ignores late results", async () => {
     const c = fakeClock();
     const d = deferredMeasure<number>();
-    const metric = createMetric(
-      { name: "loc", measure: d.measure, debounceMs: 100, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: d.measure, debounceMs: 100, minIntervalMs: 0 }, c.clock);
     const run = metric.refresh(REPO);
     metric.dispose();
     await d.settle(5);
@@ -627,10 +606,7 @@ describe("metric freshness", () => {
   it("keeps repositories independent: churn in one does not starve another", async () => {
     const c = fakeClock();
     const source = counting();
-    const metric = createMetric(
-      { name: "loc", measure: source.measure, debounceMs: 50, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 50, minIntervalMs: 0 }, c.clock);
     const busy = "/repos/busy";
     const quiet = "/repos/quiet";
     metric.subscribe(busy, () => {});
@@ -656,10 +632,7 @@ describe("metric registry", () => {
     const c = fakeClock();
     const loc = counting();
     const storage = counting();
-    const locMetric = createMetric(
-      { name: "loc", measure: loc.measure, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const locMetric = createMetric({ name: "loc", measure: loc.measure, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     const storageMetric = createMetric(
       { name: "storage", measure: storage.measure, debounceMs: 0, minIntervalMs: 0 },
       c.clock,
@@ -687,10 +660,7 @@ describe("metric registry", () => {
 
   it("forget clears a closed repository from every metric", async () => {
     const c = fakeClock();
-    const metric = createMetric(
-      { name: "loc", measure: async () => 1, debounceMs: 0, minIntervalMs: 0 },
-      c.clock,
-    );
+    const metric = createMetric({ name: "loc", measure: async () => 1, debounceMs: 0, minIntervalMs: 0 }, c.clock);
     const registry = createMetricRegistry();
     registry.register(metric as never);
     await metric.refresh(REPO, { force: true });
@@ -702,21 +672,13 @@ describe("metric registry", () => {
 
 describe("staleness rendering", () => {
   it("says nothing at all when the value is genuinely current", () => {
-    expect(
-      describeStaleness(
-        { state: "ready", value: 1, measuredAt: 10, stale: null, error: null },
-        20,
-      ),
-    ).toBeNull();
+    expect(describeStaleness({ state: "ready", value: 1, measuredAt: 10, stale: null, error: null }, 20)).toBeNull();
   });
 
   it("covers every stale reason", () => {
     const reasons = ["never-measured", "repository-changed", "refresh-failed", "partial"] as const;
     for (const stale of reasons) {
-      const text = describeStaleness(
-        { state: "ready", value: 1, measuredAt: 0, stale, error: null },
-        60_000,
-      );
+      const text = describeStaleness({ state: "ready", value: 1, measuredAt: 0, stale, error: null }, 60_000);
       expect(text, stale).toBeTruthy();
     }
   });
@@ -782,103 +744,105 @@ describe("freshness soak", () => {
   }
 
   it.each([0x5eed, 1, 7, 42, 0xdeadbeef, 0xc0ffee, 0x12345678, 0xffffffff])(
-    "holds its invariants under 2000 random operations across many repos (seed %i)", async (seed) => {
-    const c = fakeClock();
-    const rand = seededRandom(seed);
-    const repos = Array.from({ length: 12 }, (_, i) => `/repos/r${i}`);
-    let calls = 0;
-    let failNext = false;
+    "holds its invariants under 2000 random operations across many repos (seed %i)",
+    async (seed) => {
+      const c = fakeClock();
+      const rand = seededRandom(seed);
+      const repos = Array.from({ length: 12 }, (_, i) => `/repos/r${i}`);
+      let calls = 0;
+      let failNext = false;
 
-    const metric = createMetric<number>(
-      {
-        name: "soak",
-        measure: async () => {
-          calls += 1;
-          if (failNext) throw new Error("induced failure");
-          return calls;
+      const metric = createMetric<number>(
+        {
+          name: "soak",
+          measure: async () => {
+            calls += 1;
+            if (failNext) throw new Error("induced failure");
+            return calls;
+          },
+          debounceMs: 50,
+          minIntervalMs: 200,
+          maxRepos: 4,
+          isPartial: (v) => v % 7 === 0,
         },
-        debounceMs: 50,
-        minIntervalMs: 200,
-        maxRepos: 4,
-        isPartial: (v) => v % 7 === 0,
-      },
-      c.clock,
-    );
+        c.clock,
+      );
 
-    const unsubscribes = new Map<string, () => void>();
-    const seen = new Map<string, number>();
+      const unsubscribes = new Map<string, () => void>();
+      const seen = new Map<string, number>();
 
-    for (let step = 0; step < 2_000; step += 1) {
-      const repo = repos[Math.floor(rand() * repos.length)];
-      const op = Math.floor(rand() * 7);
-      failNext = rand() < 0.15;
-      switch (op) {
-        case 0:
-          if (!unsubscribes.has(repo)) {
-            unsubscribes.set(
-              repo,
-              metric.subscribe(repo, (snap) => {
-                // A subscriber must never be handed an incoherent snapshot.
-                if (snap.value === null) {
-                  expect(snap.stale, "a valueless snapshot is never fresh").not.toBeNull();
-                } else {
-                  expect(snap.measuredAt, "a value always has a measurement time").not.toBeNull();
-                }
-                if (snap.state === "failed") {
-                  expect(snap.error, "a failure always carries a message").toBeTruthy();
-                }
-                seen.set(repo, (seen.get(repo) ?? 0) + 1);
-              }),
-            );
-          }
-          break;
-        case 1:
-          unsubscribes.get(repo)?.();
-          unsubscribes.delete(repo);
-          break;
-        case 2:
-          metric.invalidate(repo);
-          break;
-        case 3:
-          await metric.refresh(repo);
-          break;
-        case 4:
-          await metric.refresh(repo, { force: true });
-          break;
-        case 5:
-          metric.forget(repo);
-          unsubscribes.get(repo)?.();
-          unsubscribes.delete(repo);
-          break;
-        default:
-          c.advance(Math.floor(rand() * 400));
-          break;
+      for (let step = 0; step < 2_000; step += 1) {
+        const repo = repos[Math.floor(rand() * repos.length)];
+        const op = Math.floor(rand() * 7);
+        failNext = rand() < 0.15;
+        switch (op) {
+          case 0:
+            if (!unsubscribes.has(repo)) {
+              unsubscribes.set(
+                repo,
+                metric.subscribe(repo, (snap) => {
+                  // A subscriber must never be handed an incoherent snapshot.
+                  if (snap.value === null) {
+                    expect(snap.stale, "a valueless snapshot is never fresh").not.toBeNull();
+                  } else {
+                    expect(snap.measuredAt, "a value always has a measurement time").not.toBeNull();
+                  }
+                  if (snap.state === "failed") {
+                    expect(snap.error, "a failure always carries a message").toBeTruthy();
+                  }
+                  seen.set(repo, (seen.get(repo) ?? 0) + 1);
+                }),
+              );
+            }
+            break;
+          case 1:
+            unsubscribes.get(repo)?.();
+            unsubscribes.delete(repo);
+            break;
+          case 2:
+            metric.invalidate(repo);
+            break;
+          case 3:
+            await metric.refresh(repo);
+            break;
+          case 4:
+            await metric.refresh(repo, { force: true });
+            break;
+          case 5:
+            metric.forget(repo);
+            unsubscribes.get(repo)?.();
+            unsubscribes.delete(repo);
+            break;
+          default:
+            c.advance(Math.floor(rand() * 400));
+            break;
+        }
+
+        // The LRU bound holds continuously, but never at the cost of dropping a
+        // repository a subscriber is still watching.
+        const tracked = metric.trackedRepos;
+        expect(new Set(tracked).size, "no duplicate cells").toBe(tracked.length);
+        for (const watched of unsubscribes.keys()) {
+          expect(tracked, `evicted a watched repo at step ${step}`).toContain(watched);
+        }
       }
 
-      // The LRU bound holds continuously, but never at the cost of dropping a
-      // repository a subscriber is still watching.
-      const tracked = metric.trackedRepos;
-      expect(new Set(tracked).size, "no duplicate cells").toBe(tracked.length);
-      for (const watched of unsubscribes.keys()) {
-        expect(tracked, `evicted a watched repo at step ${step}`).toContain(watched);
+      // Drain and assert the machine is still coherent rather than wedged.
+      failNext = false;
+      c.advance(10_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      for (const repo of repos) {
+        const snap = metric.snapshot(repo);
+        expect(["idle", "loading", "ready", "failed"]).toContain(snap.state);
+        if (snap.value !== null) expect(snap.measuredAt).not.toBeNull();
       }
-    }
 
-    // Drain and assert the machine is still coherent rather than wedged.
-    failNext = false;
-    c.advance(10_000);
-    await Promise.resolve();
-    await Promise.resolve();
-    for (const repo of repos) {
-      const snap = metric.snapshot(repo);
-      expect(["idle", "loading", "ready", "failed"]).toContain(snap.state);
-      if (snap.value !== null) expect(snap.measuredAt).not.toBeNull();
-    }
-
-    metric.dispose();
-    expect(c.pendingTimers, "dispose leaves no timer behind").toBe(0);
-    expect(metric.trackedRepos).toHaveLength(0);
-  });
+      metric.dispose();
+      expect(c.pendingTimers, "dispose leaves no timer behind").toBe(0);
+      expect(metric.trackedRepos).toHaveLength(0);
+    },
+  );
 
   it("never leaks a timer across an arbitrary subscribe/unsubscribe storm", () => {
     const c = fakeClock();

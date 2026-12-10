@@ -56,8 +56,15 @@ describe("one loader per deferred component", () => {
     // The tour mounts through its gate (onboarding/ProductTourGate.svelte),
     // which App and the onboarding harness both render.
     expect(read("onboarding/ProductTourGate.svelte")).toContain('import { loadProductTour } from "../lazyLoaders";');
-    for (const file of ["BranchList.svelte", "ViewGuideCard.svelte", "../../App.svelte", "onboarding/ProductTourGate.svelte"]) {
-      expect(read(file)).not.toMatch(/=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|ProductTour)\.svelte/);
+    for (const file of [
+      "BranchList.svelte",
+      "ViewGuideCard.svelte",
+      "../../App.svelte",
+      "onboarding/ProductTourGate.svelte",
+    ]) {
+      expect(read(file)).not.toMatch(
+        /=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|ProductTour)\.svelte/,
+      );
     }
     expect(read("../../../harness/OnboardingHost.svelte")).toContain("onboarding/ProductTourGate.svelte");
     expect(loadProductTour).toBeTypeOf("function");

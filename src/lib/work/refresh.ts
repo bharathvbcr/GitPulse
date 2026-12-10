@@ -27,20 +27,30 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
       running = job;
       let error: string | null = null;
       try {
-        const result = await withDeadline(() => deps.load(job.repo, { signal: job.controller.signal, forceGitHub: job.force }), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
+        const result = await withDeadline(
+          () => deps.load(job.repo, { signal: job.controller.signal, forceGitHub: job.force }),
+          WORK_TIMEOUT_MS,
+          { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE },
+        );
         if (!job.controller.signal.aborted) {
           job.observer.projection(result, Date.now());
           // Finish this scan even when status notifications queued another load.
           // Otherwise steady file changes could starve overlap detection forever.
           try {
-            const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
+            const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, {
+              signal: job.controller.signal,
+              message: WORK_DEADLINE_MESSAGE,
+            });
             validateWorkResponse("cmd_collision_risk", risk);
-            if (!job.controller.signal.aborted) job.observer.collisions(risk, risk.ok ? null : risk.error || "collision check failed");
+            if (!job.controller.signal.aborted)
+              job.observer.collisions(risk, risk.ok ? null : risk.error || "collision check failed");
           } catch (failure) {
             if (!job.controller.signal.aborted) job.observer.collisions(null, formatError(failure));
           }
         }
-      } catch (failure) { error = formatError(failure); }
+      } catch (failure) {
+        error = formatError(failure);
+      }
       if (!job.controller.signal.aborted) job.observer.finished(error);
       running = null;
     }

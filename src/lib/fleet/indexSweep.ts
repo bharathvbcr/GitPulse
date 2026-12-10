@@ -56,8 +56,7 @@ export interface IndexSweepReport {
   aborted: boolean;
 }
 
-export const DEVMAP_MISSING =
-  "The code map tool is not installed, so there is nothing to build the index with";
+export const DEVMAP_MISSING = "The code map tool is not installed, so there is nothing to build the index with";
 
 export interface IndexSweepOptions {
   initialize?: (repoPath: string, openRepos: string[]) => Promise<InitReport>;
@@ -87,9 +86,7 @@ function outcomeFor(target: IndexTarget, built: DevmapBuildOutcome): IndexOutcom
       path: target.path,
       label: target.label,
       status: "failed",
-      reason: built.timed_out
-        ? "the build ran past its deadline"
-        : buildFailureReason(built, "the build failed"),
+      reason: built.timed_out ? "the build ran past its deadline" : buildFailureReason(built, "the build failed"),
     };
   }
   return {

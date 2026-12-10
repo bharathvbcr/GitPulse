@@ -56,13 +56,21 @@ describe("shipped syntax colours (the starting point for a custom palette)", () 
       const match = block.match(new RegExp(`${key}:\\s*oklch\\(([\\d.]+)\\s+([\\d.]+)\\s+([\\d.]+)\\)`));
       expect(match, `${key} in ${appearance}`).not.toBeNull();
       if (!match) continue;
-      expect(SHIPPED_SYNTAX[appearance][key]).toEqual({ l: Number(match[1]), c: Number(match[2]), h: Number(match[3]) });
+      expect(SHIPPED_SYNTAX[appearance][key]).toEqual({
+        l: Number(match[1]),
+        c: Number(match[2]),
+        h: Number(match[3]),
+      });
     }
   });
 
   it.each(["dark", "light"] as const)("is left alone by the guard on the shipped %s base", (appearance) => {
     const result = deriveTokens(
-      { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(triplet(appearance === "dark" ? "128 158 255" : "48 64 175")), contrast: SHIPPED_CONTRAST },
+      {
+        base: SHIPPED_BASE_HEX[appearance],
+        accent: formatHex(triplet(appearance === "dark" ? "128 158 255" : "48 64 175")),
+        contrast: SHIPPED_CONTRAST,
+      },
       appearance,
     );
     expect(result.ok).toBe(true);
@@ -106,7 +114,9 @@ describe("syntax colours under a custom palette", () => {
     for (const key of SYNTAX_KEYS) {
       const colour = rgbFunction(result.syntax[key]);
       for (const bg of backgrounds) {
-        expect(contrastRatio(colour, bg), `${key} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(colour, bg), `${key} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(
+          TEXT_MIN,
+        );
       }
       expect(result.report.find((entry) => entry.key === key)?.adjusted, `${key} should have been moved`).toBe(true);
     }
@@ -123,7 +133,8 @@ describe("syntax colours under a custom palette", () => {
     }
     const backgrounds = codeBackgrounds(result.tokens);
     for (const key of SYNTAX_KEYS) {
-      for (const bg of backgrounds) expect(contrastRatio(rgbFunction(result.syntax[key]), bg), key).toBeGreaterThanOrEqual(TEXT_MIN);
+      for (const bg of backgrounds)
+        expect(contrastRatio(rgbFunction(result.syntax[key]), bg), key).toBeGreaterThanOrEqual(TEXT_MIN);
     }
   });
 
@@ -138,7 +149,9 @@ describe("syntax colours under a custom palette", () => {
       const backgrounds = codeBackgrounds(result.tokens);
       for (const key of SYNTAX_KEYS as readonly SyntaxKey[]) {
         for (const bg of backgrounds) {
-          expect(contrastRatio(rgbFunction(result.syntax[key]), bg), `${preset.id} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(contrastRatio(rgbFunction(result.syntax[key]), bg), `${preset.id} ${key}`).toBeGreaterThanOrEqual(
+            TEXT_MIN,
+          );
         }
       }
     }

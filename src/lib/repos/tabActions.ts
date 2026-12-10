@@ -7,34 +7,16 @@ import { askConfirm as defaultAskConfirm } from "../stores/modalStore";
 import { describeError } from "../ui/copy/describeFailure";
 import { sanitizeHistoryList, type HistoryList } from "../views/historyList";
 import { collapsedInactiveGroups, explicitlyExpandedGroups } from "./groupState";
-import {
-  repositoryTrustRefused,
-  type createHydrationController,
-} from "./hydration";
+import { repositoryTrustRefused, type createHydrationController } from "./hydration";
 import { identityKey, sameRepo, type PathIdentityOptions } from "./paths";
-import {
-  emptyWorkspace,
-  loadPersistedWorkspace,
-  type StorageLike,
-  type ViewTab,
-} from "./persist";
-import {
-  createSession,
-  project,
-  type createProjectionCache,
-} from "./projection";
+import { emptyWorkspace, loadPersistedWorkspace, type StorageLike, type ViewTab } from "./persist";
+import { createSession, project, type createProjectionCache } from "./projection";
 import { familyFromCommonDir } from "./repoFamily";
 import { requestRepositoryTrust as defaultRequestTrust, revokeCopy, type TrustPreview } from "./repositoryTrust";
 import type { createSessionBook } from "./sessionBook";
 import { expandedStacks, lastUsedCheckouts } from "./stackState";
 import type { createStatusPoller } from "./statusPoller";
-import type {
-  InternalState,
-  MutationTarget,
-  RepoSession,
-  RepoStoreDeps,
-  ResolvedRepo,
-} from "./storeTypes";
+import type { InternalState, MutationTarget, RepoSession, RepoStoreDeps, ResolvedRepo } from "./storeTypes";
 import {
   activationStops,
   canMoveUnit,
@@ -45,12 +27,7 @@ import {
   unitForTab,
 } from "./stripNav";
 import { type TabColor } from "./tabColors";
-import {
-  computeTabLayout,
-  normalizeGroupName,
-  type GroupingOptions,
-  type StackingOptions,
-} from "./tabGroups";
+import { computeTabLayout, normalizeGroupName, type GroupingOptions, type StackingOptions } from "./tabGroups";
 import {
   activateTab as activateWorkspaceTab,
   arrangeTabs as arrangeWorkspaceTabs,
@@ -88,9 +65,7 @@ export function openRefusalMessage(reason: "invalid" | "capacity"): string {
     : "Invalid repository path";
 }
 
-export type TabSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+export type TabSessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface TabActionsDeps {
   invoke: InvokeFn;
@@ -103,22 +78,14 @@ export interface TabActionsDeps {
   commitDrafts: ReturnType<typeof createCommitDraftStore>;
   watchCoordinator: Pick<
     ReturnType<typeof createWatchCoordinator>,
-    | "noteTabActivated"
-    | "admitWatch"
-    | "hasWatch"
-    | "acquireWatch"
-    | "unwatch"
-    | "refreshOwedFor"
-    | "onActivated"
+    "noteTabActivated" | "admitWatch" | "hasWatch" | "acquireWatch" | "unwatch" | "refreshOwedFor" | "onActivated"
   >;
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
-  statusPoller: Pick<
-    ReturnType<typeof createStatusPoller>,
-    "ensure" | "stop" | "rearm" | "resetDuration"
-  >;
+  > &
+    Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  statusPoller: Pick<ReturnType<typeof createStatusPoller>, "ensure" | "stop" | "rearm" | "resetDuration">;
   getInternal(): InternalState;
   setWorkspaceError(error: string | null): void;
   setSessions(sessions: Record<string, RepoSession>): void;
@@ -165,8 +132,7 @@ export function createTabActions(deps: TabActionsDeps) {
   const { familyUnknown } = sessionBook;
   const askConfirmFn = deps.askConfirm ?? defaultAskConfirm;
   const requestTrustFn = deps.requestRepositoryTrust ?? defaultRequestTrust;
-  const forgetRepositoryFn =
-    deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
+  const forgetRepositoryFn = deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
 
   let shortcutLocked = false;
 
@@ -187,14 +153,11 @@ export function createTabActions(deps: TabActionsDeps) {
     const family = familyFromCommonDir(commonDir, options);
     if (!family) return;
     let ws = deps.getInternal().workspace;
-    const members = ws.tabs.filter(
-      (tab) => tab.id !== id && familyOfTab(tab.id)?.key === family.key,
-    );
+    const members = ws.tabs.filter((tab) => tab.id !== id && familyOfTab(tab.id)?.key === family.key);
     if (members.length === 0) return;
     if (!explicitGroup) {
       const lastUsedId = lastUsedCheckouts().get(family.key);
-      const anchor =
-        members.find((tab) => tab.id === lastUsedId) ?? members[members.length - 1];
+      const anchor = members.find((tab) => tab.id === lastUsedId) ?? members[members.length - 1];
       const anchorGroup = anchor.group ?? null;
       const current = ws.tabs.find((tab) => tab.id === id);
       if (current && (current.group ?? null) !== anchorGroup) {
@@ -260,9 +223,7 @@ export function createTabActions(deps: TabActionsDeps) {
     hydration.cancelStatus?.(id);
     sessionBook.forget(id, path);
     if (path === null) return;
-    const stillOpen = Object.values(deps.getInternal().sessions).some((other) =>
-      sameRepo(other.path, path, options),
-    );
+    const stillOpen = Object.values(deps.getInternal().sessions).some((other) => sameRepo(other.path, path, options));
     if (!stillOpen) forgetRepositoryFn(path);
     graph.evict(path);
     await watchCoordinator.unwatch(path);
@@ -366,8 +327,7 @@ export function createTabActions(deps: TabActionsDeps) {
       };
     } = {},
   ): Promise<boolean> {
-    const requestId =
-      extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
+    const requestId = extras.activate === false ? deps.getOpenEpoch() : deps.bumpOpenEpoch();
     deps.setWorkspaceError(null);
     let resolved: ResolvedRepo | null = null;
     let deferredTrustMessage: string | null = null;
@@ -418,16 +378,9 @@ export function createTabActions(deps: TabActionsDeps) {
         workspace = {
           ...workspace,
           tabs: workspace.tabs.filter((tab) => !aliasIds.has(tab.id)),
-          activeId:
-            workspace.activeId !== null && aliasIds.has(workspace.activeId)
-              ? canonicalKey
-              : workspace.activeId,
-          recents: workspace.recents.filter(
-            (item) => identityKey(item, options) !== rawKey,
-          ),
-          lastClosed: workspace.lastClosed.filter(
-            (item) => identityKey(item, options) !== rawKey,
-          ),
+          activeId: workspace.activeId !== null && aliasIds.has(workspace.activeId) ? canonicalKey : workspace.activeId,
+          recents: workspace.recents.filter((item) => identityKey(item, options) !== rawKey),
+          lastClosed: workspace.lastClosed.filter((item) => identityKey(item, options) !== rawKey),
         };
         const sessions = { ...deps.getInternal().sessions };
         for (const id of aliasIds) {
@@ -453,25 +406,15 @@ export function createTabActions(deps: TabActionsDeps) {
     if (!extras.keepEpoch && opened.created) deps.commitEdit();
     deps.replaceWorkspace({
       ...opened.workspace,
-      lastClosed: opened.workspace.lastClosed.filter(
-        (item) => !sameRepo(item, path, options),
-      ),
+      lastClosed: opened.workspace.lastClosed.filter((item) => !sameRepo(item, path, options)),
     });
     if (opened.created && !extras.keepEpoch) {
-      placeBesideFamily(
-        opened.id,
-        resolved?.common_dir,
-        extras.group !== undefined,
-        activate,
-      );
+      placeBesideFamily(opened.id, resolved?.common_dir, extras.group !== undefined, activate);
     }
     const existing = deps.getInternal().sessions[opened.id];
     const fromResolve = resolved ? hydration.resolvedFields(opened.id, resolved) : null;
     if (!resolved && !existing?.commonDir) familyUnknown.add(opened.id);
-    const fallbackError =
-      deferredTrustMessage ??
-      deps.getInternal().workspaceError ??
-      "Repository is unavailable";
+    const fallbackError = deferredTrustMessage ?? deps.getInternal().workspaceError ?? "Repository is unavailable";
     const session = existing
       ? {
           ...deps.bumped(existing),
@@ -479,14 +422,10 @@ export function createTabActions(deps: TabActionsDeps) {
           name: fromResolve?.name ?? existing.name,
           isBare: fromResolve?.isBare ?? existing.isBare,
           commonDir: fromResolve ? fromResolve.commonDir : existing.commonDir,
-          pinned:
-            opened.workspace.tabs.find((tab) => tab.id === opened.id)?.pinned ??
-            existing.pinned,
+          pinned: opened.workspace.tabs.find((tab) => tab.id === opened.id)?.pinned ?? existing.pinned,
           isLoading: resolved ? !existing.hasHydrated : false,
           error: resolved ? null : fallbackError,
-          trustRequired: resolved
-            ? false
-            : deferredTrustMessage !== null || existing.trustRequired,
+          trustRequired: resolved ? false : deferredTrustMessage !== null || existing.trustRequired,
         }
       : createSession(
           {
@@ -502,14 +441,11 @@ export function createTabActions(deps: TabActionsDeps) {
             viewSections: extras.restore?.viewSections ?? carriedSession?.viewSections,
             historyList: extras.restore?.historyList ?? carriedSession?.historyList,
             searchQuery: extras.restore?.searchQuery ?? carriedSession?.searchQuery,
-            selectedBranch:
-              extras.restore?.selectedBranch ?? carriedSession?.selectedBranch,
+            selectedBranch: extras.restore?.selectedBranch ?? carriedSession?.selectedBranch,
             terminalOpen: extras.restore?.terminalOpen ?? carriedSession?.terminalOpen,
             isAmending: carriedSession?.isAmending ?? false,
             isLoading: Boolean(resolved),
-            error: resolved
-              ? null
-              : deferredTrustMessage ?? "Repository is unavailable",
+            error: resolved ? null : (deferredTrustMessage ?? "Repository is unavailable"),
             trustRequired: deferredTrustMessage !== null,
           },
         );
@@ -529,11 +465,7 @@ export function createTabActions(deps: TabActionsDeps) {
     }
     await hydration.hydrate(opened.id, path, session.generation);
     const latest = deps.getInternal().sessions[opened.id];
-    if (
-      shouldPresent &&
-      latest &&
-      deps.getInternal().workspace.activeId === opened.id
-    ) {
+    if (shouldPresent && latest && deps.getInternal().workspace.activeId === opened.id) {
       deps.revealGraph(latest);
     }
     if (
@@ -597,11 +529,7 @@ export function createTabActions(deps: TabActionsDeps) {
     statusPoller.rearm();
     if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
     await watchCoordinator.acquireWatch(id, session.path, true);
-    if (
-      extras.force ||
-      refreshOwed ||
-      !hydration.snapshotIsFresh(id, activation.generation)
-    ) {
+    if (extras.force || refreshOwed || !hydration.snapshotIsFresh(id, activation.generation)) {
       await hydration.hydrate(id, session.path, activation.generation);
     }
     statusPoller.ensure();
@@ -643,7 +571,13 @@ export function createTabActions(deps: TabActionsDeps) {
     if (anchorId !== null && !listed.tabs.some((tab) => tab.id === anchorId)) return;
     const shown = pick(listed);
     if (shown.length === 0) return;
-    if (!(await confirmTerminalLoss(terminals, shown.map((tab) => tab.path)))) return;
+    if (
+      !(await confirmTerminalLoss(
+        terminals,
+        shown.map((tab) => tab.path),
+      ))
+    )
+      return;
     const before = deps.getInternal().workspace;
     if (anchorId !== null && !before.tabs.some((tab) => tab.id === anchorId)) return;
     const shownIds = new Set(shown.map((tab) => tab.id));
@@ -678,8 +612,7 @@ export function createTabActions(deps: TabActionsDeps) {
     }
     const arranged = arrangeWorkspaceTabs(next, orderedIds);
     const alreadyInOrder =
-      orderedIds.length === next.tabs.length &&
-      next.tabs.every((tab, i) => tab.id === orderedIds[i]);
+      orderedIds.length === next.tabs.length && next.tabs.every((tab, i) => tab.id === orderedIds[i]);
     if (arranged === next && !alreadyInOrder) return false;
     if (arranged === deps.getInternal().workspace) return false;
     deps.commitEdit();
@@ -702,10 +635,7 @@ export function createTabActions(deps: TabActionsDeps) {
       if (!key) return null;
       const open = deps.getInternal().workspace.tabs.find((tab) => tab.id === key);
       if (open) {
-        const known = familyFromCommonDir(
-          deps.getInternal().sessions[open.id]?.commonDir,
-          options,
-        );
+        const known = familyFromCommonDir(deps.getInternal().sessions[open.id]?.commonDir, options);
         if (known) return known.key;
       }
       try {
@@ -761,11 +691,7 @@ export function createTabActions(deps: TabActionsDeps) {
       const id = deps.getInternal().workspace.activeId;
       if (id) await closeTab(id);
     },
-    closeOtherTabs: (id: string) =>
-      closeShownTabs(
-        (workspace) => workspace.tabs.filter((tab) => tab.id !== id),
-        id,
-      ),
+    closeOtherTabs: (id: string) => closeShownTabs((workspace) => workspace.tabs.filter((tab) => tab.id !== id), id),
     closeTabsToTheRight: (id: string) =>
       closeShownTabs((workspace) => {
         const index = workspace.tabs.findIndex((tab) => tab.id === id);
@@ -838,11 +764,7 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.flushPersist();
     },
     setGroupColor: (groupName: string, color: TabColor | null) => {
-      const next = setWorkspaceGroupColor(
-        deps.getInternal().workspace,
-        groupName,
-        color,
-      );
+      const next = setWorkspaceGroupColor(deps.getInternal().workspace, groupName, color);
       if (next === deps.getInternal().workspace) return;
       deps.commitEdit();
       deps.replaceWorkspace(next);
@@ -860,10 +782,7 @@ export function createTabActions(deps: TabActionsDeps) {
     groupByParentFolder: () => {
       deps.commitEdit();
       deps.replaceWorkspace(
-        groupWorkspaceByParentFolder(
-          deps.getInternal().workspace,
-          (tab) => familyOfTab(tab.id)?.root,
-        ),
+        groupWorkspaceByParentFolder(deps.getInternal().workspace, (tab) => familyOfTab(tab.id)?.root),
       );
       deps.publish();
       deps.flushPersist();
@@ -877,32 +796,23 @@ export function createTabActions(deps: TabActionsDeps) {
     closeGroup: (groupName: string) => {
       const group = normalizeGroupName(groupName);
       if (!group) return Promise.resolve();
-      return closeShownTabs(
-        (workspace) => workspace.tabs.filter((tab) => tab.group === group),
-        null,
-      );
+      return closeShownTabs((workspace) => workspace.tabs.filter((tab) => tab.group === group), null);
     },
     renameGroup: (oldName: string, newName: string) => {
       deps.commitEdit();
-      deps.replaceWorkspace(
-        renameWorkspaceGroup(deps.getInternal().workspace, oldName, newName),
-      );
+      deps.replaceWorkspace(renameWorkspaceGroup(deps.getInternal().workspace, oldName, newName));
       deps.publish();
       deps.flushPersist();
     },
     toggleGroupCollapsed: (groupName: string) => {
       deps.commitEdit();
-      deps.replaceWorkspace(
-        toggleWorkspaceGroupCollapsed(deps.getInternal().workspace, groupName),
-      );
+      deps.replaceWorkspace(toggleWorkspaceGroupCollapsed(deps.getInternal().workspace, groupName));
       deps.publish();
       deps.flushPersist();
     },
     setGroupCollapsed: (groupName: string, collapsed: boolean) => {
       deps.commitEdit();
-      deps.replaceWorkspace(
-        setWorkspaceGroupCollapsed(deps.getInternal().workspace, groupName, collapsed),
-      );
+      deps.replaceWorkspace(setWorkspaceGroupCollapsed(deps.getInternal().workspace, groupName, collapsed));
       deps.publish();
       deps.flushPersist();
     },
@@ -917,9 +827,7 @@ export function createTabActions(deps: TabActionsDeps) {
     },
     collapseInactiveGroups: () => {
       deps.commitEdit();
-      deps.replaceWorkspace(
-        collapseWorkspaceInactiveGroups(deps.getInternal().workspace),
-      );
+      deps.replaceWorkspace(collapseWorkspaceInactiveGroups(deps.getInternal().workspace));
       deps.publish();
       deps.flushPersist();
     },
@@ -940,26 +848,18 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.flushPersist();
     },
     removeRecent: (path: string) => {
-      deps.replaceWorkspace(
-        removeWorkspaceRecent(deps.getInternal().workspace, path, options),
-      );
+      deps.replaceWorkspace(removeWorkspaceRecent(deps.getInternal().workspace, path, options));
       deps.publish();
     },
     removeRepo: async (path: string) => {
-      const tab = deps.getInternal().workspace.tabs.find((item) =>
-        sameRepo(item.path, path, options),
-      );
+      const tab = deps.getInternal().workspace.tabs.find((item) => sameRepo(item.path, path, options));
       if (tab) {
         await closeTab(tab.id);
       }
       deps.replaceWorkspace({
         ...deps.getInternal().workspace,
-        recents: deps.getInternal().workspace.recents.filter(
-          (item) => !sameRepo(item, path, options),
-        ),
-        lastClosed: deps.getInternal().workspace.lastClosed.filter(
-          (item) => !sameRepo(item, path, options),
-        ),
+        recents: deps.getInternal().workspace.recents.filter((item) => !sameRepo(item, path, options)),
+        lastClosed: deps.getInternal().workspace.lastClosed.filter((item) => !sameRepo(item, path, options)),
       });
       deps.publish();
       deps.flushPersist();
@@ -979,8 +879,7 @@ export function createTabActions(deps: TabActionsDeps) {
         familyUnknown.clear();
         const ordered = [...persisted.tabs];
         let activated = false;
-        const isActive = (path: string) =>
-          !!persisted.activePath && sameRepo(path, persisted.activePath, options);
+        const isActive = (path: string) => !!persisted.activePath && sameRepo(path, persisted.activePath, options);
         const presentRestored = async (id: string) => {
           const session = deps.getInternal().sessions[id];
           if (session?.error && !session.hasHydrated) {
@@ -1017,38 +916,27 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releasePublish();
         }
-        const activeTab = persisted.activePath
-          ? ordered.find((tab) => isActive(tab.path))
-          : undefined;
+        const activeTab = persisted.activePath ? ordered.find((tab) => isActive(tab.path)) : undefined;
         const activeSessionTab = activeTab
-          ? deps.getInternal().workspace.tabs.find((item) =>
-              sameRepo(item.path, activeTab.path, options),
-            )
+          ? deps.getInternal().workspace.tabs.find((item) => sameRepo(item.path, activeTab.path, options))
           : undefined;
         if (activeSessionTab) {
           activated = true;
           await presentRestored(activeSessionTab.id);
         }
         const activeGroup = activated
-          ? deps.getInternal().workspace.tabs.find(
-              (tab) => tab.id === deps.getInternal().workspace.activeId,
-            )?.group
+          ? deps.getInternal().workspace.tabs.find((tab) => tab.id === deps.getInternal().workspace.activeId)?.group
           : null;
         const collapsedGroups = (persisted.collapsedGroups ?? []).filter(
           (group) => !activeGroup || group !== activeGroup,
         );
         deps.replaceWorkspace(
-          restoreGroupColors(
-            { ...deps.getInternal().workspace, collapsedGroups },
-            persisted.groupColors,
-          ),
+          restoreGroupColors({ ...deps.getInternal().workspace, collapsedGroups }, persisted.groupColors),
         );
         deps.publish();
         if (!activated) {
           const desired = persisted.activePath
-            ? deps.getInternal().workspace.tabs.find((tab) =>
-                sameRepo(tab.path, persisted.activePath ?? "", options),
-              )
+            ? deps.getInternal().workspace.tabs.find((tab) => sameRepo(tab.path, persisted.activePath ?? "", options))
             : deps.getInternal().workspace.tabs[0];
           if (desired) {
             await presentRestored(desired.id);
@@ -1063,12 +951,7 @@ export function createTabActions(deps: TabActionsDeps) {
         try {
           for (const tab of deps.getInternal().workspace.tabs) {
             const session = deps.getInternal().sessions[tab.id];
-            if (
-              !session ||
-              session.hasHydrated ||
-              session.error ||
-              session.trustRequired
-            ) {
+            if (!session || session.hasHydrated || session.error || session.trustRequired) {
               continue;
             }
             if (watchCoordinator.admitWatch(tab.id, false).admitted) {
@@ -1085,12 +968,7 @@ export function createTabActions(deps: TabActionsDeps) {
         }
         for (const id of toRead) {
           const session = deps.getInternal().sessions[id];
-          if (
-            !session ||
-            session.hasHydrated ||
-            session.error ||
-            session.trustRequired
-          ) {
+          if (!session || session.hasHydrated || session.error || session.trustRequired) {
             continue;
           }
           await watchCoordinator.acquireWatch(id, session.path, false);
@@ -1105,10 +983,7 @@ export function createTabActions(deps: TabActionsDeps) {
         resumePersist();
       }
     },
-    targetForPath: async (
-      rawPath: string,
-      lookup: { open?: boolean } = {},
-    ): Promise<MutationTarget | null> => {
+    targetForPath: async (rawPath: string, lookup: { open?: boolean } = {}): Promise<MutationTarget | null> => {
       const find = (spelling: string): MutationTarget | null => {
         for (const tab of deps.getInternal().workspace.tabs) {
           const session = deps.getInternal().sessions[tab.id];
@@ -1121,12 +996,7 @@ export function createTabActions(deps: TabActionsDeps) {
       const existing = find(rawPath);
       if (existing || lookup.open === false) return existing;
       if (!(await openRepo(rawPath, { activate: false }))) return null;
-      return (
-        find(rawPath) ??
-        find(
-          (await hydration.resolvePath(rawPath).catch(() => null))?.path ?? rawPath,
-        )
-      );
+      return find(rawPath) ?? find((await hydration.resolvePath(rawPath).catch(() => null))?.path ?? rawPath);
     },
   };
 }

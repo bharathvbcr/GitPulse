@@ -1,10 +1,5 @@
 <script lang="ts">
-  import {
-    activeDayCount,
-    bucketCommitsByDay,
-    sparklineHeights,
-    type CadenceCommit,
-  } from "../metrics/commitCadence";
+  import { activeDayCount, bucketCommitsByDay, sparklineHeights, type CadenceCommit } from "../metrics/commitCadence";
 
   let {
     commits = [],
@@ -28,18 +23,13 @@
     summary.total === 0
       ? `No commits in the last ${summary.buckets.length} days`
       : `${summary.total} commit${summary.total === 1 ? "" : "s"} across ${active} of the last ` +
-        `${summary.buckets.length} days` +
-        (summary.partial ? ", which is the whole loaded history" : ""),
+          `${summary.buckets.length} days` +
+          (summary.partial ? ", which is the whole loaded history" : ""),
   );
 </script>
 
 {#if summary.buckets.length > 0}
-  <span
-    class="inline-flex items-end gap-px h-3 shrink-0"
-    role="img"
-    aria-label={label}
-    title={label}
-  >
+  <span class="inline-flex items-end gap-px h-3 shrink-0" role="img" aria-label={label} title={label}>
     {#each summary.buckets as bucket, index (bucket.day)}
       <span
         class="w-[2px] rounded-t-xs {bucket.count > 0 ? 'bg-accent' : 'bg-edgeSoft'}"

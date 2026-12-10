@@ -107,11 +107,7 @@ export function sourceFiles(root) {
     (name) => PLUGIN_EMBED_EXTENSIONS.has(path.extname(name)) || PLUGIN_EMBED_FILENAMES.has(name),
     false,
   );
-  walk(
-    path.join(root, "contracts"),
-    (name) => CONTRACT_EMBED_EXTENSIONS.has(path.extname(name)),
-    false,
-  );
+  walk(path.join(root, "contracts"), (name) => CONTRACT_EMBED_EXTENSIONS.has(path.extname(name)), false);
   // Byte-order, so the stream is the same on any platform and filesystem.
   found.sort();
   return found;
@@ -197,10 +193,7 @@ export function legacyRecordPaths() {
     return [path.join(appData, "GitPulse", "mcp-install-v1.json")];
   }
   const xdg = process.env.XDG_CONFIG_HOME ?? path.join(home, ".config");
-  return [
-    path.join(xdg, "GitPulse", "mcp-install-v1.json"),
-    path.join(xdg, "gitpulse", "mcp-install-v1.json"),
-  ];
+  return [path.join(xdg, "GitPulse", "mcp-install-v1.json"), path.join(xdg, "gitpulse", "mcp-install-v1.json")];
 }
 
 /**

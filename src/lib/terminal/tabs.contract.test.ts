@@ -55,8 +55,7 @@ describe("terminal session limit", () => {
 describe("agent launcher names", () => {
   const declared = (() => {
     const match = rust.match(/pub const AGENT_LAUNCHERS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/);
-    expect(match, "AGENT_LAUNCHERS declaration not found in src-tauri/src/terminal/mod.rs").not
-      .toBeNull();
+    expect(match, "AGENT_LAUNCHERS declaration not found in src-tauri/src/terminal/mod.rs").not.toBeNull();
     return [...(match?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
   })();
 
@@ -85,16 +84,21 @@ describe("session notification defaults", () => {
   );
 
   it("was found in the Rust source", () => {
-    expect(block, "SessionAlertSettings::default not found in src-tauri/src/tool_config.rs").not
-      .toBeNull();
+    expect(block, "SessionAlertSettings::default not found in src-tauri/src/tool_config.rs").not.toBeNull();
   });
 
   it("matches field for field", () => {
     const body = block?.[1] ?? "";
     const rustDefaults: Record<string, unknown> = {};
     for (const [, key, value] of body.matchAll(/(\w+):\s*([^,\n]+),/g)) {
-      rustDefaults[key] = value.trim() === "true" ? true : value.trim() === "false" ? false
-        : value.trim() === "None" ? null : value.trim();
+      rustDefaults[key] =
+        value.trim() === "true"
+          ? true
+          : value.trim() === "false"
+            ? false
+            : value.trim() === "None"
+              ? null
+              : value.trim();
     }
     expect(rustDefaults).toEqual({ ...DEFAULT_SESSION_ALERT_SETTINGS });
   });

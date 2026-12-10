@@ -1,11 +1,7 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { createScanJoin } from "../runtime/autoScan";
-  import type {
-    DepsHealthReport,
-    DependabotReport,
-    CodeScanningReport,
-  } from "../health/types";
+  import type { DepsHealthReport, DependabotReport, CodeScanningReport } from "../health/types";
 
   export interface DependabotFreshness {
     iso: string;
@@ -74,26 +70,15 @@
     Code,
   } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import {
-    harnessStore,
-    aiReadiness,
-    describeAiTarget,
-    type AiGeneration,
-  } from "../stores/harnessStore";
+  import { harnessStore, aiReadiness, describeAiTarget, type AiGeneration } from "../stores/harnessStore";
   import { copyText, createCopyFlash } from "../desktop/clipboard";
   import { coverageGap, formatHealthReport, formatDeadCodeStatus, observedTotal } from "../health/report";
-  import {
-    githubAlertsCache,
-    loadGithubAlerts,
-  } from "../health/githubAlerts";
+  import { githubAlertsCache, loadGithubAlerts } from "../health/githubAlerts";
   import { buildRunnablePlanSteps, type RunnablePlanStep } from "../terminal/tokenize";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
   import { PROVIDER_LABELS } from "../workbench/taskHandoff";
   import { HEALTH_AGENT_ACTIONS, healthAgentPrompt, type HealthAgentAction } from "../health/agentPrompts";
-  import {
-    parseDepsHealthReport,
-    type Vulnerability,
-  } from "../health/types";
+  import { parseDepsHealthReport, type Vulnerability } from "../health/types";
 
   import {
     dependabotBadgeClass as badgeClassFor,
@@ -125,11 +110,7 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
   import { formatError } from "../ui/formatError";
-  import {
-    formatRunDetail,
-    formatRunSummary,
-    runPassed,
-  } from "../terminal/runResult";
+  import { formatRunDetail, formatRunSummary, runPassed } from "../terminal/runResult";
   import { reportPanelError } from "../diagnostics/report";
   import { getCodeintelStatus, getDeadSymbols } from "../codeintel/client";
   import type { CodeintelDeadSymbol, CodeintelStatus } from "../codeintel/types";
@@ -277,40 +258,24 @@
   let auditsRan = $derived((report?.scanners_ran ?? []).length > 0);
 
   /** Open Dependabot alerts, for the header badge. */
-  let openDependabotCount = $derived(
-    dependabot?.available ? dependabot.alerts.length : 0,
-  );
-  let dependabotBadgeClass = $derived(
-    dependabot?.available ? badgeClassFor(dependabot.alerts) : "",
-  );
+  let openDependabotCount = $derived(dependabot?.available ? dependabot.alerts.length : 0);
+  let dependabotBadgeClass = $derived(dependabot?.available ? badgeClassFor(dependabot.alerts) : "");
   let displayedDependabotFreshness = $derived(
     dependabotCheckedAt === null ? null : dependabotFreshness(dependabotCheckedAt),
   );
   /** Open code scanning alerts, for the header badge. */
-  let openCodeScanningCount = $derived(
-    codeScanning?.available ? codeScanning.alerts.length : 0,
-  );
-  let codeScanningBadgeClass = $derived(
-    codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "",
-  );
+  let openCodeScanningCount = $derived(codeScanning?.available ? codeScanning.alerts.length : 0);
+  let codeScanningBadgeClass = $derived(codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "");
   let displayedCodeScanningFreshness = $derived(
     codeScanningCheckedAt === null ? null : dependabotFreshness(codeScanningCheckedAt),
   );
-  let displayedGithubFreshness = $derived(
-    displayedDependabotFreshness ?? displayedCodeScanningFreshness,
-  );
+  let displayedGithubFreshness = $derived(displayedDependabotFreshness ?? displayedCodeScanningFreshness);
   // Observed totals, not surviving-row counts: a capped table that prints only
   // what it kept reads as complete coverage. Shared with the copied report so
   // the screen and the clipboard cannot disagree.
-  let outdatedTotal = $derived(
-    report ? observedTotal(report, "outdated npm packages", report.outdated.length) : 0,
-  );
-  let issuesTotal = $derived(
-    report ? observedTotal(report, "health issues", report.issues.length) : 0,
-  );
-  let vulnerabilitiesTotal = $derived(
-    report ? Math.max(report.audit.total, report.vulnerabilities.length) : 0,
-  );
+  let outdatedTotal = $derived(report ? observedTotal(report, "outdated npm packages", report.outdated.length) : 0);
+  let issuesTotal = $derived(report ? observedTotal(report, "health issues", report.issues.length) : 0);
+  let vulnerabilitiesTotal = $derived(report ? Math.max(report.audit.total, report.vulnerabilities.length) : 0);
   /**
    * True when findings were dropped by the scan cap.
    *
@@ -335,9 +300,7 @@
     return observedTotal(report, `${eco.family} ecosystem artifacts`, eco.manifests.length);
   }
 
-  let vulnerabilitiesCapped = $derived(
-    report ? vulnerabilitiesTotal > report.vulnerabilities.length : false,
-  );
+  let vulnerabilitiesCapped = $derived(report ? vulnerabilitiesTotal > report.vulnerabilities.length : false);
 
   /**
    * The report the page may render: `report`, but only while it belongs to the
@@ -387,9 +350,7 @@
     });
   });
 
-  let facetById = $derived.by(
-    () => new Map((summary?.facets ?? []).map((facet) => [facet.id, facet])),
-  );
+  let facetById = $derived.by(() => new Map((summary?.facets ?? []).map((facet) => [facet.id, facet])));
 
   /** A section's tone, or null before there is a scan to have an opinion on. */
   function facetTone(id: string): HealthTone | null {
@@ -609,9 +570,7 @@
     const [deps, dead, graph] = await Promise.allSettled([
       reuse
         ? Promise.resolve(reuse.deps)
-        : inflightAudits.run(repoPath, () =>
-            invoke("cmd_scan_deps_health", { repoPath }).then(parseDepsHealthReport),
-          ),
+        : inflightAudits.run(repoPath, () => invoke("cmd_scan_deps_health", { repoPath }).then(parseDepsHealthReport)),
       getDeadSymbols(repoPath),
       getCodeintelStatus(repoPath),
     ]);
@@ -646,14 +605,10 @@
         // `total` counts what the query saw; `items` is what fitted in the
         // budget. Never below the row count, so a backend that reports only
         // `shown` cannot make the heading claim fewer than it lists.
-        deadSymbolsTotal = dead.value.available
-          ? Math.max(dead.value.total ?? 0, dead.value.items.length)
-          : 0;
+        deadSymbolsTotal = dead.value.available ? Math.max(dead.value.total ?? 0, dead.value.items.length) : 0;
         deadSymbolsTruncated = dead.value.available && dead.value.truncated === true;
         deadSymbolsIncomplete = dead.value.available ? dead.value.walk_incomplete?.trim() || null : null;
-        deadSymbolsReason = dead.value.available
-          ? null
-          : (dead.value.reason ?? "dead-symbol query unavailable");
+        deadSymbolsReason = dead.value.available ? null : (dead.value.reason ?? "dead-symbol query unavailable");
       } else {
         deadSymbols = [];
         deadSymbolsAvailable = false;
@@ -782,14 +737,10 @@
     const text = formatHealthReport(current, repoPath, dependabot, codeScanning, deadCode);
     const stamps: string[] = [];
     if (dependabot && dependabotCheckedAt !== null) {
-      stamps.push(
-        `Dependabot checked at: ${dependabotFreshness(dependabotCheckedAt).iso} (result may be cached)`,
-      );
+      stamps.push(`Dependabot checked at: ${dependabotFreshness(dependabotCheckedAt).iso} (result may be cached)`);
     }
     if (codeScanning && codeScanningCheckedAt !== null) {
-      stamps.push(
-        `Code scanning checked at: ${dependabotFreshness(codeScanningCheckedAt).iso} (result may be cached)`,
-      );
+      stamps.push(`Code scanning checked at: ${dependabotFreshness(codeScanningCheckedAt).iso} (result may be cached)`);
     }
     if (stamps.length === 0) return text;
     return `${text}\n${stamps.join("\n")}`;
@@ -1166,10 +1117,11 @@
        on screen the banner says so, so its findings are not read as current. -->
   {#snippet scanFailureBanner()}
     <div role="alert" class="gp-notice flex-wrap items-center justify-between" data-tone="danger">
-      <span class="min-w-0 wrap-break-word"
-        ><span class="font-medium">{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}{report ? ". Showing results from the previous scan." : "."}{#if held}
-          <span class="block opacity-80" data-testid="health-backoff">{describeBackoff(held)}</span>{/if}</span
-      >
+      <span class="min-w-0 wrap-break-word">
+        <span class="font-medium">{SCAN_FAILED}</span>
+        {withoutTrailingPeriod(errorMsg ?? "")}{report ? ". Showing results from the previous scan." : "."}{#if held}
+          <span class="block opacity-80" data-testid="health-backoff">{describeBackoff(held)}</span>{/if}
+      </span>
       <span class="flex items-center gap-2 shrink-0">
         <button type="button" onclick={() => scan()} disabled={loading} class="gp-btn" data-size="sm">
           Try again
@@ -1190,7 +1142,9 @@
       {@const where = `${alert.ecosystem}${alert.scope ? ` · ${alert.scope}` : ""}${alert.manifest_path ? ` · ${alert.manifest_path}` : ""}${alert.vulnerable_range ? ` · ${alert.vulnerable_range}` : ""}`}
       <tr class="align-top">
         <td class="px-3 py-1.5">
-          <span class="gp-chip" data-kind="label" data-tone={severityTone(alert.severity)}>{severityLabel(alert.severity)}</span>
+          <span class="gp-chip" data-kind="label" data-tone={severityTone(alert.severity)}>
+            {severityLabel(alert.severity)}
+          </span>
         </td>
         <td class="px-3 py-1.5">
           <div class="font-mono text-textPrimary truncate" title={alert.package}>{alert.package}</div>
@@ -1223,15 +1177,22 @@
       {@const location = alert.path ? `${alert.path}${alert.start_line > 0 ? `:${alert.start_line}` : ""}` : "—"}
       <tr class="align-top">
         <td class="px-3 py-1.5">
-          <span class="gp-chip" data-kind="label" data-tone={severityTone(alert.severity)}>{severityLabel(alert.severity)}</span>
+          <span class="gp-chip" data-kind="label" data-tone={severityTone(alert.severity)}>
+            {severityLabel(alert.severity)}
+          </span>
         </td>
         <td class="px-3 py-1.5">
-          <div class="font-mono text-textPrimary truncate" title={alert.rule_id || alert.rule_name}>{alert.rule_id || alert.rule_name || "rule"}</div>
+          <div class="font-mono text-textPrimary truncate" title={alert.rule_id || alert.rule_name}>
+            {alert.rule_id || alert.rule_name || "rule"}
+          </div>
           <div class="text-micro text-textMuted">{alert.title}</div>
         </td>
-        <td class="px-3 py-1.5 font-mono text-textMuted truncate" title={alert.path ? location : undefined}>{location}</td>
+        <td class="px-3 py-1.5 font-mono text-textMuted truncate" title={alert.path ? location : undefined}>
+          {location}
+        </td>
         <td class="px-3 py-1.5 text-textMuted">
-          {alert.tool || "—"}{#if alert.tool_version} {alert.tool_version}{/if}
+          {alert.tool || "—"}{#if alert.tool_version}
+            {alert.tool_version}{/if}
         </td>
         <td class="px-2 py-1.5">
           {#if alert.url}
@@ -1301,7 +1262,9 @@
           data-kind="label"
           data-tone={roleTone(summary.tone)}
           title={summary.headline}
-        >{toneLabel(summary.tone)}</span>
+        >
+          {toneLabel(summary.tone)}
+        </span>
       {/if}
       <!-- Open GitHub alerts keep a header badge of their own: it is the one
            state worth spending header room on, and its tint carries the worst
@@ -1323,19 +1286,15 @@
         aria-describedby="dependabot-permission-note"
         onclick={() => scanDependabot(undefined, { force: true })}
         disabled={checkingGithub}
-        class="gp-btn" data-size="md"
+        class="gp-btn"
+        data-size="md"
         title="Use the GitHub CLI, its credentials, and the network to check Dependabot and code scanning alerts"
       >
         <ShieldAlert size={13} class={checkingGithub ? "animate-pulse" : ""} />
         {checkingGithub ? "Checking GitHub…" : "Check GitHub alerts"}
       </button>
       {#if report}
-        <button
-          type="button"
-          onclick={copyReport}
-          class="gp-btn"
-          title="Copy the full health report as text"
-        >
+        <button type="button" onclick={copyReport} class="gp-btn" title="Copy the full health report as text">
           <Clipboard size={13} />
           {copied ? "Copied" : "Copy report"}
         </button>
@@ -1347,7 +1306,9 @@
           data-variant="primary"
           title={aiReady
             ? `Ask ${aiTarget} for a remediation plan`
-            : $aiReadiness.target === "cloud" ? $aiReadiness.reason : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
+            : $aiReadiness.target === "cloud"
+              ? $aiReadiness.reason
+              : "Needs a local model server. See Settings → Agents → Local model servers. The exact error is reported if none is running."}
         >
           {#if fixing}
             <LoaderCircle size={13} class="animate-spin" />
@@ -1362,7 +1323,8 @@
         type="button"
         onclick={() => scan()}
         disabled={loading}
-        class="gp-btn" data-size="md"
+        class="gp-btn"
+        data-size="md"
         title="Rescan local vulnerabilities, updates, and code health"
       >
         <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
@@ -1383,10 +1345,20 @@
     >
       <Terminal size={13} class="shrink-0 text-textMuted" />
       <span class="shrink-0 text-textMuted">Agent</span>
-      <select aria-label="Health coding agent" bind:value={agentLauncher} class="gp-select max-w-40" data-width-cap="a single select, sized to its option labels">
+      <select
+        aria-label="Health coding agent"
+        bind:value={agentLauncher}
+        class="gp-select max-w-40"
+        data-width-cap="a single select, sized to its option labels"
+      >
         {#each PROMPT_LAUNCHERS as kind (kind)}<option value={kind}>{PROVIDER_LABELS[kind]}</option>{/each}
       </select>
-      <select aria-label="Health agent task" bind:value={agentAction} class="gp-select max-w-44" data-width-cap="a single select, sized to its option labels">
+      <select
+        aria-label="Health agent task"
+        bind:value={agentAction}
+        class="gp-select max-w-44"
+        data-width-cap="a single select, sized to its option labels"
+      >
         {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
       </select>
       <button
@@ -1429,9 +1401,13 @@
         <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
           <p class="text-textMuted">
             {#if agentAction === "deps"}
-              {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
+              {report
+                ? "Attaches the health report shown below."
+                : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
             {:else if agentAction === "secrets"}
-              {secretsReport ? "Attaches the secrets scan shown below: rule, path, line and location, never a value." : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
+              {secretsReport
+                ? "Attaches the secrets scan shown below: rule, path, line and location, never a value."
+                : "No secrets scan is loaded yet; the prompt tells the agent to scan before changing anything."}
             {:else}
               Health attaches no snapshot for this task; the prompt tells the agent to measure first.
             {/if}
@@ -1441,8 +1417,7 @@
             readonly
             value={agentPrompt}
             spellcheck={false}
-            class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
-          ></textarea>
+            class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"></textarea>
         </div>
       {/if}
       {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
@@ -1487,10 +1462,9 @@
         </span>
       </summary>
       <p id="dependabot-permission-note" class="pt-2 leading-relaxed">
-        GitHub alerts are checked when Waylode starts and when this repository
-        opens, unless turned off in Settings → Analysis. The check uses the GitHub CLI,
-        its credentials, and the network to fetch Dependabot and code scanning alerts.
-        Critical and high findings raise a warning.
+        GitHub alerts are checked when Waylode starts and when this repository opens, unless turned off in Settings →
+        Analysis. The check uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning
+        alerts. Critical and high findings raise a warning.
       </p>
     </details>
   {/snippet}
@@ -1575,7 +1549,13 @@
                   <Terminal size={12} />
                   <span>Terminal</span>
                 </button>
-                <button type="button" onclick={copyPlan} class="gp-btn" data-size="sm" title="Copy the remediation plan">
+                <button
+                  type="button"
+                  onclick={copyPlan}
+                  class="gp-btn"
+                  data-size="sm"
+                  title="Copy the remediation plan"
+                >
                   <Clipboard size={12} />
                   {planCopied ? "Copied" : "Copy plan"}
                 </button>
@@ -1638,11 +1618,18 @@
                       </div>
 
                       {#if step.command}
-                        <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface border border-edge font-mono text-meta">
+                        <div
+                          class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-surface border border-edge font-mono text-meta"
+                        >
                           <span class="text-textPrimary truncate">{step.command}</span>
                           {#if res?.status}
-                            <span class="gp-chip shrink-0" data-kind="label" data-tone={res.status === "passed" ? "ok" : "danger"}>
-                              {res.status} {res.duration_ms ? `(${res.duration_ms}ms)` : ""}
+                            <span
+                              class="gp-chip shrink-0"
+                              data-kind="label"
+                              data-tone={res.status === "passed" ? "ok" : "danger"}
+                            >
+                              {res.status}
+                              {res.duration_ms ? `(${res.duration_ms}ms)` : ""}
                             </span>
                           {/if}
                         </div>
@@ -1655,7 +1642,9 @@
                       {/if}
 
                       {#if res?.detail}
-                        <div class="p-2 rounded bg-surface/80 border border-edgeSoft font-mono text-micro text-textMuted whitespace-pre-wrap max-h-32 overflow-y-auto">
+                        <div
+                          class="p-2 rounded bg-surface/80 border border-edgeSoft font-mono text-micro text-textMuted whitespace-pre-wrap max-h-32 overflow-y-auto"
+                        >
                           {res.detail}
                         </div>
                       {/if}
@@ -1685,11 +1674,7 @@
         </HealthSection>
       {/if}
 
-      <HealthSection
-        id="vulnerabilities"
-        count={vulnerabilityCount}
-        tone={facetTone("vulnerabilities")}
-      >
+      <HealthSection id="vulnerabilities" count={vulnerabilityCount} tone={facetTone("vulnerabilities")}>
         {#snippet actions()}
           <div class="gp-segmented" role="group" aria-label="Vulnerability scope">
             <button
@@ -1698,14 +1683,18 @@
               data-active={filter === "all" ? "true" : "false"}
               class="gp-seg-btn"
               onclick={() => (filter = "all")}
-            >All</button>
+            >
+              All
+            </button>
             <button
               type="button"
               aria-pressed={filter === "direct"}
               data-active={filter === "direct" ? "true" : "false"}
               class="gp-seg-btn"
               onclick={() => (filter = "direct")}
-            >Direct</button>
+            >
+              Direct
+            </button>
           </div>
         {/snippet}
         {#if auditCensus}
@@ -1713,7 +1702,10 @@
         {/if}
         {#if !shownReport.npm_cli_present && shownReport.manifests.length > 0}
           <div role="status" class="gp-notice" data-tone="unknown">
-            <div class="min-w-0 flex-1">Install npm on PATH to run <span class="font-mono">npm audit</span> against this lockfile. Waylode does not apply <span class="font-mono">npm audit fix</span>.</div>
+            <div class="min-w-0 flex-1">
+              Install npm on PATH to run <span class="font-mono">npm audit</span> against this lockfile. Waylode does
+              not apply <span class="font-mono">npm audit fix</span>.
+            </div>
           </div>
         {:else if visibleVulns.length === 0}
           {#if shownReport.audit.total !== 0}
@@ -1732,12 +1724,17 @@
             </div>
           {/if}
         {:else}
-          <HealthTable caption="Known vulnerabilities in this repository's dependencies" columns={VULNERABILITY_COLUMNS}>
+          <HealthTable
+            caption="Known vulnerabilities in this repository's dependencies"
+            columns={VULNERABILITY_COLUMNS}
+          >
             {#each keyedList(previewed("vulnerabilities", visibleVulns), (vuln) => `${vuln.ecosystem}:${vuln.name}:${vuln.range}:${vuln.title}`) as { item: vuln, key } (key)}
               {@const vulnWhere = `${vuln.ecosystem}${vuln.is_direct ? " · direct" : " · transitive"}${vuln.range ? ` · ${vuln.range}` : ""}`}
               <tr class="align-top">
                 <td class="px-3 py-1.5">
-                  <span class="gp-chip" data-kind="label" data-tone={severityTone(vuln.severity)}>{severityLabel(vuln.severity)}</span>
+                  <span class="gp-chip" data-kind="label" data-tone={severityTone(vuln.severity)}>
+                    {severityLabel(vuln.severity)}
+                  </span>
                 </td>
                 <td class="px-3 py-1.5">
                   <div class="font-mono text-textPrimary truncate" title={vuln.name}>{vuln.name}</div>
@@ -1770,7 +1767,11 @@
 
       <HealthSection id="issues" count={issuesCount} tone={facetTone("issues")}>
         {#if shownReport.issues.length === 0}
-          <EmptyState icon={ShieldCheck} title="No repository configuration issues were reported by this scan." compact />
+          <EmptyState
+            icon={ShieldCheck}
+            title="No repository configuration issues were reported by this scan."
+            compact
+          />
         {:else}
           <div class="space-y-1.5">
             {#each keyedList(previewed("issues", shownReport.issues), (issue) => `${issue.code}:${issue.path ?? ""}:${issue.message}`) as { item: issue, key } (key)}
@@ -1868,8 +1869,10 @@
                   <div>{pkg.path} · {pkg.package_manager}{pkg.lockfile ? ` · ${pkg.lockfile}` : ""}</div>
                   <div>
                     {pkg.dep_count} deps · {pkg.dev_dep_count} dev
-                    {#if pkg.has_workspaces} · workspaces{/if}
-                    {#if pkg.license} · {pkg.license}{/if}
+                    {#if pkg.has_workspaces}
+                      · workspaces{/if}
+                    {#if pkg.license}
+                      · {pkg.license}{/if}
                   </div>
                   {#if pkg.engines_node}
                     <div>engines.node {pkg.engines_node}</div>
@@ -1904,7 +1907,9 @@
                 <dt class="text-textPrimary font-medium truncate">{eco.family}</dt>
                 <dd class="text-textMuted min-w-0">
                   <div>{eco.note}</div>
-                  <ul class="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-micro opacity-70 [overflow-wrap:anywhere]">
+                  <ul
+                    class="mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 font-mono text-micro opacity-70 [overflow-wrap:anywhere]"
+                  >
                     {#each keyedList(shown, (path) => path) as { item: path, key: pathKey } (pathKey)}
                       <li class="min-w-0 max-w-full">{path}</li>
                     {/each}
@@ -1946,16 +1951,16 @@
               </div>
             </div>
             <p class="mt-2 text-meta text-textMuted">
-              Agents query this map for symbol search, impact, traces and dead symbols. A dash means that count was
-              not stored, not that it is zero.
+              Agents query this map for symbol search, impact, traces and dead symbols. A dash means that count was not
+              stored, not that it is zero.
             </p>
           </div>
         {:else if codegraph}
           {#if codegraphReadError}
             <div role="status" class="gp-notice" data-tone="unknown">
               <div class="min-w-0 flex-1">
-                Couldn't read the code map status: {codegraphReadError}. That is not the same as
-                there being no code map.
+                Couldn't read the code map status: {codegraphReadError}. That is not the same as there being no code
+                map.
               </div>
             </div>
           {:else}
@@ -1983,8 +1988,8 @@
         {#if codegraph?.available && !deadSymbolsAvailable}
           <div role="status" class="gp-notice" data-tone="unknown">
             <div class="min-w-0 flex-1">
-              Dead-code check couldn't run{#if deadSymbolsReason}: {deadSymbolsReason}{/if}.
-              That is not the same as finding no unreferenced symbols.
+              Dead-code check couldn't run{#if deadSymbolsReason}: {deadSymbolsReason}{/if}. That is not the same as
+              finding no unreferenced symbols.
             </div>
           </div>
         {:else if deadSymbolsAvailable && deadSymbols.length === 0 && !deadSymbolsIncomplete}
@@ -2001,7 +2006,9 @@
           <HealthTable caption="Symbols the code map found no reference to" columns={DEAD_CODE_COLUMNS}>
             {#each keyedList(previewed("dead-code", deadSymbols), (sym) => `${sym.file_path}:${sym.symbol_name}`) as { item: sym, key } (key)}
               <tr>
-                <td class="px-3 py-1.5 font-mono text-textPrimary font-medium truncate" title={sym.symbol_name}>{sym.symbol_name}</td>
+                <td class="px-3 py-1.5 font-mono text-textPrimary font-medium truncate" title={sym.symbol_name}>
+                  {sym.symbol_name}
+                </td>
                 <td class="px-3 py-1.5 font-mono text-textMuted truncate" title={sym.file_path}>{sym.file_path}</td>
                 <td class="px-3 py-1.5 font-mono text-textMuted">{(sym.confidence * 100).toFixed(0)}%</td>
                 <td class="px-3 py-1.5 text-textMuted">
@@ -2018,11 +2025,7 @@
               </tr>
             {/each}
           </HealthTable>
-          <ListPreviewToggle
-            total={deadSymbols.length}
-            noun="candidates"
-            bind:expanded={expandedLists["dead-code"]}
-          />
+          <ListPreviewToggle total={deadSymbols.length} noun="candidates" bind:expanded={expandedLists["dead-code"]} />
         {:else if codegraph && !codegraph.available && !codegraphReadError}
           <MissingToolNotice
             repoPath={$currentRepoPath}

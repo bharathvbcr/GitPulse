@@ -9,7 +9,9 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     let now = 1_000;
     const activity = createSessionActivity(() => now);
     let publishes = 0;
-    const stop = activity.subscribe(() => { publishes++; });
+    const stop = activity.subscribe(() => {
+      publishes++;
+    });
     const base = publishes; // the subscribe call itself
     for (let i = 0; i < 50; i++) {
       now += 30;
@@ -25,7 +27,9 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     activity.input("term-1", "a");
     activity.announce({ session: "term-1", channel: "hook", event: "permission_prompt", detail: null, age_ms: 0 });
     let publishes = 0;
-    const stop = activity.subscribe(() => { publishes++; });
+    const stop = activity.subscribe(() => {
+      publishes++;
+    });
     const base = publishes;
     now += 50;
     expect(activity.input("term-1", "y")).toBe(true);
@@ -43,7 +47,9 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     activity.output("term-1");
     vi.advanceTimersByTime(ACTIVITY_PUBLISH_MS * 2);
     let seen: number | null | undefined;
-    const stop = activity.subscribe((map) => { seen = map.get("term-1")?.lastInputAt; });
+    const stop = activity.subscribe((map) => {
+      seen = map.get("term-1")?.lastInputAt;
+    });
     stop();
     expect(seen).toBe(5_000);
   });
@@ -54,8 +60,12 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     activity.input("term-1", "a");
     let structural = 0;
     let plain = 0;
-    const stopA = activity.subscribeStructural(() => { structural++; });
-    const stopB = activity.subscribe(() => { plain++; });
+    const stopA = activity.subscribeStructural(() => {
+      structural++;
+    });
+    const stopB = activity.subscribe(() => {
+      plain++;
+    });
     const structuralBase = structural;
     const plainBase = plain;
     for (let second = 0; second < 10; second++) {
@@ -74,7 +84,9 @@ describe("what a keystroke and a second of output cost subscribers", () => {
     const activity = createSessionActivity(() => now);
     activity.output("term-1");
     let structural = 0;
-    const stop = activity.subscribeStructural(() => { structural++; });
+    const stop = activity.subscribeStructural(() => {
+      structural++;
+    });
     const base = structural;
     now += ACTIVITY_PUBLISH_MS;
     activity.title("term-1", "npm run dev");

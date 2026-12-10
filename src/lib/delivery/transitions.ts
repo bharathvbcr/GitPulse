@@ -59,10 +59,7 @@ function byId<T extends PhasedRow>(rows: readonly T[]): Map<string, T> {
  * `previous` empty returns nothing at all — the first observation of a session
  * establishes the baseline and announces none of it.
  */
-export function settledSince<T extends PhasedRow>(
-  previous: readonly T[],
-  next: readonly T[],
-): PhaseTransition<T>[] {
+export function settledSince<T extends PhasedRow>(previous: readonly T[], next: readonly T[]): PhaseTransition<T>[] {
   if (previous.length === 0) return [];
   const before = byId(previous);
   const transitions: PhaseTransition<T>[] = [];

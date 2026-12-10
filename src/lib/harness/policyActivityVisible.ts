@@ -16,7 +16,5 @@ export function policyActivityVisible(
   actionCount: number,
   statusError: string | null,
 ): boolean {
-  return (
-    harnessPermissionMode(harness) !== "unguarded" || actionCount > 0 || statusError !== null
-  );
+  return harnessPermissionMode(harness) !== "unguarded" || actionCount > 0 || statusError !== null;
 }

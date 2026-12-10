@@ -12,12 +12,7 @@ import {
   type StashEntry,
 } from "../../../src/lib/stores/repoStore";
 import { memoryStorage } from "../../../src/lib/repos/persist";
-import {
-  tabProps,
-  handleTablistKeydown,
-  tabId,
-  panelId,
-} from "../../../src/lib/dom/tablist";
+import { tabProps, handleTablistKeydown, tabId, panelId } from "../../../src/lib/dom/tablist";
 import { stripMarkupComments } from "../../../src/lib/dom/markupText";
 
 const here = path.dirname(fileURLToPath(import.meta.url));

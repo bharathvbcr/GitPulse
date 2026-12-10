@@ -18,16 +18,10 @@ export default function RootLayout() {
           }}
         >
           <Stack.Screen name="index" options={{ title: "Waylode Control Plane" }} />
-          <Stack.Screen
-            name="approvals/[ticketId]"
-            options={{ title: "Approval Request", presentation: "modal" }}
-          />
+          <Stack.Screen name="approvals/[ticketId]" options={{ title: "Approval Request", presentation: "modal" }} />
           <Stack.Screen name="sessions/[key]" options={{ title: "Session Detail" }} />
           <Stack.Screen name="pair" options={{ title: "QR Pairing & Devices" }} />
-          <Stack.Screen
-            name="pty/[sessionKey]"
-            options={{ title: "PTY Drawer (Read-Only)", presentation: "modal" }}
-          />
+          <Stack.Screen name="pty/[sessionKey]" options={{ title: "PTY Drawer (Read-Only)", presentation: "modal" }} />
         </Stack>
       </ControlPlaneProvider>
     </SafeAreaProvider>

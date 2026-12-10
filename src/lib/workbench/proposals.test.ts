@@ -3,13 +3,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { latestEnhancement, listEnhancements, WorkbenchError } from "./client";
 import { refine, storedRefine, task } from "./proposals.fixtures";
 import {
-  applyConflict, applyRefine, confirmReviewed, dismissRefine, refineDiff, refineResult,
-  requestRefine, selectableParts, MAX_REVIEWED_RELATED,
+  applyConflict,
+  applyRefine,
+  confirmReviewed,
+  dismissRefine,
+  refineDiff,
+  refineResult,
+  requestRefine,
+  selectableParts,
+  MAX_REVIEWED_RELATED,
 } from "./proposals";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
-beforeEach(() => { native.mockReset(); });
+beforeEach(() => {
+  native.mockReset();
+});
 
 const wire = (n = 0) => JSON.parse(String((native.mock.calls[n]?.[1] as { input: string } | undefined)?.input));
 const method = (n = 0) => (native.mock.calls[n]?.[1] as { method: string } | undefined)?.method;
@@ -31,7 +40,9 @@ describe("refinement", () => {
     expect(diff.criteria.map((c) => c.state)).toEqual(["present", "add"]);
     expect(diff.duplicates[0]?.state).toBe("add");
     expect(refineDiff({ ...task, revision: 5 }, result).stale).toBe(true);
-    expect(refineDiff({ ...task, links: [{ kind: "duplicate_of", item_id: "t9" }] }, result).duplicates[0]?.state).toBe("present");
+    expect(refineDiff({ ...task, links: [{ kind: "duplicate_of", item_id: "t9" }] }, result).duplicates[0]?.state).toBe(
+      "present",
+    );
   });
   it("reads the stored proposal back for the revision an accept is conditional on", async () => {
     native.mockResolvedValueOnce(JSON.stringify(refine())).mockResolvedValueOnce(JSON.stringify(storedRefine()));
@@ -56,20 +67,61 @@ describe("refinement", () => {
   });
   it("accepts the selected parts of the stored proposal at the reviewed revisions", async () => {
     const result = { ...refineResult(refine()), enhancement_revision: 2 };
-    native.mockResolvedValueOnce(JSON.stringify({ ok: true, outcome: "applied", revision: 5, criteria_added: 1, links_added: 0, created_item_ids: ["ft-a"] }));
+    native.mockResolvedValueOnce(
+      JSON.stringify({
+        ok: true,
+        outcome: "applied",
+        revision: 5,
+        criteria_added: 1,
+        links_added: 0,
+        created_item_ids: ["ft-a"],
+      }),
+    );
     const receipt = await applyRefine("/r", result, ["acceptance_criteria", "split_into"]);
-    expect(receipt).toEqual({ outcome: "applied", revision: 5, criteriaAdded: 1, linksAdded: 0, createdTaskIds: ["ft-a"] });
+    expect(receipt).toEqual({
+      outcome: "applied",
+      revision: 5,
+      criteriaAdded: 1,
+      linksAdded: 0,
+      createdTaskIds: ["ft-a"],
+    });
     expect(method()).toBe("proposals.apply");
-    expect(wire()).toEqual({ repo_path: "/r", id: "enh-1", expected_revision: 2, expected_task_revision: 4, fields: ["acceptance_criteria", "split_into"], reviewed_related: [] });
+    expect(wire()).toEqual({
+      repo_path: "/r",
+      id: "enh-1",
+      expected_revision: 2,
+      expected_task_revision: 4,
+      fields: ["acceptance_criteria", "split_into"],
+      reviewed_related: [],
+    });
     expect(wire()).not.toHaveProperty("split_ids");
   });
   it("a split that looks like open work holds the accept until the person names those tasks", async () => {
     const result = { ...refineResult(refine()), enhancement_revision: 2 };
-    native.mockResolvedValueOnce(JSON.stringify({ ok: false, outcome: "related_tasks_exist", scan_complete: true,
-      splits: [{ index: 0, title: "Indexer", related: [{ item_id: "ft-2", title: "Index things", status: "ready" }] }] }));
-    expect(await applyRefine("/r", result, ["split_into"])).toEqual({ outcome: "related_tasks_exist",
-      splits: [{ index: 0, title: "Indexer", related: [{ item_id: "ft-2", title: "Index things", status: "ready" }] }] });
-    native.mockResolvedValueOnce(JSON.stringify({ ok: true, outcome: "applied", revision: 5, criteria_added: 0, links_added: 0, created_item_ids: ["ft-a"] }));
+    native.mockResolvedValueOnce(
+      JSON.stringify({
+        ok: false,
+        outcome: "related_tasks_exist",
+        scan_complete: true,
+        splits: [
+          { index: 0, title: "Indexer", related: [{ item_id: "ft-2", title: "Index things", status: "ready" }] },
+        ],
+      }),
+    );
+    expect(await applyRefine("/r", result, ["split_into"])).toEqual({
+      outcome: "related_tasks_exist",
+      splits: [{ index: 0, title: "Indexer", related: [{ item_id: "ft-2", title: "Index things", status: "ready" }] }],
+    });
+    native.mockResolvedValueOnce(
+      JSON.stringify({
+        ok: true,
+        outcome: "applied",
+        revision: 5,
+        criteria_added: 0,
+        links_added: 0,
+        created_item_ids: ["ft-a"],
+      }),
+    );
     expect((await applyRefine("/r", result, ["split_into"], ["ft-2"])).outcome).toBe("applied");
     expect(wire(1)).toMatchObject({ reviewed_related: ["ft-2"] });
     native.mockResolvedValueOnce(JSON.stringify({ ok: true, outcome: "related_tasks_exist", splits: [] }));
@@ -77,8 +129,13 @@ describe("refinement", () => {
   });
   it("a stale task is a visible refusal", async () => {
     const result = { ...refineResult(refine()), enhancement_revision: 2 };
-    native.mockRejectedValueOnce({ code: "revision_conflict", message: "the task changed before refinement acceptance" });
-    await expect(applyRefine("/r", result, ["acceptance_criteria"])).rejects.toMatchObject({ code: "revision_conflict" });
+    native.mockRejectedValueOnce({
+      code: "revision_conflict",
+      message: "the task changed before refinement acceptance",
+    });
+    await expect(applyRefine("/r", result, ["acceptance_criteria"])).rejects.toMatchObject({
+      code: "revision_conflict",
+    });
   });
   it("rejecting a proposal dismisses the stored one at its revision", async () => {
     native.mockResolvedValueOnce(JSON.stringify({ ok: true }));
@@ -89,8 +146,22 @@ describe("refinement", () => {
 });
 
 describe("stored refinements stay out of the text suggestions list", () => {
-  const text = { id: "e0", revision: 2, updated_at: 1, state: "ready", task_id: "t1", source_revision: 4, fields: ["title"], provider: "p", model: "m", automatic: false, created_at: 1, expires_at: 2 };
-  const rows = (items: unknown[]) => JSON.stringify({ ok: true, items, shown: items.length, total: items.length, has_more: false, next_cursor: null });
+  const text = {
+    id: "e0",
+    revision: 2,
+    updated_at: 1,
+    state: "ready",
+    task_id: "t1",
+    source_revision: 4,
+    fields: ["title"],
+    provider: "p",
+    model: "m",
+    automatic: false,
+    created_at: 1,
+    expires_at: 2,
+  };
+  const rows = (items: unknown[]) =>
+    JSON.stringify({ ok: true, items, shown: items.length, total: items.length, has_more: false, next_cursor: null });
   it("a ready refinement newer than a text proposal does not hide it, and is not decoded as one", async () => {
     native.mockResolvedValueOnce(rows([storedRefine().item, text]));
     expect((await listEnhancements("t1")).items.map((row) => row.id)).toEqual(["e0"]);
@@ -101,7 +172,8 @@ describe("stored refinements stay out of the text suggestions list", () => {
 });
 
 describe("the reviewed set accumulates across refusals", () => {
-  const page = (from: number, to: number) => Array.from({ length: to - from }, (_, n) => ({ item_id: `ft-${from + n}` }));
+  const page = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, n) => ({ item_id: `ft-${from + n}` }));
   it("adds what the person was just shown to what they confirmed before, never replacing it", () => {
     const first = confirmReviewed([], page(0, 25));
     expect(first).toHaveLength(25);
@@ -110,21 +182,44 @@ describe("the reviewed set accumulates across refusals", () => {
     expect(second.slice(0, 25)).toEqual(first);
   });
   it("lists an id once however often it is shown, and ignores blank ids", () => {
-    expect(confirmReviewed(["ft-1"], [{ item_id: "ft-1" }, { item_id: " ft-1 " }, { item_id: "ft-2" }, { item_id: "" }, { item_id: "   " }])).toEqual(["ft-1", "ft-2"]);
+    expect(
+      confirmReviewed(
+        ["ft-1"],
+        [{ item_id: "ft-1" }, { item_id: " ft-1 " }, { item_id: "ft-2" }, { item_id: "" }, { item_id: "   " }],
+      ),
+    ).toEqual(["ft-1", "ft-2"]);
     expect(confirmReviewed([], [])).toEqual([]);
   });
   it("never carries more than the host accepts in one call", () => {
-    const carried = confirmReviewed(confirmReviewed([], page(0, MAX_REVIEWED_RELATED - 1)), page(MAX_REVIEWED_RELATED - 1, MAX_REVIEWED_RELATED + 40));
+    const carried = confirmReviewed(
+      confirmReviewed([], page(0, MAX_REVIEWED_RELATED - 1)),
+      page(MAX_REVIEWED_RELATED - 1, MAX_REVIEWED_RELATED + 40),
+    );
     expect(carried).toHaveLength(MAX_REVIEWED_RELATED);
     expect(new Set(carried).size).toBe(MAX_REVIEWED_RELATED);
   });
 });
 
 describe("the refine diff compares criteria trimmed, on both sides", () => {
-  const result = (criteria: string[]) => refineResult(refine({ proposal: { acceptance_criteria: criteria.map((text) => ({ text, cites: [] })), split_into: [], duplicate_of: [] } }));
+  const result = (criteria: string[]) =>
+    refineResult(
+      refine({
+        proposal: {
+          acceptance_criteria: criteria.map((text) => ({ text, cites: [] })),
+          split_into: [],
+          duplicate_of: [],
+        },
+      }),
+    );
   it("a criterion differing only in whitespace is already on the task", () => {
-    const diff = refineDiff({ ...task, acceptance_criteria: ["  Existing\n"] }, result(["Existing", "\tExisting  ", "Fresh"]));
-    expect(diff.criteria.map((c) => [c.text, c.state])).toEqual([["Existing", "present"], ["Fresh", "add"]]);
+    const diff = refineDiff(
+      { ...task, acceptance_criteria: ["  Existing\n"] },
+      result(["Existing", "\tExisting  ", "Fresh"]),
+    );
+    expect(diff.criteria.map((c) => [c.text, c.state])).toEqual([
+      ["Existing", "present"],
+      ["Fresh", "add"],
+    ]);
   });
   it("a whitespace-only criterion is not a criterion, and a repeat within the proposal is one", () => {
     const diff = refineDiff(task, result(["   ", "", "Fresh", " Fresh "]));
@@ -141,11 +236,17 @@ describe("locked fields are never selectable", () => {
   });
   it("an unlocked task starts with criteria ticked only when something is new", () => {
     expect(selectableParts(task, refineResult(refine())).initial).toEqual(["acceptance_criteria"]);
-    const nothingNew = refineResult(refine({ proposal: { acceptance_criteria: [{ text: " Existing ", cites: [] }], split_into: [], duplicate_of: [] } }));
+    const nothingNew = refineResult(
+      refine({
+        proposal: { acceptance_criteria: [{ text: " Existing ", cites: [] }], split_into: [], duplicate_of: [] },
+      }),
+    );
     expect(selectableParts(task, nothingNew).initial).toEqual([]);
   });
   it("title and description locks do not lock a refinement part", () => {
-    expect(selectableParts({ ...task, locked_fields: ["title", "description"] }, refineResult(refine())).locked).toEqual([]);
+    expect(
+      selectableParts({ ...task, locked_fields: ["title", "description"] }, refineResult(refine())).locked,
+    ).toEqual([]);
   });
 });
 
@@ -153,7 +254,9 @@ describe("a refused apply says which side moved", () => {
   const reviewed = { ...refineResult(refine()), enhancement_revision: 2 };
   it("names a proposal that was settled elsewhere before it names the task", () => {
     expect(applyConflict(reviewed, task, { state: "dismissed", revision: 3 })).toMatchObject({ cause: "proposal" });
-    expect(applyConflict(reviewed, { ...task, revision: 9 }, { state: "accepted", revision: 3 }).message).toMatch(/already applied/i);
+    expect(applyConflict(reviewed, { ...task, revision: 9 }, { state: "accepted", revision: 3 }).message).toMatch(
+      /already applied/i,
+    );
     expect(applyConflict(reviewed, task, { state: "dismissed", revision: 3 }).message).toMatch(/dismissed/i);
     expect(applyConflict(reviewed, task, { state: "ready", revision: 3 })).toMatchObject({ cause: "proposal" });
   });
@@ -177,11 +280,28 @@ describe("adversarial: the apply path's reviewed set across several held splits"
     native.mockReset();
     native.mockImplementation(async (_cmd, args) => {
       const sent = JSON.parse(String((args as { input: string }).input)) as { reviewed_related: string[] };
-      const splits = perSplit.map((related, index) => ({ index, title: `S${index}`,
-        related: related.filter((r) => !sent.reviewed_related.includes(r.item_id)).slice(0, 25).map((r) => ({ ...r, title: r.item_id, status: "todo" })) }))
+      const splits = perSplit
+        .map((related, index) => ({
+          index,
+          title: `S${index}`,
+          related: related
+            .filter((r) => !sent.reviewed_related.includes(r.item_id))
+            .slice(0, 25)
+            .map((r) => ({ ...r, title: r.item_id, status: "todo" })),
+        }))
         .filter((split) => split.related.length > 0);
-      return JSON.stringify(splits.length ? { ok: false, outcome: "related_tasks_exist", scan_complete: true, splits }
-        : { ok: true, outcome: "applied", revision: 5, criteria_added: 0, links_added: 0, created_item_ids: perSplit.map((_, n) => `ft-s${n}`) });
+      return JSON.stringify(
+        splits.length
+          ? { ok: false, outcome: "related_tasks_exist", scan_complete: true, splits }
+          : {
+              ok: true,
+              outcome: "applied",
+              revision: 5,
+              criteria_added: 0,
+              links_added: 0,
+              created_item_ids: perSplit.map((_, n) => `ft-s${n}`),
+            },
+      );
     });
   };
   const ids = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => ({ item_id: `${prefix}-${i}` }));
@@ -193,7 +313,10 @@ describe("adversarial: the apply path's reviewed set across several held splits"
     while (outcome.outcome === "related_tasks_exist") {
       if (++rounds > 10) throw new Error("the review does not converge");
       // Exactly what TaskRefine's "apply anyway" passes: every split's related rows.
-      reviewed = confirmReviewed(reviewed, outcome.splits.flatMap((split) => split.related));
+      reviewed = confirmReviewed(
+        reviewed,
+        outcome.splits.flatMap((split) => split.related),
+      );
       outcome = await applyRefine("/r", result, ["split_into"], reviewed);
     }
     return { rounds, reviewed: reviewed.length, outcome: outcome.outcome };

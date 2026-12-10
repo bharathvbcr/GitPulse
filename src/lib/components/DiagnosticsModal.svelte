@@ -2,13 +2,7 @@
   import type { DaemonStatus, Degraded, PersistedLog as PersistedLogShape } from "../diagnostics/types";
   import type { DiagnosticEntry, DiagnosticGroup, DiagnosticSeverity } from "../diagnostics/diagnostics";
 
-  export type BackendDiagnosticStatus =
-    | "idle"
-    | "loading"
-    | "healthy"
-    | "degraded"
-    | "unavailable"
-    | "empty";
+  export type BackendDiagnosticStatus = "idle" | "loading" | "healthy" | "degraded" | "unavailable" | "empty";
 
   /**
    * Classifies the two independent backend readers without letting a partial
@@ -47,11 +41,7 @@
   }
 
   /** A response belongs to the currently visible opening of the dialog. */
-  export function isCurrentBackendLoad(
-    generation: number,
-    currentGeneration: number,
-    open: boolean,
-  ): boolean {
+  export function isCurrentBackendLoad(generation: number, currentGeneration: number, open: boolean): boolean {
     return open && generation === currentGeneration;
   }
 
@@ -77,29 +67,15 @@
     redactDiagnosticText,
     staleBuildNote,
   } from "../diagnostics/diagnostics";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
   import { invoke } from "../ipc/invoke";
-  import {
-    formatDiagnosticFailure,
-    withBackendLogSection,
-    withPersistedLogSection,
-  } from "../diagnostics/report";
+  import { formatDiagnosticFailure, withBackendLogSection, withPersistedLogSection } from "../diagnostics/report";
   import { unreadablePersistedLog, type PersistedLog } from "../diagnostics/types";
-  import {
-    readLogFiles,
-    revealLogFolder,
-    setDetailedLogging,
-    type LogFilesReport,
-  } from "../diagnostics/logFiles";
+  import { readLogFiles, revealLogFolder, setDetailedLogging, type LogFilesReport } from "../diagnostics/logFiles";
   import {
     buildIssueReport,
     formatLogBytes,
@@ -111,7 +87,18 @@
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
+  import {
+    TriangleAlert,
+    CircleAlert,
+    ChevronDown,
+    ClipboardCopy,
+    Copy,
+    Trash2,
+    Activity,
+    Check,
+    FolderOpen,
+    Bug,
+  } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -163,9 +150,7 @@
 
   let visibleGroups = $derived(
     groupDiagnostics(
-      ($diagnostics as readonly DiagnosticEntry[]).filter(
-        (entry) => filter === "all" || entry.severity === filter,
-      ),
+      ($diagnostics as readonly DiagnosticEntry[]).filter((entry) => filter === "all" || entry.severity === filter),
     ),
   );
   /** Which groups have their occurrence list open, by group key. */
@@ -174,12 +159,8 @@
   let selected = $state<Record<string, boolean>>({});
   let selectedGroups = $derived(visibleGroups.filter((group) => selected[group.key] === true));
   let selectedEntries = $derived(selectedDiagnosticEntries(visibleGroups, selected));
-  let allVisibleSelected = $derived(
-    visibleGroups.length > 0 && selectedGroups.length === visibleGroups.length,
-  );
-  let someVisibleSelected = $derived(
-    selectedGroups.length > 0 && selectedGroups.length < visibleGroups.length,
-  );
+  let allVisibleSelected = $derived(visibleGroups.length > 0 && selectedGroups.length === visibleGroups.length);
+  let someVisibleSelected = $derived(selectedGroups.length > 0 && selectedGroups.length < visibleGroups.length);
   let hiddenNotice = $derived(hiddenByFilterNotice(filter, $diagnostics.length));
   let errorCount = $derived(
     ($diagnostics as readonly DiagnosticEntry[]).reduce(
@@ -213,7 +194,8 @@
 
   /** What to say about the attribution daemon, or null when there is nothing to say. */
   function daemonNoticeFor(status: DaemonStatus): string | null {
-    if (status.error) return `The attribution daemon couldn't be checked: ${redactDiagnosticText(String(status.error))}`;
+    if (status.error)
+      return `The attribution daemon couldn't be checked: ${redactDiagnosticText(String(status.error))}`;
     if (!status.running || !status.mismatch) return null;
     return `A wayloded daemon from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
   }
@@ -227,21 +209,14 @@
     ]);
     if (!isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)) return;
 
-    backendLines =
-      memoryResult.status === "fulfilled"
-        ? memoryResult.value.map(redactDiagnosticText)
-        : [];
-    memoryReadError = memoryResult.status === "rejected"
-      ? formatDiagnosticFailure(memoryResult.reason)
-      : null;
+    backendLines = memoryResult.status === "fulfilled" ? memoryResult.value.map(redactDiagnosticText) : [];
+    memoryReadError = memoryResult.status === "rejected" ? formatDiagnosticFailure(memoryResult.reason) : null;
     persistedLog =
       persistedResult.status === "fulfilled"
         ? {
             path: redactDiagnosticText(persistedResult.value.path),
             lines: persistedResult.value.lines.map(redactDiagnosticText),
-            degraded: persistedResult.value.degraded
-              ? redactDiagnosticText(persistedResult.value.degraded)
-              : null,
+            degraded: persistedResult.value.degraded ? redactDiagnosticText(persistedResult.value.degraded) : null,
           }
         : unreadablePersistedLog(formatDiagnosticFailure(persistedResult.reason));
     // A background thread that panicked and is being retried. Best effort: an
@@ -256,8 +231,7 @@
             stopped: d.stopped === true,
           }))
         : [];
-    daemonNotice =
-      daemonResult.status === "fulfilled" ? daemonNoticeFor(daemonResult.value) : null;
+    daemonNotice = daemonResult.status === "fulfilled" ? daemonNoticeFor(daemonResult.value) : null;
     backendStatus = classifyBackendDiagnostics(memoryReadError, backendLines, persistedLog);
   }
 
@@ -410,14 +384,12 @@
 
   /** The full report from what is loaded now: frontend ring, backend tails, durable tail. */
   function assembleReport(): string {
-    let report = withBackendLogSection(formatDiagnosticReport($diagnostics, new Date(), APP_VERSION, $diagnosticHealth), backendLines);
+    let report = withBackendLogSection(
+      formatDiagnosticReport($diagnostics, new Date(), APP_VERSION, $diagnosticHealth),
+      backendLines,
+    );
     if (memoryReadError) {
-      report = [
-        report,
-        "",
-        "Backend memory log — unavailable",
-        `  ! couldn't be read: ${memoryReadError}`,
-      ].join("\n");
+      report = [report, "", "Backend memory log — unavailable", `  ! couldn't be read: ${memoryReadError}`].join("\n");
     }
     return withPersistedLogSection(
       report,
@@ -579,7 +551,12 @@
         <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
           <Activity size={16} class="text-accent" />
           <span>Diagnostics</span>
-          <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+          <span
+            class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal"
+            data-app-version
+          >
+            v{APP_VERSION}
+          </span>
         </div>
         <div class="gp-segmented" role="group" aria-label="Filter by severity">
           {#each FILTERS as option (option.value)}
@@ -593,7 +570,9 @@
             >
               <span>{option.label}</span>
               {#if option.value === "error" && errorCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
+                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">
+                  {errorCount}
+                </span>
               {:else if option.value === "warning" && warningCount > 0}
                 <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
               {/if}
@@ -617,13 +596,13 @@
                     ? 'bg-danger'
                     : 'bg-textMuted'}"
             ></span>
-            <span class="font-medium text-textPrimary" role="status" aria-live="polite">{backendStatusLabel(backendStatus)}</span>
+            <span class="font-medium text-textPrimary" role="status" aria-live="polite">
+              {backendStatusLabel(backendStatus)}
+            </span>
             {#if backendStatus === "degraded" || backendStatus === "unavailable"}
-              <button
-                type="button"
-                class="gp-btn px-2! ml-auto" data-size="sm"
-                onclick={() => void beginBackendLoad()}
-              >Try again</button>
+              <button type="button" class="gp-btn px-2! ml-auto" data-size="sm" onclick={() => void beginBackendLoad()}>
+                Try again
+              </button>
             {/if}
           </div>
 
@@ -631,17 +610,28 @@
             <div class="flex items-center gap-2" role="status" aria-live="polite">
               <span>{diagnosticPersistenceLabel($diagnosticHealth)}</span>
               {#if $diagnosticHealth.persistence === "memory-only"}
-                <button type="button" class="gp-btn px-2! ml-auto" data-size="sm" onclick={() => diagnostics.retryPersistence()}>Try saving again</button>
+                <button
+                  type="button"
+                  class="gp-btn px-2! ml-auto"
+                  data-size="sm"
+                  onclick={() => diagnostics.retryPersistence()}
+                >
+                  Try saving again
+                </button>
               {/if}
             </div>
             {#if $diagnosticHealth.persistenceError}
               <p class="text-meta text-warn wrap-break-word">{$diagnosticHealth.persistenceError}</p>
             {/if}
             {#if $diagnosticHealth.restorationError}
-              <p class="text-meta text-warn wrap-break-word">Saved history incomplete: {$diagnosticHealth.restorationError}</p>
+              <p class="text-meta text-warn wrap-break-word">
+                Saved history incomplete: {$diagnosticHealth.restorationError}
+              </p>
             {/if}
             {#if $diagnosticHealth.suppressedRuntimeEvents > 0}
-              <p class="text-meta text-textMuted">{$diagnosticHealth.suppressedRuntimeEvents} runtime notifications suppressed this session.</p>
+              <p class="text-meta text-textMuted">
+                {$diagnosticHealth.suppressedRuntimeEvents} runtime notifications suppressed this session.
+              </p>
             {/if}
           </div>
 
@@ -653,7 +643,9 @@
           {/if}
           {#each degradedSubsystems as degraded (degraded.subsystem)}
             <p class="text-meta text-warn wrap-break-word">
-              {degraded.subsystem} hit an internal error{degraded.panics > 1 ? ` ${degraded.panics} times` : ""} and {degraded.stopped ? "has stopped; restart Waylode to bring it back" : "is retrying"}: {degraded.reason}
+              {degraded.subsystem} hit an internal error{degraded.panics > 1 ? ` ${degraded.panics} times` : ""} and {degraded.stopped
+                ? "has stopped; restart Waylode to bring it back"
+                : "is retrying"}: {degraded.reason}
             </p>
           {/each}
           {#if persistedLog?.degraded}
@@ -665,14 +657,24 @@
 
           {#if backendLines.length > 0}
             <details open={$diagnostics.length === 0}>
-              <summary class="cursor-pointer text-meta text-textMuted">Current session ({backendLines.length} lines)</summary>
-              <pre class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap wrap-break-word font-mono text-micro leading-relaxed text-textPrimary select-text">{backendLines.join("\n")}</pre>
+              <summary class="cursor-pointer text-meta text-textMuted">
+                Current session ({backendLines.length} lines)
+              </summary>
+              <pre
+                class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap wrap-break-word font-mono text-micro leading-relaxed text-textPrimary select-text">{backendLines.join(
+                  "\n",
+                )}</pre>
             </details>
           {/if}
           {#if persistedLog && persistedLog.lines.length > 0}
             <details open={$diagnostics.length === 0}>
-              <summary class="cursor-pointer text-meta text-textMuted">Durable history ({persistedLog.lines.length} lines)</summary>
-              <pre class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap wrap-break-word font-mono text-micro leading-relaxed text-textPrimary select-text">{persistedLog.lines.join("\n")}</pre>
+              <summary class="cursor-pointer text-meta text-textMuted">
+                Durable history ({persistedLog.lines.length} lines)
+              </summary>
+              <pre
+                class="mt-1 max-h-40 overflow-auto whitespace-pre-wrap wrap-break-word font-mono text-micro leading-relaxed text-textPrimary select-text">{persistedLog.lines.join(
+                  "\n",
+                )}</pre>
             </details>
           {/if}
         </section>
@@ -692,12 +694,7 @@
           {#if selectedGroups.length > 0}
             <div class="flex items-center gap-2">
               <span class="text-micro text-textMuted">{selectedGroups.length} selected</span>
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                onclick={clearSelection}
-              >Clear selection</button>
+              <button type="button" class="gp-btn" data-size="sm" onclick={clearSelection}>Clear selection</button>
             </div>
           {/if}
         </div>
@@ -717,7 +714,9 @@
                 <TriangleAlert size={12} class="text-warn shrink-0" />
               {/if}
               <span class="text-micro font-semibold {tone}">{group.severity}</span>
-              <span class="px-1.5 py-px rounded-sm bg-surfaceHover text-micro text-textMuted font-mono">{group.source}</span>
+              <span class="px-1.5 py-px rounded-sm bg-surfaceHover text-micro text-textMuted font-mono">
+                {group.source}
+              </span>
               <!-- Only entries that did not come from the running build are
                    marked, so the badge means something when it appears: the
                    ring is persisted, so a log can outlive the build that
@@ -726,9 +725,13 @@
                 <span
                   class="px-1.5 py-px rounded-sm bg-warn/15 text-micro text-warn/90 font-mono shrink-0"
                   title="Recorded by {group.version ?? 'an earlier build'}; this app is running {APP_VERSION}."
-                >{group.version ?? "older build"}</span>
+                >
+                  {group.version ?? "older build"}
+                </span>
               {/if}
-              <span class="text-micro text-textMuted ml-auto font-mono shrink-0">{formatDiagnosticRange(group.firstAt, group.lastAt)}</span>
+              <span class="text-micro text-textMuted ml-auto font-mono shrink-0">
+                {formatDiagnosticRange(group.firstAt, group.lastAt)}
+              </span>
               <!-- Occurrences are grouped by normalised message, so they can
                    differ in per-run detail. Saying so keeps the counter from
                    reading as N verbatim copies of the text below it. -->
@@ -738,7 +741,9 @@
                   title={group.varied
                     ? `${group.count} occurrences; they were not identical — the most recent is shown.`
                     : `${group.count} identical occurrences.`}
-                >×{group.count}{group.varied ? " differing" : ""}</span>
+                >
+                  ×{group.count}{group.varied ? " differing" : ""}
+                </span>
               {/if}
             {/snippet}
             <div class="flex items-center gap-2 mb-1">
@@ -757,7 +762,10 @@
                   onclick={() => (expanded = { ...expanded, [group.key]: !open })}
                 >
                   {@render head()}
-                  <ChevronDown size={12} class="shrink-0 text-textMuted transition-transform {open ? 'rotate-180' : ''}" />
+                  <ChevronDown
+                    size={12}
+                    class="shrink-0 text-textMuted transition-transform {open ? 'rotate-180' : ''}"
+                  />
                 </button>
               {:else}
                 <div class="flex flex-1 min-w-0 items-center gap-2">
@@ -787,7 +795,8 @@
                 {/if}
               </button>
             </div>
-            <pre class="whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{group.message}</pre>
+            <pre
+              class="whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{group.message}</pre>
             {#if open}
               <ul
                 id={`diagnostic-occurrences-${groupDomId(group.key)}`}
@@ -799,7 +808,8 @@
                     <span class="font-mono">{formatDiagnosticRange(diagnosticEntryFirstAt(entry), entry.at)}</span>
                     {#if entry.count > 1}<span class="font-semibold text-textPrimary"> ×{entry.count}</span>{/if}
                     {#if entry.message !== group.message}
-                      <pre class="mt-0.5 whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{entry.message}</pre>
+                      <pre
+                        class="mt-0.5 whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{entry.message}</pre>
                     {/if}
                   </li>
                 {/each}
@@ -810,11 +820,7 @@
           <div class="py-10 text-center text-textMuted flex flex-col items-center gap-3" role="status">
             {#if hiddenNotice}
               <span>{hiddenNotice}</span>
-              <button
-                type="button"
-                class="gp-btn px-2.5! text-meta!" data-size="sm"
-                onclick={() => (filter = "all")}
-              >
+              <button type="button" class="gp-btn px-2.5! text-meta!" data-size="sm" onclick={() => (filter = "all")}>
                 Show all
               </button>
             {:else}
@@ -835,25 +841,42 @@
               <p class="text-meta text-textMuted" role="status">Reading the log folder…</p>
             {/if}
             {#if logFilesError}
-              <p class="text-meta text-warn wrap-break-word" role="alert">Couldn't read the log folder: {logFilesError}</p>
-              <button type="button" class="gp-btn px-2!" data-size="sm" onclick={() => void loadLogFiles()} disabled={logFilesLoading}>Try again</button>
+              <p class="text-meta text-warn wrap-break-word" role="alert">
+                Couldn't read the log folder: {logFilesError}
+              </p>
+              <button
+                type="button"
+                class="gp-btn px-2!"
+                data-size="sm"
+                onclick={() => void loadLogFiles()}
+                disabled={logFilesLoading}
+              >
+                Try again
+              </button>
             {/if}
             {#if logFiles}
               <p class="text-meta text-textMuted">
-                Waylode keeps its own log on disk so a problem can be looked into after the fact. {retentionLabel(logFiles)}
+                Waylode keeps its own log on disk so a problem can be looked into after the fact. {retentionLabel(
+                  logFiles,
+                )}
               </p>
               <dl class="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-meta">
                 <dt class="text-textMuted">Folder</dt>
                 <dd class="font-mono text-micro break-all select-text">{logFiles.dir_display || "none"}</dd>
                 <dt class="text-textMuted">Size</dt>
-                <dd>{formatLogBytes(logFiles.total_bytes)} in {logFiles.files.length} {logFiles.files.length === 1 ? "file" : "files"}</dd>
+                <dd>
+                  {formatLogBytes(logFiles.total_bytes)} in {logFiles.files.length}
+                  {logFiles.files.length === 1 ? "file" : "files"}
+                </dd>
                 {#if logFiles.oldest_retained_utc}
                   <dt class="text-textMuted">Oldest kept</dt>
                   <dd class="font-mono text-micro">{logFiles.oldest_retained_utc}</dd>
                 {/if}
               </dl>
               {#each logFilesNotices(logFiles) as notice (notice.text)}
-                <p class="text-meta wrap-break-word {notice.tone === 'warn' ? 'text-warn' : 'text-textMuted'}">{notice.text}</p>
+                <p class="text-meta wrap-break-word {notice.tone === 'warn' ? 'text-warn' : 'text-textMuted'}">
+                  {notice.text}
+                </p>
               {/each}
               <Toggle
                 label="Detailed logging until restart"
@@ -864,15 +887,33 @@
               />
             {/if}
             <div class="flex flex-wrap items-center gap-2">
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void openLogFolder()} disabled={logBusy !== null}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void openLogFolder()}
+                disabled={logBusy !== null}
+              >
                 <FolderOpen size={13} />
                 <span>Open logs folder</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyFolderPath()} disabled={logBusy !== null || !logFiles?.dir}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void copyFolderPath()}
+                disabled={logBusy !== null || !logFiles?.dir}
+              >
                 <Copy size={13} />
                 <span>Copy folder path</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyRecentLog()} disabled={logBusy !== null}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void copyRecentLog()}
+                disabled={logBusy !== null}
+              >
                 <ClipboardCopy size={13} />
                 <span>Copy recent log</span>
               </button>
@@ -890,7 +931,13 @@
               </button>
             </div>
             {#if logNote}
-              <p class="text-meta wrap-break-word {logNote.ok ? 'text-ok' : 'text-warn'}" role="status" aria-live="polite">{logNote.text}</p>
+              <p
+                class="text-meta wrap-break-word {logNote.ok ? 'text-ok' : 'text-warn'}"
+                role="status"
+                aria-live="polite"
+              >
+                {logNote.text}
+              </p>
             {/if}
           </div>
         </details>
@@ -914,13 +961,19 @@
 
       <div class="p-3 gp-section-edge bg-surfaceHover/30 shrink-0 space-y-2">
         <p class="text-micro leading-relaxed text-textMuted">
-          Review local paths and command output before sharing. Copy only places the report on your
-          clipboard; it does not upload or delete any logs.
+          Review local paths and command output before sharing. Copy only places the report on your clipboard; it does
+          not upload or delete any logs.
         </p>
         <div class="flex justify-between gap-2">
           <div class="flex items-center gap-2">
             {#if selectedGroups.length > 0}
-              <button type="button" class="gp-btn" data-variant="primary" onclick={copySelected} disabled={copying !== null}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                onclick={copySelected}
+                disabled={copying !== null}
+              >
                 {@render copyButtonContent("selected", `Copy selected (${selectedGroups.length})`)}
               </button>
               <button type="button" class="gp-btn" onclick={copyReport} disabled={copying !== null}>

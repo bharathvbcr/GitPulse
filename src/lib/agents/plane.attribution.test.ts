@@ -31,7 +31,9 @@ describe("P1: one repository read through two of its checkouts", () => {
       worktrees: family().worktrees,
       collisions: { ...snapshot().collisions, scanned_worktrees: 1, unscanned_worktrees: 2 },
     });
-    const plane = project({ probes: [probe({ snapshot: partial }), probe({ path: BETA, label: "beta", snapshot: partial })] });
+    const plane = project({
+      probes: [probe({ snapshot: partial }), probe({ path: BETA, label: "beta", snapshot: partial })],
+    });
     expect(plane.gaps.filter((gap) => gap.kind === "partial")).toHaveLength(1);
   });
 });
@@ -106,7 +108,10 @@ describe("P5: a task folds only into its own run's host", () => {
       tasks: tasks({ tasks: [task({ runId: "run-9", cwd: `${ALPHA}/src`, tone: "problem", disconnected: true })] }),
     });
     expect(plane.rows).toHaveLength(2);
-    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({ presence: "on-disk", taskRunId: "run-9" });
+    expect(plane.rows.find((row) => row.worktreePath === ALPHA)).toMatchObject({
+      presence: "on-disk",
+      taskRunId: "run-9",
+    });
   });
 
   it("does not call its own run's terminal disconnected", () => {
@@ -153,11 +158,15 @@ describe("rows backed by a task run", () => {
   it("show the run's provider as kind and the task title as name, over the lane's own kind", () => {
     const lane = "/repo/.gitpulse/worktrees/fix-gate-1a2b";
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: listing([worktree({ path: lane, agent_kind: "gitpulse", session_slug: "fix-gate-1a2b", name: "fix-gate-1a2b" })]),
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: listing([
+              worktree({ path: lane, agent_kind: "gitpulse", session_slug: "fix-gate-1a2b", name: "fix-gate-1a2b" }),
+            ]),
+          }),
         }),
-      })],
+      ],
       terminals: [terminal({ cwd: lane, taskRunId: "run-1", label: "Codex", title: "Codex" })],
       tasks: tasks({ tasks: [task({ cwd: lane, provider: "codex", title: "Fix the gate" })] }),
     });

@@ -18,7 +18,10 @@
   });
 </script>
 
-<div id="stage" style="position:absolute;left:20px;top:30px;width:{width}px;height:520px;display:flex;flex-direction:column;overflow:hidden">
+<div
+  id="stage"
+  style="position:absolute;left:20px;top:30px;width:{width}px;height:520px;display:flex;flex-direction:column;overflow:hidden"
+>
   {#if mounted}
     <TerminalPanel repoPath="/fixture/GitPulse" {visible} />
   {/if}

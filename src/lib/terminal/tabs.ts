@@ -73,9 +73,7 @@ export function offeredSessionKind(kind: unknown, browserSessions: boolean): Ses
  * including standalone File Explorer tabs alongside process launchers and Browser.
  * Kept distinct from {@link SESSION_TYPES} so process/global settings contracts stay untouched.
  */
-export function dockTabTypesFor(
-  browserSessions: boolean,
-): readonly { kind: TabKind; label: string }[] {
+export function dockTabTypesFor(browserSessions: boolean): readonly { kind: TabKind; label: string }[] {
   return [...sessionTypesFor(browserSessions), { kind: "file", label: "Files" }];
 }
 
@@ -231,7 +229,9 @@ export function relativeStartDir(dir: string | null | undefined): string | null 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The only session id shape Claude Code's `--resume` and `--session-id` take. */
-export function isSessionId(value: string): boolean { return CANONICAL_UUID.test(value); }
+export function isSessionId(value: string): boolean {
+  return CANONICAL_UUID.test(value);
+}
 
 /**
  * True for canonical UUIDs or the Antigravity `--continue` sentinel produced
@@ -252,9 +252,7 @@ export function tabFor(state: TabState, launch: TaskLaunch): TerminalTab | undef
     const checkout = launch.checkout ?? null;
     return state.tabs.find(
       (tab) =>
-        tab.resume?.fork === true
-        && tab.resume.sessionId === resume.sessionId
-        && (tab.checkout ?? null) === checkout,
+        tab.resume?.fork === true && tab.resume.sessionId === resume.sessionId && (tab.checkout ?? null) === checkout,
     );
   }
   return resume
@@ -422,18 +420,13 @@ export function tabDisplayTitle(
     if (browserState?.loading) {
       return "Loading…";
     }
-    return (
-      distinctClean(browserHostLabel(tab.url), primaryLower, 96) ??
-      distinctClean(tab.url, primaryLower, 96)
-    );
+    return distinctClean(browserHostLabel(tab.url), primaryLower, 96) ?? distinctClean(tab.url, primaryLower, 96);
   };
 
   let secondary: string | null = null;
   if (source === "custom") {
     const customFileLoc =
-      tab.launcher === "file" && tab.filePath
-        ? `${tab.filePath}${fileLine !== null ? `:${fileLine}` : ""}`
-        : null;
+      tab.launcher === "file" && tab.filePath ? `${tab.filePath}${fileLine !== null ? `:${fileLine}` : ""}` : null;
     secondary =
       distinctClean(liveOsc, primaryLower, 96) ??
       distinctClean(launchLabel, primaryLower, 96) ??
@@ -442,17 +435,13 @@ export function tabDisplayTitle(
       distinctClean(oscDetail, primaryLower, 96);
   } else if (source === "agent") {
     secondary =
-      distinctClean(launchLabel, primaryLower, 96) ??
-      distinctClean(oscDetail, primaryLower, 96) ??
-      browserSecondary();
+      distinctClean(launchLabel, primaryLower, 96) ?? distinctClean(oscDetail, primaryLower, 96) ?? browserSecondary();
   } else if (source === "file") {
     if (tab.filePath) {
       const lastSlash = tab.filePath.lastIndexOf("/");
       const dir = lastSlash > 0 ? tab.filePath.slice(0, lastSlash) : null;
       const dirWithLine =
-        dir && fileLine !== null
-          ? `${dir}:${fileLine}`
-          : dir ?? (fileLine !== null ? `L${fileLine}` : null);
+        dir && fileLine !== null ? `${dir}:${fileLine}` : (dir ?? (fileLine !== null ? `L${fileLine}` : null));
       secondary = distinctClean(dirWithLine, primaryLower, 96) ?? distinctClean(oscDetail, primaryLower, 96);
     } else if (tab.snippet) {
       secondary = distinctClean("Captured output", primaryLower, 96) ?? distinctClean(oscDetail, primaryLower, 96);
@@ -591,7 +580,8 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
         tab.launchName = launchLabel;
       }
     } else {
-      if ((launcher !== "claude" && launcher !== "agy") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
+      if ((launcher !== "claude" && launcher !== "agy") || !isResumableSessionRef(task.resume.sessionId, launcher))
+        return state;
       const suffix = task.resume.ledgerRowId ? "(reopened)" : "(resumed)";
       const launchLabel = cleanTabName(`${task.title} ${suffix}`, 120) || undefined;
       tab.resume = { ...task.resume, ...(task.runId ? { runId: task.runId } : {}) };
@@ -642,9 +632,7 @@ export function openAttachedChildTab(
   const alias = options.name?.trim() || undefined;
   const existing = state.tabs.find((tab) => tab.attachSessionId === sessionId);
   if (existing) {
-    const needsUpdate =
-      (parentId && existing.parentSessionId !== parentId) ||
-      (alias && existing.childAlias !== alias);
+    const needsUpdate = (parentId && existing.parentSessionId !== parentId) || (alias && existing.childAlias !== alias);
     const updatedTabs = needsUpdate
       ? state.tabs.map((tab) =>
           tab.id === existing.id
@@ -666,8 +654,7 @@ export function openAttachedChildTab(
   if (!canOpenTab(state, MAX_STRIP_TABS)) {
     return { state, id: null, opened: false };
   }
-  const kind: LauncherKind =
-    LAUNCHERS.find((candidate) => candidate.kind === options.launcher)?.kind ?? "shell";
+  const kind: LauncherKind = LAUNCHERS.find((candidate) => candidate.kind === options.launcher)?.kind ?? "shell";
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
   if (parentId) tab.parentSessionId = parentId;
@@ -703,21 +690,13 @@ export function childTabsForParent(
 ): TerminalTab[] {
   const pid = parentSessionId?.trim();
   if (!pid) return [];
-  return state.tabs.filter(
-    (tab) => tab.parentSessionId === pid && statuses?.[tab.id] !== "exited",
-  );
+  return state.tabs.filter((tab) => tab.parentSessionId === pid && statuses?.[tab.id] !== "exited");
 }
 
 export type AgentLauncherKind = Exclude<LauncherKind, "shell">;
 
 export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKind {
-  return (
-    kind === "claude" ||
-    kind === "manvi" ||
-    kind === "codex" ||
-    kind === "grok" ||
-    kind === "agy"
-  );
+  return kind === "claude" || kind === "manvi" || kind === "codex" || kind === "grok" || kind === "agy";
 }
 
 /**
@@ -904,7 +883,10 @@ export function setTabUrl(state: TabState, id: string, url: string): TabState {
   if (!tab || tab.launcher !== "browser") return state;
   const address = url.slice(0, MAX_TAB_URL);
   if (tab.url === address) return state;
-  return { ...state, tabs: state.tabs.map((candidate) => (candidate.id === id ? { ...candidate, url: address } : candidate)) };
+  return {
+    ...state,
+    tabs: state.tabs.map((candidate) => (candidate.id === id ? { ...candidate, url: address } : candidate)),
+  };
 }
 
 const MAX_TAB_FILE_PATH = 4096;
@@ -912,7 +894,10 @@ const MAX_TAB_FILE_PATH = 4096;
 /** Normalizes and validates a repository-relative file path for a `file` pane. */
 export function normalizePaneFilePath(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
-  const trimmed = raw.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  const trimmed = raw
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^(?:\.\/)+/, "");
   if (!trimmed || trimmed.length > MAX_TAB_FILE_PATH || trimmed.includes("\0")) return undefined;
   if (trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return undefined;
   if (trimmed.split("/").some((part) => part === ".." || part === "")) return undefined;
@@ -1001,22 +986,23 @@ export function setTabFile(
   if (!tab || tab.launcher !== "file") return state;
   const cleanPath = normalizePaneFilePath(filePath);
   const cleanFallback = normalizePaneFilePath(options?.fallbackPath);
-  const effectiveFallback =
-    cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
-  const nextCheckout = options?.checkout !== undefined ? (options.checkout.trim() || undefined) : tab.checkout;
+  const effectiveFallback = cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
+  const nextCheckout = options?.checkout !== undefined ? options.checkout.trim() || undefined : tab.checkout;
   const checkoutChanged = nextCheckout !== tab.checkout;
   const nextFolderMode =
     options?.folderMode !== undefined
-      ? (options.folderMode ? true : undefined)
+      ? options.folderMode
+        ? true
+        : undefined
       : checkoutChanged
         ? undefined
         : tab.folderMode;
-  const nextLine = options?.preserveReveal
-    ? (tab.revealLine ?? null)
-    : (line && line > 0 ? Math.floor(line) : null);
+  const nextLine = options?.preserveReveal ? (tab.revealLine ?? null) : line && line > 0 ? Math.floor(line) : null;
   const nextColumn = options?.preserveReveal
     ? (tab.revealColumn ?? null)
-    : (column && column > 0 ? Math.floor(column) : null);
+    : column && column > 0
+      ? Math.floor(column)
+      : null;
   const nextSeq = options?.preserveReveal ? (tab.revealSeq ?? 1) : (tab.revealSeq ?? 0) + 1;
   const switchedFile = cleanPath !== undefined && cleanPath !== tab.filePath;
   return {
@@ -1026,9 +1012,7 @@ export function setTabFile(
         ? {
             ...candidate,
             ...(cleanPath !== undefined ? { filePath: cleanPath, snippet: undefined } : {}),
-            ...(switchedFile && candidate.userNamed
-              ? { userNamed: false, name: candidate.launchName }
-              : {}),
+            ...(switchedFile && candidate.userNamed ? { userNamed: false, name: candidate.launchName } : {}),
             fallbackPath: effectiveFallback,
             ...(nextCheckout ? { checkout: nextCheckout } : { checkout: undefined }),
             ...(nextFolderMode ? { folderMode: true } : candidate.folderMode ? { folderMode: undefined } : {}),
@@ -1073,8 +1057,7 @@ export function openFileTab(
   } = options;
   const cleanPath = normalizePaneFilePath(filePath);
   const cleanFallback = normalizePaneFilePath(fallbackPath);
-  const effectiveFallback =
-    cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
+  const effectiveFallback = cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
   const cleanCheckout = checkout?.trim() || undefined;
   const isFolderMode = Boolean(folderMode);
   if (filePath !== undefined && filePath.trim() !== "" && !cleanPath) {
@@ -1132,9 +1115,7 @@ export function openSnippetTab(
   const content = options.content.slice(0, 256 * 1024);
   const { reuseExisting = true, focus = false } = options;
   if (reuseExisting) {
-    const existing = state.tabs.find(
-      (tab) => tab.launcher === "file" && !tab.filePath,
-    );
+    const existing = state.tabs.find((tab) => tab.launcher === "file" && !tab.filePath);
     if (existing) {
       const updated: TabState = {
         ...state,
@@ -1244,15 +1225,18 @@ export function createTitleCoalescer(
         return;
       }
       pendingTitle = normalized;
-      timer = setTimer(() => {
-        timer = null;
-        if (disposed || pendingTitle === null) return;
-        const next = pendingTitle;
-        pendingTitle = null;
-        if (next !== lastDelivered) {
-          deliver(next, nowFn());
-        }
-      }, Math.max(1, intervalMs - elapsed));
+      timer = setTimer(
+        () => {
+          timer = null;
+          if (disposed || pendingTitle === null) return;
+          const next = pendingTitle;
+          pendingTitle = null;
+          if (next !== lastDelivered) {
+            deliver(next, nowFn());
+          }
+        },
+        Math.max(1, intervalMs - elapsed),
+      );
     },
     flush(): void {
       if (timer !== null) {
@@ -1376,4 +1360,3 @@ export function renameTab(state: TabState, id: string, name: string): TabState {
     }),
   };
 }
-

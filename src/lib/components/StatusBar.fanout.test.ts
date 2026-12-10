@@ -24,22 +24,38 @@ function boundFieldStores(): Record<string, string> {
 }
 
 const status = (path: string, staged = false) => ({
-  path, status_code: "M", is_staged: staged, is_conflicted: false, additions: 1, deletions: 0,
+  path,
+  status_code: "M",
+  is_staged: staged,
+  is_conflicted: false,
+  additions: 1,
+  deletions: 0,
 });
 
 async function openedStore() {
   let statuses = [status("a.ts")];
   const invoke: InvokeFn = async (cmd, args) => {
     switch (cmd) {
-      case "cmd_resolve_repo": return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
-      case "cmd_list_branches": return [] as never;
-      case "cmd_get_status": return statuses as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_watch_repo": return String(args?.repoPath) as never;
-      case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;
-      default: throw new Error(`unexpected command ${cmd}`);
+      case "cmd_resolve_repo":
+        return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
+      case "cmd_list_branches":
+        return [] as never;
+      case "cmd_get_status":
+        return statuses as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_watch_repo":
+        return String(args?.repoPath) as never;
+      case "cmd_unwatch_repo":
+      case "cmd_note_tab_activated":
+      case "cmd_set_recent_menu":
+        return undefined as never;
+      default:
+        throw new Error(`unexpected command ${cmd}`);
     }
   };
   const store = createRepoStore({
@@ -49,7 +65,12 @@ async function openedStore() {
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
   });
   await store.openRepo("/r/statusbar");
-  return { store, setStatuses: (next: ReturnType<typeof status>[]) => { statuses = next; } };
+  return {
+    store,
+    setStatuses: (next: ReturnType<typeof status>[]) => {
+      statuses = next;
+    },
+  };
 }
 
 describe("StatusBar subscribes through field stores", () => {
@@ -57,7 +78,17 @@ describe("StatusBar subscribes through field stores", () => {
     expect(source).not.toMatch(/\$repoStore\b/);
     const names = Object.keys(boundFieldStores()).sort();
     expect(names).toEqual(
-      ["branches", "conflictedCount", "currentBranch", "isLoading", "operation", "stagedCount", "statuses", "statusUnavailableSince", "watch"].sort(),
+      [
+        "branches",
+        "conflictedCount",
+        "currentBranch",
+        "isLoading",
+        "operation",
+        "stagedCount",
+        "statuses",
+        "statusUnavailableSince",
+        "watch",
+      ].sort(),
     );
   });
 

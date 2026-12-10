@@ -14,10 +14,7 @@ import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"), "utf8");
 
 // Appearance and Permissions rows moved out of the modal into their own components;
 // all three files stamp `data-setting` ids.
@@ -30,15 +27,9 @@ const permissionsSource = readFileSync(
   "utf8",
 );
 
-const awakeSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
-  "utf8",
-);
+const awakeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"), "utf8");
 
-const appCss = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"),
-  "utf8",
-);
+const appCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"), "utf8");
 
 const open = () => render(SettingsModal, { props: { isOpen: true } }).body;
 
@@ -68,7 +59,10 @@ function nestedSettings(markup: string): string[] {
   const found: string[] = [];
   const open: (string | null)[] = [];
   for (const tag of withoutComments(markup).matchAll(/<div\b[^>]*>|<\/div>/g)) {
-    if (tag[0] === "</div>") { open.pop(); continue; }
+    if (tag[0] === "</div>") {
+      open.pop();
+      continue;
+    }
     const id = /data-setting="([^"]+)"/.exec(tag[0])?.[1] ?? null;
     const outer = open.filter((entry): entry is string => entry !== null).at(-1);
     if (id && outer) found.push(`${id} in ${outer}`);
@@ -86,10 +80,7 @@ function nestedSettings(markup: string): string[] {
  * the missing panel it is supposed to be checking for.
  */
 function asRendered(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /**
@@ -207,12 +198,12 @@ describe("SettingsModal layout options", () => {
     expect(layout).toContain('aria-label="Header button labels"');
     expect(layout).toContain(">Automatic");
     expect(layout).toContain(">Icons only");
-    expect(layout).toContain(
-      'aria-label="Hide the repository tab strip while a single repository is open"',
-    );
+    expect(layout).toContain('aria-label="Hide the repository tab strip while a single repository is open"');
     expect(layout).toContain('aria-label="Show the language mix in the status bar"');
     expect(layout).toContain('aria-label="Show Manvi status"');
-    expect(prose(layout)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
+    expect(prose(layout)).toContain(
+      "Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.",
+    );
   });
 
   it("says a hidden status bar still comes back for anything that needs attention", () => {
@@ -235,9 +226,7 @@ describe("SettingsModal layout options", () => {
     // nothing in the failure naming the cause, the first time this panel grew
     // another segment. Reading the label out of each pressed button checks the
     // thing the test is named for and survives a fourth one being added.
-    const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
-      (match) => match[1],
-    );
+    const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map((match) => match[1]);
     expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Left", "Only code files"]);
   });
 });
@@ -250,9 +239,7 @@ describe("SettingsModal view visibility", () => {
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
-      expect(views, `no checkbox for ${tab}`).toContain(
-        `aria-label="Show ${label} in the header"`,
-      );
+      expect(views, `no checkbox for ${tab}`).toContain(`aria-label="Show ${label} in the header"`);
     }
     // Nothing is hidden by default, so every box renders checked.
     expect(views).not.toContain('type="checkbox" checked={false}');
@@ -298,9 +285,7 @@ describe("SettingsModal bell toggle", () => {
 describe("SettingsModal automatic coverage toggle", () => {
   it("offers automatic coverage generation as an explicit opt-in, off by default", () => {
     const body = open();
-    expect(body).toContain(
-      'aria-label="Automatically generate coverage for repositories that have none"',
-    );
+    expect(body).toContain('aria-label="Automatically generate coverage for repositories that have none"');
     // Rendered from the stored preference, which defaults to off.
     expect(body).toContain('aria-checked="false"');
   });
@@ -358,10 +343,7 @@ describe("SettingsModal MCP / Agent Plugins", () => {
 describe("SettingsModal restore defaults", () => {
   it("confirms first, then resets every store this page writes to", () => {
     expect(open()).toContain("Restore defaults");
-    const fn = source.slice(
-      source.indexOf("async function restoreDefaults"),
-      source.indexOf("const SECTION_ICONS"),
-    );
+    const fn = source.slice(source.indexOf("async function restoreDefaults"), source.indexOf("const SECTION_ICONS"));
     expect(fn).toContain("askConfirm");
     expect(fn).toContain("if (!confirmed) return;");
     // Both owners, or "defaults" would silently mean "some of them". Density
@@ -372,10 +354,11 @@ describe("SettingsModal restore defaults", () => {
   });
 });
 
-
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [
+    ...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g),
+  ].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -414,10 +397,9 @@ describe("SettingsModal is wired to the search catalog", () => {
   it("puts each control in the panel its catalog entry names", () => {
     const body = open();
     for (const entry of SETTINGS_CATALOG) {
-      expect(
-        panel(body, entry.section),
-        `${entry.id} is not inside the ${entry.section} panel`,
-      ).toContain(`data-setting="${entry.id}"`);
+      expect(panel(body, entry.section), `${entry.id} is not inside the ${entry.section} panel`).toContain(
+        `data-setting="${entry.id}"`,
+      );
     }
   });
 
@@ -428,8 +410,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // panel left to render a stale row into.
     const soleControl = new Set(
       SETTINGS_CATALOG.filter(
-        (entry) =>
-          SETTINGS_CATALOG.filter((other) => other.section === entry.section).length === 1,
+        (entry) => SETTINGS_CATALOG.filter((other) => other.section === entry.section).length === 1,
       ).map((entry) => entry.id),
     );
     for (const id of stamped) {
@@ -446,8 +427,9 @@ describe("SettingsModal is wired to the search catalog", () => {
     // that sets `display`, so a row with `flex` on it stayed on screen while
     // marked hidden. The action rows here carry `flex`; the filter is only as
     // honest as this rule, so assert the rule rather than counting the rows.
-    const flexRows = [...source.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)]
-      .filter(([, attrs]) => /class="[^"]*\bflex\b/.test(attrs));
+    const flexRows = [...source.matchAll(/<div\b([^>]*data-setting="([^"]+)"[^>]*)>/g)].filter(([, attrs]) =>
+      /class="[^"]*\bflex\b/.test(attrs),
+    );
     expect(flexRows.length).toBeGreaterThan(0);
     expect(appCss.replace(/\s+/g, " ")).toContain("[hidden] { display: none !important; }");
   });
@@ -469,9 +451,7 @@ describe("SettingsModal category rail keyboard support", () => {
     // the rail was a tablist in name only: eight separate tab stops, none of
     // which answered an arrow key.
     expect(body.match(/tabindex="0"/g) ?? []).toHaveLength(1);
-    const settingsManviAnchors = MANVI_FOCUS_LIST.filter(
-      (target) => target.destination.kind === "settings",
-    ).length;
+    const settingsManviAnchors = MANVI_FOCUS_LIST.filter((target) => target.destination.kind === "settings").length;
     expect(body.match(/tabindex="-1"/g) ?? []).toHaveLength(
       // Every unselected tab, the dialog container itself, and the Settings Manvi
       // card anchors (programmatic focus targets for deep links, not tab stops).
@@ -509,9 +489,7 @@ describe("SettingsModal appearance additions", () => {
 
   it("offers every accent as a checkable radio, with the default selected", () => {
     for (const accent of ACCENTS) {
-      expect(appearance, `no swatch for ${accent.id}`).toContain(
-        `aria-label="${accent.label} accent"`,
-      );
+      expect(appearance, `no swatch for ${accent.id}`).toContain(`aria-label="${accent.label} accent"`);
     }
     // Same shape as every other single-choice control here: a labelled group
     // of aria-pressed buttons, exactly one of them pressed.
@@ -567,9 +545,7 @@ describe("SettingsModal diff and code panel", () => {
   it("offers wrap, syntax and whitespace defaults in their shipped states", () => {
     expect(diff).toContain('aria-label="Open diffs with word wrap on"');
     expect(diff).toContain('aria-label="Open diffs with syntax highlighting on"');
-    expect(diff).toContain(
-      'aria-label="Open repositories with whitespace-only changes ignored"',
-    );
+    expect(diff).toContain('aria-label="Open repositories with whitespace-only changes ignored"');
     // Wrap off, syntax on, whitespace off — one switch checked of the three.
     const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
     expect(switches).toHaveLength(3);
@@ -598,12 +574,7 @@ describe("SettingsModal diff and code panel", () => {
 describe("SettingsModal Manvi cards in Agents", () => {
   it("renders the Manvi cards under their catalog headings inside the agents panel", () => {
     const agents = panel(open(), "agents");
-    for (const heading of [
-      "Manvi policy",
-      "Capability boundary",
-      "Local model servers",
-      "Manvi system steward",
-    ]) {
+    for (const heading of ["Manvi policy", "Capability boundary", "Local model servers", "Manvi system steward"]) {
       expect(agents, heading).toContain(heading);
     }
     expect(agents).toContain('data-setting="manvi-policy"');
@@ -669,12 +640,9 @@ describe("SettingsModal Manvi deep links", () => {
       "revealCard(card)",
     ]);
     // The scroll, focus and flash steps live in the shared reveal path.
-    const card = source.slice(
-      source.indexOf("function revealCard"),
-      source.indexOf("async function revealManviFocus"),
-    );
+    const card = source.slice(source.indexOf("function revealCard"), source.indexOf("async function revealManviFocus"));
     inOrder(card, [
-      "card.scrollIntoView({ block: \"start\" });",
+      'card.scrollIntoView({ block: "start" });',
       "card.focus({ preventScroll: true });",
       'card.classList.add("gp-focus-flash");',
       "window.setTimeout(clearFlash, 1600)",
@@ -734,7 +702,13 @@ describe("SettingsModal native rendering switches", () => {
   });
 
   it("hides both on a host without them, whatever the user agent says", () => {
-    resetHostPlatformForTests({ ...MAC, os: "windows", liquid_glass: false, high_refresh: false, native_material: false });
+    resetHostPlatformForTests({
+      ...MAC,
+      os: "windows",
+      liquid_glass: false,
+      high_refresh: false,
+      native_material: false,
+    });
     const body = open();
     expect(isHidden(rowTag(body, "native-glass"))).toBe(true);
     expect(isHidden(rowTag(body, "high-refresh"))).toBe(true);
@@ -760,7 +734,9 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows).toContain('data-native-outcome="restart"');
     // The refusal branch is tested first, so a restart note never hides it.
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeGreaterThan(-1);
-    expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
+    expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(
+      rows.indexOf("{:else if restartNote !== null}"),
+    );
     expect(rows).toContain("{#if answer === null}");
   });
 });
@@ -856,16 +832,13 @@ describe("SettingsModal group pills and rail tooltips", () => {
   const body = open();
   const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
   /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
-  const stampedIn = (text: string) =>
-    [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stampedIn = (text: string) => [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
   const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
 
   it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
     "walks %s's groups in the order the page draws its rows",
     (id) => {
-      const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap(
-        (group) => group.settings,
-      );
+      const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap((group) => group.settings);
       const onPage = stampedOrder.filter((setting) => sectionOf.get(setting) === id);
       expect(fromGroups).toEqual(onPage);
     },
@@ -920,7 +893,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(fn).toContain("el.dataset.setting === first");
     // The dialog is itself a gp-card: the card search must stop at the panel.
     expect(fn).toContain("panelEl.contains(card)");
-    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
+    const manvi = source.slice(
+      source.indexOf("async function revealManviFocus"),
+      source.indexOf("function groupTarget"),
+    );
     expect(manvi).toContain("revealCard(card)");
   });
 });

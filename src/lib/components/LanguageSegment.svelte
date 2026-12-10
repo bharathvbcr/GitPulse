@@ -90,9 +90,7 @@
     if (lang.language === "Other") return;
     repoStore.setActiveTab("code", "explorer");
     if (typeof window !== "undefined") {
-      window.dispatchEvent(
-        new CustomEvent("gitpulse:filter-lang", { detail: { language: lang.language } }),
-      );
+      window.dispatchEvent(new CustomEvent("gitpulse:filter-lang", { detail: { language: lang.language } }));
     }
     close();
   }
@@ -205,7 +203,8 @@
 {#if open}
   <div
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     data-language-panel
     role="dialog"
     aria-label="Language breakdown"
@@ -248,7 +247,9 @@
       <div class="h-1.5 flex rounded-full overflow-hidden bg-background ring-1 ring-border/50 mb-2.5">
         {#each mix.stats as lang (lang.language)}
           <div
-            style="width: {Number.isFinite(lang.percentage) ? lang.percentage : 0}%; background-color: {lang.color_hex};"
+            style="width: {Number.isFinite(lang.percentage)
+              ? lang.percentage
+              : 0}%; background-color: {lang.color_hex};"
             title={tipFor(lang)}
           ></div>
         {/each}

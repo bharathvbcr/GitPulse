@@ -280,12 +280,7 @@ export interface CellDelta {
   readonly day: string;
 }
 
-export function readCell<T>(
-  value: T,
-  at: number | null,
-  partial = false,
-  delta?: CellDelta,
-): Cell<T> {
+export function readCell<T>(value: T, at: number | null, partial = false, delta?: CellDelta): Cell<T> {
   return { kind: "read", value, at, partial, delta };
 }
 
@@ -361,14 +356,7 @@ export interface CommitsCellValue {
 }
 
 /** Why a row is worth looking at, worst first. Mirrors wipSummary's ordering. */
-export type FleetSeverity =
-  | "conflicts"
-  | "operation"
-  | "unknown"
-  | "uncommitted"
-  | "unpushed"
-  | "stash"
-  | "clean";
+export type FleetSeverity = "conflicts" | "operation" | "unknown" | "uncommitted" | "unpushed" | "stash" | "clean";
 
 /** Whether this row has a live session behind it. */
 export type FleetPresence = "open" | "recent";

@@ -58,7 +58,8 @@ export function parseIncident(payload: unknown): TerminalIncident | null {
   if (!Array.isArray(p.session_ids)) return null;
   const ids = p.session_ids.filter((id): id is string => typeof id === "string" && id.length > 0 && id.length <= 128);
   const sender =
-    typeof p.sender === "object" && p.sender !== null &&
+    typeof p.sender === "object" &&
+    p.sender !== null &&
     typeof (p.sender as Record<string, unknown>).pid === "number" &&
     typeof (p.sender as Record<string, unknown>).name === "string"
       ? { pid: (p.sender as { pid: number }).pid, name: (p.sender as { name: string }).name.slice(0, 128) }
@@ -116,7 +117,8 @@ export async function planIncident(
     claimed.add(record.sessionId);
     recorded.push({ terminalId, sessionId: record.sessionId });
   }
-  const answers = recorded.length === 0 ? new Map<string, TranscriptAnswer>() : await check(recorded.map((r) => r.sessionId));
+  const answers =
+    recorded.length === 0 ? new Map<string, TranscriptAnswer>() : await check(recorded.map((r) => r.sessionId));
   const plan: IncidentPlan = { resumable: [], unknown: 0, skipped };
   for (const entry of recorded) {
     const state = answers.get(entry.sessionId)?.state ?? "unknown";
@@ -222,7 +224,10 @@ export function createIncidentController(options: {
       const resumable = plan.resumable.length;
       notify({
         message: describeIncident(incident, plan),
-        action: resumable === 0 ? null : { label: `Resume ${resumable}`, onClick: () => resumeAll(plan).then(() => undefined) },
+        action:
+          resumable === 0
+            ? null
+            : { label: `Resume ${resumable}`, onClick: () => resumeAll(plan).then(() => undefined) },
       });
       return plan;
     },

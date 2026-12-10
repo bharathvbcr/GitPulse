@@ -18,9 +18,7 @@ import { createWatcherRefreshPolicy, WATCHER_REFRESH_DEBOUNCE_MS } from "./watch
  */
 export const WATCHER_ECHO_SUPPRESS_MS = 2_500;
 
-export type WatchSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+export type WatchSessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface WatchCoordinatorDeps {
   invoke: InvokeFn;
@@ -139,9 +137,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     },
   });
 
-  const refreshForeground = createForegroundBinding(() =>
-    watcherRefreshPolicy.onVisibilityChange(),
-  );
+  const refreshForeground = createForegroundBinding(() => watcherRefreshPolicy.onVisibilityChange());
 
   async function parkWatch(id: string): Promise<void> {
     const path = deps.sessionById(id)?.path;
@@ -214,19 +210,14 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
   }
 
   function refreshOwedFor(path: string): boolean {
-    return watcherRefreshPolicy
-      .owed()
-      .some((key) => sameRepo(key, path, options));
+    return watcherRefreshPolicy.owed().some((key) => sameRepo(key, path, options));
   }
 
   function onActivated(path: string): void {
     watcherRefreshPolicy.onActivated(path);
   }
 
-  async function handleRepoChanged(
-    changedPath?: string | null,
-    change?: RepoChange | null,
-  ): Promise<void> {
+  async function handleRepoChanged(changedPath?: string | null, change?: RepoChange | null): Promise<void> {
     invalidateSharedReads();
     if (!changedPath) {
       if (deps.activeSession()?.trustRequired) return;

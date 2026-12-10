@@ -52,10 +52,7 @@ function sectionHostSource(site: string): string | null {
   if (!match) return null;
   const name = match[1];
   try {
-    return readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "lib", "components", `${name}.svelte`),
-      "utf8",
-    );
+    return readFileSync(join(dirname(fileURLToPath(import.meta.url)), "lib", "components", `${name}.svelte`), "utf8");
   } catch {
     return null;
   }
@@ -83,17 +80,11 @@ describe("view code splitting follows the registry", () => {
 
       // Delegated to a section host: its panes must be lazy inside it.
       const host = sectionHostSource(site);
-      expect(
-        host,
-        `the "${id}" tab is rendered eagerly, so it ships in the entry chunk`,
-      ).not.toBeNull();
+      expect(host, `the "${id}" tab is rendered eagerly, so it ships in the entry chunk`).not.toBeNull();
 
       // Every host has at least one section it defers — a host with none has
       // pulled its whole view into the entry chunk.
-      expect(
-        host,
-        `the "${id}" section host renders every pane eagerly`,
-      ).toContain("<LazyView");
+      expect(host, `the "${id}" section host renders every pane eagerly`).toContain("<LazyView");
 
       // A view not on the exemption list may not statically import any pane;
       // an exempt one may import exactly the pane its default section renders.

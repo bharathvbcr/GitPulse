@@ -20,9 +20,9 @@ const PKG = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as {
 };
 // bun.lock is JSON with trailing commas. Each `packages` entry is a tuple whose
 // first element is the resolved `name@version` (the real name for an alias).
-const BUN_LOCK = JSON.parse(
-  readFileSync(join(REPO, "bun.lock"), "utf8").replace(/,(\s*[}\]])/g, "$1"),
-) as { packages: Record<string, [string, ...unknown[]]> };
+const BUN_LOCK = JSON.parse(readFileSync(join(REPO, "bun.lock"), "utf8").replace(/,(\s*[}\]])/g, "$1")) as {
+  packages: Record<string, [string, ...unknown[]]>;
+};
 
 /** The resolved `name@version` bun.lock installs at node_modules/<key>. */
 function locked(key: string): string | undefined {
@@ -64,7 +64,10 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
   it("keeps every Cargo.lock off heapless 0.8 and rustix below 1.1.6", () => {
     const locks: Array<[string, string]> = [
       ["src-tauri/Cargo.lock", LOCK],
-      ["crates/waylode-worktree/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8")],
+      [
+        "crates/waylode-worktree/Cargo.lock",
+        readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8"),
+      ],
     ];
     for (const [label, text] of locks) {
       const versions = (name: string) =>
@@ -99,15 +102,14 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
           .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1]);
       expect(versions("snow").length, `${label} locks snow`).toBeGreaterThan(0);
       for (const v of versions("snow")) expect(atLeast(v, "0.10.3"), `${label} snow ${v}`).toBe(true);
-      for (const v of versions("curve25519-dalek")) expect(atLeast(v, "5.1.0"), `${label} curve25519-dalek ${v}`).toBe(true);
+      for (const v of versions("curve25519-dalek"))
+        expect(atLeast(v, "5.1.0"), `${label} curve25519-dalek ${v}`).toBe(true);
     }
   });
 
   it("locks urlpattern 0.6, which does not depend on unic-*", () => {
     expect(packageVersion("urlpattern")).toBe("0.6.0");
-    expect(LOCK, "unic-ucd-ident is the urlpattern 0.3 leaf").not.toMatch(
-      /^name = "unic-ucd-ident"$/m,
-    );
+    expect(LOCK, "unic-ucd-ident is the urlpattern 0.3 leaf").not.toMatch(/^name = "unic-ucd-ident"$/m);
     expect(LOCK).not.toMatch(/^name = "unic-char-property"$/m);
     expect(LOCK).not.toMatch(/^name = "unic-ucd-version"$/m);
   });
@@ -183,9 +185,13 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
       crates: { name: string; changes?: Record<string, { patched: string }> }[];
     };
     const entry = patches.crates.find((crate) => crate.name === "libappindicator-sys");
-    const actual = createHash("sha256").update(readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs"))).digest("hex");
+    const actual = createHash("sha256")
+      .update(readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs")))
+      .digest("hex");
     expect(entry?.changes?.["src/lib.rs"]?.patched).toBe(actual);
-    expect(readFileSync(join(framework, "changes.patch"), "utf8")).toContain("+    ::std::mem::offset_of!(_GSList, data),");
+    expect(readFileSync(join(framework, "changes.patch"), "utf8")).toContain(
+      "+    ::std::mem::offset_of!(_GSList, data),",
+    );
   });
 
   it("keeps Linux GTK ports free of the rustc lints Linux clippy -D warnings surfaces", () => {
@@ -219,7 +225,9 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
       expect(existsSync(join(framework, name)), `${name} port is retired`).toBe(false);
       const block = LOCK.split("[[package]]\n").find((entry) => entry.startsWith(`name = "${name}"\n`));
       expect(block, `${name} is in Cargo.lock`).toBeDefined();
-      expect(block).toMatch(major === 0 ? /^version = "0\.1\d\.\d+"$/m : new RegExp(`^version = "${major}\\.\\d+\\.\\d+"$`, "m"));
+      expect(block).toMatch(
+        major === 0 ? /^version = "0\.1\d\.\d+"$/m : new RegExp(`^version = "${major}\\.\\d+\\.\\d+"$`, "m"),
+      );
       expect(block).toContain('source = "registry+https://github.com/rust-lang/crates.io-index"');
     }
 
@@ -229,9 +237,9 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     expect(readFileSync(join(framework, "wry", "src", "webkitgtk", "mod.rs"), "utf8")).toMatch(
       /^#!\[allow\(deprecated\)\]/m,
     );
-    expect(
-      readFileSync(join(framework, "wry", "src", "webkitgtk", "synthetic_mouse_events.rs"), "utf8"),
-    ).toMatch(/^#!\[allow\(deprecated\)\]/m);
+    expect(readFileSync(join(framework, "wry", "src", "webkitgtk", "synthetic_mouse_events.rs"), "utf8")).toMatch(
+      /^#!\[allow\(deprecated\)\]/m,
+    );
   });
 
   it("runs stable TypeScript 7 while preserving the compiler API for Svelte and contracts", () => {
@@ -241,11 +249,15 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     expect(PKG.scripts.typecheck).toBe("node node_modules/@typescript/native/bin/tsc -p tsconfig.node.json --noEmit");
     // Run the actual installed CLI: a renamed dependency alone does not prove
     // the check command selects the stable compiler instead of the old API.
-    const version = execFileSync(process.execPath, [join(REPO, "node_modules/@typescript/native/bin/tsc"), "--version"], {
-      cwd: REPO,
-      encoding: "utf8",
-      timeout: 10_000,
-    });
+    const version = execFileSync(
+      process.execPath,
+      [join(REPO, "node_modules/@typescript/native/bin/tsc"), "--version"],
+      {
+        cwd: REPO,
+        encoding: "utf8",
+        timeout: 10_000,
+      },
+    );
     expect(version.trim()).toBe("Version 7.0.2");
   });
 });
@@ -351,14 +363,18 @@ function lockHasPackage(lockText: string, lockPath: string, name: string): boole
   if (lockPath.endsWith("Cargo.lock")) {
     return lockText.split("[[package]]\n").some((block) => block.startsWith(`name = "${name}"\n`));
   }
-  const bun = JSON.parse(lockText.replace(/,(\s*[}\]])/g, "$1")) as { packages: Record<string, [string, ...unknown[]]> };
+  const bun = JSON.parse(lockText.replace(/,(\s*[}\]])/g, "$1")) as {
+    packages: Record<string, [string, ...unknown[]]>;
+  };
   return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
 }
 
 describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
   const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
   const configs = repoFiles("*osv-scanner.toml");
-  const denyIds = [...readFileSync(join(REPO, "src-tauri", "deny.toml"), "utf8").matchAll(/\bid = "([A-Z]+-[\w-]+)"/g)].map((m) => m[1]);
+  const denyIds = [
+    ...readFileSync(join(REPO, "src-tauri", "deny.toml"), "utf8").matchAll(/\bid = "([A-Z]+-[\w-]+)"/g),
+  ].map((m) => m[1]);
   const auditIds = [".cargo/audit.toml", "src-tauri/.cargo/audit.toml"].flatMap((p) =>
     [...readFileSync(join(REPO, p), "utf8").matchAll(/^\s*"(RUSTSEC-\d{4}-\d{4})",/gm)].map((m) => m[1]),
   );
@@ -371,14 +387,18 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(auditIds.length).toBeGreaterThan(0);
     expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
     expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wr")).toBe(false);
-    const bunLock = '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
+    const bunLock =
+      '{ "patchedDependencies": { "left@1.0.0": "p.patch", }, "packages": { "kept": ["kept@2.0.0", "", {}], }, }';
     expect(lockHasPackage(bunLock, "x/bun.lock", "kept")).toBe(true);
-    expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
+    expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(
+      false,
+    );
   });
 
   it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
     const ids = [...denyIds, ...auditIds, ...configs.flatMap((c) => osvIgnores(c).map((e) => e.id))];
-    for (const id of ids) expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
+    for (const id of ids)
+      expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
   });
 
   it("keeps every Rust OSV ignore backed by a reasoned cargo-deny or cargo-audit exception", () => {
@@ -386,27 +406,35 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
       for (const { id, reason } of osvIgnores(config)) {
         expect(reason.length, `${config} gives ${id} a reason`).toBeGreaterThan(20);
         if (id.startsWith("RUSTSEC-")) {
-          expect([...denyIds, ...auditIds], `${config} ${id} is also excepted in deny.toml or audit.toml`).toContain(id);
+          expect([...denyIds, ...auditIds], `${config} ${id} is also excepted in deny.toml or audit.toml`).toContain(
+            id,
+          );
         }
       }
     }
   });
 
-  it.each(lockfiles)("%s: an osv-scanner.toml beside it ignores exactly the exceptions its packages need", (lockPath) => {
-    const lockText = readFileSync(join(REPO, lockPath), "utf8");
-    // git ls-files reports forward slashes on every platform; path.join would
-    // build backslashes on Windows and never match.
-    const config = posix.join(posix.dirname(lockPath), "osv-scanner.toml");
-    const listed = configs.includes(config) ? osvIgnores(config).map((e) => e.id) : [];
-    // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
-    const excepted = new Set([...denyIds, ...auditIds]);
-    for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
-      const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
-      if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
-    }
-    for (const id of listed) {
-      const pkg = IGNORED_ADVISORY_PACKAGE[id];
-      expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
-    }
-  });
+  it.each(lockfiles)(
+    "%s: an osv-scanner.toml beside it ignores exactly the exceptions its packages need",
+    (lockPath) => {
+      const lockText = readFileSync(join(REPO, lockPath), "utf8");
+      // git ls-files reports forward slashes on every platform; path.join would
+      // build backslashes on Windows and never match.
+      const config = posix.join(posix.dirname(lockPath), "osv-scanner.toml");
+      const listed = configs.includes(config) ? osvIgnores(config).map((e) => e.id) : [];
+      // Only Rust ids that a cargo tool also excepts, or npm ids, can be owed here.
+      const excepted = new Set([...denyIds, ...auditIds]);
+      for (const [id, pkg] of Object.entries(IGNORED_ADVISORY_PACKAGE)) {
+        const owed = lockHasPackage(lockText, lockPath, pkg) && (!id.startsWith("RUSTSEC-") || excepted.has(id));
+        if (owed) expect(listed, `${config} ignores ${id} (${pkg} is in ${lockPath})`).toContain(id);
+      }
+      for (const id of listed) {
+        const pkg = IGNORED_ADVISORY_PACKAGE[id];
+        expect(
+          pkg !== undefined && lockHasPackage(lockText, lockPath, pkg),
+          `${config} ignores ${id}, but ${pkg} left ${lockPath}`,
+        ).toBe(true);
+      }
+    },
+  );
 });

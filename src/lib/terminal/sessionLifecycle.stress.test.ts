@@ -67,20 +67,36 @@ const RESIZE_LIVE = [
 
 const PIECES = ["a", "7", " ", "\r", "\x7f", "é", "世", "🚀", "\x1b[A", "ls -la\n"];
 
-interface Pending { minAtStart: number; maxAtStart: number }
+interface Pending {
+  minAtStart: number;
+  maxAtStart: number;
+}
 
-interface Stats { goneFatals: number; hardFatals: number; drops: number; slow: number; resizeWarnings: number; latePastMinute: number }
+interface Stats {
+  goneFatals: number;
+  hardFatals: number;
+  drops: number;
+  slow: number;
+  resizeWarnings: number;
+  latePastMinute: number;
+}
 
 async function simulate(seed: number): Promise<{ violations: string[]; stats: Stats }> {
   const stats: Stats = { goneFatals: 0, hardFatals: 0, drops: 0, slow: 0, resizeWarnings: 0, latePastMinute: 0 };
   const random = rng(seed);
-  const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)];
+  const pick = <T>(items: readonly T[]) => items[Math.floor(random() * items.length)];
   const violations: string[] = [];
-  const violate = (what: string) => { if (violations.length < 12) violations.push(`seed ${seed}: ${what}`); };
+  const violate = (what: string) => {
+    if (violations.length < 12) violations.push(`seed ${seed}: ${what}`);
+  };
 
   vi.useFakeTimers();
   let hidden = false;
-  vi.stubGlobal("document", { get visibilityState() { return hidden ? "hidden" : "visible"; } });
+  vi.stubGlobal("document", {
+    get visibilityState() {
+      return hidden ? "hidden" : "visible";
+    },
+  });
   const fakeNow = performance.now.bind(performance);
   let stall = 0;
   const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => fakeNow() + stall);
@@ -89,7 +105,10 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
     const counted = { min: 0, max: 0, mark: fakeNow() };
     const sync = () => {
       const t = fakeNow();
-      if (!hidden) { counted.min += t - counted.mark; counted.max += t - counted.mark; }
+      if (!hidden) {
+        counted.min += t - counted.mark;
+        counted.max += t - counted.mark;
+      }
       counted.mark = t;
     };
 
@@ -109,23 +128,36 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 
     const latency = () => {
       const roll = random();
-      return roll < 0.5 ? Math.floor(random() * 40)
-        : roll < 0.75 ? 1000 + Math.floor(random() * 6000)
-        : roll < 0.93 ? 7000 + Math.floor(random() * 50_000)
-        : roll < 0.985 ? 57_000 + Math.floor(random() * 13_000)
-        : Infinity;
+      return roll < 0.5
+        ? Math.floor(random() * 40)
+        : roll < 0.75
+          ? 1000 + Math.floor(random() * 6000)
+          : roll < 0.93
+            ? 7000 + Math.floor(random() * 50_000)
+            : roll < 0.985
+              ? 57_000 + Math.floor(random() * 13_000)
+              : Infinity;
     };
-    const answerLater = (ms: number, answer: () => void) => { if (ms === Infinity) return; if (ms === 0) answer(); else setTimeout(answer, ms); };
+    const answerLater = (ms: number, answer: () => void) => {
+      if (ms === Infinity) return;
+      if (ms === 0) answer();
+      else setTimeout(answer, ms);
+    };
 
     const transport = {
       spawn: vi.fn(async () => ({ id: "native-a", shell: "/bin/sh", cwd: "/repo" })),
-      kill: vi.fn(async () => { violate("the process was killed"); }),
+      kill: vi.fn(async () => {
+        violate("the process was killed");
+      }),
       detach: vi.fn(async () => true),
       write: vi.fn((_id: string, data: string) => {
         sync();
         if (errorState !== null) violate(`a write was sent after the tab failed: ${JSON.stringify(data.slice(0, 20))}`);
         const start = dropMark ?? cursor;
-        if (typed.slice(start, start + data.length) !== data) violate(`send is not the next slice (cursor ${cursor}, dropMark ${dropMark}, got ${JSON.stringify(data.slice(0, 20))})`);
+        if (typed.slice(start, start + data.length) !== data)
+          violate(
+            `send is not the next slice (cursor ${cursor}, dropMark ${dropMark}, got ${JSON.stringify(data.slice(0, 20))})`,
+          );
         cursor = start + data.length;
         dropMark = null;
         const entry: Pending = { minAtStart: counted.min, maxAtStart: counted.max };
@@ -134,12 +166,17 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
         if (ms >= HARD) stats.latePastMinute += 1;
         const outcome = random();
         const refusal = outcome < 0.86 ? null : outcome < 0.9 ? pick(WRITE_GONE) : pick(WRITE_LIVE);
-        return new Promise<void>((resolve, reject) => answerLater(ms, () => {
-          sync();
-          writes.delete(entry);
-          if (refusal === null) resolve();
-          else { if (WRITE_GONE.includes(refusal)) goneSeen = true; reject(new Error(refusal)); }
-        }));
+        return new Promise<void>((resolve, reject) =>
+          answerLater(ms, () => {
+            sync();
+            writes.delete(entry);
+            if (refusal === null) resolve();
+            else {
+              if (WRITE_GONE.includes(refusal)) goneSeen = true;
+              reject(new Error(refusal));
+            }
+          }),
+        );
       }),
       resize: vi.fn((_id: string, rows: number, cols: number) => {
         sync();
@@ -149,18 +186,24 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
         const ms = Math.min(latency(), 20_000 + Math.floor(random() * 50_000));
         const outcome = random();
         const refusal = outcome < 0.8 ? null : outcome < 0.83 ? pick(RESIZE_GONE) : pick(RESIZE_LIVE);
-        return new Promise<void>((resolve, reject) => answerLater(ms, () => {
-          sync();
-          resizes.delete(entry);
-          if (refusal === null) { resizeFailedSinceOk = false; resizeWarnedSinceOk = false; resolve(); }
-          else {
-            if (!RESIZE_GONE.includes(refusal)) resizeFailedSinceOk = true;
-            reject(new Error(refusal));
-          }
-        }));
+        return new Promise<void>((resolve, reject) =>
+          answerLater(ms, () => {
+            sync();
+            resizes.delete(entry);
+            if (refusal === null) {
+              resizeFailedSinceOk = false;
+              resizeWarnedSinceOk = false;
+              resolve();
+            } else {
+              if (!RESIZE_GONE.includes(refusal)) resizeFailedSinceOk = true;
+              reject(new Error(refusal));
+            }
+          }),
+        );
       }),
     };
-    const oldestPending = (set: Set<Pending>) => [...set].reduce<Pending | null>((a, b) => (a === null || b.minAtStart < a.minAtStart ? b : a), null);
+    const oldestPending = (set: Set<Pending>) =>
+      [...set].reduce<Pending | null>((a, b) => (a === null || b.minAtStart < a.minAtStart ? b : a), null);
 
     const hooks = {
       state: (status: string, message?: string) => {
@@ -181,18 +224,23 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
           violate(`the tab failed for something that is not evidence: ${text}`);
         }
       },
-      started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
       warning: (message: string) => {
         sync();
         if (/not delivered and was dropped/.test(message)) {
           stats.drops += 1;
           dropMark = typed.length;
-          if (WRITE_GONE.some((gone) => message.includes(gone))) violate(`a gone answer was reported as a dropped chunk: ${message}`);
+          if (WRITE_GONE.some((gone) => message.includes(gone)))
+            violate(`a gone answer was reported as a dropped chunk: ${message}`);
         } else if (/^Resize failed/.test(message)) {
           stats.resizeWarnings += 1;
           if (resizeWarnedSinceOk) violate(`a second resize warning in one failure streak: ${message}`);
           resizeWarnedSinceOk = true;
-          if (RESIZE_GONE.some((gone) => message.includes(gone))) violate(`a gone session was reported as a resize failure: ${message}`);
+          if (RESIZE_GONE.some((gone) => message.includes(gone)))
+            violate(`a gone session was reported as a resize failure: ${message}`);
           if (/no answer/.test(message)) {
             const pending = oldestPending(resizes);
             const most = pending === null ? 0 : counted.max - pending.minAtStart;
@@ -219,32 +267,48 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 
     const registry = createSessionRegistry();
     const owner = createSessionLifecycle({
-      key: `fuzz-${seed}`, repoPath: "/repo", label: "Shell", registry, transport, hooks,
-      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+      key: `fuzz-${seed}`,
+      repoPath: "/repo",
+      label: "Shell",
+      registry,
+      transport,
+      hooks,
+      bus: {
+        prepare: async () => () => {},
+        pendingCount: () => 0,
+        openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe: () => () => {},
+      },
     });
     await owner.start();
 
-    const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const flush = async () => {
+      for (let i = 0; i < 40; i++) await Promise.resolve();
+    };
     const checks = () => {
       sync();
       if (errorState === null) {
         for (const pending of writes) {
           const least = counted.min - pending.maxAtStart;
-          if (least >= HARD + TOLERANCE) violate(`no stop after at least ${Math.round(least)} ms counted with a write unanswered`);
+          if (least >= HARD + TOLERANCE)
+            violate(`no stop after at least ${Math.round(least)} ms counted with a write unanswered`);
         }
       }
-      if (slowShown && (writes.size === 0 || errorState !== null)) violate("slow notice still shown with nothing being waited on");
+      if (slowShown && (writes.size === 0 || errorState !== null))
+        violate("slow notice still shown with nothing being waited on");
       if (transport.kill.mock.calls.length > 0) violate("kill was called");
     };
 
     for (let op = 0; op < OPS; op++) {
       const roll = random();
       if (roll < 0.4) {
-        let text = ""; const n = 1 + Math.floor(random() * 8);
+        let text = "";
+        const n = 1 + Math.floor(random() * 8);
         for (let i = 0; i < n; i++) text += pick(PIECES);
         if (errorState === null) typed += text;
         const ok = owner.write(text);
-        if (ok !== (errorState === null)) violate(`write accepted=${ok} with the tab ${errorState === null ? "running" : "failed"}`);
+        if (ok !== (errorState === null))
+          violate(`write accepted=${ok} with the tab ${errorState === null ? "running" : "failed"}`);
         if (!ok && errorState === null) typed = typed.slice(0, typed.length - text.length);
       } else if (roll < 0.55) {
         const size = { rows: 10 + Math.floor(random() * 60), cols: 20 + Math.floor(random() * 200) };
@@ -252,7 +316,12 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
         owner.resize(size.rows, size.cols);
       } else if (roll < 0.83) {
         const r = random();
-        const ms = r < 0.5 ? Math.floor(random() * 300) : r < 0.85 ? 300 + Math.floor(random() * 6000) : 6000 + Math.floor(random() * 64_000);
+        const ms =
+          r < 0.5
+            ? Math.floor(random() * 300)
+            : r < 0.85
+              ? 300 + Math.floor(random() * 6000)
+              : 6000 + Math.floor(random() * 64_000);
         await vi.advanceTimersByTimeAsync(ms);
       } else if (roll < 0.93) {
         // The page's thread blocks: its clock jumps, no timer fires meanwhile.
@@ -263,7 +332,8 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
       } else {
         sync();
         hidden = !hidden;
-        counted.min -= TICK; counted.max += TICK;
+        counted.min -= TICK;
+        counted.max += TICK;
       }
       await flush();
       checks();
@@ -271,16 +341,27 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 
     // Everything that can settle settles, in view; then the last size is asked once more.
     sync();
-    if (hidden) { hidden = false; counted.min -= TICK; counted.max += TICK; }
-    for (let i = 0; i < 12; i++) { await vi.advanceTimersByTimeAsync(20_000); await flush(); checks(); }
+    if (hidden) {
+      hidden = false;
+      counted.min -= TICK;
+      counted.max += TICK;
+    }
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      await flush();
+      checks();
+    }
     if (errorState === null && lastAsked !== null) {
       const final = lastAsked as { rows: number; cols: number };
       const sent = lastSent as { rows: number; cols: number } | null;
       if (sent === null || sent.rows !== final.rows || sent.cols !== final.cols) {
-        violate(`the last size asked for (${final.rows}x${final.cols}) was not the last one sent (${sent ? `${sent.rows}x${sent.cols}` : "none"})`);
+        violate(
+          `the last size asked for (${final.rows}x${final.cols}) was not the last one sent (${sent ? `${sent.rows}x${sent.cols}` : "none"})`,
+        );
       }
     }
-    if (errorState === null && dropMark === null && cursor !== typed.length) violate(`typed input was neither sent nor dropped (cursor ${cursor} of ${typed.length})`);
+    if (errorState === null && dropMark === null && cursor !== typed.length)
+      violate(`typed input was neither sent nor dropped (cursor ${cursor} of ${typed.length})`);
     if (slowShown) violate("a slow notice is still showing after everything settled");
     owner.dispose();
     await flush();
@@ -293,7 +374,10 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 }
 
 describe("a tab's session lifecycle against a slow, silent or refusing backend", () => {
-  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
   const total: Stats = { goneFatals: 0, hardFatals: 0, drops: 0, slow: 0, resizeWarnings: 0, latePastMinute: 0 };
   for (const seed of SEEDS) {
     it(`seed ${seed}: ${OPS} operations reach Restart only on evidence and keep order`, async () => {

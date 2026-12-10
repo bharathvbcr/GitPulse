@@ -41,7 +41,15 @@ export function emptyFacet(): TaskFacet {
 }
 
 export function facetActive(facet: TaskFacet): boolean {
-  return normalizePriority(facet.priority) !== "all" || facet.kind !== "all" || facet.owner !== "all" || facet.label !== "all" || facet.severity !== "all" || facet.due !== "all" || facet.repository !== "all";
+  return (
+    normalizePriority(facet.priority) !== "all" ||
+    facet.kind !== "all" ||
+    facet.owner !== "all" ||
+    facet.label !== "all" ||
+    facet.severity !== "all" ||
+    facet.due !== "all" ||
+    facet.repository !== "all"
+  );
 }
 
 export function dueState(dueAt: number | null | undefined, nowSec: number): DueState {
@@ -106,7 +114,8 @@ export function cardMatchesFacet(card: TaskCard, facet: TaskFacet, nowSec: numbe
     if (facet.owner === "" ? owner !== "" : owner !== facet.owner) return false;
   }
   if (facet.label !== "all" && !card.labels.includes(facet.label)) return false;
-  if (facet.severity !== "all" && (card.severity ?? "").trim().toLowerCase() !== facet.severity.trim().toLowerCase()) return false;
+  if (facet.severity !== "all" && (card.severity ?? "").trim().toLowerCase() !== facet.severity.trim().toLowerCase())
+    return false;
   if (facet.repository !== "all" && !card.repository_ids.includes(facet.repository)) return false;
   if (facet.due !== "all") {
     const due = dueState(card.due_at, nowSec);
@@ -132,12 +141,16 @@ export function collectFacetOptions(cards: readonly TaskCard[]): FacetOptions {
     for (const id of card.repository_ids) if (id.trim()) repositories.add(id);
   }
   const sort = (values: Iterable<string>) => [...values].sort((a, b) => a.localeCompare(b));
-  return { kinds: sort(kinds), owners: sort(owners), labels: sort(labels), severities: sort(severities.values()), repositories: sort(repositories) };
+  return {
+    kinds: sort(kinds),
+    owners: sort(owners),
+    labels: sort(labels),
+    severities: sort(severities.values()),
+    repositories: sort(repositories),
+  };
 }
 
-export function allLoadedCards(
-  columns: Partial<Record<TaskStatus, { items: readonly TaskCard[] }>>,
-): TaskCard[] {
+export function allLoadedCards(columns: Partial<Record<TaskStatus, { items: readonly TaskCard[] }>>): TaskCard[] {
   const seen = new Set<string>();
   const out: TaskCard[] = [];
   for (const page of Object.values(columns)) {
@@ -177,12 +190,11 @@ function line(value: string | null | undefined): { value: string; empty: boolean
   return text ? { value: text, empty: false } : { value: "None", empty: true };
 }
 
-export function hiddenTaskDetails(
-  task: Task,
-  repoName: (id: string) => string | undefined,
-): HiddenDetail[] {
+export function hiddenTaskDetails(task: Task, repoName: (id: string) => string | undefined): HiddenDetail[] {
   const extraRepos = task.repository_ids.slice(1).map((id) => repoName(id) ?? id);
-  const locks = (task.locked_fields ?? []).map((field) => field === "title" ? "Title" : field === "description" ? "Description" : "Acceptance criteria");
+  const locks = (task.locked_fields ?? []).map((field) =>
+    field === "title" ? "Title" : field === "description" ? "Description" : "Acceptance criteria",
+  );
   const due = task.due_at && task.due_at > 0 ? new Date(task.due_at * 1000).toLocaleString() : "";
   const description = line(task.description);
   const criteria = task.acceptance_criteria.map((item) => item.trim()).filter(Boolean);
@@ -214,10 +226,7 @@ export function hiddenTaskDetails(
   ];
 }
 
-export function visibleHiddenDetails(
-  details: readonly HiddenDetail[],
-  showEmpty: boolean,
-): HiddenDetail[] {
+export function visibleHiddenDetails(details: readonly HiddenDetail[], showEmpty: boolean): HiddenDetail[] {
   if (!Array.isArray(details)) return [];
   return showEmpty ? [...details] : details.filter((row) => !row.empty);
 }
@@ -259,17 +268,26 @@ export interface TaskLane {
  * lane for cards without a value comes last. Within a lane cards keep the
  * order they were given, which is the board's column order.
  */
-export function partitionLanes(cards: readonly TaskCard[], by: "status" | "owner" | "label", statusLabel: (status: TaskStatus) => string, statusOrder: readonly TaskStatus[]): TaskLane[] {
+export function partitionLanes(
+  cards: readonly TaskCard[],
+  by: "status" | "owner" | "label",
+  statusLabel: (status: TaskStatus) => string,
+  statusOrder: readonly TaskStatus[],
+): TaskLane[] {
   const lanes = new Map<string, TaskLane>();
   for (const card of cards) {
     let key: string, label: string;
-    if (by === "status") { key = `status:${card.status}`; label = statusLabel(card.status); }
-    else if (by === "owner") {
+    if (by === "status") {
+      key = `status:${card.status}`;
+      label = statusLabel(card.status);
+    } else if (by === "owner") {
       const owner = card.owner?.trim() ?? "";
-      key = owner ? `owner:${owner}` : "owner:"; label = owner || "Unassigned";
+      key = owner ? `owner:${owner}` : "owner:";
+      label = owner || "Unassigned";
     } else {
       const first = card.labels.find((entry) => entry.trim()) ?? "";
-      key = first ? `label:${first}` : "label:"; label = first || "No label";
+      key = first ? `label:${first}` : "label:";
+      label = first || "No label";
     }
     const lane = lanes.get(key);
     if (lane) lane.cards.push(card);
@@ -366,9 +384,18 @@ export async function applyOrganizedPriority<T>(
  * stable). A view over the cards; it never writes a position.
  */
 export function sortByPriority<T extends Pick<TaskCard, "priority" | "due_at">>(cards: readonly T[]): T[] {
-  const rank = (card: T) => (numericPriority(card.priority) ?? DEFAULT_PRIORITY);
-  const due = (card: T) => (card.due_at != null && Number.isFinite(card.due_at) && card.due_at > 0 ? card.due_at : Number.POSITIVE_INFINITY);
-  return cards.map((card, index) => ({ card, index })).sort((a, b) => rank(a.card) - rank(b.card) || (due(a.card) < due(b.card) ? -1 : due(a.card) > due(b.card) ? 1 : 0) || a.index - b.index).map((entry) => entry.card);
+  const rank = (card: T) => numericPriority(card.priority) ?? DEFAULT_PRIORITY;
+  const due = (card: T) =>
+    card.due_at != null && Number.isFinite(card.due_at) && card.due_at > 0 ? card.due_at : Number.POSITIVE_INFINITY;
+  return cards
+    .map((card, index) => ({ card, index }))
+    .sort(
+      (a, b) =>
+        rank(a.card) - rank(b.card) ||
+        (due(a.card) < due(b.card) ? -1 : due(a.card) > due(b.card) ? 1 : 0) ||
+        a.index - b.index,
+    )
+    .map((entry) => entry.card);
 }
 
 /**
@@ -376,7 +403,10 @@ export function sortByPriority<T extends Pick<TaskCard, "priority" | "due_at">>(
  * board order, or every card most urgent first whatever its status in
  * priority order (`sortByPriority`, so ties keep the column order).
  */
-export function listRows<T extends Pick<TaskCard, "priority" | "due_at">>(columns: readonly (readonly T[])[], order: "priority" | "board"): T[] {
+export function listRows<T extends Pick<TaskCard, "priority" | "due_at">>(
+  columns: readonly (readonly T[])[],
+  order: "priority" | "board",
+): T[] {
   const rows = columns.flat();
   return order === "priority" ? sortByPriority(rows) : rows;
 }

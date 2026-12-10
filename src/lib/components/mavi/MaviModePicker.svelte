@@ -243,11 +243,17 @@
             >
               <Icon
                 size={13}
-                class="mt-0.5 shrink-0 {m.id === 'bypass' ? 'text-danger' : modeInfo.id === m.id ? 'text-accent' : 'text-textMuted'}"
+                class="mt-0.5 shrink-0 {m.id === 'bypass'
+                  ? 'text-danger'
+                  : modeInfo.id === m.id
+                    ? 'text-accent'
+                    : 'text-textMuted'}"
                 aria-hidden="true"
               />
               <span class="min-w-0 flex-1 flex flex-col gap-0.5">
-                <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">{m.label}</span>
+                <span class="text-xs font-medium {m.id === 'bypass' ? 'text-danger' : 'text-textPrimary'}">
+                  {m.label}
+                </span>
                 <span class="text-micro text-textMuted leading-snug">{m.hint}</span>
               </span>
               {#if modeInfo.id === m.id}
@@ -256,7 +262,9 @@
             </button>
           {/each}
           {#if remote}
-            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+            <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">
+              {MAVI_SSH_MODE_NOTE}
+            </p>
           {/if}
         </div>
       {/if}

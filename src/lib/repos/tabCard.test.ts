@@ -4,7 +4,14 @@ import { tabCardRows, type TabCardInput } from "./tabCard";
 const QUIET = { state: "none", live: 0, reason: null, tone: null, phrase: "", why: "" } as const;
 
 const input = (over: Partial<TabCardInput> = {}): TabCardInput => ({
-  tab: { path: "/code/app", currentBranch: "main", changedCount: 0, conflictedCount: 0, countsKnown: true, isDirty: false },
+  tab: {
+    path: "/code/app",
+    currentBranch: "main",
+    changedCount: 0,
+    conflictedCount: 0,
+    countsKnown: true,
+    isDirty: false,
+  },
   sync: { ahead: 0, behind: 0 },
   fetchedAt: 1000,
   terminals: 0,
@@ -18,7 +25,14 @@ const value = (rows: ReturnType<typeof tabCardRows>, label: string) => rows.find
 describe("tabCardRows", () => {
   it("names path, branch with sync, uncommitted, agents, terminals and last fetch", () => {
     const rows = tabCardRows(input({ sync: { ahead: 2, behind: 1 }, terminals: 2 }));
-    expect(rows.map((row) => row.label)).toEqual(["Path", "Branch", "Uncommitted", "Agents", "Terminals", "Last fetch"]);
+    expect(rows.map((row) => row.label)).toEqual([
+      "Path",
+      "Branch",
+      "Uncommitted",
+      "Agents",
+      "Terminals",
+      "Last fetch",
+    ]);
     expect(value(rows, "Branch")?.value).toBe("main · 2 ahead, 1 behind");
     expect(value(rows, "Terminals")?.value).toBe("2 sessions");
     expect(value(rows, "Last fetch")?.value).toBe("2h ago");
@@ -41,9 +55,15 @@ describe("tabCardRows", () => {
   });
 
   it("reports agents by the pill's own state and keeps unknown unknown", () => {
-    const attention = tabCardRows(input({ agents: { state: "attention", live: 1, reason: "needs-you", tone: "warn", phrase: "Needs you", why: "" } }));
+    const attention = tabCardRows(
+      input({
+        agents: { state: "attention", live: 1, reason: "needs-you", tone: "warn", phrase: "Needs you", why: "" },
+      }),
+    );
     expect(value(attention, "Agents")?.value).toBe("Needs you · 1 running");
-    const unknown = tabCardRows(input({ agents: { state: "unknown", live: 0, reason: null, tone: null, phrase: "Not read", why: "never read" } }));
+    const unknown = tabCardRows(
+      input({ agents: { state: "unknown", live: 0, reason: null, tone: null, phrase: "Not read", why: "never read" } }),
+    );
     expect(value(unknown, "Agents")).toMatchObject({ value: "Not read yet", unknown: true });
     expect(value(tabCardRows(input()), "Agents")?.value).toBe("None");
   });

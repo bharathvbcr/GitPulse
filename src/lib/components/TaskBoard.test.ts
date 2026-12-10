@@ -26,9 +26,9 @@ describe("TaskBoard source contracts", () => {
 
   it("lets the shared material paint the board instead of covering it with opaque local fills", () => {
     for (const selector of ["workbench", "search", "column-title", "card", "ghost"]) {
-      const rule = source.match(new RegExp(`\\.${selector}\\{([^}]*)\\}`))?.[1];
+      const rule = source.match(new RegExp(`\\.${selector}\\s*\\{([^}]*)\\}`))?.[1];
       expect(rule, `missing .${selector} rule`).toBeDefined();
-      expect(rule, `.${selector} covers the shared material`).not.toMatch(/(?:^|;)background(?:-color)?:/);
+      expect(rule, `.${selector} covers the shared material`).not.toMatch(/(?:^|;)\s*background(?:-color)?:/);
     }
   });
 
@@ -67,7 +67,17 @@ describe("TaskBoard source contracts", () => {
 
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
     expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
-    for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {
+    for (const dialect of [
+      "archive-toggle",
+      "hint-action",
+      "chip-remove",
+      'class="tab-close"',
+      "agents-chip",
+      "gp-pill",
+      "gp-btn-primary",
+      "gp-btn-danger",
+      'class="link"',
+    ]) {
       expect(source, `${dialect} is a retired dialect`).not.toContain(dialect);
     }
     expect(source).toContain('data-testid="card-agents"');

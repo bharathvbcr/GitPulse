@@ -49,7 +49,10 @@ const BLOCK = new RegExp(`^\\s*<${TAG} from="([^"\\n]*)" kind="(summary|transcri
 
 /** A title as an attribute value: one line, no quote or angle bracket, bounded. */
 function attribute(value: string): string {
-  const clean = value.replace(/["<>\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const clean = value
+    .replace(/["<>\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   return (clean || "Untitled thread").slice(0, 200);
 }
 

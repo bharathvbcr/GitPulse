@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeInfo } from "../branches/types";
-import {
-  buildBatchMergeLanes,
-  dirtyReviewQueue,
-  eligibleLandWorktrees,
-  stepReviewQueue,
-} from "./reviewQueue";
+import { buildBatchMergeLanes, dirtyReviewQueue, eligibleLandWorktrees, stepReviewQueue } from "./reviewQueue";
 
 function wt(over: Partial<WorktreeInfo>): WorktreeInfo {
   return {
@@ -49,7 +44,16 @@ describe("worktree reviewQueue and batch land helpers", () => {
     expect(eligible.map((w) => w.name)).toEqual(["b"]);
 
     const lanes = buildBatchMergeLanes(
-      [...list, wt({ path: "/repo/.gitpulse/worktrees/e", name: "e", branch: "gitpulse/task-e", head: "deadbeef", dirty_files: 0 })],
+      [
+        ...list,
+        wt({
+          path: "/repo/.gitpulse/worktrees/e",
+          name: "e",
+          branch: "gitpulse/task-e",
+          head: "deadbeef",
+          dirty_files: 0,
+        }),
+      ],
       new Set(["/repo/.gitpulse/worktrees/b", "/repo/.gitpulse/worktrees/e"]),
       { verifyInScratch: true },
     );

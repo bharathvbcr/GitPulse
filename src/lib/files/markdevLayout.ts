@@ -8,11 +8,9 @@
 
 export const MARKDEV_OUTLINE_RAIL_WIDTH = 224;
 export const MARKDEV_FLOAT_CARD_GUTTERS = 12;
-export const MARKDEV_OUTLINE_FOOTPRINT =
-  MARKDEV_OUTLINE_RAIL_WIDTH + MARKDEV_FLOAT_CARD_GUTTERS;
+export const MARKDEV_OUTLINE_FOOTPRINT = MARKDEV_OUTLINE_RAIL_WIDTH + MARKDEV_FLOAT_CARD_GUTTERS;
 export const MARKDEV_MIN_CONTENT_BESIDE_OUTLINE = 340;
-export const MARKDEV_OUTLINE_RAIL_MIN_WIDTH =
-  MARKDEV_OUTLINE_FOOTPRINT + MARKDEV_MIN_CONTENT_BESIDE_OUTLINE;
+export const MARKDEV_OUTLINE_RAIL_MIN_WIDTH = MARKDEV_OUTLINE_FOOTPRINT + MARKDEV_MIN_CONTENT_BESIDE_OUTLINE;
 
 export const MARKDEV_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
 
@@ -72,16 +70,12 @@ export function resolveMarkDevLayout(input: MarkDevLayoutInput): MarkDevLayout {
     };
   }
 
-  const outlineLayout: MarkDevOutlineLayout =
-    input.width >= MARKDEV_OUTLINE_RAIL_MIN_WIDTH ? "rail" : "sheet";
+  const outlineLayout: MarkDevOutlineLayout = input.width >= MARKDEV_OUTLINE_RAIL_MIN_WIDTH ? "rail" : "sheet";
   const contentWidth =
-    outlineVisible && outlineLayout === "rail"
-      ? Math.max(0, input.width - MARKDEV_OUTLINE_FOOTPRINT)
-      : input.width;
+    outlineVisible && outlineLayout === "rail" ? Math.max(0, input.width - MARKDEV_OUTLINE_FOOTPRINT) : input.width;
   const splitDirection: MarkDevSplitDirection =
     contentWidth >= MARKDEV_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const mode: MarkDevLayoutMode =
-    splitDirection === "horizontal" && outlineLayout === "rail" ? "wide" : "compact";
+  const mode: MarkDevLayoutMode = splitDirection === "horizontal" && outlineLayout === "rail" ? "wide" : "compact";
 
   return {
     mode,

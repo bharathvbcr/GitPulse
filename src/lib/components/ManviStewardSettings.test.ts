@@ -7,12 +7,7 @@ import {
   resolveEffectiveStewardPolicy,
   setManviStewardForTest,
 } from "../stores/stewardStore";
-import {
-  BANNED_UI_TERMS,
-  RETIRED_VERB_TERMS,
-  VOICE_TERMS,
-  findBannedTerms,
-} from "../ui/copy/vocabulary";
+import { BANNED_UI_TERMS, RETIRED_VERB_TERMS, VOICE_TERMS, findBannedTerms } from "../ui/copy/vocabulary";
 
 function stripHtmlTags(markup: string): string {
   return markup
@@ -250,18 +245,10 @@ describe("ManviStewardSettings", () => {
     expect(otherRepo.overridden).toBe(false);
     expect(otherRepo.slow_critical).toBe(true);
 
-    const envForcedOff = resolveEffectiveStewardPolicy(
-      base,
-      commonDir,
-      false,
-    );
+    const envForcedOff = resolveEffectiveStewardPolicy(base, commonDir, false);
     expect(envForcedOff.enabled).toBe(false);
 
-    const envForcedOn = resolveEffectiveStewardPolicy(
-      { ...base, enabled: false },
-      commonDir,
-      true,
-    );
+    const envForcedOn = resolveEffectiveStewardPolicy({ ...base, enabled: false }, commonDir, true);
     expect(envForcedOn.enabled).toBe(true);
   });
 });

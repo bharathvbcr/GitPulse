@@ -8,21 +8,11 @@ import { preloadMountForTests } from "./LazyMount.svelte";
 import { loadHostLoadSegment } from "./lazyLoaders";
 import { interfaceStore } from "../stores/interfaceStore";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
-import {
-  publishHostLoadPulseForTests,
-  pulseOf,
-  resetHostLoadForTests,
-} from "../stores/hostLoadStore";
+import { publishHostLoadPulseForTests, pulseOf, resetHostLoadForTests } from "../stores/hostLoadStore";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"), "utf8");
 
-const badgeSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"),
-  "utf8",
-);
+const badgeSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "HarnessBadge.svelte"), "utf8");
 
 const bar = () => render(StatusBar).body;
 
@@ -38,7 +28,10 @@ describe("StatusBar", () => {
     expect(repoOnly).toContain("load={loadHostLoadSegment}");
   });
   it("opens uncommitted files rather than retaining a previous commit diff", () => {
-    const changes = source.slice(source.indexOf("<!-- Working Tree Changes"), source.indexOf("<!-- Conflicts Indicator"));
+    const changes = source.slice(
+      source.indexOf("<!-- Working Tree Changes"),
+      source.indexOf("<!-- Conflicts Indicator"),
+    );
     expect(changes).toContain("repoStore.previewUncommitted()");
   });
   afterEach(() => {
@@ -95,7 +88,7 @@ describe("StatusBar", () => {
   });
 
   it("tells its host whether it is on screen, and that it is not once it unmounts", () => {
-    expect(source).toContain('shown = $bindable(false)');
+    expect(source).toContain("shown = $bindable(false)");
     expect(source).toContain('shown = detail !== "hidden";');
     expect(source).toMatch(/return \(\) => \{\s*shown = false;\s*\};/);
   });

@@ -128,6 +128,8 @@ describe("brand asset check compares what an image holds, not how it was compres
     expect(sameAssetContent("src-tauri/icons/icon.ico", resized, ico)).toBe(false);
     const svg = read("public/waylode-mark.svg");
     expect(sameAssetContent("public/waylode-mark.svg", Buffer.concat([svg, Buffer.from(" ")]), svg)).toBe(false);
-    expect(sameAssetContent("src-tauri/icons/icon.png", Buffer.from("not a png"), read("src-tauri/icons/icon.png"))).toBe(false);
+    expect(
+      sameAssetContent("src-tauri/icons/icon.png", Buffer.from("not a png"), read("src-tauri/icons/icon.png")),
+    ).toBe(false);
   });
 });

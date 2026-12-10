@@ -32,16 +32,12 @@ export interface RailView {
  * so the key and the button never disagree about what "toggle" means.
  */
 export function toggleHistoryView(view: RailView): RailView {
-  return view.open && view.tab === "history"
-    ? { open: true, tab: "files" }
-    : { open: true, tab: "history" };
+  return view.open && view.tab === "history" ? { open: true, tab: "files" } : { open: true, tab: "history" };
 }
 
 /** Turns tab toggle: opens Turns from Files/History/collapsed, returns to Files from Turns. */
 export function toggleTurnsView(view: RailView): RailView {
-  return view.open && view.tab === "turns"
-    ? { open: true, tab: "files" }
-    : { open: true, tab: "turns" };
+  return view.open && view.tab === "turns" ? { open: true, tab: "files" } : { open: true, tab: "turns" };
 }
 
 /**

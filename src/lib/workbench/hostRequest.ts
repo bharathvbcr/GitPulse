@@ -71,8 +71,7 @@ export async function hostRequest(
     return decodeResponse(raw);
   } catch (error) {
     if (error instanceof WorkbenchError) throw error;
-    const code =
-      isRecord(error) && typeof error.code === "string" ? error.code : "transport_error";
+    const code = isRecord(error) && typeof error.code === "string" ? error.code : "transport_error";
     throw new WorkbenchError(code, explainError(error));
   }
 }

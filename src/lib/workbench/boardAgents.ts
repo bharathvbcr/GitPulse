@@ -42,7 +42,9 @@ export interface BoardAgents {
 
 export interface BoardAgentsDeps {
   listRuns: () => Promise<{ runs: TaskRun[]; complete: boolean }>;
-  listPending: (runId: string) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>;
+  listPending: (
+    runId: string,
+  ) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>;
   clock: () => number;
   background: () => boolean;
   lag: () => number;
@@ -88,7 +90,12 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
   let epoch = 0;
   const grace = createBusyGrace(deps.clock);
 
-  const clear = () => { if (timer !== null) { deps.clearTimer(timer); timer = null; } };
+  const clear = () => {
+    if (timer !== null) {
+      deps.clearTimer(timer);
+      timer = null;
+    }
+  };
 
   function schedule() {
     clear();
@@ -101,7 +108,10 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
       active: true,
     });
     if (delay === null) return;
-    timer = deps.setTimer(() => { timer = null; void refresh(); }, delay);
+    timer = deps.setTimer(() => {
+      timer = null;
+      void refresh();
+    }, delay);
   }
 
   async function readOnce(ticket: number) {
@@ -123,7 +133,10 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
 
   async function refresh(): Promise<void> {
     if (!started) return;
-    if (reading && readingEpoch === epoch) { again = true; return reading; }
+    if (reading && readingEpoch === epoch) {
+      again = true;
+      return reading;
+    }
     // A read from before a stop: let it finish (its result is discarded),
     // then read for this run.
     if (reading) return reading.then(() => refresh());
@@ -133,7 +146,10 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
     readingEpoch = ticket;
     reading = (async () => {
       try {
-        do { again = false; await readOnce(ticket); } while (again && started && ticket === epoch);
+        do {
+          again = false;
+          await readOnce(ticket);
+        } while (again && started && ticket === epoch);
       } finally {
         if (readingId === id) reading = null;
         if (ticket === epoch) schedule();
@@ -159,7 +175,10 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
     refresh,
     wake() {
       if (!started) return;
-      if (deps.background()) { clear(); return; }
+      if (deps.background()) {
+        clear();
+        return;
+      }
       void refresh();
     },
   };

@@ -119,7 +119,7 @@ describe("createHydrateFlight", () => {
     const flight = createHydrateFlight({ now: () => now });
     const hung = deferred();
     let started = 0;
-    void flight.run("tab", 0, () => (started += 1, hung.promise));
+    void flight.run("tab", 0, () => ((started += 1), hung.promise));
     now = HYDRATE_INFLIGHT_MAX_MS - 1;
     void flight.run("tab", 0, async () => void (started += 10));
     await flush();

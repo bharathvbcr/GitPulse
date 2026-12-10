@@ -56,7 +56,9 @@ describe("PageHeader", () => {
       actions: snippet('<!-- multi\nline --><!<!---->--><button aria-label="Rescan" data-x="1">Rescan</button>'),
     });
     const plain = stripMarkupComments(body);
-    expect(plain).toMatch(/<div class="gp-header-actions"[^>]*>\s*<button aria-label="Rescan" data-x="1">Rescan<\/button>\s*<\/div>/);
+    expect(plain).toMatch(
+      /<div class="gp-header-actions"[^>]*>\s*<button aria-label="Rescan" data-x="1">Rescan<\/button>\s*<\/div>/,
+    );
     expect(bar({})).not.toContain("gp-header-actions");
   });
 
@@ -115,7 +117,7 @@ describe("every page takes its header from PageHeader", () => {
 
   it.each(pages)("%s renders <PageHeader> and draws no header of its own", (file, usage) => {
     const source = read(file);
-    expect(source).toContain('import PageHeader from');
+    expect(source).toContain("import PageHeader from");
     expect(source).toContain(usage);
     expect(source).not.toMatch(/<h[12][^>]*class="[^"]*\b(text-lg|text-sm)\b[^"]*font-semibold/);
     expect(source).not.toContain('class="gp-header');

@@ -8,35 +8,33 @@
   import { focusStayedInside, notificationPile } from "../ui/notificationPile";
   import Logo from "./Logo.svelte";
 
-  const KIND_CONFIG: Record<
-    ToastKind,
-    { icon: typeof CheckCircle2; border: string; text: string; iconColor: string }
-  > = {
-    success: {
-      icon: CheckCircle2,
-      border: "border-ok/35",
-      text: "text-ok",
-      iconColor: "text-ok",
-    },
-    info: {
-      icon: Info,
-      border: "border-accent/35",
-      text: "text-textPrimary",
-      iconColor: "text-accent",
-    },
-    warning: {
-      icon: AlertTriangle,
-      border: "border-warn/35",
-      text: "text-warn",
-      iconColor: "text-warn",
-    },
-    error: {
-      icon: AlertCircle,
-      border: "border-danger/35",
-      text: "text-danger",
-      iconColor: "text-danger",
-    },
-  };
+  const KIND_CONFIG: Record<ToastKind, { icon: typeof CheckCircle2; border: string; text: string; iconColor: string }> =
+    {
+      success: {
+        icon: CheckCircle2,
+        border: "border-ok/35",
+        text: "text-ok",
+        iconColor: "text-ok",
+      },
+      info: {
+        icon: Info,
+        border: "border-accent/35",
+        text: "text-textPrimary",
+        iconColor: "text-accent",
+      },
+      warning: {
+        icon: AlertTriangle,
+        border: "border-warn/35",
+        text: "text-warn",
+        iconColor: "text-warn",
+      },
+      error: {
+        icon: AlertCircle,
+        border: "border-danger/35",
+        text: "text-danger",
+        iconColor: "text-danger",
+      },
+    };
 
   /** What the live regions say: the message, and that an action can be reached from the pile. */
   function announcement(toast: ToastItem): string {
@@ -177,11 +175,7 @@
 
           <div class="flex-1 min-w-0">
             {#if toast.severity}
-              <span
-                class={severityBadgeClass(toast.severity)}
-                aria-hidden="true"
-                data-toast-severity={toast.severity}
-              >
+              <span class={severityBadgeClass(toast.severity)} aria-hidden="true" data-toast-severity={toast.severity}>
                 {SEVERITY_LABELS[toast.severity]}
               </span>
             {/if}
@@ -195,7 +189,8 @@
                   type="button"
                   onclick={() => handleAction(toast)}
                   aria-label="{toast.action.label}: {toast.message}"
-                  class="gp-btn px-2.5! text-meta font-semibold hover:border-accent/65" data-size="sm"
+                  class="gp-btn px-2.5! text-meta font-semibold hover:border-accent/65"
+                  data-size="sm"
                 >
                   {toast.action.label}
                 </button>
@@ -219,8 +214,25 @@
 
 <style>
   /* Lips sit above the card and tuck under it by about its padding, so the message stays clear. */
-  .pile{position:relative;display:flex;flex-direction:column;gap:8px}
-  .pile:not(.open){padding-top:16px}
-  .toast{position:relative}
-  .peek{position:absolute;z-index:0;height:16px;pointer-events:none;left:calc(var(--depth) * 10px);right:calc(var(--depth) * 10px);top:calc((2 - var(--depth)) * 8px)}
+  .pile {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pile:not(.open) {
+    padding-top: 16px;
+  }
+  .toast {
+    position: relative;
+  }
+  .peek {
+    position: absolute;
+    z-index: 0;
+    height: 16px;
+    pointer-events: none;
+    left: calc(var(--depth) * 10px);
+    right: calc(var(--depth) * 10px);
+    top: calc((2 - var(--depth)) * 8px);
+  }
 </style>

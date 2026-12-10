@@ -56,7 +56,12 @@ function makeStore(invoke: InvokeFn, storage: StorageLike = memoryStorage()) {
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
   });
 }
 
@@ -148,48 +153,55 @@ describe("more repositories than the watch pool", () => {
   });
 
   const SHUFFLES = Array.from({ length: 40 }, (_, i) => 0x51ed + i * 7919);
-  it.each(SHUFFLES)("keeps watch and unwatch for one repository in the order they were decided (shuffle %i)", async (shuffle) => {
-    // Activate a parked tab, and evict it again at once, while the native
-    // calls are slow: the last decision must be the one the backend holds.
-    const native = backend();
-    const gate: Array<() => void> = [];
-    let slow = false;
-    const invoke: InvokeFn = async (cmd, args) => {
-      if (slow && (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo")) {
-        await new Promise<void>((resolve) => gate.push(resolve));
+  it.each(SHUFFLES)(
+    "keeps watch and unwatch for one repository in the order they were decided (shuffle %i)",
+    async (shuffle) => {
+      // Activate a parked tab, and evict it again at once, while the native
+      // calls are slow: the last decision must be the one the backend holds.
+      const native = backend();
+      const gate: Array<() => void> = [];
+      let slow = false;
+      const invoke: InvokeFn = async (cmd, args) => {
+        if (slow && (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo")) {
+          await new Promise<void>((resolve) => gate.push(resolve));
+        }
+        return native.invoke(cmd, args);
+      };
+      const store = makeStore(invoke);
+      for (let i = 0; i <= WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
+      const idOf = (path: string) => get(store).openTabs.find((tab) => tab.path === path)!.id;
+      slow = true;
+      const first = store.activateTab(idOf(repo(0)));
+      const churn: Promise<void>[] = [];
+      for (let i = 1; i <= WATCH_POOL_SIZE; i += 1) churn.push(store.activateTab(idOf(repo(i))));
+      // The backend answers in a shuffled order, not the order it was asked.
+      let seed = shuffle;
+      const pick = (n: number) => {
+        seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+        return seed % n;
+      };
+      let settled = false;
+      const all = Promise.all([first, ...churn]).then(() => {
+        settled = true;
+      });
+      for (let round = 0; round < 5_000 && (!settled || gate.length); round += 1) {
+        if (gate.length) gate.splice(pick(gate.length), 1)[0]();
+        await new Promise((resolve) => setTimeout(resolve, 0));
       }
-      return native.invoke(cmd, args);
-    };
-    const store = makeStore(invoke);
-    for (let i = 0; i <= WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
-    const idOf = (path: string) => get(store).openTabs.find((tab) => tab.path === path)!.id;
-    slow = true;
-    const first = store.activateTab(idOf(repo(0)));
-    const churn: Promise<void>[] = [];
-    for (let i = 1; i <= WATCH_POOL_SIZE; i += 1) churn.push(store.activateTab(idOf(repo(i))));
-    // The backend answers in a shuffled order, not the order it was asked.
-    let seed = shuffle;
-    const pick = (n: number) => {
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-      return seed % n;
-    };
-    let settled = false;
-    const all = Promise.all([first, ...churn]).then(() => { settled = true; });
-    for (let round = 0; round < 5_000 && (!settled || gate.length); round += 1) {
-      if (gate.length) gate.splice(pick(gate.length), 1)[0]();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    await all;
-    // Parks are not awaited by an activation; let the last ones land.
-    for (let round = 0; round < 200; round += 1) {
-      if (gate.length) gate.splice(pick(gate.length), 1)[0]();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    }
-    expect(gate).toHaveLength(0);
-    const live = get(store).openTabs.filter((tab) => tab.watch === "watching").map((tab) => tab.path);
-    expect(new Set(native.watched)).toEqual(new Set(live));
-    expect(native.watched.size).toBeLessThanOrEqual(WATCH_POOL_SIZE);
-  });
+      await all;
+      // Parks are not awaited by an activation; let the last ones land.
+      for (let round = 0; round < 200; round += 1) {
+        if (gate.length) gate.splice(pick(gate.length), 1)[0]();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      expect(gate).toHaveLength(0);
+      const live = get(store)
+        .openTabs.filter((tab) => tab.watch === "watching")
+        .map((tab) => tab.path);
+      expect(new Set(native.watched)).toEqual(new Set(live));
+      expect(native.watched.size).toBeLessThanOrEqual(WATCH_POOL_SIZE);
+    },
+  );
 });
 
 describe("restoring more repositories than the watch pool", () => {
@@ -248,7 +260,12 @@ describe("restore cost does not grow with the workspace", () => {
     savePersistedWorkspace(storage, {
       version: WORKSPACE_VERSION,
       tabs: Array.from({ length: count }, (_, i) => ({
-        path: repo(i), pinned: false, viewTab: "work" as const, terminalOpen: false, searchQuery: "", selectedBranch: null,
+        path: repo(i),
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
       })),
       activePath: repo(0),
       recents: [],
@@ -257,7 +274,9 @@ describe("restore cost does not grow with the workspace", () => {
     const native = backend();
     const store = makeStore(native.invoke, storage);
     let publishes = 0;
-    const stop = store.subscribe(() => { publishes += 1; });
+    const stop = store.subscribe(() => {
+      publishes += 1;
+    });
     await store.restoreWorkspace();
     stop();
     return { store, native, publishes };

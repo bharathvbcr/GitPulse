@@ -4,24 +4,11 @@ import { askConfirm, type ConfirmPromptOptions } from "./modalStore";
 import { clean } from "../terminal/sessionActivity";
 import { formatDisplayFailure } from "../diagnostics/report";
 import { mergeEvents } from "../ledger/projection";
-import {
-  claudeCredentialProblem,
-  claudeCredentialStatus,
-  type ClaudeCredentialStatus,
-} from "../workbench/claudeKey";
+import { claudeCredentialProblem, claudeCredentialStatus, type ClaudeCredentialStatus } from "../workbench/claudeKey";
 import type { ModelSelection } from "../workbench/taskModel";
-import {
-  ledgerStatus,
-  type LedgerEvent,
-  type LedgerStatus,
-} from "../ledger/types";
+import { ledgerStatus, type LedgerEvent, type LedgerStatus } from "../ledger/types";
 import type { CatchUp } from "../ingest/types";
-import {
-  identityKey,
-  isCaseInsensitiveFs,
-  normalizeRepoPath,
-  type PathIdentityOptions,
-} from "../repos/paths";
+import { identityKey, isCaseInsensitiveFs, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
 import {
   appendAction,
   makeAgentAction,
@@ -239,7 +226,13 @@ export function deriveAiReadiness(state: Pick<HarnessState, "ai" | "claudeCreden
     if (manvi.mode === "cloud") {
       const { status, error } = state.claudeCredential;
       if (error) {
-        return { ready: false, target, via: "manvi", model: manvi.model, reason: `Couldn't check the Claude credential. ${error}` };
+        return {
+          ready: false,
+          target,
+          via: "manvi",
+          model: manvi.model,
+          reason: `Couldn't check the Claude credential. ${error}`,
+        };
       }
       if (!status) {
         return { ready: false, target, via: "manvi", model: manvi.model, reason: "Checking the Claude credential…" };
@@ -334,10 +327,7 @@ const STORAGE_KEY_MODEL = "gitpulse_ai_model";
 /** Where GitPulse once kept its own copy of the Claude choice; Manvi's config owns it now. */
 const RETIRED_KEY_MANVI_CLAUDE = "gitpulse_manvi_claude_model";
 
-type RepositoryProjectionState = Pick<
-  HarnessState,
-  "lastVerdict" | "actions" | "ledgerCursor" | "catchUp" | "ledger"
->;
+type RepositoryProjectionState = Pick<HarnessState, "lastVerdict" | "actions" | "ledgerCursor" | "catchUp" | "ledger">;
 
 interface LedgerBucket extends RepositoryProjectionState {
   /** Canonical path used for backend calls and ephemeral action identity. */
@@ -388,10 +378,7 @@ function ledgerProjection(bucket: LedgerBucket): RepositoryProjectionState {
  * preceding sidecar handshake recorded a connection error. Keep that error
  * rather than letting a "clean" nested payload wipe it on refresh.
  */
-function retainHarnessError(
-  current: HarnessStatus | null,
-  incoming: HarnessStatus,
-): HarnessStatus {
+function retainHarnessError(current: HarnessStatus | null, incoming: HarnessStatus): HarnessStatus {
   if (incoming.error) return incoming;
   if (current?.error) {
     return {
@@ -414,10 +401,7 @@ function statusFailure(detail: unknown): string {
   return formatDisplayFailure(detail, "manvi");
 }
 
-function unavailableHarness(
-  current: HarnessStatus | null,
-  detail: unknown,
-): HarnessStatus {
+function unavailableHarness(current: HarnessStatus | null, detail: unknown): HarnessStatus {
   return {
     available: false,
     binary: current?.binary ?? "",
@@ -434,11 +418,7 @@ function loadPreferred(): AiSelection | null {
     const raw = localStorage.getItem(STORAGE_KEY_MODEL);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed.base_url === "string" &&
-      typeof parsed.model === "string"
-    ) {
+    if (parsed && typeof parsed.base_url === "string" && typeof parsed.model === "string") {
       return parsed;
     }
   } catch {
@@ -484,9 +464,7 @@ const MAX_PROMPT_NAME = 120;
 export function promptSafe(text: string): string {
   const cleaned = clean(text, MAX_PROMPT_NAME + 1) ?? "";
   const chars = Array.from(cleaned);
-  return chars.length <= MAX_PROMPT_NAME
-    ? cleaned
-    : `${chars.slice(0, MAX_PROMPT_NAME).join("")}\u2026`;
+  return chars.length <= MAX_PROMPT_NAME ? cleaned : `${chars.slice(0, MAX_PROMPT_NAME).join("")}\u2026`;
 }
 
 /**
@@ -494,19 +472,13 @@ export function promptSafe(text: string): string {
  * kind counts; nothing inside the message is read. Null for any other failure,
  * and for a detail that does not name an endpoint and a model.
  */
-export function unconfirmedEndpoint(
-  error: unknown,
-): UnconfirmedEndpoint | null {
+export function unconfirmedEndpoint(error: unknown): UnconfirmedEndpoint | null {
   const typed = readIpcError(error);
   if (typed?.kind !== "ai_endpoint_unconfirmed") return null;
   const detail = typed.detail;
   if (detail === null || typeof detail !== "object") return null;
   const { base_url, model, label, stale } = detail as Record<string, unknown>;
-  if (
-    typeof base_url !== "string" ||
-    typeof model !== "string" ||
-    typeof label !== "string"
-  ) {
+  if (typeof base_url !== "string" || typeof model !== "string" || typeof label !== "string") {
     return null;
   }
   if (!base_url || !model) return null;
@@ -614,64 +586,36 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
    * canonical and lets the frontend converge those spellings without a second
    * filesystem authority or a lossy lexical guess.
    */
-  function adoptCanonicalRun(
-    run: LedgerRun,
-    status: LedgerStatus,
-  ): LedgerRun | null {
+  function adoptCanonicalRun(run: LedgerRun, status: LedgerStatus): LedgerRun | null {
     const source = ledgerBuckets.get(run.key);
     if (!source || source.generation !== run.generation) return null;
     const canonicalPath = canonicalRepoFromStatus(status);
     if (!canonicalPath) {
-      mutateBucket(
-        run.key,
-        (bucket) => ({ ...bucket, ledger: status }),
-        run.generation,
-      );
+      mutateBucket(run.key, (bucket) => ({ ...bucket, ledger: status }), run.generation);
       return run;
     }
 
     const canonicalRaw = rawRepositoryAddress(canonicalPath);
     const canonicalKey = resolvedRepositoryKey(canonicalRaw.key);
     if (canonicalKey === run.key) {
-      mutateBucket(
-        run.key,
-        (bucket) => ({ ...bucket, repoPath: canonicalPath, ledger: status }),
-        run.generation,
-      );
+      mutateBucket(run.key, (bucket) => ({ ...bucket, repoPath: canonicalPath, ledger: status }), run.generation);
       return { ...run, repoPath: canonicalPath };
     }
 
-    const target =
-      ledgerBuckets.get(canonicalKey) ?? emptyLedgerBucket(canonicalPath);
+    const target = ledgerBuckets.get(canonicalKey) ?? emptyLedgerBucket(canonicalPath);
     const sourceLedgerIsNewer = source.generation >= target.generation;
     const generation = Math.max(source.generation, target.generation);
-    const sourceCatchUpIsNewer =
-      source.catchUpGeneration >= target.catchUpGeneration;
-    const sourceVerdictIsNewer =
-      source.verdictGeneration >= target.verdictGeneration;
+    const sourceCatchUpIsNewer = source.catchUpGeneration >= target.catchUpGeneration;
+    const sourceVerdictIsNewer = source.verdictGeneration >= target.verdictGeneration;
     const merged: LedgerBucket = {
       repoPath: canonicalPath,
-      verdictGeneration: Math.max(
-        source.verdictGeneration,
-        target.verdictGeneration,
-      ),
+      verdictGeneration: Math.max(source.verdictGeneration, target.verdictGeneration),
       generation,
-      catchUpGeneration: Math.max(
-        source.catchUpGeneration,
-        target.catchUpGeneration,
-      ),
-      actions: mergeActionEntries(
-        target.actions,
-        source.actions,
-        MAX_AGENT_ACTIONS,
-      ),
+      catchUpGeneration: Math.max(source.catchUpGeneration, target.catchUpGeneration),
+      actions: mergeActionEntries(target.actions, source.actions, MAX_AGENT_ACTIONS),
       ledgerCursor: Math.max(source.ledgerCursor, target.ledgerCursor),
-      catchUp: sourceCatchUpIsNewer
-        ? (source.catchUp ?? target.catchUp)
-        : (target.catchUp ?? source.catchUp),
-      lastVerdict: sourceVerdictIsNewer
-        ? source.lastVerdict
-        : target.lastVerdict,
+      catchUp: sourceCatchUpIsNewer ? (source.catchUp ?? target.catchUp) : (target.catchUp ?? source.catchUp),
+      lastVerdict: sourceVerdictIsNewer ? source.lastVerdict : target.lastVerdict,
       ledger: sourceLedgerIsNewer ? status : target.ledger,
     };
 
@@ -683,9 +627,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     ledgerBuckets.set(canonicalKey, merged);
     if (activeRepositoryKey === run.key) activeRepositoryKey = canonicalKey;
     publishBucket(canonicalKey, merged);
-    return sourceLedgerIsNewer
-      ? { key: canonicalKey, repoPath: canonicalPath, generation }
-      : null;
+    return sourceLedgerIsNewer ? { key: canonicalKey, repoPath: canonicalPath, generation } : null;
   }
 
   function publishBucket(key: string, bucket: LedgerBucket): void {
@@ -693,16 +635,9 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     update((state) => ({ ...state, ...ledgerProjection(bucket) }));
   }
 
-  function mutateBucket(
-    key: string,
-    mutate: (bucket: LedgerBucket) => LedgerBucket,
-    generation?: number,
-  ): boolean {
+  function mutateBucket(key: string, mutate: (bucket: LedgerBucket) => LedgerBucket, generation?: number): boolean {
     const current = ledgerBuckets.get(key);
-    if (
-      !current ||
-      (generation !== undefined && current.generation !== generation)
-    ) {
+    if (!current || (generation !== undefined && current.generation !== generation)) {
       return false;
     }
     const next = mutate(current);
@@ -741,10 +676,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     };
   }
 
-  function mutateCatchUpBucket(
-    run: LedgerRun,
-    mutate: (bucket: LedgerBucket) => LedgerBucket,
-  ): boolean {
+  function mutateCatchUpBucket(run: LedgerRun, mutate: (bucket: LedgerBucket) => LedgerBucket): boolean {
     const key = resolvedRepositoryKey(run.key);
     const current = ledgerBuckets.get(key);
     if (!current || current.catchUpGeneration !== run.generation) return false;
@@ -758,10 +690,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     if (!repoPath) {
       if (activeRepositoryKey === UNSCOPED_REPOSITORY) return;
       activeRepositoryKey = UNSCOPED_REPOSITORY;
-      publishBucket(
-        UNSCOPED_REPOSITORY,
-        ledgerBuckets.get(UNSCOPED_REPOSITORY)!,
-      );
+      publishBucket(UNSCOPED_REPOSITORY, ledgerBuckets.get(UNSCOPED_REPOSITORY)!);
       return;
     }
     const { key, bucket } = bucketFor(repoPath);
@@ -789,9 +718,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   let consentFlight: Promise<AiSelection | null> | null = null;
   let consentWaiters = 0;
 
-  function askEndpointConsent(
-    found: UnconfirmedEndpoint,
-  ): Promise<AiSelection | null> {
+  function askEndpointConsent(found: UnconfirmedEndpoint): Promise<AiSelection | null> {
     consentFlight ??= (async () => {
       const confirmed = await confirmFn({
         title: "Send to this local model server?",
@@ -827,9 +754,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
    * with no prompt about a server that is not there.
    * Declining rethrows the refusal, so nothing is ever sent unconfirmed.
    */
-  async function withEndpointConsent<T>(
-    call: (preferred: AiSelection | null) => Promise<T>,
-  ): Promise<T> {
+  async function withEndpointConsent<T>(call: (preferred: AiSelection | null) => Promise<T>): Promise<T> {
     consentWaiters += 1;
     try {
       try {
@@ -943,16 +868,11 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       });
       if (!isCurrentLedgerRun(currentRun)) return;
       if (events.length === 0) return;
-      const nextCursor = events.reduce(
-        (highest, event) => Math.max(highest, event.id),
-        cursor,
-      );
+      const nextCursor = events.reduce((highest, event) => Math.max(highest, event.id), cursor);
       // The backend query is already repository-scoped. Checking the row's
       // stored canonical path as well means a corrupt/misrouted row cannot
       // cross the final UI projection boundary.
-      const matching = events.filter(
-        (event) => repositoryAddress(event.repo_path).key === currentRun.key,
-      );
+      const matching = events.filter((event) => repositoryAddress(event.repo_path).key === currentRun.key);
       const repositoryMismatch = matching.length !== events.length;
       mutateBucket(
         currentRun.key,
@@ -965,8 +885,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
                 recording: false,
                 path: bucket.ledger?.path ?? "",
                 dropped: bucket.ledger?.dropped ?? 0,
-                error:
-                  "The ledger returned rows for a different repository; those rows were not displayed.",
+                error: "The ledger returned rows for a different repository; those rows were not displayed.",
                 error_code: "repository_mismatch",
               })
             : bucket.ledger,
@@ -1005,10 +924,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
    * sync reads from the stored cursor, so that one re-run collects every row
    * the joined requests announced, and every joined caller resolves after it.
    */
-  const ledgerSyncs = new Map<
-    string,
-    { again: boolean; done: Promise<void> }
-  >();
+  const ledgerSyncs = new Map<string, { again: boolean; done: Promise<void> }>();
 
   function syncLedger(repoPath: string): Promise<void> {
     if (!repoPath) return Promise.resolve();
@@ -1174,8 +1090,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       if (key === UNSCOPED_REPOSITORY || !ledgerBuckets.has(key)) return;
       ledgerBuckets.delete(key);
       for (const [alias, destination] of [...repositoryAliases]) {
-        if (alias === key || destination === key)
-          repositoryAliases.delete(alias);
+        if (alias === key || destination === key) repositoryAliases.delete(alias);
       }
       repositoryAliases.delete(rawRepositoryAddress(repoPath).key);
       if (activeRepositoryKey === key) activateRepository(null);
@@ -1278,10 +1193,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       );
     },
 
-    explainCommit: async (
-      repoPath: string,
-      commitId: string,
-    ): Promise<AiGeneration> => {
+    explainCommit: async (repoPath: string, commitId: string): Promise<AiGeneration> => {
       return withEndpointConsent((preferred) =>
         invokeFn<AiGeneration>("cmd_ai_explain_commit", {
           repoPath,
@@ -1303,10 +1215,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     },
 
     /** Turns a rendered dependency-health report into a remediation plan. */
-    fixHealth: async (
-      repoPath: string,
-      report: string,
-    ): Promise<AiGeneration> => {
+    fixHealth: async (repoPath: string, report: string): Promise<AiGeneration> => {
       return withEndpointConsent((preferred) =>
         invokeFn<AiGeneration>("cmd_ai_fix_health", {
           repoPath,
@@ -1318,10 +1227,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     },
 
     /** Turns a rendered coverage report into an analysis by the selected model. */
-    coverageReport: async (
-      repoPath: string,
-      report: string,
-    ): Promise<AiGeneration> => {
+    coverageReport: async (repoPath: string, report: string): Promise<AiGeneration> => {
       return withEndpointConsent((preferred) =>
         invokeFn<AiGeneration>("cmd_ai_coverage_report", {
           repoPath,

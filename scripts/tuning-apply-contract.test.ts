@@ -153,14 +153,18 @@ describe("the frontend reaches the tuning apply from one place", () => {
 describe("the backend exposes the apply to the webview only", () => {
   it("no MCP source, snapshot or resource names it", () => {
     for (const file of sources("src-tauri/src/mcp", () => true)) {
-      expect(read(file), `${file} must not reach the tuning apply`).not.toMatch(/tuning_apply|cmd_tuning|repo_tuning|TuningChange/);
+      expect(read(file), `${file} must not reach the tuning apply`).not.toMatch(
+        /tuning_apply|cmd_tuning|repo_tuning|TuningChange/,
+      );
     }
   });
 
   it("neither ingest, hooks, the timers nor the harness name it", () => {
     for (const dir of ["ingest", "hooks", "harness", "terminal", "alerts", "insights", "watcher"]) {
       for (const file of sources(`src-tauri/src/${dir}`, (name) => name.endsWith(".rs") && !isTest(name))) {
-        expect(read(file), `${file} must not reach the tuning apply`).not.toMatch(/tuning_apply|cmd_tuning|TuningChange/);
+        expect(read(file), `${file} must not reach the tuning apply`).not.toMatch(
+          /tuning_apply|cmd_tuning|TuningChange/,
+        );
       }
     }
   });
@@ -175,7 +179,10 @@ describe("the backend exposes the apply to the webview only", () => {
       "guard(&repo_path",
       "tuning_apply(&repo_path",
     ].map((needle) => body.indexOf(needle));
-    expect(order.every((index) => index >= 0), `missing step in ${order}`).toBe(true);
+    expect(
+      order.every((index) => index >= 0),
+      `missing step in ${order}`,
+    ).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(body).not.toMatch(/"git"|guard_background/);
   });

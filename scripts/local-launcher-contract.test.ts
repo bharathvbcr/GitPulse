@@ -48,6 +48,8 @@ describe("local launcher contract", () => {
     expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
       'pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";',
     );
-    expect(read("../src/lib/terminal/dockAgents.ts")).toContain('export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";');
+    expect(read("../src/lib/terminal/dockAgents.ts")).toContain(
+      'export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";',
+    );
   });
 });

@@ -7,13 +7,9 @@ import PermissionsSettings from "./PermissionsSettings.svelte";
 import { DEFAULT_NEVER_REQUESTED_PERMISSIONS } from "../desktop/permissions";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"), "utf8");
 
-const asRendered = (text: string): string =>
-  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const asRendered = (text: string): string => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 describe("PermissionsSettings", () => {
   it("renders all four privacy & permissions cards with matching data-setting ids", () => {

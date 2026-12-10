@@ -191,7 +191,10 @@ function scanSource(
     visibleLines.push(outside.visible);
   }
   const scanned = stripMapperCalls
-    ? visibleLines.join("\n").replace(MAPPER_CALL, (m) => m.replace(/[^\n]/g, "")).split("\n")
+    ? visibleLines
+        .join("\n")
+        .replace(MAPPER_CALL, (m) => m.replace(/[^\n]/g, ""))
+        .split("\n")
     : visibleLines;
   scanned.forEach((line, index) => {
     if (line.includes("</script>")) {
@@ -210,10 +213,7 @@ function scanSource(
 function scan(pattern: RegExp, stripMapperCalls = true): Hit[] {
   return scannedFiles()
     .filter((file) => !OWNERS.has(file))
-    .flatMap(
-      (file) =>
-        scanSource(file, readFileSync(join(ROOT, file), "utf8"), pattern, stripMapperCalls).hits,
-    );
+    .flatMap((file) => scanSource(file, readFileSync(join(ROOT, file), "utf8"), pattern, stripMapperCalls).hits);
 }
 
 function describeHits(hits: readonly Hit[]): string {
@@ -226,7 +226,8 @@ describe("platform vocabulary has one owner", () => {
     expect(
       hits,
       "these strings name one platform's furniture to every host; take the word " +
-        "from src/lib/ui/platformCopy.ts instead:\n" + describeHits(hits),
+        "from src/lib/ui/platformCopy.ts instead:\n" +
+        describeHits(hits),
     ).toEqual([]);
   });
 
@@ -356,14 +357,13 @@ describe("reads comments as explanation and everything else as output", () => {
     const files = scannedFiles();
     expect(files.length, "the walk found no files to scan").toBeGreaterThan(50);
     const unclosed = files.filter(
-      (file) =>
-        scanSource(file, readFileSync(join(ROOT, file), "utf8"), PLATFORM_WORDS).unclosed !==
-        "code",
+      (file) => scanSource(file, readFileSync(join(ROOT, file), "utf8"), PLATFORM_WORDS).unclosed !== "code",
     );
     expect(
       unclosed,
       "the scanner stopped reading these files partway, so their remaining " +
-        "lines were skipped rather than checked:\n" + unclosed.join("\n"),
+        "lines were skipped rather than checked:\n" +
+        unclosed.join("\n"),
     ).toEqual([]);
   });
 });
@@ -403,7 +403,8 @@ describe("modifier glyphs have one mapper", () => {
     expect(
       hits,
       "a raw macOS glyph reaches non-Mac readers; route it through " +
-        "shortcutKeyLabel / shortcutTextLabel:\n" + describeHits(hits),
+        "shortcutKeyLabel / shortcutTextLabel:\n" +
+        describeHits(hits),
     ).toEqual([]);
   });
 
@@ -413,9 +414,6 @@ describe("modifier glyphs have one mapper", () => {
    */
   it("rewrites glyphs in exactly one place", () => {
     const hits = scan(/\.replaceAll?\(\s*["'`][⌘⌥⌃⇧]/, false);
-    expect(
-      hits,
-      "hand-rolled glyph substitution drifts from the real mapping:\n" + describeHits(hits),
-    ).toEqual([]);
+    expect(hits, "hand-rolled glyph substitution drifts from the real mapping:\n" + describeHits(hits)).toEqual([]);
   });
 });

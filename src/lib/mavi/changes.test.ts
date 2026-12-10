@@ -48,10 +48,29 @@ describe("changedTurns and hasAnyChange", () => {
     const state = emptyThread();
     expect(hasAnyChange(state)).toBe(false);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/r/a.ts", old_string: "a", new_string: "b" } }] } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Edit",
+              input: { file_path: "/r/a.ts", old_string: "a", new_string: "b" },
+            },
+          ],
+        },
+      }),
+    );
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2 }));
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "c", turn: 3 }));
-    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 3, available: true, moved: [{ path: "x", code: " M" }] }));
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_turn_files", turn: 3, available: true, moved: [{ path: "x", code: " M" }] }),
+    );
     expect(changedTurns(state)).toEqual([3, 1]);
     expect(hasAnyChange(state)).toBe(true);
   });
@@ -63,8 +82,35 @@ describe("collectChanges on an SSH thread", () => {
     // fingerprint both name files by their absolute path on the host.
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "a", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/home/me/app/src/a.ts", old_string: "a", new_string: "b" } }] } }));
-    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 1, available: true, moved: [{ path: "/home/me/app/src/a.ts", code: " M" }, { path: "/home/me/app/out.log", code: "??" }] }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Edit",
+              input: { file_path: "/home/me/app/src/a.ts", old_string: "a", new_string: "b" },
+            },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_files",
+        turn: 1,
+        available: true,
+        moved: [
+          { path: "/home/me/app/src/a.ts", code: " M" },
+          { path: "/home/me/app/out.log", code: "??" },
+        ],
+      }),
+    );
     const changes = collectChanges(state, null, { kind: "thread" });
     expect(changes.map((c) => [c.path, c.attributed, c.code])).toEqual([
       ["/home/me/app/src/a.ts", true, " M"],

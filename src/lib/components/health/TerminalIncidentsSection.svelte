@@ -126,7 +126,9 @@
     </div>
   {/if}
   {#if ledgerUnreconciled}
-    <div class="gp-notice mb-3" data-tone="unknown" role="status" data-testid="health-ledger-unreconciled">{LEDGER_UNRECONCILED_TEXT}</div>
+    <div class="gp-notice mb-3" data-tone="unknown" role="status" data-testid="health-ledger-unreconciled">
+      {LEDGER_UNRECONCILED_TEXT}
+    </div>
   {/if}
   {#if ledgerOffers.length > 0}
     <div class="mb-3 space-y-2" data-testid="health-session-ledger">
@@ -143,19 +145,31 @@
             disabled={reopeningAll}
             onclick={() => void handleReopenAll()}
           >
-            <RotateCw size={12} /> {reopenBannerHeading(ledgerReopenable.length)}
+            <RotateCw size={12} />
+            {reopenBannerHeading(ledgerReopenable.length)}
           </button>
         {/if}
       </div>
       <ul class="space-y-1.5">
         {#each previewSlice(offerRows(ledgerOffers), ledgerExpanded, LIST_PREVIEW_ROWS) as { offer, child } (offer.row_id)}
-          {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
-          <li class="rounded-xl border border-edge bg-surface px-3 py-2 text-meta" class:ml-4={child} data-child={child ? "true" : undefined} data-testid="health-ledger-row" data-end-state={offer.end_state}>
+          {@const rowErr =
+            ledgerRowErrors[offer.row_id] ??
+            offer.last_error ??
+            (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
+          <li
+            class="rounded-xl border border-edge bg-surface px-3 py-2 text-meta"
+            class:ml-4={child}
+            data-child={child ? "true" : undefined}
+            data-testid="health-ledger-row"
+            data-end-state={offer.end_state}
+          >
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0 flex-1 space-y-0.5">
                 <div class="flex items-center gap-1.5 flex-wrap">
                   <span class="font-medium text-textPrimary">
-                    {offer.end_state === "unreadable" ? "Corrupt ledger entry" : launcherLabel(offer.launcher as LauncherKind)}
+                    {offer.end_state === "unreadable"
+                      ? "Corrupt ledger entry"
+                      : launcherLabel(offer.launcher as LauncherKind)}
                   </span>
                   <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
                     {describeEndState(offer.end_state, offer.signal)}
@@ -175,7 +189,9 @@
                   </div>
                 {/if}
                 {#if rowErr}
-                  <p class="text-danger text-micro break-words" role="alert" data-testid="health-ledger-row-error">{rowErr}</p>
+                  <p class="text-danger text-micro break-words" role="alert" data-testid="health-ledger-row-error">
+                    {rowErr}
+                  </p>
                 {/if}
               </div>
               <div class="flex items-center gap-1 shrink-0">
@@ -199,7 +215,9 @@
                   aria-label="Dismiss session offer"
                   title="Dismiss"
                   onclick={() => void handleDismiss(offer.row_id)}
-                >✕</button>
+                >
+                  ✕
+                </button>
               </div>
             </div>
           </li>
@@ -217,15 +235,15 @@
               {incident.session_ids.length} sessions ended by
               <span class="font-mono">{incident.signal}</span>
             </span>
-            <time class="font-mono text-textMuted" datetime={new Date(incident.at_ms).toISOString()}
-              >{new Date(incident.at_ms).toLocaleString()}</time
-            >
+            <time class="font-mono text-textMuted" datetime={new Date(incident.at_ms).toISOString()}>
+              {new Date(incident.at_ms).toLocaleString()}
+            </time>
           </div>
           <div class="mt-0.5 text-textSecondary">
             Sender:
-            <span class="font-mono {incident.sender ? 'text-textPrimary' : 'text-warn'}"
-              >{describeSender(incident)}</span
-            >
+            <span class="font-mono {incident.sender ? 'text-textPrimary' : 'text-warn'}">
+              {describeSender(incident)}
+            </span>
           </div>
           {#if incident.sender}
             <p class="mt-0.5 text-textMuted break-words">{incident.sender_note}</p>

@@ -64,7 +64,11 @@ describe("terminal output credit", () => {
 
   it("does not acknowledge an empty chunk", () => {
     const credit = createOutputCredit();
-    expect(credit.accept(new Uint8Array(), "native-a", open)).toEqual({ action: "ack", sessionId: "native-a", bytes: 0 });
+    expect(credit.accept(new Uint8Array(), "native-a", open)).toEqual({
+      action: "ack",
+      sessionId: "native-a",
+      bytes: 0,
+    });
     expect(credit.pending()).toBe(0);
   });
 
@@ -176,7 +180,11 @@ describe("output message length", () => {
 
   it("acknowledges an empty message as zero and holds nothing for it", () => {
     const credit = createOutputCredit();
-    expect(planTerminalOutput(credit, new Uint8Array(), "native-a", open)).toEqual({ action: "ack", bytes: 0, failure: null });
+    expect(planTerminalOutput(credit, new Uint8Array(), "native-a", open)).toEqual({
+      action: "ack",
+      bytes: 0,
+      failure: null,
+    });
     expect(credit.pending()).toBe(0);
   });
 
@@ -262,7 +270,10 @@ describe("acknowledgement coalescing", () => {
     h.acks.flush();
     expect(maxOwed).toBeLessThan(2 * ACK_FLUSH_THRESHOLD);
     for (const [, bytes] of h.sent) expect(bytes).toBeLessThanOrEqual(ACK_FLUSH_THRESHOLD);
-    expect(h.sent.reduce((sum, [, bytes]) => sum + bytes, 0), "no credit lost or doubled").toBe(total);
+    expect(
+      h.sent.reduce((sum, [, bytes]) => sum + bytes, 0),
+      "no credit lost or doubled",
+    ).toBe(total);
   });
 
   it("flushes synchronously on teardown, so released credit is not left behind", () => {

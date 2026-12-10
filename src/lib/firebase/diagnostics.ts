@@ -177,9 +177,7 @@ export function formatFirebaseDiagnostics(input: FirebaseDiagnosticsInput): stri
   const listing = input.status?.rollout_listing;
   if (listing) {
     lines.push(
-      `Rollout listing: ${
-        listing.checked ? (listing.available ? "available" : "not in this CLI") : "not checked"
-      }`,
+      `Rollout listing: ${listing.checked ? (listing.available ? "available" : "not in this CLI") : "not checked"}`,
     );
   }
 

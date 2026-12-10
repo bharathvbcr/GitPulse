@@ -29,9 +29,7 @@ function radius(over: Partial<ComposedBlastRadius> = {}): ComposedBlastRadius {
     layers: [
       {
         depth: 1,
-        nodes: [
-          "Sources/ExpanderEngine/AI/SelectionReader.swift::SelectionReader.readSelectionImpl",
-        ],
+        nodes: ["Sources/ExpanderEngine/AI/SelectionReader.swift::SelectionReader.readSelectionImpl"],
         node_count: 4,
         nodes_omitted: 17,
         lowest_confidence: 1,

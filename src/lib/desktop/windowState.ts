@@ -82,10 +82,8 @@ export function parseWindowState(raw: string | null): WindowRect | null {
 
 /** Whether `rect` overlaps `area` by enough to be grabbable. */
 function overlaps(rect: WindowRect, area: MonitorArea): boolean {
-  const overlapX =
-    Math.min(rect.x + rect.width, area.x + area.width) - Math.max(rect.x, area.x);
-  const overlapY =
-    Math.min(rect.y + rect.height, area.y + area.height) - Math.max(rect.y, area.y);
+  const overlapX = Math.min(rect.x + rect.width, area.x + area.width) - Math.max(rect.x, area.x);
+  const overlapY = Math.min(rect.y + rect.height, area.y + area.height) - Math.max(rect.y, area.y);
   return overlapX >= MIN_VISIBLE_PX && overlapY >= MIN_VISIBLE_PX;
 }
 
@@ -95,10 +93,7 @@ function overlaps(rect: WindowRect, area: MonitorArea): boolean {
  * Returns null when there is nothing sensible to restore, which the caller
  * reads as "use the configured defaults" rather than as an error.
  */
-export function clampToMonitors(
-  rect: WindowRect | null,
-  monitors: readonly MonitorArea[],
-): WindowRect | null {
+export function clampToMonitors(rect: WindowRect | null, monitors: readonly MonitorArea[]): WindowRect | null {
   if (!rect) return null;
   if (monitors.length === 0) return null;
 
@@ -155,15 +150,10 @@ export function readWindowState(storage: WindowStateStorage | null): WindowRect 
  * Maximizing must not erase the size to restore to, so a maximized rect only
  * updates the flag.
  */
-export function writeWindowState(
-  storage: WindowStateStorage | null,
-  rect: WindowRect,
-): void {
+export function writeWindowState(storage: WindowStateStorage | null, rect: WindowRect): void {
   if (!storage) return;
   try {
-    const next = shouldPersist(rect)
-      ? rect
-      : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
+    const next = shouldPersist(rect) ? rect : { ...(readWindowState(storage) ?? rect), maximized: rect.maximized };
     if (
       !isFiniteNumber(next.x) ||
       !isFiniteNumber(next.y) ||
@@ -191,8 +181,7 @@ export function writeWindowState(
  */
 export function stampFullscreen(
   fullscreen: boolean,
-  root: Pick<HTMLElement, "toggleAttribute"> | null =
-    typeof document === "undefined" ? null : document.documentElement,
+  root: Pick<HTMLElement, "toggleAttribute"> | null = typeof document === "undefined" ? null : document.documentElement,
 ): void {
   root?.toggleAttribute("data-fullscreen", fullscreen);
 }
@@ -211,8 +200,7 @@ export function stampFullscreen(
  */
 export async function installWindowStatePersistence(
   isTauriHost: boolean,
-  storage: WindowStateStorage | null =
-    typeof localStorage === "undefined" ? null : localStorage,
+  storage: WindowStateStorage | null = typeof localStorage === "undefined" ? null : localStorage,
   debounceMs = 400,
 ): Promise<() => void> {
   if (!isTauriHost || !storage) return () => {};

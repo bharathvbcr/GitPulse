@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { TIMELINE_PREVIEW_COUNT } from "../delivery/timeline";
 import { RUN_PREVIEW_COUNT, WORKFLOW_PREVIEW_COUNT } from "../github/runActions";
-import {
-  expandLabel,
-  overflowsPreview,
-  previewCap,
-  previewSlice,
-} from "./previewList";
+import { expandLabel, overflowsPreview, previewCap, previewSlice } from "./previewList";
 
 const list = (n: number) => Array.from({ length: n }, (_, i) => `row-${i}`);
 
@@ -36,9 +31,7 @@ describe("previewSlice", () => {
     const all = list(12);
     const collapsed = previewSlice(all, false, TIMELINE_PREVIEW_COUNT);
     expect(collapsed).toEqual(all.slice(0, collapsed.length));
-    expect(previewSlice(all, true, TIMELINE_PREVIEW_COUNT).slice(0, collapsed.length)).toEqual(
-      collapsed,
-    );
+    expect(previewSlice(all, true, TIMELINE_PREVIEW_COUNT).slice(0, collapsed.length)).toEqual(collapsed);
   });
 
   it("never renders an empty list for a repository that has rows", () => {

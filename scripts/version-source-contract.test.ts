@@ -98,7 +98,7 @@ export function stripComments(source: string, style: "c" | "hash"): string[] {
       const ch = line[index];
       const next = line[index + 1];
       if (inBlock) {
-        if (ch === "*" && next === "/") inBlock = false, (index += 2);
+        if (ch === "*" && next === "/") (inBlock = false), (index += 2);
         else index += 1;
         continue;
       }
@@ -178,8 +178,8 @@ describe("the app version is never retyped in source", () => {
     const code = (source: string, style: "c" | "hash" = "c") => stripComments(source, style).join("\n");
 
     // Prose naming a version reaches no behaviour, so it is not an offender.
-    expect(code('// bumped to v1.2.0')).not.toMatch(versionLiteralMatcher("1.2.0"));
-    expect(code('/**\n * short refs — `v1.2.0` — pass through\n */')).not.toMatch(versionLiteralMatcher("1.2.0"));
+    expect(code("// bumped to v1.2.0")).not.toMatch(versionLiteralMatcher("1.2.0"));
+    expect(code("/**\n * short refs — `v1.2.0` — pass through\n */")).not.toMatch(versionLiteralMatcher("1.2.0"));
     expect(code("build: current # bumped to 1.2.0", "hash")).not.toMatch(versionLiteralMatcher("1.2.0"));
 
     // A literal in code is still caught — including one that shares its line
@@ -251,10 +251,7 @@ describe("every discovered manifest carries package.json's version", () => {
   it("finds no manifest disagreeing with appVersion()", () => {
     const drifted = found
       .filter((entry) => entry.version !== VERSION)
-      .map(
-        (entry) =>
-          `${entry.label} = ${entry.version ?? `<unreadable${entry.error ? `: ${entry.error}` : ""}>`}`,
-      );
+      .map((entry) => `${entry.label} = ${entry.version ?? `<unreadable${entry.error ? `: ${entry.error}` : ""}>`}`);
     expect(drifted, `every manifest must carry ${VERSION}`).toEqual([]);
   });
 

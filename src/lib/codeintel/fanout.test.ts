@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { composeLayeredImpacts } from "./blastCompose";
-import {
-  CODEINTEL_FANOUT_CAP,
-  FANOUT_OMITTED_REASON,
-  capFanout,
-  omittedLayeredImpact,
-} from "./fanout";
+import { CODEINTEL_FANOUT_CAP, FANOUT_OMITTED_REASON, capFanout, omittedLayeredImpact } from "./fanout";
 
 describe("capFanout", () => {
   it("keeps the first cap items and reports the omitted remainder", () => {
@@ -55,16 +50,13 @@ describe("omittedLayeredImpact", () => {
               truncated: false,
             },
           },
-
         },
         omittedLayeredImpact("late.ts"),
       ],
       ["kept.ts", "late.ts"],
     );
     expect(result.cancelled_seeds).toBe(0);
-    expect(result.unavailable_seeds).toEqual([
-      { seed: "late.ts", reason: FANOUT_OMITTED_REASON },
-    ]);
+    expect(result.unavailable_seeds).toEqual([{ seed: "late.ts", reason: FANOUT_OMITTED_REASON }]);
     expect(result.unmatched_targets).toEqual([]);
   });
 });

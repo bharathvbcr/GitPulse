@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  claudeCredentialProblem,
-  claudeCredentialStatus,
-  claudeKeyProblem,
-  claudeModelLabel,
-} from "./claudeKey";
+import { claudeCredentialProblem, claudeCredentialStatus, claudeKeyProblem, claudeModelLabel } from "./claudeKey";
 
 describe("claudeModelLabel", () => {
   it("shortens a Claude model id and leaves anything else alone", () => {
@@ -21,10 +16,14 @@ describe("claudeCredentialProblem", () => {
     expect(claudeCredentialProblem({ keySaved: true, account: null, accountError: null })).toBeNull();
   });
   it("names an unreadable registry even when a key is saved", () => {
-    expect(claudeCredentialProblem({ keySaved: true, account: null, accountError: "no launcher" })).toContain("no launcher");
+    expect(claudeCredentialProblem({ keySaved: true, account: null, accountError: "no launcher" })).toContain(
+      "no launcher",
+    );
   });
   it("names the absence of both", () => {
-    expect(claudeCredentialProblem({ keySaved: false, account: null, accountError: null })).toContain("No Claude credential");
+    expect(claudeCredentialProblem({ keySaved: false, account: null, accountError: null })).toContain(
+      "No Claude credential",
+    );
   });
 });
 

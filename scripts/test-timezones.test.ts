@@ -2,14 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  PATTERNS,
-  TIMEZONES,
-  VITEST_ENTRY,
-  main,
-  resolvePatternFiles,
-  verifyZoneSupport,
-} from "./test-timezones.mjs";
+import { PATTERNS, TIMEZONES, VITEST_ENTRY, main, resolvePatternFiles, verifyZoneSupport } from "./test-timezones.mjs";
 
 const tempDirs: string[] = [];
 

@@ -14,12 +14,7 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
 const CONFIG_REL = "tests/e2e-r1-r4/vitest.config.ts";
-const DEFAULT_CARGO_TARGET_DIR = path.join(
-  REPO_ROOT,
-  ".gitpulse",
-  "scratch",
-  "target-e2e",
-);
+const DEFAULT_CARGO_TARGET_DIR = path.join(REPO_ROOT, ".gitpulse", "scratch", "target-e2e");
 
 function parseArgs(argv) {
   let tier = null;
@@ -45,9 +40,7 @@ function parseArgs(argv) {
     } else if (arg === "--json" || arg === "--json=true") {
       json = true;
     } else if (arg.startsWith("--json=")) {
-      throw new Error(
-        `Unsupported ${arg} flag; pass --json so run.mjs emits JSON safely to stdout.`,
-      );
+      throw new Error(`Unsupported ${arg} flag; pass --json so run.mjs emits JSON safely to stdout.`);
     } else if (arg === "--list") {
       list = true;
     } else if (arg === "--tier" || arg.startsWith("--tier=")) {
@@ -146,9 +139,7 @@ function isDisallowedOutputOrReporterArg(arg) {
     "--no-reporter",
     "--no-reporters",
   ];
-  return prefixes.some(
-    (prefix) => arg === prefix || arg.startsWith(`${prefix}=`) || arg.startsWith(`${prefix}.`),
-  );
+  return prefixes.some((prefix) => arg === prefix || arg.startsWith(`${prefix}=`) || arg.startsWith(`${prefix}.`));
 }
 
 function printHelp() {
@@ -177,15 +168,11 @@ async function main() {
     ...process.env,
     CARGO_TARGET_DIR: process.env.CARGO_TARGET_DIR || DEFAULT_CARGO_TARGET_DIR,
     CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS || defaultBuildJobs(),
-    ...(json && !process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING
-      ? { VITE_CONFIG_NATIVE_IGNORE_WARNING: "true" }
-      : {}),
+    ...(json && !process.env.VITE_CONFIG_NATIVE_IGNORE_WARNING ? { VITE_CONFIG_NATIVE_IGNORE_WARNING: "true" } : {}),
   };
 
   const allFiles = collectTestFiles(HERE);
-  const matchingFiles = tier
-    ? allFiles.filter((file) => path.basename(file).startsWith(`tier${tier}-`))
-    : allFiles;
+  const matchingFiles = tier ? allFiles.filter((file) => path.basename(file).startsWith(`tier${tier}-`)) : allFiles;
 
   if (list && matchingFiles.length === 0) {
     if (json) {
@@ -203,26 +190,15 @@ async function main() {
   const { userPatterns, rest } = extractTestNameFilters(passthrough);
   for (const arg of rest) {
     if (arg === "--json" || arg.startsWith("--json=")) {
-      throw new Error(
-        `Do not pass ${arg} after --; pass --json before -- so run.mjs manages JSON output safely.`,
-      );
+      throw new Error(`Do not pass ${arg} after --; pass --json before -- so run.mjs manages JSON output safely.`);
     }
     if (!list && isDisallowedOutputOrReporterArg(arg)) {
-      throw new Error(
-        `Do not pass ${arg} after --; run.mjs manages --reporter and --outputFile.json internally.`,
-      );
+      throw new Error(`Do not pass ${arg} after --; run.mjs manages --reporter and --outputFile.json internally.`);
     }
   }
   const combinedPattern = buildCombinedNamePattern(req, userPatterns);
 
-  const vitestArgs = [
-    "x",
-    "vitest",
-    list ? "list" : "run",
-    "--config",
-    CONFIG_REL,
-    "--no-fsModuleCache",
-  ];
+  const vitestArgs = ["x", "vitest", list ? "list" : "run", "--config", CONFIG_REL, "--no-fsModuleCache"];
 
   let jsonTempDir = null;
   let jsonOutputPath = null;
@@ -236,11 +212,7 @@ async function main() {
     if (json) {
       vitestArgs.push("--reporter=json", `--outputFile.json=${jsonOutputPath}`);
     } else {
-      vitestArgs.push(
-        "--reporter=default",
-        "--reporter=json",
-        `--outputFile.json=${jsonOutputPath}`,
-      );
+      vitestArgs.push("--reporter=default", "--reporter=json", `--outputFile.json=${jsonOutputPath}`);
     }
   }
 
@@ -321,9 +293,7 @@ async function main() {
             const failed = Number(parsed?.numFailedTests ?? 0);
             const executed = passed + failed;
             if (executed === 0) {
-              console.error(
-                "E2E runner failed: 0 tests executed (all tests skipped or unmatched by filter).",
-              );
+              console.error("E2E runner failed: 0 tests executed (all tests skipped or unmatched by filter).");
               code = 1;
             }
           }

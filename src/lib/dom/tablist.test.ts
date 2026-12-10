@@ -2,8 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { handleTablistKeydown, isTablistKey, panelId, tabId, tabProps } from "./tablist";
 
-const read = (path: string) =>
-  readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
+const read = (path: string) => readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
 
 describe("tabProps", () => {
   it("keeps only the selected tab in the tab order", () => {

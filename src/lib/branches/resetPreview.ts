@@ -40,10 +40,7 @@ export function describeResetPreview(
   if (!preview.branch) {
     lines.push("", "HEAD is detached, so no branch moves — only HEAD.");
   }
-  lines.push(
-    "",
-    "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.",
-  );
+  lines.push("", "Uncommitted changes are kept (git reset --keep); git refuses the reset if one would be overwritten.");
   return {
     title: preview.branch ? "Reset Branch Here" : "Move Detached HEAD Here",
     message: lines.join("\n"),

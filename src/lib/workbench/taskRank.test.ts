@@ -8,26 +8,52 @@ let next = 0;
 function card(over: Partial<TaskCard> = {}): TaskCard {
   next++;
   return {
-    id: `t${next}`, revision: 1, updated_at: 1, title: "Untitled", kind: "task", status: "backlog",
-    priority: 2, severity: null, owner: null, due_at: null, labels: [], repository_ids: ["r1"],
-    primary_repository_id: "r1", home_workspace_id: null, position: next, archived: false, completed_at: null,
+    id: `t${next}`,
+    revision: 1,
+    updated_at: 1,
+    title: "Untitled",
+    kind: "task",
+    status: "backlog",
+    priority: 2,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["r1"],
+    primary_repository_id: "r1",
+    home_workspace_id: null,
+    position: next,
+    archived: false,
+    completed_at: null,
     ...over,
   };
 }
 
 const NAMES: Record<string, string> = { r1: "GitPulse", r2: "Manvi" };
 const ctx: RankContext = { repoName: (id) => NAMES[id] };
-const filterCtx: QueryContext = { repository: (id) => (NAMES[id] ? { name: NAMES[id], identity_key: `local:/code/${NAMES[id]}/.git` } : undefined), nowSec: 1_000 };
+const filterCtx: QueryContext = {
+  repository: (id) => (NAMES[id] ? { name: NAMES[id], identity_key: `local:/code/${NAMES[id]}/.git` } : undefined),
+  nowSec: 1_000,
+};
 
 /** The board's path: the shared filters first, then the words ranked over what passed. */
-function search(cards: readonly TaskCard[], text: string, extra: Partial<RankContext> = {}, order: SearchOrder = "relevance") {
+function search(
+  cards: readonly TaskCard[],
+  text: string,
+  extra: Partial<RankContext> = {},
+  order: SearchOrder = "relevance",
+) {
   const parsed = parseTaskQuery(text);
   const passed = cards.filter((c) => cardMatchesQuery(c, parsed, filterCtx));
   if (!parsed.words) return { cards: passed.map((c) => ({ card: c, score: 0, matches: [] })), relaxed: false };
   return searchCards(passed, parsed.words, { ...ctx, ...extra }, { order });
 }
-const titles = (cards: readonly TaskCard[], text: string, extra: Partial<RankContext> = {}, order: SearchOrder = "relevance") =>
-  search(cards, text, extra, order).cards.map((r) => r.card.title);
+const titles = (
+  cards: readonly TaskCard[],
+  text: string,
+  extra: Partial<RankContext> = {},
+  order: SearchOrder = "relevance",
+) => search(cards, text, extra, order).cards.map((r) => r.card.title);
 
 describe("searchCards", () => {
   const board = [
@@ -48,7 +74,9 @@ describe("searchCards", () => {
 
   it("needs every clause and any word of an OR clause; exclusions are the shared parser's", () => {
     expect(titles(board, "login button")).toEqual(["Login button misaligned"]);
-    expect(new Set(titles(board, "latency OR crash"))).toEqual(new Set(["App crashes on launch", "Reduce latency of graph view"]));
+    expect(new Set(titles(board, "latency OR crash"))).toEqual(
+      new Set(["App crashes on launch", "Reduce latency of graph view"]),
+    );
     expect(titles(board, "login -button")).toEqual(["Sign-in fails with passkey"]);
     expect(titles(board, '"sign in"')).toEqual(["Sign-in fails with passkey"]);
     expect(titles(board, 'login -"button mis"')).toEqual(["Sign-in fails with passkey"]);
@@ -63,7 +91,10 @@ describe("searchCards", () => {
 
   it("does not relax when the caller says the answer must be exact", () => {
     const parsed = parseTaskQuery("crash zzzqqq");
-    expect(parsed.words && searchCards(board, parsed.words, ctx, { relax: false })).toEqual({ cards: [], relaxed: false });
+    expect(parsed.words && searchCards(board, parsed.words, ctx, { relax: false })).toEqual({
+      cards: [],
+      relaxed: false,
+    });
   });
 
   it("credits the store's description hits only for the words the store matched", () => {
@@ -78,7 +109,8 @@ describe("searchCards", () => {
   });
 
   it("keeps board order under Board order and on ties", () => {
-    const a = card({ title: "Fix login" }), b = card({ title: "Fix login" });
+    const a = card({ title: "Fix login" }),
+      b = card({ title: "Fix login" });
     expect(search([a, b], "login").cards.map((r) => r.card.id)).toEqual([a.id, b.id]);
     expect(titles(board, "login", {}, "board")).toEqual(["Sign-in fails with passkey", "Login button misaligned"]);
   });
@@ -108,7 +140,12 @@ describe("searchCards", () => {
 
 describe("performance", () => {
   it("ranks two thousand cards well inside a frame budget after the first pass", () => {
-    const cards = Array.from({ length: 2000 }, (_, i) => card({ title: `Task ${i} about ${["login", "crash", "layout", "latency"][i % 4]} handling`, labels: [`l${i % 7}`] }));
+    const cards = Array.from({ length: 2000 }, (_, i) =>
+      card({
+        title: `Task ${i} about ${["login", "crash", "layout", "latency"][i % 4]} handling`,
+        labels: [`l${i % 7}`],
+      }),
+    );
     search(cards, "login handling");
     const start = performance.now();
     const outcome = search(cards, "logn handlng label:l1");

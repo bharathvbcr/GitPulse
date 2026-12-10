@@ -49,9 +49,7 @@ export function observedTotal(
   const floor = usableTotal(retained) ?? 0;
   const notices = report?.limit_notices;
   if (!Array.isArray(notices)) return floor;
-  const match = notices.find(
-    (notice) => !!notice && typeof notice === "object" && notice.resource === resource,
-  );
+  const match = notices.find((notice) => !!notice && typeof notice === "object" && notice.resource === resource);
   const total = usableTotal(match?.total);
   return total === null ? floor : Math.max(total, floor);
 }

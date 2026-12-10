@@ -39,13 +39,10 @@ describe("architecture documentation contract", () => {
       cwd: root,
       encoding: "utf8",
       timeout: 5_000,
-    }).split("\0").filter((name) => /^(docs\/|wiki\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/.test(name));
-    const docs = new Set([
-      ...tracked,
-      "docs/README.md",
-      "docs/INSTALLATION.md",
-      "docs/GETTING_STARTED.md",
-    ]);
+    })
+      .split("\0")
+      .filter((name) => /^(docs\/|wiki\/|README\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$)/.test(name));
+    const docs = new Set([...tracked, "docs/README.md", "docs/INSTALLATION.md", "docs/GETTING_STARTED.md"]);
     const broken: string[] = [];
     let checked = 0;
     for (const doc of docs) {
@@ -79,9 +76,9 @@ describe("architecture documentation contract", () => {
     const pinned = /version\s*=\s*"=([0-9][^"]*)"/.exec(line)?.[1];
     expect(pinned, "tokio must carry an exact '=' version pin").toBeDefined();
     const lock = readFileSync(new URL("../src-tauri/Cargo.lock", import.meta.url), "utf8");
-    const resolved = [
-      ...lock.matchAll(/\[\[package\]\]\nname = "tokio"\nversion = "([^"]+)"/g),
-    ].map((match) => match[1]);
+    const resolved = [...lock.matchAll(/\[\[package\]\]\nname = "tokio"\nversion = "([^"]+)"/g)].map(
+      (match) => match[1],
+    );
     expect(resolved, "Cargo.lock must resolve exactly the pinned tokio").toEqual([pinned]);
     expect(architecture).toContain("`tokio` are the direct concurrency dependencies");
     expect(architecture).toContain("2 to 4 async workers, at most 64 blocking threads");
@@ -95,9 +92,7 @@ describe("architecture documentation contract", () => {
     ] as const) {
       const diagram = /subgraph Backend\["[^"]*"\]/.exec(source)?.[0] ?? "";
       expect(diagram, `${name} must have a backend subgraph`).not.toBe("");
-      expect(diagram, `${name} diagram must not imply a direct Tokio dependency`).not.toContain(
-        "Tokio",
-      );
+      expect(diagram, `${name} diagram must not imply a direct Tokio dependency`).not.toContain("Tokio");
     }
   });
 
@@ -110,22 +105,15 @@ describe("architecture documentation contract", () => {
   });
 
   it("states DevCouncil as modules, Manvi as the wrap, and Waylode as a selecting host", () => {
-    const moduleIntegration = readFileSync(
-      new URL("../docs/MODULE_INTEGRATION.md", import.meta.url),
-      "utf8",
-    );
+    const moduleIntegration = readFileSync(new URL("../docs/MODULE_INTEGRATION.md", import.meta.url), "utf8");
     for (const [name, source] of [
       ["README.md", readme],
       ["ARCHITECTURE.md", architecture],
       ["MODULE_INTEGRATION.md", moduleIntegration],
     ] as const) {
-      expect(source, `${name} must name DevCouncil as components/modules`).toContain(
-        "components and modules",
-      );
+      expect(source, `${name} must name DevCouncil as components/modules`).toContain("components and modules");
       expect(source, `${name} must say Manvi wraps them`).toMatch(/Manvi[\s\S]{0,80}wrap/i);
-      expect(source, `${name} must say Waylode uses Manvi`).toMatch(
-        /Waylode[\s*]*uses[\s*]*Manvi/i,
-      );
+      expect(source, `${name} must say Waylode uses Manvi`).toMatch(/Waylode[\s*]*uses[\s*]*Manvi/i);
     }
   });
 
@@ -154,9 +142,7 @@ describe("architecture documentation contract", () => {
       ["docs/ARCHITECTURE.md", architecture],
       ["docs/MODULE_INTEGRATION.md", moduleIntegration],
     ] as const) {
-      for (const match of source.matchAll(
-        /<code>((?:src-tauri|src|contracts|scripts|docs)\/[^<*]+)<\/code>/g,
-      )) {
+      for (const match of source.matchAll(/<code>((?:src-tauri|src|contracts|scripts|docs)\/[^<*]+)<\/code>/g)) {
         if (!existsSync(new URL(match[1], root))) {
           missing.push(`${name}: ${match[1]}`);
         }
@@ -166,10 +152,7 @@ describe("architecture documentation contract", () => {
   });
 
   it("keeps MODULE_INTEGRATION handler count aligned with registered IPC handlers", () => {
-    const moduleIntegration = readFileSync(
-      new URL("../docs/MODULE_INTEGRATION.md", import.meta.url),
-      "utf8",
-    );
+    const moduleIntegration = readFileSync(new URL("../docs/MODULE_INTEGRATION.md", import.meta.url), "utf8");
     const { handlers, errors } = parseRegisteredHandlers(readFileSync(DEFAULT_LIB_RS, "utf8"));
     expect(errors.length, "lib.rs registry must parse cleanly").toBe(0);
     const claims = [...moduleIntegration.matchAll(/(\d[\d,]*)\s+Handlers\b/gi)];

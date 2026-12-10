@@ -84,7 +84,9 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
     try {
       binary = execFileSync(process.platform === "win32" ? "where" : "which", ["manvi"], {
         encoding: "utf8",
-      }).split("\n")[0]?.trim();
+      })
+        .split("\n")[0]
+        ?.trim();
     } catch {
       binary = undefined;
     }
@@ -99,12 +101,13 @@ function installedManagedProviders(): { providers: string[] } | { skipped: strin
   const profile = path.join(mkdtempSync(path.join(tmpdir(), "gp-parity-")), "profile.sqlite");
   let line: string;
   try {
-    line = execFileSync(binary, ["serve", "--workbench-db", profile], {
-      input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 1, host: "gitpulse" } })}\n`,
-      encoding: "utf8",
-      timeout: HANDSHAKE_TIMEOUT_MS,
-      env: { ...process.env, MANVI_HARNESS_INIT_ENABLED: "false" },
-    }).split("\n")[0] ?? "";
+    line =
+      execFileSync(binary, ["serve", "--workbench-db", profile], {
+        input: `${JSON.stringify({ id: "1", op: "hello", params: { protocol: 1, host: "gitpulse" } })}\n`,
+        encoding: "utf8",
+        timeout: HANDSHAKE_TIMEOUT_MS,
+        env: { ...process.env, MANVI_HARNESS_INIT_ENABLED: "false" },
+      }).split("\n")[0] ?? "";
   } catch (cause) {
     return { skipped: `\`${binary} serve\` could not be handshaken: ${String(cause)}` };
   }
@@ -164,31 +167,36 @@ describe("managed provider parity", () => {
     const client = readFileSync(path.join(ROOT, "src/lib/workbench/client.ts"), "utf8");
     for (const line of client.split("\n")) {
       if (!/\bprovider\b/.test(line)) continue;
-      expect(line, "client.ts compares a provider to a literal instead of asking supportsManaged")
-        .not.toMatch(/\bprovider\b[^\n]*(===|!==)\s*"(codex|claude|grok|agy)"/);
+      expect(line, "client.ts compares a provider to a literal instead of asking supportsManaged").not.toMatch(
+        /\bprovider\b[^\n]*(===|!==)\s*"(codex|claude|grok|agy)"/,
+      );
     }
     expect(client).toContain("supportsManaged(run.provider)");
   });
 
-  it("agrees with the adapter set the installed harness actually publishes", () => {
-    const installed = installedManagedProviders();
-    if ("skipped" in installed) {
-      // Not a pass, and deliberately loud. Every source arm can agree while
-      // the binary on this machine disagrees with all of them, so a run that
-      // could not reach the binary has established nothing about it and says
-      // which of the reachable states it was in instead of staying quiet.
-      expect(installed.skipped).toMatch(
-        /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
-      );
-      console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
-      return;
-    }
-    expect(installed.providers).toEqual(renderer);
-    // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
-    // on a Windows runner overran vitest's default 5 s: the test was killed
-    // before the probe could report either an answer or "could not be
-    // handshaken". The test's limit covers the probe's, plus `where`/`which`.
-  }, HANDSHAKE_TIMEOUT_MS + 15_000);
+  it(
+    "agrees with the adapter set the installed harness actually publishes",
+    () => {
+      const installed = installedManagedProviders();
+      if ("skipped" in installed) {
+        // Not a pass, and deliberately loud. Every source arm can agree while
+        // the binary on this machine disagrees with all of them, so a run that
+        // could not reach the binary has established nothing about it and says
+        // which of the reachable states it was in instead of staying quiet.
+        expect(installed.skipped).toMatch(
+          /no `manvi` binary|not a file|could not be handshaken|serves no managed lane|publishes no adapter set/,
+        );
+        console.warn(`managed provider parity: installed-harness arm did not run — ${installed.skipped}`);
+        return;
+      }
+      expect(installed.providers).toEqual(renderer);
+      // The probe spawns `manvi serve` with its own 30 s budget, and a cold start
+      // on a Windows runner overran vitest's default 5 s: the test was killed
+      // before the probe could report either an answer or "could not be
+      // handshaken". The test's limit covers the probe's, plus `where`/`which`.
+    },
+    HANDSHAKE_TIMEOUT_MS + 15_000,
+  );
 
   it("agrees with the harness's adapter set, or says it could not look", () => {
     const harness = harnessManagedProviders();

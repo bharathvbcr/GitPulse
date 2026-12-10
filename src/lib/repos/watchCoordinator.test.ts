@@ -91,14 +91,21 @@ describe("reassertWatches", () => {
 // can see. The refusal's own sentence points at the app the person is in.
 describe("a watch refused for want of trust", () => {
   it("is a visible not-watching state that says why, from the refusal's kind", async () => {
-    const refusal = new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: Open /r/a in Waylode and trust it", { path: "/r/a" });
+    const refusal = new IpcError(
+      "repository_trust_required",
+      "REPOSITORY_TRUST_REQUIRED: Open /r/a in Waylode and trust it",
+      { path: "/r/a" },
+    );
     const h = harness(undefined, refusal);
     await expect(h.coordinator.watch("/r/a")).resolves.toEqual({ status: "degraded", reason: WATCH_NOT_TRUSTED });
   });
 
   it("keeps any other failure's own reason", async () => {
     const h = harness(undefined, new Error("the watch table is full"));
-    await expect(h.coordinator.watch("/r/a")).resolves.toEqual({ status: "degraded", reason: "the watch table is full" });
+    await expect(h.coordinator.watch("/r/a")).resolves.toEqual({
+      status: "degraded",
+      reason: "the watch table is full",
+    });
   });
 
   it("does not read the message: the same words under another kind are an ordinary failure", async () => {

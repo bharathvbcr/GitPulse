@@ -12,7 +12,9 @@ describe("RunnersPanel", () => {
   it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain('data-testid="runners-panel"');
-    expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
+    expect(body).toContain(
+      "Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.",
+    );
     expect(body).not.toContain("zero sign-in");
     expect(body).toContain('data-testid="runner-alias-input"');
     expect(body).toContain('data-testid="runner-hostkey-input"');
@@ -39,7 +41,10 @@ describe("RunnersPanel", () => {
 
   it("reads approvals after the rest of the panel, and takes the hourly estimate from a number input", () => {
     // The approvals read asks ssh about each approved host; it must not hold the first render.
-    const refresh = source.slice(source.indexOf("async function refreshAll"), source.indexOf("async function refreshApprovals"));
+    const refresh = source.slice(
+      source.indexOf("async function refreshAll"),
+      source.indexOf("async function refreshApprovals"),
+    );
     expect(refresh).not.toContain("listRunnerApprovals()");
     expect(refresh).toContain("refreshApprovals()");
     // `<input type="number">` binds a number, or null once cleared: never call string methods on it.

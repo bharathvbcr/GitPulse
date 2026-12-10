@@ -251,8 +251,22 @@ describe("scheduleAutoScan", () => {
     const run = vi.fn();
     let answered = false;
     const stillNeeded = () => !answered;
-    scheduleAutoScan({ key, stillNeeded, run: () => { answered = true; run(); } });
-    scheduleAutoScan({ key, stillNeeded, run: () => { answered = true; run(); } });
+    scheduleAutoScan({
+      key,
+      stillNeeded,
+      run: () => {
+        answered = true;
+        run();
+      },
+    });
+    scheduleAutoScan({
+      key,
+      stillNeeded,
+      run: () => {
+        answered = true;
+        run();
+      },
+    });
     await vi.advanceTimersByTimeAsync(AUTO_SCAN_SETTLE_MS);
     await flush();
     expect(run).toHaveBeenCalledTimes(1);

@@ -9,7 +9,12 @@ import { themeToPatch } from "../../ui/appearance/themeFile";
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "../../ui/appearance/themeSchema";
 
 function theme(name: string, appearance: "dark" | "light" = "dark"): GitPulseTheme {
-  const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base: "#101418", accent: "#4cc9ff" } });
+  const checked = validateTheme({
+    schema: THEME_SCHEMA_ID,
+    name,
+    appearance,
+    colors: { base: "#101418", accent: "#4cc9ff" },
+  });
   if (!checked.ok) throw new Error("fixture invalid");
   return checked.theme;
 }

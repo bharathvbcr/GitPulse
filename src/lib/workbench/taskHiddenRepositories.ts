@@ -130,9 +130,10 @@ export function hiddenRepositoryNote(count: HiddenRepositoryCount, names: readon
   if (count.tasks === 0 && named.length === 0) {
     return `${plural(count.repositories, "repository is", "repositories are")} hidden; none of this board's ${loaded}tasks belong to ${count.repositories === 1 ? "it" : "them"}.`;
   }
-  const who = named.length === 0
-    ? plural(count.repositories, "hidden repository", "hidden repositories")
-    : hiddenRepositoryPhrase(named, count.repositories);
+  const who =
+    named.length === 0
+      ? plural(count.repositories, "hidden repository", "hidden repositories")
+      : hiddenRepositoryPhrase(named, count.repositories);
   if (count.tasks === 0) {
     const many = named.length !== 1 || safeCount(count.repositories) !== 1;
     return `${who} ${many ? "are" : "is"} hidden; none of this board's ${loaded}tasks belong to ${many ? "them" : "it"}.`;

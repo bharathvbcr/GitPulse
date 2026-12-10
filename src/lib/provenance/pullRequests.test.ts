@@ -72,17 +72,8 @@ describe("prRevisionCandidates", () => {
 
 describe("prRevisions", () => {
   it("deduplicates across pull requests sharing a head", () => {
-    const revs = prRevisions([
-      { head_ref: "feature/x" },
-      { head_ref: "feature/x" },
-      { head_ref: "feature/y" },
-    ]);
-    expect(revs).toEqual([
-      "origin/feature/x",
-      "feature/x",
-      "origin/feature/y",
-      "feature/y",
-    ]);
+    const revs = prRevisions([{ head_ref: "feature/x" }, { head_ref: "feature/x" }, { head_ref: "feature/y" }]);
+    expect(revs).toEqual(["origin/feature/x", "feature/x", "origin/feature/y", "feature/y"]);
   });
 });
 
@@ -142,8 +133,6 @@ describe("fork pull requests", () => {
     expect(prRevisions([fork])).toEqual([]);
     const byRevision = { "origin/main": resolved(SHA_A) };
     expect(prHeadFreshness(byRevision, fork)).toBeNull();
-    expect(prHeadFreshness(byRevision, { head_ref: "main", is_cross_repository: false })).toEqual(
-      resolved(SHA_A),
-    );
+    expect(prHeadFreshness(byRevision, { head_ref: "main", is_cross_repository: false })).toEqual(resolved(SHA_A));
   });
 });

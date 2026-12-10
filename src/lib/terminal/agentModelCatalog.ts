@@ -64,7 +64,8 @@ export function adoptCatalog(raw: unknown, launcher: LauncherKind): AgentModelCa
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
   if (value.launcher !== launcher || !Array.isArray(value.models)) return null;
-  let skipped = typeof value.skipped === "number" && Number.isInteger(value.skipped) && value.skipped >= 0 ? value.skipped : 0;
+  let skipped =
+    typeof value.skipped === "number" && Number.isInteger(value.skipped) && value.skipped >= 0 ? value.skipped : 0;
   const models: AgentModelOption[] = [];
   const seen = new Set<string>();
   for (const entry of value.models) {
@@ -114,7 +115,8 @@ export function loadAgentModels(launcher: LauncherKind, refresh = false): Promis
   const request = invoke<unknown>("cmd_agent_models", { launcher, refresh })
     .then((raw): CatalogState => {
       const catalog = adoptCatalog(raw, launcher);
-      if (!catalog) return { status: "failed", message: "The model list was not in a shape this build can read.", previous };
+      if (!catalog)
+        return { status: "failed", message: "The model list was not in a shape this build can read.", previous };
       // An answer that carries an error is a failed listing however it
       // arrived: it keeps the last good list rather than replacing it with
       // an empty one, exactly as a thrown failure does.

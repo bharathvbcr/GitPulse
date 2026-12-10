@@ -7,21 +7,22 @@ import type { InternalState } from "./storeTypes";
 // tab's own session, so any tab that has been read answers for itself and one
 // that has not says so (undefined / null), instead of only the active tab.
 
-const branch = (over: Partial<BranchInfo>): BranchInfo => ({
-  name: "main",
-  is_current: true,
-  is_remote: false,
-  tip_commit_id: "abc",
-  ahead_count: 0,
-  behind_count: 0,
-  is_default: true,
-  is_gone: false,
-  last_commit_timestamp: 0,
-  last_author: "",
-  last_summary: "",
-  commits_ahead_of_base: 0,
-  ...over,
-} as BranchInfo);
+const branch = (over: Partial<BranchInfo>): BranchInfo =>
+  ({
+    name: "main",
+    is_current: true,
+    is_remote: false,
+    tip_commit_id: "abc",
+    ahead_count: 0,
+    behind_count: 0,
+    is_default: true,
+    is_gone: false,
+    last_commit_timestamp: 0,
+    last_author: "",
+    last_summary: "",
+    commits_ahead_of_base: 0,
+    ...over,
+  }) as BranchInfo;
 
 function stateWith(sessions: ReturnType<typeof createSession>[], activeId: string): InternalState {
   return {
@@ -38,7 +39,10 @@ function stateWith(sessions: ReturnType<typeof createSession>[], activeId: strin
 
 describe("a tab's own sync and last fetch", () => {
   it("projects them for a background tab that has been read", () => {
-    const active = createSession({ id: "a", path: "/code/a", pinned: false }, { hasHydrated: true, currentBranch: "main", branches: [branch({})] });
+    const active = createSession(
+      { id: "a", path: "/code/a", pinned: false },
+      { hasHydrated: true, currentBranch: "main", branches: [branch({})] },
+    );
     const background = createSession(
       { id: "b", path: "/code/b", pinned: false },
       {
@@ -65,7 +69,10 @@ describe("a tab's own sync and last fetch", () => {
   });
 
   it("keeps a recorded absence of fetch distinct from unread", () => {
-    const read = createSession({ id: "a", path: "/code/a", pinned: false }, { hasHydrated: true, fetchedAt: null, currentBranch: "main", branches: [branch({})] });
+    const read = createSession(
+      { id: "a", path: "/code/a", pinned: false },
+      { hasHydrated: true, fetchedAt: null, currentBranch: "main", branches: [branch({})] },
+    );
     const row = project(stateWith([read], "a"), { caseInsensitive: false }).openTabs[0];
     expect(row.fetchedAt).toBeNull();
     expect(row.sync).toEqual({ ahead: 0, behind: 0 });

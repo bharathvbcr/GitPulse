@@ -1,9 +1,6 @@
 import { writable, type Readable } from "svelte/store";
 import { handleTablistKeydown } from "../dom/tablist";
-import {
-  SIDEBAR_DEFAULT_WIDTH,
-  clampSidebarWidth,
-} from "./metrics";
+import { SIDEBAR_DEFAULT_WIDTH, clampSidebarWidth } from "./metrics";
 
 export const STORAGE_KEY = "gitpulse_sidebar_layout";
 export const SECTION_STORAGE_KEY = "gitpulse_sidebar_sections";
@@ -78,14 +75,8 @@ export function loadLayout(raw: string | null): SidebarLayout {
   }
   const record = parsed as Record<string, unknown>;
   return {
-    width:
-      typeof record.width === "number"
-        ? clampSidebarWidth(record.width)
-        : DEFAULT_LAYOUT.width,
-    collapsed:
-      typeof record.collapsed === "boolean"
-        ? record.collapsed
-        : DEFAULT_LAYOUT.collapsed,
+    width: typeof record.width === "number" ? clampSidebarWidth(record.width) : DEFAULT_LAYOUT.width,
+    collapsed: typeof record.collapsed === "boolean" ? record.collapsed : DEFAULT_LAYOUT.collapsed,
   };
 }
 
@@ -114,10 +105,7 @@ export function loadSections(raw: string | null): SidebarSections {
   const record = parsed as Record<string, unknown>;
   return {
     staged: typeof record.staged === "boolean" ? record.staged : DEFAULT_SECTIONS.staged,
-    unstaged:
-      typeof record.unstaged === "boolean"
-        ? record.unstaged
-        : DEFAULT_SECTIONS.unstaged,
+    unstaged: typeof record.unstaged === "boolean" ? record.unstaged : DEFAULT_SECTIONS.unstaged,
   };
 }
 
@@ -166,10 +154,8 @@ export function createLayoutStore(): LayoutStore {
     setWidth: (px: number) => update((current) => commit({ ...current, width: clampSidebarWidth(px) })),
     /** In-memory-only width update for high-frequency drag streams; pair
      * with one final setWidth(current width) on gesture end to persist. */
-    setWidthLive: (px: number) =>
-      update((current) => ({ ...current, width: clampSidebarWidth(px) })),
-    toggleCollapsed: () =>
-      update((current) => commit({ ...current, collapsed: !current.collapsed })),
+    setWidthLive: (px: number) => update((current) => ({ ...current, width: clampSidebarWidth(px) })),
+    toggleCollapsed: () => update((current) => commit({ ...current, collapsed: !current.collapsed })),
     reset: () => update(() => commit({ ...DEFAULT_LAYOUT })),
   };
 }
@@ -227,11 +213,7 @@ export interface SidebarLastOpen {
  * follows where that click sent the file. One rule for every explorer that
  * remembers its last open: the main sidebar's and the terminal's docked one.
  */
-export function doubleClickFollows(
-  lastOpen: { path: string; at: number } | null,
-  path: string,
-  now: number,
-): boolean {
+export function doubleClickFollows(lastOpen: { path: string; at: number } | null, path: string, now: number): boolean {
   return (
     lastOpen !== null &&
     lastOpen.path === path &&
@@ -299,18 +281,14 @@ export function loadSidebarNav(raw: string | null): SidebarNavPrefs {
   }
   const record = parsed as Record<string, unknown>;
   const stored = normalizeSidebarOpenTarget(record.openTarget);
-  const openTarget =
-    record.v === SIDEBAR_NAV_VERSION || stored === "tab" || stored === "split" ? stored : "auto";
+  const openTarget = record.v === SIDEBAR_NAV_VERSION || stored === "tab" || stored === "split" ? stored : "auto";
   return {
     view: normalizeSidebarView(record.view),
     openTarget,
   };
 }
 
-export function saveSidebarNav(
-  prefs: SidebarNavPrefs,
-  storage: Pick<Storage, "setItem"> | null = readStorage(),
-): void {
+export function saveSidebarNav(prefs: SidebarNavPrefs, storage: Pick<Storage, "setItem"> | null = readStorage()): void {
   if (!storage) return;
   try {
     const sanitized = {
@@ -349,9 +327,7 @@ export function createSidebarNavStore(): SidebarNavStore {
     setOpenTarget: (openTarget) =>
       update((current) => {
         const nextTarget = normalizeSidebarOpenTarget(openTarget);
-        return current.openTarget === nextTarget
-          ? current
-          : commit({ ...current, openTarget: nextTarget });
+        return current.openTarget === nextTarget ? current : commit({ ...current, openTarget: nextTarget });
       }),
     reset: () => update(() => commit({ ...DEFAULT_SIDEBAR_NAV })),
   };

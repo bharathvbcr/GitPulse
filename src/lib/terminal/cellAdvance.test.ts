@@ -79,7 +79,14 @@ describe("pinCellAdvance", () => {
 });
 
 /** What xterm's two renderers report for the same pinned cell: WebGL's CSS cell is device/dpr, the DOM renderer's is rounded over the whole canvas. */
-function dims(renderer: "webgl" | "dom", deviceWidth: number, deviceHeight: number, dpr: number, cols: number, rows: number) {
+function dims(
+  renderer: "webgl" | "dom",
+  deviceWidth: number,
+  deviceHeight: number,
+  dpr: number,
+  cols: number,
+  rows: number,
+) {
   const guard = renderer === "dom" ? 1e-3 : 0;
   const width = renderer === "dom" ? Math.round(((deviceWidth + guard) * cols) / dpr) / cols : deviceWidth / dpr;
   const height = renderer === "dom" ? Math.round((deviceHeight * rows) / dpr) / rows : deviceHeight / dpr;
@@ -94,9 +101,17 @@ function dims(renderer: "webgl" | "dom", deviceWidth: number, deviceHeight: numb
 describe("dimensionsAreCurrent", () => {
   it("accepts dimensions cut at the live ratio, under either renderer and any grid", () => {
     for (const renderer of ["webgl", "dom"] as const) {
-      for (const [cols, rows] of [[2, 1], [61, 13], [200, 60]]) {
-        expect(dimensionsAreCurrent(dims(renderer, 19, 33, 2, cols, rows), 2), `${renderer} ${cols}x${rows}`).toBe(true);
-        expect(dimensionsAreCurrent(dims(renderer, 14, 30, 1, cols, rows), 1), `${renderer} ${cols}x${rows}`).toBe(true);
+      for (const [cols, rows] of [
+        [2, 1],
+        [61, 13],
+        [200, 60],
+      ]) {
+        expect(dimensionsAreCurrent(dims(renderer, 19, 33, 2, cols, rows), 2), `${renderer} ${cols}x${rows}`).toBe(
+          true,
+        );
+        expect(dimensionsAreCurrent(dims(renderer, 14, 30, 1, cols, rows), 1), `${renderer} ${cols}x${rows}`).toBe(
+          true,
+        );
       }
     }
   });
@@ -134,7 +149,14 @@ describe("fitCell", () => {
     // cells are equal and it cannot. This test covers the fractional ratios: a 11 device pixel cell in a 343 px box holds
     // 38 columns by the device cell and 39 by the DOM renderer's CSS cell at 1.25 and 2.5. The grid is fitted from the grid
     // held, as a fit after a renderer swap or a widening does.
-    const fitted = (renderer: "webgl" | "dom", cell: number, dpr: number, box: number, held: number, cssCell: boolean) => {
+    const fitted = (
+      renderer: "webgl" | "dom",
+      cell: number,
+      dpr: number,
+      box: number,
+      held: number,
+      cssCell: boolean,
+    ) => {
       const d = dims(renderer, cell, 33, dpr, held, 13);
       return Math.floor(box / (cssCell ? d.css.cell.width : fitCell(d, dpr).width));
     };

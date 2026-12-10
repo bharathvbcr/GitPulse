@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { activeSelection, clearActiveSelection, setActiveSelection, type ActiveSelection } from "./activeSelection";
 
 const selection = (path: string): ActiveSelection => ({
-  path, startLine: 1, endLine: 2, sendReference() {}, sendContent() {}, addToTray() {},
+  path,
+  startLine: 1,
+  endLine: 2,
+  sendReference() {},
+  sendContent() {},
+  addToTray() {},
 });
 
 describe("the active file selection", () => {

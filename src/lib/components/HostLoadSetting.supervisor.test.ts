@@ -35,7 +35,9 @@ describe("the memory supervisor setting", () => {
   it("shows the default, act, as pressed before the backend has answered", () => {
     const block = supervisorBlock(render(HostLoadSetting).body);
     expect(block).not.toContain("no memory supervisor to switch");
-    expect(block).toMatch(/aria-pressed="true"[^>]*data-active="true"[^>]*title="Pause the heaviest build or test under an agent"/);
+    expect(block).toMatch(
+      /aria-pressed="true"[^>]*data-active="true"[^>]*title="Pause the heaviest build or test under an agent"/,
+    );
   });
 
   it("offers ending a build at the cap as an opt-in that is off by default and shows what was saved", async () => {

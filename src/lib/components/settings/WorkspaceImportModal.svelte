@@ -1,10 +1,7 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
   import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";
-  import {
-    previewWorkspaceImport,
-    type WorkspaceImportPreview,
-  } from "../../settings/platformOps";
+  import { previewWorkspaceImport, type WorkspaceImportPreview } from "../../settings/platformOps";
   import { repoStore } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -122,7 +119,10 @@
             {:else}
               <ul class="flex flex-col gap-1 max-h-48 overflow-y-auto">
                 {#each preview.repositories as repo (repo.path)}
-                  <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="imported-repo-row">
+                  <li
+                    class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40"
+                    data-testid="imported-repo-row"
+                  >
                     <div class="min-w-0">
                       <div class="text-xs font-medium text-textPrimary truncate flex items-center gap-1.5">
                         <FolderGit2 size={12} class="text-accent shrink-0" />
@@ -153,7 +153,10 @@
             {:else}
               <ul class="flex flex-col gap-1 max-h-40 overflow-y-auto">
                 {#each preview.mcp_servers as mcp (`${mcp.source}:${mcp.name}`)}
-                  <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40" data-testid="imported-mcp-row">
+                  <li
+                    class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40"
+                    data-testid="imported-mcp-row"
+                  >
                     <div class="min-w-0">
                       <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
                         <Plug size={12} class="text-accent shrink-0" />
@@ -161,7 +164,8 @@
                         <span class="gp-chip" data-tone="neutral">{mcp.source}</span>
                       </div>
                       <div class="text-micro text-textMuted font-mono truncate">
-                        {mcp.command} {mcp.args.join(" ")}
+                        {mcp.command}
+                        {mcp.args.join(" ")}
                       </div>
                     </div>
                   </li>

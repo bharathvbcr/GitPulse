@@ -80,9 +80,7 @@ describe("backoff", () => {
 
   it("returns the base interval for values that are not counts", () => {
     for (const failures of [Number.NaN, Number.POSITIVE_INFINITY, -1, -1e9]) {
-      expect(backoffDelayMs(failures, LIMITS), `failures=${failures}`).toBe(
-        LIMITS.baseIntervalMs,
-      );
+      expect(backoffDelayMs(failures, LIMITS), `failures=${failures}`).toBe(LIMITS.baseIntervalMs);
     }
   });
 
@@ -225,19 +223,13 @@ describe("session accounting", () => {
     // a fresh ceiling every time it flickers.
     let s = idlePollState();
     for (let i = 0; i < LIMITS.maxPolls; i += 1) s = afterPoll(s, { ok: true }, i);
-    expect(decidePoll({ anyInFlight: true, state: s, now: 100, limits: LIMITS }).kind).toBe(
-      "exhausted",
-    );
+    expect(decidePoll({ anyInFlight: true, state: s, now: 100, limits: LIMITS }).kind).toBe("exhausted");
     // A single idle decision does not itself reset anything...
     decidePoll({ anyInFlight: false, state: s, now: 101, limits: LIMITS });
-    expect(decidePoll({ anyInFlight: true, state: s, now: 102, limits: LIMITS }).kind).toBe(
-      "exhausted",
-    );
+    expect(decidePoll({ anyInFlight: true, state: s, now: 102, limits: LIMITS }).kind).toBe("exhausted");
     // ...only closing the session does, which the caller does when the work
     // has actually finished.
-    expect(
-      decidePoll({ anyInFlight: true, state: closedPollSession(), now: 103, limits: LIMITS }).kind,
-    ).toBe("poll");
+    expect(decidePoll({ anyInFlight: true, state: closedPollSession(), now: 103, limits: LIMITS }).kind).toBe("poll");
   });
 });
 

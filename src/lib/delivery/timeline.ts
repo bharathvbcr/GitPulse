@@ -253,7 +253,6 @@ export function medianSettledDurationMs(
   if (durations.length === 0) return { medianMs: null, sample: 0 };
   durations.sort((a, b) => a - b);
   const mid = Math.floor(durations.length / 2);
-  const medianMs =
-    durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2;
+  const medianMs = durations.length % 2 === 1 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2;
   return { medianMs, sample: durations.length };
 }

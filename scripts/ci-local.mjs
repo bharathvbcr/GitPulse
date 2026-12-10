@@ -636,7 +636,13 @@ export function cargoMetadata(manifest, runCargo = spawnCargo) {
 /** The real context `main` hands to `runGates`: the process environment, cargo itself, this user's home. */
 export function productionScratchContext() {
   /** @type {ScratchContext} */
-  const context = { env: process.env, cargoMetadata, home: homedir(), listProcesses: psSnapshot, processStart: psStart };
+  const context = {
+    env: process.env,
+    cargoMetadata,
+    home: homedir(),
+    listProcesses: psSnapshot,
+    processStart: psStart,
+  };
   return context;
 }
 
@@ -1073,7 +1079,10 @@ function vet(candidate, root, context, cargo) {
   const marked = CARGO_TARGET_MARKERS.some((marker) => lstatOrNull(path.join(real, marker)) !== null);
   if (outside) {
     if (!marked) {
-      return { ok: false, reason: `it holds none of ${CARGO_TARGET_MARKERS.join(", ")}, so it is not recognisable as a cargo build directory` };
+      return {
+        ok: false,
+        reason: `it holds none of ${CARGO_TARGET_MARKERS.join(", ")}, so it is not recognisable as a cargo build directory`,
+      };
     }
   } else if (!leafIsCoverage) {
     if (!marked) {
@@ -1084,7 +1093,10 @@ function vet(candidate, root, context, cargo) {
     }
     // A regular cargo target holds profile directories with a .fingerprint inside; whatever names it, it is not the coverage build.
     if (["debug", "release"].some((profile) => lstatOrNull(path.join(real, profile, ".fingerprint")) !== null)) {
-      return { ok: false, reason: `it is not named ${COVERAGE_BUILD_NAME} and looks like a regular cargo target directory (debug or release with a .fingerprint)` };
+      return {
+        ok: false,
+        reason: `it is not named ${COVERAGE_BUILD_NAME} and looks like a regular cargo target directory (debug or release with a .fingerprint)`,
+      };
     }
   }
   return { ok: true, real, outside };
@@ -1107,7 +1119,8 @@ export function snapshotScratch(scratch, root, context) {
     candidates: [],
     failure: { kind: scratch.kind, status, dir: null, bytes: null, detail },
   });
-  if (scratch.kind !== "cargo-llvm-cov") return failed("refused", `unknown scratch kind ${JSON.stringify(scratch.kind)}`);
+  if (scratch.kind !== "cargo-llvm-cov")
+    return failed("refused", `unknown scratch kind ${JSON.stringify(scratch.kind)}`);
   try {
     const cargo = context.cargoMetadata(scratch.manifest);
     const candidates = coverageBuildCandidates(root, context, cargo).map((candidate) => {
@@ -1128,7 +1141,10 @@ export function snapshotScratch(scratch, root, context) {
     return { scratch, cargo, candidates, failure: null };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return failed(error instanceof RefusedError ? "refused" : "failed", `could not identify the coverage build directory: ${message}`);
+    return failed(
+      error instanceof RefusedError ? "refused" : "failed",
+      `could not identify the coverage build directory: ${message}`,
+    );
   }
 }
 
@@ -1205,20 +1221,34 @@ function cleanCandidates(snapshot, root, context, evidence) {
     const verdict = vet(candidate, root, context, cargo);
     if (!verdict.ok) return result("refused", dir, verdict.reason);
     if (!evidence.ran) {
-      return result("refused", dir, `this run's gate did not run cargo to completion (${evidence.detail}), so a directory here is not this run's build`);
+      return result(
+        "refused",
+        dir,
+        `this run's gate did not run cargo to completion (${evidence.detail}), so a directory here is not this run's build`,
+      );
     }
     const now = fingerprintOf(dir);
     if (now === null) return result("absent", dir, "nothing to remove: the directory does not exist");
     if (candidate.before !== null && candidate.before.state === now.state) {
-      if (candidate.optional) return result("absent", dir, "not used by this run: it did not change while the gate ran");
-      return result("refused", dir, "it predates this run and did not change while the gate ran, so it is not this run's build");
+      if (candidate.optional)
+        return result("absent", dir, "not used by this run: it did not change while the gate ran");
+      return result(
+        "refused",
+        dir,
+        "it predates this run and did not change while the gate ran, so it is not this run's build",
+      );
     }
     // Sized before the last checks, so the checks and the delete sit close together.
     const bytes = measureBytes(verdict.real);
     // A second guard for a bare `cargo llvm-cov` that holds no run lock, inside the repository as well as outside it.
     try {
       const using = processNaming((context.listProcesses ?? psSnapshot)(), [dir, verdict.real]);
-      if (using !== null) return result("refused", dir, `a live process names it, so another run may be using it: ${using.slice(0, 200)}`);
+      if (using !== null)
+        return result(
+          "refused",
+          dir,
+          `a live process names it, so another run may be using it: ${using.slice(0, 200)}`,
+        );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return result("refused", dir, `it could not be shown to be unused: ${message}`);
@@ -1233,7 +1263,8 @@ function cleanCandidates(snapshot, root, context, evidence) {
       const message = error instanceof Error ? error.message : String(error);
       return result("failed", dir, `removal failed: ${message}`, bytes);
     }
-    if (lstatOrNull(verdict.real) !== null) return result("failed", dir, "removal reported success but the directory is still there", bytes);
+    if (lstatOrNull(verdict.real) !== null)
+      return result("failed", dir, "removal reported success but the directory is still there", bytes);
     return result("removed", dir, "removed", bytes);
   }
 }
@@ -1376,8 +1407,7 @@ export function summarize(outcomes, tree) {
   const passed = outcomes.filter((o) => o.status === "passed");
   lines.push("");
   lines.push(
-    `  ${passed.length} passed · ${failed.length} failed · ${skipped.length} skipped` +
-      ` of ${outcomes.length} gates`,
+    `  ${passed.length} passed · ${failed.length} failed · ${skipped.length} skipped` + ` of ${outcomes.length} gates`,
   );
   if (skipped.length) {
     // Named rather than counted: a run with skips is not a clean run, and the
@@ -1396,7 +1426,9 @@ export function summarize(outcomes, tree) {
     for (const { gate, cleanup } of cleanups) lines.push(`    ${gate.name}: ${describeCleanup(cleanup)}`);
     const stuck = cleanups.filter(({ cleanup }) => cleanupProblem(cleanup));
     if (stuck.length) {
-      lines.push(`  ${stuck.length} scratch director${stuck.length === 1 ? "y" : "ies"} NOT REMOVED: the disk is not as this run found it`);
+      lines.push(
+        `  ${stuck.length} scratch director${stuck.length === 1 ? "y" : "ies"} NOT REMOVED: the disk is not as this run found it`,
+      );
     }
   }
   if (tree) lines.push("", ...treeLines(tree));
@@ -1515,7 +1547,14 @@ function usage() {
  *           log?: (line: string) => void }} [deps]
  */
 export function main(argv = process.argv.slice(2), deps = {}) {
-  const { gates = GATES, run, root = REPO_ROOT, scratch = productionScratchContext(), readTree, log = console.log } = deps;
+  const {
+    gates = GATES,
+    run,
+    root = REPO_ROOT,
+    scratch = productionScratchContext(),
+    readTree,
+    log = console.log,
+  } = deps;
   if (wantsHelp(argv)) {
     console.log(usage());
     return 0;

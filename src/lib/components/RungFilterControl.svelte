@@ -11,11 +11,7 @@
    * either way, so it moves to the control's own tooltip and a compact count
    * that cannot reflow, rather than being dropped.
    */
-  import {
-    RUNG_OPTIONS,
-    rungHistogramLine,
-    shouldShowRungControl,
-  } from "../codeintel/rungFilter";
+  import { RUNG_OPTIONS, rungHistogramLine, shouldShowRungControl } from "../codeintel/rungFilter";
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
 
   let {

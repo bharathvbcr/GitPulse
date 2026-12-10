@@ -101,8 +101,18 @@ describe("decideCadence", () => {
   it("holds the invariants across a seeded storm of hostile inputs", () => {
     const rand = mulberry32(0xca5e11ce);
     const hostile = [
-      0, -1, 1, 16, 250, 750, 30_000, Number.NaN, Number.POSITIVE_INFINITY,
-      Number.NEGATIVE_INFINITY, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER,
+      0,
+      -1,
+      1,
+      16,
+      250,
+      750,
+      30_000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      Number.MAX_SAFE_INTEGER,
+      Number.MIN_SAFE_INTEGER,
     ];
     for (let i = 0; i < 20_000; i += 1) {
       const pick = (n: number) => hostile[Math.floor(rand() * hostile.length)] ?? n;

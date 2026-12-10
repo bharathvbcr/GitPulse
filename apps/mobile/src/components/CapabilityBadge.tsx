@@ -13,10 +13,7 @@ export function CapabilityBadge({ badge }: { badge: CapabilityBadgeModel }) {
   const palette = TONE_STYLES[badge.tone];
   return (
     <View
-      style={[
-        styles.pill,
-        { backgroundColor: palette.bg, borderColor: palette.border },
-      ]}
+      style={[styles.pill, { backgroundColor: palette.bg, borderColor: palette.border }]}
       accessibilityLabel={`${badge.label}: ${badge.detail}`}
     >
       <Text style={[styles.label, { color: palette.fg }]}>{badge.label}</Text>

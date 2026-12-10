@@ -31,9 +31,7 @@ const cargoToml = readFileSync(join(REPO_ROOT, "src-tauri/Cargo.toml"), "utf8");
 const tauriRunner = readFileSync(join(REPO_ROOT, "scripts/tauri.mjs"), "utf8");
 
 /** Every `[[bin]]` the macOS bundler will copy, in manifest order. */
-const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map(
-  (match) => match[1],
-);
+const declaredBinaries = [...cargoToml.matchAll(/^\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"/gm)].map((match) => match[1]);
 const MAIN_BINARY = "waylode";
 
 /** A stand-in for the real lipo that records its arguments and touches -output. */
@@ -115,9 +113,7 @@ describe("universal-build lipo shim", () => {
       .filter((line) => !/^\s*#/.test(line))
       .join("\n");
     for (const name of declaredBinaries.filter((bin) => bin !== MAIN_BINARY)) {
-      expect(code, `scripts/bin/lipo hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(
-        name,
-      );
+      expect(code, `scripts/bin/lipo hardcodes "${name}" instead of reading Cargo.toml`).not.toContain(name);
     }
     expect(code, "the shim no longer reads the manifest").toContain("Cargo.toml");
   });
@@ -129,7 +125,9 @@ describe("universal-build lipo shim", () => {
           for (const arch of ["aarch64", "x86_64"]) writeFileSync(archBinary(dir, arch, name), "");
         }
         execFileSync(shimPath, mainLipoArgs(dir), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
 
       // One lipo per declared binary — the main one Tauri asked for, plus the
@@ -178,7 +176,9 @@ describe("universal-build lipo shim", () => {
         execFileSync(shimPath, ["-create", "-output", join(dir, "out-unrelated"), other], {
           env: { ...process.env, ...env },
         });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        return readFileSync(env.RECORD as string, "utf8")
+          .trim()
+          .split("\n");
       });
       expect(recorded).toHaveLength(1);
     });

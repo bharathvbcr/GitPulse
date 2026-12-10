@@ -30,11 +30,7 @@
    * WebKit). A proposal made without a box is therefore not evidence about
    * the grid, whatever it says.
    */
-  export function shouldRefit(
-    current: TermDims | null,
-    proposed?: TermDims | null,
-    rendered = true,
-  ): boolean {
+  export function shouldRefit(current: TermDims | null, proposed?: TermDims | null, rendered = true): boolean {
     if (!rendered) return false;
     if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) {
       return false;
@@ -44,8 +40,7 @@
       return true;
     }
     return (
-      Math.round(proposed.cols) !== Math.round(current.cols) ||
-      Math.round(proposed.rows) !== Math.round(current.rows)
+      Math.round(proposed.cols) !== Math.round(current.cols) || Math.round(proposed.rows) !== Math.round(current.rows)
     );
   }
   /**
@@ -68,22 +63,32 @@
     if (value === "transparent") return "#00000000";
     const channels = value.match(/^rgba?\(([^)]+)\)$/i);
     if (!channels) return value;
-    const parts = channels[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+    const parts = channels[1]
+      .split(/[\s,/]+/)
+      .filter(Boolean)
+      .map(Number);
     if (parts.length < 3 || parts.slice(0, 3).some((n) => !Number.isFinite(n))) return value;
     const alpha = parts.length > 3 && Number.isFinite(parts[3]) ? parts[3] : 1;
     const byte = (n: number) =>
-      Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+      Math.max(0, Math.min(255, Math.round(n)))
+        .toString(16)
+        .padStart(2, "0");
     const opacity = alpha >= 1 ? "" : byte(alpha * 255);
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
 
   function hexWithAlpha(value: string, alpha: number): string {
     const clean = hexColor(value).trim();
-    const byte = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    const byte = (n: number) =>
+      Math.max(0, Math.min(255, Math.round(n)))
+        .toString(16)
+        .padStart(2, "0");
     const alphaHex = byte(alpha * 255);
     if (/^#[0-9a-f]{6}$/i.test(clean)) return `${clean.toLowerCase()}${alphaHex}`;
     if (/^#[0-9a-f]{3}$/i.test(clean)) {
-      const r = clean[1], g = clean[2], b = clean[3];
+      const r = clean[1],
+        g = clean[2],
+        b = clean[3];
       return `#${r}${r}${g}${g}${b}${b}${alphaHex}`.toLowerCase();
     }
     const triplet = clean.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/);
@@ -296,9 +301,7 @@
           ? ""
           : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
       const verb =
-        (isHtmlFile(action.rawPath) || isSvgFile(action.rawPath)) && action.line === null
-          ? "Preview"
-          : "Open";
+        (isHtmlFile(action.rawPath) || isSvgFile(action.rawPath)) && action.line === null ? "Preview" : "Open";
       return options.canSplit
         ? `${verb} ${action.rawPath}${at} beside terminal (${chord} for Code view)`
         : `${verb} ${action.rawPath}${at}`;
@@ -320,7 +323,29 @@
   import { Unicode11Addon } from "@xterm/addon-unicode11";
   import { WebglAddon } from "@xterm/addon-webgl";
   import "@xterm/xterm/css/xterm.css";
-  import { AlertCircle, AlertTriangle, Check, Clipboard, Columns, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
+  import {
+    AlertCircle,
+    AlertTriangle,
+    Check,
+    Clipboard,
+    Columns,
+    Copy,
+    Eye,
+    FileCode,
+    LoaderCircle,
+    RotateCw,
+    Search,
+    ChevronUp,
+    ChevronDown,
+    X,
+    Minus,
+    Plus,
+    ArrowDownToLine,
+    ExternalLink,
+    FileText,
+    Send,
+    Terminal,
+  } from "@lucide/svelte";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { harnessStore } from "../stores/harnessStore";
@@ -329,19 +354,41 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import {
+    foregroundName,
+    isProvablyIdle,
+    parseTerminalContext,
+    readSessionContext,
+    type ContextRead,
+  } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
-  import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
+  import {
+    createAckCoalescer,
+    createOutputCredit,
+    planTerminalOutput,
+    type PaintToken,
+  } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
-  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
+  import {
+    createRafWriteQueue,
+    ECHO_WINDOW_MS,
+    LEADING_WRITE_MAX_BYTES,
+    SLOW_LANE_GRACE_MS,
+  } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
-  import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
+  import {
+    applyHelperTextareaHardening,
+    createEraseGuard,
+    describeTerminalControl,
+    webkit229ChordEvent,
+    type TerminalInputEvent,
+  } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { copyText, createCopyFlash, readClipboardText } from "../desktop/clipboard";
   import {
@@ -358,7 +405,17 @@
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
-  import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
+  import {
+    AGY_CONTINUE_SENTINEL,
+    conversationForStart,
+    hostedClaude,
+    resolveTranscriptAnswer,
+    resumers,
+    settleConversation,
+    unindexedExitOffer,
+    type ExitFacts,
+    type ResumeOutcome,
+  } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
   import { agentEvents } from "../terminal/agentEvents";
   import { checkTranscripts } from "../terminal/transcripts";
@@ -370,7 +427,13 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isBlockingAttention, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
+  import {
+    PEER_QUIESCENCE_MS,
+    canAutoWakePeerInbox,
+    isBlockingAttention,
+    isTerminalReplyOnly,
+    sessionActivity,
+  } from "../terminal/sessionActivity";
   import {
     fetchPeerInboxPending,
     newestWakeFor,
@@ -397,7 +460,13 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import {
+    createFitScheduler,
+    FIT_FONT_SETTLE_MS,
+    FIT_OBSERVER_DEFER_MS,
+    FIT_UNZOOM_SETTLE_MS,
+    FIT_WINDOW_SETTLE_MS,
+  } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
@@ -433,11 +502,7 @@
     type TerminalSvgTarget,
   } from "../files/svgPreview";
   import { consumeReveal, requestReveal, requestTreeReveal } from "../files/revealRequests";
-  import {
-    clearExplorerBrowseFolder,
-    resolvePathTarget,
-    setExplorerBrowseFolder,
-  } from "../files/explorerFolder";
+  import { clearExplorerBrowseFolder, resolvePathTarget, setExplorerBrowseFolder } from "../files/explorerFolder";
   import { listFolderFiles } from "../files/repoListing";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { isAdmitted, type TrustPreview } from "../repos/repositoryTrust";
@@ -448,7 +513,11 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
   import { keepDetached, listingFamily, parseListing } from "../terminal/detachedSessions";
-  import { clipboardImageToPngBase64, clipboardMayHoldFiles, extractClipboardImageFile } from "../terminal/clipboardImage";
+  import {
+    clipboardImageToPngBase64,
+    clipboardMayHoldFiles,
+    extractClipboardImageFile,
+  } from "../terminal/clipboardImage";
   import {
     createCommandBlockTracker,
     createCommandDecorationRing,
@@ -466,10 +535,21 @@
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
   import {
-    agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
-    terminalViewChord, terminalSearchSummary,
-    TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
-    SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
+    agentPromptKeymap,
+    clampTerminalFontSize,
+    commandJumpChord,
+    hasRenderedBox,
+    macLineEditing,
+    macOptionOptions,
+    spawnGridSize,
+    terminalScrollbackFor,
+    terminalViewChord,
+    terminalSearchSummary,
+    TERMINAL_FONT_DEFAULT,
+    TERMINAL_FONT_MIN,
+    TERMINAL_FONT_MAX,
+    SEARCH_HIGHLIGHT_LIMIT,
+    SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
 
   /**
@@ -650,7 +730,11 @@
     const sessionId = activePtyId;
     if (!sessionId) return null;
     const context = parseTerminalContext(
-      await terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId }), CONTEXT_READ_MS, "Reading terminal context"),
+      await terminalDeadline(
+        invoke<unknown>("cmd_terminal_context", { sessionId }),
+        CONTEXT_READ_MS,
+        "Reading terminal context",
+      ),
     );
     // A restart while the read ran: the answer describes another process.
     if (activePtyId !== sessionId) return null;
@@ -781,11 +865,7 @@
     return trimmed || null;
   }
 
-  async function copyAndFlash(
-    text: string,
-    flashLabel: string,
-    failWarning: string,
-  ): Promise<boolean> {
+  async function copyAndFlash(text: string, flashLabel: string, failWarning: string): Promise<boolean> {
     if (!text) return false;
     const ok = await copyText(text);
     if (ok) {
@@ -873,8 +953,7 @@
    * would rebuild the colour set and the glyph atlas of every session, the
    * hidden ones included.
    */
-  const DEFAULT_TERM_FONT_STACK =
-    "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+  const DEFAULT_TERM_FONT_STACK = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
   function resolvedTermFontFamily(): string {
     if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
@@ -962,7 +1041,9 @@
   function linkResolveOptions(): ResolveLinkOptions {
     return {
       allowExternalPaths: true,
-      openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),
+      openRepoPaths: get(repoStore)
+        .openTabs.map((t) => t.path)
+        .filter(Boolean),
       cwdPath: activeOsc7Path,
       caseInsensitive: pathIdentityOpts.caseInsensitive,
     };
@@ -993,7 +1074,11 @@
       // A hosted agent's files are in its own checkout, which has no tab
       // until someone asks for one. This click is that ask.
       let ready = false;
-      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
+      const openedRepo = await repoStore.openRepo(checkout, {
+        onReady: () => {
+          ready = true;
+        },
+      });
       if (!isCurrent()) return;
       if (!openedRepo || !ready) {
         warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${filePath}.`;
@@ -1027,8 +1112,7 @@
       return;
     }
     const latestState = get(repoStore);
-    const latestActive =
-      latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
+    const latestActive = latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
     if (!sameRepo(latestActive, targetRepoRoot, pathIdentityOpts)) return;
     clearExplorerBrowseFolder();
     requestReveal(filePath, line, column);
@@ -1103,13 +1187,7 @@
           return;
         }
         if (resolved.repoPath) {
-          await openInExternalRepoCodeView(
-            resolved.repoPath,
-            resolved.path,
-            resolved.line,
-            resolved.column,
-            isCurrent,
-          );
+          await openInExternalRepoCodeView(resolved.repoPath, resolved.path, resolved.line, resolved.column, isCurrent);
           return;
         }
         await openInSessionCodeView(resolved.path, resolved.line, resolved.column, isCurrent);
@@ -1143,15 +1221,13 @@
     }
 
     const state = get(repoStore);
-    const activeRepoPath =
-      state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? repoPath;
+    const activeRepoPath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? repoPath;
 
     try {
       if (probe.targetKind === "directory") {
         if (
           probe.gitRoot &&
-          (sameRepo(probe.gitRoot, repoPath, pathIdentityOpts) ||
-            sameRepo(probe.gitRoot, workPath, pathIdentityOpts))
+          (sameRepo(probe.gitRoot, repoPath, pathIdentityOpts) || sameRepo(probe.gitRoot, workPath, pathIdentityOpts))
         ) {
           const relDir = probe.relativeToGitRoot ?? "";
           clearExplorerBrowseFolder();
@@ -1172,8 +1248,7 @@
             return;
           }
           const latestState = get(repoStore);
-          const latestActive =
-            latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
+          const latestActive = latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
           if (!sameRepo(latestActive, probe.gitRoot, pathIdentityOpts)) return;
           clearExplorerBrowseFolder();
           if (probe.relativeToGitRoot) requestTreeReveal(probe.relativeToGitRoot);
@@ -1193,12 +1268,8 @@
 
       if (probe.targetKind === "file") {
         // F1 — Inside current repo or session checkout.
-        const inWorkPath = Boolean(
-          probe.gitRoot && sameRepo(probe.gitRoot, workPath, pathIdentityOpts),
-        );
-        const inHostRepo = Boolean(
-          probe.gitRoot && sameRepo(probe.gitRoot, repoPath, pathIdentityOpts),
-        );
+        const inWorkPath = Boolean(probe.gitRoot && sameRepo(probe.gitRoot, workPath, pathIdentityOpts));
+        const inHostRepo = Boolean(probe.gitRoot && sameRepo(probe.gitRoot, repoPath, pathIdentityOpts));
         if (probe.gitRoot && (inWorkPath || inHostRepo) && probe.relativeToGitRoot) {
           if (
             !jumpToCodeView &&
@@ -1278,13 +1349,7 @@
               warning = null;
               return;
             }
-            openInBrowseFolderCodeView(
-              listing,
-              activeRepoPath,
-              probe.fileName,
-              resolved.line,
-              resolved.column,
-            );
+            openInBrowseFolderCodeView(listing, activeRepoPath, probe.fileName, resolved.line, resolved.column);
             return;
           }
           warning = `Couldn't open ${displayTarget}.`;
@@ -1308,13 +1373,7 @@
           warning = null;
           return;
         }
-        openInBrowseFolderCodeView(
-          listing,
-          activeRepoPath,
-          probe.fileName,
-          resolved.line,
-          resolved.column,
-        );
+        openInBrowseFolderCodeView(listing, activeRepoPath, probe.fileName, resolved.line, resolved.column);
         return;
       }
 
@@ -1379,7 +1438,11 @@
     const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
     if (checkout && activePath !== checkout) {
       let ready = false;
-      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
+      const openedRepo = await repoStore.openRepo(checkout, {
+        onReady: () => {
+          ready = true;
+        },
+      });
       if (!openedRepo || !ready) {
         warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${target.path}.`;
         return;
@@ -1409,7 +1472,11 @@
     const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
     if (checkout && activePath !== checkout) {
       let ready = false;
-      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
+      const openedRepo = await repoStore.openRepo(checkout, {
+        onReady: () => {
+          ready = true;
+        },
+      });
       if (!openedRepo || !ready) {
         warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${target.path}.`;
         return;
@@ -1461,7 +1528,9 @@
        * detected-span path, and only one of the two is a GitPulse decision.
        */
       linkHandler: {
-        activate: (event, text) => { void activateLink(text, event); },
+        activate: (event, text) => {
+          void activateLink(text, event);
+        },
         allowNonHttpProtocols: false,
       },
     });
@@ -1491,22 +1560,40 @@
      */
     linkProvider = created.registerLinkProvider({
       provideLinks(bufferLineNumber, callback) {
-        if (disposed || !term) { callback(undefined); return; }
+        if (disposed || !term) {
+          callback(undefined);
+          return;
+        }
         try {
           // A span GitPulse will refuse to open is not decorated as a link at
           // all. Underlining it and then doing nothing on click is the worse
           // option: the affordance would promise something the policy has
           // already decided against, and a user who clicks twice learns to
           // distrust the underline rather than the output.
-          const found = linksForRow(linkBuffer(created), bufferLineNumber)
-            .filter((link) => resolveLinkInSession(link.text).kind !== "refused");
-          callback(found.length ? found.map((link) => ({
-            range: link.range,
-            text: link.text,
-            activate: (event, text) => { void activateLink(text, event); },
-            hover: () => { hoveredLinkRaw = link.text; hoveredLinkRange = link.range; hoveredLink = linkTitle(link.text); },
-            leave: () => { hoveredLinkRaw = null; hoveredLinkRange = null; hoveredLink = null; },
-          })) : undefined);
+          const found = linksForRow(linkBuffer(created), bufferLineNumber).filter(
+            (link) => resolveLinkInSession(link.text).kind !== "refused",
+          );
+          callback(
+            found.length
+              ? found.map((link) => ({
+                  range: link.range,
+                  text: link.text,
+                  activate: (event, text) => {
+                    void activateLink(text, event);
+                  },
+                  hover: () => {
+                    hoveredLinkRaw = link.text;
+                    hoveredLinkRange = link.range;
+                    hoveredLink = linkTitle(link.text);
+                  },
+                  leave: () => {
+                    hoveredLinkRaw = null;
+                    hoveredLinkRange = null;
+                    hoveredLink = null;
+                  },
+                }))
+              : undefined,
+          );
         } catch {
           // A buffer read that races a reset must not break linkification for
           // the rest of the session; this row simply has no links this time.
@@ -1584,9 +1671,10 @@
                     if (disposed || !term || detail.promptMarker.isDisposed) return null;
                     const cmd = extractBlockCommand(term.buffer.active, {
                       promptLine: detail.promptMarker.line,
-                      outputStartLine: detail.outputStartMarker && !detail.outputStartMarker.isDisposed
-                        ? detail.outputStartMarker.line
-                        : null,
+                      outputStartLine:
+                        detail.outputStartMarker && !detail.outputStartMarker.isDisposed
+                          ? detail.outputStartMarker.line
+                          : null,
                     });
                     const out =
                       detail.outputStartMarker &&
@@ -1609,9 +1697,10 @@
                       onPress: (ev) => {
                         const blk = readDetailBlock();
                         if (!blk) return;
-                        const payload = ev.shiftKey && blk.cmd
-                          ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
-                          : (blk.out || blk.cmd);
+                        const payload =
+                          ev.shiftKey && blk.cmd
+                            ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
+                            : blk.out || blk.cmd;
                         if (!payload) {
                           warning = "Command block produced no copyable output.";
                           return;
@@ -1660,11 +1749,7 @@
                         if (onSendToAgent) {
                           onSendToAgent(`${formatted}\n`);
                         } else {
-                          void copyAndFlash(
-                            formatted,
-                            "Copied failure",
-                            "Couldn't copy failing command & output.",
-                          );
+                          void copyAndFlash(formatted, "Copied failure", "Couldn't copy failing command & output.");
                         }
                       },
                     });
@@ -1693,7 +1778,9 @@
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
     // own tab — which is the whole reason a tab strip beats a session counter.
-    created.onTitleChange((nextTitle) => { titleCoalescer.push(nextTitle); });
+    created.onTitleChange((nextTitle) => {
+      titleCoalescer.push(nextTitle);
+    });
     // xterm forwards nearly every keystroke to the PTY, so a tab chord typed
     // with the terminal focused — which is where it will always be typed —
     // reaches the shell instead of the strip unless it is intercepted here.
@@ -1731,7 +1818,8 @@
    */
   const acks = createAckCoalescer((sessionId, bytes) => {
     void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
+      if (lifecycle?.isCurrent(sessionId))
+        lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
     });
   });
 
@@ -1770,11 +1858,15 @@
    * shows current output rather than up to one slow interval behind.
    */
   $effect(() => {
-    if (onscreen) untrack(() => {
-      revealPin.arm(followedTailAtHide);
-      rafWrites.flushSync();
-    });
-    else untrack(() => { followedTailAtHide = !scrolledBack; });
+    if (onscreen)
+      untrack(() => {
+        revealPin.arm(followedTailAtHide);
+        rafWrites.flushSync();
+      });
+    else
+      untrack(() => {
+        followedTailAtHide = !scrolledBack;
+      });
   });
 
   /**
@@ -1858,7 +1950,10 @@
     viewport: () => (typeof window === "undefined" ? "" : `${window.innerWidth}x${window.innerHeight}`),
   });
   /** A cell size that moved under an unchanged grid still changes what a pane beside this one holds: say so (`onGridChange`). */
-  const cellSizeWatch = createCellSizeWatch(() => term?.dimensions?.css.cell ?? null, () => onGridChange());
+  const cellSizeWatch = createCellSizeWatch(
+    () => term?.dimensions?.css.cell ?? null,
+    () => onGridChange(),
+  );
 
   function onWindowResize() {
     if (!disposed) fits.hold("window-resize", FIT_WINDOW_SETTLE_MS);
@@ -1884,7 +1979,7 @@
     const prompt = takeResumePrompt();
     const args = resume
       ? resumeArgs(resume.sessionId, prompt, kind === "agy" ? "agy" : "claude")
-      : agentPromptArgs(kind, initialPrompt) ?? [];
+      : (agentPromptArgs(kind, initialPrompt) ?? []);
     return kind === "shell" ? {} : { program: kind, args };
   }
   /**
@@ -1969,9 +2064,7 @@
     const conversation = hostedId;
     hostedLive = false;
     if (!conversation) {
-      const fallback = !taskRunId && launcher === "agy"
-        ? unindexedExitOffer("agy", null, end)
-        : null;
+      const fallback = !taskRunId && launcher === "agy" ? unindexedExitOffer("agy", null, end) : null;
       if (fallback && terminalId) {
         resumeOffer = fallback;
         offerTerminal = terminalId;
@@ -1986,7 +2079,12 @@
       if (disposed || hostedId !== conversation || nativeSessionId !== terminalId || hostedLive) return;
       const answer = answers.get(conversation) ?? { state: "unknown" as const, reason: "no answer" };
       if (answer.state === "absent") hostedClaude.forget(conversation);
-      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, launcher === "agy" ? "agy" : "claude", answer);
+      const resolved = resolveTranscriptAnswer(
+        hostedClaude,
+        conversation,
+        launcher === "agy" ? "agy" : "claude",
+        answer,
+      );
       if (resolved.offer) {
         resumeOffer = resolved.offer;
         offerTerminal = terminalId;
@@ -2032,7 +2130,13 @@
 
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId,
+      repoPath,
+      ...(checkout ? { checkout } : {}),
+      label: launcherLabel(launcher),
+      launcher,
+      bus: ptyBus,
+      registry: terminalSessions,
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2060,7 +2164,11 @@
           // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
           if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
             startingAtGrid = true;
-            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+            try {
+              fitNow("spawn");
+            } finally {
+              startingAtGrid = false;
+            }
           }
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
@@ -2082,9 +2190,17 @@
           if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
             const provider = launcher === "agy" ? "agy" : "claude";
             const decided = conversationForStart(hostedClaude, {
-              attach: attachTo, resumeId, args: cfg.args,
+              attach: attachTo,
+              resumeId,
+              args: cfg.args,
               fork,
-              record: { repoPath: workPath, startDir: startDir ?? null, mode: permissionMode, startedAt: Date.now(), provider },
+              record: {
+                repoPath: workPath,
+                startDir: startDir ?? null,
+                mode: permissionMode,
+                startedAt: Date.now(),
+                provider,
+              },
               provider,
             });
             cfg.args = decided.args;
@@ -2092,32 +2208,46 @@
             spawnResume = decided.resume;
           }
           if (attachTo) {
-            return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }));
+            return withOutput((onOutput) =>
+              invoke<TerminalSpawned>("cmd_terminal_attach", { sessionId: attachTo, rows, cols, onOutput }),
+            );
           }
-          if (taskRunId) return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_workbench_launch_terminal", {
-            input: JSON.stringify({ id: taskRunId, expected_revision: 1, rows, cols }),
-            onOutput,
-          }));
-          return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_spawn", {
-            repoPath: workPath, rows, cols,
-            program: cfg.program, args: cfg.args,
-            startDir: startDir ?? null,
-            permissionMode,
-            // Sent only for the mode that needs it. The backend refuses an
-            // acknowledgement attached to any other mode, so a bug that sent
-            // this unconditionally would fail on the next ordinary launch
-            // rather than wait to matter.
-            acknowledged: requiresAcknowledgement(permissionMode) ? acknowledgedBypass : false,
-            resume: spawnResume,
-            sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
-            reopenRowId,
-            purpose: purpose ?? null,
-            onOutput,
-          }));
+          if (taskRunId)
+            return withOutput((onOutput) =>
+              invoke<TerminalSpawned>("cmd_workbench_launch_terminal", {
+                input: JSON.stringify({ id: taskRunId, expected_revision: 1, rows, cols }),
+                onOutput,
+              }),
+            );
+          return withOutput((onOutput) =>
+            invoke<TerminalSpawned>("cmd_terminal_spawn", {
+              repoPath: workPath,
+              rows,
+              cols,
+              program: cfg.program,
+              args: cfg.args,
+              startDir: startDir ?? null,
+              permissionMode,
+              // Sent only for the mode that needs it. The backend refuses an
+              // acknowledgement attached to any other mode, so a bug that sent
+              // this unconditionally would fail on the next ordinary launch
+              // rather than wait to matter.
+              acknowledged: requiresAcknowledgement(permissionMode) ? acknowledgedBypass : false,
+              resume: spawnResume,
+              sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
+              reopenRowId,
+              purpose: purpose ?? null,
+              onOutput,
+            }),
+          );
         },
         write: (sessionId, data, binary) => invoke("cmd_terminal_write", { sessionId, data, binary }),
         resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize", { sessionId, rows, cols }),
-        kill: async (sessionId, origin) => settleKill(sessionId, await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId })),
+        kill: async (sessionId, origin) =>
+          settleKill(
+            sessionId,
+            await invoke<KillOutcome>("cmd_terminal_kill", origin ? { sessionId, origin } : { sessionId }),
+          ),
         detach: (sessionId) => invoke<boolean>("cmd_terminal_detach", { sessionId }),
       },
       // Only a plain shell positively at its prompt may end with its view.
@@ -2132,7 +2262,9 @@
       // while this tab still holds the slot, which it then hands over.
       keep: async (sessionId) => {
         const raw = await invoke<unknown>("cmd_terminal_sessions");
-        const listing = Array.isArray(raw) ? raw.map(parseListing).find((row) => row?.id === sessionId) ?? null : null;
+        const listing = Array.isArray(raw)
+          ? (raw.map(parseListing).find((row) => row?.id === sessionId) ?? null)
+          : null;
         if (!listing) return null;
         const family = await listingFamily(listing, (repo) => repoStore.familyOf(repo));
         return (slot) => keepDetached({ ...listing, detached: true }, slot, { family });
@@ -2161,7 +2293,7 @@
             devServerUrl = null;
           }
           if (exited) osc7501Origin.onStatus(null);
-          error = status === "error" ? message ?? "Terminal failed" : null;
+          error = status === "error" ? (message ?? "Terminal failed") : null;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
@@ -2173,7 +2305,10 @@
           // the notifier.
           // A restart is a new process with a new id. The old id is dead, and
           // left behind it pushes the live one out of the bounded report.
-          if (nativeSessionId && nativeSessionId !== spawned.id) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
+          if (nativeSessionId && nativeSessionId !== spawned.id) {
+            terminalAttendance.forget(nativeSessionId);
+            sessionActivity.forget(nativeSessionId);
+          }
           nativeSessionId = spawned.id;
           // This session can now be told what a child of it would be shown at.
           onGridChange();
@@ -2216,12 +2351,13 @@
           startedIn = spawned.cwd;
           // A session taken over after a reload was already recorded as
           // started, by the page that started it.
-          if (spawned.id !== attachSessionId) harnessStore.recordAction({
-            repoPath,
-            kind: "terminal-session",
-            label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
-            ok: true,
-          });
+          if (spawned.id !== attachSessionId)
+            harnessStore.recordAction({
+              repoPath,
+              kind: "terminal-session",
+              label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
+              ok: true,
+            });
           // Not while the user is typing somewhere else — a rename field, a
           // search box. The shell can wait for focus; their word cannot.
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
@@ -2241,9 +2377,14 @@
           }
           if (!disposed) {
             if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
-              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
-            ) portGate.hint(Date.now());
+              onscreen &&
+              !devServerUrl &&
+              $hostPlatform.browser_sessions &&
+              bytes.length > 0 &&
+              bytes.length <= SERVER_URL_SCAN_MAX_BYTES &&
+              chunkMayHoldUrlScheme(bytes)
+            )
+              portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
             // not a server announcing itself now.
             const readyUrl = replay
@@ -2281,20 +2422,39 @@
           term?.writeln(`\r\n\u001b[2m[session closed — ${why}]\u001b[0m`);
         },
         // The close was acknowledged; its exit event may not come at all.
-        closed() { settleHosted("closed", null); },
+        closed() {
+          settleHosted("closed", null);
+        },
         reset() {
           return new Promise<void>((resolve) => {
-            if (!term || disposed) { resolve(); return; }
+            if (!term || disposed) {
+              resolve();
+              return;
+            }
             syncFrames.flush();
             rafWrites.flushSync();
             term.write("", () => {
-              if (!disposed) { commandDecorations.clear(); commandBlocks.clear(); hasCompletedBlock = false; activeOsc7Path = null; activeCwdSubdir = startDir ?? null; term?.reset(); syncFrames.reset(); warning = null; searchKey = null; }
+              if (!disposed) {
+                commandDecorations.clear();
+                commandBlocks.clear();
+                hasCompletedBlock = false;
+                activeOsc7Path = null;
+                activeCwdSubdir = startDir ?? null;
+                term?.reset();
+                syncFrames.reset();
+                warning = null;
+                searchKey = null;
+              }
               resolve();
             });
           });
         },
-        warning(message) { warning = message; },
-        slow(message) { slowInput = message; },
+        warning(message) {
+          warning = message;
+        },
+        slow(message) {
+          slowInput = message;
+        },
         // CAN aborts any escape, OSC or DCS sequence the gap cut short, and
         // does nothing at all on the ground state. Queued behind what was
         // painted, ahead of what the resumed stream sends.
@@ -2304,9 +2464,15 @@
           rafWrites.flushSync();
           syncFrames.push(CAN, () => {});
         },
-        admitted() { onAdmitted?.(); },
-        refused(message) { return onRefused?.(message) ?? false; },
-        trustRefused(path) { trustNeeded = path ?? repoPath; },
+        admitted() {
+          onAdmitted?.();
+        },
+        refused(message) {
+          return onRefused?.(message) ?? false;
+        },
+        trustRefused(path) {
+          trustNeeded = path ?? repoPath;
+        },
       },
     });
   }
@@ -2338,7 +2504,9 @@
     }
   }
 
-  async function spawnPty() { await lifecycle?.start(); }
+  async function spawnPty() {
+    await lifecycle?.start();
+  }
 
   /** Agreed to for this tab. The stored preference is untouched. */
   async function acknowledgeBypass() {
@@ -2375,7 +2543,9 @@
     await handBackFocus();
   }
 
-  export function restart() { void lifecycle?.restart(); }
+  export function restart() {
+    void lifecycle?.restart();
+  }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {
@@ -2393,7 +2563,9 @@
    * the unmount that follows has nothing left to keep. Rejects when the
    * process could not be stopped; the tab then stays, with its retry.
    */
-  export async function close(origin?: import("../terminal/killOrigin").KillOrigin): Promise<void> { await lifecycle?.close(origin); }
+  export async function close(origin?: import("../terminal/killOrigin").KillOrigin): Promise<void> {
+    await lifecycle?.close(origin);
+  }
 
   /**
    * The attempt this tab belongs to: its own, or the one a resumed
@@ -2621,8 +2793,11 @@
   }
 
   export async function exportOutput() {
-    try { await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: retainedOutput() }); }
-    catch (err) { if (!disposed) warning = describeError(err, "terminal"); }
+    try {
+      await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: retainedOutput() });
+    } catch (err) {
+      if (!disposed) warning = describeError(err, "terminal");
+    }
   }
 
   /**
@@ -2684,7 +2859,8 @@
       },
       submit: () => {
         if (disposed || exited) return "That session has ended.";
-        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
+        if (term !== target.term || lifecycle !== target.lifecycle)
+          return "The session restarted before the prompt was submitted.";
         if (term) {
           term.input("\r", true);
           return null;
@@ -2731,11 +2907,19 @@
     if (repinning) return;
     repinning = true;
     const step = () => {
-      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) {
+        repinning = false;
+        return;
+      }
       const glide = t.options.smoothScrollDuration;
       if (glide) t.options.smoothScrollDuration = 0;
       // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
-      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
+      try {
+        t.scrollLines(-1);
+        t.scrollToBottom();
+      } finally {
+        if (glide) t.options.smoothScrollDuration = glide;
+      }
       requestAnimationFrame(step);
     };
     requestAnimationFrame(step);
@@ -2753,7 +2937,11 @@
     if (gpu && opened && hasRenderedBox(container)) {
       const enabled = get(interfaceStore).terminalGpu;
       revealingGpu = true;
-      try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
+      try {
+        gpu.sync(enabled, enabled);
+      } finally {
+        revealingGpu = false;
+      }
     }
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
@@ -2813,10 +3001,13 @@
     const resumePin = revealPin.suspend();
     const viewportBefore = term?.buffer.active.viewportY;
     const options = {
-      caseSensitive, incremental,
+      caseSensitive,
+      incremental,
       decorations: {
-        matchBorder: "#b79538", matchOverviewRuler: "#b79538",
-        activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
+        matchBorder: "#b79538",
+        matchOverviewRuler: "#b79538",
+        activeMatchBorder: "#809eff",
+        activeMatchColorOverviewRuler: "#809eff",
       },
     };
     let found = false;
@@ -2831,8 +3022,10 @@
     // match outside the rows shown before the find is a scroll that is coming.
     const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
     const rowsShown = term?.rows ?? 0;
-    const offscreen = matchRow !== undefined && viewportBefore !== undefined
-      && (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
+    const offscreen =
+      matchRow !== undefined &&
+      viewportBefore !== undefined &&
+      (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
     if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
     else resumePin();
   }
@@ -2873,7 +3066,12 @@
     const sessionId = nativeSessionId;
     return readSessionContext(
       { sessionId, current: Boolean(sessionId && lifecycle?.isCurrent(sessionId)), spawning, exited },
-      (id) => terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId: id }), CONTEXT_READ_MS, "Reading terminal context"),
+      (id) =>
+        terminalDeadline(
+          invoke<unknown>("cmd_terminal_context", { sessionId: id }),
+          CONTEXT_READ_MS,
+          "Reading terminal context",
+        ),
     );
   }
 
@@ -2887,11 +3085,7 @@
 
   export function handleViewChord(event: KeyboardEvent): boolean {
     if (!active || event.defaultPrevented) return false;
-    const jump = commandJumpChord(
-      event,
-      $hostPlatform.os,
-      term?.buffer.active.type === "alternate",
-    );
+    const jump = commandJumpChord(event, $hostPlatform.os, term?.buffer.active.type === "alternate");
     if (jump && term) {
       const targetLine = commandBlocks.jumpTarget(term.buffer.active.viewportY, jump);
       if (targetLine !== null) {
@@ -2938,7 +3132,16 @@
   /** What the reader does to move or use the view: after one of these a scroll is theirs (`revealPin.ts`). */
   const READER_GESTURES = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
 
-  const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
+  const ERASE_CAPTURE_EVENTS = [
+    "keydown",
+    "keyup",
+    "keypress",
+    "beforeinput",
+    "input",
+    "compositionstart",
+    "compositionupdate",
+    "compositionend",
+  ] as const;
 
   function eraseInputFromDom(event: Event): TerminalInputEvent {
     const source = event as KeyboardEvent & InputEvent;
@@ -2974,7 +3177,10 @@
     /** Pending arm expiries, cleared with the view so none outlives it. */
     const armTimers = new Set<ReturnType<typeof setTimeout>>();
     const expireLater = (gen: number, ms: number) => {
-      const timer = setTimeout(() => { armTimers.delete(timer); eraseGuard.expire(gen); }, ms);
+      const timer = setTimeout(() => {
+        armTimers.delete(timer);
+        eraseGuard.expire(gen);
+      }, ms);
       armTimers.add(timer);
     };
     // After xterm's own keydown (a capture listener on the same textarea,
@@ -3019,9 +3225,8 @@
       selectToCopy.onPointerUp();
     };
     const onViewportContextMenu = (event: MouseEvent) => {
-      const mouseTrackingMode = (
-        term as unknown as { modes?: { mouseTrackingMode?: string } } | null
-      )?.modes?.mouseTrackingMode;
+      const mouseTrackingMode = (term as unknown as { modes?: { mouseTrackingMode?: string } } | null)?.modes
+        ?.mouseTrackingMode;
       if (mouseTrackingMode && mouseTrackingMode !== "none" && !event.shiftKey && !event.altKey) {
         return;
       }
@@ -3039,13 +3244,9 @@
       // Resolve by pointer proximity first (hovered link -> cell token -> selection)
       // so right-clicking an SVG token never loses to an unrelated HTML selection.
       const hoveredHtml = resolveTerminalHtmlCandidate(hoveredAtPointer, workPath, activeCwdSubdir);
-      const hoveredSvg = hoveredHtml
-        ? null
-        : resolveTerminalSvgCandidate(hoveredAtPointer, workPath, activeCwdSubdir);
+      const hoveredSvg = hoveredHtml ? null : resolveTerminalSvgCandidate(hoveredAtPointer, workPath, activeCwdSubdir);
       const tokenHtml =
-        hoveredHtml || hoveredSvg
-          ? null
-          : resolveTerminalHtmlCandidate(pointerToken, workPath, activeCwdSubdir);
+        hoveredHtml || hoveredSvg ? null : resolveTerminalHtmlCandidate(pointerToken, workPath, activeCwdSubdir);
       const tokenSvg =
         hoveredHtml || hoveredSvg || tokenHtml
           ? null
@@ -3064,7 +3265,10 @@
     };
     const pastePlainText = (raw: string, current: XTerm) => {
       const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
+      if (!plan.question) {
+        current.paste(plan.text);
+        return;
+      }
       void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
         if (disposed || term !== current) return;
         if (confirmed) current.paste(plan.text);
@@ -3097,7 +3301,13 @@
      * first. Ahead of xterm's own listeners, which never strip the markers.
      */
     const onPasteCapture = (event: Event) => {
-      if (!(event instanceof ClipboardEvent) || !host || !(event.target instanceof Node) || !host.contains(event.target)) return;
+      if (
+        !(event instanceof ClipboardEvent) ||
+        !host ||
+        !(event.target instanceof Node) ||
+        !host.contains(event.target)
+      )
+        return;
       const current = term;
       if (!current) return;
       const imageFile = extractClipboardImageFile(event.clipboardData);
@@ -3156,10 +3366,11 @@
         // would send it as a single DEL. Shift+Enter sends ESC CR for
         // multi-line prompts in coding agent TUIs and normal-screen shells.
         const alternateScreen = term?.buffer.active.type === "alternate";
-        const edit = event.type === "keydown"
-          ? (macLineEditing(event, $hostPlatform.os, alternateScreen) ??
-             agentPromptKeymap(event, launcher, alternateScreen))
-          : null;
+        const edit =
+          event.type === "keydown"
+            ? (macLineEditing(event, $hostPlatform.os, alternateScreen) ??
+              agentPromptKeymap(event, launcher, alternateScreen))
+            : null;
         if (edit !== null) {
           target.value = "";
           event.preventDefault();
@@ -3200,7 +3411,8 @@
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
-      for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
+      for (const type of READER_GESTURES)
+        host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
       // The native window's live-resize is a drag of its own: the PTY hears the
@@ -3212,7 +3424,11 @@
       // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
       if (t) host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
       if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
-      if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
+      if (t)
+        scrollFeel = createScrollFeel(t, {
+          enabled: () => get(interfaceStore).terminalSmoothWheel,
+          onSample: wheelDiagnostic(),
+        });
       if (t) {
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
@@ -3223,9 +3439,15 @@
             // same task (E4: proposeDimensions answers at once), so the grid is
             // fitted to the renderer it will keep, or held through a transient one.
             // `reveal` fits itself, after this decision, so it sends one resize.
-            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit")
+              fitNow("swap");
             else cellSizeWatch();
-            terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
+            terminalResizeLog.renderer({
+              sessionId: nativeSessionId || tabId,
+              from: previous,
+              to: state,
+              reason: state === "reset" ? "context-loss" : "sync",
+            });
           },
           onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
         });
@@ -3257,8 +3479,7 @@
         const wake = parsePeerWake(event.payload);
         if (!wake) return;
         const currentProvider =
-          (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
-          hostedId;
+          (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ?? hostedId;
         if (
           !peerWakeMatchesTab(wake, {
             sessionId: nativeSessionId || null,
@@ -3317,8 +3538,14 @@
       armTimers.clear();
       unlistenPeerInbox?.();
       unlistenPeerInbox = null;
-      if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
-      if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
+      if (peerWakeTimer) {
+        clearTimeout(peerWakeTimer);
+        peerWakeTimer = null;
+      }
+      if (peerFallbackTimer) {
+        clearTimeout(peerFallbackTimer);
+        peerFallbackTimer = null;
+      }
       disposed = true;
       selectToCopy.reset();
       copyFlash.dispose();
@@ -3334,7 +3561,10 @@
       // Before `lifecycle` goes: nothing owed waits for a frame this view
       // will not see, and a failure is still reported against the session.
       acks.flush();
-      if (nativeSessionId) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
+      if (nativeSessionId) {
+        terminalAttendance.forget(nativeSessionId);
+        sessionActivity.forget(nativeSessionId);
+      }
       stopAgentMeta?.();
       stopAgentMeta = null;
       lifecycle?.dispose();
@@ -3538,7 +3768,14 @@
 
   /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
   $effect(() => {
-    if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
+    if (
+      !devServerUrl ||
+      devServerUrl === dismissedDevServerUrl ||
+      !onscreen ||
+      !nativeSessionId ||
+      !$hostPlatform.browser_sessions
+    )
+      return;
     return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
   });
 
@@ -3577,7 +3814,10 @@
       // A restart or resume cleared the screen on purpose; the old tail is not
       // this session's output.
       const visual = scrollbackSnapshots.take(id);
-      if (!exited) { forgetEndedTail(id); return; }
+      if (!exited) {
+        forgetEndedTail(id);
+        return;
+      }
       if (retainedOutput().trim()) return;
       if (visual) {
         current.write(visual);
@@ -3615,7 +3855,12 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
-    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); cellSizeWatch(); }, "dpr"));
+    const stop = watchDevicePixelRatio(() =>
+      fits.settle(() => {
+        if (hasRenderedBox(container)) term?.clearTextureAtlas();
+        cellSizeWatch();
+      }, "dpr"),
+    );
     return () => {
       stop();
       fits.cancel();
@@ -3744,7 +3989,10 @@
 
   function dismissPeerInbox() {
     peerInboxPending = false;
-    if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
+    if (peerFallbackTimer) {
+      clearTimeout(peerFallbackTimer);
+      peerFallbackTimer = null;
+    }
   }
 
   async function deliverPeerInbox(fromAutoWake: boolean): Promise<void> {
@@ -3822,7 +4070,10 @@
     if (peerInboxArrivedAt > 0 && submittedAt >= peerInboxArrivedAt) {
       untrack(() => {
         peerInboxPending = false;
-        if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
+        if (peerFallbackTimer) {
+          clearTimeout(peerFallbackTimer);
+          peerFallbackTimer = null;
+        }
       });
     }
   });
@@ -3832,7 +4083,10 @@
    * spawned unattended via `waylode_kickoff_agent`.
    */
   $effect(() => {
-    if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
+    if (peerWakeTimer) {
+      clearTimeout(peerWakeTimer);
+      peerWakeTimer = null;
+    }
     if (
       !launcher ||
       !peerInboxPending ||
@@ -3858,9 +4112,7 @@
       if (disposed || !peerInboxPending || !peerAutoWake || peerInboxGeneration !== gen) return;
       void (async () => {
         try {
-          const context = parseTerminalContext(
-            await invoke<unknown>("cmd_terminal_context", { sessionId }),
-          );
+          const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
           if (disposed) return;
           const fresh = get(sessionActivity).get(sessionId);
           if (
@@ -3881,7 +4133,10 @@
       })();
     }, delay);
     return () => {
-      if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
+      if (peerWakeTimer) {
+        clearTimeout(peerWakeTimer);
+        peerWakeTimer = null;
+      }
     };
   });
 
@@ -3928,13 +4183,31 @@
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
              minimum width, so a narrow pane never clips it. -->
-        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+        <div
+          role="status"
+          data-terminal-warning
+          class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
+        >
           <span class="flex-1 min-w-0 line-clamp-3 [overflow-wrap:anywhere]" title={warning}>{warning}</span>
-          <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
+          <button
+            type="button"
+            aria-label="Dismiss terminal message"
+            class="gp-icon-btn"
+            onclick={() => (warning = null)}
+          >
+            <X size={12} />
+          </button>
         </div>
       {/if}
       {#if slowInput}
-        <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+        <div
+          role="status"
+          data-terminal-slow-input
+          class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]"
+          title={slowInput}
+        >
+          {slowInput}
+        </div>
       {/if}
       {#if osc52Asking}
         <!-- A clipboard request floats with the other notes: as a row it would take grid height and resize the PTY. -->
@@ -3944,27 +4217,100 @@
           data-testid="terminal-osc52-ask"
           class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
         >
-          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
-          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
-          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
+          <span class="min-w-0 [overflow-wrap:anywhere]">
+            A program in this tab that is not a local agent wants to copy text to your clipboard.
+          </span>
+          <button
+            type="button"
+            class="gp-btn py-0.5! px-2! text-xs!"
+            data-testid="terminal-osc52-allow"
+            onclick={() => osc52Gate.answer("allow")}
+          >
+            Allow for this tab
+          </button>
+          <button
+            type="button"
+            class="gp-btn py-0.5! px-2! text-xs!"
+            data-testid="terminal-osc52-deny"
+            onclick={() => osc52Gate.answer("deny")}
+          >
+            Block for this tab
+          </button>
         </div>
       {/if}
       {#if findOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
-        <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
+        <div
+          class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md"
+          role="search"
+          aria-label="Find in terminal"
+          onkeydown={handleFindKey}
+        >
           <Search size={13} class="text-textMuted shrink-0" />
-          <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
-          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
-          <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
+          <input
+            bind:this={findInput}
+            bind:value={query}
+            maxlength={SEARCH_QUERY_LIMIT}
+            aria-label="Find in terminal output"
+            placeholder="Find in terminal…"
+            class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none"
+          />
+          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">
+            {query ? terminalSearchSummary(resultIndex, resultCount) : ""}
+          </span>
+          <button
+            type="button"
+            class="gp-icon-btn text-meta!"
+            class:text-accent={caseSensitive}
+            aria-label="Match case"
+            aria-pressed={caseSensitive}
+            title="Match case"
+            onclick={() => (caseSensitive = !caseSensitive)}
+          >
+            Aa
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Previous match"
+            title="Previous match (Shift+Enter)"
+            disabled={!query}
+            onclick={() => runFind(true)}
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Next match"
+            title="Next match (Enter)"
+            disabled={!query}
+            onclick={() => runFind()}
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Close find"
+            title="Close find (Esc)"
+            onclick={closeFind}
+          >
+            <X size={13} />
+          </button>
         </div>
       {/if}
     </div>
     {#if scrolledBack}
-      <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
+      <button
+        type="button"
+        class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg"
+        data-size="sm"
+        onclick={scrollToLatest}
+      >
+        <ArrowDownToLine size={12} /> Latest output
+      </button>
     {/if}
     {#if peerInboxPending && launcher && !exited}
       <div
@@ -3974,7 +4320,9 @@
         class="gp-card absolute top-3 right-5 flex items-center gap-1.5 bg-surface/95 px-2.5 py-1.5 text-xs text-textPrimary shadow-lg"
       >
         <span class="truncate max-w-56">
-          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}{peerInboxGeneration > 1 ? ` · ${peerInboxGeneration} unread` : ""}
+          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}{peerInboxGeneration > 1
+            ? ` · ${peerInboxGeneration} unread`
+            : ""}
         </span>
         <button
           type="button"
@@ -3992,12 +4340,7 @@
         >
           {peerAutoWake ? "Auto-wake: On" : "Auto-wake: Off"}
         </button>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          aria-label="Dismiss peer message notice"
-          onclick={dismissPeerInbox}
-        >
+        <button type="button" class="gp-icon-btn" aria-label="Dismiss peer message notice" onclick={dismissPeerInbox}>
           <X size={12} />
         </button>
       </div>
@@ -4020,10 +4363,10 @@
         </span>
         <p id="gp-bypass-body-{tabId}" class="text-textMuted text-meta leading-snug max-w-sm">
           Your saved default for {launcherLabel(launcher)} is
-          <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will
-          run without permission prompts and without a sandbox, in
-          <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time
-          rather than remembering the answer.
+          <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will run without
+          permission prompts and without a sandbox, in
+          <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time rather than
+          remembering the answer.
         </p>
         <div class="flex items-center gap-2 mt-1">
           <button
@@ -4078,16 +4421,28 @@
         <span aria-hidden="true" class="text-textMuted text-meta">{startingLabel}</span>
       {:else if error}
         <AlertCircle size={13} class="text-danger shrink-0" />
-        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{trustNeeded
-          ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
-          : error}</span>
+        <span
+          role="alert"
+          class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta"
+        >
+          {trustNeeded
+            ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
+            : error}
+        </span>
         {#if trustNeeded}
-          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-trust-repository" onclick={() => void trustAndRestart()}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="terminal-trust-repository"
+            onclick={() => void trustAndRestart()}
+          >
             Trust this repository
           </button>
         {:else}
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
-            <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
+            <RotateCw size={12} />
+            {taskRunId ? "Reconnect run" : "Try again"}
           </button>
         {/if}
       {:else if exited}
@@ -4095,7 +4450,13 @@
         {#if linkedRunId}
           <!-- The task details are where a new run starts, so the way
                there is here rather than only named in a tooltip. -->
-          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-open-task" onclick={() => void openOwnTask()}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="terminal-open-task"
+            onclick={() => void openOwnTask()}
+          >
             Open task
           </button>
         {/if}
@@ -4103,11 +4464,29 @@
           <span class="text-textMuted text-meta" data-testid="terminal-resume-unavailable">{transcriptNote}</span>
         {/if}
         {#if resumeOffer}
-          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="terminal-resume-claude"
+            onclick={() => void resumeEnded()}
+            title={launcher === "agy"
+              ? resumeOffer === AGY_CONTINUE_SENTINEL
+                ? "Resume Antigravity's latest conversation in this workspace with --continue"
+                : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode"
+              : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}
+          >
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={restart}
+          disabled={!!taskRunId}
+          title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}
+        >
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}
@@ -4116,13 +4495,31 @@
         <span class="text-micro text-textMuted truncate" title={hoveredLink}>{hoveredLink}</span>
       {:else}
         {@const liveSubdir = activeCwdSubdir ?? startDir ?? ""}
-        <span class="w-1.5 h-1.5 rounded-full {lastExitCode !== null && lastExitCode !== 0 ? 'bg-danger' : 'bg-ok'} shrink-0" aria-hidden="true"></span>
-        <span class="text-micro text-textMuted font-mono truncate" title={`${shellPath} · Working directory ${liveSubdir ? `${workPath}/${liveSubdir}` : (startedIn || workPath)}`}>{shellPath.split(/[\\/]/).pop()} · {workPath.split(/[\\/]/).pop()}{liveSubdir ? `/${liveSubdir}` : ""}</span>
+        <span
+          class="w-1.5 h-1.5 rounded-full {lastExitCode !== null && lastExitCode !== 0
+            ? 'bg-danger'
+            : 'bg-ok'} shrink-0"
+          aria-hidden="true"
+        ></span>
+        <span
+          class="text-micro text-textMuted font-mono truncate"
+          title={`${shellPath} · Working directory ${liveSubdir ? `${workPath}/${liveSubdir}` : startedIn || workPath}`}
+        >
+          {shellPath.split(/[\\/]/).pop()} · {workPath.split(/[\\/]/).pop()}{liveSubdir ? `/${liveSubdir}` : ""}
+        </span>
         {#if lastExitCode !== null && lastExitCode !== 0}
-          <span class="text-micro font-mono text-danger shrink-0" title="Last command exit status">exit {lastExitCode}</span>
+          <span class="text-micro font-mono text-danger shrink-0" title="Last command exit status">
+            exit {lastExitCode}
+          </span>
         {/if}
         {#if devServerUrl && devServerUrl !== dismissedDevServerUrl && $hostPlatform.browser_sessions}
-          {@const previewPort = (() => { try { return new URL(devServerUrl).port; } catch { return ""; } })()}
+          {@const previewPort = (() => {
+            try {
+              return new URL(devServerUrl).port;
+            } catch {
+              return "";
+            }
+          })()}
           <span class="inline-flex items-center gap-0.5 shrink-0">
             <button
               type="button"
@@ -4139,7 +4536,9 @@
               class="gp-icon-btn p-0.5!"
               aria-label="Dismiss preview suggestion"
               title="Dismiss preview suggestion"
-              onclick={() => { dismissedDevServerUrl = devServerUrl; }}
+              onclick={() => {
+                dismissedDevServerUrl = devServerUrl;
+              }}
             >
               <X size={10} />
             </button>
@@ -4159,7 +4558,10 @@
         {/if}
       {/if}
       {#if copiedLabel}
-        <span data-testid="terminal-copied-flash" class="inline-flex items-center gap-1 text-micro text-ok shrink-0 whitespace-nowrap">
+        <span
+          data-testid="terminal-copied-flash"
+          class="inline-flex items-center gap-1 text-micro text-ok shrink-0 whitespace-nowrap"
+        >
           <Check size={11} aria-hidden="true" />
           <span>{copiedLabel}</span>
         </span>
@@ -4173,13 +4575,46 @@
           title={renderer === "reset"
             ? "The graphics context was lost, for example by a GPU reset or waking from sleep. This terminal draws without the GPU and will try again."
             : "This terminal draws without the GPU: its graphics context was lost repeatedly or couldn't be created. Reopening the tab tries again."}
-        >{renderer === "reset" ? "Drawing without GPU after a graphics reset" : "Drawing without GPU"}</span>
+        >
+          {renderer === "reset" ? "Drawing without GPU after a graphics reset" : "Drawing without GPU"}
+        </span>
       {/if}
-      <div class="{renderer === 'reset' || renderer === 'lost' ? '' : 'ml-auto '}flex items-center gap-1 shrink-0" role="group" aria-label="Terminal text size">
-
-        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Decrease terminal text size" title="Smaller text ({platformChord('⌘−', 'Ctrl+Shift+−', $hostPlatform.os)})" disabled={fontSize <= TERMINAL_FONT_MIN} onclick={() => setFontSize(fontSize - 1)}><Minus size={12} /></button>
-        <button type="button" class="text-micro text-textMuted tabular-nums px-1" aria-label="Reset terminal text size" title="Reset text size ({platformChord('⌘0', 'Ctrl+Shift+0', $hostPlatform.os)})" onclick={() => setFontSize(TERMINAL_FONT_DEFAULT)}>{fontSize}px</button>
-        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Increase terminal text size" title="Larger text ({platformChord('⌘+', 'Ctrl+Shift++', $hostPlatform.os)})" disabled={fontSize >= TERMINAL_FONT_MAX} onclick={() => setFontSize(fontSize + 1)}><Plus size={12} /></button>
+      <div
+        class="{renderer === 'reset' || renderer === 'lost' ? '' : 'ml-auto '}flex items-center gap-1 shrink-0"
+        role="group"
+        aria-label="Terminal text size"
+      >
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Decrease terminal text size"
+          title="Smaller text ({platformChord('⌘−', 'Ctrl+Shift+−', $hostPlatform.os)})"
+          disabled={fontSize <= TERMINAL_FONT_MIN}
+          onclick={() => setFontSize(fontSize - 1)}
+        >
+          <Minus size={12} />
+        </button>
+        <button
+          type="button"
+          class="text-micro text-textMuted tabular-nums px-1"
+          aria-label="Reset terminal text size"
+          title="Reset text size ({platformChord('⌘0', 'Ctrl+Shift+0', $hostPlatform.os)})"
+          onclick={() => setFontSize(TERMINAL_FONT_DEFAULT)}
+        >
+          {fontSize}px
+        </button>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Increase terminal text size"
+          title="Larger text ({platformChord('⌘+', 'Ctrl+Shift++', $hostPlatform.os)})"
+          disabled={fontSize >= TERMINAL_FONT_MAX}
+          onclick={() => setFontSize(fontSize + 1)}
+        >
+          <Plus size={12} />
+        </button>
       </div>
     </div>
   {/if}
@@ -4210,7 +4645,12 @@
         data-testid="terminal-ctx-html-preview"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "preview"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextHtml(target, "preview");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4223,7 +4663,12 @@
         data-testid="terminal-ctx-html-split"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "split"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextHtml(target, "split");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4236,7 +4681,12 @@
         data-testid="terminal-ctx-html-code"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "code"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextHtml(target, "code");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />
@@ -4255,7 +4705,12 @@
         data-testid="terminal-ctx-svg-preview"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "preview"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextSvg(target, "preview");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4268,7 +4723,12 @@
         data-testid="terminal-ctx-svg-split"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "split"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextSvg(target, "split");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4281,7 +4741,12 @@
         data-testid="terminal-ctx-svg-code"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "code"); }, { focusTerminal: false });
+          closeContextMenu(
+            () => {
+              void openContextSvg(target, "code");
+            },
+            { focusTerminal: false },
+          );
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />
@@ -4295,7 +4760,10 @@
       class="gp-menu-item"
       data-testid="terminal-ctx-copy"
       disabled={!hasActiveSelection}
-      onclick={() => closeContextMenu(() => { void copySelection(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          void copySelection();
+        })}
     >
       <Copy size={12} class="shrink-0" />
       <span>Copy</span>
@@ -4306,7 +4774,10 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="terminal-ctx-copy-markdown"
-      onclick={() => closeContextMenu(() => { void copyAsMarkdown(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          void copyAsMarkdown();
+        })}
     >
       <FileText size={12} class="shrink-0" />
       <span>Copy as Markdown</span>
@@ -4329,7 +4800,10 @@
       class="gp-menu-item"
       data-testid="terminal-ctx-copy-last-output"
       disabled={!hasCompletedBlock}
-      onclick={() => closeContextMenu(() => { void copyLastCommandOutput(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          void copyLastCommandOutput();
+        })}
     >
       <Copy size={12} class="shrink-0" />
       <span>Copy Last Command Output</span>
@@ -4341,7 +4815,10 @@
       class="gp-menu-item"
       data-testid="terminal-ctx-copy-last-command"
       disabled={!hasCompletedBlock}
-      onclick={() => closeContextMenu(() => { void copyLastCommand(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          void copyLastCommand();
+        })}
     >
       <Terminal size={12} class="shrink-0" />
       <span>Copy Last Command</span>
@@ -4352,7 +4829,10 @@
       class="gp-menu-item"
       data-testid="terminal-ctx-select-last-output"
       disabled={!hasCompletedBlock}
-      onclick={() => closeContextMenu(() => { selectLastCommandOutput(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          selectLastCommandOutput();
+        })}
     >
       <Check size={12} class="shrink-0" />
       <span>Select Last Command Output</span>
@@ -4362,7 +4842,10 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="terminal-ctx-copy-all"
-      onclick={() => closeContextMenu(() => { void copyOutput(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          void copyOutput();
+        })}
     >
       <Copy size={12} class="shrink-0" />
       <span>Copy All Retained Output</span>
@@ -4372,7 +4855,11 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="terminal-ctx-select-all"
-      onclick={() => closeContextMenu(() => { term?.selectAll(); hasActiveSelection = Boolean(term?.hasSelection()); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          term?.selectAll();
+          hasActiveSelection = Boolean(term?.hasSelection());
+        })}
     >
       <Check size={12} class="shrink-0" />
       <span>Select All</span>
@@ -4386,7 +4873,10 @@
           class="gp-menu-item"
           data-testid="terminal-ctx-send-to-agent"
           disabled={!hasActiveSelection && !hasCompletedBlock}
-          onclick={() => closeContextMenu(() => { sendSelectionOrLastOutputToAgent(); })}
+          onclick={() =>
+            closeContextMenu(() => {
+              sendSelectionOrLastOutputToAgent();
+            })}
         >
           <Send size={12} class="shrink-0" />
           <span>Send Selection / Output to Agent</span>
@@ -4399,7 +4889,10 @@
           class="gp-menu-item"
           data-testid="terminal-ctx-run-new-shell"
           disabled={!hasActiveSelection && !hasCompletedBlock}
-          onclick={() => closeContextMenu(() => { runSelectionOrLastCommandInNewShell(); })}
+          onclick={() =>
+            closeContextMenu(() => {
+              runSelectionOrLastCommandInNewShell();
+            })}
         >
           <Terminal size={12} class="shrink-0" />
           <span>Run in New Split Shell</span>
@@ -4412,7 +4905,10 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="terminal-ctx-find"
-      onclick={() => { contextMenu = null; void openFind(); }}
+      onclick={() => {
+        contextMenu = null;
+        void openFind();
+      }}
     >
       <Search size={12} class="shrink-0" />
       <span>Find…</span>
@@ -4423,7 +4919,10 @@
       role="menuitem"
       class="gp-menu-item"
       data-testid="terminal-ctx-clear"
-      onclick={() => closeContextMenu(() => { clearScrollback(); })}
+      onclick={() =>
+        closeContextMenu(() => {
+          clearScrollback();
+        })}
     >
       <X size={12} class="shrink-0" />
       <span>Clear Scrollback</span>

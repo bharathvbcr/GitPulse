@@ -27,7 +27,11 @@ const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.ur
 describe("background work shares one foreground rule", () => {
   it.each(GATES)("%s pauses through the foreground helper", (path) => {
     const source = read(path);
-    expect(source.includes("readBackgroundDocument") || source.includes("isBackgroundDocument") || source.includes("liveOnScreen")).toBe(true);
+    expect(
+      source.includes("readBackgroundDocument") ||
+        source.includes("isBackgroundDocument") ||
+        source.includes("liveOnScreen"),
+    ).toBe(true);
     expect(source).not.toMatch(/document\.hidden/);
     expect(source).not.toMatch(/visibilityState\s*===/);
     expect(source).not.toMatch(/visibilityState\s*!==/);
@@ -67,19 +71,25 @@ describe("background work shares one foreground rule", () => {
     // The board refreshes through the shared live loader, which asks `canRun`
     // both when a refresh is scheduled and when it fires (liveLoader.test.ts).
     const board = read("components/TaskBoard.svelte");
-    const loader = board.slice(board.indexOf("const background = createLiveLoader("), board.indexOf("function scheduleRefresh()"));
+    const loader = board.slice(
+      board.indexOf("const background = createLiveLoader("),
+      board.indexOf("function scheduleRefresh()"),
+    );
     expect(loader).toMatch(/canRun: \(\) => [^\n]*liveOnScreen\(\)/);
     expect(loader).not.toContain("readBackgroundDocument");
-    expect(board).toMatch(/function scheduleRefresh\(\) \{ background\.schedule\(\); \}/);
+    expect(board).toMatch(/function scheduleRefresh\(\) \{\s*background\.schedule\(\);\s*\}/);
     expect(board).toContain("bindForegroundChanges");
     expect(board).not.toContain('window.addEventListener("focus", scheduleRefresh)');
 
     // Issue import marks issues already on the board; the task list it reads
     // moved with the import actions from Policy into Remote's Open issues.
     const ops = read("components/IssueTaskActions.svelte");
-    const tasks = ops.slice(ops.indexOf("const repoTaskLoader = createLiveLoader("), ops.indexOf("async function loadRepoTasks"));
+    const tasks = ops.slice(
+      ops.indexOf("const repoTaskLoader = createLiveLoader("),
+      ops.indexOf("async function loadRepoTasks"),
+    );
     expect(tasks).toMatch(/canRun: \(\) => liveOnScreen\(\)/);
-    expect(tasks).toMatch(/function scheduleRefreshRepoTasks\(\) \{ repoTaskLoader\.schedule\(\); \}/);
+    expect(tasks).toMatch(/function scheduleRefreshRepoTasks\(\) \{\s*repoTaskLoader\.schedule\(\);\s*\}/);
     expect(ops).toContain("bindForegroundChanges");
     expect(ops).toContain("changed: scheduleRefreshRepoTasks");
   });

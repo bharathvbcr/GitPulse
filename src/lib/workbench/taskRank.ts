@@ -26,7 +26,13 @@ export type MatchField = "title" | "label" | "kind" | "owner" | "severity" | "re
 
 /** How strongly a field's words weigh against each other. */
 const FIELD_WEIGHT: Readonly<Record<MatchField, number>> = {
-  title: 3, label: 2, kind: 1.5, owner: 1.5, severity: 1, repo: 1, description: 1.2,
+  title: 3,
+  label: 2,
+  kind: 1.5,
+  owner: 1.5,
+  severity: 1,
+  repo: 1,
+  description: 1.2,
 };
 
 /** How close a word came, from the same word down to a typo. */
@@ -50,7 +56,12 @@ export interface RankOptions {
 }
 
 /** Why a card matched one word: shown as the card's match hint. */
-export interface WordMatch { word: string; field: MatchField; level: MatchLevel; via: string }
+export interface WordMatch {
+  word: string;
+  field: MatchField;
+  level: MatchLevel;
+  via: string;
+}
 
 export interface RankedCard {
   card: TaskCard;
@@ -65,8 +76,17 @@ export interface SearchOutcome {
   relaxed: boolean;
 }
 
-interface FieldWords { field: MatchField; words: string[]; stems: string[] }
-interface CardDoc { fields: FieldWords[]; title: string; labels: string[]; repos: string }
+interface FieldWords {
+  field: MatchField;
+  words: string[];
+  stems: string[];
+}
+interface CardDoc {
+  fields: FieldWords[];
+  title: string;
+  labels: string[];
+  repos: string;
+}
 
 /**
  * Normalized card text, built once per card object: a changed task arrives as
@@ -110,29 +130,44 @@ function compareWord(query: string, queryStem: string, field: FieldWords): { lev
   const synonyms = synonymsOf(queryStem);
   const budget = typoBudget(query.length);
   for (let i = 0; i < field.words.length; i++) {
-    const word = field.words[i], wordStem = field.stems[i];
+    const word = field.words[i],
+      wordStem = field.stems[i];
     if (word === query) return { level: "exact", via: word };
     if (query.length >= 2 && word.startsWith(query)) better("prefix", word);
     else if (wordStem === queryStem) better("stem", word);
     else if (synonyms.has(wordStem)) better("synonym", word);
     else if (query.length >= 3 && word.includes(query)) better("substring", word);
-    else if (budget > 0 && word.length >= 4 && (editDistance(word, query, budget) <= budget || editDistance(wordStem, queryStem, budget) <= budget)) better("typo", word);
+    else if (
+      budget > 0 &&
+      word.length >= 4 &&
+      (editDistance(word, query, budget) <= budget || editDistance(wordStem, queryStem, budget) <= budget)
+    )
+      better("typo", word);
   }
   return best;
 }
 
 /** The best match of one word anywhere on the card, weighted by field. */
-function matchWord(word: string, doc: CardDoc, card: TaskCard, ctx: RankContext): { match: WordMatch; strength: number } | null {
+function matchWord(
+  word: string,
+  doc: CardDoc,
+  card: TaskCard,
+  ctx: RankContext,
+): { match: WordMatch; strength: number } | null {
   const wordStem = stem(word);
   let best: { match: WordMatch; strength: number } | null = null;
   for (const field of doc.fields) {
     const hit = compareWord(word, wordStem, field);
     if (!hit) continue;
     const strength = LEVEL[hit.level] * FIELD_WEIGHT[field.field];
-    if (!best || strength > best.strength) best = { match: { word, field: field.field, level: hit.level, via: hit.via }, strength };
+    if (!best || strength > best.strength)
+      best = { match: { word, field: field.field, level: hit.level, via: hit.via }, strength };
   }
   if (!best && ctx.storeMatched?.(card.id, word)) {
-    best = { match: { word, field: "description", level: "prefix", via: word }, strength: LEVEL.prefix * FIELD_WEIGHT.description };
+    best = {
+      match: { word, field: "description", level: "prefix", via: word },
+      strength: LEVEL.prefix * FIELD_WEIGHT.description,
+    };
   }
   return best;
 }
@@ -151,7 +186,12 @@ function idf(total: number, containing: number): number {
  * given under `board`. `cards` is expected in board order and already through
  * the filters; ties keep the given order.
  */
-export function searchCards(cards: readonly TaskCard[], free: FreeWords, ctx: RankContext, options: RankOptions = {}): SearchOutcome {
+export function searchCards(
+  cards: readonly TaskCard[],
+  free: FreeWords,
+  ctx: RankContext,
+  options: RankOptions = {},
+): SearchOutcome {
   const order = options.order ?? "relevance";
   const relax = options.relax ?? true;
   const candidates: { card: TaskCard; doc: CardDoc; index: number }[] = [];
@@ -190,7 +230,10 @@ export function searchCards(cards: readonly TaskCard[], free: FreeWords, ctx: Ra
       if (full && entry.doc.title.startsWith(full)) score += 2;
       else if (full && entry.doc.title.includes(full)) score += 1;
       score += free.phrases.length;
-      const matches = matched.map(({ hit }) => hit).sort((a, b) => b.strength - a.strength).map((hit) => hit.match);
+      const matches = matched
+        .map(({ hit }) => hit)
+        .sort((a, b) => b.strength - a.strength)
+        .map((hit) => hit.match);
       ranked.push({ card: entry.card, score, matches, index: entry.index });
     });
     return ranked;
@@ -211,16 +254,25 @@ function joinedText(free: FreeWords): string {
 }
 
 const LEVEL_TEXT: Readonly<Record<MatchLevel, string>> = {
-  exact: "", prefix: "", stem: "word form", synonym: "related word", substring: "part of a word", typo: "close spelling",
+  exact: "",
+  prefix: "",
+  stem: "word form",
+  synonym: "related word",
+  substring: "part of a word",
+  typo: "close spelling",
 };
 
 /** A short line naming what a ranked card matched on, or "" for exact title hits. */
 export function describeMatch(ranked: RankedCard): string {
   const notable = ranked.matches.filter((match) => match.field !== "title" || LEVEL_TEXT[match.level]);
-  return notable.slice(0, 2).map((match) => {
-    const how = LEVEL_TEXT[match.level];
-    const where = match.field === "description" ? "in description" : match.field === "title" ? "" : `in ${match.field}`;
-    const shown = match.via && match.via !== match.word ? `“${match.via}”` : "";
-    return [`${match.word}`, how && `${how} ${shown}`.trim(), where].filter(Boolean).join(" · ");
-  }).join("; ");
+  return notable
+    .slice(0, 2)
+    .map((match) => {
+      const how = LEVEL_TEXT[match.level];
+      const where =
+        match.field === "description" ? "in description" : match.field === "title" ? "" : `in ${match.field}`;
+      const shown = match.via && match.via !== match.word ? `“${match.via}”` : "";
+      return [`${match.word}`, how && `${how} ${shown}`.trim(), where].filter(Boolean).join(" · ");
+    })
+    .join("; ");
 }

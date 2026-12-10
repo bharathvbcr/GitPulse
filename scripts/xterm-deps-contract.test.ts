@@ -16,17 +16,14 @@ const PKG = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")) as {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
 };
-const BUN_LOCK = JSON.parse(
-  readFileSync(join(REPO, "bun.lock"), "utf8").replace(/,(\s*[}\]])/g, "$1"),
-) as {
-  workspaces: Record<
-    string,
-    { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
-  >;
+const BUN_LOCK = JSON.parse(readFileSync(join(REPO, "bun.lock"), "utf8").replace(/,(\s*[}\]])/g, "$1")) as {
+  workspaces: Record<string, { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }>;
 };
 
 const declared = (deps: Record<string, string> | undefined): string[] =>
-  Object.keys(deps ?? {}).filter((name) => name.startsWith("@xterm/")).sort();
+  Object.keys(deps ?? {})
+    .filter((name) => name.startsWith("@xterm/"))
+    .sort();
 
 const SOURCE = /\.(?:ts|svelte|js|mjs|html)$/;
 // `from "x"`, `import("x")`, `require("x")`: a specifier in a module position,
@@ -91,9 +88,7 @@ function importedXtermPackages(): Set<string> {
 describe("@xterm dependencies", () => {
   it("names only packages that source loads", () => {
     const imported = importedXtermPackages();
-    const unused = declared({ ...PKG.dependencies, ...PKG.devDependencies }).filter(
-      (name) => !imported.has(name),
-    );
+    const unused = declared({ ...PKG.dependencies, ...PKG.devDependencies }).filter((name) => !imported.has(name));
     expect(unused).toEqual([]);
   });
 

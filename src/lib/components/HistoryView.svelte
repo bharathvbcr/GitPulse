@@ -8,11 +8,7 @@
   /** Named once: the tab and its panel must agree on the id. */
   const view = "history" as const;
   import { filterStore } from "../stores/filterStore";
-  import {
-    providePageSearchScope,
-    registerPageSearch,
-    registerStandingFilter,
-  } from "../search/pageSearch.svelte";
+  import { providePageSearchScope, registerPageSearch, registerStandingFilter } from "../search/pageSearch.svelte";
   import CommitTable from "./CommitTable.svelte";
   import GraphNotices from "./GraphNotices.svelte";
   import CommitDetails from "./CommitDetails.svelte";
@@ -79,7 +75,11 @@
       setQuery: (next) => filterStore.setSearch(next),
       chip: () =>
         $filterStore.selectedBranch
-          ? { label: $filterStore.selectedBranch, title: "Clear branch filter", clear: () => filterStore.selectBranch(null) }
+          ? {
+              label: $filterStore.selectedBranch,
+              title: "Clear branch filter",
+              clear: () => filterStore.selectBranch(null),
+            }
           : null,
     });
   });
@@ -93,7 +93,11 @@
       const { searchQuery, selectedBranch } = $filterStore;
       if (!searchQuery && !selectedBranch) return null;
       const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
-      return { label: `Commits: ${parts}`, title: "The commit filter applied in Graph. Clear it", clear: () => filterStore.clear() };
+      return {
+        label: `Commits: ${parts}`,
+        title: "The commit filter applied in Graph. Clear it",
+        clear: () => filterStore.clear(),
+      };
     }),
   );
 </script>
@@ -113,7 +117,6 @@
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>
-
     <!-- Sections swap by {#if}, never by {#key}: keying would rebuild the pane
          and replay the entrance fade on every switch, and CommitTable would
          re-hydrate its virtual window from scratch. -->

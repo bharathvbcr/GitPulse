@@ -72,20 +72,14 @@
   let building = $state(false);
   let buildError = $state<string | null>(null);
 
-  const known = $derived<GraphReading | null>(
-    graph ? (graph.available ? "available" : "unavailable") : null,
-  );
-  const reading = $derived<GraphReading | null>(
-    known ?? (probed && probed.repo === repoPath ? probed.reading : null),
-  );
+  const known = $derived<GraphReading | null>(graph ? (graph.available ? "available" : "unavailable") : null);
+  const reading = $derived<GraphReading | null>(known ?? (probed && probed.repo === repoPath ? probed.reading : null));
   const gap = $derived(
     reading === null
       ? null
       : classifyGraphGap({ graph: reading, devmapInstalled: $toolsStatus?.devmap.installed ?? null }),
   );
-  const blockedReason = $derived(
-    buildBlockReason(false, repoPath ? $snapshots[repoPath]?.phase : undefined),
-  );
+  const blockedReason = $derived(buildBlockReason(false, repoPath ? $snapshots[repoPath]?.phase : undefined));
   const reasonTitle = $derived(tooltipWalkIncomplete([reason]) ?? undefined);
 
   async function probe(repo: string) {
@@ -142,9 +136,7 @@
   >
     <div class="min-w-0 flex-1">
       <p class="text-textPrimary">
-        {gap === "cli_missing"
-          ? "The code map tool is not installed."
-          : "This repository has no code map yet."}
+        {gap === "cli_missing" ? "The code map tool is not installed." : "This repository has no code map yet."}
       </p>
       <p class="text-meta text-textMuted">
         {gap === "cli_missing" ? "Set it up" : "Build the index"} to get {feature}.
@@ -175,7 +167,13 @@
     {/if}
   </div>
 {:else if (gap === "other" || gap === null) && otherText}
-  <div class="gp-notice mx-0 mt-0 flex min-w-0 flex-wrap items-center gap-2" data-tone="warn" data-testid="missing-tool-other" role="status" title={reasonTitle}>
+  <div
+    class="gp-notice mx-0 mt-0 flex min-w-0 flex-wrap items-center gap-2"
+    data-tone="warn"
+    data-testid="missing-tool-other"
+    role="status"
+    title={reasonTitle}
+  >
     <p class="min-w-0 flex-1 line-clamp-3">{otherText}</p>
     {@render children?.()}
   </div>

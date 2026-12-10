@@ -8,22 +8,21 @@ import {
   TERMINAL_EXPLORER_WIDTH_DEFAULT,
   TERMINAL_EXPLORER_WIDTH_MAX,
   TERMINAL_EXPLORER_WIDTH_MIN,
-  writeExplorerSidebarPrefs, keepsRailPin, resolveDockRail } from "./explorerSidebar";
+  writeExplorerSidebarPrefs,
+  keepsRailPin,
+  resolveDockRail,
+} from "./explorerSidebar";
 
 // Where a clicked file opens is no longer this store's: it is the app-wide
 // setting, decided by `resolveFileOpen` (layoutStore.test.ts holds its table,
 // ported from the `resolveExplorerFileAction` tests that lived here).
 describe("terminal explorer sidebar model", () => {
   it("clamps sidebar width and handles non-finite inputs safely", () => {
-    expect(clampExplorerSidebarWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT)).toBe(
-      TERMINAL_EXPLORER_WIDTH_DEFAULT,
-    );
+    expect(clampExplorerSidebarWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT)).toBe(TERMINAL_EXPLORER_WIDTH_DEFAULT);
     expect(clampExplorerSidebarWidth(20)).toBe(TERMINAL_EXPLORER_WIDTH_MIN);
     expect(clampExplorerSidebarWidth(9999)).toBe(TERMINAL_EXPLORER_WIDTH_MAX);
     expect(clampExplorerSidebarWidth(Number.NaN)).toBe(TERMINAL_EXPLORER_WIDTH_DEFAULT);
-    expect(clampExplorerSidebarWidth(Number.POSITIVE_INFINITY)).toBe(
-      TERMINAL_EXPLORER_WIDTH_DEFAULT,
-    );
+    expect(clampExplorerSidebarWidth(Number.POSITIVE_INFINITY)).toBe(TERMINAL_EXPLORER_WIDTH_DEFAULT);
   });
 
   it("reads and writes preferences safely with malformed or unavailable storage", () => {
@@ -101,17 +100,37 @@ describe("resolveDockRail: the checkout the dock's rail shows", () => {
   const repo = "/w/app";
   const lane = "/w/app/.claude/worktrees/lane";
   it("follows the active tab when nothing was moved here", () => {
-    expect(resolveDockRail({ pin: null, activeCheckout: lane, repoPath: repo, same })).toEqual({ path: lane, tabCheckout: lane });
-    expect(resolveDockRail({ pin: null, activeCheckout: undefined, repoPath: repo, same })).toEqual({ path: repo, tabCheckout: undefined });
-    expect(resolveDockRail({ pin: null, activeCheckout: "", repoPath: repo, same })).toEqual({ path: repo, tabCheckout: undefined });
+    expect(resolveDockRail({ pin: null, activeCheckout: lane, repoPath: repo, same })).toEqual({
+      path: lane,
+      tabCheckout: lane,
+    });
+    expect(resolveDockRail({ pin: null, activeCheckout: undefined, repoPath: repo, same })).toEqual({
+      path: repo,
+      tabCheckout: undefined,
+    });
+    expect(resolveDockRail({ pin: null, activeCheckout: "", repoPath: repo, same })).toEqual({
+      path: repo,
+      tabCheckout: undefined,
+    });
   });
   it("shows the tree the sidebar moved, even while the active tab is in another worktree", () => {
-    expect(resolveDockRail({ pin: repo, activeCheckout: lane, repoPath: repo, same })).toEqual({ path: repo, tabCheckout: undefined });
-    expect(resolveDockRail({ pin: repo + "/", activeCheckout: lane, repoPath: repo, same }).tabCheckout).toBeUndefined();
-    expect(resolveDockRail({ pin: lane, activeCheckout: undefined, repoPath: repo, same })).toEqual({ path: lane, tabCheckout: lane });
+    expect(resolveDockRail({ pin: repo, activeCheckout: lane, repoPath: repo, same })).toEqual({
+      path: repo,
+      tabCheckout: undefined,
+    });
+    expect(
+      resolveDockRail({ pin: repo + "/", activeCheckout: lane, repoPath: repo, same }).tabCheckout,
+    ).toBeUndefined();
+    expect(resolveDockRail({ pin: lane, activeCheckout: undefined, repoPath: repo, same })).toEqual({
+      path: lane,
+      tabCheckout: lane,
+    });
   });
   it("has nothing to show without a repository or a pin", () => {
-    expect(resolveDockRail({ pin: null, activeCheckout: null, repoPath: null, same })).toEqual({ path: null, tabCheckout: undefined });
+    expect(resolveDockRail({ pin: null, activeCheckout: null, repoPath: null, same })).toEqual({
+      path: null,
+      tabCheckout: undefined,
+    });
   });
 });
 

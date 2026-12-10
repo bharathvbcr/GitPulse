@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  formatAgentReference,
-  formatDroppedPathsForSession,
-  posixShellQuote,
-  relativeToRepo,
-} from "./dropFormatting";
+import { formatAgentReference, formatDroppedPathsForSession, posixShellQuote, relativeToRepo } from "./dropFormatting";
 
 describe("dropFormatting", () => {
   it("quotes shell metacharacters, spaces, quotes, and leading dashes safely", () => {
@@ -33,12 +28,10 @@ describe("dropFormatting", () => {
   it("formats @path references with optional line spans for Claude Code and Antigravity", () => {
     expect(formatAgentReference("/repo/src/index.ts", "/repo")).toBe("@src/index.ts");
     expect(formatAgentReference("/tmp/shot.png", "/repo")).toBe("@/tmp/shot.png");
-    expect(
-      formatAgentReference("/repo/src/index.ts", "/repo", { startLine: 12, endLine: 28 }),
-    ).toBe("@src/index.ts#L12-L28");
-    expect(formatAgentReference("/repo/src/index.ts", "/repo", { startLine: 7, endLine: 7 })).toBe(
-      "@src/index.ts#L7",
+    expect(formatAgentReference("/repo/src/index.ts", "/repo", { startLine: 12, endLine: 28 })).toBe(
+      "@src/index.ts#L12-L28",
     );
+    expect(formatAgentReference("/repo/src/index.ts", "/repo", { startLine: 7, endLine: 7 })).toBe("@src/index.ts#L7");
     expect(formatAgentReference("/repo/docs/My Plan.md", "/repo")).toBe('@"docs/My Plan.md"');
   });
 

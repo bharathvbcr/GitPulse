@@ -29,9 +29,7 @@
 
   const repoSelectedId = $derived($repoStore.selectedCommitId);
   const graphSelectedId = $derived($graphStore.selectedCommit?.id ?? null);
-  const repoInRows = $derived(
-    repoSelectedId !== null && $graphStore.rows.some((r) => r.id === repoSelectedId),
-  );
+  const repoInRows = $derived(repoSelectedId !== null && $graphStore.rows.some((r) => r.id === repoSelectedId));
   let reconcileSeen: ReconcileSeen | null = null;
 
   $effect(() => {

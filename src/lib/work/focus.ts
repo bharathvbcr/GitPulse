@@ -76,16 +76,9 @@ export function rowSearchText(row: WorkRow): string {
  * for a reason, and a filter that also reordered would make the same row move
  * when the reader typed a character.
  */
-export function filterWorkRows(
-  rows: readonly WorkRow[],
-  facet: WorkFacet,
-  query: string,
-): WorkRow[] {
+export function filterWorkRows(rows: readonly WorkRow[], facet: WorkFacet, query: string): WorkRow[] {
   const needle = query.trim().toLowerCase();
-  return rows.filter(
-    (row) =>
-      rowInFacet(row, facet) && (needle === "" || rowSearchText(row).includes(needle)),
-  );
+  return rows.filter((row) => rowInFacet(row, facet) && (needle === "" || rowSearchText(row).includes(needle)));
 }
 
 /**

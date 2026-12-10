@@ -37,9 +37,7 @@
       <span class="text-display font-semibold tracking-tight text-textPrimary">{hygiene.medianChurn}</span>
       <span class="text-xs text-textMuted font-normal">lines</span>
     </div>
-    <div class="text-micro text-textMuted mt-1 truncate">
-      Typical patch size
-    </div>
+    <div class="text-micro text-textMuted mt-1 truncate">Typical patch size</div>
   </div>
 
   <!-- Signed Commits -->
@@ -49,10 +47,14 @@
       <KeyRound size={14} class="text-accent shrink-0" />
     </div>
     <div class="flex items-baseline gap-1.5 mt-1">
-      <span class="text-display font-semibold tracking-tight text-textPrimary">{hygiene.signedPercentage === null ? "—" : `${hygiene.signedPercentage}%`}</span>
+      <span class="text-display font-semibold tracking-tight text-textPrimary">
+        {hygiene.signedPercentage === null ? "—" : `${hygiene.signedPercentage}%`}
+      </span>
     </div>
     <div class="text-micro text-textMuted mt-1 truncate">
-      {hygiene.signedCount} signed, not verified{hygiene.signatureUnknownCount > 0 ? ` · ${hygiene.signatureUnknownCount} unread` : ""}
+      {hygiene.signedCount} signed, not verified{hygiene.signatureUnknownCount > 0
+        ? ` · ${hygiene.signatureUnknownCount} unread`
+        : ""}
     </div>
   </div>
 
@@ -79,8 +81,6 @@
     <div class="flex items-baseline gap-1.5 mt-1">
       <span class="text-display font-semibold tracking-tight text-textPrimary">{hygiene.coAuthorPercentage}%</span>
     </div>
-    <div class="text-micro text-textMuted mt-1 truncate">
-      Pair programming trailers
-    </div>
+    <div class="text-micro text-textMuted mt-1 truncate">Pair programming trailers</div>
   </div>
 </div>

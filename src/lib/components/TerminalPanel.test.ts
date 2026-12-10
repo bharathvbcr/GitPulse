@@ -18,16 +18,10 @@ const headerProps = {
   onToggleSessionList: () => {},
 };
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPanel.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalPanel.svelte"), "utf8");
 // The dock's header row moved out of the panel into DockHeader.svelte; the
 // assertions that used to read its markup from the panel read it from here.
-const headerSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"),
-  "utf8",
-);
+const headerSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"), "utf8");
 
 describe("TerminalPanel source contracts & safety hygiene", () => {
   // Rendered in harness/terminal.html: a Console command runs once,
@@ -43,12 +37,7 @@ describe("TerminalPanel source contracts & safety hygiene", () => {
     // Asserted as an absence so a session endpoint cannot creep back into the
     // panel and become a second owner of the PTY protocol.
     expect(source).toContain('import TerminalSession from "./TerminalSession.svelte";');
-    for (const endpoint of [
-      "cmd_terminal_spawn",
-      "cmd_terminal_write",
-      "cmd_terminal_resize",
-      "cmd_terminal_kill",
-    ]) {
+    for (const endpoint of ["cmd_terminal_spawn", "cmd_terminal_write", "cmd_terminal_resize", "cmd_terminal_kill"]) {
       expect(source).not.toContain(endpoint);
     }
   });
@@ -70,16 +59,15 @@ describe("TerminalPanel source contracts & safety hygiene", () => {
 });
 
 describe("TerminalPanel docked Explorer: double-click opens the Explorer page", () => {
-  const dockSource = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "TerminalDock.svelte"),
-    "utf8",
-  );
+  const dockSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalDock.svelte"), "utf8");
   const asideStart = source.indexOf('data-testid="terminal-explorer-sidebar"');
   const asideTag = source.slice(source.lastIndexOf("<aside", asideStart), source.indexOf(">\n", asideStart));
 
   it("routes a double-click on the aside's empty space or title strip through the shared decision", () => {
     expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
-    expect(asideTag).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
+    expect(asideTag).toMatch(
+      /ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/,
+    );
     expect(source).toContain("onOpenExplorerPage?: () => void;");
   });
 
@@ -91,7 +79,9 @@ describe("TerminalPanel docked Explorer: double-click opens the Explorer page", 
   });
 
   it("is given the page owner by the dock, the same call every other Explorer entry point makes", () => {
-    expect(dockSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);\s*\}/);
+    expect(dockSource).toMatch(
+      /function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);\s*\}/,
+    );
     expect(dockSource).toContain("onOpenExplorerPage: openExplorerPage,");
   });
 });
@@ -177,18 +167,22 @@ describe("TerminalPanel session ownership", () => {
     expect(source).not.toContain("spawnEpoch");
     expect(source).not.toContain("liveCleanupTarget");
   });
-
 });
 
 describe("TerminalPanel dock sections", () => {
   it("derives the pane mode from the section, so Agents and Console both take the panes off screen", () => {
-    expect(source).toContain("let section = $state<DockSection>(untrack(() => {");
+    expect(source).toMatch(/let section = \$state<DockSection>\(\s*untrack\(\(\) => \{/);
     // A dock saved in the old Files section opens in Shell with the Explorer showing.
-    const init = source.slice(source.indexOf("let section = $state<DockSection>"), source.indexOf("const mode = $derived<PtyMode>"));
+    const init = source.slice(
+      source.indexOf("let section = $state<DockSection>"),
+      source.indexOf("const mode = $derived<PtyMode>"),
+    );
     expect(init).toContain('if (saved !== "files") return saved;');
     expect(init).toContain("terminalExplorerSidebar.setOpen(true);");
     expect(init).toContain('dockSection.set("shell");');
-    expect(source).toContain('const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");');
+    expect(source).toContain(
+      'const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");',
+    );
     expect(source).not.toMatch(/\bmode = "(shell|console)"/);
     expect(source).toContain("dockSection.set(next);");
   });
@@ -220,13 +214,19 @@ describe("TerminalPanel dock sections", () => {
     expect(source).toContain("defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}");
     expect(source).toContain("function outerTreeShows(checkout: string | null | undefined): boolean {");
     // The dock's Explorer controls go to the sidebar's tree instead.
-    const toggle = source.slice(source.indexOf("function toggleExplorerSidebar()"), source.indexOf("terminalExplorerSidebar.toggle();"));
+    const toggle = source.slice(
+      source.indexOf("function toggleExplorerSidebar()"),
+      source.indexOf("terminalExplorerSidebar.toggle();"),
+    );
     expect(toggle).toContain("if (sidebarOwnsTree) {");
     expect(toggle).toContain("requestSidebarExplorerFocus();");
   });
 
   it("gives the sidebar toggle its own icon, distinct from the Files section", () => {
-    const toggle = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar-toggle"'), source.indexOf("</button>", source.indexOf('data-testid="terminal-explorer-sidebar-toggle"')));
+    const toggle = source.slice(
+      source.indexOf('data-testid="terminal-explorer-sidebar-toggle"'),
+      source.indexOf("</button>", source.indexOf('data-testid="terminal-explorer-sidebar-toggle"')),
+    );
     expect(toggle).toContain("<PanelLeft size={13} />");
     expect(toggle).not.toContain("FolderTree");
     expect(toggle).not.toContain("3rd split pane");
@@ -242,7 +242,9 @@ describe("TerminalPanel dock sections", () => {
   it("gives a narrow tab strip's room to the tabs and keeps the active tab in view", () => {
     const narrow = source.slice(source.indexOf("@container terminal-strip (max-width: 520px)"));
     // The Follow toggle (also in Agents) gives way unless it is on; both split buttons stay.
-    expect(narrow).toMatch(/\.terminal-tab-open-split,\s*\.terminal-follow-agent:not\(\[aria-pressed="true"\]\) \{\s*display: none;/);
+    expect(narrow).toMatch(
+      /\.terminal-tab-open-split,\s*\.terminal-follow-agent:not\(\[aria-pressed="true"\]\) \{\s*display: none;/,
+    );
     expect(source).toContain('class="terminal-tab-open-split gp-icon-btn');
     expect(source).toContain('class="terminal-follow-agent gp-icon-btn');
     expect(source).not.toMatch(/terminal-split-(right|down)/);
@@ -259,16 +261,24 @@ describe("TerminalPanel dock sections", () => {
     const explorer = source.slice(source.indexOf("let explorerFocusOwed"), source.indexOf("let selectedExplorerFile"));
     expect(explorer).toContain("if (paneRevealPending) return;");
     expect(explorer).toContain("explorerFocusOwed = true;");
-    const reveal = source.slice(source.indexOf("const revealedId = $derived"), source.indexOf("// Any split sibling brought on screen"));
+    const reveal = source.slice(
+      source.indexOf("const revealedId = $derived"),
+      source.indexOf("// Any split sibling brought on screen"),
+    );
     expect(reveal).toContain("paneRevealPending = true;");
     // The rail takes its owed focus only after the pane has been revealed.
-    expect(reveal.indexOf("settleExplorerFocus();", reveal.indexOf("revealTab(id);"))).toBeGreaterThan(reveal.indexOf("revealTab(id);"));
+    expect(reveal.indexOf("settleExplorerFocus();", reveal.indexOf("revealTab(id);"))).toBeGreaterThan(
+      reveal.indexOf("revealTab(id);"),
+    );
   });
 
   it("shows the tree the sidebar moved here, and opens files from that checkout", () => {
     expect(source).toContain("resolveDockRail({");
     expect(source).toContain("repoPath={dockTreeCheckout}");
-    const open = source.slice(source.indexOf("function openFromExplorerSidebar("), source.indexOf("function startExplorerResize"));
+    const open = source.slice(
+      source.indexOf("function openFromExplorerSidebar("),
+      source.indexOf("function startExplorerResize"),
+    );
     expect(open).toContain("const checkout = railTabCheckout;");
     expect(open).not.toContain("activeTab?.checkout");
     // The move is answered on mount too (the move opens the dock), and only by
@@ -281,12 +291,20 @@ describe("TerminalPanel dock sections", () => {
   });
 
   it("opens a Files tab through the one owner every tab open uses, not a copy of its repoint search", () => {
-    const open = source.slice(source.indexOf("function openFromExplorerSidebar("), source.indexOf("function startExplorerResize"));
-    expect(open).toContain("openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })");
+    const open = source.slice(
+      source.indexOf("function openFromExplorerSidebar("),
+      source.indexOf("function startExplorerResize"),
+    );
+    expect(open).toContain(
+      "openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })",
+    );
     expect(open).not.toContain("canRepointFileTab(");
     // The owner keeps a double-clicked file in whichever pane it lands in, and
     // repoints a pane already on screen without moving the active pane.
-    const owner = source.slice(source.indexOf("function openFileTabFor("), source.indexOf("function toggleExplorerSidebar()"));
+    const owner = source.slice(
+      source.indexOf("function openFileTabFor("),
+      source.indexOf("function toggleExplorerSidebar()"),
+    );
     expect(owner).toContain("const activateRepointed = options?.activateRepointed ?? shouldFocus;");
     expect(owner).toContain("tabState = activateRepointed ? activateTab(updated, visibleFile.id) : updated;");
     expect(owner).toContain("if (options?.keep) keepFileShown(filePath, checkout, visibleFile.id);");
@@ -294,18 +312,23 @@ describe("TerminalPanel dock sections", () => {
   });
 
   it("publishes the checkout its visible rail shows, so the Explorer page yields to it", () => {
-    expect(source).toContain('setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);');
+    expect(source).toContain(
+      'setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);',
+    );
     expect(source).toContain("onDestroy(() => setDockExplorerShown(railPanel, null));");
   });
 
   it("tells the Console apart from Shell where a reader first meets it", () => {
     expect(source).toContain('data-testid="console-vs-shell"');
-    expect(source).toContain('data-testid="console-open-shell" onclick={() => setSection("shell")}');
+    expect(source).toMatch(/data-testid="console-open-shell"\s+onclick=\{\(\) => setSection\("shell"\)\}/);
   });
 
   it("treats Explorer as a toggle beside Shell, never a section the dock sits in", () => {
     // The chord and the header's Explorer control both arrive as "files".
-    const set = source.slice(source.indexOf("function setSection(next: DockSection)"), source.indexOf("function showShell()"));
+    const set = source.slice(
+      source.indexOf("function setSection(next: DockSection)"),
+      source.indexOf("function showShell()"),
+    );
     expect(set).toContain('if (next === "files") {');
     expect(set).toContain("showExplorer();");
     const show = source.slice(source.indexOf("function showExplorer()"), source.indexOf("let selectedExplorerFile"));
@@ -317,22 +340,31 @@ describe("TerminalPanel dock sections", () => {
     // One tree per checkout: the sidebar's wins.
     expect(show.indexOf("requestSidebarExplorerFocus();")).toBeLessThan(show.indexOf("setOpen(true)"));
     // The rail is the saved choice only; no section peeks at it.
-    expect(source).toContain("const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);");
+    expect(source).toContain(
+      "const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);",
+    );
     expect(source).not.toContain('section === "files")');
     // Pressed while this checkout's tree is on screen anywhere, the sidebar included.
-    expect(source).toContain('const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);');
+    expect(source).toContain(
+      'const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);',
+    );
     expect(source).toContain("explorerOpen={explorerShown}");
   });
 
   it("takes the section chords before the tab and split chords, from the panel and from xterm", () => {
-    const sectionChord = source.slice(source.indexOf("function handleSectionChord"), source.indexOf("function handleChord"));
+    const sectionChord = source.slice(
+      source.indexOf("function handleSectionChord"),
+      source.indexOf("function handleChord"),
+    );
     expect(sectionChord).toContain("dockSectionForChord(event, $hostPlatform.os)");
     expect(sectionChord).toContain("event.preventDefault();");
     // xterm asks `onChord` (handleChord) before it sends a key to the PTY, so
     // the section chord must be answered there or a focused shell receives it.
     const chords = source.slice(source.indexOf("function handleChord"));
     expect(chords.indexOf("handleSectionChord(event)")).toBeGreaterThan(-1);
-    expect(chords.indexOf("handleSectionChord(event)")).toBeLessThan(chords.indexOf('if (mode !== "shell") return false;'));
+    expect(chords.indexOf("handleSectionChord(event)")).toBeLessThan(
+      chords.indexOf('if (mode !== "shell") return false;'),
+    );
     const keys = source.slice(source.indexOf("function handlePanelKey"));
     expect(keys.indexOf("handleSectionChord(event)")).toBeLessThan(keys.indexOf("handleChord(event)"));
     expect(source).toContain("onChord={handleChord}");
@@ -367,7 +399,9 @@ describe("TerminalPanel rendering", () => {
     });
     const match = body.match(/data-testid="terminal-session-count"[^>]*>([\s\S]*?)<\/button>/);
     expect(match).not.toBeNull();
-    const text = stripMarkupTags(match?.[1] ?? "").replace(/\s+/g, " ").trim();
+    const text = stripMarkupTags(match?.[1] ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
     // The old control was an unlabeled `0/32` icon button.
     expect(text).toMatch(/^All sessions \d+ open \/ \d+ limit$/);
     expect(text).not.toBe("0/32");
@@ -394,7 +428,7 @@ describe("TerminalPanel tab strip", () => {
   it("says the strip itself is full apart from the session limit", () => {
     // The fixture's session limit is reached long before the strip's bound.
     expect(source).toContain("const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS))");
-    expect(source).toContain("already holds {MAX_STRIP_TABS} tabs");
+    expect(source.replace(/\s+/g, " ")).toContain("already holds {MAX_STRIP_TABS} tabs");
   });
   it("consumes a queued request only once its tab holds a session slot", () => {
     // Consumed when the tab opened, a request lost the race for the last
@@ -445,7 +479,6 @@ describe("TerminalPanel tab strip", () => {
     expect(source.indexOf("clearTimeout(copiedResetTimer)", start)).toBeGreaterThan(start);
   });
 });
-
 
 describe("TerminalPanel agent-session record", () => {
   const claim = source.slice(
@@ -513,11 +546,13 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // split pane's own min-height is never zeroed again.
     expect(source).toContain("minimumSplitHeight(splitRoot, activeId, zoomedPaneId)");
     expect(source).toContain("style:min-height={`${paneCanvasMinHeight}px`}");
-    expect(source).not.toContain('.terminal-pane { min-height: 0; }');
+    expect(source).not.toContain(".terminal-pane { min-height: 0; }");
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
     expect(source).toContain("repoPath={tab.checkout ?? repoPath}");
     expect(source).toContain("fallbackPath={tab.fallbackPath}");
-    expect(source).toContain("!hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES");
+    expect(source).toMatch(
+      /!hasPane\(splitRoot, draggedTabId\) &&\s*leafPaneIds\(splitRoot\)\.length >= MAX_SPLIT_PANES/,
+    );
   });
 
   it("exposes Follow Agent toggle, live-reveals or refreshes touched files and plan artifacts, and wires onSendToAgent to TerminalSession", () => {
@@ -546,7 +581,9 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // Every way follow turns on goes through startFollowing, which records the pane it owns.
     expect(source.match(/followAgent = true;/g)).toHaveLength(1);
     expect(source).toContain("startFollowing(fileId);");
-    expect(source).toContain("onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}");
+    expect(source).toMatch(
+      /onclick=\{\(\) => \{\s*if \(followAgent\) stopFollowing\(\);\s*else startFollowing\(\);\s*\}\}/,
+    );
   });
 
   it("wires parent-child supervision (↳ badge, Stop children, onChildClosed) and offers no pane-to-pane handoff button", () => {
@@ -593,8 +630,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
   it("reports open dock tab counts to panelTabCounts and offers all sessionTypes in the empty state", () => {
     expect(source).toContain("panelTabCounts.report(");
     expect(source).toContain("panelTabCounts.forget(");
-    const emptyStart = source.indexOf('{:else if tabState.tabs.length === 0}');
-    const emptyEnd = source.indexOf('tabState.tabs as tab', emptyStart);
+    const emptyStart = source.indexOf("{:else if tabState.tabs.length === 0}");
+    const emptyEnd = source.indexOf("tabState.tabs as tab", emptyStart);
     expect(emptyStart).toBeGreaterThan(-1);
     expect(emptyEnd).toBeGreaterThan(emptyStart);
     const emptyState = source.slice(emptyStart, emptyEnd);
@@ -681,7 +718,9 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="terminal-explorer-sidebar"');
     // Tab | Split | Code | Auto, through the shared control.
     expect(source).toContain('testidPrefix: "terminal-explorer"');
-    expect(source).toContain('const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"]');
+    expect(source).toMatch(
+      /const DOCK_OPEN_TARGETS_WITH_CODE\s*(?::[^=]+)?=\s*\[\s*"auto",\s*"tab",\s*"split",\s*"code",?\s*\]/,
+    );
     // The same resolver and the same stored setting as the sidebar's explorer.
     expect(source).toContain("resolveFileOpen(");
     expect(source).toContain("$sidebarNavStore.openTarget");
@@ -694,10 +733,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("offeredDockTabKind(");
     expect(source).toContain('data-testid="terminal-launcher-toggle-explorer"');
     expect(source).toContain('data-testid="terminal-empty-launch-file"');
-    const launcherTrigger = source.slice(
-      source.indexOf("data-terminal-launcher"),
-      source.indexOf("data-terminal-new"),
-    );
+    const launcherTrigger = source.slice(source.indexOf("data-terminal-launcher"), source.indexOf("data-terminal-new"));
     expect(launcherTrigger).toContain("<LauncherIcon kind={nextLauncher}");
 
     // 3. Predictable tab-strip drag-and-drop (before/after drop bars, detach dropzone, group reorder) + right-click context menu
@@ -715,7 +751,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('"Switch to tab"');
     expect(source).toContain('"Split left"');
     expect(source).toContain('"Split right"');
-    expect(source).toContain('aria-hidden="true" data-testid="terminal-tab-split-slot"');
+    expect(source).toMatch(/aria-hidden="true"\s+data-testid="terminal-tab-split-slot"/);
     expect(source).not.toContain("if (!meta.filePath) continue;");
 
     // 4. Clicking + (openBeside) opens a standalone Browser tab via newTab rather than forcing a 2-pane split
@@ -797,23 +833,34 @@ describe("TerminalPanel reload restore wiring", () => {
     const hydrate = source.indexOf("stripRestorePending || hydratedSplitForRepo === key");
     expect(restore).toBeGreaterThan(-1);
     expect(hydrate).toBeGreaterThan(restore);
-    expect(source).toContain("if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);");
+    expect(source).toContain(
+      "if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);",
+    );
     expect(source).toContain("planReloadRestore({");
     expect(source).toContain("composeWorkspaceWithStrip(");
   });
   it("starts empty, not with a fresh shell, while a saved strip awaits the host's session list", () => {
-    const body = source.slice(source.indexOf("function initialTabs(): TabState"), source.indexOf("let tabState = $state<TabState>"));
+    const body = source.slice(
+      source.indexOf("function initialTabs(): TabState"),
+      source.indexOf("let tabState = $state<TabState>"),
+    );
     expect(body).toContain("if (stripRestorePending) return { tabs: [], activeId: null };");
   });
   it("waits for the settled listing, never the timeout, before restoring", () => {
-    const effect = source.slice(source.indexOf("if (!stripRestorePending) return;"), source.indexOf("planReloadRestore({"));
+    const effect = source.slice(
+      source.indexOf("if (!stripRestorePending) return;"),
+      source.indexOf("planReloadRestore({"),
+    );
     expect(effect).toContain("restoreStep({");
     expect(effect).not.toContain("|| adoptionTimedOut");
-    expect(effect.indexOf("if (step === \"wait\") return;")).toBeLessThan(effect.indexOf("stripRestorePending = false"));
+    expect(effect.indexOf('if (step === "wait") return;')).toBeLessThan(effect.indexOf("stripRestorePending = false"));
   });
   it("closing a not-yet-shown restored tab asks as for a running agent and kills its session", () => {
-    expect(source).toContain('deferredTabs.has(id),');
-    const body = source.slice(source.indexOf("async function requestClose("), source.indexOf("/** Whether closing this tab may go ahead"));
+    expect(source).toContain("deferredTabs.has(id),");
+    const body = source.slice(
+      source.indexOf("async function requestClose("),
+      source.indexOf("/** Whether closing this tab may go ahead"),
+    );
     expect(body).toContain("if (deferredTabs.has(id))");
     expect(body).toContain("await adoptedRecordFor(id)?.close(origin);");
     expect(body.indexOf("await confirmClose(id)")).toBeLessThan(body.indexOf("adoptedRecordFor(id)?.close(origin)"));
@@ -832,7 +879,7 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("warming={warming.has(tab.id)}");
     expect(effect).toContain("prewarm.begin(next, performance.now()");
     expect(effect).toContain("hasRenderedBox(panesContainerEl)");
-    expect(effect).toContain("!visible || mode !== \"shell\"");
+    expect(effect).toContain('!visible || mode !== "shell"');
     expect(effect).toContain("prewarm.settle(");
     expect(source).toContain("class:hidden={!isVisiblePane && !warming.has(tab.id)}");
     expect(source).toContain("class:invisible={!isVisiblePane && warming.has(tab.id)}");
@@ -846,9 +893,9 @@ describe("TerminalPanel names the route of every close", () => {
   // The panel's closes run in the Svelte component, which vitest does not
   // mount; harness/terminal.html asserts the origin each route sends at run time.
   it("sends tab_close for a single tab, batch_close for the batch routes", () => {
-    expect(source).toContain('async function requestClose(id: string, origin: KillOrigin = "tab_close")');
+    expect(source).toMatch(/async function requestClose\(\s*id: string,\s*origin: KillOrigin = "tab_close"/);
     expect(source).toContain('await requestClose(id, "batch_close");');
-    expect(source).toContain('?.close(origin)');
+    expect(source).toContain("?.close(origin)");
   });
   it("sends stop_children from Stop children and sessions_list_stop from the Sessions list", () => {
     expect(source).toContain('sessions[child.id]?.close("stop_children")');
@@ -858,10 +905,16 @@ describe("TerminalPanel names the route of every close", () => {
 
 describe("TerminalPanel reads a failed listing as failed, not empty", () => {
   it("hands the failed latch to restoreStep, and the bridge retries the listing", () => {
-    const effect = source.slice(source.indexOf("if (!stripRestorePending) return;"), source.indexOf("A restored background tab takes its session over"));
+    const effect = source.slice(
+      source.indexOf("if (!stripRestorePending) return;"),
+      source.indexOf("A restored background tab takes its session over"),
+    );
     expect(effect).toContain("const failed = $detachedAdoptionFailed;");
     expect(effect).toMatch(/settled,\s+failed,\s+timedOut,/);
-    const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
+    const bridge = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"),
+      "utf8",
+    );
     expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
   });
 });
@@ -875,7 +928,9 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
     expect(splitFn).toContain("folderMode?: boolean;");
     expect(splitFn).toContain("const folderMode = Boolean(options?.folderMode);");
     expect(splitFn).toContain("cleanCheckout,\n          folderMode,");
-    expect(splitFn).toContain("{ checkout: cleanCheckout, fallbackPath: options?.fallbackPath, folderMode }");
+    expect(splitFn).toMatch(
+      /\{\s*checkout: cleanCheckout,\s*fallbackPath: options\?\.fallbackPath,\s*folderMode,?\s*\}/,
+    );
 
     const selectFn = source.slice(
       source.indexOf("function selectInFilePane("),
@@ -886,8 +941,12 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
     expect(source).toContain("folderMode={Boolean(tab.folderMode)}");
     expect(source).toContain("onOpenExternalInCodeView?: (");
-    expect(source).toContain("tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))");
-    expect(source).toContain("onOpenExternalInCodeView(tab.checkout ?? repoPath ?? \"\", fp, line, Boolean(tab.folderMode))");
+    expect(source).toMatch(
+      /tab\.folderMode \|\|\s*\(tab\.checkout && repoPath && !sameRepo\(tab\.checkout, repoPath, pathOpts\)\)/,
+    );
+    expect(source).toMatch(
+      /onOpenExternalInCodeView\(\s*tab\.checkout \?\? repoPath \?\? "",\s*fp,\s*line,\s*Boolean\(tab\.folderMode\),?\s*\)/,
+    );
   });
 
   it("wires 5-arg onOpenFileSplit, onRevealDirectory, and docked ExplorerRail revealRequest to TerminalSession", () => {
@@ -904,18 +963,28 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
-    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
-    expect(source).toContain("{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}");
-    expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
+    expect(source).toContain(
+      'import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";',
+    );
+    expect(source).toMatch(
+      /\{#if gatePostureBadge\(tab\.launcher\)\}\s*\{@const gate = gatePostureBadge\(\s*tab\.launcher,?\s*\)\}/,
+    );
+    expect(source).toMatch(
+      /data-testid="terminal-tab-no-gate"\s+title=\{gate\.title\}\s*>\s*· \{gate\.label\}\s*<\/span>/,
+    );
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
   });
 
   // O1: the isolation badge comes from what the session's own start reported,
   // through the same helper module, never from the launcher or the saved policy.
   it("labels a tab's reduced isolation from what its session reported", () => {
-    expect(source).toContain("onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}");
-    expect(source).toContain("{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}");
-    expect(source).toContain('data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>');
+    expect(source).toMatch(
+      /onIsolation=\{\(isolation\) => \{\s*tabIsolation = \{ \.\.\.tabIsolation, \[tab\.id\]: isolation \};\s*\}\}/,
+    );
+    expect(source).toMatch(/\{@const reduced =\s*isolationReducedBadge\(tabIsolation\[tab\.id\]\)\}/);
+    expect(source).toMatch(
+      /data-testid="terminal-tab-isolation-reduced"\s+title=\{reduced\.title\}\s*>\s*· \{reduced\.label\}\s*<\/span>/,
+    );
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });

@@ -35,11 +35,7 @@ const BLOCKING_REASONS: ReadonlySet<AttentionReason> = new Set([
   "signalled",
 ]);
 
-const DONE_OR_NOTICE_REASONS: ReadonlySet<AttentionReason> = new Set([
-  "finished",
-  "idle-waiting",
-  "notice",
-]);
+const DONE_OR_NOTICE_REASONS: ReadonlySet<AttentionReason> = new Set(["finished", "idle-waiting", "notice"]);
 
 function rowSearchText(row: AgentRow): string {
   const kindLabel = row.kind ? agentKindLabel(row.kind) : "";
@@ -59,11 +55,7 @@ function rowSearchText(row: AgentRow): string {
 }
 
 function tokenizeQuery(query: string): string[] {
-  return query
-    .trim()
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
+  return query.trim().toLowerCase().split(/\s+/).filter(Boolean);
 }
 
 function matchesTreeTokens(row: AgentRow, tokens: readonly string[], inheritedText: string): boolean {
@@ -89,15 +81,7 @@ export function searchMaviRows(rows: readonly MaviAgentRow[], query: string): Ma
   const tokens = tokenizeQuery(query);
   if (tokens.length === 0) return [...rows];
   return rows.filter((row) => {
-    const haystack = [
-      row.title,
-      row.where,
-      row.root ?? "",
-      row.presence,
-      row.attention,
-      row.status,
-      "Mavi thread",
-    ]
+    const haystack = [row.title, row.where, row.root ?? "", row.presence, row.attention, row.status, "Mavi thread"]
       .join("\n")
       .toLowerCase();
     return tokens.every((token) => haystack.includes(token));
@@ -193,10 +177,7 @@ function summarizeGroupCounts(roots: readonly AgentRow[]): { running: number; at
  * Groups visible root rows by normalized repository identity, sorted
  * deterministically alphabetically by `repoLabel` (and then `key`).
  */
-export function groupAgentTreeByRepo(
-  roots: readonly AgentRow[],
-  paths: PathIdentityOptions,
-): AgentRepoGroup[] {
+export function groupAgentTreeByRepo(roots: readonly AgentRow[], paths: PathIdentityOptions): AgentRepoGroup[] {
   const buckets = new Map<string, { repoPath: string; repoLabel: string; roots: AgentRow[] }>();
   for (const row of roots) {
     const rawPath = row.repoPath || row.checkoutPath || "";
@@ -231,14 +212,7 @@ export function groupAgentTreeByRepo(
   return groups;
 }
 
-const ALL_FILTERS: readonly AgentFilter[] = [
-  "all",
-  "attention",
-  "notifications",
-  "gaps",
-  "live",
-  "parallel",
-];
+const ALL_FILTERS: readonly AgentFilter[] = ["all", "attention", "notifications", "gaps", "live", "parallel"];
 
 /**
  * Computes visible row counts per filter tab from the currently scoped roots.

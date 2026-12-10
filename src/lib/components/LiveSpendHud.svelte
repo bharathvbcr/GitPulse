@@ -52,9 +52,7 @@
   });
 
   const maviSummaries = $derived(
-    maviStore.records
-      .map((r) => maviStore.summaryOf(r))
-      .filter((s): s is MaviSummary => s !== null),
+    maviStore.records.map((r) => maviStore.summaryOf(r)).filter((s): s is MaviSummary => s !== null),
   );
 
   const hud = $derived(
@@ -74,13 +72,12 @@
         : "statusbar-spend-hud",
   );
 
-  const tone = $derived(
-    hud.alertLevel === "tripped" ? "danger" : hud.alertLevel === "warn" ? "warn" : "neutral",
-  );
+  const tone = $derived(hud.alertLevel === "tripped" ? "danger" : hud.alertLevel === "warn" ? "warn" : "neutral");
 </script>
 
 <span
-  class="inline-flex items-center gap-1.5 font-mono text-micro tabular-nums shrink-0 rounded px-1.5 py-0.5 {hud.alertLevel === 'tripped'
+  class="inline-flex items-center gap-1.5 font-mono text-micro tabular-nums shrink-0 rounded px-1.5 py-0.5 {hud.alertLevel ===
+  'tripped'
     ? 'bg-danger/15 text-danger border border-danger/35'
     : hud.alertLevel === 'warn'
       ? 'bg-warn/15 text-warn border border-warn/35'

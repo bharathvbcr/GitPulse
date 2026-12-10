@@ -20,22 +20,14 @@ describe("pickNamedFunction", () => {
   });
 
   it("does not dispatch through Object.prototype", () => {
-    expect(() => pickNamedFunction(table, "toString", ["toString"])).toThrow(
-      /unsupported stress component/,
-    );
-    expect(() => pickNamedFunction(table, "constructor", ["constructor"])).toThrow(
-      /unsupported stress component/,
-    );
-    expect(() => pickNamedFunction(table, "__proto__", ["__proto__"])).toThrow(
-      /unsupported stress component/,
-    );
+    expect(() => pickNamedFunction(table, "toString", ["toString"])).toThrow(/unsupported stress component/);
+    expect(() => pickNamedFunction(table, "constructor", ["constructor"])).toThrow(/unsupported stress component/);
+    expect(() => pickNamedFunction(table, "__proto__", ["__proto__"])).toThrow(/unsupported stress component/);
   });
 
   it("refuses an allowlisted name whose own property is not a function", () => {
     const broken = { PulseView: "not a function" };
-    expect(() => pickNamedFunction(broken, "PulseView", ["PulseView"])).toThrow(
-      /unsupported stress component/,
-    );
+    expect(() => pickNamedFunction(broken, "PulseView", ["PulseView"])).toThrow(/unsupported stress component/);
   });
 
   it("is the dispatch the stress harness uses, not a raw table lookup", () => {

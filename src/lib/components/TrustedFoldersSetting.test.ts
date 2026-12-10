@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
 import { folderRemovedMessage, folderSource } from "../repos/trustedFolders";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TrustedFoldersSetting.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TrustedFoldersSetting.svelte"), "utf8");
 
 describe("TrustedFoldersSetting", () => {
   it("does not claim there are no trusted folders before the list has loaded", () => {

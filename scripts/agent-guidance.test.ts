@@ -34,8 +34,9 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s is DevMap-pivotal, Waylode-branded, and 
 });
 
 it("keeps the bundled DevMap skills and plugin marketplace available to Git", () => {
-  const published = ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"]
-    .map((skill) => `.agents/skills/${skill}/SKILL.md`);
+  const published = ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"].map(
+    (skill) => `.agents/skills/${skill}/SKILL.md`,
+  );
   published.push(".agents/plugins/marketplace.json");
   for (const path of published) {
     const result = spawnSync("git", ["check-ignore", "--no-index", "-q", path], {
@@ -89,7 +90,9 @@ it.each(
     .sort(),
 )("plugin skill %s stays under the Antigravity load limit", (skill) => {
   const bytes = statSync(path.join(ROOT, "plugins", "waylode", "skills", skill, "SKILL.md")).size;
-  expect(bytes, `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`).toBeLessThan(SKILL_BYTE_BUDGET);
+  expect(bytes, `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`).toBeLessThan(
+    SKILL_BYTE_BUDGET,
+  );
 });
 
 it("does not ship GitNexus skills under .claude/skills", () => {
@@ -147,14 +150,7 @@ const bundledSkills = [...skillNames(".agents/skills"), ...pluginSkills];
  * not the first: `dc-store`'s brief is owned there, and a launched agent still
  * has to be told the skill exists.
  */
-const TERMINAL_HOST_SKILLS = new Set([
-  "terminal",
-  "load",
-  "merge-train",
-  "commit-and-merge",
-  "merge-prs",
-  "wrap-up",
-]);
+const TERMINAL_HOST_SKILLS = new Set(["terminal", "load", "merge-train", "commit-and-merge", "merge-prs", "wrap-up"]);
 /**
  * Newly added Waylode plugin skills documented in `AGENTS.md`/`CLAUDE.md`
  * pending the next `dc-store` vendor sync of `agent_guidance.md`.
@@ -233,11 +229,15 @@ describe("the agent guidance every task handoff carries", () => {
     const vendored = new URL("../src-tauri/vendored/dc-store/src/workbench/", import.meta.url);
     const text = readFileSync(new URL("agent_guidance.md", vendored), "utf8").trim();
     expect(text.length).toBeGreaterThan(1000);
-    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(readFileSync(new URL("briefs.rs", vendored), "utf8"))?.[1];
+    const heading = /AGENT_GUIDANCE_HEADING: &str = "([^"]+)";/.exec(
+      readFileSync(new URL("briefs.rs", vendored), "utf8"),
+    )?.[1];
     expect(heading).toBeDefined();
     expect(GUIDANCE).toBe(`${heading}\n${text}`);
     // No GitPulse-side copy may come back beside the store's.
-    expect(readFileSync(new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url), "utf8")).not.toMatch(/include_str!\([^)]*guidance/i);
+    expect(
+      readFileSync(new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url), "utf8"),
+    ).not.toMatch(/include_str!\([^)]*guidance/i);
     // Shared by every permission mode, so the completion rule stays per lane:
     // an inspect launch is told not to change the task's status.
     expect(text).not.toMatch(/(?:waylode|gitpulse)_complete_task/);

@@ -83,7 +83,9 @@
           {/if}
         </div>
         <p class="text-micro text-textMuted mt-0.5">
-          {$modStore.error ?? $modStore.safeModeReason ?? "A mod stays off until you enable it. Enabling it approves exactly the files shown here; if they change, it switches itself off again."}
+          {$modStore.error ??
+            $modStore.safeModeReason ??
+            "A mod stays off until you enable it. Enabling it approves exactly the files shown here; if they change, it switches itself off again."}
         </p>
       </div>
       <div class="flex items-center gap-2 shrink-0">
@@ -212,7 +214,10 @@
                 {#if mod.cssBytes === null || mod.cssBytes === undefined}
                   <span class="text-textMuted">none</span>
                 {:else}
-                  <span class="text-textMuted">{mod.cssBytes} bytes (it can only change colours, borders, shadows, fonts and padding inside the app's panes)</span>
+                  <span class="text-textMuted">
+                    {mod.cssBytes} bytes (it can only change colours, borders, shadows, fonts and padding inside the app's
+                    panes)
+                  </span>
                   {#if mod.sanitizedCss}
                     <pre
                       class="mt-0.5 max-h-48 overflow-auto rounded-lg border border-edge bg-background/60 p-2 font-mono text-textMuted whitespace-pre"

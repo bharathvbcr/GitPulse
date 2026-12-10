@@ -200,29 +200,43 @@
     <div class="flex flex-wrap items-center gap-2">
       <nav
         aria-label="Folder"
-        class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-meta transition-opacity {query.trim() ? 'opacity-50' : ''}"
+        class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5 text-meta transition-opacity {query.trim()
+          ? 'opacity-50'
+          : ''}"
       >
         <button
           type="button"
-          class="rounded px-1 py-0.5 hover:bg-surfaceHover {dir === '' ? 'font-semibold text-textPrimary' : 'text-textMuted'}"
+          class="rounded px-1 py-0.5 hover:bg-surfaceHover {dir === ''
+            ? 'font-semibold text-textPrimary'
+            : 'text-textMuted'}"
           aria-current={dir === "" ? "location" : undefined}
           data-browse-crumb=""
           onclick={() => openFolder("")}
-        >{subject.name}</button>
+        >
+          {subject.name}
+        </button>
         {#each crumbs as crumb (crumb.path)}
           <ChevronRight size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
           <button
             type="button"
-            class="max-w-48 truncate rounded px-1 py-0.5 hover:bg-surfaceHover {crumb.path === dir ? 'font-semibold text-textPrimary' : 'text-textMuted'}"
+            class="max-w-48 truncate rounded px-1 py-0.5 hover:bg-surfaceHover {crumb.path === dir
+              ? 'font-semibold text-textPrimary'
+              : 'text-textMuted'}"
             aria-current={crumb.path === dir ? "location" : undefined}
             data-browse-crumb={crumb.path}
             onclick={() => openFolder(crumb.path)}
-          >{crumb.name}</button>
+          >
+            {crumb.name}
+          </button>
         {/each}
       </nav>
       <label class="relative w-56 max-w-full">
         <span class="sr-only">Search all images</span>
-        <Search size={13} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
+        <Search
+          size={13}
+          class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+          aria-hidden="true"
+        />
         <input
           bind:this={searchEl}
           bind:value={query}
@@ -247,9 +261,19 @@
       {:else if list.total === 0}
         This repository has no image files. Its tab shows initials.
       {:else if query.trim() !== ""}
-        {view.total === 0 ? "No images match" : view.total === 1 ? "1 image matches" : `${view.total} images match`}{view.total > MAX_BROWSE_SHOWN ? `; showing the first ${MAX_BROWSE_SHOWN}` : ""}
+        {view.total === 0
+          ? "No images match"
+          : view.total === 1
+            ? "1 image matches"
+            : `${view.total} images match`}{view.total > MAX_BROWSE_SHOWN
+          ? `; showing the first ${MAX_BROWSE_SHOWN}`
+          : ""}
       {:else}
-        {list.total === 1 ? "1 image" : `${list.total} images`} in this repository{list.total > list.paths.length ? `; the first ${list.paths.length} can be browsed` : ""}{view.total > MAX_BROWSE_SHOWN ? `. This folder shows ${MAX_BROWSE_SHOWN} of ${view.total}: filter to find the rest` : ""}
+        {list.total === 1 ? "1 image" : `${list.total} images`} in this repository{list.total > list.paths.length
+          ? `; the first ${list.paths.length} can be browsed`
+          : ""}{view.total > MAX_BROWSE_SHOWN
+          ? `. This folder shows ${MAX_BROWSE_SHOWN} of ${view.total}: filter to find the rest`
+          : ""}
       {/if}
     </div>
 
@@ -338,6 +362,8 @@
       disabled={!canUse}
       data-browse-use
       onclick={() => use()}
-    >Use as logo</button>
+    >
+      Use as logo
+    </button>
   {/snippet}
 </Dialog>

@@ -19,13 +19,11 @@ describe("scripts/brand-rename.mjs contract", () => {
     );
   });
 
-  it("renames UI standalone \"GitPulse\" strings while keeping explicit allowlisted internal sites", () => {
+  it('renames UI standalone "GitPulse" strings while keeping explicit allowlisted internal sites', () => {
     expect(applyRename('let title = "GitPulse";', "svelte", "src/lib/components/Logo.svelte")).toBe(
       'let title = "Waylode";',
     );
-    expect(applyRename('return "GitPulse";', "ts", "src/lib/desktop/windowChrome.ts")).toBe(
-      'return "Waylode";',
-    );
+    expect(applyRename('return "GitPulse";', "ts", "src/lib/desktop/windowChrome.ts")).toBe('return "Waylode";');
     expect(applyRename('const APP: &str = "GitPulse";', "rust", "src-tauri/src/workbench/notifications/graft.rs")).toBe(
       'const APP: &str = "Waylode";',
     );
@@ -97,7 +95,7 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
 `;
     const renamedAgy = applyRename(agyPlugin, "rust", "src-tauri/src/workbench/agy_plugin.rs");
     expect(renamedAgy).toContain('"Open Waylode settings."');
-    expect(renamedAgy).toContain('GitPulse safety hook binary is missing');
+    expect(renamedAgy).toContain("GitPulse safety hook binary is missing");
   });
 
   it("never leaves unrenamed reader-facing GitPulse occurrences in the live repository", () => {
@@ -146,7 +144,7 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
   });
 
   it("follows template literals through nested templates and keeps comments inside them", () => {
-    const ts = "const m = `Quit GitPulse ${n > 1 ? `(${n} GitPulse tabs)` : /* GitPulse */ \"\"} now`;";
+    const ts = 'const m = `Quit GitPulse ${n > 1 ? `(${n} GitPulse tabs)` : /* GitPulse */ ""} now`;';
     const out = applyRename(ts, "ts");
     expect(out).toContain("Quit Waylode");
     expect(out).toContain("(${n} Waylode tabs)");
@@ -157,8 +155,8 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
     expect(applyRename('const re = /"/;\n// GitPulse note\nconst s = "GitPulse ok";', "ts")).toBe(
       'const re = /"/;\n// GitPulse note\nconst s = "Waylode ok";',
     );
-    expect(applyRename("let q = '\"';\n// GitPulse note\nlet s = \"GitPulse ok\";", "rust")).toBe(
-      "let q = '\"';\n// GitPulse note\nlet s = \"Waylode ok\";",
+    expect(applyRename('let q = \'"\';\n// GitPulse note\nlet s = "GitPulse ok";', "rust")).toBe(
+      'let q = \'"\';\n// GitPulse note\nlet s = "Waylode ok";',
     );
   });
 
@@ -170,7 +168,8 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
   });
 
   it("leaves Svelte comments and styles alone", () => {
-    const svelte = '<script lang="ts">\n  // GitPulse\n  const t = "Open GitPulse";\n</script>\n<!-- GitPulse -->\n<h1>Welcome to GitPulse</h1>\n<style>/* GitPulse */</style>';
+    const svelte =
+      '<script lang="ts">\n  // GitPulse\n  const t = "Open GitPulse";\n</script>\n<!-- GitPulse -->\n<h1>Welcome to GitPulse</h1>\n<style>/* GitPulse */</style>';
     const out = applyRename(svelte, "svelte");
     expect(out).toContain("// GitPulse");
     expect(out).toContain('"Open Waylode"');

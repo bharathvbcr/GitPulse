@@ -227,11 +227,7 @@
   const floatingBadge = $derived.by(() => {
     if (!hoverPick) return null;
     if (lockedPick && isSameElementNode(lockedPick, hoverPick)) return null;
-    const placement = computeFloatingPlacement(
-      hoverPick.rect,
-      hoverPick.viewport_width,
-      hoverPick.viewport_height,
-    );
+    const placement = computeFloatingPlacement(hoverPick.rect, hoverPick.viewport_width, hoverPick.viewport_height);
     const tx = placement.alignX === "right" ? "-100%" : placement.alignX === "center" ? "-50%" : "0";
     const ty = placement.placeY === "above" ? "-100%" : "0";
     return {
@@ -345,10 +341,7 @@
   }
 
   function scheduleHoverInspect(pt: SurfacePoint) {
-    if (
-      lastInspectCoords &&
-      Math.hypot(pt.x - lastInspectCoords.x, pt.y - lastInspectCoords.y) < 2
-    ) {
+    if (lastInspectCoords && Math.hypot(pt.x - lastInspectCoords.x, pt.y - lastInspectCoords.y) < 2) {
       return;
     }
     pendingHover = pt;
@@ -360,10 +353,13 @@
       return;
     }
     if (hoverTimer === null) {
-      hoverTimer = setTimeout(() => {
-        hoverTimer = null;
-        void flushHoverInspect();
-      }, Math.max(0, 45 - elapsed));
+      hoverTimer = setTimeout(
+        () => {
+          hoverTimer = null;
+          void flushHoverInspect();
+        },
+        Math.max(0, 45 - elapsed),
+      );
     }
   }
 
@@ -401,10 +397,13 @@
           if (elapsed >= 45) {
             void flushHoverInspect();
           } else if (hoverTimer === null) {
-            hoverTimer = setTimeout(() => {
-              hoverTimer = null;
-              void flushHoverInspect();
-            }, Math.max(0, 45 - elapsed));
+            hoverTimer = setTimeout(
+              () => {
+                hoverTimer = null;
+                void flushHoverInspect();
+              },
+              Math.max(0, 45 - elapsed),
+            );
           }
         }
       }
@@ -420,9 +419,7 @@
       yPct: (pt.y / pt.height) * 100,
     };
     if (!lockedPick) {
-      const movedEnough =
-        !lastInspectCoords ||
-        Math.hypot(pt.x - lastInspectCoords.x, pt.y - lastInspectCoords.y) >= 4;
+      const movedEnough = !lastInspectCoords || Math.hypot(pt.x - lastInspectCoords.x, pt.y - lastInspectCoords.y) >= 4;
       if (movedEnough) {
         hoverStackIndex = 0;
         hoverAncestorDepth = 0;
@@ -586,13 +583,10 @@
       hoverAncestorDepth = targetDepth;
       const seq = ++hoverSeq;
       try {
-        const picked = await onInspectPoint(
-          lastInspectCoords.x,
-          lastInspectCoords.y,
-          rect.width,
-          rect.height,
-          { stackIndex: hoverStackIndex, ancestorDepth: targetDepth },
-        );
+        const picked = await onInspectPoint(lastInspectCoords.x, lastInspectCoords.y, rect.width, rect.height, {
+          stackIndex: hoverStackIndex,
+          ancestorDepth: targetDepth,
+        });
         if (!disposed && seq === hoverSeq) {
           recordViewport(picked);
           hoverPick = picked;
@@ -666,13 +660,10 @@
       hoverAncestorDepth = 0;
       const seq = ++hoverSeq;
       try {
-        const picked = await onInspectPoint(
-          lastInspectCoords.x,
-          lastInspectCoords.y,
-          rect.width,
-          rect.height,
-          { stackIndex: next, ancestorDepth: 0 },
-        );
+        const picked = await onInspectPoint(lastInspectCoords.x, lastInspectCoords.y, rect.width, rect.height, {
+          stackIndex: next,
+          ancestorDepth: 0,
+        });
         if (!disposed && seq === hoverSeq) {
           recordViewport(picked);
           hoverPick = picked;
@@ -938,10 +929,7 @@
     const target = event.target as HTMLElement | null;
     const inSearch = Boolean(searchInputEl && target === searchInputEl);
     const inInput = Boolean(
-      target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable),
+      target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable),
     );
 
     if (inSearch) {
@@ -1030,9 +1018,7 @@
     }
 
     if (event.key === "Tab") {
-      const stackLen = lockedPick
-        ? (lockedPick.stack?.length ?? 0)
-        : (hoverPick?.stack?.length ?? 0);
+      const stackLen = lockedPick ? (lockedPick.stack?.length ?? 0) : (hoverPick?.stack?.length ?? 0);
       if (stackLen > 1) {
         event.preventDefault();
         event.stopPropagation();
@@ -1132,14 +1118,8 @@
 
   <!-- Crosshair lines while hovering -->
   {#if hoverCursor}
-    <div
-      class="pointer-events-none absolute inset-y-0 w-px bg-accent/45"
-      style="left:{hoverCursor.xPct}%"
-    ></div>
-    <div
-      class="pointer-events-none absolute inset-x-0 h-px bg-accent/45"
-      style="top:{hoverCursor.yPct}%"
-    ></div>
+    <div class="pointer-events-none absolute inset-y-0 w-px bg-accent/45" style="left:{hoverCursor.xPct}%"></div>
+    <div class="pointer-events-none absolute inset-x-0 h-px bg-accent/45" style="top:{hoverCursor.yPct}%"></div>
   {/if}
 
   <!-- Multi-pick overlays -->
@@ -1151,7 +1131,9 @@
         style="left:{box.left}%;top:{box.top}%;width:{box.width}%;height:{box.height}%"
         data-testid="browser-pick-multipick-box"
       >
-        <span class="inline-flex items-center justify-center rounded-full bg-ok px-1.5 py-0.5 font-mono text-micro font-semibold text-onOk tabular-nums">
+        <span
+          class="inline-flex items-center justify-center rounded-full bg-ok px-1.5 py-0.5 font-mono text-micro font-semibold text-onOk tabular-nums"
+        >
           {idx + 1}
         </span>
       </div>
@@ -1165,7 +1147,9 @@
       {@const box = rectToOverlayPercent(match.rect, vp.width, vp.height)}
       {#if box}
         <div
-          class="pointer-events-none absolute border {idx === searchMatchIndex ? 'border-info/90 bg-info/15' : 'border-info/65 bg-info/10'}"
+          class="pointer-events-none absolute border {idx === searchMatchIndex
+            ? 'border-info/90 bg-info/15'
+            : 'border-info/65 bg-info/10'}"
           style="left:{box.left}%;top:{box.top}%;width:{box.width}%;height:{box.height}%"
           data-testid="browser-pick-search-match"
         ></div>
@@ -1178,25 +1162,30 @@
     {#if showBoxModel && !lockedPick}
       <div
         class="pointer-events-none absolute bg-warn/15 border border-warn/65"
-        style="left:{hoverBoxOverlay.margin.left}%;top:{hoverBoxOverlay.margin.top}%;width:{hoverBoxOverlay.margin.width}%;height:{hoverBoxOverlay.margin.height}%"
+        style="left:{hoverBoxOverlay.margin.left}%;top:{hoverBoxOverlay.margin.top}%;width:{hoverBoxOverlay.margin
+          .width}%;height:{hoverBoxOverlay.margin.height}%"
       ></div>
       <div
         class="pointer-events-none absolute border border-accent bg-accent/15"
-        style="left:{hoverBoxOverlay.border.left}%;top:{hoverBoxOverlay.border.top}%;width:{hoverBoxOverlay.border.width}%;height:{hoverBoxOverlay.border.height}%"
+        style="left:{hoverBoxOverlay.border.left}%;top:{hoverBoxOverlay.border.top}%;width:{hoverBoxOverlay.border
+          .width}%;height:{hoverBoxOverlay.border.height}%"
         data-testid="browser-pick-highlight"
       ></div>
       <div
         class="pointer-events-none absolute bg-ok/15"
-        style="left:{hoverBoxOverlay.padding.left}%;top:{hoverBoxOverlay.padding.top}%;width:{hoverBoxOverlay.padding.width}%;height:{hoverBoxOverlay.padding.height}%"
+        style="left:{hoverBoxOverlay.padding.left}%;top:{hoverBoxOverlay.padding.top}%;width:{hoverBoxOverlay.padding
+          .width}%;height:{hoverBoxOverlay.padding.height}%"
       ></div>
       <div
         class="pointer-events-none absolute bg-accent/15"
-        style="left:{hoverBoxOverlay.content.left}%;top:{hoverBoxOverlay.content.top}%;width:{hoverBoxOverlay.content.width}%;height:{hoverBoxOverlay.content.height}%"
+        style="left:{hoverBoxOverlay.content.left}%;top:{hoverBoxOverlay.content.top}%;width:{hoverBoxOverlay.content
+          .width}%;height:{hoverBoxOverlay.content.height}%"
       ></div>
     {:else}
       <div
         class="pointer-events-none absolute border border-accent bg-accent/15"
-        style="left:{hoverBoxOverlay.border.left}%;top:{hoverBoxOverlay.border.top}%;width:{hoverBoxOverlay.border.width}%;height:{hoverBoxOverlay.border.height}%"
+        style="left:{hoverBoxOverlay.border.left}%;top:{hoverBoxOverlay.border.top}%;width:{hoverBoxOverlay.border
+          .width}%;height:{hoverBoxOverlay.border.height}%"
         data-testid={lockedPick ? "browser-pick-hover-highlight" : "browser-pick-highlight"}
       ></div>
     {/if}
@@ -1207,25 +1196,30 @@
     {#if showBoxModel}
       <div
         class="pointer-events-none absolute bg-warn/15 border border-warn/65"
-        style="left:{lockedBoxOverlay.margin.left}%;top:{lockedBoxOverlay.margin.top}%;width:{lockedBoxOverlay.margin.width}%;height:{lockedBoxOverlay.margin.height}%"
+        style="left:{lockedBoxOverlay.margin.left}%;top:{lockedBoxOverlay.margin.top}%;width:{lockedBoxOverlay.margin
+          .width}%;height:{lockedBoxOverlay.margin.height}%"
       ></div>
       <div
         class="pointer-events-none absolute border-2 border-accent bg-accent/15"
-        style="left:{lockedBoxOverlay.border.left}%;top:{lockedBoxOverlay.border.top}%;width:{lockedBoxOverlay.border.width}%;height:{lockedBoxOverlay.border.height}%"
+        style="left:{lockedBoxOverlay.border.left}%;top:{lockedBoxOverlay.border.top}%;width:{lockedBoxOverlay.border
+          .width}%;height:{lockedBoxOverlay.border.height}%"
         data-testid="browser-pick-highlight"
       ></div>
       <div
         class="pointer-events-none absolute bg-ok/15"
-        style="left:{lockedBoxOverlay.padding.left}%;top:{lockedBoxOverlay.padding.top}%;width:{lockedBoxOverlay.padding.width}%;height:{lockedBoxOverlay.padding.height}%"
+        style="left:{lockedBoxOverlay.padding.left}%;top:{lockedBoxOverlay.padding.top}%;width:{lockedBoxOverlay.padding
+          .width}%;height:{lockedBoxOverlay.padding.height}%"
       ></div>
       <div
         class="pointer-events-none absolute bg-accent/15"
-        style="left:{lockedBoxOverlay.content.left}%;top:{lockedBoxOverlay.content.top}%;width:{lockedBoxOverlay.content.width}%;height:{lockedBoxOverlay.content.height}%"
+        style="left:{lockedBoxOverlay.content.left}%;top:{lockedBoxOverlay.content.top}%;width:{lockedBoxOverlay.content
+          .width}%;height:{lockedBoxOverlay.content.height}%"
       ></div>
     {:else}
       <div
         class="pointer-events-none absolute border-2 border-accent bg-accent/15"
-        style="left:{lockedBoxOverlay.border.left}%;top:{lockedBoxOverlay.border.top}%;width:{lockedBoxOverlay.border.width}%;height:{lockedBoxOverlay.border.height}%"
+        style="left:{lockedBoxOverlay.border.left}%;top:{lockedBoxOverlay.border.top}%;width:{lockedBoxOverlay.border
+          .width}%;height:{lockedBoxOverlay.border.height}%"
         data-testid="browser-pick-highlight"
       ></div>
     {/if}
@@ -1260,7 +1254,8 @@
   {#if floatingBadge}
     <div
       class="pointer-events-none absolute flex items-center gap-1.5 rounded-full border border-edgeStrong bg-surface px-2.5 py-1 text-micro text-textPrimary shadow-pop max-w-[360px]"
-      style="left:{floatingBadge.placement.leftPct}%;top:{floatingBadge.placement.topPct}%;transform:{floatingBadge.transform}"
+      style="left:{floatingBadge.placement.leftPct}%;top:{floatingBadge.placement
+        .topPct}%;transform:{floatingBadge.transform}"
       data-testid="browser-pick-floating-badge"
     >
       <span class="font-mono font-medium text-accent truncate">{pickDisplayLabel(floatingBadge.pick)}</span>
@@ -1298,7 +1293,10 @@
     onpointerdown={stopBubble}
     onclick={stopBubble}
   >
-    <span class="flex items-center gap-1 text-micro font-medium text-textPrimary px-1 shrink-0" data-testid="browser-pick-status">
+    <span
+      class="flex items-center gap-1 text-micro font-medium text-textPrimary px-1 shrink-0"
+      data-testid="browser-pick-status"
+    >
       {#if hoverInspecting || lockInspecting || refreshing || sending || busy}
         <LoaderCircle size={11} class="animate-spin text-accent" />
       {/if}
@@ -1470,7 +1468,11 @@
   <!-- Click-to-Lock Inspector HUD -->
   {#if lockedPick}
     <div
-      class="absolute {hudDock === 'top' ? (searchOpen ? 'top-24' : 'top-12') : 'bottom-2.5'} left-1/2 -translate-x-1/2 w-[min(760px,calc(100%-20px))] max-h-[60%] flex flex-col gap-2 gp-card p-2.5 shadow-float cursor-default overflow-hidden"
+      class="absolute {hudDock === 'top'
+        ? searchOpen
+          ? 'top-24'
+          : 'top-12'
+        : 'bottom-2.5'} left-1/2 -translate-x-1/2 w-[min(760px,calc(100%-20px))] max-h-[60%] flex flex-col gap-2 gp-card p-2.5 shadow-float cursor-default overflow-hidden"
       data-testid="browser-pick-hud"
       data-dock={hudDock}
       onpointerenter={() => {
@@ -1497,7 +1499,9 @@
             <span class="gp-chip shrink-0" data-size="inline" data-tone="info">{lockedPick.role}</span>
           {/if}
           {#if lockedPick.pointer_events_none}
-            <span class="gp-chip shrink-0" data-size="inline" data-tone="warn" data-testid="browser-pick-no-pointer">no-pointer</span>
+            <span class="gp-chip shrink-0" data-size="inline" data-tone="warn" data-testid="browser-pick-no-pointer">
+              no-pointer
+            </span>
           {/if}
           {#if lockedPick.in_shadow_dom}
             <span class="gp-chip shrink-0" data-size="inline" data-tone="warn">shadow</span>
@@ -1534,7 +1538,10 @@
               >
                 <ChevronLeft size={12} />
               </button>
-              <span class="flex items-center gap-1 px-1 font-mono text-micro text-textMuted tabular-nums" data-testid="browser-pick-layer">
+              <span
+                class="flex items-center gap-1 px-1 font-mono text-micro text-textMuted tabular-nums"
+                data-testid="browser-pick-layer"
+              >
                 <Layers size={10} />
                 Layer {(lockedPick.stack_index ?? 0) + 1}/{lockedPick.stack!.length}
               </span>
@@ -1659,7 +1666,9 @@
               {/if}
               <button
                 type="button"
-                class="shrink-0 rounded px-1.5 py-0.5 {crumb.active ? 'bg-accent/15 text-accent border border-accent/65 font-medium' : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                class="shrink-0 rounded px-1.5 py-0.5 {crumb.active
+                  ? 'bg-accent/15 text-accent border border-accent/65 font-medium'
+                  : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
                 onclick={() => void jumpToAncestorDepth(crumb.depth, crumb.node)}
               >
                 {pickDisplayLabel(crumb.node)}
@@ -1687,318 +1696,327 @@
           </div>
         {/if}
 
-      <!-- Tabs + Quick Copy bar -->
-      <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <div
-          class="gp-segmented"
-          class:gp-liquid-tabs={macos}
-          data-size="sm"
-          role="tablist"
-          aria-label="Inspector details"
-        >
-          {#each INSPECTOR_TABS as tab (tab.id)}
-            <button
-              type="button"
-              role="tab"
-              class="gp-seg-btn"
-              aria-selected={activeTab === tab.id}
-              data-active={activeTab === tab.id}
-              data-testid="browser-pick-tab-{tab.id}"
-              onclick={() => (activeTab = tab.id)}
-            >
-              {#if macos && activeTab === tab.id}
-                <span
-                  class="gp-liquid-selection gp-gpu"
-                  aria-hidden="true"
-                  in:receiveSelection={{ key: "inspector-tab" }}
-                  out:sendSelection={{ key: "inspector-tab" }}
-                ></span>
-              {/if}
-              <span>{tab.label}</span>
-            </button>
-          {/each}
-        </div>
-
-        <div class="flex flex-wrap items-center gap-1">
-          <button
-            type="button"
-            class="gp-btn"
+        <!-- Tabs + Quick Copy bar -->
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <div
+            class="gp-segmented"
+            class:gp-liquid-tabs={macos}
             data-size="sm"
-            title="Copy CSS selector (C)"
-            data-testid="browser-pick-copy-selector"
-            onclick={() => void copySelector()}
+            role="tablist"
+            aria-label="Inspector details"
           >
-            {#if copiedKind === "selector"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
-            <span>{copiedKind === "selector" ? "Copied" : "Copy selector"}</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            title="Copy computed styles"
-            data-testid="browser-pick-copy-styles"
-            disabled={!formatComputedStylesCss(lockedPick)}
-            onclick={() => void copyStyles()}
-          >
-            {#if copiedKind === "styles"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
-            <span>{copiedKind === "styles" ? "Copied" : "Copy styles"}</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            title="Copy HTML snippet"
-            data-testid="browser-pick-copy-html"
-            onclick={() => void copyHtml()}
-          >
-            {#if copiedKind === "html"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
-            <span>{copiedKind === "html" ? "Copied" : "Copy HTML"}</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            title="Copy cropped element image"
-            data-testid="browser-pick-copy-image"
-            onclick={() => void copyElementImage()}
-          >
-            {#if copiedKind === "image"}<Check size={11} class="text-ok" />{:else}<Image size={11} />{/if}
-            <span>{copiedKind === "image" ? "Copied" : "Copy image"}</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Tab content drawer -->
-      <div class="min-h-0 max-h-36 overflow-y-auto rounded-lg border border-border/35 bg-background/80 p-2 text-meta">
-        {#if activeTab === "info"}
-          <div class="space-y-1.5" data-testid="browser-pick-panel-info">
-            <div class="flex items-start gap-2">
-              <span class="w-24 shrink-0 text-textMuted">Selector</span>
-              <span class="font-mono text-textPrimary break-all select-text">{lockedPick.selector}</span>
-            </div>
-            {#if lockedPick.test_id}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Test ID</span>
-                <span class="font-mono text-ok select-text">{lockedPick.test_id}</span>
-              </div>
-            {/if}
-            {#if lockedPick.role || lockedPick.accessible_name}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Accessibility</span>
-                <span class="text-textPrimary select-text">
-                  {#if lockedPick.role}<span class="font-mono">{lockedPick.role}</span>{/if}
-                  {#if lockedPick.role && lockedPick.accessible_name} · {/if}
-                  {#if lockedPick.accessible_name}<span>"{lockedPick.accessible_name}"</span>{/if}
-                </span>
-              </div>
-            {/if}
-            {#if lockedPick.text}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Text</span>
-                <span class="text-textPrimary break-words select-text">{lockedPick.text}</span>
-              </div>
-            {/if}
-            {#if lockedPick.url}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">URL</span>
-                <span class="font-mono text-textMuted break-all select-text">{lockedPick.url}</span>
-              </div>
-            {/if}
-            {#if lockedPick.in_iframe && lockedPick.frame_url}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Frame URL</span>
-                <span class="font-mono text-info break-all select-text">{lockedPick.frame_url}</span>
-              </div>
-            {/if}
-            {#if lockedPick.in_shadow_dom}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Shadow host</span>
-                <span class="font-mono text-warn break-all select-text">{lockedPick.shadow_host || "open shadow root"}</span>
-              </div>
-            {/if}
-            {#if (lockedPick.attributes?.length ?? 0) > 0}
-              <div class="flex items-start gap-2">
-                <span class="w-24 shrink-0 text-textMuted">Attributes</span>
-                <div class="flex flex-wrap gap-1 min-w-0">
-                  {#each lockedPick.attributes ?? [] as attr, i (`${attr.name}:${i}`)}
-                    <span class="gp-chip font-mono" data-size="inline" data-tone="neutral">
-                      {attr.name}="{attr.value}"
-                    </span>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
-        {:else if activeTab === "styles"}
-          <div class="space-y-1.5" data-testid="browser-pick-panel-styles">
-            {#if lockedPick.styles}
-              <div class="flex flex-wrap items-center gap-3 pb-1">
-                {#if lockedPick.styles.color}
-                  <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
-                    <span
-                      class="inline-block h-3 w-3 rounded-sm border border-edge"
-                      style="background-color:{lockedPick.styles.color}"
-                    ></span>
-                    <span>Color: {lockedPick.styles.color}</span>
-                  </span>
+            {#each INSPECTOR_TABS as tab (tab.id)}
+              <button
+                type="button"
+                role="tab"
+                class="gp-seg-btn"
+                aria-selected={activeTab === tab.id}
+                data-active={activeTab === tab.id}
+                data-testid="browser-pick-tab-{tab.id}"
+                onclick={() => (activeTab = tab.id)}
+              >
+                {#if macos && activeTab === tab.id}
+                  <span
+                    class="gp-liquid-selection gp-gpu"
+                    aria-hidden="true"
+                    in:receiveSelection={{ key: "inspector-tab" }}
+                    out:sendSelection={{ key: "inspector-tab" }}
+                  ></span>
                 {/if}
-                {#if lockedPick.styles.background_color}
-                  <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
-                    <span
-                      class="inline-block h-3 w-3 rounded-sm border border-edge"
-                      style="background-color:{lockedPick.styles.background_color}"
-                    ></span>
-                    <span>Background: {lockedPick.styles.background_color}</span>
-                  </span>
-                {/if}
-              </div>
-              {#if styleRows.length > 0}
-                <div class="grid grid-cols-2 gap-x-4 gap-y-1">
-                  {#each styleRows as row (row.label)}
-                    <div class="flex items-center justify-between gap-2 min-w-0">
-                      <span class="text-textMuted shrink-0">{row.label}</span>
-                      <span class="font-mono text-micro text-textPrimary truncate">{row.value}</span>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="text-textMuted">No non-default computed styles reported.</div>
-              {/if}
-            {:else}
-              <div class="text-textMuted">Computed styles unavailable for this selection.</div>
-            {/if}
-          </div>
-        {:else if activeTab === "box"}
-          <div class="flex flex-col items-center justify-center py-1" data-testid="browser-pick-panel-box">
-            <div class="w-full max-w-sm rounded border border-warn/65 bg-warn/15 p-1.5 text-center font-mono text-micro">
-              <div class="flex items-center justify-between text-warn px-1">
-                <span>margin</span>
-                <span class="tabular-nums">{fmtSide(boxModelSides.margin.top)}</span>
-                <span></span>
-              </div>
-              <div class="flex items-center gap-1.5 mt-1">
-                <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.left)}</span>
-                <div class="flex-1 rounded border border-border/65 bg-surface p-1.5">
-                  <div class="flex items-center justify-between text-textMuted px-1">
-                    <span>border</span>
-                    <span class="tabular-nums">{fmtSide(boxModelSides.border.top)}</span>
-                    <span></span>
-                  </div>
-                  <div class="flex items-center gap-1.5 mt-1">
-                    <span class="w-6 text-textMuted tabular-nums shrink-0">{fmtSide(boxModelSides.border.left)}</span>
-                    <div class="flex-1 rounded border border-ok/65 bg-ok/15 p-1.5">
-                      <div class="flex items-center justify-between text-ok px-1">
-                        <span>padding</span>
-                        <span class="tabular-nums">{fmtSide(boxModelSides.padding.top)}</span>
-                        <span></span>
-                      </div>
-                      <div class="flex items-center gap-1.5 mt-1">
-                        <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.left)}</span>
-                        <div class="flex-1 rounded border border-accent bg-accent/15 px-2 py-1 text-accent font-medium tabular-nums">
-                          {contentBoxSize.width} × {contentBoxSize.height}
-                        </div>
-                        <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.right)}</span>
-                      </div>
-                      <div class="text-ok tabular-nums mt-0.5">{fmtSide(boxModelSides.padding.bottom)}</div>
-                    </div>
-                    <span class="w-6 text-textMuted tabular-nums shrink-0">{fmtSide(boxModelSides.border.right)}</span>
-                  </div>
-                  <div class="text-textMuted tabular-nums mt-0.5">{fmtSide(boxModelSides.border.bottom)}</div>
-                </div>
-                <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.right)}</span>
-              </div>
-              <div class="text-warn tabular-nums mt-0.5">{fmtSide(boxModelSides.margin.bottom)}</div>
-            </div>
-          </div>
-        {:else if activeTab === "html"}
-          <pre
-            class="font-mono text-micro text-textPrimary whitespace-pre-wrap break-all select-text"
-            data-testid="browser-pick-panel-html"
-          >{lockedPick.html_snippet || `<${lockedPick.tag}>`}</pre>
-        {/if}
-      </div>
-
-      {#if inspectError}
-        <div class="text-micro text-danger" role="status">{inspectError}</div>
-      {/if}
-
-      <!-- Agent Send bar -->
-      {#if onConfirmSend}
-        {#if picks.length > 0}
-          <div class="flex flex-wrap items-center gap-1" data-testid="browser-pick-tray">
-            {#each picks as item, idx (`${item.selector}:${idx}`)}
-              <span class="gp-chip" data-kind="removable" data-tone="accent">
-                <span class="font-mono truncate max-w-44">{idx + 1}. {pickDisplayLabel(item)}</span>
-                <button
-                  type="button"
-                  class="gp-icon-btn"
-                  data-size="sm"
-                  aria-label="Remove {pickDisplayLabel(item)}"
-                  onclick={() => removePick(idx)}
-                >
-                  ×
-                </button>
-              </span>
+                <span>{tab.label}</span>
+              </button>
             {/each}
           </div>
+
+          <div class="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              title="Copy CSS selector (C)"
+              data-testid="browser-pick-copy-selector"
+              onclick={() => void copySelector()}
+            >
+              {#if copiedKind === "selector"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
+              <span>{copiedKind === "selector" ? "Copied" : "Copy selector"}</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              title="Copy computed styles"
+              data-testid="browser-pick-copy-styles"
+              disabled={!formatComputedStylesCss(lockedPick)}
+              onclick={() => void copyStyles()}
+            >
+              {#if copiedKind === "styles"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
+              <span>{copiedKind === "styles" ? "Copied" : "Copy styles"}</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              title="Copy HTML snippet"
+              data-testid="browser-pick-copy-html"
+              onclick={() => void copyHtml()}
+            >
+              {#if copiedKind === "html"}<Check size={11} class="text-ok" />{:else}<Copy size={11} />{/if}
+              <span>{copiedKind === "html" ? "Copied" : "Copy HTML"}</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              title="Copy cropped element image"
+              data-testid="browser-pick-copy-image"
+              onclick={() => void copyElementImage()}
+            >
+              {#if copiedKind === "image"}<Check size={11} class="text-ok" />{:else}<Image size={11} />{/if}
+              <span>{copiedKind === "image" ? "Copied" : "Copy image"}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab content drawer -->
+        <div class="min-h-0 max-h-36 overflow-y-auto rounded-lg border border-border/35 bg-background/80 p-2 text-meta">
+          {#if activeTab === "info"}
+            <div class="space-y-1.5" data-testid="browser-pick-panel-info">
+              <div class="flex items-start gap-2">
+                <span class="w-24 shrink-0 text-textMuted">Selector</span>
+                <span class="font-mono text-textPrimary break-all select-text">{lockedPick.selector}</span>
+              </div>
+              {#if lockedPick.test_id}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Test ID</span>
+                  <span class="font-mono text-ok select-text">{lockedPick.test_id}</span>
+                </div>
+              {/if}
+              {#if lockedPick.role || lockedPick.accessible_name}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Accessibility</span>
+                  <span class="text-textPrimary select-text">
+                    {#if lockedPick.role}<span class="font-mono">{lockedPick.role}</span>{/if}
+                    {#if lockedPick.role && lockedPick.accessible_name}
+                      ·
+                    {/if}
+                    {#if lockedPick.accessible_name}<span>"{lockedPick.accessible_name}"</span>{/if}
+                  </span>
+                </div>
+              {/if}
+              {#if lockedPick.text}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Text</span>
+                  <span class="text-textPrimary break-words select-text">{lockedPick.text}</span>
+                </div>
+              {/if}
+              {#if lockedPick.url}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">URL</span>
+                  <span class="font-mono text-textMuted break-all select-text">{lockedPick.url}</span>
+                </div>
+              {/if}
+              {#if lockedPick.in_iframe && lockedPick.frame_url}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Frame URL</span>
+                  <span class="font-mono text-info break-all select-text">{lockedPick.frame_url}</span>
+                </div>
+              {/if}
+              {#if lockedPick.in_shadow_dom}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Shadow host</span>
+                  <span class="font-mono text-warn break-all select-text">
+                    {lockedPick.shadow_host || "open shadow root"}
+                  </span>
+                </div>
+              {/if}
+              {#if (lockedPick.attributes?.length ?? 0) > 0}
+                <div class="flex items-start gap-2">
+                  <span class="w-24 shrink-0 text-textMuted">Attributes</span>
+                  <div class="flex flex-wrap gap-1 min-w-0">
+                    {#each lockedPick.attributes ?? [] as attr, i (`${attr.name}:${i}`)}
+                      <span class="gp-chip font-mono" data-size="inline" data-tone="neutral">
+                        {attr.name}="{attr.value}"
+                      </span>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {:else if activeTab === "styles"}
+            <div class="space-y-1.5" data-testid="browser-pick-panel-styles">
+              {#if lockedPick.styles}
+                <div class="flex flex-wrap items-center gap-3 pb-1">
+                  {#if lockedPick.styles.color}
+                    <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+                      <span
+                        class="inline-block h-3 w-3 rounded-sm border border-edge"
+                        style="background-color:{lockedPick.styles.color}"
+                      ></span>
+                      <span>Color: {lockedPick.styles.color}</span>
+                    </span>
+                  {/if}
+                  {#if lockedPick.styles.background_color}
+                    <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+                      <span
+                        class="inline-block h-3 w-3 rounded-sm border border-edge"
+                        style="background-color:{lockedPick.styles.background_color}"
+                      ></span>
+                      <span>Background: {lockedPick.styles.background_color}</span>
+                    </span>
+                  {/if}
+                </div>
+                {#if styleRows.length > 0}
+                  <div class="grid grid-cols-2 gap-x-4 gap-y-1">
+                    {#each styleRows as row (row.label)}
+                      <div class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="text-textMuted shrink-0">{row.label}</span>
+                        <span class="font-mono text-micro text-textPrimary truncate">{row.value}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="text-textMuted">No non-default computed styles reported.</div>
+                {/if}
+              {:else}
+                <div class="text-textMuted">Computed styles unavailable for this selection.</div>
+              {/if}
+            </div>
+          {:else if activeTab === "box"}
+            <div class="flex flex-col items-center justify-center py-1" data-testid="browser-pick-panel-box">
+              <div
+                class="w-full max-w-sm rounded border border-warn/65 bg-warn/15 p-1.5 text-center font-mono text-micro"
+              >
+                <div class="flex items-center justify-between text-warn px-1">
+                  <span>margin</span>
+                  <span class="tabular-nums">{fmtSide(boxModelSides.margin.top)}</span>
+                  <span></span>
+                </div>
+                <div class="flex items-center gap-1.5 mt-1">
+                  <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.left)}</span>
+                  <div class="flex-1 rounded border border-border/65 bg-surface p-1.5">
+                    <div class="flex items-center justify-between text-textMuted px-1">
+                      <span>border</span>
+                      <span class="tabular-nums">{fmtSide(boxModelSides.border.top)}</span>
+                      <span></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 mt-1">
+                      <span class="w-6 text-textMuted tabular-nums shrink-0">{fmtSide(boxModelSides.border.left)}</span>
+                      <div class="flex-1 rounded border border-ok/65 bg-ok/15 p-1.5">
+                        <div class="flex items-center justify-between text-ok px-1">
+                          <span>padding</span>
+                          <span class="tabular-nums">{fmtSide(boxModelSides.padding.top)}</span>
+                          <span></span>
+                        </div>
+                        <div class="flex items-center gap-1.5 mt-1">
+                          <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.left)}</span>
+                          <div
+                            class="flex-1 rounded border border-accent bg-accent/15 px-2 py-1 text-accent font-medium tabular-nums"
+                          >
+                            {contentBoxSize.width} × {contentBoxSize.height}
+                          </div>
+                          <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.right)}</span>
+                        </div>
+                        <div class="text-ok tabular-nums mt-0.5">{fmtSide(boxModelSides.padding.bottom)}</div>
+                      </div>
+                      <span class="w-6 text-textMuted tabular-nums shrink-0">
+                        {fmtSide(boxModelSides.border.right)}
+                      </span>
+                    </div>
+                    <div class="text-textMuted tabular-nums mt-0.5">{fmtSide(boxModelSides.border.bottom)}</div>
+                  </div>
+                  <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.right)}</span>
+                </div>
+                <div class="text-warn tabular-nums mt-0.5">{fmtSide(boxModelSides.margin.bottom)}</div>
+              </div>
+            </div>
+          {:else if activeTab === "html"}
+            <pre
+              class="font-mono text-micro text-textPrimary whitespace-pre-wrap break-all select-text"
+              data-testid="browser-pick-panel-html">{lockedPick.html_snippet || `<${lockedPick.tag}>`}</pre>
+          {/if}
+        </div>
+
+        {#if inspectError}
+          <div class="text-micro text-danger" role="status">{inspectError}</div>
         {/if}
 
-        <div class="flex items-center gap-1.5">
-          <input
-            bind:value={note}
-            type="text"
-            placeholder="Add a note for the agent…"
-            aria-label="Note for agent"
-            data-testid="browser-pick-note"
-            class="gp-field flex-1 min-w-0"
-            data-size="sm"
-          />
-          <button
-            type="button"
-            class="gp-chip cursor-pointer shrink-0"
-            data-tone={includeStyles ? "accent" : "neutral"}
-            aria-pressed={includeStyles}
-            data-testid="browser-pick-include-styles"
-            onclick={() => (includeStyles = !includeStyles)}
-          >
-            Include styles
-          </button>
-          <button
-            type="button"
-            class="gp-btn shrink-0 {lockedInPicksIndex >= 0 ? 'border-accent/65 text-accent' : ''}"
-            data-size="sm"
-            aria-pressed={lockedInPicksIndex >= 0}
-            title={lockedInPicksIndex >= 0 ? "Remove from multi-pick list" : "Add locked element to multi-pick list"}
-            data-testid="browser-pick-add"
-            onclick={toggleLockedInPicks}
-          >
-            {#if lockedInPicksIndex >= 0}
-              <Check size={11} class="text-ok" />
-              <span>In list</span>
-            {:else}
-              <Plus size={11} />
-              <span>Add</span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="gp-btn shrink-0"
-            data-variant="primary"
-            data-size="sm"
-            title="Send selection to active agent (Enter)"
-            data-testid="browser-pick-send"
-            disabled={sending || busy || effectivePicks.length === 0}
-            onclick={() => void confirmSend()}
-          >
-            {#if sending || busy}
-              <LoaderCircle size={11} class="animate-spin" />
-            {:else}
-              <Send size={11} />
-            {/if}
-            <span>{effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent"}</span>
-          </button>
-        </div>
-      {/if}
+        <!-- Agent Send bar -->
+        {#if onConfirmSend}
+          {#if picks.length > 0}
+            <div class="flex flex-wrap items-center gap-1" data-testid="browser-pick-tray">
+              {#each picks as item, idx (`${item.selector}:${idx}`)}
+                <span class="gp-chip" data-kind="removable" data-tone="accent">
+                  <span class="font-mono truncate max-w-44">{idx + 1}. {pickDisplayLabel(item)}</span>
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    aria-label="Remove {pickDisplayLabel(item)}"
+                    onclick={() => removePick(idx)}
+                  >
+                    ×
+                  </button>
+                </span>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="flex items-center gap-1.5">
+            <input
+              bind:value={note}
+              type="text"
+              placeholder="Add a note for the agent…"
+              aria-label="Note for agent"
+              data-testid="browser-pick-note"
+              class="gp-field flex-1 min-w-0"
+              data-size="sm"
+            />
+            <button
+              type="button"
+              class="gp-chip cursor-pointer shrink-0"
+              data-tone={includeStyles ? "accent" : "neutral"}
+              aria-pressed={includeStyles}
+              data-testid="browser-pick-include-styles"
+              onclick={() => (includeStyles = !includeStyles)}
+            >
+              Include styles
+            </button>
+            <button
+              type="button"
+              class="gp-btn shrink-0 {lockedInPicksIndex >= 0 ? 'border-accent/65 text-accent' : ''}"
+              data-size="sm"
+              aria-pressed={lockedInPicksIndex >= 0}
+              title={lockedInPicksIndex >= 0 ? "Remove from multi-pick list" : "Add locked element to multi-pick list"}
+              data-testid="browser-pick-add"
+              onclick={toggleLockedInPicks}
+            >
+              {#if lockedInPicksIndex >= 0}
+                <Check size={11} class="text-ok" />
+                <span>In list</span>
+              {:else}
+                <Plus size={11} />
+                <span>Add</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-variant="primary"
+              data-size="sm"
+              title="Send selection to active agent (Enter)"
+              data-testid="browser-pick-send"
+              disabled={sending || busy || effectivePicks.length === 0}
+              onclick={() => void confirmSend()}
+            >
+              {#if sending || busy}
+                <LoaderCircle size={11} class="animate-spin" />
+              {:else}
+                <Send size={11} />
+              {/if}
+              <span>{effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent"}</span>
+            </button>
+          </div>
+        {/if}
       {/if}
     </div>
   {:else if picks.length > 0 && onConfirmSend}

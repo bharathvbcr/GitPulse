@@ -30,7 +30,11 @@ describe("foreground predicate", () => {
     expect(isBackgroundDocument(null)).toBe(false);
     expect(isBackgroundDocument(undefined)).toBe(false);
     expect(readBackgroundDocument()).toBe(false);
-    const thrown: ForegroundDocument = { hasFocus: () => { throw new Error("denied"); } };
+    const thrown: ForegroundDocument = {
+      hasFocus: () => {
+        throw new Error("denied");
+      },
+    };
     expect(isBackgroundDocument(thrown)).toBe(true);
     expect(isBackgroundDocument({})).toBe(false);
     expect(isBackgroundDocument({ hasFocus: () => true })).toBe(false);
@@ -46,7 +50,9 @@ describe("foreground predicate", () => {
     doc.hasFocus = () => true;
     const frame = new EventTarget();
     let calls = 0;
-    const unbind = bindForegroundChanges(doc, frame, () => { calls += 1; });
+    const unbind = bindForegroundChanges(doc, frame, () => {
+      calls += 1;
+    });
     frame.dispatchEvent(new Event("blur"));
     expect(calls).toBe(1);
     expect(isBackgroundDocument(doc)).toBe(true);
@@ -54,7 +60,9 @@ describe("foreground predicate", () => {
     frame.dispatchEvent(new Event("focus"));
     expect(calls).toBe(2);
     expect(isBackgroundDocument(doc)).toBe(false);
-    doc.hasFocus = () => { throw new Error("stale"); };
+    doc.hasFocus = () => {
+      throw new Error("stale");
+    };
     expect(isBackgroundDocument(doc)).toBe(false);
     unbind();
     unbind();
@@ -74,7 +82,10 @@ describe("foreground predicate", () => {
       const doc: ForegroundDocument = {};
       if (hidden !== undefined) doc.hidden = hidden as boolean;
       if (visibilityState !== undefined) doc.visibilityState = visibilityState;
-      if (mode === 0) doc.hasFocus = () => { throw new Error("denied"); };
+      if (mode === 0)
+        doc.hasFocus = () => {
+          throw new Error("denied");
+        };
       else if (mode === 1) doc.hasFocus = () => true;
       else if (mode === 2) doc.hasFocus = () => false;
       else if (mode === 4) doc.hasFocus = () => 1 as unknown as boolean;
@@ -82,7 +93,9 @@ describe("foreground predicate", () => {
       if (override < 0.33) noteForegroundFocus(false);
       else if (override < 0.66) noteForegroundFocus(true);
       let background = true;
-      expect(() => { background = isBackgroundDocument(doc); }, `step ${i}`).not.toThrow();
+      expect(() => {
+        background = isBackgroundDocument(doc);
+      }, `step ${i}`).not.toThrow();
       const concealed = doc.hidden === true || doc.visibilityState === "hidden";
       if (concealed) expect(background, `hidden step ${i}`).toBe(true);
       else if (override < 0.33) expect(background, `blur override step ${i}`).toBe(true);

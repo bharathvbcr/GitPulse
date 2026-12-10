@@ -89,7 +89,10 @@ beforeAll(() => {
   const loaded = original
     .replace(DRAFT_LINE, "let draft = $state<SessionAlertSettings | null>({ ...DEFAULT_SESSION_ALERT_SETTINGS });")
     .replace("  hookReplyMisses,\n", "  hookReplyMisses,\n    DEFAULT_SESSION_ALERT_SETTINGS,\n")
-    .replace(/from "(\.\.?\/[^"]+)"/g, (_match, specifier: string) => `from "${join(here, specifier).replaceAll("\\", "/")}"`);
+    .replace(
+      /from "(\.\.?\/[^"]+)"/g,
+      (_match, specifier: string) => `from "${join(here, specifier).replaceAll("\\", "/")}"`,
+    );
   expect(loaded).toContain("DEFAULT_SESSION_ALERT_SETTINGS,");
   expect(loaded).not.toMatch(/from "\.\.?\//);
   writeFileSync(generatedPath, loaded);
@@ -139,12 +142,7 @@ describe("the real panel template with the hook record's fields set", () => {
   });
 
   it("says nothing about the record where the bridge is not supported", async () => {
-    const html = await panel(
-      viewWith(
-        { hook_replies_missed: 2, hook_drop_record_error: "unreadable" },
-        false,
-      ),
-    );
+    const html = await panel(viewWith({ hook_replies_missed: 2, hook_drop_record_error: "unreadable" }, false));
     expect(html).not.toContain("session-alerts-hook-misses");
     expect(html).not.toContain("session-alerts-hook-record-error");
   });

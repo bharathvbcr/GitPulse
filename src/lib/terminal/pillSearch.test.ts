@@ -135,24 +135,12 @@ describe("terminal pill search & quick launch", () => {
     expect(searchTerminalPill({ ...base, query: "claude devcouncil" }).sessions.map((s) => s.key)).toEqual([
       "dc-claude",
     ]);
-    expect(searchTerminalPill({ ...base, query: "agy" }).sessions.map((s) => s.key)).toEqual([
-      "dc-agy",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "needs input" }).sessions.map((s) => s.key)).toEqual([
-      "dc-claude",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "sidebar" }).sessions.map((s) => s.key)).toEqual([
-      "gp-claude",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "#1" }).sessions.map((s) => s.key)).toEqual([
-      "gp-claude",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "active" }).sessions.map((s) => s.key)).toEqual([
-      "gp-claude",
-    ]);
-    expect(searchTerminalPill({ ...base, query: "idle" }).sessions.map((s) => s.key)).toEqual([
-      "gp-shell",
-    ]);
+    expect(searchTerminalPill({ ...base, query: "agy" }).sessions.map((s) => s.key)).toEqual(["dc-agy"]);
+    expect(searchTerminalPill({ ...base, query: "needs input" }).sessions.map((s) => s.key)).toEqual(["dc-claude"]);
+    expect(searchTerminalPill({ ...base, query: "sidebar" }).sessions.map((s) => s.key)).toEqual(["gp-claude"]);
+    expect(searchTerminalPill({ ...base, query: "#1" }).sessions.map((s) => s.key)).toEqual(["gp-claude"]);
+    expect(searchTerminalPill({ ...base, query: "active" }).sessions.map((s) => s.key)).toEqual(["gp-claude"]);
+    expect(searchTerminalPill({ ...base, query: "idle" }).sessions.map((s) => s.key)).toEqual(["gp-shell"]);
   });
 
   it("ranks prefix agent matches above loose subsequence matches and avoids false DevCouncil launch on 'cl'", () => {
@@ -248,10 +236,7 @@ describe("terminal pill search & quick launch", () => {
     // and never falsely matches scattered letters in unrelated titles like "Improve sidebar navigation".
     const manvi = searchTerminalPill({ ...base, query: "manvi" });
     expect(manvi.sessions.map((s) => s.key)).toEqual(["mv-codex"]);
-    expect(manvi.launches.map((l) => l.label)).toEqual([
-      "New Manvi session",
-      "New Claude in Manvi",
-    ]);
+    expect(manvi.launches.map((l) => l.label)).toEqual(["New Manvi session", "New Claude in Manvi"]);
 
     // Deduplicates when current repo and default launcher collide ("manvi" in Manvi with default Manvi).
     const deduped = searchTerminalPill({
@@ -374,10 +359,7 @@ describe("terminal pill search & quick launch", () => {
       "dc-agy",
     ]);
     expect(filterPillSessions(sessions, "attention").map((s) => s.key)).toEqual(["dc-claude"]);
-    expect(filterPillSessions(sessions, "current").map((s) => s.key)).toEqual([
-      "gp-claude",
-      "gp-shell",
-    ]);
+    expect(filterPillSessions(sessions, "current").map((s) => s.key)).toEqual(["gp-claude", "gp-shell"]);
 
     // Filter composes with search query cleanly.
     const currentAgents = searchTerminalPill({

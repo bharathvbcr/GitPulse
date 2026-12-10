@@ -119,12 +119,7 @@ export function formatErrorRaw(err: unknown): string {
     return trimmed.length > 0 ? trimmed : UNKNOWN_ERROR;
   }
   if (err === null || err === undefined) return UNKNOWN_ERROR;
-  if (
-    typeof err === "number" ||
-    typeof err === "boolean" ||
-    typeof err === "bigint" ||
-    typeof err === "symbol"
-  ) {
+  if (typeof err === "number" || typeof err === "boolean" || typeof err === "bigint" || typeof err === "symbol") {
     return String(err);
   }
   if (typeof err !== "object") return UNKNOWN_ERROR;
@@ -153,10 +148,7 @@ export function formatErrorRaw(err: unknown): string {
  */
 export function isProgrammingError(err: unknown): boolean {
   return (
-    err instanceof TypeError ||
-    err instanceof ReferenceError ||
-    err instanceof RangeError ||
-    err instanceof SyntaxError
+    err instanceof TypeError || err instanceof ReferenceError || err instanceof RangeError || err instanceof SyntaxError
   );
 }
 

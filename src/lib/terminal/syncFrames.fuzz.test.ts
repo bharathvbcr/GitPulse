@@ -42,7 +42,8 @@ function tokenFor(rng: () => number): Token {
     return none(enc(text));
   }
   if (roll < 0.28) return none([0xc2, 0xb0]); // a C2 lead that is not a C1
-  if (roll < 0.36) return csi(pick(["1;31m", "0m", "H", "2J", "38;2;1;2;3m", "?25h", "?25l", "?2004h", "?1049l"]), "none");
+  if (roll < 0.36)
+    return csi(pick(["1;31m", "0m", "H", "2J", "38;2;1;2;3m", "?25h", "?25l", "?2004h", "?1049l"]), "none");
   if (roll < 0.52) {
     return pick<Token>([
       csi("?2026h", "open"),
@@ -55,7 +56,12 @@ function tokenFor(rng: () => number): Token {
     ]);
   }
   if (roll < 0.68) {
-    return pick<Token>([csi("?2026l", "close"), csi("?25;2026l", "close"), csi8("?2026l", "close"), csi("?2026;1l", "close")]);
+    return pick<Token>([
+      csi("?2026l", "close"),
+      csi("?25;2026l", "close"),
+      csi8("?2026l", "close"),
+      csi("?2026;1l", "close"),
+    ]);
   }
   if (roll < 0.76) {
     return pick<Token>([
@@ -131,7 +137,8 @@ function splitAt(bytes: Uint8Array, cuts: number[]): Uint8Array[] {
 function randomCuts(rng: () => number, length: number): number[] {
   const mode = rng();
   const cuts = new Set<number>();
-  if (mode < 0.2) for (let i = 1; i < length; i++) cuts.add(i); // byte at a time
+  if (mode < 0.2)
+    for (let i = 1; i < length; i++) cuts.add(i); // byte at a time
   else {
     const n = Math.floor(rng() * Math.min(12, length + 1));
     for (let i = 0; i < n; i++) cuts.add(Math.floor(rng() * (length + 1)));
@@ -151,7 +158,10 @@ interface RunOutcome {
 /** A fake scheduler that never fires: only the cap and explicit flushes are in play. */
 const idle: SyncFrameScheduler = { set: () => 0, clear: () => {} };
 
-function run(chunks: Uint8Array[], opts: { deferCompletion: boolean; rng: () => number; ending: "flush" | "discard" }): RunOutcome {
+function run(
+  chunks: Uint8Array[],
+  opts: { deferCompletion: boolean; rng: () => number; ending: "flush" | "discard" },
+): RunOutcome {
   const writes: Uint8Array[] = [];
   const callbacks: (() => void)[] = [];
   const writer = createSyncFrameWriter({
@@ -163,7 +173,10 @@ function run(chunks: Uint8Array[], opts: { deferCompletion: boolean; rng: () => 
     scheduler: idle,
   });
   let sent = 0;
-  const acks = createAckCoalescer((_, n) => (sent += n), () => () => {});
+  const acks = createAckCoalescer(
+    (_, n) => (sent += n),
+    () => () => {},
+  );
   const credit = createOutputCredit();
   let received = 0;
   for (const chunk of chunks) {
@@ -219,7 +232,8 @@ function check(stream: Stream, chunks: Uint8Array[], rng: () => number, label: s
   for (const write of outcome.writes) {
     at += write.length;
     // The flush at the end writes the final held block; every write before it must end outside a block.
-    if (at <= outcome.writtenBeforeFlush) expect(stream.open[at], `${label}: write ended at ${at} inside a block`).toBe(false);
+    if (at <= outcome.writtenBeforeFlush)
+      expect(stream.open[at], `${label}: write ended at ${at} inside a block`).toBe(false);
   }
   // 3. Nothing is held unless a block is open, and what is held starts where the writer should cut.
   if (!stream.open[stream.bytes.length]) {
@@ -250,7 +264,8 @@ describe("sync frame writer: properties", () => {
       const n = stream.bytes.length;
       for (let a = 1; a < n; a++) {
         check(stream, splitAt(stream.bytes, [a]), rng, `seed-stream ${s} split ${a}`);
-        for (let b = a + 1; b < n; b += 1 + Math.floor(rng() * 3)) check(stream, splitAt(stream.bytes, [a, b]), rng, `stream ${s} split ${a},${b}`);
+        for (let b = a + 1; b < n; b += 1 + Math.floor(rng() * 3))
+          check(stream, splitAt(stream.bytes, [a, b]), rng, `stream ${s} split ${a},${b}`);
       }
       check(stream, [stream.bytes], rng, `stream ${s} whole`);
     }
@@ -279,7 +294,11 @@ describe("sync frame writer: properties", () => {
       const rng = mulberry32(seed);
       const stream = makeStream(rng, 5 + Math.floor(rng() * 40));
       const chunks = splitAt(stream.bytes, randomCuts(rng, stream.bytes.length));
-      const outcome = run(chunks.slice(0, Math.floor(rng() * (chunks.length + 1))), { deferCompletion: rng() < 0.5, rng, ending: "discard" });
+      const outcome = run(chunks.slice(0, Math.floor(rng() * (chunks.length + 1))), {
+        deferCompletion: rng() < 0.5,
+        rng,
+        ending: "discard",
+      });
       expect(outcome.sent, `seed ${seed}`).toBe(outcome.received);
       expect(outcome.pendingCredit).toBe(0);
     }
@@ -289,7 +308,11 @@ describe("sync frame writer: properties", () => {
     for (let seed = 3000; seed < 3040; seed++) {
       const rng = mulberry32(seed);
       const writes: Uint8Array[] = [];
-      const writer = createSyncFrameWriter({ write: (b, w) => (writes.push(b), w()), scheduler: idle, maxHeldBytes: 2048 });
+      const writer = createSyncFrameWriter({
+        write: (b, w) => (writes.push(b), w()),
+        scheduler: idle,
+        maxHeldBytes: 2048,
+      });
       const sent: number[] = [];
       const all: number[] = [];
       for (let i = 0; i < 60; i++) {

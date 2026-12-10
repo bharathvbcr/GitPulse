@@ -151,7 +151,9 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
   for (const command of plan.agent_commands) {
     lines.push(`   ${command.label}: ${command.verify}`);
   }
-  lines.push("   The server is named waylode. Tell me which agents you registered it with, and which you skipped and why.");
+  lines.push(
+    "   The server is named waylode. Tell me which agents you registered it with, and which you skipped and why.",
+  );
   lines.push(
     "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.",
     "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",

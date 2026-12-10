@@ -2,22 +2,12 @@
  * Pure attachment helpers shared across Mavi's store, composer, and timeline.
  */
 import { relativeTo } from "./rows";
-import type {
-  MaviAttachmentDraft,
-  MaviAttachmentInfo,
-  MaviAttachmentInput,
-  MaviAttachmentKind,
-} from "./types";
+import type { MaviAttachmentDraft, MaviAttachmentInfo, MaviAttachmentInput, MaviAttachmentKind } from "./types";
 
 export const MAX_MAVI_ATTACHMENTS = 12;
 export const MAX_MAVI_IMAGE_BYTES = 5 * 1024 * 1024;
 
-const INLINE_IMAGE_MIME_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
-]);
+const INLINE_IMAGE_MIME_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -79,10 +69,7 @@ export function inferMimeType(nameOrPath: string): string | null {
 }
 
 /** Classifies an attachment as an inlineable image, directory, or file. */
-export function inferAttachmentKind(
-  nameOrPath: string,
-  mimeType?: string | null,
-): MaviAttachmentKind {
+export function inferAttachmentKind(nameOrPath: string, mimeType?: string | null): MaviAttachmentKind {
   const resolved = (mimeType?.trim() || inferMimeType(nameOrPath) || "").toLowerCase();
   if (resolved === "inode/directory") return "directory";
   if (nameOrPath.length > 1 && (nameOrPath.endsWith("/") || nameOrPath.endsWith("\\"))) {
@@ -93,10 +80,7 @@ export function inferAttachmentKind(
 }
 
 /** Converts host `MaviAttachmentInfo` into an editable composer draft. */
-export function attachmentDraftFromInfo(
-  info: MaviAttachmentInfo,
-  root: string | null,
-): MaviAttachmentDraft {
+export function attachmentDraftFromInfo(info: MaviAttachmentInfo, root: string | null): MaviAttachmentDraft {
   const relativePath = info.path && root ? relativeTo(info.path, root) : null;
   return {
     id: nextAttachmentId(),
@@ -186,9 +170,7 @@ export function planPathAttachments(
  * Converts UI drafts into IPC inputs. Omits `dataBase64` whenever `path` is
  * present so local disk images are read directly by the Rust backend.
  */
-export function toAttachmentInputs(
-  drafts: readonly MaviAttachmentDraft[],
-): MaviAttachmentInput[] {
+export function toAttachmentInputs(drafts: readonly MaviAttachmentDraft[]): MaviAttachmentInput[] {
   return drafts.map((draft) => ({
     path: draft.path,
     name: draft.name,
@@ -210,18 +192,13 @@ export function formatAttachmentsForPlainPrompt(
 
   const lines = drafts.map((draft) => {
     const label =
-      (draft.path && root ? relativeTo(draft.path, root) : null) ??
-      draft.relativePath ??
-      draft.path ??
-      draft.name;
+      (draft.path && root ? relativeTo(draft.path, root) : null) ?? draft.relativePath ?? draft.path ?? draft.name;
     if (draft.kind === "directory") {
       const clean = label.replace(/[\\/]+$/, "");
       return `- ${clean}/ (directory)`;
     }
     if (draft.kind === "image") {
-      return draft.path
-        ? `- ${label} (image)`
-        : `- ${label} (image, clipboard/in-memory — no disk path)`;
+      return draft.path ? `- ${label} (image)` : `- ${label} (image, clipboard/in-memory — no disk path)`;
     }
     return `- ${label} (file)`;
   });
@@ -231,9 +208,7 @@ export function formatAttachmentsForPlainPrompt(
 }
 
 /** Produces a short fallback thread title when a first message has only attachments. */
-export function fallbackTitleForAttachments(
-  drafts: readonly MaviAttachmentDraft[] | undefined,
-): string {
+export function fallbackTitleForAttachments(drafts: readonly MaviAttachmentDraft[] | undefined): string {
   if (!drafts?.length) return "";
   if (drafts.length === 1) return `Attached ${drafts[0]!.name}`;
   return `Attached ${drafts.length} files`;
@@ -265,9 +240,7 @@ function readViaFileReader(file: File): Promise<string> {
  * Inline-supported images <= 5 MiB are encoded as `previewDataUrl` + raw `dataBase64`;
  * oversized images and non-image files become metadata-only drafts.
  */
-export async function readBrowserFiles(
-  files: FileList | readonly File[],
-): Promise<MaviAttachmentDraft[]> {
+export async function readBrowserFiles(files: FileList | readonly File[]): Promise<MaviAttachmentDraft[]> {
   const list = Array.from(files);
   const out: MaviAttachmentDraft[] = [];
 
@@ -353,9 +326,7 @@ function isImageFile(file: File): boolean {
 }
 
 /** Extracts pasted image files from a clipboard `DataTransfer` payload. */
-export function extractClipboardImageFiles(
-  clipboardData: DataTransfer | null | undefined,
-): File[] {
+export function extractClipboardImageFiles(clipboardData: DataTransfer | null | undefined): File[] {
   if (!clipboardData) return [];
 
   const fromItems: File[] = [];

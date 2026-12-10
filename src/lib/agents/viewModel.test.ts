@@ -137,7 +137,17 @@ describe("searchAgentTree", () => {
 describe("searchMaviRows", () => {
   const rows = [
     makeMavi({ key: "m1", title: "Fix auth bug", where: "GitPulse", presence: "Working", status: "working" }),
-    makeMavi({ key: "m2", title: "Check deploy", where: "gpu:~/app", root: null, ssh: true, presence: "Waiting for you", attention: "Needs you", status: "needs_you", needsAction: true }),
+    makeMavi({
+      key: "m2",
+      title: "Check deploy",
+      where: "gpu:~/app",
+      root: null,
+      ssh: true,
+      presence: "Waiting for you",
+      attention: "Needs you",
+      status: "needs_you",
+      needsAction: true,
+    }),
   ];
 
   it("filters Mavi rows by multi-word case-insensitive match", () => {
@@ -154,8 +164,12 @@ describe("isRowActivelyRunning and isRowDone", () => {
     expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["dirty"] }))).toBe(true);
     expect(isRowActivelyRunning(makeRow({ presence: "live", fullyIdle: true }))).toBe(false);
     expect(isRowActivelyRunning(makeRow({ presence: "on-disk" }))).toBe(false);
-    expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["needs-you"], attentionUrgency: "blocking" }))).toBe(false);
-    expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["error"], attentionUrgency: "error" }))).toBe(false);
+    expect(
+      isRowActivelyRunning(makeRow({ presence: "live", attention: ["needs-you"], attentionUrgency: "blocking" })),
+    ).toBe(false);
+    expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["error"], attentionUrgency: "error" }))).toBe(
+      false,
+    );
     expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["finished"] }))).toBe(false);
     expect(isRowActivelyRunning(makeRow({ presence: "live", attention: ["idle-waiting"] }))).toBe(false);
   });
@@ -171,9 +185,23 @@ describe("isRowActivelyRunning and isRowDone", () => {
 describe("groupAgentTreeByRepo", () => {
   it("groups by normalized repository key, counts total, running, attention, and done, and sorts alphabetically", () => {
     const roots = [
-      makeRow({ id: "z1", repoPath: "/code/Zebra", repoLabel: "Zebra", presence: "on-disk", attention: ["needs-you"], attentionUrgency: "blocking" }),
+      makeRow({
+        id: "z1",
+        repoPath: "/code/Zebra",
+        repoLabel: "Zebra",
+        presence: "on-disk",
+        attention: ["needs-you"],
+        attentionUrgency: "blocking",
+      }),
       makeRow({ id: "a1", repoPath: "/code/Alpha/", repoLabel: "Alpha", presence: "live" }),
-      makeRow({ id: "a2", repoPath: "/code/alpha", repoLabel: "Alpha", presence: "live", fullyIdle: true, attention: ["finished"] }),
+      makeRow({
+        id: "a2",
+        repoPath: "/code/alpha",
+        repoLabel: "Alpha",
+        presence: "live",
+        fullyIdle: true,
+        attention: ["finished"],
+      }),
       makeRow({ id: "b1", repoPath: "/code/Beta", repoLabel: "Beta", presence: "live" }),
     ];
     const groups = groupAgentTreeByRepo(roots, { caseInsensitive: true });
@@ -244,12 +272,7 @@ describe("collectAttentionAndDoneRows and attentionTrayHeading", () => {
     });
 
     const collected = collectAttentionAndDoneRows([rootQuiet, rootDoneOlder, rootErr, rootDoneNewer]);
-    expect(collected.map((r) => r.id)).toEqual([
-      "root-err",
-      "child-blocked",
-      "root-done-new",
-      "root-done-old",
-    ]);
+    expect(collected.map((r) => r.id)).toEqual(["root-err", "child-blocked", "root-done-new", "root-done-old"]);
     expect(attentionTrayHeading(collected)).toBe("Needs attention & finished");
     expect(attentionTrayHeading([rootErr, childBlocked])).toBe("Needs attention");
     expect(attentionTrayHeading([rootDoneNewer, rootDoneOlder])).toBe("Finished");

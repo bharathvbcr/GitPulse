@@ -14,9 +14,7 @@
 
   let width = $state(0);
 
-  const compareBase = $derived(
-    $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
-  );
+  const compareBase = $derived($repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null);
 
   const picks = createSidebarGraphPicks({
     selectHistoryCommit: (commitId) => repoStore.selectHistoryCommit(commitId),
@@ -33,16 +31,16 @@
        list is keyed by repository: another repository starts at its own top,
        with no cursor, armed pick or failed page carried over from this one. -->
   {#key $currentRepoPath}
-  <CommitGraphRail
-    consumer="sidebar-graph"
-    idPrefix="sidebar-graph"
-    {width}
-    selectedCommitId={$repoStore.selectedCommitId}
-    {compareBase}
-    onOpenCommit={picks.openCommit}
-    onCompare={picks.compare}
-    onExitCompare={picks.exitCompare}
-    onPickWorkingTree={picks.pickWorkingTree}
-  />
+    <CommitGraphRail
+      consumer="sidebar-graph"
+      idPrefix="sidebar-graph"
+      {width}
+      selectedCommitId={$repoStore.selectedCommitId}
+      {compareBase}
+      onOpenCommit={picks.openCommit}
+      onCompare={picks.compare}
+      onExitCompare={picks.exitCompare}
+      onPickWorkingTree={picks.pickWorkingTree}
+    />
   {/key}
 </div>

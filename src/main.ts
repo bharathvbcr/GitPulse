@@ -87,8 +87,14 @@ const followDestination = () => {
   destination = key;
   if (!first) navigation.navigate(key, surface === "repository" ? `repository/${repo.activeTab}` : surface);
 };
-const stopNavigationSurface = interfaceStore.subscribe((state) => { surface = state.globalSurface; followDestination(); });
-const stopNavigationRepo = repoStore.subscribe((state) => { repo = state; followDestination(); });
+const stopNavigationSurface = interfaceStore.subscribe((state) => {
+  surface = state.globalSurface;
+  followDestination();
+});
+const stopNavigationRepo = repoStore.subscribe((state) => {
+  repo = state;
+  followDestination();
+});
 import.meta.hot?.dispose(() => {
   stopNavigationSurface();
   stopNavigationRepo();

@@ -1,15 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import {
-    Battery,
-    Cpu,
-    Gauge,
-    Gpu,
-    HardDrive,
-    MemoryStick,
-    Plug,
-    Thermometer,
-  } from "@lucide/svelte";
+  import { Battery, Cpu, Gauge, Gpu, HardDrive, MemoryStick, Plug, Thermometer } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { bytes } from "../health/hostLoad";
   import {
@@ -22,11 +13,7 @@
   } from "../health/hostLoadMetrics";
   import { pollHostLoad } from "../health/hostLoadPoll";
   import { hostRelief, reliefChipInput } from "../health/hostRelief";
-  import {
-    hostLoadHistory,
-    hostLoadPulse,
-    hostLoadStatus,
-  } from "../stores/hostLoadStore";
+  import { hostLoadHistory, hostLoadPulse, hostLoadStatus } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
   import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
@@ -183,7 +170,9 @@
   <div class="flex flex-col gap-0.5">
     {#if geom.peak !== null}
       <span class="sr-only">
-        {label} over the last 2 minutes: peak {formatPeak(geom.peak, unit)}{geom.latest !== null ? `, latest ${formatPeak(geom.latest, unit)}` : ""}.
+        {label} over the last 2 minutes: peak {formatPeak(geom.peak, unit)}{geom.latest !== null
+          ? `, latest ${formatPeak(geom.latest, unit)}`
+          : ""}.
       </span>
     {/if}
     <svg
@@ -192,15 +181,7 @@
       class="h-7 w-full overflow-visible {toneClass}"
       aria-hidden="true"
     >
-      <line
-        x1="0"
-        y1="14"
-        x2="180"
-        y2="14"
-        stroke="currentColor"
-        stroke-opacity="0.12"
-        stroke-dasharray="2 2"
-      />
+      <line x1="0" y1="14" x2="180" y2="14" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="2 2" />
       {#if geom.areaPath}
         <path d={geom.areaPath} fill="currentColor" fill-opacity="0.15" />
       {/if}
@@ -248,7 +229,11 @@
     {:else}
       {#if bar.alertChip}
         <span
-          class="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium {bar.alertChip.tone === 'danger' ? 'bg-danger/15 text-danger' : bar.alertChip.tone === 'warn' ? 'bg-warn/15 text-warn' : 'bg-surfaceHover text-textMuted'}"
+          class="inline-flex items-center gap-1 rounded px-1 py-0.2 font-medium {bar.alertChip.tone === 'danger'
+            ? 'bg-danger/15 text-danger'
+            : bar.alertChip.tone === 'warn'
+              ? 'bg-warn/15 text-warn'
+              : 'bg-surfaceHover text-textMuted'}"
         >
           <Gauge size={10} class="shrink-0" aria-hidden="true" />
           <span class="hidden min-[1200px]:inline">{bar.alertChip.text}</span>
@@ -353,7 +338,9 @@
             <span>GPU</span>
           </span>
           <span
-            class="tabular-nums font-semibold {panelModel.gpu.available ? graphToneClass(panelModel.gpu.severity) : 'text-textMuted'}"
+            class="tabular-nums font-semibold {panelModel.gpu.available
+              ? graphToneClass(panelModel.gpu.severity)
+              : 'text-textMuted'}"
           >
             {panelModel.gpu.primaryText}
           </span>
@@ -404,10 +391,7 @@
         {#if panelModel.memory.segments.length > 0}
           <div class="h-1.5 w-full rounded-full overflow-hidden bg-background flex gap-0.5" aria-hidden="true">
             {#each panelModel.memory.segments as seg (seg.key)}
-              <span
-                class="h-full {SEGMENT_FILL[seg.key]}"
-                style="width: {seg.pctOfTotal}%"
-              ></span>
+              <span class="h-full {SEGMENT_FILL[seg.key]}" style="width: {seg.pctOfTotal}%"></span>
             {/each}
           </div>
           <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro text-textMuted tabular-nums">
@@ -421,7 +405,11 @@
         {:else if panelModel.memory.usedPct !== null}
           <div class="h-1.5 w-full rounded-full overflow-hidden bg-background" aria-hidden="true">
             <div
-              class="h-full {panelModel.memory.severity === 'critical' ? 'bg-danger' : panelModel.memory.severity === 'warn' ? 'bg-warn' : 'bg-accent'}"
+              class="h-full {panelModel.memory.severity === 'critical'
+                ? 'bg-danger'
+                : panelModel.memory.severity === 'warn'
+                  ? 'bg-warn'
+                  : 'bg-accent'}"
               style="width: {panelModel.memory.usedPct}%"
             ></div>
           </div>
@@ -480,7 +468,11 @@
           {#if panelModel.storage.usedPct !== null}
             <div class="h-1.5 w-full rounded-full overflow-hidden bg-background" aria-hidden="true">
               <div
-                class="h-full {panelModel.storage.severity === 'critical' ? 'bg-danger' : panelModel.storage.severity === 'warn' ? 'bg-warn' : 'bg-ok'}"
+                class="h-full {panelModel.storage.severity === 'critical'
+                  ? 'bg-danger'
+                  : panelModel.storage.severity === 'warn'
+                    ? 'bg-warn'
+                    : 'bg-ok'}"
                 style="width: {panelModel.storage.usedPct}%"
               ></div>
             </div>

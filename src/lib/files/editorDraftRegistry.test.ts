@@ -20,9 +20,7 @@ describe("editor draft registry", () => {
     ]);
 
     recordEditorDrafts("/repo/a", []);
-    expect(unsavedEditorDrafts()).toEqual([
-      { repo: "/repo/b", paths: ["README.md"] },
-    ]);
+    expect(unsavedEditorDrafts()).toEqual([{ repo: "/repo/b", paths: ["README.md"] }]);
   });
 
   it("returns defensive snapshots and ignores invalid paths", () => {
@@ -30,9 +28,7 @@ describe("editor draft registry", () => {
     const snapshot = unsavedEditorDrafts();
     snapshot[0]?.paths.push("tamper.ts");
 
-    expect(unsavedEditorDrafts()).toEqual([
-      { repo: "/repo", paths: ["src/a.ts"] },
-    ]);
+    expect(unsavedEditorDrafts()).toEqual([{ repo: "/repo", paths: ["src/a.ts"] }]);
   });
 
   it("keeps conflict and file editor owners independent", () => {

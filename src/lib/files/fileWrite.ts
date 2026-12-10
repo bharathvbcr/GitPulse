@@ -90,11 +90,7 @@ export function withAncestors(files: readonly string[]): Set<string> {
  * is still the authority (a file the tree has not listed is refused there);
  * this keeps the dialog from closing on a mistake it can see.
  */
-export function newPathProblem(
-  name: string,
-  parentDir: string,
-  existing: ReadonlySet<string>,
-): string | null {
+export function newPathProblem(name: string, parentDir: string, existing: ReadonlySet<string>): string | null {
   const trimmed = name.trim();
   if (trimmed === "") return "Enter a name.";
   const segments = trimmed.split("/");

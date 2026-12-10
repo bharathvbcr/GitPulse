@@ -86,10 +86,7 @@ describe("icon display colours", () => {
   it.each(ICON_KEYS)("keeps %s readable against both themes' worst-case row", (key) => {
     for (const theme of ["dark", "light"] as const) {
       const colour = getLanguageIconColor(key, theme);
-      expect(
-        contrastRatio(colour, WORST_ROW[theme]),
-        `${key} on ${theme}: ${colour}`,
-      ).toBeGreaterThanOrEqual(3);
+      expect(contrastRatio(colour, WORST_ROW[theme]), `${key} on ${theme}: ${colour}`).toBeGreaterThanOrEqual(3);
     }
   });
 

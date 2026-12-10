@@ -33,11 +33,7 @@
     setWizardTool,
     type WizardStep,
   } from "../../tools/onboardingStore";
-  import {
-    bestInstallRung,
-    toolStatusSummary,
-    type ExternalTool,
-  } from "../../tools/externalTools";
+  import { bestInstallRung, toolStatusSummary, type ExternalTool } from "../../tools/externalTools";
   import {
     DEVCOUNCIL_NEXT_STEPS,
     DEVCOUNCIL_PRESETS,
@@ -91,12 +87,8 @@
 
   const isWindows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
 
-  const toolStatus = $derived(
-    $status ? ($wizard.tool === "devmap" ? $status.devmap : $status.manvi) : null,
-  );
-  const readyCount = $derived(
-    ($status?.devmap?.installed ? 1 : 0) + ($status?.manvi?.installed ? 1 : 0),
-  );
+  const toolStatus = $derived($status ? ($wizard.tool === "devmap" ? $status.devmap : $status.manvi) : null);
+  const readyCount = $derived(($status?.devmap?.installed ? 1 : 0) + ($status?.manvi?.installed ? 1 : 0));
   const analysisComponents = $derived(
     $suite?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
   );
@@ -114,9 +106,7 @@
   );
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
-  const otherStatus = $derived(
-    $status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null,
-  );
+  const otherStatus = $derived($status ? (otherTool === "devmap" ? $status.devmap : $status.manvi) : null);
 
   const installSpec = $derived(
     $wizard.tool === "devmap"
@@ -131,9 +121,7 @@
         }),
   );
 
-  const quickChecks = $derived(
-    $wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS,
-  );
+  const quickChecks = $derived($wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS);
 
   const repoPath = $derived($currentRepoPath);
 
@@ -178,8 +166,7 @@
 
   async function installSelected() {
     const preferred = bestInstallRung($ladder);
-    const preset =
-      $wizard.tool === "devmap" && $wizard.preset === "analysis" ? "analysis" : "devmap";
+    const preset = $wizard.tool === "devmap" && $wizard.preset === "analysis" ? "analysis" : "devmap";
     await runInstall($wizard.tool, preferred, preset);
   }
 
@@ -262,7 +249,8 @@
             <button
               type="button"
               aria-current={$wizard.step === s.id ? "step" : undefined}
-              class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-micro whitespace-nowrap transition-colors {$wizard.step === s.id
+              class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-micro whitespace-nowrap transition-colors {$wizard.step ===
+              s.id
                 ? 'bg-accent/15 text-textPrimary font-medium'
                 : idx < stepIndex
                   ? 'text-textSecondary hover:bg-surfaceHover'
@@ -276,11 +264,12 @@
         </nav>
 
         <div class="flex flex-wrap items-center gap-2">
-          {#each (["devmap", "manvi"] as ExternalTool[]) as t (t)}
+          {#each ["devmap", "manvi"] as ExternalTool[] as t (t)}
             {@const rowStatus = $status ? (t === "devmap" ? $status.devmap : $status.manvi) : null}
             <button
               type="button"
-              class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool === t
+              class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool ===
+              t
                 ? 'border-accent/35 bg-accent/10 text-textPrimary'
                 : 'border-edge bg-surface/50 text-textMuted hover:text-textPrimary'}"
               onclick={() => setWizardTool(t)}
@@ -293,11 +282,7 @@
                 {t === "devmap" ? "DevCouncil" : "Agent & Policy"}
               </span>
               {#if rowStatus}
-                <span
-                  class="gp-chip text-micro"
-                  data-tone={rowStatus.installed ? "ok" : "warn"}
-                  data-kind="label"
-                >
+                <span class="gp-chip text-micro" data-tone={rowStatus.installed ? "ok" : "warn"} data-kind="label">
                   {rowStatus.installed ? "Ready" : "Not installed"}
                 </span>
               {/if}
@@ -328,7 +313,10 @@
         {/if}
 
         {#if $wizard.step === "explain"}
-          <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
+          <div
+            class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5"
+            data-testid="setup-express-install"
+          >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
@@ -343,7 +331,11 @@
                   </span>
                 {/if}
                 {#if $status}
-                  <span class="gp-chip text-micro" data-tone={$status.manvi.installed ? "ok" : "warn"} data-kind="label">
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={$status.manvi.installed ? "ok" : "warn"}
+                    data-kind="label"
+                  >
                     manvi {$status.manvi.installed ? "Ready" : "Missing"}
                   </span>
                 {/if}
@@ -411,14 +403,19 @@
           </div>
 
           <p class="text-meta text-textPrimary leading-relaxed">
-            Optional native binaries that extend Waylode locally — Waylode's core Git, Diff, and Worktree UI works without installing any of them.
+            Optional native binaries that extend Waylode locally — Waylode's core Git, Diff, and Worktree UI works
+            without installing any of them.
           </p>
           <div class="grid gap-2.5">
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={$status?.devmap?.installed ? "ok" : "neutral"}
+                    data-kind="label"
+                  >
                     {$status?.devmap?.installed ? "Installed" : "Code map"}
                   </span>
                   {#if !analysisComplete}
@@ -436,7 +433,8 @@
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
                 Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
-                Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
+                Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>,
+                <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
@@ -446,7 +444,11 @@
                   <span>Manvi (<span class="font-mono">manvi</span>)</span>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={$status?.manvi?.installed ? "ok" : "neutral"}
+                    data-kind="label"
+                  >
                     {$status?.manvi?.installed ? "Installed" : "Policy & AI"}
                   </span>
                   {#if !$status?.manvi?.installed}
@@ -463,25 +465,40 @@
                 </div>
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Provides commit/push/merge policy gates, managed agent runs, and local/cloud model orchestration via <span class="font-mono">manvi use local</span> or <span class="font-mono">manvi use cloud</span>.
-                Manvi resolves <span class="font-mono">dcstore</span> from <span class="font-mono">PATH</span> for workbench runs.
+                Provides commit/push/merge policy gates, managed agent runs, and local/cloud model orchestration via <span
+                  class="font-mono"
+                >
+                  manvi use local
+                </span>
+                or <span class="font-mono">manvi use cloud</span>. Manvi resolves <span class="font-mono">dcstore</span>
+                from <span class="font-mono">PATH</span> for workbench runs.
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="font-medium text-textPrimary">Connect your agent (MCP)</div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Links bundled <span class="font-mono">waylode-mcp</span> and <span class="font-mono">waylode-hook</span> into <span class="font-mono">~/.local/bin</span> for Claude Code, Codex, and Cursor without needing a Rust toolchain.
+                Links bundled <span class="font-mono">waylode-mcp</span> and <span class="font-mono">waylode-hook</span>
+                into <span class="font-mono">~/.local/bin</span> for Claude Code, Codex, and Cursor without needing a Rust
+                toolchain.
               </p>
             </div>
           </div>
-          <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
-            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
+          <div
+            class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted"
+          >
+            <p>
+              All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release →
+              Cargo / Go toolchain → local checkout.
+            </p>
+            <p>
+              Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and
+              <span class="font-mono">~/go/bin</span>
+              are on your shell <span class="font-mono">PATH</span>.
+            </p>
             {#if bundleInstallTip($hostPlatform.os)}
               <p>{bundleInstallTip($hostPlatform.os)}</p>
             {/if}
           </div>
-
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
             {#if toolStatus?.source_checkout}
@@ -493,13 +510,19 @@
             {:else}
               <div class="text-meta font-medium text-textPrimary">No sibling checkout detected</div>
               <p class="text-meta text-textMuted leading-relaxed">
-                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
-                Clone below only if you want a local checkout (or the full DevCouncil Go host with Gusset beside it).
+                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">
+                  manvi
+                </span> — Cargo and Go can build from Git directly in the Install step. Clone below only if you want a local
+                checkout (or the full DevCouncil Go host with Gusset beside it).
               </p>
             {/if}
           </div>
           <div class="flex flex-wrap gap-2 items-center">
-            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1.5" onclick={() => void pickCloneParent()}>
+            <button
+              type="button"
+              class="gp-btn text-meta inline-flex items-center gap-1.5"
+              onclick={() => void pickCloneParent()}
+            >
               <FolderOpen size={12} />
               Pick parent folder
             </button>
@@ -511,7 +534,6 @@
           {#if cloneNote}
             <p class="text-meta text-textMuted">{cloneNote}</p>
           {/if}
-
         {:else if $wizard.step === "preflight"}
           {#if $preflight}
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
@@ -539,7 +561,9 @@
                           <p class="text-micro text-textSecondary">{remediation.installHint}</p>
                           {#if remediation.command}
                             <div class="flex items-center gap-2 rounded-lg bg-surfaceHover/50 px-2.5 py-1.5">
-                              <code class="font-mono text-micro text-textPrimary flex-1 break-all">{remediation.command}</code>
+                              <code class="font-mono text-micro text-textPrimary flex-1 break-all">
+                                {remediation.command}
+                              </code>
                               <button
                                 type="button"
                                 class="gp-btn shrink-0 inline-flex items-center gap-1"
@@ -563,7 +587,6 @@
           {:else}
             <p class="text-textMuted">{t("setup.checking")}</p>
           {/if}
-
         {:else if $wizard.step === "install"}
           {#if $wizard.tool !== "devmap" || $wizard.preset !== "all"}
             {#if !$ladder && $loadError}
@@ -587,7 +610,10 @@
                         </span>
                       {/if}
                     </div>
-                    <div class="text-textMuted text-micro mt-0.5">{rung.cost}{#if rung.command} · <span class="font-mono">{rung.command}</span>{/if}</div>
+                    <div class="text-textMuted text-micro mt-0.5">
+                      {rung.cost}{#if rung.command}
+                        · <span class="font-mono">{rung.command}</span>{/if}
+                    </div>
                     {#if rung.block}
                       <div class="text-warn text-micro mt-0.5">{rung.block}</div>
                     {/if}
@@ -613,9 +639,7 @@
                 <button
                   type="button"
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
-                  disabled={$installing !== null ||
-                    !$ladder ||
-                    !bestRung}
+                  disabled={$installing !== null || !$ladder || !bestRung}
                   title={$installing ? `Installing ${$installing}…` : undefined}
                   onclick={() => void installSelected()}
                 >
@@ -636,7 +660,9 @@
                 <Check size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
                 <div class="min-w-0 flex-1 space-y-1.5 text-meta">
                   <div>
-                    Installed {$lastOutcome.tool}{$wizard.tool === "devmap" && $wizard.preset === "analysis" ? " Analysis suite" : ""}.
+                    Installed {$lastOutcome.tool}{$wizard.tool === "devmap" && $wizard.preset === "analysis"
+                      ? " Analysis suite"
+                      : ""}.
                     {#if $verify && $verify.tool === $wizard.tool && $verify.ok}
                       Verified ({$verify.detail}).
                     {/if}
@@ -660,9 +686,13 @@
           {/if}
 
           {#if $wizard.tool === "manvi"}
-            <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
+            <div
+              class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2"
+            >
               <span>
-                Manvi's profile workbench and verification gates also use <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from DevCouncil's Analysis suite.
+                Manvi's profile workbench and verification gates also use <span class="font-mono">dcstore</span>,
+                <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from DevCouncil's Analysis
+                suite.
               </span>
               <button
                 type="button"
@@ -705,7 +735,9 @@
                   </div>
                 </div>
               {:else if installSpec.command}
-                <p class="font-mono text-micro text-textPrimary bg-surfaceHover/50 rounded-lg px-2.5 py-2 break-all leading-snug">
+                <p
+                  class="font-mono text-micro text-textPrimary bg-surfaceHover/50 rounded-lg px-2.5 py-2 break-all leading-snug"
+                >
                   {installSpec.command}
                 </p>
               {/if}
@@ -714,7 +746,9 @@
                   type="button"
                   class="gp-btn text-meta inline-flex items-center gap-1"
                   disabled={!installSpec.runnable}
-                  title={installSpec.runnable ? "Copy the install command" : "No single shell command available for this option"}
+                  title={installSpec.runnable
+                    ? "Copy the install command"
+                    : "No single shell command available for this option"}
                   onclick={() => void copyInstallCommand()}
                 >
                   <Clipboard size={12} />
@@ -737,7 +771,8 @@
               </div>
               {#if !repoPath}
                 <p class="text-meta text-textMuted" data-testid="no-repo-terminal-note">
-                  The Console runs in a repository, so Run in terminal appears once one is open. Copy the command and paste it into any terminal now.
+                  The Console runs in a repository, so Run in terminal appears once one is open. Copy the command and
+                  paste it into any terminal now.
                 </p>
               {/if}
               {#if copyNote}
@@ -745,7 +780,6 @@
               {/if}
             </div>
           {/if}
-
         {:else if $wizard.step === "verify"}
           <div class="space-y-3">
             <div class="flex flex-wrap items-center gap-2">
@@ -763,7 +797,12 @@
             </div>
 
             {#if $verify && $verify.tool === $wizard.tool}
-              <div class="gp-notice" data-tone={$verify.ok ? "ok" : "warn"} role="status" data-testid="setup-verify-result">
+              <div
+                class="gp-notice"
+                data-tone={$verify.ok ? "ok" : "warn"}
+                role="status"
+                data-testid="setup-verify-result"
+              >
                 {#if $verify.ok}
                   <Check size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
                 {:else}
@@ -777,12 +816,14 @@
                   <div class="flex flex-wrap gap-1.5 pt-0.5">
                     {#if $verify.store_schema != null}
                       <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
-                        store schema {$verify.store_schema}{#if $verify.expected_store_schema != null} / {$verify.expected_store_schema}{/if}
+                        store schema {$verify.store_schema}{#if $verify.expected_store_schema != null}
+                          / {$verify.expected_store_schema}{/if}
                       </span>
                     {/if}
                     {#if $verify.code_graph_schema != null}
                       <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
-                        graph schema {$verify.code_graph_schema}{#if $verify.expected_code_graph_schema != null} / {$verify.expected_code_graph_schema}{/if}
+                        graph schema {$verify.code_graph_schema}{#if $verify.expected_code_graph_schema != null}
+                          / {$verify.expected_code_graph_schema}{/if}
                       </span>
                     {/if}
                     {#if $verify.manvi_protocol != null}
@@ -825,10 +866,8 @@
               </ul>
             </div>
           </div>
-
         {:else if $wizard.step === "connect"}
           <AgentConnectPanel />
-
         {:else}
           {#if outcome === "passed"}
             <div class="gp-notice" data-tone="ok">
@@ -845,12 +884,16 @@
 
           {#if $status}
             <div class="grid gap-2 sm:grid-cols-2">
-              {#each (["devmap", "manvi"] as ExternalTool[]) as toolId (toolId)}
+              {#each ["devmap", "manvi"] as ExternalTool[] as toolId (toolId)}
                 {@const st = toolId === "devmap" ? $status.devmap : $status.manvi}
-                <div class="rounded-xl border border-edge bg-background/50 px-3 py-2 flex items-center justify-between gap-2">
+                <div
+                  class="rounded-xl border border-edge bg-background/50 px-3 py-2 flex items-center justify-between gap-2"
+                >
                   <div class="min-w-0">
                     <div class="font-mono text-meta text-textPrimary font-medium">{toolId}</div>
-                    <div class="text-micro text-textMuted truncate">{st.installed ? (st.version ?? "Installed") : "Not installed"}</div>
+                    <div class="text-micro text-textMuted truncate">
+                      {st.installed ? (st.version ?? "Installed") : "Not installed"}
+                    </div>
                   </div>
                   <span class="gp-chip text-micro" data-tone={st.installed ? "ok" : "warn"} data-kind="label">
                     {st.installed ? "Ready" : "Missing"}
@@ -876,7 +919,9 @@
             <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("connect")}>
               Connect your agent
             </button>
-            <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>Done</button>
+            <button type="button" class="gp-btn gp-btn-primary text-meta" onclick={() => void finishSetup()}>
+              Done
+            </button>
           </div>
         {/if}
 
@@ -901,27 +946,51 @@
             Step {stepIndex + 1} of {steps.length}
           </span>
           {#if $wizard.step === "explain"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("source")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "source"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("preflight")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("preflight")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "preflight"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("install")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("install")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "install"}
-            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("verify")}>
+            <button
+              type="button"
+              class="gp-btn text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("verify")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "verify"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("connect")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("connect")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {:else if $wizard.step === "connect"}
-            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("done")}>
+            <button
+              type="button"
+              class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
+              onclick={() => setWizardStep("done")}
+            >
               Continue <ChevronRight size={12} />
             </button>
           {/if}

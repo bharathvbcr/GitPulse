@@ -16,8 +16,18 @@ const css = read("src/app.css");
 
 /** The pages design-lint rule 19 always reads: the survey pages plus Health. */
 const PAGES = [
-  "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
-  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
+  "StoragePanel",
+  "FirebasePanel",
+  "GitHubPanel",
+  "CodeStackViewer",
+  "WorkView",
+  "HygienePanel",
+  "RepoPanel",
+  "OutgoingCommitReview",
+  "CoverageViewer",
+  "GlobalCleaner",
+  "AgentsView",
+  "HealthPanel",
 ].map((n) => `src/lib/components/${n}.svelte`);
 
 /** A width that is not a cap: the parent's own measure, or none. */
@@ -86,7 +96,9 @@ describe("page layout utilities", () => {
     for (const name of ["gp-page", "gp-page-body", "gp-page-section", "gp-page-grid"]) {
       expect(utility(name), name).not.toMatch(/max-width|max-inline-size/);
     }
-    expect(utility("gp-page-grid")).toMatch(/repeat\(auto-fit,\s*minmax\(min\(100%,\s*var\(--gp-page-col\)\),\s*1fr\)\)/);
+    expect(utility("gp-page-grid")).toMatch(
+      /repeat\(auto-fit,\s*minmax\(min\(100%,\s*var\(--gp-page-col\)\),\s*1fr\)\)/,
+    );
     expect(utility("gp-prose")).toMatch(/max-inline-size:\s*72ch/);
   });
 });
@@ -96,7 +108,8 @@ describe("migrated pages carry no fixed content cap", () => {
   // design-lint rule 19 is the authority (it also finds new pages by what they render).
   it("design-lint rule 19 always reads the same pages", () => {
     const lint = read("scripts/design-lint.mjs");
-    for (const file of PAGES) expect(lint, file).toContain(file.replace("src/lib/components/", "").replace(".svelte", ""));
+    for (const file of PAGES)
+      expect(lint, file).toContain(file.replace("src/lib/components/", "").replace(".svelte", ""));
   });
 
   for (const file of PAGES) {
@@ -129,14 +142,30 @@ describe("migrated pages carry no fixed content cap", () => {
 
   it("no page-layout class is keyed to a viewport breakpoint", () => {
     const files = [
-      "StoragePanel", "GitHubPanel", "HealthPanel", "WorkView", "GlobalCleaner", "PolicyActivity",
-      "ManviConnection", "BranchTagCleanup", "FleetPulse", "pulse/PulseView", "pulse/PulseDora",
-      "pulse/PulseHygiene", "pulse/PulseCodeAge", "pulse/PulseRhythm", "pulse/PulseKnowledgeMap",
-      "pulse/PulseExtensionChurn", "health/HostLoadSection",
+      "StoragePanel",
+      "GitHubPanel",
+      "HealthPanel",
+      "WorkView",
+      "GlobalCleaner",
+      "PolicyActivity",
+      "ManviConnection",
+      "BranchTagCleanup",
+      "FleetPulse",
+      "pulse/PulseView",
+      "pulse/PulseDora",
+      "pulse/PulseHygiene",
+      "pulse/PulseCodeAge",
+      "pulse/PulseRhythm",
+      "pulse/PulseKnowledgeMap",
+      "pulse/PulseExtensionChurn",
+      "health/HostLoadSection",
     ];
     for (const name of files) {
       const text = read(`src/lib/components/${name}.svelte`);
-      expect(text.match(/(?<![\w@:-])(?:sm|md|lg|xl|2xl):(?:grid-cols|col-span|flex-row|flex-col)/g) ?? [], name).toEqual([]);
+      expect(
+        text.match(/(?<![\w@:-])(?:sm|md|lg|xl|2xl):(?:grid-cols|col-span|flex-row|flex-col)/g) ?? [],
+        name,
+      ).toEqual([]);
     }
   });
 });

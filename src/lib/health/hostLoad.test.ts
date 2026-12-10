@@ -102,12 +102,13 @@ describe("the status-bar chip", () => {
       text: "Memory: warning",
       tone: "warn",
     });
-    expect(
-      statusChip(pulse({ level: "critical", pressure: "critical", compressor_thrash: true })),
-    ).toMatchObject({ text: "Memory: critical · thrashing", tone: "danger" });
-    expect(
-      statusChip(pulse({ state: "stale_recent", age_ms: 30_000, level: "warn", pressure: "warn" }))?.text,
-    ).toBe("Memory: warning · stale 30 s");
+    expect(statusChip(pulse({ level: "critical", pressure: "critical", compressor_thrash: true }))).toMatchObject({
+      text: "Memory: critical · thrashing",
+      tone: "danger",
+    });
+    expect(statusChip(pulse({ state: "stale_recent", age_ms: 30_000, level: "warn", pressure: "warn" }))?.text).toBe(
+      "Memory: warning · stale 30 s",
+    );
     expect(statusChip(pulse({ compressor_thrash: true }))?.text).toBe("Memory: compressor thrashing");
   });
 
@@ -120,9 +121,7 @@ describe("the status-bar chip", () => {
     expect(old?.title).toMatch(/7 min ago/);
     // A dead sampler is reported even while switched off: "off" still writes
     // a heartbeat, so dead means the app is not running a sampler at all.
-    expect(statusChip(pulse({ state: "dead", enabled: false, age_ms: null }))?.text).toBe(
-      "Load sensor: no sampler",
-    );
+    expect(statusChip(pulse({ state: "dead", enabled: false, age_ms: null }))?.text).toBe("Load sensor: no sampler");
   });
 });
 
@@ -171,7 +170,9 @@ describe("the governor's lines", () => {
         },
       },
     );
-    expect(admissionLine(low)).toMatch(/^Agent launches are admitted\. Low disk advice: .*node_modules.*launches are not affected\.$/);
+    expect(admissionLine(low)).toMatch(
+      /^Agent launches are admitted\. Low disk advice: .*node_modules.*launches are not affected\.$/,
+    );
     const failed = report({}, { advisory: { reason: "cache_error", message: "node_modules: boom" } });
     expect(admissionLine(failed)).toMatch(/^Agent launches are admitted\. Advice: .*node_modules: boom/);
     expect(admissionLine(report({}, { advisory: null }))).toBe("Agent launches are admitted.");
@@ -183,10 +184,7 @@ describe("the governor's lines", () => {
       {
         advisory: {
           reason: "several",
-          items: [
-            { reason: "disk_unknown" },
-            { reason: "cache_error", message: ".turbo: boom" },
-          ],
+          items: [{ reason: "disk_unknown" }, { reason: "cache_error", message: ".turbo: boom" }],
         },
       },
     );
@@ -206,7 +204,11 @@ describe("the governor's lines", () => {
       skipped: ["node_modules"],
     };
     const refusing = report(
-      { admit: false, reason: "pressure", message: "memory pressure critical (kernel level 4): agent launches are refused until it clears" },
+      {
+        admit: false,
+        reason: "pressure",
+        message: "memory pressure critical (kernel level 4): agent launches are refused until it clears",
+      },
       { refusing_for_s: 125, advisory: low },
     );
     expect(admissionLine(refusing)).not.toMatch(/launches are not affected/);
@@ -242,9 +244,9 @@ describe("the governor's lines", () => {
     expect(governorLine(shedding)).toBe(
       "Shedding background work: memory pressure warn (kernel level 2): background work is shed, launches are admitted (stale 45s: governing on the last-known level).",
     );
-    expect(governorLine(report({ shed: { background: true, reactive: true, cause: null }, reason: "pressure" }))).toMatch(
-      /^Shedding background and reactive work/,
-    );
+    expect(
+      governorLine(report({ shed: { background: true, reactive: true, cause: null }, reason: "pressure" })),
+    ).toMatch(/^Shedding background and reactive work/);
   });
 
   it("says a dead or stale-old sensor means no extra shedding, rather than looking like governing", () => {
@@ -262,7 +264,14 @@ describe("the governor's lines", () => {
   });
 
   it("reports refusal with its duration, and a person's override", () => {
-    const refusing = report({ admit: false, reason: "pressure", message: "memory pressure critical (kernel level 4): agent launches are refused until it clears" }, { refusing_for_s: 125 });
+    const refusing = report(
+      {
+        admit: false,
+        reason: "pressure",
+        message: "memory pressure critical (kernel level 4): agent launches are refused until it clears",
+      },
+      { refusing_for_s: 125 },
+    );
     expect(admissionLine(refusing)).toBe(
       "Agent launches are refused for 2 min: memory pressure critical (kernel level 4): agent launches are refused until it clears.",
     );
@@ -273,7 +282,9 @@ describe("the governor's lines", () => {
 
   it("words the 30-minute notice with the binding resource and the largest foreign footprint", () => {
     const gov = pulse().governor;
-    expect(refusalNotice({ ...gov, binding: "compressor_thrash", refusing_for_s: 2_700, largest_foreign: 3 * 1024 ** 3 })).toBe(
+    expect(
+      refusalNotice({ ...gov, binding: "compressor_thrash", refusing_for_s: 2_700, largest_foreign: 3 * 1024 ** 3 }),
+    ).toBe(
       "Refusing agent launches for 45 min under a thrashing memory compressor; largest foreign footprint 3.00 GB.",
     );
     expect(refusalNotice({ ...gov, binding: "memory_pressure", refusing_for_s: null, largest_foreign: null })).toBe(
@@ -284,14 +295,26 @@ describe("the governor's lines", () => {
   it("adds refused launches and shedding to the status chip, refused first", () => {
     const gov = pulse().governor;
     expect(
-      statusChip(pulse({ level: "critical", pressure: "critical", governor: { ...gov, admit: false, shed_background: true, shed_reactive: true } }))?.text,
+      statusChip(
+        pulse({
+          level: "critical",
+          pressure: "critical",
+          governor: { ...gov, admit: false, shed_background: true, shed_reactive: true },
+        }),
+      )?.text,
     ).toBe("Memory: critical · launches refused");
     expect(
       statusChip(pulse({ level: "warn", pressure: "warn", governor: { ...gov, shed_background: true } }))?.text,
     ).toBe("Memory: warning · shedding");
     // A person's override stops the chip claiming launches are refused.
     expect(
-      statusChip(pulse({ level: "critical", pressure: "critical", governor: { ...gov, admit: false, overridden: true, shed_background: true, shed_reactive: true } }))?.text,
+      statusChip(
+        pulse({
+          level: "critical",
+          pressure: "critical",
+          governor: { ...gov, admit: false, overridden: true, shed_background: true, shed_reactive: true },
+        }),
+      )?.text,
     ).toBe("Memory: critical · shedding");
   });
 });
@@ -368,8 +391,12 @@ describe("the fill rate line tells not measured from not falling", () => {
         disk_fill_rate: { status: "value", value: quick },
         disk_fill_sustained: sustained,
       }) as unknown as Snapshot;
-    expect(fillRateLine(both(0, { status: "value", value: 2 * GIB }), null)).toBe(`Fill rate: ${fillRateLabel(2 * GIB)}`);
-    expect(fillRateLine(both(3 * GIB, { status: "value", value: 2 * GIB }), null)).toBe(`Fill rate: ${fillRateLabel(3 * GIB)}`);
+    expect(fillRateLine(both(0, { status: "value", value: 2 * GIB }), null)).toBe(
+      `Fill rate: ${fillRateLabel(2 * GIB)}`,
+    );
+    expect(fillRateLine(both(3 * GIB, { status: "value", value: 2 * GIB }), null)).toBe(
+      `Fill rate: ${fillRateLabel(3 * GIB)}`,
+    );
     expect(fillRateLine(both(0.5 * GIB, { status: "unavailable", value: "not_yet" }), null)).toBe(
       "Fill rate: 512 MB/min",
     );
@@ -384,11 +411,7 @@ describe("the fill rate line tells not measured from not falling", () => {
 describe("fastestWriter", () => {
   // humanBytes counts in 1024s and labels them MB.
   const MB = 1_048_576;
-  const session = (
-    pid: number,
-    write_rate: Reading<number>,
-    over: Partial<AgentSession> = {},
-  ): AgentSession => ({
+  const session = (pid: number, write_rate: Reading<number>, over: Partial<AgentSession> = {}): AgentSession => ({
     kind: "claude",
     pid,
     start_us: 1,
@@ -408,7 +431,9 @@ describe("fastestWriter", () => {
 
   it("says nothing without a baseline or without any session", () => {
     expect(fastestWriter([], false)).toBeNull();
-    expect(fastestWriter([session(1, notYet), session(2, { status: "unavailable", value: "unsupported" })], false)).toBeNull();
+    expect(
+      fastestWriter([session(1, notYet), session(2, { status: "unavailable", value: "unsupported" })], false),
+    ).toBeNull();
   });
 
   it("says nothing when no session writes above the threshold, zero included", () => {
@@ -417,7 +442,11 @@ describe("fastestWriter", () => {
 
   it("names the fastest session, its kind, pid and directory, as a floor about its processes", () => {
     const found = fastestWriter(
-      [session(1, rate(2 * MB)), session(2, rate(85 * MB), { kind: "codex", cwd: "/Users/me/app" }), session(3, notYet)],
+      [
+        session(1, rate(2 * MB)),
+        session(2, rate(85 * MB), { kind: "codex", cwd: "/Users/me/app" }),
+        session(3, notYet),
+      ],
       false,
     );
     expect(found?.session.pid).toBe(2);

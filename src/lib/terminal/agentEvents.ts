@@ -294,10 +294,7 @@ export function createAgentEventBus(listenFn: EventListen) {
   }
 
   return {
-    subscribeAgentMeta(
-      terminalId: string,
-      handler: (payload: TerminalAgentMetaPayload) => void,
-    ): () => void {
+    subscribeAgentMeta(terminalId: string, handler: (payload: TerminalAgentMetaPayload) => void): () => void {
       let set = metaSubscribers.get(terminalId);
       if (!set) {
         set = new Set();
@@ -306,9 +303,10 @@ export function createAgentEventBus(listenFn: EventListen) {
       set.add(handler);
       ensureAttached();
       const cached = cachedMeta.get(terminalId);
-      if (cached) queueMicrotask(() => {
-        if (metaSubscribers.get(terminalId)?.has(handler)) handler(cached);
-      });
+      if (cached)
+        queueMicrotask(() => {
+          if (metaSubscribers.get(terminalId)?.has(handler)) handler(cached);
+        });
       return () => {
         const current = metaSubscribers.get(terminalId);
         if (current) {

@@ -223,7 +223,10 @@ function race(arms, ops, rounds) {
     }
   }
   return Object.fromEntries(
-    Object.entries(results).map(([op, byArm]) => [op, Object.fromEntries(Object.entries(byArm).map(([k, v]) => [k, summarize(v)]))]),
+    Object.entries(results).map(([op, byArm]) => [
+      op,
+      Object.fromEntries(Object.entries(byArm).map(([k, v]) => [k, summarize(v)])),
+    ]),
   );
 }
 
@@ -249,7 +252,14 @@ const mode = process.argv[2];
 const sizes = (arg("sizes", "") || "").split(",").filter(Boolean).map(Number);
 const rounds = Number(arg("rounds", "7"));
 /** @type {any} */
-const report = { mode, rounds, git: git(work, ["--version"]).trim(), cpus: cpus().length, load_start: loadavg(), runs: [] };
+const report = {
+  mode,
+  rounds,
+  git: git(work, ["--version"]).trim(),
+  cpus: cpus().length,
+  load_start: loadavg(),
+  runs: [],
+};
 
 if (mode === "packs") {
   // `sizes` are pack counts; the history is the same in every arm.
@@ -302,7 +312,14 @@ if (mode === "packs") {
       { name: "packed", dir: packed },
     ];
     const result = race(arms, READ_OPS, rounds);
-    report.runs.push({ loose_objects: looseCount(loose), loose_after_maintenance: looseCount(kept), packs_after_maintenance: packCount(kept), commits, files, result });
+    report.runs.push({
+      loose_objects: looseCount(loose),
+      loose_after_maintenance: looseCount(kept),
+      packs_after_maintenance: packCount(kept),
+      commits,
+      files,
+      result,
+    });
   }
 } else if (mode === "files") {
   // Arm A is a plain repository, arm B the same repository with
@@ -365,7 +382,9 @@ if (jsonPath) writeFileSync(jsonPath, JSON.stringify(report, null, 2));
 const fmt = (x) => x.toFixed(1);
 for (const run of report.runs) {
   const head = Object.entries(run).filter(([k]) => k !== "result" && typeof run[k] !== "object");
-  console.log(`\n## ${head.map(([k, v]) => `${k}=${v}`).join(" ")}${run.index_bytes ? ` index_bytes=${JSON.stringify(run.index_bytes)}` : ""}`);
+  console.log(
+    `\n## ${head.map(([k, v]) => `${k}=${v}`).join(" ")}${run.index_bytes ? ` index_bytes=${JSON.stringify(run.index_bytes)}` : ""}`,
+  );
   console.log("| operation | arm | min ms | p50 ms | min ratio vs baseline |");
   console.log("| --- | --- | --- | --- | --- |");
   for (const [op, byArm] of Object.entries(run.result)) {
@@ -377,4 +396,6 @@ for (const run of report.runs) {
     }
   }
 }
-console.log(`\ngit ${report.git}; ${report.cpus} cpus; load ${report.load_start.map((/** @type {number} */ x) => x.toFixed(1))} -> ${report.load_end.map((/** @type {number} */ x) => x.toFixed(1))}; rounds ${rounds}`);
+console.log(
+  `\ngit ${report.git}; ${report.cpus} cpus; load ${report.load_start.map((/** @type {number} */ x) => x.toFixed(1))} -> ${report.load_end.map((/** @type {number} */ x) => x.toFixed(1))}; rounds ${rounds}`,
+);

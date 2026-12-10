@@ -22,11 +22,7 @@ export function pickEnclosingSymbol(
   for (const item of items) {
     if (item.span_start_line <= line && line <= item.span_end_line) {
       const span = Math.max(0, item.span_end_line - item.span_start_line);
-      if (
-        best === null ||
-        span < bestSpan ||
-        (span === bestSpan && item.span_start_line > best.span_start_line)
-      ) {
+      if (best === null || span < bestSpan || (span === bestSpan && item.span_start_line > best.span_start_line)) {
         best = item;
         bestSpan = span;
       }

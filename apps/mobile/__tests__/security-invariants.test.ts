@@ -2,11 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  buildMobileAppConfig,
-  WAYLODE_IOS_APP_GROUP,
-  validateMobileAppConfig,
-} from "../app.config";
+import { buildMobileAppConfig, WAYLODE_IOS_APP_GROUP, validateMobileAppConfig } from "../app.config";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -26,18 +22,12 @@ import {
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "../modules/waylode-crypto/src/index";
-import {
-  ControlPlaneClient,
-  isPtyInputUnlocked,
-  type EncryptedTunnelSocket,
-} from "../src/client/ControlPlaneClient";
+import { ControlPlaneClient, isPtyInputUnlocked, type EncryptedTunnelSocket } from "../src/client/ControlPlaneClient";
 import { parsePairingQrPayload } from "../src/protocol/types";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
 
-function makeValidDecision(
-  overrides: Partial<SignedApprovalDecision> = {},
-): SignedApprovalDecision {
+function makeValidDecision(overrides: Partial<SignedApprovalDecision> = {}): SignedApprovalDecision {
   return {
     host_id: "host-mac-1",
     ticket_id: "tkt-123",
@@ -52,9 +42,7 @@ function makeValidDecision(
   };
 }
 
-function makeMockBinding(
-  overrides: Partial<NativeWaylodeCryptoBinding> = {},
-): NativeWaylodeCryptoBinding {
+function makeMockBinding(overrides: Partial<NativeWaylodeCryptoBinding> = {}): NativeWaylodeCryptoBinding {
   return {
     async ensureDeviceKeys() {
       return {
@@ -162,10 +150,7 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
       ACTION_DENY_ID,
       ACTION_DENY_AND_INTERRUPT_ID,
     ]);
-    expect(APPROVAL_NOTIFICATION_ACTIONS.map((a) => a.buttonTitle)).toEqual([
-      "Deny",
-      "Deny & Stop",
-    ]);
+    expect(APPROVAL_NOTIFICATION_ACTIONS.map((a) => a.buttonTitle)).toEqual(["Deny", "Deny & Stop"]);
     expect(() => assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES)).not.toThrow();
 
     const plan = describePushExtensionsPlan();
@@ -196,10 +181,7 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
   });
 
   it("iOS NotificationService.swift never loads Hermes and never registers Approve actions", () => {
-    const swiftSrc = fs.readFileSync(
-      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
-      "utf8",
-    );
+    const swiftSrc = fs.readFileSync(path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"), "utf8");
     expect(swiftSrc).toContain("UNNotificationServiceExtension");
     expect(swiftSrc).toContain("maxPreviewCiphertextBytes = 2048");
     expect(swiftSrc).toContain("WAYLODE_APPROVAL");
@@ -244,17 +226,11 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
       }) as unknown as {
         mods?: {
           ios?: {
-            dangerous?: (cfg: {
-              modRequest: { projectRoot: string; platformProjectRoot: string };
-            }) => Promise<unknown>;
+            dangerous?: (cfg: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown>;
           };
           android?: {
-            dangerous?: (cfg: {
-              modRequest: { projectRoot: string; platformProjectRoot: string };
-            }) => Promise<unknown>;
-            manifest?: (cfg: {
-              modResults: { manifest: { application: Array<Record<string, unknown>> } };
-            }) => Promise<{
+            dangerous?: (cfg: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown>;
+            manifest?: (cfg: { modResults: { manifest: { application: Array<Record<string, unknown>> } } }) => Promise<{
               modResults: { manifest: { application: Array<Record<string, unknown>> } };
             }>;
           };
@@ -308,9 +284,7 @@ describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
 describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermissions", () => {
   it("accepts strictly allow_once, deny, and deny_and_interrupt", () => {
     for (const decision of ["allow_once", "deny", "deny_and_interrupt"] as const) {
-      expect(() =>
-        assertValidSignedApprovalDecision(makeValidDecision({ decision })),
-      ).not.toThrow();
+      expect(() => assertValidSignedApprovalDecision(makeValidDecision({ decision }))).not.toThrow();
     }
   });
 
@@ -388,34 +362,29 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
   });
 
   it("eliminates plaintext GlobalWs / JSON.stringify bypass in mobile client and context sources", () => {
-    const ctxSrc = fs.readFileSync(
-      path.join(MOBILE_ROOT, "src/state/ControlPlaneContext.tsx"),
-      "utf8",
-    );
+    const ctxSrc = fs.readFileSync(path.join(MOBILE_ROOT, "src/state/ControlPlaneContext.tsx"), "utf8");
     expect(ctxSrc).not.toContain("createBrowserOrRnWebSocket");
     expect(ctxSrc).not.toMatch(/new\s+GlobalWs\s*\(/);
     expect(ctxSrc).toContain("createNoiseRelayTransport");
     expect(ctxSrc).toContain("assertSecureRelayUrl");
 
-    const clientSrc = fs.readFileSync(
-      path.join(MOBILE_ROOT, "src/client/ControlPlaneClient.ts"),
-      "utf8",
-    );
+    const clientSrc = fs.readFileSync(path.join(MOBILE_ROOT, "src/client/ControlPlaneClient.ts"), "utf8");
     expect(clientSrc).not.toContain("this.ws.send(JSON.stringify(");
     expect(clientSrc).toContain("noise_ik_gptf_v1");
 
-    expect(() =>
-      parsePairingQrPayload(
-        JSON.stringify({
-          v: 1,
-          host_id: "mac-1",
-          relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
-          host_x25519_pub_b64: "pub==",
-          pairing_token: "tok-1",
-          safety_code: "482-910",
-          expires_at_ms: 1_900_000_000_000,
-        }),
-      ),
+    expect(
+      () =>
+        parsePairingQrPayload(
+          JSON.stringify({
+            v: 1,
+            host_id: "mac-1",
+            relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
+            host_x25519_pub_b64: "pub==",
+            pairing_token: "tok-1",
+            safety_code: "482-910",
+            expires_at_ms: 1_900_000_000_000,
+          }),
+        ),
       // The pairing parser owns this refusal and names the field. Its relay
       // check runs before the host key and token checks, so this payload's
       // malformed key never answers first; pinning the reason keeps it that way.
@@ -518,10 +487,7 @@ describe("Opus M2: JS bridge never exposes raw key bytes & enforces two-key hard
     expect(swiftModule).toContain("resetBytes");
 
     const kotlinModule = fs.readFileSync(
-      path.join(
-        MOBILE_ROOT,
-        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeCryptoModule.kt",
-      ),
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeCryptoModule.kt"),
       "utf8",
     );
     expect(kotlinModule).toContain("setIsStrongBoxBacked(true)");
@@ -538,9 +504,7 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
     expect(cfg.updates.codeSigningCertificate).toBe("./certificates/code-signing-certificate.pem");
     expect(cfg.updates.codeSigningMetadata.alg).toBe("rsa-v1_5-sha256");
     expect(
-      (cfg.ios?.entitlements as Record<string, unknown> | undefined)?.[
-        "com.apple.security.application-groups"
-      ],
+      (cfg.ios?.entitlements as Record<string, unknown> | undefined)?.["com.apple.security.application-groups"],
     ).toContain(WAYLODE_IOS_APP_GROUP);
     expect(cfg.android?.permissions).not.toContain("android.permission.USE_FULL_SCREEN_INTENT");
   });
@@ -561,9 +525,7 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
       }),
     ).toThrow(/Private signing keys/i);
 
-    expect(() =>
-      validateMobileAppConfig({ ...base, newArchEnabled: false }),
-    ).toThrow(/New Architecture/i);
+    expect(() => validateMobileAppConfig({ ...base, newArchEnabled: false })).toThrow(/New Architecture/i);
   });
 });
 
@@ -638,9 +600,7 @@ describe("Opus P0-7: PTY input is read-only by default and requires Desktop cons
 });
 
 describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSteeringConfirm", () => {
-  function makeValidSignedSteering(
-    overrides: Partial<SignedSteeringConfirm> = {},
-  ): SignedSteeringConfirm {
+  function makeValidSignedSteering(overrides: Partial<SignedSteeringConfirm> = {}): SignedSteeringConfirm {
     return {
       host_id: "host-1",
       session_key: "claude:repo:1",

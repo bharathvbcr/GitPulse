@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  DIAGNOSTICS_BUTTON_MODES,
-  isDiagnosticsButtonMode,
-  showsDiagnosticsButton,
-} from "./diagnosticsButton";
+import { DIAGNOSTICS_BUTTON_MODES, isDiagnosticsButtonMode, showsDiagnosticsButton } from "./diagnosticsButton";
 
 describe("isDiagnosticsButtonMode", () => {
   it("accepts each mode and rejects everything else", () => {

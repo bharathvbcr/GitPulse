@@ -15,8 +15,13 @@ vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
   snapshot({
-    activeTabId: "tab-1", currentPath: "/repo", currentBranch: "main", isLoading: false, isBare: false,
-    operation: { operation: "merge", probeFailed: false }, ...patch,
+    activeTabId: "tab-1",
+    currentPath: "/repo",
+    currentBranch: "main",
+    isLoading: false,
+    isBare: false,
+    operation: { operation: "merge", probeFailed: false },
+    ...patch,
   } as Partial<RepoState>);
 
 afterEach(() => vi.restoreAllMocks());

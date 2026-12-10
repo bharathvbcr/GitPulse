@@ -12,8 +12,6 @@ describe("nonStandardRefInventory IPC wrapper", () => {
   it("invokes cmd_non_standard_ref_inventory with repoPath", async () => {
     invoke.mockClear();
     await nonStandardRefInventory("/tmp/repo");
-    expect(invoke.mock.calls).toEqual([
-      ["cmd_non_standard_ref_inventory", { repoPath: "/tmp/repo" }],
-    ]);
+    expect(invoke.mock.calls).toEqual([["cmd_non_standard_ref_inventory", { repoPath: "/tmp/repo" }]]);
   });
 });

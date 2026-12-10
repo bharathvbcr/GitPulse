@@ -86,7 +86,9 @@
       data-backdrop-option="none"
       onclick={() => choose("none")}
     >
-      <span class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro text-textMuted">
+      <span
+        class="flex aspect-[16/10] w-full items-center justify-center rounded-md border border-dashed border-edge text-micro text-textMuted"
+      >
         None
       </span>
       <span class="flex items-center justify-between gap-1 px-0.5">
@@ -136,7 +138,12 @@
         <span class="relative block">
           <img src={custom.url} alt="" class="aspect-[16/10] w-full rounded-md object-cover" decoding="async" />
           {#if isVideo}
-            <span class="absolute bottom-1 left-1 rounded-sm bg-black/60 px-1 text-micro text-white" data-custom-video-badge>Video</span>
+            <span
+              class="absolute bottom-1 left-1 rounded-sm bg-black/60 px-1 text-micro text-white"
+              data-custom-video-badge
+            >
+              Video
+            </span>
           {/if}
         </span>
         <span class="flex items-center justify-between gap-1 px-0.5">
@@ -187,7 +194,11 @@
     </p>
   {/if}
   {#each notes as note (note.id)}
-    <p class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}" role="status" data-backdrop-note={note.id}>
+    <p
+      class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}"
+      role="status"
+      data-backdrop-note={note.id}
+    >
       {note.text}
     </p>
   {/each}
@@ -226,9 +237,9 @@
   </div>
 
   <p class="text-micro text-textMuted">
-    Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any
-    desktop. An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
-    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are
-    kept on this computer only.
+    Drawn behind the window in place of the desktop, under the same veil, so text stays as readable as over any desktop.
+    An image is resized to at most 2560 pixels; a video (MP4, WebM or MOV, up to
+    {MAX_WALLPAPER_VIDEO_BYTES / (1024 * 1024)} MB) plays muted and shows its first frame whenever it is still. Both are kept
+    on this computer only.
   </p>
 </div>

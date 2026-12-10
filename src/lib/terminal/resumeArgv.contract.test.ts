@@ -66,8 +66,7 @@ describe("S2-07 single resume-argv owner contract", () => {
 
     const flagArrayOrPush =
       /(?:\[\s*|push\(\s*)(?:"|')(--resume|--conversation|--session-id|--continue|--fork-session|-r)(?:"|')/g;
-    const standaloneFlagLiteral =
-      /(?:"|')(--resume|--conversation|--fork-session|--session-id)(?:"|')/g;
+    const standaloneFlagLiteral = /(?:"|')(--resume|--conversation|--fork-session|--session-id)(?:"|')/g;
 
     const arrayViolations: string[] = [];
     const literalViolations: string[] = [];
@@ -79,8 +78,9 @@ describe("S2-07 single resume-argv owner contract", () => {
       if (rel === "src/lib/terminal/hostedAgent.ts") {
         // `hostedAgent.ts` may inspect pre-existing caller flags (`SESSION_FLAGS`
         // / `namedSessionId`), never return or push CLI session flags in argv.
+        const withoutSessionFlags = code.replace(/const SESSION_FLAGS\s*=\s*new Set\(\[[\s\S]*?\]\);/, "");
         const flagMatch = /"--(?:resume|conversation|session-id|continue|fork-session)"/g;
-        for (const line of code.split("\n")) {
+        for (const line of withoutSessionFlags.split("\n")) {
           if (!flagMatch.test(line)) continue;
           flagMatch.lastIndex = 0;
           if (line.includes("SESSION_FLAGS") || line.includes("namedSessionId(")) continue;
@@ -116,11 +116,9 @@ describe("S2-07 single resume-argv owner contract", () => {
 
   it("keeps Rust --resume / --conversation / --session-id / --fork-session argv building exclusively inside src-tauri/src/workbench/terminal_command.rs", () => {
     const rustSrcRoot = join(REPO_ROOT, "src-tauri", "src");
-    const rustProdFiles = walkFiles(
-      rustSrcRoot,
-      [".rs"],
-      (dir) => dir.endsWith(`${sep}tests`),
-    ).filter((f) => !f.endsWith("_tests.rs"));
+    const rustProdFiles = walkFiles(rustSrcRoot, [".rs"], (dir) => dir.endsWith(`${sep}tests`)).filter(
+      (f) => !f.endsWith("_tests.rs"),
+    );
 
     const resumeFlagLiteral = /"--(?:resume|conversation|session-id|fork-session)"/g;
     const owners: string[] = [];

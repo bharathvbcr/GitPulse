@@ -24,10 +24,8 @@ export function isCoverageRun(env: Record<string, string | undefined> = process.
 }
 
 /** `ms` on an ordinary run; scaled up under coverage instrumentation. */
-export function wallClockBudget(
-  ms: number,
-  env: Record<string, string | undefined> = process.env,
-): number {
-  if (!Number.isFinite(ms) || ms < 0) throw new RangeError(`a wall-clock budget must be a finite, non-negative number of ms, got ${ms}`);
+export function wallClockBudget(ms: number, env: Record<string, string | undefined> = process.env): number {
+  if (!Number.isFinite(ms) || ms < 0)
+    throw new RangeError(`a wall-clock budget must be a finite, non-negative number of ms, got ${ms}`);
   return isCoverageRun(env) ? Math.max(ms * COVERAGE_FACTOR, COVERAGE_FLOOR_MS) : ms;
 }

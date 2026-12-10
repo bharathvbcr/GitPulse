@@ -3,20 +3,9 @@ import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import type { ConsoleContext, ConsoleScriptSuggestion } from "./consoleContext";
 import { analyzeConsoleExecution, type ConsoleExecutionLike } from "./consoleDiagnostics";
 
-export type ConsoleSuggestionCategory =
-  | "recommended"
-  | "git"
-  | "scripts"
-  | "verify"
-  | "pinned"
-  | "history";
+export type ConsoleSuggestionCategory = "recommended" | "git" | "scripts" | "verify" | "pinned" | "history";
 
-export type ConsoleSuggestionTone =
-  | "danger"
-  | "warn"
-  | "accent"
-  | "ok"
-  | "neutral";
+export type ConsoleSuggestionTone = "danger" | "warn" | "accent" | "ok" | "neutral";
 
 export interface ConsoleSuggestion {
   id: string;
@@ -143,10 +132,7 @@ function addConflictSuggestions(
   }
 }
 
-function addCollisionSuggestions(
-  candidates: ConsoleSuggestion[],
-  collision: CollisionRisk | null | undefined,
-): void {
+function addCollisionSuggestions(candidates: ConsoleSuggestion[], collision: CollisionRisk | null | undefined): void {
   if (!collision) return;
   const overlap = collision.overlapping_files ?? 0;
   const shared = collision.shared_worktree_files ?? 0;
@@ -445,17 +431,8 @@ function addPinnedAndHistory(
  * repository context, cross-worktree collisions, diagnostics, pinned items,
  * and command history.
  */
-export function buildConsoleSuggestions(
-  input: BuildConsoleSuggestionsInput,
-): ConsoleSuggestion[] {
-  const {
-    context,
-    collision = null,
-    conflictedCount = 0,
-    history = [],
-    pinned = [],
-    lastExecution = null,
-  } = input;
+export function buildConsoleSuggestions(input: BuildConsoleSuggestionsInput): ConsoleSuggestion[] {
+  const { context, collision = null, conflictedCount = 0, history = [], pinned = [], lastExecution = null } = input;
 
   const candidates: ConsoleSuggestion[] = [];
 
@@ -486,9 +463,7 @@ export function buildConsoleSuggestions(
 
   return deduped.map((item, index) => ({
     ...item,
-    recommended: hasHighPriority
-      ? item.priority >= RECOMMENDED_PRIORITY_THRESHOLD
-      : index < FALLBACK_RECOMMENDED_COUNT,
+    recommended: hasHighPriority ? item.priority >= RECOMMENDED_PRIORITY_THRESHOLD : index < FALLBACK_RECOMMENDED_COUNT,
   }));
 }
 
@@ -511,9 +486,7 @@ export function filterConsoleSuggestions(
 
   const terms = trimmed.split(/\s+/).filter(Boolean);
   return filtered.filter((item) => {
-    const haystack = [item.command, item.label, item.reason, item.source ?? ""]
-      .join(" ")
-      .toLowerCase();
+    const haystack = [item.command, item.label, item.reason, item.source ?? ""].join(" ").toLowerCase();
     return terms.every((term) => haystack.includes(term));
   });
 }
@@ -625,10 +598,7 @@ export function loadPinnedCommands(repoPath: string | null | undefined): string[
 }
 
 /** Toggles a command in the repository's pinned Console list (max 24). */
-export function togglePinnedCommand(
-  repoPath: string | null | undefined,
-  command: string,
-): string[] {
+export function togglePinnedCommand(repoPath: string | null | undefined, command: string): string[] {
   const trimmed = command.trim();
   const current = loadPinnedCommands(repoPath);
   const storageKey = pinnedStorageKey(repoPath);

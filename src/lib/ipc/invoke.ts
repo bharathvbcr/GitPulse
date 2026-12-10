@@ -1,8 +1,4 @@
-import {
-  invoke as tauriInvoke,
-  type InvokeArgs,
-  type InvokeOptions,
-} from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { MAX_DEFERRED_RETRIES, jitteredRetryDelayMs } from "../async/deferral";
 import { withDeadline } from "../async/deadline";
 import { whenDocumentShown } from "../runtime/foreground";
@@ -186,7 +182,10 @@ let cancellable: ReadonlySet<string> = new Set();
 let cancelWith: CancelRead | null = null;
 
 /** Sends the cancel for `requestId` through `send`; see `cancelRead` in `sharedReads.ts`. */
-type CancelRead = (send: (cmd: string, args: { requestId: string }) => Promise<unknown>, requestId: string) => Promise<unknown>;
+type CancelRead = (
+  send: (cmd: string, args: { requestId: string }) => Promise<unknown>,
+  requestId: string,
+) => Promise<unknown>;
 
 /** Registers the reads that can be stopped and the call that stops one. Replaces any earlier registration. */
 export function configureReadCancellation(commands: ReadonlySet<string>, cancel: CancelRead | null): void {
@@ -366,7 +365,13 @@ function releaseCaller(interest: Interest): void {
 /** Whether `rest` is one plain-object argument, the only shape an id can be added to. */
 function carriesNamedArguments(rest: Rest): boolean {
   const [args] = rest;
-  return rest.length === 1 && typeof args === "object" && args !== null && Object.getPrototypeOf(args) === Object.prototype && !("requestId" in args);
+  return (
+    rest.length === 1 &&
+    typeof args === "object" &&
+    args !== null &&
+    Object.getPrototypeOf(args) === Object.prototype &&
+    !("requestId" in args)
+  );
 }
 
 /**
@@ -561,7 +566,10 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   function openWaiters(cmd: string, rest: Rest, interest: Interest): Waiters {
     // Only a caller that can leave (it carries an abort signal) makes an id
     // worth sending; every other call goes out exactly as it always did.
-    const id = signalled.has(interest) && cancellable.has(cmd) && cancelWith !== null && carriesNamedArguments(rest) ? newRequestId() : null;
+    const id =
+      signalled.has(interest) && cancellable.has(cmd) && cancelWith !== null && carriesNamedArguments(rest)
+        ? newRequestId()
+        : null;
     // Fire and forget: the cancel is an optimisation. It goes straight to
     // `call`, not through `dispatch`, so it neither ends the join generation
     // nor is retried; a lost cancel only lets the read finish.
@@ -639,7 +647,12 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   return { invoke, retained };
 
   /** `dispatch` under the caller's wait bound; a call with neither adds nothing. */
-  function bound<T>(cmd: string, rest: Rest, deadlineMs: number | undefined, signal: AbortSignal | undefined): Promise<T> {
+  function bound<T>(
+    cmd: string,
+    rest: Rest,
+    deadlineMs: number | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<T> {
     const limited = deadlineMs !== undefined && Number.isFinite(deadlineMs);
     if (!limited && !signal) return dispatch<T>(cmd, rest, ALWAYS_INTERESTED);
     // Still waiting: not aborted and inside the deadline. The deferral retry

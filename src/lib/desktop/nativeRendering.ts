@@ -89,7 +89,9 @@ export function refusals(status: NativeRenderingStatus): readonly string[] {
   for (const flag of ["liquid_glass", "high_refresh"] as const) {
     const entry = status[flag];
     if (entry.requested && !entry.active) {
-      lines.push(`${FLAG_LABEL[flag]} is on in Settings but not in effect. ${entry.reason ?? "The backend gave no reason."}`);
+      lines.push(
+        `${FLAG_LABEL[flag]} is on in Settings but not in effect. ${entry.reason ?? "The backend gave no reason."}`,
+      );
     }
   }
   return lines;
@@ -158,7 +160,9 @@ export async function applyNativeRendering(
 ): Promise<NativeRenderingStatus> {
   let status: NativeRenderingStatus;
   try {
-    status = parseNativeRendering(await deps.apply(request)) ?? failureStatus(request, "The window sent back an answer Waylode couldn't read.");
+    status =
+      parseNativeRendering(await deps.apply(request)) ??
+      failureStatus(request, "The window sent back an answer Waylode couldn't read.");
   } catch (error) {
     status = failureStatus(request, error);
   }
@@ -189,7 +193,10 @@ export function installNativeRendering(deps: NativeRenderingDeps = defaultDeps):
     if (running) return;
     running = true;
     try {
-      while (wanted !== null && (sent === null || wanted.liquidGlass !== sent.liquidGlass || wanted.highRefresh !== sent.highRefresh)) {
+      while (
+        wanted !== null &&
+        (sent === null || wanted.liquidGlass !== sent.liquidGlass || wanted.highRefresh !== sent.highRefresh)
+      ) {
         const next: NativeRenderingRequest = wanted;
         if (sent === null) setNativeRenderingBoot(next);
         sent = next;

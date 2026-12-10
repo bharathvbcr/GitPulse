@@ -32,9 +32,7 @@ export const STATUS_UNAVAILABLE_AFTER_FAILURES = 3;
  */
 export const WATCH_REASSERT_EVERY_MS = 60_000;
 
-export type SessionPatchOrFn =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+export type SessionPatchOrFn = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface StatusPollerDeps {
   invoke: InvokeFn;
@@ -180,8 +178,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       try {
         statuses = await invokeFn<FileStatus[]>("cmd_get_status", statusPollRequest(path));
       } catch (error) {
-        const failed =
-          deps.sessionById(sessionId)?.statusPollFailures ?? STATUS_UNAVAILABLE_AFTER_FAILURES;
+        const failed = deps.sessionById(sessionId)?.statusPollFailures ?? STATUS_UNAVAILABLE_AFTER_FAILURES;
         if (
           deps.getPollRun(sessionId) === currentRun &&
           deps.snapshotRunOf(sessionId) === snapshotRunAtStart &&
@@ -213,11 +210,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
             : { statusPollFailures: 0, statusUnavailableSince: null },
         );
         const live = deps.sessionById(sessionId);
-        if (
-          live &&
-          live.generation === generation &&
-          statusesEqual(statuses, live.statuses)
-        ) {
+        if (live && live.generation === generation && statusesEqual(statuses, live.statuses)) {
           return;
         }
         const before = live && live.generation === generation ? live.statuses : [];

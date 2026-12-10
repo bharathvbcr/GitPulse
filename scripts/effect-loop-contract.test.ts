@@ -129,11 +129,16 @@ export function countWrites(region: string, name: string): { plain: number; comp
   const prop = `(?:\\.[A-Za-z_$][\\w$]*|\\[[^\\]]+\\])+`;
   const plain = [...region.matchAll(new RegExp(`(?<![=!<>+\\-*/%&|^])${n}\\s*=(?!=)`, "g"))].length;
   const compound =
-    [...region.matchAll(new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"))].length +
+    [...region.matchAll(new RegExp(`${n}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)=)`, "g"))]
+      .length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${END}`, "g"))].length +
     // `$state` is a proxy: `scanned.path = x` reads and writes the same
     // binding. Counting only `scanned =` missed the HealthPanel shape.
-    [...region.matchAll(new RegExp(`${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`, "g"))].length +
+    [
+      ...region.matchAll(
+        new RegExp(`${n}${prop}\\s*(?:\\+\\+|--|(?:\\+|-|\\*|/|%|\\||&|\\^|\\?\\?|\\|\\||&&)?=(?!=))`, "g"),
+      ),
+    ].length +
     [...region.matchAll(new RegExp(`(?:\\+\\+|--)\\s*${n}${prop}`, "g"))].length;
   return { plain, compound };
 }
@@ -173,15 +178,7 @@ export function stripSyncCallbackArgs(region: string): string {
 }
 
 /** `$foo` auto-subscriptions that are Svelte runes, not stores. */
-export const SVELTE_RUNES = new Set([
-  "state",
-  "derived",
-  "effect",
-  "props",
-  "bindable",
-  "inspect",
-  "host",
-]);
+export const SVELTE_RUNES = new Set(["state", "derived", "effect", "props", "bindable", "inspect", "host"]);
 
 const STORE_WRITE = new RegExp(String.raw`${OWN}([A-Za-z_$][\w$]*)\.(set|update|setError)\s*\(`, "g");
 
@@ -257,9 +254,9 @@ function collectFromScript(
   let effects = 0;
   let callbackSites = 0;
   let storeSites = 0;
-  const stateNames = [
-    ...code.matchAll(/(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=\s*\$state\b/g),
-  ].map((m) => m[1]);
+  const stateNames = [...code.matchAll(/(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]*)?=\s*\$state\b/g)].map(
+    (m) => m[1],
+  );
   const statesSeen = stateNames.length;
   const hasEffect = code.includes("$effect");
   const runeModules = hasEffect && stateNames.length > 0 ? 1 : 0;
@@ -503,9 +500,7 @@ describe("no $effect reads the state it writes through a synchronous callback", 
         });
       });`);
     expect(sample.violations.filter((v) => v.api === "body")).toEqual([]);
-    expect(sample.violations.some((v) => v.api === "subscribe" && v.state === "workspaceLoc")).toBe(
-      true,
-    );
+    expect(sample.violations.some((v) => v.api === "subscribe" && v.state === "workspaceLoc")).toBe(true);
   });
 
   it("flags $repoStore.error auto-sub plus repoStore.setError in the same effect", () => {
@@ -514,9 +509,7 @@ describe("no $effect reads the state it writes through a synchronous callback", 
         const err = $repoStore.error;
         if (err) repoStore.setError(null);
       });`);
-    expect(looping.violations.some((v) => v.state === "repoStore" && v.api === "setError")).toBe(
-      true,
-    );
+    expect(looping.violations.some((v) => v.state === "repoStore" && v.api === "setError")).toBe(true);
     const fixed = scanSnippet(`
       $effect(() => {
         const err = $repoStore.error;

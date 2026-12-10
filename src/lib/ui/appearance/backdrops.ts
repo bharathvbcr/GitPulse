@@ -138,9 +138,7 @@ function neural(): string {
       }
     }
   }
-  const dots = nodes
-    .map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r)}"/>`)
-    .join("");
+  const dots = nodes.map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r)}"/>`).join("");
   const halos = nodes
     .filter((_, index) => index % 6 === 0)
     .map(([x, y, r]) => `<circle cx="${n(x)}" cy="${n(y)}" r="${n(r * 5)}"/>`)
@@ -316,8 +314,20 @@ function scanlines(): string {
       `<rect width="${W}" height="${H}" fill="url(#bloom)"/>` +
       `<rect width="${W}" height="${H}" fill="url(#lines)"/>` +
       `<g fill="#ffb000" fill-opacity=".5" font-family="monospace" font-size="22">` +
-      ["$ git log --graph", "* 4f2a9c1 merge worktrees", "|\\", "| * 9b0e3d2 fix(terminal)", "* | 1c7f5aa feat(themes)", "|/", "* 06c1ca2 manvi: cloud pill", "$ _"]
-        .map((line, index) => `<text x="140" y="${260 + index * 44}">${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`)
+      [
+        "$ git log --graph",
+        "* 4f2a9c1 merge worktrees",
+        "|\\",
+        "| * 9b0e3d2 fix(terminal)",
+        "* | 1c7f5aa feat(themes)",
+        "|/",
+        "* 06c1ca2 manvi: cloud pill",
+        "$ _",
+      ]
+        .map(
+          (line, index) =>
+            `<text x="140" y="${260 + index * 44}">${line.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`,
+        )
         .join("") +
       `</g>`,
   );

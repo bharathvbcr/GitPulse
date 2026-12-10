@@ -91,11 +91,7 @@
     dragMoved = false;
     if (moved) {
       lastDragEndAt = Date.now();
-      fileTreeColumn.setWidth(
-        dragStartWidth + (event.clientX - dragStartX),
-        lastPaneWidth,
-        lastReserve,
-      );
+      fileTreeColumn.setWidth(dragStartWidth + (event.clientX - dragStartX), lastPaneWidth, lastReserve);
     }
     const target = event.currentTarget;
     if (target instanceof HTMLElement && target.hasPointerCapture?.(event.pointerId)) {

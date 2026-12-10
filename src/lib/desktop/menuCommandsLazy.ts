@@ -103,7 +103,9 @@ export function createLazyMenuCommands(
   };
   const allowed = (valid: (() => boolean) | undefined): boolean => {
     if (!valid || valid()) return true;
-    toastStore.error("The workspace changed, a prompt opened or a quit was asked for while that menu command was loading, so it did not run. Run it again if you still want it.");
+    toastStore.error(
+      "The workspace changed, a prompt opened or a quit was asked for while that menu command was loading, so it did not run. Run it again if you still want it.",
+    );
     return false;
   };
   const handlers: Record<string, (...args: never[]) => void> = {};

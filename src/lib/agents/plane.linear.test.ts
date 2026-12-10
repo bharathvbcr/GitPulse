@@ -24,14 +24,17 @@ const { listing, PATHS, probe, snapshot, task, tasks, terminal, worktree } = awa
 
 function workspace(size: number) {
   const items = Array.from({ length: size }, (_, index) =>
-    worktree({ path: `/repo/.claude/worktrees/s${index}`, session_slug: `s${index}`, name: `s${index}` }));
+    worktree({ path: `/repo/.claude/worktrees/s${index}`, session_slug: `s${index}`, name: `s${index}` }),
+  );
   return {
     probes: [probe({ snapshot: snapshot({ worktrees: listing(items) }) })],
     terminals: Array.from({ length: size }, (_, index) =>
-      terminal({ key: `t${index}`, sessionId: `p${index}`, cwd: `/repo/.claude/worktrees/s${index}/src` })),
+      terminal({ key: `t${index}`, sessionId: `p${index}`, cwd: `/repo/.claude/worktrees/s${index}/src` }),
+    ),
     tasks: tasks({
       tasks: Array.from({ length: size }, (_, index) =>
-        task({ runId: `run-${index}`, cwd: `/repo/.claude/worktrees/s${index}`, tone: "needs-you" })),
+        task({ runId: `run-${index}`, cwd: `/repo/.claude/worktrees/s${index}`, tone: "needs-you" }),
+      ),
     }),
     paths: PATHS,
   };

@@ -42,7 +42,14 @@ describe("RepoPanel remotes", () => {
     // The only value the list handler can prefill from is the parsed payload.
     const parsed = parseRemoteList({
       remotes: [
-        { name: "origin", fetch_url: "https://user@host/o/r.git", push_url: null, has_credentials: true, tracking_branches: 0, is_default: true },
+        {
+          name: "origin",
+          fetch_url: "https://user@host/o/r.git",
+          push_url: null,
+          has_credentials: true,
+          tracking_branches: 0,
+          is_default: true,
+        },
       ],
       truncated: false,
     });
@@ -67,9 +74,9 @@ describe("RepoPanel section headers on a failed read", () => {
   // list empty and `*Loaded` true, so without an error arm the header would
   // state "No remotes configured" / "has no submodules" as fact.
   const header = (name: string) => {
-    const at = source.indexOf(`{${name}Error ? "Couldn't read ${name}"`);
+    const at = source.search(new RegExp(`\\{\\s*${name}Error\\s+\\?\\s*"Couldn't read ${name}"`));
     expect(at, `${name} header has no error arm`).toBeGreaterThan(-1);
-    return source.slice(source.lastIndexOf("<span", at), source.indexOf("</span>", at));
+    return source.slice(source.lastIndexOf("<span", at), source.indexOf("</span>", at)).replace(/\s+/g, " ");
   };
 
   it("names the failure instead of describing an empty list", () => {
@@ -119,9 +126,12 @@ describe("RepoPanel submodules", () => {
   it("disarms a pending destructive confirm when the repository changes", () => {
     // `armed` names a row, not a repository, so a second click after a tab
     // switch would otherwise confirm an action armed against the old tab.
-    const reset = source.slice(source.indexOf("$effect(() => {\n    const path = repoPath;"), source.indexOf("function resetForRepository"));
+    const reset = source.slice(
+      source.indexOf("$effect(() => {\n    const path = repoPath;"),
+      source.indexOf("function resetForRepository"),
+    );
     expect(reset).toContain("untrack(() => resetForRepository(path))");
-    const body = source.slice(source.indexOf("function resetForRepository"), source.indexOf("stashMessage = \"\";"));
+    const body = source.slice(source.indexOf("function resetForRepository"), source.indexOf('stashMessage = "";'));
     expect(body).toContain("armed = null;");
     // Arming and confirming are both clicks on the active repository; neither awaits a prompt.
     const flows = source.slice(source.indexOf("function activateStash"), source.indexOf("function submitAddRemote"));
@@ -130,7 +140,7 @@ describe("RepoPanel submodules", () => {
 
   it("defers CodeViewer via module-scoped LazyView for stash previews so the initial main bundle stays lean", () => {
     expect(source).toContain('const loadCodeViewer: ViewLoader = () => import("./files/CodeViewer.svelte");');
-    expect(source).toContain('<LazyView load={loadCodeViewer} name="Stash preview"');
+    expect(source).toMatch(/<LazyView\s+load=\{loadCodeViewer\}\s+name="Stash preview"/);
     expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
 });

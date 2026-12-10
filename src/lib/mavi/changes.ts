@@ -75,7 +75,8 @@ export function hunksFromInput(tool: Pick<ToolItem, "name" | "input">): MaviHunk
       tail < oldLines.length - head &&
       tail < newLines.length - head &&
       oldLines[oldLines.length - 1 - tail] === newLines[newLines.length - 1 - tail]
-    ) tail += 1;
+    )
+      tail += 1;
     const removed = oldLines.slice(head, oldLines.length - tail);
     const added = newLines.slice(head, newLines.length - tail);
     return {
@@ -295,7 +296,8 @@ export function describeCode(code: string | null): string {
 /** Hunks of a unified patch for one file (the host's `git diff` output). */
 export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean } {
   const hunks: MaviHunk[] = [];
-  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
+  let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null =
+    null;
   let binary = false;
   for (const line of patch.split("\n")) {
     const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);

@@ -29,7 +29,14 @@ import { get, type Readable } from "svelte/store";
 import { browserAdaptiveHost, createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 import { readHiddenDocument } from "../../runtime/foreground";
 import type { HostLoadPulse } from "../../stores/hostLoadStore";
-import { BACKDROP_MOTION, builtinBackdropUrl, isBuiltinBackdrop, motionTextureUrl, type BackdropId, type MotionKind } from "./backdrops";
+import {
+  BACKDROP_MOTION,
+  builtinBackdropUrl,
+  isBuiltinBackdrop,
+  motionTextureUrl,
+  type BackdropId,
+  type MotionKind,
+} from "./backdrops";
 import type { WallpaperState } from "./wallpaperStore";
 
 /** Load per logical core at or under which the host counts as quiet. */
@@ -106,10 +113,16 @@ export interface MotionState {
 
 export const MOTION_IDLE: MotionState = { play: false, reason: "off", room: false, quiet: 0, seq: 0, load: null };
 
-type RoomReason = Extract<MotionReason, "unknown" | "sensing-off" | "battery" | "thermal" | "pressure" | "busy" | "settling" | "playing">;
+type RoomReason = Extract<
+  MotionReason,
+  "unknown" | "sensing-off" | "battery" | "thermal" | "pressure" | "busy" | "settling" | "playing"
+>;
 
 /** The host half of the decision, with its hysteresis. Pure. */
-function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
+function hostRoom(
+  prev: MotionState,
+  input: MotionInputs,
+): { room: boolean; reason: RoomReason; quiet: number; load: number | null } {
   const pulse = input.pulse;
   const load = pulse?.load_per_core ?? null;
   const stop = (reason: RoomReason) => ({ room: false, reason, quiet: 0, load });
@@ -128,7 +141,9 @@ function hostRoom(prev: MotionState, input: MotionInputs): { room: boolean; reas
   if (prev.room) return { room: true, reason: "playing", quiet: 0, load };
   if (load > QUIET_LOAD) return stop("busy");
   const quiet = input.pulseSeq !== prev.seq ? prev.quiet + 1 : prev.quiet;
-  return quiet >= QUIET_PULSES ? { room: true, reason: "playing", quiet: 0, load } : { room: false, reason: "settling", quiet, load };
+  return quiet >= QUIET_PULSES
+    ? { room: true, reason: "playing", quiet: 0, load }
+    : { room: false, reason: "settling", quiet, load };
 }
 
 /**
@@ -287,7 +302,11 @@ export function renderMotion(
   }
   const key = plan.kind === "video" ? "video" : plan.key;
   let layer = existing as HTMLElement | null;
-  if (layer && (layer.dataset.wallpaperMotion !== key || (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))) {
+  if (
+    layer &&
+    (layer.dataset.wallpaperMotion !== key ||
+      (plan.kind === "video" && layer.querySelector("video")?.getAttribute("src") !== plan.src))
+  ) {
     releaseVideo(layer);
     layer.remove();
     layer = null;

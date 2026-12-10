@@ -1,7 +1,17 @@
 // Adversary tests for lane W3b item 3: `GITPULSE_VENDOR_GIT_TIMEOUT_MS` in the
 // two scripts that reach `findSibling`.
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,25 +76,28 @@ const BAD = [
 
 describe("a bad bound is refused identically by both siblings, before any other effect", () => {
   for (const script of SCRIPT_NAMES) {
-    it.each(BAD)(`${script}: %j gives exactly one FAIL line naming the variable, exit 2, no stack, git never spawned`, (value) => {
-      const dir = scratch();
-      const { bin, marker } = fakeGit(dir);
-      const missing = path.join(dir, "no-such-checkout");
-      const result = run(script, {
-        ...process.env,
-        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-        GITPULSE_VENDOR_GIT_TIMEOUT_MS: value,
-        GITPULSE_DEVCOUNCIL_ROOT: missing,
-        GITPULSE_GUSSET_ROOT: missing,
-      });
-      const lines = result.stderr.split("\n").filter((line) => line.startsWith("FAIL:"));
-      expect(lines, result.stderr).toHaveLength(1);
-      expect(lines[0]).toContain("GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
-      expect(result.status).toBe(2);
-      expect(result.stderr).not.toMatch(/^\s+at /m);
-      expect(result.stdout).toBe("");
-      expect(existsSync(marker)).toBe(false);
-    });
+    it.each(BAD)(
+      `${script}: %j gives exactly one FAIL line naming the variable, exit 2, no stack, git never spawned`,
+      (value) => {
+        const dir = scratch();
+        const { bin, marker } = fakeGit(dir);
+        const missing = path.join(dir, "no-such-checkout");
+        const result = run(script, {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          GITPULSE_VENDOR_GIT_TIMEOUT_MS: value,
+          GITPULSE_DEVCOUNCIL_ROOT: missing,
+          GITPULSE_GUSSET_ROOT: missing,
+        });
+        const lines = result.stderr.split("\n").filter((line) => line.startsWith("FAIL:"));
+        expect(lines, result.stderr).toHaveLength(1);
+        expect(lines[0]).toContain("GITPULSE_VENDOR_GIT_TIMEOUT_MS=");
+        expect(result.status).toBe(2);
+        expect(result.stderr).not.toMatch(/^\s+at /m);
+        expect(result.stdout).toBe("");
+        expect(existsSync(marker)).toBe(false);
+      },
+    );
   }
 
   it.each(["1", "30", "0000030", "600000"])("a good bound %j is not refused by either script", (value) => {
@@ -116,7 +129,9 @@ describe("a bad bound is refused identically by both siblings, before any other 
   });
 
   it("--help still wins over a bad bound in check-schema-parity", () => {
-    const result = run("check-schema-parity.mjs", { ...process.env, GITPULSE_VENDOR_GIT_TIMEOUT_MS: "abc" }, ["--help"]);
+    const result = run("check-schema-parity.mjs", { ...process.env, GITPULSE_VENDOR_GIT_TIMEOUT_MS: "abc" }, [
+      "--help",
+    ]);
     expect(result.status).toBe(0);
     expect(result.stderr).toBe("");
   });
@@ -150,8 +165,15 @@ describe.skipIf(process.platform === "win32")("a git that hangs inside findSibli
     it(`${script} reports the cut as a FAIL line with exit 2, as vendor-crates.mjs does`, () => {
       const { root, env, marker } = copied();
       const started = Date.now();
-      const result = run(script, env, script === "check-schema-parity.mjs" ? ["--app", "/nonexistent.app"] : [], path.join(root, "scripts"));
-      expect(existsSync(marker), `the fake git was never reached: ${result.stderr} ${result.stdout} ${root}`).toBe(true);
+      const result = run(
+        script,
+        env,
+        script === "check-schema-parity.mjs" ? ["--app", "/nonexistent.app"] : [],
+        path.join(root, "scripts"),
+      );
+      expect(existsSync(marker), `the fake git was never reached: ${result.stderr} ${result.stdout} ${root}`).toBe(
+        true,
+      );
       expect(Date.now() - started).toBeLessThan(wallClockBudget(15_000));
       expect(result.stderr).toMatch(/^FAIL:/m);
       expect(result.status).toBe(2);

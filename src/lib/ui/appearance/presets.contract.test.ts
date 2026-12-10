@@ -136,7 +136,11 @@ describe("a wallpaper is any picture under the veil", () => {
   const cases = [
     { id: "shipped dark", prefs: APPEARANCE_DEFAULTS, appearance: "dark" as const },
     { id: "shipped light", prefs: APPEARANCE_DEFAULTS, appearance: "light" as const },
-    ...THEME_PRESETS.map((preset) => ({ id: preset.id, prefs: applied(preset.id), appearance: preset.theme.appearance })),
+    ...THEME_PRESETS.map((preset) => ({
+      id: preset.id,
+      prefs: applied(preset.id),
+      appearance: preset.theme.appearance,
+    })),
   ];
 
   it.each(cases.map((entry) => [entry.id, entry] as const))("%s stays readable over every picture", (_id, entry) => {
@@ -150,7 +154,11 @@ describe("a wallpaper is any picture under the veil", () => {
     let palette: ReturnType<typeof derivedPalette> | undefined;
     if (preset) {
       const result = deriveTokens(
-        { base: preset.theme.colors.base, accent: preset.theme.colors.accent, contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST },
+        {
+          base: preset.theme.colors.base,
+          accent: preset.theme.colors.accent,
+          contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST,
+        },
         entry.appearance,
       );
       if (!result.ok) throw new Error("derive refused");
@@ -163,7 +171,8 @@ describe("a wallpaper is any picture under the veil", () => {
     const p = palette ?? shippedPalette(entry.appearance);
     const { stack } = p;
     const thick = (a: number) => a + (1 - a) * t;
-    const mix = (c: readonly number[], a: number, under: readonly number[]) => c.map((v, i) => v * a + under[i] * (1 - a));
+    const mix = (c: readonly number[], a: number, under: readonly number[]) =>
+      c.map((v, i) => v * a + under[i] * (1 - a));
     let worst = Number.POSITIVE_INFINITY;
     for (const picture of pictures) {
       const shell = mix(p.shell, stack.veil, picture);

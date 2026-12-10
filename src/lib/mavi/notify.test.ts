@@ -5,8 +5,18 @@ import type { ThreadStatus } from "./threads";
 describe("maviNotices", () => {
   it("records the first status silently, so a reload never re-announces", () => {
     const seen = new Map<string, ThreadStatus>();
-    expect(maviNotices(seen, [["a", "needs_you"], ["b", "failed"]])).toEqual([]);
-    expect(maviNotices(seen, [["a", "needs_you"], ["b", "failed"]])).toEqual([]);
+    expect(
+      maviNotices(seen, [
+        ["a", "needs_you"],
+        ["b", "failed"],
+      ]),
+    ).toEqual([]);
+    expect(
+      maviNotices(seen, [
+        ["a", "needs_you"],
+        ["b", "failed"],
+      ]),
+    ).toEqual([]);
   });
 
   it("announces a request and a failure, never a finished turn", () => {
@@ -30,7 +40,10 @@ describe("maviNotices", () => {
   });
 
   it("forgets removed threads", () => {
-    const seen = new Map<string, ThreadStatus>([["a", "idle"], ["gone", "working"]]);
+    const seen = new Map<string, ThreadStatus>([
+      ["a", "idle"],
+      ["gone", "working"],
+    ]);
     maviNotices(seen, [["a", "done"]]);
     expect(seen.has("gone")).toBe(false);
   });

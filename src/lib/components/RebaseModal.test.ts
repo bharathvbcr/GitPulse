@@ -13,7 +13,7 @@ const source = readFileSync(new URL("./RebaseModal.svelte", import.meta.url), "u
  */
 describe("RebaseModal plan validation", () => {
   it("derives the plan problem from the shared validator", () => {
-    expect(source).toContain('import { rebasePlanProblem');
+    expect(source).toContain("import { rebasePlanProblem");
     expect(source).toContain("$derived(rebasePlanProblem(items))");
   });
 
@@ -41,7 +41,11 @@ describe("RebaseModal plan validation", () => {
 describe("RebaseModal scroll edge", () => {
   it("fades the plan list's clipped edge and pads its scroll by the fade band", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../ui/scrollEdgeFade";');
-    expect(source).toMatch(/<div class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/);
-    expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
+    expect(source).toMatch(
+      /<div class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/,
+    );
+    expect(source).toMatch(
+      /overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/,
+    );
   });
 });

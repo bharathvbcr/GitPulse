@@ -67,18 +67,34 @@ export async function readCheckout(
 ): Promise<CheckoutHealth> {
   if (!identityCommonDir(repo.identity_key)) {
     const remote = repo.remote_url?.trim();
-    return { state: "remote", path: null, detail: remote ? `${repo.name} has no local checkout; it is known by its remote, ${remote}.` : `${repo.name} has no local checkout registered.` };
+    return {
+      state: "remote",
+      path: null,
+      detail: remote
+        ? `${repo.name} has no local checkout; it is known by its remote, ${remote}.`
+        : `${repo.name} has no local checkout registered.`,
+    };
   }
   const path = currentLocation(repo);
   try {
     const root = await resolve(path);
     // `find_git_root` walks up: a deleted checkout inside another repository
     // answers with the parent, which is not this checkout either.
-    if (sameRepo(root, path, options)) return { state: "available", path, detail: `${repo.name} is checked out at ${path}.` };
-    return { state: "missing", path, detail: `${repo.name} is no longer a Git checkout at ${path}. It was moved or deleted; relink it to where it is now.` };
+    if (sameRepo(root, path, options))
+      return { state: "available", path, detail: `${repo.name} is checked out at ${path}.` };
+    return {
+      state: "missing",
+      path,
+      detail: `${repo.name} is no longer a Git checkout at ${path}. It was moved or deleted; relink it to where it is now.`,
+    };
   } catch (cause) {
     const message = explainError(cause);
-    if (NOT_A_REPOSITORY.test(message)) return { state: "missing", path, detail: `${repo.name} was not found at ${path}. It was moved or deleted; relink it to where it is now.` };
+    if (NOT_A_REPOSITORY.test(message))
+      return {
+        state: "missing",
+        path,
+        detail: `${repo.name} was not found at ${path}. It was moved or deleted; relink it to where it is now.`,
+      };
     return { state: "unknown", path, detail: `Couldn't check ${repo.name}'s checkout at ${path}. ${message}` };
   }
 }
@@ -128,7 +144,10 @@ export function relinkConfirmation(repo: Repository, path: string) {
 
 /** A transport loss or worker failure may have committed; a refusal did not. */
 function uncertain(cause: unknown): boolean {
-  return !(cause instanceof WorkbenchError) || ["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code);
+  return (
+    !(cause instanceof WorkbenchError) ||
+    ["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code)
+  );
 }
 
 async function write(io: RelinkIO, repo: Repository, path: string, requestId: string): Promise<RelinkOutcome> {
@@ -150,8 +169,11 @@ async function write(io: RelinkIO, repo: Repository, path: string, requestId: st
 
 export async function relinkCheckout(repo: Repository, io: RelinkIO): Promise<RelinkOutcome> {
   let path: string | null;
-  try { path = await io.pick(); }
-  catch (cause) { return { kind: "failed", message: explainError(cause) }; }
+  try {
+    path = await io.pick();
+  } catch (cause) {
+    return { kind: "failed", message: explainError(cause) };
+  }
   if (!path) return { kind: "cancelled" };
   if (!(await io.confirm(relinkConfirmation(repo, path)))) return { kind: "cancelled" };
   return write(io, repo, path, newID());

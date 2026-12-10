@@ -27,14 +27,19 @@ function capture(text: string, pattern: RegExp, what: string): string {
   return hit[1];
 }
 
-const trunk = (text: string) => capture(text, /<path\s[^>]*?\bd="([^"]+)"[^>]*stroke-linejoin="round"/, "stroked trunk path");
+const trunk = (text: string) =>
+  capture(text, /<path\s[^>]*?\bd="([^"]+)"[^>]*stroke-linejoin="round"/, "stroked trunk path");
 const node = (text: string) => {
   const hit = /<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/.exec(text);
   if (!hit) throw new Error("no node circle");
   return hit.slice(1, 4).join(" ");
 };
 const stops = (text: string) => {
-  const gradient = capture(text, /<linearGradient id="[^"]*stroke"[^>]*>([\s\S]*?)<\/linearGradient>/, "stroke gradient");
+  const gradient = capture(
+    text,
+    /<linearGradient id="[^"]*stroke"[^>]*>([\s\S]*?)<\/linearGradient>/,
+    "stroke gradient",
+  );
   return [...gradient.matchAll(/stop-color="(#[0-9a-f]{6})"/g)].map((m) => m[1]);
 };
 const badgeInset = capture(component, /variant === "badge" \? "([^"]+)"/, "badge inset in Logo.svelte");

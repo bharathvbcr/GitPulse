@@ -4,15 +4,12 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { buildTermTheme, sameTheme, shouldRefit } from "./TerminalSession.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalSession.svelte"), "utf8");
 
 /** The colour forms xterm 6.0.0's `css.toColor` reads without its canvas probe (Color.ts: `#rgb[a]`, `#rrggbb[aa]`, comma `rgb[a]()`). */
 const parsedWithoutProbe = (value: string) =>
-  /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)
-  || /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*(?:0|1|\d?\.\d+)\s*)?\)$/.test(value);
+  /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value) ||
+  /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*(?:0|1|\d?\.\d+)\s*)?\)$/.test(value);
 
 describe("TerminalSession fit: a terminal nobody can see is never resized", () => {
   const live = { cols: 80, rows: 24 };
@@ -73,14 +70,19 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   });
 
   it("fits a terminal that is being shown after the layout that shows it, once", () => {
-    const body = source.slice(source.indexOf("export function reveal("), source.indexOf("export async function openFind"));
+    const body = source.slice(
+      source.indexOf("export function reveal("),
+      source.indexOf("export async function openFind"),
+    );
     expect(body).toContain("fits.settle(");
     expect(body).not.toContain("refitIfResized()");
   });
 
   it("measures again when the display's pixel ratio changes, then clears the glyph atlas and reports the new cell size", () => {
     expect(source).toContain("watchDevicePixelRatio(");
-    expect(source).toMatch(/fits\.settle\(\(\) => \{ if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\); cellSizeWatch\(\); \}, "dpr"\)/);
+    expect(source).toMatch(
+      /fits\.settle\(\(\) => \{\s*if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\);\s*cellSizeWatch\(\);\s*\}, "dpr"\)/,
+    );
   });
 });
 
@@ -104,7 +106,9 @@ describe("TerminalSession theme", () => {
 
   it("gives xterm a surface colour its parser reads, translucent or not", () => {
     expect(parsedWithoutProbe(buildTermTheme(read).background)).toBe(true);
-    expect(parsedWithoutProbe(buildTermTheme((n, f) => (n === "--bg-terminal" ? "rgba(20, 26, 41, 0.5)" : f)).background)).toBe(true);
+    expect(
+      parsedWithoutProbe(buildTermTheme((n, f) => (n === "--bg-terminal" ? "rgba(20, 26, 41, 0.5)" : f)).background),
+    ).toBe(true);
     expect(buildTermTheme((n, f) => (n === "--bg-terminal" ? "transparent" : f)).background).toBe("#00000000");
   });
 
@@ -140,16 +144,19 @@ describe("TerminalSession theme", () => {
 });
 
 describe("TerminalSession fit: one show is one resize", () => {
-  const revealBody = () => source.slice(source.indexOf("export function reveal("), source.indexOf("export async function openFind"));
+  const revealBody = () =>
+    source.slice(source.indexOf("export function reveal("), source.indexOf("export async function openFind"));
 
   it("decides the renderer before it measures, so a show after the GPU hold sends one resize", () => {
     const body = revealBody();
     expect(body).toContain("gpu.sync(");
-    expect(body.indexOf("gpu.sync(")).toBeLessThan(body.indexOf('fitNow(cause)'));
+    expect(body.indexOf("gpu.sync(")).toBeLessThan(body.indexOf("fitNow(cause)"));
   });
 
   it("does not fit inside the swap reveal causes; reveal fits once, after it", () => {
-    expect(source).toContain("if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === \"refit\") fitNow(\"swap\")");
+    expect(source).toMatch(
+      /if \(!revealingGpu && fitActionForRendererChange\(state, previous, transient, onscreen\) === "refit"\)\s*fitNow\("swap"\)/,
+    );
     expect(revealBody()).toContain("revealingGpu = true");
   });
 

@@ -100,12 +100,7 @@
     });
   });
 
-  async function handleOpenFile(
-    path: string,
-    line: number | null = null,
-    column: number | null = null,
-    pin = false,
-  ) {
+  async function handleOpenFile(path: string, line: number | null = null, column: number | null = null, pin = false) {
     const targetRepo = effectiveRepoPath;
     if (!path || !targetRepo) return;
     const mods = lastClickMods;
@@ -145,14 +140,11 @@
     const token = { key: requestKey, controller };
     inflightOpen = token;
     try {
-      const requested = terminalLaunchRequests.requestFile(
-        targetRepo,
-        path,
-        line,
-        column,
-        controller.signal,
-        { mode: action, focus: true, keep: pin },
-      );
+      const requested = terminalLaunchRequests.requestFile(targetRepo, path, line, column, controller.signal, {
+        mode: action,
+        focus: true,
+        keep: pin,
+      });
       repoStore.setTerminalOpen(true);
       await requested;
     } catch (error) {

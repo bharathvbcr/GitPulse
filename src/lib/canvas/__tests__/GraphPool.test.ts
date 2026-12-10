@@ -43,11 +43,7 @@ describe("lane-run pool integrity across renders", () => {
       trackedRow(1, [1, 2]), // ends with lanes 1 AND 2 open → flushed at render end
       trackedRow(2, [2]),
     ];
-    const targetRows: VisualCommitRow[] = [
-      trackedRow(0, [1, 3]),
-      trackedRow(0, [1, 3]),
-      trackedRow(0, [1, 3]),
-    ];
+    const targetRows: VisualCommitRow[] = [trackedRow(0, [1, 3]), trackedRow(0, [1, 3]), trackedRow(0, [1, 3])];
 
     const renderer = new GraphRenderer({ rowHeight: 20, laneWidth: 10, originX: 10 });
     renderer.render(makeRecordingCtx().ctx, poisonRows, 0, poisonRows.length, 0);
@@ -67,7 +63,7 @@ describe("lane-run pool integrity across renders", () => {
 
     const laneOneSpan = Math.max(...laneOne.map((t) => t.y1)) - Math.min(...laneOne.map((t) => t.y0));
     const laneThreeSpan = Math.max(...laneThree.map((t) => t.y1)) - Math.min(...laneThree.map((t) => t.y0));
-    expect(laneOneSpan).toBeCloseTo(60, 0);   // 3 rows × 20px
+    expect(laneOneSpan).toBeCloseTo(60, 0); // 3 rows × 20px
     expect(laneThreeSpan).toBeCloseTo(60, 0);
   });
 

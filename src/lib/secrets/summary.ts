@@ -79,10 +79,7 @@ export const LOCATION_ORDER: readonly SecretLocation[] = [
 
 export type LocationTone = "danger" | "warn" | "muted";
 
-export const LOCATION_COPY: Record<
-  SecretLocation,
-  { label: string; hint: string; tone: LocationTone }
-> = {
+export const LOCATION_COPY: Record<SecretLocation, { label: string; hint: string; tone: LocationTone }> = {
   git_metadata: {
     label: "Git metadata",
     hint: "Inside .git: remote URLs and config that every Git command reads.",
@@ -123,18 +120,13 @@ export const LOCATION_COPY: Record<
 export type LocationFilter = SecretLocation | "all";
 
 export function countByLocation(findings: readonly SecretFinding[]): Record<SecretLocation, number> {
-  const counts = Object.fromEntries(LOCATION_ORDER.map((l) => [l, 0])) as Record<
-    SecretLocation,
-    number
-  >;
+  const counts = Object.fromEntries(LOCATION_ORDER.map((l) => [l, 0])) as Record<SecretLocation, number>;
   for (const f of findings) counts[f.location] += 1;
   return counts;
 }
 
 /** Locations present in `findings`, in display order, with their counts. */
-export function locationChips(
-  findings: readonly SecretFinding[],
-): { location: SecretLocation; count: number }[] {
+export function locationChips(findings: readonly SecretFinding[]): { location: SecretLocation; count: number }[] {
   const counts = countByLocation(findings);
   return LOCATION_ORDER.filter((l) => counts[l] > 0).map((location) => ({
     location,
@@ -142,10 +134,7 @@ export function locationChips(
   }));
 }
 
-export function filterFindings(
-  findings: readonly SecretFinding[],
-  filter: LocationFilter,
-): SecretFinding[] {
+export function filterFindings(findings: readonly SecretFinding[], filter: LocationFilter): SecretFinding[] {
   return filter === "all" ? [...findings] : findings.filter((f) => f.location === filter);
 }
 
@@ -195,9 +184,7 @@ export function verdict(report: SecretsReport): Verdict {
     return {
       tone: total > 0 ? "danger" : "warn",
       title: total > 0 ? "Secrets scan failed partway" : "Secrets scan unavailable",
-      detail:
-        (report.error ?? "The scanner did not complete.") +
-        (total > 0 ? "" : " This is not a clean result."),
+      detail: (report.error ?? "The scanner did not complete.") + (total > 0 ? "" : " This is not a clean result."),
     };
   }
   if (total === 0 && lost === 0 && !report.findings_truncated) {
@@ -213,15 +200,14 @@ export function verdict(report: SecretsReport): Verdict {
       return {
         tone: "neutral",
         title: "No known secret shapes matched",
-        detail: `${report.engine || "The in-process scan"} read every file in scope. ${secondOpinionNote(report) ?? ""}`.trim(),
+        detail:
+          `${report.engine || "The in-process scan"} read every file in scope. ${secondOpinionNote(report) ?? ""}`.trim(),
       };
     }
     const partial = report.completeness === "partial";
     return {
       tone: "warn",
-      title: partial
-        ? "No findings, but the scan was partial"
-        : "No findings, completeness unverified",
+      title: partial ? "No findings, but the scan was partial" : "No findings, completeness unverified",
       detail: partial
         ? skippedNote(report)
           ? `${skippedNote(report)} This is not a clean result.`
@@ -262,9 +248,7 @@ function findingsDetail(report: SecretsReport): string {
     parts.push(`${plural(lost, "finding")} couldn't be read and ${lost === 1 ? "is" : "are"} not listed.`);
   }
   if (!report.git_status_known) {
-    parts.push(
-      "Git status couldn't be read, so locations other than .git and nested repositories are unknown.",
-    );
+    parts.push("Git status couldn't be read, so locations other than .git and nested repositories are unknown.");
   }
   return parts.join(" ");
 }

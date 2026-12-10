@@ -42,10 +42,7 @@ export type LanguageStatContract = [
  * a repository with no breakdown on file must render as *absent*, never as a
  * bar of one grey band that reads like a measurement of something.
  */
-export function foldFleetLanguages(
-  languages: readonly FleetLanguageStat[],
-  maxShown?: number,
-): LanguageStat[] {
+export function foldFleetLanguages(languages: readonly FleetLanguageStat[], maxShown?: number): LanguageStat[] {
   if (languages.length === 0) return [];
   return pickLanguageBarStats([...languages], maxShown);
 }
@@ -64,9 +61,11 @@ export function foldFleetLanguages(
  * twenty-one repositories is not a picture of the fleet, and the caller has to
  * be able to say so.
  */
-export function mergeLanguageStats(
-  perRepo: readonly (readonly FleetLanguageStat[])[],
-): { stats: FleetLanguageStat[]; totalLines: number; counted: number } {
+export function mergeLanguageStats(perRepo: readonly (readonly FleetLanguageStat[])[]): {
+  stats: FleetLanguageStat[];
+  totalLines: number;
+  counted: number;
+} {
   const merged = new Map<string, FleetLanguageStat>();
   let totalLines = 0;
   let counted = 0;

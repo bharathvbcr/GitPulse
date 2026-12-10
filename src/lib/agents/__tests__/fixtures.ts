@@ -37,10 +37,22 @@ export function worktree(fields: Partial<WorktreeSummary> = {}): WorktreeSummary
   };
 }
 
-export function listing(items: WorktreeSummary[], fields: Partial<InsightsSnapshot["worktrees"]> = {}): InsightsSnapshot["worktrees"] {
+export function listing(
+  items: WorktreeSummary[],
+  fields: Partial<InsightsSnapshot["worktrees"]> = {},
+): InsightsSnapshot["worktrees"] {
   return {
-    ok: true, error: "", count: items.length, scanned: items.length, dirty: 0, dirty_unknown: 0,
-    blocked: 0, blocked_unknown: 0, truncated: false, items, ...fields,
+    ok: true,
+    error: "",
+    count: items.length,
+    scanned: items.length,
+    dirty: 0,
+    dirty_unknown: 0,
+    blocked: 0,
+    blocked_unknown: 0,
+    truncated: false,
+    items,
+    ...fields,
   };
 }
 
@@ -53,15 +65,41 @@ export function snapshot(fields: Partial<InsightsSnapshot> = {}): InsightsSnapsh
     branch_ok: true,
     deadline_expired: false,
     duration_ms: 1,
-    agents: { ok: true, sessions, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+    agents: {
+      ok: true,
+      sessions,
+      kinds: [],
+      truncated: false,
+      live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+    },
     changes: {
-      ok: true, error: "", files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0,
-      additions: 0, deletions: 0, churn_warnings: 0, churn_overflowed: false, truncated: false,
+      ok: true,
+      error: "",
+      files: 0,
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      conflicted: 0,
+      additions: 0,
+      deletions: 0,
+      churn_warnings: 0,
+      churn_overflowed: false,
+      truncated: false,
     },
     collisions: {
-      ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 1,
-      unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, items: [],
-      shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "",
+      ok: true,
+      error: "",
+      overlapping_files: 0,
+      worktrees_involved: 0,
+      scanned_worktrees: 1,
+      unscanned_worktrees: 0,
+      failed_worktrees: 0,
+      truncated: false,
+      items: [],
+      shared_worktree_files: 0,
+      shared_worktrees: [],
+      sessions_ok: true,
+      sessions_error: "",
     },
     ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
     codeintel: { available: false, db_path: "" },
@@ -126,7 +164,12 @@ export function task(fields: Partial<PlaneTask> = {}): PlaneTask {
 }
 
 export const tasks = (fields: Partial<TaskProbe> = {}): TaskProbe => ({
-  ok: true, unread: false, error: "", complete: true, tasks: [], ...fields,
+  ok: true,
+  unread: false,
+  error: "",
+  complete: true,
+  tasks: [],
+  ...fields,
 });
 
 export const project = (fields: Partial<PlaneInput> = {}) =>

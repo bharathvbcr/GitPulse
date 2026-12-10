@@ -28,11 +28,18 @@ const SOURCES = {
  * would assert nothing while looking like it asserted everything.
  */
 const GH_FIELDS: Record<string, string[]> = {
-  issue: "assignees author blockedBy blocking body closed closedAt closedByPullRequestsReferences comments createdAt id isPinned issueType labels milestone number parent projectCards projectItems reactionGroups state stateReason subIssues subIssuesSummary title updatedAt url".split(" "),
-  run: "attempt conclusion createdAt databaseId displayTitle event headBranch headSha name number startedAt status updatedAt url workflowDatabaseId workflowName".split(" "),
+  issue:
+    "assignees author blockedBy blocking body closed closedAt closedByPullRequestsReferences comments createdAt id isPinned issueType labels milestone number parent projectCards projectItems reactionGroups state stateReason subIssues subIssuesSummary title updatedAt url".split(
+      " ",
+    ),
+  run: "attempt conclusion createdAt databaseId displayTitle event headBranch headSha name number startedAt status updatedAt url workflowDatabaseId workflowName".split(
+    " ",
+  ),
   workflow: "id name path state".split(" "),
   // `gh pr view --json`, captured from gh 2.102.0.
-  pr: "additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url".split(" "),
+  pr: "additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url".split(
+    " ",
+  ),
 };
 
 /** Each listing: where its argv is built, and the struct that parses the reply. */
@@ -78,10 +85,7 @@ describe("gh --json field lists match both gh and the structs that parse them", 
       const fields = requestedFields(read(listing.source), listing.fn);
       expect(fields.length).toBeGreaterThan(0);
       const unknown = fields.filter((field) => !GH_FIELDS[listing.subcommand].includes(field));
-      expect(
-        unknown,
-        `gh ${listing.subcommand} list does not know these; the whole listing would fail`,
-      ).toEqual([]);
+      expect(unknown, `gh ${listing.subcommand} list does not know these; the whole listing would fail`).toEqual([]);
     },
   );
 

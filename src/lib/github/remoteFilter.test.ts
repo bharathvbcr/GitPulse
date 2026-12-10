@@ -164,8 +164,26 @@ describe("runsOnBranch", () => {
 
 describe("filterReleases", () => {
   const releases = [
-    { tag_name: "v2.0.0", name: "Newer", is_latest: false, is_draft: false, is_prerelease: false, published_at: "", created_at: "", url: "" },
-    { tag_name: "v1.0.0", name: "Latest", is_latest: true, is_draft: false, is_prerelease: false, published_at: "", created_at: "", url: "" },
+    {
+      tag_name: "v2.0.0",
+      name: "Newer",
+      is_latest: false,
+      is_draft: false,
+      is_prerelease: false,
+      published_at: "",
+      created_at: "",
+      url: "",
+    },
+    {
+      tag_name: "v1.0.0",
+      name: "Latest",
+      is_latest: true,
+      is_draft: false,
+      is_prerelease: false,
+      published_at: "",
+      created_at: "",
+      url: "",
+    },
   ];
 
   it("hides releases not marked latest when Latest only is enabled", () => {

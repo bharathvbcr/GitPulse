@@ -153,9 +153,7 @@ describe("Markdown and agent formatting", () => {
       exitCode: 101,
       text: "test failed   \nline 2  ",
     });
-    expect(md).toBe(
-      "```text\n# cwd: src-tauri\n$ cargo test\n# exit 101\ntest failed\nline 2\n```",
-    );
+    expect(md).toBe("```text\n# cwd: src-tauri\n$ cargo test\n# exit 101\ntest failed\nline 2\n```");
   });
 
   it("uses longer backtick fence if body already contains triple backticks", () => {
@@ -224,7 +222,18 @@ describe("osc52WriteDecision", () => {
 
 describe("isLocalLauncher", () => {
   it("knows the local launchers by name or path, case-insensitively", () => {
-    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "cursor", "devcouncil", "grok", "/usr/local/bin/claude", "Claude"]) {
+    for (const fg of [
+      "claude",
+      "codex",
+      "agy",
+      "antigravity",
+      "manvi",
+      "cursor",
+      "devcouncil",
+      "grok",
+      "/usr/local/bin/claude",
+      "Claude",
+    ]) {
       expect(isLocalLauncher(fg)).toBe(true);
     }
   });
@@ -333,7 +342,12 @@ describe("createOsc52Gate", () => {
     const reads = vi.fn(() => new Promise<string | null>((resolve) => (release = resolve)));
     const copied: string[] = [];
     const asks: boolean[] = [];
-    const g = createOsc52Gate({ readForeground: reads, copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    const g = createOsc52Gate({
+      readForeground: reads,
+      copy: (t) => copied.push(t),
+      onAskChange: (a) => asks.push(a),
+      isLive: () => true,
+    });
     const writes = ["one", "two", "three", "four", "five"].map((t) => g.write(t));
     expect(reads).toHaveBeenCalledTimes(1);
     release("ssh");
@@ -361,7 +375,12 @@ describe("createOsc52Gate across a restart", () => {
   it("drops a held write without answering, and keeps an answer already given", async () => {
     const copied: string[] = [];
     const asks: boolean[] = [];
-    const g = createOsc52Gate({ readForeground: async () => "ssh", copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    const g = createOsc52Gate({
+      readForeground: async () => "ssh",
+      copy: (t) => copied.push(t),
+      onAskChange: (a) => asks.push(a),
+      isLive: () => true,
+    });
     await g.write("from the old process");
     expect(g.asking).toBe(true);
     g.discardHeld();

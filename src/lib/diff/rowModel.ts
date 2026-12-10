@@ -229,8 +229,7 @@ export function isChangeTone(tone: number): boolean {
 export function nextChangeRow(tones: Uint8Array, from: number, delta: 1 | -1): number | null {
   const total = tones.length;
   if (total === 0) return null;
-  const isBlockStart = (i: number): boolean =>
-    isChangeTone(tones[i]) && (i === 0 || !isChangeTone(tones[i - 1]));
+  const isBlockStart = (i: number): boolean => isChangeTone(tones[i]) && (i === 0 || !isChangeTone(tones[i - 1]));
   const start = Math.max(-1, Math.min(total, Math.trunc(from)));
   if (delta > 0) {
     for (let i = start + 1; i < total; i += 1) {

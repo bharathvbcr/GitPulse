@@ -70,10 +70,7 @@ export function resolveClaudeForkSource(
 ): ClaudeForkSource {
   const hostedMatches = store
     .list()
-    .filter(
-      (record) =>
-        record.provider === "claude" && sameRepo(effectiveCheckoutPath(record), checkoutPath, options),
-    )
+    .filter((record) => record.provider === "claude" && sameRepo(effectiveCheckoutPath(record), checkoutPath, options))
     .sort((a, b) => b.startedAt - a.startedAt);
   const trimmedBackendId = typeof backendSessionId === "string" ? backendSessionId.trim() : "";
   const validBackendId = trimmedBackendId && isSessionId(trimmedBackendId) ? trimmedBackendId.toLowerCase() : null;

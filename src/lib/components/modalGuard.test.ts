@@ -26,8 +26,7 @@ describe("every modal with an in-flight operation uses this owner", () => {
     // The helper documented the rule and had no callers; both modals carried
     // their own inline copy of it. A rule with two implementations is a rule
     // that will drift.
-    const read = (name: string) =>
-      readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
+    const read = (name: string) => readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
     for (const [name, busy] of [
       ["CloneModal", "isCloning"],
       ["RebaseModal", "isExecuting"],

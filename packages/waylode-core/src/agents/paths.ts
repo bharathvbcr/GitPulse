@@ -66,11 +66,7 @@ export function identityKey(path: string, options: PathIdentityOptions): string 
   return options.caseInsensitive ? normalized.toLowerCase() : normalized;
 }
 
-export function sameRepo(
-  a: string,
-  b: string,
-  options: PathIdentityOptions,
-): boolean {
+export function sameRepo(a: string, b: string, options: PathIdentityOptions): boolean {
   const left = identityKey(a, options);
   const right = identityKey(b, options);
   return Boolean(left) && left === right;
@@ -95,10 +91,6 @@ export function nearestContaining<V>(
   return undefined;
 }
 
-export function plural(
-  count: number,
-  singular: string,
-  pluralForm = `${singular}s`,
-): string {
+export function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
   return `${count} ${count === 1 ? singular : pluralForm}`;
 }

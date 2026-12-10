@@ -11,13 +11,14 @@ describe("terminal retained state bounds", () => {
   it("retains the latest 100 commands through 10000 submissions", () => {
     let history: string[] = [];
     for (let i = 0; i < 10000; i++) history = retainCommand(history, String(i));
-    expect(history).toHaveLength(100); expect(history[0]).toBe("9900");
+    expect(history).toHaveLength(100);
+    expect(history[0]).toBe("9900");
     expect(retainCommand(history, "9999")).toBe(history);
   });
   it("bounds both entry count and retained byte size", () => {
-    const entries = Array.from({length: 10000}, (_, i) => ({command: String(i)}));
+    const entries = Array.from({ length: 10000 }, (_, i) => ({ command: String(i) }));
     expect(retainExecutions(entries)).toEqual(entries.slice(-100));
-    const large = Array.from({length:100}, () => ({command: "x".repeat(131072)}));
+    const large = Array.from({ length: 100 }, () => ({ command: "x".repeat(131072) }));
     expect(retainExecutions(large)).toHaveLength(64);
   });
   it("only follows output while the reader is at the bottom", () => {

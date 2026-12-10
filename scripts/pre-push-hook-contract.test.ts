@@ -106,9 +106,7 @@ describe("pre-push release hook", () => {
       const text = readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
       const triggers = text.slice(text.indexOf("on:"), text.indexOf("concurrency:"));
       expect(triggers, `${name} has no push trigger`).toContain("branches:");
-      expect(triggers, `${name} now runs on tags; the hook's CI check is stale`).not.toContain(
-        "tags:",
-      );
+      expect(triggers, `${name} now runs on tags; the hook's CI check is stale`).not.toContain("tags:");
     }
   });
 

@@ -49,9 +49,7 @@ describe("policySimulator", () => {
   it("surfaces a clear error when Wave-2 dry-run command is unregistered", async () => {
     mocks.invoke.mockRejectedValueOnce(new Error("Command cmd_policy_dry_run not found"));
 
-    await expect(simulatePolicyCommand("/repo", "git status")).rejects.toThrow(
-      "cmd_policy_dry_run",
-    );
+    await expect(simulatePolicyCommand("/repo", "git status")).rejects.toThrow("cmd_policy_dry_run");
   });
 
   it("forwards capability grant create, list, and revoke IPCs", async () => {
@@ -88,10 +86,6 @@ describe("policySimulator", () => {
   });
 
   it("parses comma and newline separated scope globs/prefixes", () => {
-    expect(parseScopeList("src/**, Cargo.toml\ntests/**")).toEqual([
-      "src/**",
-      "Cargo.toml",
-      "tests/**",
-    ]);
+    expect(parseScopeList("src/**, Cargo.toml\ntests/**")).toEqual(["src/**", "Cargo.toml", "tests/**"]);
   });
 });

@@ -63,8 +63,10 @@ function parseCubicBezier(value: string): readonly [number, number, number, numb
 
 /** A CSS `cubic-bezier` as a JS easing (Newton's method on x, bisection as the guard). */
 export function cubicBezierEasing(x1: number, y1: number, x2: number, y2: number): EasingFn {
-  const sample = (a: number, b: number, s: number) => 3 * a * (1 - s) * (1 - s) * s + 3 * b * (1 - s) * s * s + s * s * s;
-  const slope = (a: number, b: number, s: number) => 3 * a * (1 - s) * (1 - s) + 6 * (b - a) * (1 - s) * s + 3 * (1 - b) * s * s;
+  const sample = (a: number, b: number, s: number) =>
+    3 * a * (1 - s) * (1 - s) * s + 3 * b * (1 - s) * s * s + s * s * s;
+  const slope = (a: number, b: number, s: number) =>
+    3 * a * (1 - s) * (1 - s) + 6 * (b - a) * (1 - s) * s + 3 * (1 - b) * s * s;
   return (x) => {
     if (x <= 0) return 0;
     if (x >= 1) return 1;

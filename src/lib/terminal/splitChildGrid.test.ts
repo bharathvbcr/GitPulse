@@ -87,7 +87,10 @@ describe("nextSplitChildGrid", () => {
     ["a tall dock", { canvas: { width: 1403, height: 0 }, areaHeight: 783 }],
     ["a compact dock", { canvas: { width: 1177, height: 0 }, areaHeight: 412 }],
     ["a wide short dock", { canvas: { width: 1920, height: 0 }, areaHeight: 321 }],
-    ["a short dock whose area then scrolls under a classic scrollbar", { canvas: { width: 1403, height: 0 }, areaHeight: 300, scrollbar: 15 }],
+    [
+      "a short dock whose area then scrolls under a classic scrollbar",
+      { canvas: { width: 1403, height: 0 }, areaHeight: 300, scrollbar: 15 },
+    ],
     ["a tall dock with overlay scrollbars", { canvas: { width: 1403, height: 0 }, areaHeight: 300, scrollbar: 0 }],
   ] as [string, Shown][]) {
     it(`gives the 1st, 2nd and 3rd split child the grid it is adopted at (${label})`, () => {
@@ -170,13 +173,16 @@ describe("nextSplitChildGrids", () => {
     const narrow = { canvas: { width: 1920, height: 1000 }, areaHeight: 1000 };
     let tree: SplitNode | null = null;
     for (let i = 1; i < MAX_SPLIT_PANES - 1; i++) tree = planChildSplit(tree, "p", `c${i}`, 1920, 1000);
-    const grids = nextSplitChildGrids({
-      parentTree: tree,
-      parentPaneId: "p",
-      canvas: narrow.canvas,
-      areaHeight: narrow.areaHeight,
-      metrics: terminalIn(tree, "p", { ...narrow, canvas: { width: 1920, height: 0 } }),
-    }, 3);
+    const grids = nextSplitChildGrids(
+      {
+        parentTree: tree,
+        parentPaneId: "p",
+        canvas: narrow.canvas,
+        areaHeight: narrow.areaHeight,
+        metrics: terminalIn(tree, "p", { ...narrow, canvas: { width: 1920, height: 0 } }),
+      },
+      3,
+    );
     expect(grids).toHaveLength(1);
   });
 
@@ -184,12 +190,21 @@ describe("nextSplitChildGrids", () => {
     // A zoomed pane's terminal fills the whole area, so its measured box is wider than any pane of the split.
     const tree = planChildSplit(null, "p", "c1", 1403, 600)!;
     const full = { ...terminalIn(null, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 600 }) };
-    const zoomedInput = { parentTree: tree, parentPaneId: "p", canvas: { width: 1403, height: 600 }, areaHeight: 600, metrics: full };
+    const zoomedInput = {
+      parentTree: tree,
+      parentPaneId: "p",
+      canvas: { width: 1403, height: 600 },
+      areaHeight: 600,
+      metrics: full,
+    };
     expect(nextSplitChildGrid({ ...zoomedInput, zoomed: true })).toBeNull();
     expect(nextSplitChildGrids({ ...zoomedInput, zoomed: true })).toEqual([]);
     // The same input unzoomed predicts a grid, and it is the wrong one: the box it was taken from was not the pane's.
     const wrong = nextSplitChildGrid(zoomedInput);
-    const right = nextSplitChildGrid({ ...zoomedInput, metrics: terminalIn(tree, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 600 }) });
+    const right = nextSplitChildGrid({
+      ...zoomedInput,
+      metrics: terminalIn(tree, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 600 }),
+    });
     expect(wrong).not.toEqual(right);
   });
 });
@@ -198,7 +213,10 @@ describe("createCellSizeWatch", () => {
   it("reports a changed cell size under an unchanged grid, once", () => {
     let cell: { width: number; height: number } | null = { width: 8, height: 16 };
     const seen: string[] = [];
-    const check = createCellSizeWatch(() => cell, () => seen.push("changed"));
+    const check = createCellSizeWatch(
+      () => cell,
+      () => seen.push("changed"),
+    );
     check();
     expect(seen).toHaveLength(1); // the first measurement is news
     check();
@@ -214,7 +232,10 @@ describe("createCellSizeWatch", () => {
   it("does not report a terminal that has no measurement", () => {
     let cell: { width: number; height: number } | null = null;
     const seen: string[] = [];
-    const check = createCellSizeWatch(() => cell, () => seen.push("changed"));
+    const check = createCellSizeWatch(
+      () => cell,
+      () => seen.push("changed"),
+    );
     check();
     cell = { width: 0, height: 0 };
     check();
@@ -232,7 +253,12 @@ describe("readFitMetrics", () => {
     const elementStyle = { paddingLeft: "3px", paddingRight: "3px", paddingTop: "2px", paddingBottom: "2px" };
     const element: { parentElement?: unknown } = {};
     const host = {
-      ownerDocument: { defaultView: { devicePixelRatio: ratio, getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle) } },
+      ownerDocument: {
+        defaultView: {
+          devicePixelRatio: ratio,
+          getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle),
+        },
+      },
     };
     element.parentElement = host;
     return {
@@ -273,7 +299,10 @@ describe("readFitMetrics", () => {
     const cssHeight = renderer === "dom" ? Math.round((33 * rows) / 2) / rows : 33 / 2;
     return {
       device: { cell: { width: deviceWidth, height: 33 }, canvas: { width: deviceWidth * cols, height: 33 * rows } },
-      css: { cell: { width: cssWidth, height: cssHeight }, canvas: { width: cssWidth * cols, height: cssHeight * rows } },
+      css: {
+        cell: { width: cssWidth, height: cssHeight },
+        canvas: { width: cssWidth * cols, height: cssHeight * rows },
+      },
     };
   };
 

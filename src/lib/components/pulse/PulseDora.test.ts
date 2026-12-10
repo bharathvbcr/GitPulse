@@ -176,10 +176,7 @@ describe("PulseDora commit-scan truncation", () => {
     // leave the restore time reading as if it had seen the whole window.
     const rendered = body({ ...truncated, mttr_hours: 6 });
     const occurrences = rendered.split("not all of it").length - 1;
-    expect(
-      occurrences,
-      "both the change-failure and restore tiles must carry the caveat",
-    ).toBe(2);
+    expect(occurrences, "both the change-failure and restore tiles must carry the caveat").toBe(2);
     expect(rendered).toContain("Time to follow-up patch (heuristic)");
   });
 

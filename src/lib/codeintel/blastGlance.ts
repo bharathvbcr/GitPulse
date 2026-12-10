@@ -25,13 +25,7 @@ import { firstClause, summarizeWalkIncomplete } from "./walkIncomplete";
  * words because a cancelled walk did not merely stop early — it never ran for
  * some seeds, so the shape of the miss is unknown rather than one-sided.
  */
-export type BlastConfidence =
-  | "unavailable"
-  | "partial"
-  | "floor"
-  | "ceiling"
-  | "approximate"
-  | "exact";
+export type BlastConfidence = "unavailable" | "partial" | "floor" | "ceiling" | "approximate" | "exact";
 
 export interface BlastGlance {
   /** Plain-language sentence. Always carries the qualification. */
@@ -92,9 +86,7 @@ export function blastGlance(blast: ComposedBlastRadius | null | undefined): Blas
   // that leaves the *shape* of the miss unknown.
   const cancelled = blast.cancelled_seeds > 0;
   if (cancelled) {
-    caveats.push(
-      `${blast.cancelled_seeds} ${plural(blast.cancelled_seeds, "file")} stopped before the walk finished`,
-    );
+    caveats.push(`${blast.cancelled_seeds} ${plural(blast.cancelled_seeds, "file")} stopped before the walk finished`);
   }
 
   const refused = blast.unavailable_seeds.length - blast.cancelled_seeds;

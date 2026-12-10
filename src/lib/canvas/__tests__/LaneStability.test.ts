@@ -35,14 +35,7 @@ function pathRecordingContext() {
       beginPath: start,
       moveTo: push,
       lineTo: push,
-      bezierCurveTo: (
-        _a: number,
-        _b: number,
-        _c: number,
-        _d: number,
-        x: number,
-        y: number,
-      ) => push(x, y),
+      bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) => push(x, y),
       arc: () => {},
       fill: () => {},
       stroke: () => {
@@ -90,9 +83,7 @@ function neighbourDiesHistory(): VisualCommitRow[] {
       lane: 0,
       active_lanes: [0, 1, 2],
       active_lane_colors: [0, 1, 2],
-      connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-      ],
+      connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
       parent_ids: ["c1"],
     }),
     baseRow(1, {
@@ -106,18 +97,14 @@ function neighbourDiesHistory(): VisualCommitRow[] {
       lane: 0,
       active_lanes: [0, 2],
       active_lane_colors: [0, 2],
-      connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-      ],
+      connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
       parent_ids: ["c3"],
     }),
     baseRow(3, {
       lane: 0,
       active_lanes: [0, 2],
       active_lane_colors: [0, 2],
-      connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-      ],
+      connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
       parent_ids: ["c4"],
     }),
     baseRow(4, {
@@ -164,10 +151,7 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     for (const p of paths.filter((q) => q.points.length >= 2)) {
       const touchesLane2 = p.points.some((pt) => Math.abs(pt.x - lane2X) < 0.5);
       const leavesLane2 = p.points.some((pt) => Math.abs(pt.x - lane2X) >= 0.5);
-      expect(
-        touchesLane2 && leavesLane2,
-        "the lane-2 pass-through drifted off its own column",
-      ).toBe(false);
+      expect(touchesLane2 && leavesLane2, "the lane-2 pass-through drifted off its own column").toBe(false);
     }
   });
 
@@ -189,9 +173,7 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     const { originX, laneWidth, nodeRadius } = renderer.getConfig();
     // Lane 2 exists on every row; the gutter must reach it even on rows
     // where lane 1 is a hole.
-    expect(renderer.measureWidth(rows)).toBeGreaterThanOrEqual(
-      originX + 2 * laneWidth + nodeRadius,
-    );
+    expect(renderer.measureWidth(rows)).toBeGreaterThanOrEqual(originX + 2 * laneWidth + nodeRadius);
   });
 
   it("hit-tests a pass-through lane whose occupant is thousands of rows away", () => {
@@ -222,9 +204,7 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
           active_lanes: [0, 1],
           active_lane_colors: [0, 1],
           parent_ids: [`c${i + 1}`],
-          connections: [
-            { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-          ],
+          connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
         }),
       );
     }
@@ -242,17 +222,8 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     const { rowHeight } = renderer.getConfig();
     const laneX = renderer.getLaneX(1);
     for (const probeRow of [5, 700, 1500, 2900]) {
-      const hit = renderer.getCommitAtPoint(
-        laneX,
-        probeRow * rowHeight + rowHeight / 2,
-        rows,
-        0,
-        rows.length,
-      );
-      expect(
-        hit?.id,
-        `hovering lane 1 at row ${probeRow} must resolve the far occupant`,
-      ).toBe("far");
+      const hit = renderer.getCommitAtPoint(laneX, probeRow * rowHeight + rowHeight / 2, rows, 0, rows.length);
+      expect(hit?.id, `hovering lane 1 at row ${probeRow} must resolve the far occupant`).toBe("far");
     }
   });
 
@@ -303,17 +274,9 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     };
     const laneOneX = renderer.getLaneX(1);
     for (let probe = 0; probe < N; probe += 7) {
-      const hit = renderer.getCommitAtPoint(
-        laneOneX,
-        probe * rowHeight + rowHeight / 2,
-        rows,
-        0,
-        N,
-      );
+      const hit = renderer.getCommitAtPoint(laneOneX, probe * rowHeight + rowHeight / 2, rows, 0, N);
       const expected = rows[probe].lane === 1 ? rows[probe].id : bruteForce(probe);
-      expect(hit?.id ?? null, `probe at row ${probe} diverged from reference`).toBe(
-        expected,
-      );
+      expect(hit?.id ?? null, `probe at row ${probe} diverged from reference`).toBe(expected);
     }
   });
 
@@ -333,19 +296,11 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     for (let r = 0; r < rows.length; r++) {
       for (const lane of [-3, 0, 1, 2, 500, Number.NaN]) {
         const x = Number.isFinite(lane) ? renderer.getLaneX(lane) : Number.NaN;
-        expect(() =>
-          renderer.getCommitAtPoint(x, r * rowHeight + rowHeight / 2, rows, 0, rows.length),
-        ).not.toThrow();
+        expect(() => renderer.getCommitAtPoint(x, r * rowHeight + rowHeight / 2, rows, 0, rows.length)).not.toThrow();
       }
     }
     // The finite occupant is still found through the noise.
-    const hit = renderer.getCommitAtPoint(
-      renderer.getLaneX(2),
-      3 * rowHeight + rowHeight / 2,
-      rows,
-      0,
-      rows.length,
-    );
+    const hit = renderer.getCommitAtPoint(renderer.getLaneX(2), 3 * rowHeight + rowHeight / 2, rows, 0, rows.length);
     expect(hit?.id).toBe("c2");
   });
 
@@ -397,19 +352,10 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     const y0 = renderer.getRowY(0);
     const y2 = renderer.getRowY(2);
     const strokesNear = (y: number) =>
-      paths.filter(
-        (p) =>
-          p.points.length >= 2 &&
-          p.points.every((pt) => pt.y >= y - 0.5 && pt.y <= y + rowHeight),
-      ).length;
-    expect(
-      strokesNear(y0),
-      "row 0's stub is fully covered by the promoted live line and must not draw",
-    ).toBe(0);
-    expect(
-      strokesNear(y2),
-      "row 2's stub is uncovered and must still draw",
-    ).toBeGreaterThan(0);
+      paths.filter((p) => p.points.length >= 2 && p.points.every((pt) => pt.y >= y - 0.5 && pt.y <= y + rowHeight))
+        .length;
+    expect(strokesNear(y0), "row 0's stub is fully covered by the promoted live line and must not draw").toBe(0);
+    expect(strokesNear(y2), "row 2's stub is uncovered and must still draw").toBeGreaterThan(0);
   });
 
   it("draws a connector between stable columns with exactly one bend", () => {
@@ -468,9 +414,7 @@ describe("stable columns: a lane's x never depends on its neighbours", () => {
     }
     // And the descent genuinely arrives: the target row is reached on lane 3.
     expect(
-      mergePaths.some((p) =>
-        p.points.some((pt) => Math.abs(pt.x - lane3X) < 0.5 && Math.abs(pt.y - targetY) < 0.5),
-      ),
+      mergePaths.some((p) => p.points.some((pt) => Math.abs(pt.x - lane3X) < 0.5 && Math.abs(pt.y - targetY) < 0.5)),
       "merge edge must descend to its target row on lane 3",
     ).toBe(true);
   });

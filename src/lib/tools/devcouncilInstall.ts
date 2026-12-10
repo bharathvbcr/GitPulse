@@ -9,8 +9,7 @@ import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
-export const MANVI_GO_INSTALL_LATEST =
-  "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
+export const MANVI_GO_INSTALL_LATEST = "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
 
 /** Wall-clock budget matching the in-app install deadline (20 minutes). */
 export const INSTALL_TIMEOUT_SECS = 1200;
@@ -198,12 +197,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
   if (checkout) {
     if (windows) {
       const script = joinWin(checkout, "scripts", "install.ps1");
-      const components =
-        input.preset === "devmap"
-          ? "devmap"
-          : input.preset === "analysis"
-            ? "analysis"
-            : "all";
+      const components = input.preset === "devmap" ? "devmap" : input.preset === "analysis" ? "analysis" : "all";
       return {
         command: `powershell -NoProfile -File ${quoteWin(script)} -Components ${components}`,
         label,

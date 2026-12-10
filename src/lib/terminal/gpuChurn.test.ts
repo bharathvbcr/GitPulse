@@ -290,7 +290,11 @@ function sessions(slots: GpuSlots) {
         },
         onContextLoss(listener: () => void) {
           loss = listener;
-          return { dispose: () => { loss = null; } };
+          return {
+            dispose: () => {
+              loss = null;
+            },
+          };
         },
       };
       made.push(addon);

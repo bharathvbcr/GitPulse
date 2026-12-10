@@ -55,73 +55,72 @@
      established never looks like one that came back clear. -->
 <div class="gp-notice p-4 shadow-card" data-tone={roleTone(summary.tone)}>
   <div class="min-w-0 flex-1 space-y-3">
-  <div class="flex items-start gap-2.5">
-    {#if summary.tone === "clear"}
-      <ShieldCheck size={18} class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px" aria-hidden="true" />
-    {:else if summary.tone === "unknown"}
-      <ShieldQuestionMark size={18} class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px" aria-hidden="true" />
-    {:else}
-      <ShieldAlert size={18} class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px" aria-hidden="true" />
-    {/if}
-    <p class="text-sm leading-snug text-textPrimary font-medium">
-      {summary.headline}
-    </p>
-  </div>
+    <div class="flex items-start gap-2.5">
+      {#if summary.tone === "clear"}
+        <ShieldCheck size={18} class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px" aria-hidden="true" />
+      {:else if summary.tone === "unknown"}
+        <ShieldQuestionMark
+          size={18}
+          class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px"
+          aria-hidden="true"
+        />
+      {:else}
+        <ShieldAlert size={18} class="{roleTextClass(roleTone(summary.tone))} shrink-0 mt-px" aria-hidden="true" />
+      {/if}
+      <p class="text-sm leading-snug text-textPrimary font-medium">
+        {summary.headline}
+      </p>
+    </div>
 
-  <ul class="flex flex-wrap gap-1.5" aria-label="Health summary by area">
-    {#each summary.facets as facet (facet.id)}
-      <li>
-        {#if rendered.has(facet.id)}
-          <button
-            type="button"
-            onclick={() => jump(facet.id)}
-            class="gp-chip cursor-pointer hover:brightness-125 focus-visible:outline-2 focus-visible:outline-accent"
-            data-kind="label"
-            data-tone={roleTone(facet.tone)}
-            title={facet.caveat ?? `${facet.label}: ${facet.value}`}
-          >
-            <span class="font-medium">{facet.label}</span>
-            <span class="opacity-80">{facet.value}</span>
-            <span class="sr-only">— {toneLabel(facet.tone)}. Jump to section.</span>
-          </button>
-        {:else}
-          <span
-            class="gp-chip"
-            data-kind="label"
-            data-tone={roleTone(facet.tone)}
-            title={facet.caveat ?? `${facet.label}: ${facet.value}`}
-          >
-            <span class="font-medium">{facet.label}</span>
-            <span class="opacity-80">{facet.value}</span>
-            <span class="sr-only">— {toneLabel(facet.tone)}.</span>
+    <ul class="flex flex-wrap gap-1.5" aria-label="Health summary by area">
+      {#each summary.facets as facet (facet.id)}
+        <li>
+          {#if rendered.has(facet.id)}
+            <button
+              type="button"
+              onclick={() => jump(facet.id)}
+              class="gp-chip cursor-pointer hover:brightness-125 focus-visible:outline-2 focus-visible:outline-accent"
+              data-kind="label"
+              data-tone={roleTone(facet.tone)}
+              title={facet.caveat ?? `${facet.label}: ${facet.value}`}
+            >
+              <span class="font-medium">{facet.label}</span>
+              <span class="opacity-80">{facet.value}</span>
+              <span class="sr-only">— {toneLabel(facet.tone)}. Jump to section.</span>
+            </button>
+          {:else}
+            <span
+              class="gp-chip"
+              data-kind="label"
+              data-tone={roleTone(facet.tone)}
+              title={facet.caveat ?? `${facet.label}: ${facet.value}`}
+            >
+              <span class="font-medium">{facet.label}</span>
+              <span class="opacity-80">{facet.value}</span>
+              <span class="sr-only">— {toneLabel(facet.tone)}.</span>
+            </span>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+
+    {#if summary.caveats.length > 0}
+      <details class="group" data-health-caveats>
+        <summary class="cursor-pointer text-meta text-warn marker:content-[''] select-none">
+          <span class="group-open:hidden">
+            {summary.caveats.length}
+            {summary.caveats.length === 1 ? "reason" : "reasons"} this is not a complete all-clear — show
           </span>
-        {/if}
-      </li>
-    {/each}
-  </ul>
-
-  {#if summary.caveats.length > 0}
-    <details class="group" data-health-caveats>
-      <summary
-        class="cursor-pointer text-meta text-warn marker:content-[''] select-none"
-      >
-        <span class="group-open:hidden">
-          {summary.caveats.length}
-          {summary.caveats.length === 1 ? "reason" : "reasons"} this is not a complete
-          all-clear — show
-        </span>
-        <span class="hidden group-open:inline">Hide what this scan couldn't establish</span>
-      </summary>
-      <ul class="mt-2 space-y-1 text-meta text-textSecondary list-disc pl-4">
-        {#each summary.caveats as caveat, index (`${index}:${caveat}`)}
-          <li class="leading-relaxed">{caveat}</li>
-        {/each}
-      </ul>
-    </details>
-  {:else}
-    <p class="text-meta text-ok">
-      Every scanner this repository supports ran to completion.
-    </p>
-  {/if}
+          <span class="hidden group-open:inline">Hide what this scan couldn't establish</span>
+        </summary>
+        <ul class="mt-2 space-y-1 text-meta text-textSecondary list-disc pl-4">
+          {#each summary.caveats as caveat, index (`${index}:${caveat}`)}
+            <li class="leading-relaxed">{caveat}</li>
+          {/each}
+        </ul>
+      </details>
+    {:else}
+      <p class="text-meta text-ok">Every scanner this repository supports ran to completion.</p>
+    {/if}
   </div>
 </div>

@@ -119,7 +119,11 @@ describe("a derived palette", () => {
     const { formatHex } = await import("../color/oklch");
     for (const appearance of ["dark", "light"] as const) {
       const derived = deriveTokens(
-        { base: SHIPPED_BASE_HEX[appearance], accent: formatHex(ACCENTS[0].rgb[appearance]), contrast: SHIPPED_CONTRAST },
+        {
+          base: SHIPPED_BASE_HEX[appearance],
+          accent: formatHex(ACCENTS[0].rgb[appearance]),
+          contrast: SHIPPED_CONTRAST,
+        },
         appearance,
       );
       if (!derived.ok) throw new Error("shipped palette refused");

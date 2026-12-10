@@ -34,14 +34,7 @@
   import TuningApply from "./TuningApply.svelte";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
   import type { ArtifactDir } from "../storage/types";
-  import {
-    deltaClass,
-    formatAge,
-    formatDelta,
-    formatSnapshotTime,
-    humanBytes,
-    pctOf,
-  } from "../storage/format";
+  import { deltaClass, formatAge, formatDelta, formatSnapshotTime, humanBytes, pctOf } from "../storage/format";
   import { worktreeCountText, worktreeSizeText } from "../storage/worktreeSize";
   import {
     clearRepoHistory,
@@ -259,10 +252,7 @@
   function clearHistory() {
     const path = $repoStore.currentPath;
     if (!path) return;
-    saveHistory(
-      persistentStorage(),
-      clearRepoHistory(readHistory(), repoKey(path)),
-    );
+    saveHistory(persistentStorage(), clearRepoHistory(readHistory(), repoKey(path)));
     bumpHistory();
   }
 
@@ -273,7 +263,9 @@
     if (!current) return null;
     const lines: string[] = [];
     lines.push(`Storage report — ${current.repo_path}`);
-    lines.push(`Scanned ${formatSnapshotTime(current.generated_at_epoch_secs * 1000)} in ${current.scan.elapsed_ms} ms${current.scan.truncated ? " (TRUNCATED)" : ""}`);
+    lines.push(
+      `Scanned ${formatSnapshotTime(current.generated_at_epoch_secs * 1000)} in ${current.scan.elapsed_ms} ms${current.scan.truncated ? " (TRUNCATED)" : ""}`,
+    );
     lines.push("");
     lines.push(`Total: ${humanBytes(current.totals.grand_bytes)}`);
     lines.push(`  Git data:     ${humanBytes(current.totals.git_dir_bytes)}`);
@@ -283,11 +275,15 @@
     lines.push("");
     lines.push("Git internals:");
     lines.push(`  packfiles: ${humanBytes(current.git.pack_bytes)} in ${current.git.pack_file_count} pack(s)`);
-    lines.push(`  loose objects: ${humanBytes(current.git.loose_bytes)} (${current.git.loose_object_count})${current.git.gc_recommended ? " — git gc recommended" : ""}`);
+    lines.push(
+      `  loose objects: ${humanBytes(current.git.loose_bytes)} (${current.git.loose_object_count})${current.git.gc_recommended ? " — git gc recommended" : ""}`,
+    );
     lines.push(`  reflogs: ${humanBytes(current.git.reflog_bytes)}`);
     if (current.git.lfs_bytes > 0) lines.push(`  LFS: ${humanBytes(current.git.lfs_bytes)}`);
-    if (current.git.modules_bytes > 0) lines.push(`  submodules (.git/modules): ${humanBytes(current.git.modules_bytes)}`);
-    if (current.git.worktrees_admin_bytes > 0) lines.push(`  worktree admin: ${humanBytes(current.git.worktrees_admin_bytes)}`);
+    if (current.git.modules_bytes > 0)
+      lines.push(`  submodules (.git/modules): ${humanBytes(current.git.modules_bytes)}`);
+    if (current.git.worktrees_admin_bytes > 0)
+      lines.push(`  worktree admin: ${humanBytes(current.git.worktrees_admin_bytes)}`);
     lines.push(`  index: ${humanBytes(current.git.index_bytes)}`);
     lines.push(`  other: ${humanBytes(current.git.other_bytes)}`);
     if (current.artifacts.length > 0) {
@@ -317,7 +313,9 @@
       }
     }
     lines.push("");
-    lines.push(`Branches: ${current.branches.local_count} local, ${current.branches.remote_tracking_count} remote-tracking; ${current.branches.merged_stale_count} merged-stale, ${current.branches.gone_upstream_count} upstream-gone`);
+    lines.push(
+      `Branches: ${current.branches.local_count} local, ${current.branches.remote_tracking_count} remote-tracking; ${current.branches.merged_stale_count} merged-stale, ${current.branches.gone_upstream_count} upstream-gone`,
+    );
     if (series.length >= 2) {
       lines.push("");
       for (const [label, delta] of [
@@ -365,7 +363,6 @@
     recordedAt = null;
     return untrack(() => storageMetric.subscribe(path, (snap) => applySnapshot(path, snap)));
   });
-
 </script>
 
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans overflow-hidden">
@@ -459,7 +456,10 @@
           <h3 class="gp-label">Where the bytes are</h3>
           <div class="h-3 w-full rounded-full overflow-hidden flex bg-surfaceHover">
             {#each segments as segment (segment.label)}
-              <div class={segment.class} style="width: {pctOf(segment.bytes, report.totals.grand_bytes).toFixed(2)}%"></div>
+              <div
+                class={segment.class}
+                style="width: {pctOf(segment.bytes, report.totals.grand_bytes).toFixed(2)}%"
+              ></div>
             {/each}
           </div>
           <div class="flex flex-wrap gap-x-4 gap-y-1 text-meta text-textMuted">
@@ -509,11 +509,13 @@
                   </p>
                 {:else if !artifact.scan_complete}
                   <p class="mt-1 text-meta text-textMuted">
-                    The walk did not reach the end of this directory, so its size is a floor and what the rest of it holds is unknown.
+                    The walk did not reach the end of this directory, so its size is a floor and what the rest of it
+                    holds is unknown.
                   </p>
                 {:else if artifact.unignored}
                   <p class="mt-1 text-meta text-textMuted">
-                    No ignore rule covers this directory — it shows up in every status listing and can slip into commits.
+                    No ignore rule covers this directory — it shows up in every status listing and can slip into
+                    commits.
                   </p>
                 {:else}
                   <p class="mt-1 text-meta text-textMuted">
@@ -573,7 +575,9 @@
               {#if report.git.worktrees_admin_bytes > 0}
                 <tr class="even:bg-surfaceHover/40">
                   <td class="px-3 py-1.5 text-textPrimary">Linked-worktree admin</td>
-                  <td class="px-3 py-1.5 font-mono text-textSecondary">{humanBytes(report.git.worktrees_admin_bytes)}</td>
+                  <td class="px-3 py-1.5 font-mono text-textSecondary">
+                    {humanBytes(report.git.worktrees_admin_bytes)}
+                  </td>
                   <td></td>
                 </tr>
               {/if}
@@ -592,18 +596,16 @@
         </div>
         {#if commitGraph}
           <!-- The hint itself is display text; the confirmed, gated write is CommitGraphWrite below. -->
-          <div
-            class="gp-card p-3 space-y-1"
-            data-testid="commit-graph-hint"
-            data-tone={commitGraph.tone}
-          >
+          <div class="gp-card p-3 space-y-1" data-testid="commit-graph-hint" data-tone={commitGraph.tone}>
             <div class="text-meta font-semibold {commitGraph.tone === 'advice' ? 'text-warn' : 'text-textSecondary'}">
               {commitGraph.title}
             </div>
             <p class="text-meta text-textMuted">{commitGraph.detail}</p>
             {#if commitGraph.command}
               <p class="text-meta text-textMuted">Run this in the repository to build one:</p>
-              <code class="block select-all font-mono text-meta text-textPrimary" data-testid="commit-graph-command">{commitGraph.command}</code>
+              <code class="block select-all font-mono text-meta text-textPrimary" data-testid="commit-graph-command">
+                {commitGraph.command}
+              </code>
             {/if}
           </div>
         {/if}
@@ -615,11 +617,7 @@
           />
         {/key}
         {#key report.repo_path}
-          <TuningApply
-            advice={report.tuning}
-            repoPath={report.repo_path}
-            onapplied={() => scan(report?.repo_path)}
-          />
+          <TuningApply advice={report.tuning} repoPath={report.repo_path} onapplied={() => scan(report?.repo_path)} />
         {/key}
       </section>
 
@@ -654,13 +652,11 @@
               </span>
             {/if}
             {#if report.reclaim_summary.partial}
-              <span class="text-warn">
-                scan was cut short — this is a floor, not a total
-              </span>
+              <span class="text-warn"> scan was cut short — this is a floor, not a total </span>
             {/if}
           </div>
           <div class="space-y-1">
-            {#each keyedList(previewSlice(report.reclaim, expandedLists.reclaim, LIST_PREVIEW_ROWS), (item) => JSON.stringify([item.category, item.label])) as { item, key: renderKey } (renderKey)}
+            {#each keyedList( previewSlice(report.reclaim, expandedLists.reclaim, LIST_PREVIEW_ROWS), (item) => JSON.stringify( [item.category, item.label] ) ) as { item, key: renderKey } (renderKey)}
               <div class="rounded-xl bg-surface px-3 py-2 space-y-1">
                 <div class="flex items-baseline justify-between gap-3">
                   <span class="font-mono text-textPrimary truncate" title={item.label}>
@@ -686,7 +682,11 @@
               </div>
             {/each}
           </div>
-          <ListPreviewToggle total={report.reclaim.length} noun="reclaim candidates" bind:expanded={expandedLists.reclaim} />
+          <ListPreviewToggle
+            total={report.reclaim.length}
+            noun="reclaim candidates"
+            bind:expanded={expandedLists.reclaim}
+          />
         </section>
       {/if}
 
@@ -704,7 +704,9 @@
           <div class="space-y-1">
             {#each previewSlice(report.artifacts, expandedLists.artifacts, LIST_PREVIEW_ROWS) as artifact (artifact.path)}
               <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface">
-                <span class="font-mono text-textPrimary truncate max-w-[40%]" title={artifact.path}>{artifact.path}</span>
+                <span class="font-mono text-textPrimary truncate max-w-[40%]" title={artifact.path}>
+                  {artifact.path}
+                </span>
                 <div class="flex-1 h-1.5 rounded-full bg-surfaceHover overflow-hidden min-w-16">
                   <div
                     class={artifact.kind === "build" ? "bg-warn" : "bg-info"}
@@ -712,7 +714,17 @@
                   ></div>
                 </div>
                 <span class="font-mono text-textSecondary w-20 text-right">{humanBytes(artifact.bytes)}</span>
-                {#if artifact.checks_unexamined}<span title="Git did not answer whether this directory is ignored or tracked"><AlertTriangle size={12} class="text-warn" /></span>{:else if !artifact.scan_complete}<span title="The walk did not reach the end of this directory, so its size is a floor"><AlertTriangle size={12} class="text-warn" /></span>{:else if artifact.unignored}<span title="Not covered by .gitignore"><AlertTriangle size={12} class="text-warn" /></span>{/if}
+                {#if artifact.checks_unexamined}<span
+                    title="Git did not answer whether this directory is ignored or tracked"
+                  >
+                    <AlertTriangle size={12} class="text-warn" />
+                  </span>{:else if !artifact.scan_complete}<span
+                    title="The walk did not reach the end of this directory, so its size is a floor"
+                  >
+                    <AlertTriangle size={12} class="text-warn" />
+                  </span>{:else if artifact.unignored}<span title="Not covered by .gitignore">
+                    <AlertTriangle size={12} class="text-warn" />
+                  </span>{/if}
                 {#if artifact.tracked_files > 0}
                   <span class="text-micro font-mono text-danger" title="Committed files inside an artifact directory">
                     {artifact.tracked_files}✓
@@ -721,7 +733,11 @@
               </div>
             {/each}
           </div>
-          <ListPreviewToggle total={report.artifacts.length} noun="directories" bind:expanded={expandedLists.artifacts} />
+          <ListPreviewToggle
+            total={report.artifacts.length}
+            noun="directories"
+            bind:expanded={expandedLists.artifacts}
+          />
         </section>
       {/if}
 
@@ -736,8 +752,16 @@
               <tbody>
                 {#each previewSlice(report.largest_files, expandedLists.largest, LIST_PREVIEW_ROWS) as file (file.path)}
                   <tr class="even:bg-surfaceHover/40">
-                    <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md" data-width-cap="a truncating path cell in a table, wider than a column but not the pane" title={file.path}>{file.path}</td>
-                    <td class="px-3 py-1.5 font-mono text-textSecondary text-right whitespace-nowrap">{humanBytes(file.bytes)}</td>
+                    <td
+                      class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md"
+                      data-width-cap="a truncating path cell in a table, wider than a column but not the pane"
+                      title={file.path}
+                    >
+                      {file.path}
+                    </td>
+                    <td class="px-3 py-1.5 font-mono text-textSecondary text-right whitespace-nowrap">
+                      {humanBytes(file.bytes)}
+                    </td>
                   </tr>
                 {/each}
               </tbody>
@@ -758,7 +782,9 @@
               <tbody>
                 {#each previewSlice(report.worktrees, expandedLists.worktrees, LIST_PREVIEW_ROWS) as worktree (worktree.path)}
                   <tr class="even:bg-surfaceHover/40">
-                    <td class="px-3 py-1.5 font-mono text-textPrimary truncate" title={worktree.path}>{worktree.name}</td>
+                    <td class="px-3 py-1.5 font-mono text-textPrimary truncate" title={worktree.path}>
+                      {worktree.name}
+                    </td>
                     <td class="px-3 py-1.5 text-textSecondary">{worktree.branch ?? "detached"}</td>
                     <td class="px-3 py-1.5 font-mono text-textSecondary text-right whitespace-nowrap">
                       {worktreeSizeText(worktree)}
@@ -795,15 +821,38 @@
           </div>
         {:else}
           <div class="px-3 py-2 rounded-xl bg-surface flex flex-wrap items-center gap-x-4 gap-y-1">
-            <span><span class="font-semibold text-textPrimary">{report.branches.local_count}</span> <span class="text-textMuted">local</span></span>
-            <span><span class="font-semibold text-textPrimary">{report.branches.remote_tracking_count}</span> <span class="text-textMuted">remote-tracking</span></span>
-            <span><span class="font-semibold text-warn">{report.branches.merged_stale_count}</span> <span class="text-textMuted">merged-stale</span></span>
+            <span>
+              <span class="font-semibold text-textPrimary">{report.branches.local_count}</span>
+              <span class="text-textMuted">local</span>
+            </span>
+            <span>
+              <span class="font-semibold text-textPrimary">{report.branches.remote_tracking_count}</span>
+              <span class="text-textMuted">remote-tracking</span>
+            </span>
+            <span>
+              <span class="font-semibold text-warn">{report.branches.merged_stale_count}</span>
+              <span class="text-textMuted">merged-stale</span>
+            </span>
             {#if report.branches.merged_unchecked_count > 0}
-              <span class="text-warn" title="Their squash/rebase comparison did not run, so merged-stale may undercount">{report.branches.merged_unchecked_count} not checked for squash merges</span>
+              <span
+                class="text-warn"
+                title="Their squash/rebase comparison did not run, so merged-stale may undercount"
+              >
+                {report.branches.merged_unchecked_count} not checked for squash merges
+              </span>
             {/if}
-            <span><span class="font-semibold text-danger">{report.branches.gone_upstream_count}</span> <span class="text-textMuted">upstream gone</span></span>
+            <span>
+              <span class="font-semibold text-danger">{report.branches.gone_upstream_count}</span>
+              <span class="text-textMuted">upstream gone</span>
+            </span>
             {#if report.branches.merged_stale_count > 0}
-              <button type="button" onclick={openManviCleanup} class="gp-btn ml-auto" data-size="sm" title={`Review the conservative cleanup plan. ${manviFocusHint("cleanup")}`}>
+              <button
+                type="button"
+                onclick={openManviCleanup}
+                class="gp-btn ml-auto"
+                data-size="sm"
+                title={`Review the conservative cleanup plan. ${manviFocusHint("cleanup")}`}
+              >
                 <Sparkles size={11} />
                 Clean up branches
               </button>
@@ -824,28 +873,37 @@
             <Clock size={11} />
             Usage history
             {#if series.length > 0}
-              <span class="font-normal text-textMuted">· {series.length} snapshot{series.length === 1 ? "" : "s"}, since {formatAge(series[0].t)}</span>
+              <span class="font-normal text-textMuted">
+                · {series.length} snapshot{series.length === 1 ? "" : "s"}, since {formatAge(series[0].t)}
+              </span>
             {/if}
           </h3>
           {#if series.length > 0}
-            <button type="button" onclick={clearHistory} class="gp-btn" data-size="sm" title="Forget this repository's stored snapshots">
+            <button
+              type="button"
+              onclick={clearHistory}
+              class="gp-btn"
+              data-size="sm"
+              title="Forget this repository's stored snapshots"
+            >
               <Trash2 size={11} />
               Clear
             </button>
           {/if}
         </div>
         {#if series.length === 0}
-          <EmptyState
-            compact
-            icon={Clock}
-            title="No snapshots yet"
-            hint="Every completed scan records one here."
-          />
+          <EmptyState compact icon={Clock} title="No snapshots yet" hint="Every completed scan records one here." />
         {:else if series.length === 1}
           <p class="text-textMuted">One snapshot so far — rescan later (≥15 minutes apart) to start the trend.</p>
         {:else}
           <div class="gp-card p-3 space-y-2">
-            <svg viewBox="0 0 100 28" preserveAspectRatio="none" class="w-full h-14 text-accent" role="img" aria-label="Total size over time">
+            <svg
+              viewBox="0 0 100 28"
+              preserveAspectRatio="none"
+              class="w-full h-14 text-accent"
+              role="img"
+              aria-label="Total size over time"
+            >
               <polyline
                 points={sparkPoints}
                 fill="none"
@@ -857,7 +915,11 @@
             <div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-meta">
               <span class="text-textMuted">
                 {formatDelta(lastDelta?.bytes ?? 0)}
-                <span class="opacity-70">since {formatAge(series[series.length - 2].t, series[series.length - 1].t) === "just now" ? "previous scan" : `previous scan (${formatSnapshotTime(series[series.length - 2].t)})`}</span>
+                <span class="opacity-70">
+                  since {formatAge(series[series.length - 2].t, series[series.length - 1].t) === "just now"
+                    ? "previous scan"
+                    : `previous scan (${formatSnapshotTime(series[series.length - 2].t)})`}
+                </span>
               </span>
               {#if weekDelta}
                 <span class={deltaClass(weekDelta.bytes)}>
@@ -874,10 +936,18 @@
           <div class="gp-notice" data-tone="warn" role="status">
             <p class="min-w-0 flex-1 text-meta">
               {report.scan.permission_denied > 0 ? `${report.scan.permission_denied} location(s) unreadable. ` : ""}
-              {report.scan.unreadable > 0 ? `${report.scan.unreadable} location(s) couldn't be read and are not counted. ` : ""}
-              {report.scan.unaudited > 0 ? `${report.scan.unaudited} item(s) were beyond an audit cap and not examined. ` : ""}
-              {report.scan.non_utf8 > 0 ? `${report.scan.non_utf8} name(s) are not valid UTF-8 (measured, shown approximately). ` : ""}
-              {report.scan.truncated ? "Scan hit a safety budget or skipped unreadable locations; totals are floors." : ""}
+              {report.scan.unreadable > 0
+                ? `${report.scan.unreadable} location(s) couldn't be read and are not counted. `
+                : ""}
+              {report.scan.unaudited > 0
+                ? `${report.scan.unaudited} item(s) were beyond an audit cap and not examined. `
+                : ""}
+              {report.scan.non_utf8 > 0
+                ? `${report.scan.non_utf8} name(s) are not valid UTF-8 (measured, shown approximately). `
+                : ""}
+              {report.scan.truncated
+                ? "Scan hit a safety budget or skipped unreadable locations; totals are floors."
+                : ""}
             </p>
           </div>
         {:else}
@@ -887,11 +957,7 @@
         {/if}
       </section>
     {:else}
-      <EmptyState
-        icon={HardDrive}
-        title="No storage report yet"
-        hint="Open a repository to measure its disk usage."
-      />
+      <EmptyState icon={HardDrive} title="No storage report yet" hint="Open a repository to measure its disk usage." />
     {/if}
   </PageBody>
 </div>

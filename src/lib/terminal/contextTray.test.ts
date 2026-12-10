@@ -15,7 +15,12 @@ import {
 } from "./contextTray";
 
 const repo = "/work/repo";
-const entry = (path: string, startLine: number, endLine = startLine, checkout = repo): TrayEntry => ({ checkout, path, startLine, endLine });
+const entry = (path: string, startLine: number, endLine = startLine, checkout = repo): TrayEntry => ({
+  checkout,
+  path,
+  startLine,
+  endLine,
+});
 
 beforeEach(() => contextTrays.set({}));
 

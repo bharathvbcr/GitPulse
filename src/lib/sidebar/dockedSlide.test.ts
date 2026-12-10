@@ -33,7 +33,9 @@ describe("slideDocked", () => {
         expect(DOCKED_SLIDE_PROPERTIES, `${slide}: ${property}`).toContain(property);
       }
       // No layout property, and not the `offset` keyframe key either.
-      expect([...properties].some((property) => /^(width|height|margin|padding|top|left|right|bottom)/.test(property))).toBe(false);
+      expect(
+        [...properties].some((property) => /^(width|height|margin|padding|top|left|right|bottom)/.test(property)),
+      ).toBe(false);
     }
   });
 

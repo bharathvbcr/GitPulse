@@ -87,8 +87,7 @@ export function inferContextWindowTokens(model: string | null | undefined): numb
 }
 
 export const spendApi = {
-  summary: async (repoPath: string): Promise<SpendSummary> =>
-    invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
+  summary: async (repoPath: string): Promise<SpendSummary> => invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
   saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
 };
@@ -98,7 +97,9 @@ export const spendApi = {
  * Uses conservative Sonnet-class blended rates as fallback only when `reportedUsd === 0`
  * and tokens > 0.
  */
-export function estimateUsdFromTokens(tokens: Pick<TokenTotals, "input" | "output" | "cacheRead" | "cacheCreation">): number {
+export function estimateUsdFromTokens(
+  tokens: Pick<TokenTotals, "input" | "output" | "cacheRead" | "cacheCreation">,
+): number {
   const inputRate = 3 / 1_000_000;
   const outputRate = 15 / 1_000_000;
   const cacheReadRate = 0.3 / 1_000_000;
@@ -140,8 +141,7 @@ export function computeLiveSpendHud(input: {
   const runTokenTotal = runTokens ? runTokens.total : 0;
   const totalTokens = Math.max(summaryTokens, runTokenTotal);
 
-  const estimatedRunUsd =
-    runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
+  const estimatedRunUsd = runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
   const summaryCost = summary ? summary.today_cost_usd : 0;
   const costUsd = Math.max(summaryCost, liveCostFromMavi, estimatedRunUsd);
 
@@ -183,11 +183,7 @@ export function computeLiveSpendHud(input: {
   }
 
   const source =
-    summary && (maviSummaries.length > 0 || runTokens)
-      ? "combined"
-      : summary
-        ? "backend"
-        : "live_sessions";
+    summary && (maviSummaries.length > 0 || runTokens) ? "combined" : summary ? "backend" : "live_sessions";
 
   return {
     totalTokens,

@@ -29,7 +29,14 @@ describe("metricsFromLanguages", () => {
   const report = (overrides: Record<string, unknown> = {}) => ({
     stats: [
       { language: "Rust", color_hex: "#0", category: "programming", code_lines: 900, file_count: 3, percentage: 60 },
-      { language: "TypeScript", color_hex: "#1", category: "programming", code_lines: 500, file_count: 4, percentage: 33 },
+      {
+        language: "TypeScript",
+        color_hex: "#1",
+        category: "programming",
+        code_lines: 500,
+        file_count: 4,
+        percentage: 33,
+      },
       { language: "JSON", color_hex: "#2", category: "data", code_lines: 100, file_count: 1, percentage: 7 },
     ],
     truncated: false,
@@ -40,11 +47,7 @@ describe("metricsFromLanguages", () => {
 
   it("records the whole breakdown, largest first, for the fleet mix", () => {
     const metrics = metricsFromLanguages(report());
-    expect(metrics.languages?.map((stat) => stat.language)).toEqual([
-      "Rust",
-      "TypeScript",
-      "JSON",
-    ]);
+    expect(metrics.languages?.map((stat) => stat.language)).toEqual(["Rust", "TypeScript", "JSON"]);
     // The rows go through untouched: the fleet folds them with the very same
     // `pickLanguageBarStats` the status bar uses, so anything reshaped here
     // would be a second opinion about what a language reading is.
@@ -76,7 +79,14 @@ describe("metricsFromLanguages", () => {
     const metrics = metricsFromLanguages(
       report({
         stats: [
-          { language: "Rust", color_hex: "#0", category: "programming", code_lines: 10, file_count: 1, percentage: 100 },
+          {
+            language: "Rust",
+            color_hex: "#0",
+            category: "programming",
+            code_lines: 10,
+            file_count: 1,
+            percentage: 100,
+          },
           { language: "Text", color_hex: "#1", category: "data", code_lines: 0, file_count: 1, percentage: 0 },
         ],
       }),
@@ -103,8 +113,22 @@ describe("metricsFromLanguages", () => {
     const metrics = metricsFromLanguages(
       report({
         stats: [
-          { language: "Markdown", color_hex: "#3", category: "prose", code_lines: 5000, file_count: 40, percentage: 70 },
-          { language: "Rust", color_hex: "#0", category: "programming", code_lines: 900, file_count: 3, percentage: 20 },
+          {
+            language: "Markdown",
+            color_hex: "#3",
+            category: "prose",
+            code_lines: 5000,
+            file_count: 40,
+            percentage: 70,
+          },
+          {
+            language: "Rust",
+            color_hex: "#0",
+            category: "programming",
+            code_lines: 900,
+            file_count: 3,
+            percentage: 20,
+          },
           { language: "JSON", color_hex: "#2", category: "data", code_lines: 100, file_count: 1, percentage: 8 },
           { language: "Text", color_hex: "#4", category: "data", code_lines: 40, file_count: 2, percentage: 2 },
         ],
@@ -144,7 +168,14 @@ describe("metricsFromLanguages", () => {
     const metrics = metricsFromLanguages(
       report({
         stats: [
-          { language: "Rust", color_hex: "#0", category: "programming", code_lines: Number.NaN, file_count: 1, percentage: 100 },
+          {
+            language: "Rust",
+            color_hex: "#0",
+            category: "programming",
+            code_lines: Number.NaN,
+            file_count: 1,
+            percentage: 100,
+          },
           { language: "Go", color_hex: "#1", category: "programming", code_lines: 10, file_count: 1, percentage: 0 },
         ],
       }),
@@ -170,7 +201,15 @@ describe("metricsFromStorage", () => {
         build_artifacts_bytes: 30,
         cache_artifacts_bytes: 20,
       },
-      scan: { elapsed_ms: 5, files_visited: 9, permission_denied: 0, unreadable: 0, non_utf8: 0, unaudited: 0, truncated: false },
+      scan: {
+        elapsed_ms: 5,
+        files_visited: 9,
+        permission_denied: 0,
+        unreadable: 0,
+        non_utf8: 0,
+        unaudited: 0,
+        truncated: false,
+      },
       ...overrides,
     }) as never;
 
@@ -185,7 +224,17 @@ describe("metricsFromStorage", () => {
 
   it("carries a truncated walk through as a floor", () => {
     const metrics = metricsFromStorage(
-      report({ scan: { elapsed_ms: 5, files_visited: 9, permission_denied: 0, unreadable: 0, non_utf8: 0, unaudited: 0, truncated: true } }),
+      report({
+        scan: {
+          elapsed_ms: 5,
+          files_visited: 9,
+          permission_denied: 0,
+          unreadable: 0,
+          non_utf8: 0,
+          unaudited: 0,
+          truncated: true,
+        },
+      }),
     );
     expect(metrics.storage_truncated).toBe(true);
   });
@@ -215,7 +264,9 @@ describe("metricsFromHealth", () => {
   it("treats an absent audit_complete as incomplete", () => {
     // Zero findings from an audit that never ran must not read like zero
     // findings from one that did, and an older report carries no such flag.
-    const metrics = metricsFromHealth(report({ audit_complete: undefined, audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }));
+    const metrics = metricsFromHealth(
+      report({ audit_complete: undefined, audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }),
+    );
     expect(metrics.vulns_total).toBe(0);
     expect(metrics.health_complete).toBe(false);
   });
@@ -309,7 +360,15 @@ describe("the IPC seam", () => {
           build_artifacts_bytes: 0,
           cache_artifacts_bytes: 0,
         },
-        scan: { elapsed_ms: 0, files_visited: 0, permission_denied: 0, unreadable: 0, non_utf8: 0, unaudited: 0, truncated: false },
+        scan: {
+          elapsed_ms: 0,
+          files_visited: 0,
+          permission_denied: 0,
+          unreadable: 0,
+          non_utf8: 0,
+          unaudited: 0,
+          truncated: false,
+        },
       },
       cmd_scan_deps_health: {
         audit: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 },

@@ -312,9 +312,7 @@ function needsDevcouncilComponents(
  * Installs any missing DevCouncil components (Analysis suite by default) and Manvi
  * sequentially from Waylode setup, updating progress and running verification.
  */
-export async function runInstallStack(
-  options?: { devcouncilPreset?: DevcouncilInAppPreset },
-): Promise<boolean> {
+export async function runInstallStack(options?: { devcouncilPreset?: DevcouncilInAppPreset }): Promise<boolean> {
   if (get(installing)) return false;
   const preset = options?.devcouncilPreset ?? "analysis";
   stackInstall.set({

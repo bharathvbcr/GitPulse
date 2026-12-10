@@ -286,29 +286,33 @@ try {
     });
 
     const info = inspectLogoIn(toastEl);
-    check("ToastContainer renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "ToastContainer renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "native-activation" || scenario === "native-error") {
     const info = inspectLogoIn(nativeEl);
-    check("NativeNotificationBridgeView renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "NativeNotificationBridgeView renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "session-missed") {
     const info = inspectLogoIn(sessionEl);
-    check("SessionNotificationBridge renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "SessionNotificationBridge renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
   if (scenario === "all" || scenario === "inbox") {
     const info = inspectLogoIn(inboxEl);
-    check("AttentionInbox renders current GitPulse SVG logo with non-zero bounding box", () =>
-      info.hasGitPulseLogo && info.visibleBox,
+    check(
+      "AttentionInbox renders current GitPulse SVG logo with non-zero bounding box",
+      () => info.hasGitPulseLogo && info.visibleBox,
     );
   }
 
@@ -339,8 +343,9 @@ const payload = {
   diagnostics: JSON.stringify({ scenario, surfaces: surfaceSummary }),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
 document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {

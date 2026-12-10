@@ -34,7 +34,10 @@ describe("SettingSegment size", () => {
   // compact size's caller now.
   it("is the compact size in Reflog's source switch", () => {
     const reflog = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
-    const segment = reflog.slice(reflog.indexOf("<SettingSegment"), reflog.indexOf("/>", reflog.indexOf("<SettingSegment")));
+    const segment = reflog.slice(
+      reflog.indexOf("<SettingSegment"),
+      reflog.indexOf("/>", reflog.indexOf("<SettingSegment")),
+    );
     expect(segment).toContain('ariaLabel="Reflog source"');
     expect(segment).toContain('size="sm"');
   });

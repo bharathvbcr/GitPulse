@@ -73,7 +73,8 @@ describe("the model vocabulary is the Rust table's", () => {
   it("offers each launcher exactly the fields the flag table can apply", () => {
     const fromRust: Record<string, string[]> = {};
     for (const { provider, field } of arms) (fromRust[provider] ??= []).push(field);
-    for (const fields of Object.values(fromRust)) fields.sort((a, b) => MODEL_FIELDS.indexOf(a as ModelField) - MODEL_FIELDS.indexOf(b as ModelField));
+    for (const fields of Object.values(fromRust))
+      fields.sort((a, b) => MODEL_FIELDS.indexOf(a as ModelField) - MODEL_FIELDS.indexOf(b as ModelField));
     expect(MODEL_FIELDS_BY_LAUNCHER).toEqual(fromRust);
   });
 
@@ -95,7 +96,10 @@ describe("the model vocabulary is the Rust table's", () => {
 
   it("offers in a handoff only fields the launcher takes and aliases Claude Code has", () => {
     const aliases = readFileSync(join(repoRoot, "src-tauri", "src", "workbench", "agent_models.rs"), "utf8");
-    const table = aliases.slice(aliases.indexOf("const CLAUDE_ALIASES"), aliases.indexOf("];", aliases.indexOf("const CLAUDE_ALIASES")));
+    const table = aliases.slice(
+      aliases.indexOf("const CLAUDE_ALIASES"),
+      aliases.indexOf("];", aliases.indexOf("const CLAUDE_ALIASES")),
+    );
     expect(table.length).toBeGreaterThan(0);
     for (const [launcher, byField] of Object.entries(HANDOFF_MODEL_CHOICES)) {
       for (const [field, names] of Object.entries(byField ?? {})) {
@@ -131,12 +135,25 @@ describe("isModelId", () => {
     expect(isModelId(id)).toBe(true);
   });
 
-  it.each(["", "-m", "--model", "--", "a,b", "a b", " opus", "opus\n", "op\u0000us", "ópus", "opus;rm", "$(x)", "[1m]", ".hidden", "/abs"])(
-    "refuses %j",
-    (id) => {
-      expect(isModelId(id)).toBe(false);
-    },
-  );
+  it.each([
+    "",
+    "-m",
+    "--model",
+    "--",
+    "a,b",
+    "a b",
+    " opus",
+    "opus\n",
+    "op\u0000us",
+    "ópus",
+    "opus;rm",
+    "$(x)",
+    "[1m]",
+    ".hidden",
+    "/abs",
+  ])("refuses %j", (id) => {
+    expect(isModelId(id)).toBe(false);
+  });
 
   it("bounds the length and refuses what is not a string", () => {
     expect(isModelId("a".repeat(MAX_MODEL_ID_LEN))).toBe(true);
@@ -159,8 +176,18 @@ describe("sanitizeModelChoice", () => {
   });
 
   it("drops a fallback list that cannot be applied in full rather than passing part of it", () => {
-    for (const fallback of [[], ["a", "a"], ["a", "-b"], ["a,b"], Array.from({ length: MAX_FALLBACK_MODELS + 1 }, (_, i) => `m${i}`), "sonnet", [1]]) {
-      expect(sanitizeModelChoice({ model: "opus", fallback }, claude), JSON.stringify(fallback)).toEqual({ model: "opus" });
+    for (const fallback of [
+      [],
+      ["a", "a"],
+      ["a", "-b"],
+      ["a,b"],
+      Array.from({ length: MAX_FALLBACK_MODELS + 1 }, (_, i) => `m${i}`),
+      "sonnet",
+      [1],
+    ]) {
+      expect(sanitizeModelChoice({ model: "opus", fallback }, claude), JSON.stringify(fallback)).toEqual({
+        model: "opus",
+      });
     }
   });
 
@@ -174,11 +201,27 @@ describe("sanitizeModelChoice", () => {
     // A seeded generator, so a failure is reproducible.
     let seed = 0x5eed;
     const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
-    const pool = ["opus", "opus[1m]", "-x", "", "a,b", "x".repeat(MAX_MODEL_ID_LEN + 1), "high", "xhigh", "ultra", 7, null, ["sonnet"], ["a", "a"], { a: 1 }];
+    const pool = [
+      "opus",
+      "opus[1m]",
+      "-x",
+      "",
+      "a,b",
+      "x".repeat(MAX_MODEL_ID_LEN + 1),
+      "high",
+      "xhigh",
+      "ultra",
+      7,
+      null,
+      ["sonnet"],
+      ["a", "a"],
+      { a: 1 },
+    ];
     const pick = () => pool[next() % pool.length];
     for (let i = 0; i < 5_000; i += 1) {
       const raw: Record<string, unknown> = {};
-      for (const field of [...MODEL_FIELDS, "thinking"]) if (next() % 2) raw[field] = field === "fallback" && next() % 2 ? [pick(), pick()] : pick();
+      for (const field of [...MODEL_FIELDS, "thinking"])
+        if (next() % 2) raw[field] = field === "fallback" && next() % 2 ? [pick(), pick()] : pick();
       for (const [launcher, fields] of Object.entries(MODEL_FIELDS_BY_LAUNCHER)) {
         const out = sanitizeModelChoice(raw, fields ?? []);
         if (out === null) continue;
@@ -204,7 +247,13 @@ describe("model settings among the other agent defaults", () => {
     const sanitized = sanitizeAgentDefaults({
       permission: { claude: "edit" },
       max_live_runs: 9,
-      models: { claude: "opus", codex: { model: "gpt-6", effort: "high" }, grok: { model: "--x" }, gemini: { model: "x" }, agy: { model: "gemini-3.8-flash-high" } },
+      models: {
+        claude: "opus",
+        codex: { model: "gpt-6", effort: "high" },
+        grok: { model: "--x" },
+        gemini: { model: "x" },
+        agy: { model: "gemini-3.8-flash-high" },
+      },
     });
     expect(sanitized).toEqual({
       permission: { claude: "edit" },
@@ -219,14 +268,26 @@ describe("model settings among the other agent defaults", () => {
   it("follows the field map it is given, not the fallback table", () => {
     // An older backend that offers Claude only a model must not have an
     // effort it would refuse passed back to it.
-    const sanitized = sanitizeAgentDefaults({ permission: {}, models: { claude: { model: "opus", effort: "high" }, agy: { model: "x" } } }, undefined, { claude: ["model"] });
+    const sanitized = sanitizeAgentDefaults(
+      { permission: {}, models: { claude: { model: "opus", effort: "high" }, agy: { model: "x" } } },
+      undefined,
+      { claude: ["model"] },
+    );
     expect(sanitized.models).toEqual({ claude: { model: "opus" } });
   });
 
   it("withModelChoice stores an empty choice as absence and keeps the rest", () => {
-    const base: AgentDefaults = { permission: { claude: "edit" }, max_live_runs: 3, models: { codex: { model: "gpt-6" } } };
+    const base: AgentDefaults = {
+      permission: { claude: "edit" },
+      max_live_runs: 3,
+      models: { codex: { model: "gpt-6" } },
+    };
     const set = withModelChoice(base, "claude", { model: "opus", effort: undefined, fallback: [], advisor: "" });
-    expect(set).toEqual({ permission: { claude: "edit" }, max_live_runs: 3, models: { codex: { model: "gpt-6" }, claude: { model: "opus" } } });
+    expect(set).toEqual({
+      permission: { claude: "edit" },
+      max_live_runs: 3,
+      models: { codex: { model: "gpt-6" }, claude: { model: "opus" } },
+    });
     expect(base.models).toEqual({ codex: { model: "gpt-6" } });
     const cleared = withModelChoice(withModelChoice(set, "claude", {}), "codex", {});
     expect(cleared).toEqual({ permission: { claude: "edit" }, max_live_runs: 3 });

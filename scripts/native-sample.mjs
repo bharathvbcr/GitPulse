@@ -33,7 +33,13 @@ export function parsePs(text) {
   for (const line of text.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(.+?)\s*$/.exec(line);
     if (match) {
-      rows.push({ pid: Number(match[1]), ppid: Number(match[2]), rssKib: Number(match[3]), cpu: Number(match[4]), command: match[5] });
+      rows.push({
+        pid: Number(match[1]),
+        ppid: Number(match[2]),
+        rssKib: Number(match[3]),
+        cpu: Number(match[4]),
+        command: match[5],
+      });
     }
   }
   return rows;
@@ -89,7 +95,12 @@ export function summarize(samples) {
   return {
     samples: samples.length,
     hours: hours[hours.length - 1],
-    appRssMib: { first: rss[0] / 1024, last: rss[rss.length - 1] / 1024, min: Math.min(...rss) / 1024, max: Math.max(...rss) / 1024 },
+    appRssMib: {
+      first: rss[0] / 1024,
+      last: rss[rss.length - 1] / 1024,
+      min: Math.min(...rss) / 1024,
+      max: Math.max(...rss) / 1024,
+    },
     appRssSlopeMibPerHour: den === 0 ? null : num / den / 1024,
     appCpuMean: samples.reduce((a, s) => a + s.app.cpu, 0) / samples.length,
     notMeasured: "WKWebView content/networking processes (launchd children, not attributable by ps)",

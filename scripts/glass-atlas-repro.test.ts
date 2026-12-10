@@ -2,8 +2,17 @@ import { describe, expect, it } from "vitest";
 import { summarize } from "./glass-atlas-repro.mjs";
 
 const row = (arm: string, seed: number, twinPixels: number, afterAtlasPixels = 0, afterRefreshPixels = twinPixels) => ({
-  arm, seed, dpr: 2, sig: "1/2", blankPixels: 0, twinPixels, twinRows: twinPixels ? 1 : 0, twinRepeatPixels: 0,
-  afterRefreshPixels, afterAtlasPixels, webgl: true,
+  arm,
+  seed,
+  dpr: 2,
+  sig: "1/2",
+  blankPixels: 0,
+  twinPixels,
+  twinRows: twinPixels ? 1 : 0,
+  twinRepeatPixels: 0,
+  afterRefreshPixels,
+  afterAtlasPixels,
+  webgl: true,
 });
 
 describe("glass atlas repro summary", () => {

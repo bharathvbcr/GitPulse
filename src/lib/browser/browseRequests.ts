@@ -87,7 +87,9 @@ export function createBrowseQueue(deps: BrowseDeps) {
     /** Queues `request`; false (and a notice) when the queue is full. */
     push(request: BrowseRequest): boolean {
       if (waiting.length >= MAX_QUEUED_BROWSE) {
-        deps.fail(`An agent's browser session for ${request.url.slice(0, 200)} was not opened: ${MAX_QUEUED_BROWSE} requests are already waiting.`);
+        deps.fail(
+          `An agent's browser session for ${request.url.slice(0, 200)} was not opened: ${MAX_QUEUED_BROWSE} requests are already waiting.`,
+        );
         return false;
       }
       waiting.push(request);

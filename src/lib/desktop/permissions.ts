@@ -4,12 +4,7 @@ import { hostPlatformNow } from "../stores/platformStore";
 import { bundleLocationGuidance, signingGuidanceCopy } from "../ui/platformCopy";
 
 /** Code-signing identity classification reported by the desktop bundle inspector. */
-export type SigningKind =
-  | "developer_id"
-  | "apple_development"
-  | "adhoc"
-  | "unsigned"
-  | "unknown";
+export type SigningKind = "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown";
 
 /** Observed state of an OS permission or background capability. */
 export type PermissionStatus =
@@ -201,8 +196,10 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         title: "Automation",
         required: false,
         status: "on_demand",
-        summary: "Browser preview — requested by the system only if external scripts or agents send Apple Events to Waylode.",
-        why_needed: "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.",
+        summary:
+          "Browser preview — requested by the system only if external scripts or agents send Apple Events to Waylode.",
+        why_needed:
+          "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.",
         settings_path: "Privacy & Security → Automation",
         settings_pane: "automation",
         can_request_in_app: false,
@@ -228,9 +225,7 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
 }
 
 /** Reads the live OS permissions and bundle trust snapshot from the backend. */
-export async function readSystemPermissions(
-  invokeFn: PermissionsInvoke = invoke,
-): Promise<SystemPermissionsSnapshot> {
+export async function readSystemPermissions(invokeFn: PermissionsInvoke = invoke): Promise<SystemPermissionsSnapshot> {
   if (invokeFn === invoke && !isTauri()) {
     return browserPreviewPermissionsSnapshot();
   }
@@ -249,9 +244,7 @@ export async function openSystemSettingsPane(
 }
 
 /** Lists repositories the user has explicitly trusted in Waylode. */
-export async function listTrustedRepositories(
-  invokeFn: PermissionsInvoke = invoke,
-): Promise<TrustedRepositoryEntry[]> {
+export async function listTrustedRepositories(invokeFn: PermissionsInvoke = invoke): Promise<TrustedRepositoryEntry[]> {
   if (invokeFn === invoke && !isTauri()) {
     return [];
   }
@@ -259,10 +252,7 @@ export async function listTrustedRepositories(
 }
 
 /** Revokes Waylode's recorded trust grant for the given repository path. */
-export async function revokeTrustedRepository(
-  path: string,
-  invokeFn: PermissionsInvoke = invoke,
-): Promise<void> {
+export async function revokeTrustedRepository(path: string, invokeFn: PermissionsInvoke = invoke): Promise<void> {
   if (invokeFn === invoke && !isTauri()) {
     throw new Error("Trusted repositories can only be revoked from the Waylode desktop app.");
   }
@@ -270,10 +260,7 @@ export async function revokeTrustedRepository(
 }
 
 /** Maps a backend `PermissionStatus` value to a display label and semantic tone. */
-export function permissionBadge(
-  status: PermissionStatus,
-  required = true,
-): PermissionBadge {
+export function permissionBadge(status: PermissionStatus, required = true): PermissionBadge {
   switch (status) {
     case "granted":
       return { label: "Allowed", tone: "ok" };

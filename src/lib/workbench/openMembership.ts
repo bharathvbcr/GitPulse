@@ -1,9 +1,4 @@
-import {
-  identityKey,
-  normalizeRepoPath,
-  sameRepo,
-  type PathIdentityOptions,
-} from "../repos/paths";
+import { identityKey, normalizeRepoPath, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { getWorkspace, newID, putWorkspace, workspaceDraft, type Workspace } from "./client";
 
 const LOCAL_PREFIX = "local:";
@@ -31,11 +26,7 @@ export function identityCommonDir(identityKeyValue: string): string | null {
   return identityKeyValue.slice(LOCAL_PREFIX.length) || null;
 }
 
-export function tabMatchesRegistered(
-  path: string,
-  identityKeyValue: string,
-  options: PathIdentityOptions,
-): boolean {
+export function tabMatchesRegistered(path: string, identityKeyValue: string, options: PathIdentityOptions): boolean {
   const common = identityCommonDir(identityKeyValue);
   const normalized = normalizeRepoPath(path);
   if (!common || !normalized) return false;
@@ -68,10 +59,7 @@ export function membershipAfterAttach(current: readonly string[], incoming: read
  * change. A membership that already holds every id writes nothing, so the
  * caller cannot bump a revision for no reason.
  */
-export async function attachRepositories(
-  workspaceId: string,
-  repositoryIds: readonly string[],
-): Promise<Workspace> {
+export async function attachRepositories(workspaceId: string, repositoryIds: readonly string[]): Promise<Workspace> {
   const full = await getWorkspace(workspaceId);
   const next = membershipAfterAttach(full.repository_ids, repositoryIds);
   if (next.length === full.repository_ids.length) return full;
@@ -84,9 +72,7 @@ export async function attachRepositories(
   });
 }
 
-export function addableOpenTabs(
-  candidates: readonly OpenMembershipCandidate[],
-): OpenMembershipCandidate[] {
+export function addableOpenTabs(candidates: readonly OpenMembershipCandidate[]): OpenMembershipCandidate[] {
   return candidates.filter((candidate) => !candidate.alreadyMember);
 }
 

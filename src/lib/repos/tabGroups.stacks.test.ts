@@ -44,7 +44,10 @@ describe("worktree stacks in the strip layout", () => {
   });
 
   it("folds aggregates across checkouts so a hidden worktree's trouble still shows", () => {
-    const counts = new Map([[wt("handoff-fix"), 2], [ROOT, 1]]);
+    const counts = new Map([
+      [wt("handoff-fix"), 2],
+      [ROOT, 1],
+    ]);
     const [stack] = computeTabLayout(tabs(), [], counts, [], ON).stacks;
     expect(stack.isDirty).toBe(true);
     expect(stack.conflictedCount).toBe(2);
@@ -75,25 +78,13 @@ describe("worktree stacks in the strip layout", () => {
   });
 
   it("leaves a lone checkout as an ordinary tab: a stack of one is noise", () => {
-    const layout = computeTabLayout(
-      [checkout(ROOT, wt("solo")), repoTab("/code/Other")],
-      [],
-      undefined,
-      [],
-      ON,
-    );
+    const layout = computeTabLayout([checkout(ROOT, wt("solo")), repoTab("/code/Other")], [], undefined, [], ON);
     expect(layout.stacks).toEqual([]);
     expect(drawn(layout.visibleItems)).toEqual(["solo", "Other"]);
   });
 
   it("never stacks tabs whose family is unknown, even when their paths look related", () => {
-    const layout = computeTabLayout(
-      [repoTab(ROOT), repoTab(wt("a")), repoTab(wt("b"))],
-      [],
-      undefined,
-      [],
-      ON,
-    );
+    const layout = computeTabLayout([repoTab(ROOT), repoTab(wt("a")), repoTab(wt("b"))], [], undefined, [], ON);
     expect(layout.stacks).toEqual([]);
     expect(layout.visibleItems).toHaveLength(3);
   });
@@ -126,10 +117,7 @@ describe("worktree stacks in the strip layout", () => {
   });
 
   it("does not confuse a group named like a repository with that repository's stack", () => {
-    const list = [
-      checkout(ROOT, ROOT, { group: "GitPulse" }),
-      checkout(ROOT, wt("a"), { group: "GitPulse" }),
-    ];
+    const list = [checkout(ROOT, ROOT, { group: "GitPulse" }), checkout(ROOT, wt("a"), { group: "GitPulse" })];
     const layout = computeTabLayout(list, [], undefined, [], ON);
     expect(layout.allItems.map((i) => i.id)).toEqual([
       "group:GitPulse",

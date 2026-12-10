@@ -36,12 +36,7 @@ export function stepReviewQueue(
  */
 export function eligibleLandWorktrees(worktrees: readonly WorktreeInfo[]): WorktreeInfo[] {
   return worktrees.filter(
-    (wt) =>
-      !wt.is_main &&
-      !wt.is_bare &&
-      !wt.is_locked &&
-      Boolean(wt.branch) &&
-      wt.dirty_files === 0,
+    (wt) => !wt.is_main && !wt.is_bare && !wt.is_locked && Boolean(wt.branch) && wt.dirty_files === 0,
   );
 }
 

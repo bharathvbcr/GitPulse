@@ -97,9 +97,7 @@ describe("DiffFileRail", () => {
   it("escapes a hostile path rather than emitting it as markup", () => {
     const nasty = buildFileRail({
       selectionKind: "commit",
-      commitFiles: [
-        { path: "<script>alert(1)</script>.ts", status_code: "M", additions: 0, deletions: 0 },
-      ],
+      commitFiles: [{ path: "<script>alert(1)</script>.ts", status_code: "M", additions: 0, deletions: 0 }],
       commitFilesTruncated: false,
       commitFilesTotal: 0,
       statuses: [],
@@ -158,7 +156,7 @@ describe("DiffFileRail tells its files apart", () => {
       props: props({ rail: sameName, onResize: () => {} }),
     });
     expect(body).toContain('aria-label="Resize the file list"');
-    expect(body).toContain('aria-valuenow');
+    expect(body).toContain("aria-valuenow");
   });
 
   it("says so when the change has no files at all", () => {
@@ -320,7 +318,9 @@ describe("DiffHistoryGraph", () => {
 
   it("marks the commit currently on screen", () => {
     const { body } = render(DiffHistoryGraph, { props: historyProps() });
-    expect(body).toMatch(/data-commit-id="a1b2c3d4e5f6"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-commit-id="a1b2c3d4e5f6"/);
+    expect(body).toMatch(
+      /data-commit-id="a1b2c3d4e5f6"[^>]*aria-selected="true"|aria-selected="true"[^>]*data-commit-id="a1b2c3d4e5f6"/,
+    );
   });
 
   it("offers uncommitted work as a first-class entry", () => {

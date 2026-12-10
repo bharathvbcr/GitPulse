@@ -180,14 +180,20 @@
     void load();
   }
 
-  $effect(() => () => { guard?.cancel(); previewGuard?.cancel(); });
+  $effect(() => () => {
+    guard?.cancel();
+    previewGuard?.cancel();
+  });
 
   async function previewStash(entry: StashEntry) {
     const key = stashEntryKey(entry);
     previewGuard?.cancel();
     preview = null;
     previewError = null;
-    if (previewKey === key) { previewKey = null; return; }
+    if (previewKey === key) {
+      previewKey = null;
+      return;
+    }
     previewKey = key;
     const active = createAsyncGuard();
     previewGuard = active;
@@ -208,7 +214,9 @@
         return { ok: false, error: "Tick at least one file to stash, or stash the whole working tree." };
       }
       const outcome = await repoStore.stashSave(message.trim() || undefined, {
-        include_untracked: includeUntracked, keep_index: keepIndex, paths,
+        include_untracked: includeUntracked,
+        keep_index: keepIndex,
+        paths,
       });
       if (outcome.ok && repoPath === path && stashMessage === message) stashMessage = "";
       if (outcome.ok && repoPath === path) stashPaths = [];
@@ -239,11 +247,14 @@
     guard?.cancel();
     const active = createAsyncGuard();
     guard = active;
-    void repoStore.pullRebaseConfig().then((value) => {
-      if (active.isLive()) pullRebaseConfig = value;
-    }).catch(() => {
-      if (active.isLive()) pullRebaseConfig = null;
-    });
+    void repoStore
+      .pullRebaseConfig()
+      .then((value) => {
+        if (active.isLive()) pullRebaseConfig = value;
+      })
+      .catch(() => {
+        if (active.isLive()) pullRebaseConfig = null;
+      });
     // Loaded independently: a broken .gitmodules must not hide the remotes.
     await Promise.all([
       (async () => {
@@ -288,11 +299,7 @@
       const outcome = await action();
       if (!outcome.ok) {
         const message = outcome.error ?? "The action couldn't be completed.";
-        toastStore.error(
-          isStaleStackError(outcome.cause)
-            ? "The stash list changed — refreshed. Try again."
-            : message,
-        );
+        toastStore.error(isStaleStackError(outcome.cause) ? "The stash list changed — refreshed. Try again." : message);
       }
       await load();
     } catch (err) {
@@ -385,11 +392,7 @@
 <!-- `embedded` drops the pane chrome so this can be a section inside the Work
      view without nesting a second scroll container inside the first, which
      traps the wheel and strands the reader mid-page. -->
-<div
-  class={embedded
-    ? "text-xs font-sans"
-    : "gp-page bg-background text-xs font-sans"}
->
+<div class={embedded ? "text-xs font-sans" : "gp-page bg-background text-xs font-sans"}>
   <div class={embedded ? "space-y-4" : "gp-page-body"}>
     <!-- Remotes -->
     <section class="gp-card rounded-2xl p-4">
@@ -398,7 +401,13 @@
           <Cloud size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Remotes</h2>
           <span class="truncate text-meta {remotesError ? 'text-danger' : 'text-textMuted'}">
-            {remotesError ? "Couldn't read remotes" : remotesLoaded ? describeRemotes(remotes) : null}{#if !remotesError && !remotesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+            {remotesError
+              ? "Couldn't read remotes"
+              : remotesLoaded
+                ? describeRemotes(remotes)
+                : null}{#if !remotesError && !remotesLoaded}<div class="w-28">
+                <Skeleton variant="text" height="0.625rem" />
+              </div>{/if}
           </span>
         </div>
         <button
@@ -414,24 +423,46 @@
         </button>
       </header>
 
-      <div class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textSecondary">
+      <div
+        class="mb-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl border border-edge p-2.5 text-meta text-textSecondary"
+      >
         <label class="inline-flex items-center gap-1.5">
           Pull by
           <select class="gp-select" data-size="sm" bind:value={pullStrategy} disabled={busy !== null}>
-            <option value="config">{pullRebaseConfig ? `pull.rebase (${pullRebaseConfig})` : "git's default (merge)"}</option>
+            <option value="config">
+              {pullRebaseConfig ? `pull.rebase (${pullRebaseConfig})` : "git's default (merge)"}
+            </option>
             <option value="merge">Merging (--no-rebase)</option>
             <option value="rebase">Rebasing local commits (--rebase)</option>
           </select>
         </label>
-        <button type="button" class="gp-btn" data-size="sm" disabled={busy !== null || !$repoStore.currentBranch} onclick={() => void pull()}>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy !== null || !$repoStore.currentBranch}
+          onclick={() => void pull()}
+        >
           {#if busy === "pull"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if} Pull
         </button>
         <span class="flex-1"></span>
-        <span title="Off by default. Fetches this repository in the background; background tabs are fetched less often, and nothing runs while the window is hidden or the app is busy.">
-          <Checkbox label="Auto-fetch every" checked={autoFetchOn} onchange={(next) => setAutoFetch(next, autoFetchMinutes)} />
+        <span
+          title="Off by default. Fetches this repository in the background; background tabs are fetched less often, and nothing runs while the window is hidden or the app is busy."
+        >
+          <Checkbox
+            label="Auto-fetch every"
+            checked={autoFetchOn}
+            onchange={(next) => setAutoFetch(next, autoFetchMinutes)}
+          />
         </span>
-        <select class="gp-select" data-size="sm" value={autoFetchMinutes} disabled={!autoFetchOn} aria-label="Auto-fetch interval"
-          onchange={(event) => setAutoFetch(true, Number(event.currentTarget.value))}>
+        <select
+          class="gp-select"
+          data-size="sm"
+          value={autoFetchMinutes}
+          disabled={!autoFetchOn}
+          aria-label="Auto-fetch interval"
+          onchange={(event) => setAutoFetch(true, Number(event.currentTarget.value))}
+        >
           {#each [5, 10, 15, 30, 60, 120, 240].filter((m) => m >= MIN_AUTO_FETCH_MINUTES && m <= MAX_AUTO_FETCH_MINUTES) as minutes (minutes)}
             <option value={minutes}>{minutes} min</option>
           {/each}
@@ -448,7 +479,12 @@
         <p class="text-meta text-danger">{remotesError}</p>
       {:else if remotes.length === 0}
         {#if remotesLoaded}
-          <EmptyState icon={Cloud} title="Nothing to fetch from or push to" hint="Add a remote to sync this repository." compact />
+          <EmptyState
+            icon={Cloud}
+            title="Nothing to fetch from or push to"
+            hint="Add a remote to sync this repository."
+            compact
+          />
         {:else}
           <Skeleton variant="rect" height="8rem" />
         {/if}
@@ -487,13 +523,17 @@
               {#if remote.has_credentials}
                 <p class="mt-1 flex items-start gap-1.5 text-meta text-warn">
                   <ShieldAlert size={11} class="mt-0.5 shrink-0" />
-                  <span>This URL embeds a password or token. It is hidden here and kept when you apply the URL shown, but it is stored in plain text in .git/config.</span>
+                  <span>
+                    This URL embeds a password or token. It is hidden here and kept when you apply the URL shown, but it
+                    is stored in plain text in .git/config.
+                  </span>
                 </p>
               {/if}
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  class="gp-btn" data-size="sm"
+                  class="gp-btn"
+                  data-size="sm"
                   disabled={busy !== null}
                   onclick={() => {
                     editingRemote = remote.name;
@@ -508,7 +548,8 @@
                 </button>
                 <button
                   type="button"
-                  class="gp-btn" data-size="sm"
+                  class="gp-btn"
+                  data-size="sm"
                   disabled={busy !== null}
                   onclick={() => {
                     renamingRemote = remote.name;
@@ -542,9 +583,7 @@
                   {armed?.key === removeKey ? "Confirm remove" : "Remove"}
                 </button>
                 {#if armed?.kind === "remote" && (armed.key === pruneKey || armed.key === removeKey || armed.key === setKey)}
-                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
-                    Cancel
-                  </button>
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}> Cancel </button>
                 {/if}
               </div>
               {#if editingRemote === remote.name}
@@ -650,17 +689,23 @@
           <Package size={15} class="shrink-0 text-accent" />
           <h2 class="font-semibold text-textPrimary">Submodules</h2>
           <span class="truncate text-meta {submodulesError ? 'text-danger' : 'text-textMuted'}">
-            {submodulesError ? "Couldn't read submodules" : submodulesLoaded ? describeSubmodules(submodules) : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+            {submodulesError
+              ? "Couldn't read submodules"
+              : submodulesLoaded
+                ? describeSubmodules(submodules)
+                : null}{#if !submodulesError && !submodulesLoaded}<div class="w-28">
+                <Skeleton variant="text" height="0.625rem" />
+              </div>{/if}
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           {#if syncable.length > 0}
             <button
               type="button"
-              class="gp-btn" data-size="sm"
+              class="gp-btn"
+              data-size="sm"
               disabled={busy !== null}
-              onclick={() =>
-                activateSubmodule({ kind: "sync", path: null, recursive: true })}
+              onclick={() => activateSubmodule({ kind: "sync", path: null, recursive: true })}
             >
               {#if busy === "submodule-sync-all"}<Loader2 size={11} class="animate-spin" />{/if}
               <span>Sync URLs</span>
@@ -669,10 +714,11 @@
           {#if initializable.length > 0}
             <button
               type="button"
-              class="gp-btn" data-variant="primary" data-size="sm"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
               disabled={busy !== null}
-              onclick={() =>
-                activateSubmodule({ kind: "update", path: null, recursive: true })}
+              onclick={() => activateSubmodule({ kind: "update", path: null, recursive: true })}
             >
               {#if busy === "submodule-update-all"}<Loader2 size={11} class="animate-spin" />{/if}
               <span>Initialize {initializable.length}</span>
@@ -705,9 +751,7 @@
                   {submoduleStateLabel(sub.state)}
                 </span>
                 {#if sub.orphaned}
-                  <span class="gp-chip" data-tone="danger">
-                    not in .gitmodules
-                  </span>
+                  <span class="gp-chip" data-tone="danger"> not in .gitmodules </span>
                 {/if}
               </div>
               {#if needsAttention(sub)}
@@ -724,10 +768,10 @@
               {:else if canInitialize(sub)}
                 <button
                   type="button"
-                  class="gp-btn mt-1.5" data-size="sm"
+                  class="gp-btn mt-1.5"
+                  data-size="sm"
                   disabled={busy !== null}
-                  onclick={() =>
-                    activateSubmodule({ kind: "update", path: sub.path, recursive: true })}
+                  onclick={() => activateSubmodule({ kind: "update", path: sub.path, recursive: true })}
                 >
                   Initialize
                 </button>
@@ -736,10 +780,10 @@
                 {#if canSync(sub)}
                   <button
                     type="button"
-                    class="gp-btn" data-size="sm"
+                    class="gp-btn"
+                    data-size="sm"
                     disabled={busy !== null}
-                    onclick={() =>
-                      activateSubmodule({ kind: "sync", path: sub.path, recursive: false })}
+                    onclick={() => activateSubmodule({ kind: "sync", path: sub.path, recursive: false })}
                   >
                     Sync URL
                   </button>
@@ -752,16 +796,13 @@
                     data-size="sm"
                     data-variant={armed?.key === deinitKey ? "danger" : undefined}
                     disabled={busy !== null}
-                    onclick={() =>
-                      activateSubmodule({ kind: "deinit", path: sub.path, force: false })}
+                    onclick={() => activateSubmodule({ kind: "deinit", path: sub.path, force: false })}
                   >
                     {armed?.key === deinitKey ? "Confirm deinit" : "Remove working copy"}
                   </button>
                 {/if}
                 {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
-                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
-                    Cancel
-                  </button>
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}> Cancel </button>
                 {/if}
               </div>
               {#if armed?.kind === "submodule" && armed.change.kind === "deinit" && armed.change.path === sub.path}
@@ -785,27 +826,61 @@
         </span>
       </header>
 
-      <form class="mb-3 space-y-2" onsubmit={(event) => { event.preventDefault(); void saveStash(); }}>
+      <form
+        class="mb-3 space-y-2"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void saveStash();
+        }}
+      >
         <label class="block text-meta text-textSecondary">
           Stash message
-          <input class="gp-field mt-1 w-full" bind:value={stashMessage} maxlength={4096} placeholder="What are you setting aside?" disabled={busy !== null} />
+          <input
+            class="gp-field mt-1 w-full"
+            bind:value={stashMessage}
+            maxlength={4096}
+            placeholder="What are you setting aside?"
+            disabled={busy !== null}
+          />
         </label>
         <div class="flex flex-wrap gap-3 text-meta text-textSecondary">
-          <Checkbox label="Include untracked files" checked={includeUntracked} disabled={busy !== null} onchange={(next) => (includeUntracked = next)} />
-          <Checkbox label="Keep staged changes" checked={keepIndex} disabled={busy !== null} onchange={(next) => (keepIndex = next)} />
-          <Checkbox label="Only selected files" checked={stashSelectedOnly} disabled={busy !== null || changedPaths.length === 0} onchange={(next) => (stashSelectedOnly = next)} />
+          <Checkbox
+            label="Include untracked files"
+            checked={includeUntracked}
+            disabled={busy !== null}
+            onchange={(next) => (includeUntracked = next)}
+          />
+          <Checkbox
+            label="Keep staged changes"
+            checked={keepIndex}
+            disabled={busy !== null}
+            onchange={(next) => (keepIndex = next)}
+          />
+          <Checkbox
+            label="Only selected files"
+            checked={stashSelectedOnly}
+            disabled={busy !== null || changedPaths.length === 0}
+            onchange={(next) => (stashSelectedOnly = next)}
+          />
         </div>
         {#if stashSelectedOnly}
           {#if changedPaths.length > STASH_PICKER_LIMIT}
-            <p class="text-meta text-warn">{changedPaths.length} changed files is too many to pick from here. Stash the whole working tree instead.</p>
+            <p class="text-meta text-warn">
+              {changedPaths.length} changed files is too many to pick from here. Stash the whole working tree instead.
+            </p>
           {:else}
-            <fieldset class="max-h-40 overflow-y-auto rounded-lg border border-edge p-2 space-y-0.5" disabled={busy !== null} aria-label="Files to stash">
+            <fieldset
+              class="max-h-40 overflow-y-auto rounded-lg border border-edge p-2 space-y-0.5"
+              disabled={busy !== null}
+              aria-label="Files to stash"
+            >
               {#each changedPaths as path (path)}
                 <label class="flex items-center gap-1.5 text-meta font-mono">
                   <Checkbox
                     ariaLabel={path}
                     checked={stashPaths.includes(path)}
-                    onchange={(next) => (stashPaths = next ? [...stashPaths, path] : stashPaths.filter((p) => p !== path))}
+                    onchange={(next) =>
+                      (stashPaths = next ? [...stashPaths, path] : stashPaths.filter((p) => p !== path))}
                   />
                   <span class="truncate">{path}</span>
                 </label>
@@ -814,11 +889,21 @@
             <p class="text-meta text-textMuted">{stashPaths.length} of {changedPaths.length} selected</p>
           {/if}
         {/if}
-        <p class="text-meta text-textMuted">{keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.</p>
-        <button type="submit" class="gp-btn" disabled={busy !== null || !$repoStore.statuses.length || $repoStore.isBare}>Save stash</button>
+        <p class="text-meta text-textMuted">
+          {keepIndex ? "Staged changes remain ready to commit. " : ""}Ignored files stay in the working tree.
+        </p>
+        <button
+          type="submit"
+          class="gp-btn"
+          disabled={busy !== null || !$repoStore.statuses.length || $repoStore.isBare}
+        >
+          Save stash
+        </button>
       </form>
       {#if $repoStore.stashTruncated}
-        <p class="mb-2 text-meta text-warn">Showing {stashEntries.length} entries from a limited stash list. Older or incomplete entries are not shown.</p>
+        <p class="mb-2 text-meta text-warn">
+          Showing {stashEntries.length} entries from a limited stash list. Older or incomplete entries are not shown.
+        </p>
       {/if}
       {#if stashFailed}
         <!-- An unreadable stack must not render as an empty one: a forgotten
@@ -836,7 +921,15 @@
               <p class="truncate font-medium text-textPrimary">{stashTitle(entry)}</p>
               <p class="mt-0.5 font-mono text-meta text-textMuted">{stashSubtitle(entry)}</p>
               <div class="mt-2 flex flex-wrap items-center gap-1.5">
-                <button type="button" class="gp-btn" data-size="sm" aria-expanded={previewKey === stashEntryKey(entry)} onclick={() => void previewStash(entry)}>{previewKey === stashEntryKey(entry) ? "Close preview" : "Preview"}</button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  aria-expanded={previewKey === stashEntryKey(entry)}
+                  onclick={() => void previewStash(entry)}
+                >
+                  {previewKey === stashEntryKey(entry) ? "Close preview" : "Preview"}
+                </button>
                 {#each STASH_ACTIONS as action (action)}
                   {@const key = `stash-${action}-${stashEntryKey(entry)}`}
                   {@const isArmed = armed?.kind === "stash" && armed.key === key}
@@ -857,9 +950,7 @@
                   </button>
                 {/each}
                 {#if armed?.kind === "stash" && armed.entryKey === stashEntryKey(entry)}
-                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
-                    Cancel
-                  </button>
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}> Cancel </button>
                 {/if}
               </div>
               {#if armed?.kind === "stash" && armed.entryKey === stashEntryKey(entry)}
@@ -871,8 +962,16 @@
                 <div class="mt-3" aria-label="Stash preview">
                   {#if previewError}<p role="alert" class="text-meta text-danger">{previewError}</p>
                   {:else if preview}
-                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."}</p>{/if}
-                    <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft"><LazyView load={loadCodeViewer} name="Stash preview" props={{ filePath: `stash-${entry.index}.diff`, content: preview.text, readOnly: true }} /></div>
+                    {#if preview.truncated}<p class="mb-2 text-meta text-warn">
+                        Preview is incomplete. {preview.truncation_reason ?? "The diff exceeds the display limit."}
+                      </p>{/if}
+                    <div class="h-80 overflow-hidden rounded-lg border border-edgeSoft">
+                      <LazyView
+                        load={loadCodeViewer}
+                        name="Stash preview"
+                        props={{ filePath: `stash-${entry.index}.diff`, content: preview.text, readOnly: true }}
+                      />
+                    </div>
                   {:else}<Skeleton variant="rect" height="20rem" />{/if}
                 </div>
               {/if}

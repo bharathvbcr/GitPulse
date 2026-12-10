@@ -449,7 +449,10 @@ describe("canvas crop and annotation helpers", () => {
     const pngBytes = new Uint8Array([137, 80, 78, 71]);
     const fakeBlob = new Blob([pngBytes], { type: "image/png" });
 
-    vi.stubGlobal("fetch", vi.fn(async () => ({ blob: async () => fakeBlob })));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ blob: async () => fakeBlob })),
+    );
     vi.stubGlobal(
       "createImageBitmap",
       vi.fn(async () => ({ width: 1600, height: 1200, close: vi.fn() })),

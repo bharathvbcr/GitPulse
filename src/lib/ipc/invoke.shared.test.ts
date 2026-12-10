@@ -6,7 +6,12 @@ import { readCommandsSource } from "../../../scripts/commands-source";
 
 /** A backend that answers each call when the test says so. */
 function backend() {
-  const pending: Array<{ cmd: string; args: unknown; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: unknown;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const raw = vi.fn(
     (cmd: string, args?: unknown) =>
       new Promise<unknown>((answer, fail) => {
@@ -90,7 +95,9 @@ describe("identical concurrent reads reach the backend once", () => {
   it("one caller aborting leaves the shared call running for the other", async () => {
     const b = backend();
     const controller = new AbortController();
-    const aborting = b.invoke("cmd_get_status", { repoPath: "/r" }, { signal: controller.signal }).catch((e: unknown) => e);
+    const aborting = b
+      .invoke("cmd_get_status", { repoPath: "/r" }, { signal: controller.signal })
+      .catch((e: unknown) => e);
     const staying = b.invoke<string>("cmd_get_status", { repoPath: "/r" });
     expect(b.raw).toHaveBeenCalledTimes(1);
     controller.abort(new Error("gave up"));
@@ -192,7 +199,14 @@ describe("a read is joined only within one generation", () => {
 describe("the shared-read allowlist", () => {
   it("never joins a command that is not named in it", () => {
     const b = backend();
-    for (const cmd of ["cmd_commit", "cmd_stage_file", "cmd_push", "cmd_stash_apply", "cmd_delete_branch", "cmd_write_file_content"]) {
+    for (const cmd of [
+      "cmd_commit",
+      "cmd_stage_file",
+      "cmd_push",
+      "cmd_stash_apply",
+      "cmd_delete_branch",
+      "cmd_write_file_content",
+    ]) {
       expect(SHARED_READ_COMMANDS.has(cmd), cmd).toBe(false);
       void b.invoke(cmd, { repoPath: "/r" });
       void b.invoke(cmd, { repoPath: "/r" });

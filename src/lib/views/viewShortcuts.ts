@@ -164,10 +164,7 @@ export function viewShortcutRows(os: HostOS = "macos", disabled: readonly string
     const keys =
       index === -1
         ? [accelerator]
-        : [
-            ...viewChordModifiers(os).map((modifier) => MODIFIER_KEYS[modifier]),
-            String(index + 1),
-          ];
+        : [...viewChordModifiers(os).map((modifier) => MODIFIER_KEYS[modifier]), String(index + 1)];
     return [{ keys, description: `Open ${view.label}` }];
   });
 }
@@ -185,10 +182,7 @@ export function sectionShortcutRows(disabled: readonly string[] = []): ShortcutR
   return REGISTERED_VIEWS.flatMap((view) => {
     const sections = chordSections(view.id, disabled);
     if (sections.length < 2) return [];
-    const range =
-      sections.length === 1
-        ? "1"
-        : `1–${Math.min(sections.length, SECTION_KEY_CODES.length)}`;
+    const range = sections.length === 1 ? "1" : `1–${Math.min(sections.length, SECTION_KEY_CODES.length)}`;
     return [
       {
         keys: [SECTION_MODIFIER, range],

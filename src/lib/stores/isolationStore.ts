@@ -84,7 +84,6 @@ export function resetIsolationStore(): void {
   store.set(INITIAL_STATE);
 }
 
-
 export async function loadIsolationState(repoPath?: string | null): Promise<void> {
   if (!isTauri()) return;
   store.update((s) => ({ ...s, loading: true, error: null }));
@@ -141,9 +140,7 @@ export async function probeIsolationBackends(): Promise<BackendProbe[]> {
  * dialog the OS draws from Rust, which page script cannot answer; when it is
  * refused the saved policy is unchanged and the store keeps showing it.
  */
-export async function saveIsolationPolicy(
-  next: IsolationPolicy,
-): Promise<EnforcedIsolationPolicy | null> {
+export async function saveIsolationPolicy(next: IsolationPolicy): Promise<EnforcedIsolationPolicy | null> {
   if (!isTauri()) {
     store.update((s) => ({ ...s, savedPolicy: next, policy: next }));
     return null;
@@ -174,9 +171,7 @@ export async function saveIsolationPolicy(
   }
 }
 
-export async function setIsolationPosture(
-  posture: IsolationPosture,
-): Promise<EnforcedIsolationPolicy | null> {
+export async function setIsolationPosture(posture: IsolationPosture): Promise<EnforcedIsolationPolicy | null> {
   const saved = get(store).savedPolicy;
   return saveIsolationPolicy({ ...saved, posture });
 }
@@ -194,10 +189,7 @@ export async function setEgressMode(mode: EgressMode): Promise<EnforcedIsolation
   });
 }
 
-export async function auditDevcontainer(
-  repoPath: string,
-  strict?: boolean,
-): Promise<DevcontainerAudit | null> {
+export async function auditDevcontainer(repoPath: string, strict?: boolean): Promise<DevcontainerAudit | null> {
   if (!isTauri() || !repoPath.trim()) return null;
   store.update((s) => ({ ...s, auditing: true, error: null }));
   try {

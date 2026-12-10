@@ -32,9 +32,7 @@
     <button
       class="gp-btn"
       onclick={() =>
-        interfaceStore.setTimestampStyle(
-          $interfaceStore.timestampStyle === "relative" ? "absolute" : "relative",
-        )}
+        interfaceStore.setTimestampStyle($interfaceStore.timestampStyle === "relative" ? "absolute" : "relative")}
     >
       Toggle timestamps
     </button>

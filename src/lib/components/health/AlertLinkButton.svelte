@@ -25,13 +25,6 @@
   } = $props();
 </script>
 
-<button
-  type="button"
-  class="gp-icon-btn"
-  data-size="sm"
-  aria-label={label}
-  title={label}
-  onclick={() => onopen(url)}
->
+<button type="button" class="gp-icon-btn" data-size="sm" aria-label={label} title={label} onclick={() => onopen(url)}>
   <ExternalLink size={13} aria-hidden="true" />
 </button>

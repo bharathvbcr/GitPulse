@@ -36,10 +36,7 @@ export const TIMEOUT_MS = 60 * 60 * 1000;
  * of `trust_cli_process`, and the kickoff in `headless_wiring_process`. Each
  * must appear in the executed list, so neither can vanish into an empty pass.
  */
-export const HEADLESS_ONLY = [
-  "headless_build::",
-  "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
-];
+export const HEADLESS_ONLY = ["headless_build::", "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host"];
 
 /** The one command, shared with the contract test that pins it against the workflow. */
 export const CARGO_ARGS = [

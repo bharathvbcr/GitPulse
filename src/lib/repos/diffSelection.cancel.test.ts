@@ -20,11 +20,18 @@ function harness(options_: { onAbort?: "abort" | "cancellation" } = {}) {
   const sel = createDiffSelection({
     invoke: ((_cmd: string, args: Record<string, unknown>, options?: { signal?: AbortSignal }) =>
       new Promise((resolve, reject) => {
-        const read = { commitId: args.commitId, signal: options?.signal, answer: (text: string) => resolve({ text, truncated: false, truncation_reason: null }) };
+        const read = {
+          commitId: args.commitId,
+          signal: options?.signal,
+          answer: (text: string) => resolve({ text, truncated: false, truncation_reason: null }),
+        };
         reads.push(read);
         // What the backend's answer to a cancelled read looks like, when it
         // reaches a caller before that caller's own abort does.
-        const refusal = options_.onAbort === "cancellation" ? { kind: "read_cancelled", message: "git read cancelled: its caller is gone" } : new DOMException("aborted", "AbortError");
+        const refusal =
+          options_.onAbort === "cancellation"
+            ? { kind: "read_cancelled", message: "git read cancelled: its caller is gone" }
+            : new DOMException("aborted", "AbortError");
         options?.signal?.addEventListener("abort", () => reject(refusal), { once: true });
       })) as never,
     activeSession: () => session,
@@ -39,7 +46,11 @@ function harness(options_: { onAbort?: "abort" | "cancellation" } = {}) {
 
 const commit = (commitId: string): DiffSelectionSpec => ({
   read: (invoke, repoPath) => invoke("cmd_get_commit_diff", { repoPath, commitId }),
-  filePath: null, commitId, isStaged: false, kind: "commit", history: "never",
+  filePath: null,
+  commitId,
+  isStaged: false,
+  kind: "commit",
+  history: "never",
 });
 
 describe("a newer diff selection gives up the older read", () => {

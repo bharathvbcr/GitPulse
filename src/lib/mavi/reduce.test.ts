@@ -42,7 +42,7 @@ describe("an allowed edit, then a background command (live stream)", () => {
     const ends = state.items.filter((i) => i.kind === "turn_end");
     expect(ends[0]).toMatchObject({ ok: true, subtype: "success" });
     expect(ends[0]!.kind === "turn_end" && ends[0]!.summary?.category).toBe("completed");
-    const [first, second] = ends.map((e) => (e.kind === "turn_end" ? e.costUsd ?? 0 : 0));
+    const [first, second] = ends.map((e) => (e.kind === "turn_end" ? (e.costUsd ?? 0) : 0));
     // Cumulative totals 0.2286 then 0.2577: the second turn cost the difference.
     expect(first).toBeCloseTo(0.2286, 3);
     expect(second).toBeCloseTo(0.2577 - 0.2286, 3);
@@ -92,7 +92,8 @@ describe("replay without deltas", () => {
     const replayed = applyAll(emptyThread(), lines);
     const live = applyAll(emptyThread(), fixture("allow-edit.jsonl"));
     expect(tools(replayed).map((t) => [t.name, t.status])).toEqual(tools(live).map((t) => [t.name, t.status]));
-    const text = (s: ThreadState) => s.items.filter((i) => i.kind === "assistant").map((i) => (i.kind === "assistant" ? i.text : ""));
+    const text = (s: ThreadState) =>
+      s.items.filter((i) => i.kind === "assistant").map((i) => (i.kind === "assistant" ? i.text : ""));
     expect(text(replayed)).toEqual(text(live));
   });
 
@@ -109,15 +110,31 @@ describe("approvals and live changes", () => {
   function withOpenEdit(): ThreadState {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "rename", turn: 1 }));
-    applyLine(state, JSON.stringify({
-      type: "assistant",
-      message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Edit", input: { file_path: "/repo/src/a.ts", old_string: "const a = 1;\n", new_string: "const b = 1;\n" } }] },
-    }));
-    applyLine(state, JSON.stringify({
-      type: "control_request",
-      request_id: "r1",
-      request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t1", input: {}, description: "a.ts" },
-    }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [
+            {
+              type: "tool_use",
+              id: "t1",
+              name: "Edit",
+              input: { file_path: "/repo/src/a.ts", old_string: "const a = 1;\n", new_string: "const b = 1;\n" },
+            },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r1",
+        request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "t1", input: {}, description: "a.ts" },
+      }),
+    );
     return state;
   }
 
@@ -137,26 +154,35 @@ describe("approvals and live changes", () => {
   it("shows a subagent's open request in the main flow, never under a hidden row", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
-    applyLine(state, JSON.stringify({
-      type: "assistant",
-      parent_tool_use_id: "task1",
-      message: { id: "m2", content: [{ type: "tool_use", id: "sub1", name: "Bash", input: { command: "ls" } }] },
-    }));
-    applyLine(state, JSON.stringify({
-      type: "control_request",
-      request_id: "r9",
-      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "sub1", input: { command: "ls" } },
-    }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "task1",
+        message: { id: "m2", content: [{ type: "tool_use", id: "sub1", name: "Bash", input: { command: "ls" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r9",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "sub1", input: { command: "ls" } },
+      }),
+    );
     const rows = toRows(state.items, "/repo");
     expect(rows.filter((r) => r.kind === "approval")).toHaveLength(1);
   });
 
   it("voids a request once its tool has a result, or the agent cancels it", () => {
     const state = withOpenEdit();
-    applyLine(state, JSON.stringify({
-      type: "user",
-      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "done" }] },
-    }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "done" }] },
+      }),
+    );
     expect(openApprovals(state)).toHaveLength(0);
     const cancelled = withOpenEdit();
     applyLine(cancelled, JSON.stringify({ type: "control_cancel_request", request_id: "r1" }));
@@ -166,11 +192,19 @@ describe("approvals and live changes", () => {
   it("marks a request whose input the host withheld, without inventing one", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
-    applyLine(state, JSON.stringify({
-      type: "control_request",
-      request_id: "r2",
-      request: { subtype: "can_use_tool", tool_name: "Write", tool_use_id: "w1", input: { mavi_input_hidden: "too_large", bytes: 900000 } },
-    }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r2",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Write",
+          tool_use_id: "w1",
+          input: { mavi_input_hidden: "too_large", bytes: 900000 },
+        },
+      }),
+    );
     const [open] = openApprovals(state);
     expect(open!.approval).toMatchObject({ requestId: "r2", hiddenBytes: 900000 });
     expect(open!.input).toEqual({});
@@ -190,17 +224,30 @@ describe("approvals and live changes", () => {
   it("lists paths the edit tools never named as other changes", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r1", decision: "allow" }));
-    applyLine(state, JSON.stringify({
-      type: "user",
-      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
-      tool_use_result: { structuredPatch: [{ oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ["-const a = 1;", "+const b = 1;"] }] },
-    }));
-    applyLine(state, JSON.stringify({
-      type: "mavi_turn_files",
-      turn: 1,
-      available: true,
-      moved: [{ path: "src/a.ts", code: " M" }, { path: "package-lock.json", code: " M" }],
-    }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+        tool_use_result: {
+          structuredPatch: [
+            { oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ["-const a = 1;", "+const b = 1;"] },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_files",
+        turn: 1,
+        available: true,
+        moved: [
+          { path: "src/a.ts", code: " M" },
+          { path: "package-lock.json", code: " M" },
+        ],
+      }),
+    );
     const changes = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
     expect(changes.map((c) => [c.path, c.attributed, c.latestState])).toEqual([
       ["src/a.ts", true, "applied"],
@@ -216,8 +263,23 @@ describe("rows", () => {
   it("summarizes a run of calls by verb and keeps failures and edited files visible", () => {
     const state = emptyThread();
     const call = (id: string, name: string, input: Record<string, unknown>, ok = true) => {
-      applyLine(state, JSON.stringify({ type: "assistant", message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] } }));
-      applyLine(state, JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "boom", is_error: !ok }] } }));
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "assistant",
+          message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "boom", is_error: !ok }],
+          },
+        }),
+      );
     };
     call("a", "Read", { file_path: "/repo/a.ts" });
     call("b", "Read", { file_path: "/repo/b.ts" });
@@ -242,7 +304,15 @@ describe("rows", () => {
 describe("changes helpers", () => {
   it("builds hunks for writes and multi-edits from input", () => {
     expect(hunksFromInput({ name: "Write", input: { content: "a\nb\n" } })[0]!.lines).toEqual(["+a", "+b"]);
-    const multi = hunksFromInput({ name: "MultiEdit", input: { edits: [{ old_string: "a", new_string: "b" }, { old_string: "c", new_string: "d" }] } });
+    const multi = hunksFromInput({
+      name: "MultiEdit",
+      input: {
+        edits: [
+          { old_string: "a", new_string: "b" },
+          { old_string: "c", new_string: "d" },
+        ],
+      },
+    });
     expect(multi).toHaveLength(2);
     expect(hunksFromInput({ name: "Read", input: {} })).toEqual([]);
     const kept = hunksFromInput({ name: "Edit", input: { old_string: "a\nb\nz\n", new_string: "a\nB\nC\nz\n" } });
@@ -260,10 +330,17 @@ describe("changes helpers", () => {
 describe("parsePatch", () => {
   it("reads hunk headers and lines, and notices binary files", async () => {
     const { parsePatch } = await import("./changes");
-    const patch = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n\\ No newline at end of file\n@@ -10 +11 @@\n-x\n+y\n";
+    const patch =
+      "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n\\ No newline at end of file\n@@ -10 +11 @@\n-x\n+y\n";
     const parsed = parsePatch(patch);
     expect(parsed.hunks).toHaveLength(2);
-    expect(parsed.hunks[0]).toMatchObject({ oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, lines: [" a", "-b", "+c", "+d"] });
+    expect(parsed.hunks[0]).toMatchObject({
+      oldStart: 1,
+      oldLines: 2,
+      newStart: 1,
+      newLines: 3,
+      lines: [" a", "-b", "+c", "+d"],
+    });
     expect(parsed.hunks[1]).toMatchObject({ oldStart: 10, oldLines: 1, newStart: 11, newLines: 1 });
     expect(parsePatch("Binary files a and b differ").binary).toBe(true);
   });
@@ -272,7 +349,13 @@ describe("parsePatch", () => {
 describe("thread status from the host alone", () => {
   it("says Failed for an unseen thread whose last turn failed, without a timeline", async () => {
     const { threadStatus } = await import("./threads");
-    const summary = { phase: "idle" as const, last_activity_ms: 10, background_tasks: 0, exit_ok: false, last_turn: "failed" };
+    const summary = {
+      phase: "idle" as const,
+      last_activity_ms: 10,
+      background_tasks: 0,
+      exit_ok: false,
+      last_turn: "failed",
+    };
     expect(threadStatus({ seenAt: 0 }, summary, null, false)).toBe("failed");
     expect(threadStatus({ seenAt: 20 }, summary, null, false)).toBe("idle");
     expect(threadStatus({ seenAt: 0 }, { ...summary, last_turn: "interrupted" }, null, false)).toBe("done");
@@ -283,8 +366,31 @@ describe("an edit the agent never got to apply", () => {
   it("reads Not applied, not Failed, and does not count", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "x", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "t", name: "Edit", input: { file_path: "/repo/a.ts", old_string: "a", new_string: "b" } }] } }));
-    applyLine(state, JSON.stringify({ type: "control_request", request_id: "r", request: { subtype: "can_use_tool", tool_use_id: "t", input: {} } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            {
+              type: "tool_use",
+              id: "t",
+              name: "Edit",
+              input: { file_path: "/repo/a.ts", old_string: "a", new_string: "b" },
+            },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r",
+        request: { subtype: "can_use_tool", tool_use_id: "t", input: {} },
+      }),
+    );
     applyLine(state, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] }));
     const [change] = collectChanges(state, "/repo", { kind: "turn", turn: 1 });
     expect(change).toMatchObject({ latestState: "not_applied", added: 0, removed: 0 });
@@ -295,13 +401,18 @@ describe("history from a real transcript", () => {
   const state = applyAll(emptyThread(), fixture("history-allow-edit.jsonl"));
 
   it("renders earlier turns as a live run would, between two markers", () => {
-    expect(state.items[0]).toMatchObject({ kind: "notice", text: expect.stringContaining("3 turns from Claude Code's transcript") });
+    expect(state.items[0]).toMatchObject({
+      kind: "notice",
+      text: expect.stringContaining("3 turns from Claude Code's transcript"),
+    });
     expect(state.items.at(-1)).toMatchObject({ kind: "notice", text: "Continues in Mavi from here." });
     expect(state.items.filter((i) => i.kind === "user").map((i) => (i.kind === "user" ? i.text : ""))).toEqual([
       "Use the Edit tool to append a line 'world' to a.txt, then reply done.",
       "Now run `sleep 30` with Bash.",
     ]);
-    expect(state.items.some((i) => i.kind === "notice" && i.text.startsWith("A background task reported back"))).toBe(true);
+    expect(state.items.some((i) => i.kind === "notice" && i.text.startsWith("A background task reported back"))).toBe(
+      true,
+    );
     expect(state.turn).toBe(3);
   });
 
@@ -316,7 +427,9 @@ describe("history from a real transcript", () => {
   it("marks history turn ends, which know no duration or cost", () => {
     const ends = state.items.filter((i) => i.kind === "turn_end");
     expect(ends).toHaveLength(3);
-    expect(ends.every((e) => e.kind === "turn_end" && e.history && e.costUsd === null && e.durationMs === null)).toBe(true);
+    expect(ends.every((e) => e.kind === "turn_end" && e.history && e.costUsd === null && e.durationMs === null)).toBe(
+      true,
+    );
   });
 
   it("continues turn numbering after the history", () => {
@@ -356,7 +469,14 @@ describe("subagents and groups", () => {
     ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, "task1");
     ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "sub words" } }, "task1");
     ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Main words" } });
-    applyLine(state, JSON.stringify({ type: "assistant", parent_tool_use_id: "task1", message: { id: "sub", content: [{ type: "text", text: "sub words" }] } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "task1",
+        message: { id: "sub", content: [{ type: "text", text: "sub words" }] },
+      }),
+    );
     const prose = state.items.filter((i) => i.kind === "assistant").map((i) => (i.kind === "assistant" ? i.text : ""));
     expect(prose).toEqual(["Main words"]);
   });
@@ -364,8 +484,27 @@ describe("subagents and groups", () => {
   it("keeps a tool group's key when an answered request joins it", () => {
     const state = emptyThread();
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
-    applyLine(state, JSON.stringify({ type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "x", name: "Bash", input: { command: "ls" } }, { type: "tool_use", id: "y", name: "Read", input: { file_path: "/repo/a" } }] } }));
-    applyLine(state, JSON.stringify({ type: "control_request", request_id: "r", request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "x", input: { command: "ls" } } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m",
+          content: [
+            { type: "tool_use", id: "x", name: "Bash", input: { command: "ls" } },
+            { type: "tool_use", id: "y", name: "Read", input: { file_path: "/repo/a" } },
+          ],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "x", input: { command: "ls" } },
+      }),
+    );
     const before = toRows(state.items, "/repo").find((r) => r.kind === "tools")!.key;
     applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "r", decision: "allow" }));
     const after = toRows(state.items, "/repo").filter((r) => r.kind === "tools");

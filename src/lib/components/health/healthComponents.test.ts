@@ -210,7 +210,8 @@ describe("HealthTable", () => {
     // Equal shares made the severity badge as wide as the advisory, and let
     // "devDependencies" break mid-word while Current sat in the same width.
     const panel = readFileSync(join(here, "../HealthPanel.svelte"), "utf8");
-    const block = (name: string) => panel.slice(panel.indexOf(`const ${name}`), panel.indexOf("];", panel.indexOf(`const ${name}`)));
+    const block = (name: string) =>
+      panel.slice(panel.indexOf(`const ${name}`), panel.indexOf("];", panel.indexOf(`const ${name}`)));
     for (const name of ["DEPENDABOT_COLUMNS", "VULNERABILITY_COLUMNS"]) {
       const cols = block(name);
       expect(cols).toContain('label: "Severity", width: "w-24"');
@@ -263,12 +264,14 @@ describe("Health components fill the pane and share one link affordance", () => 
 
   it("keeps the catalog and the components agreed on section ids", () => {
     const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
-    const used = new Set(
-      [...panel.matchAll(/\bid="([a-z-]+)"\s*$/gm)].map((m) => m[1]),
-    );
+    const used = new Set([...panel.matchAll(/\bid="([a-z-]+)"\s*$/gm)].map((m) => m[1]));
     const known = new Set(HEALTH_SECTIONS.map((s) => s.id));
     for (const id of used) {
-      if (!/^(summary|plan|vulnerabilities|dependabot|code-scanning|issues|outdated|packages|code-graph|dead-code)$/.test(id)) {
+      if (
+        !/^(summary|plan|vulnerabilities|dependabot|code-scanning|issues|outdated|packages|code-graph|dead-code)$/.test(
+          id,
+        )
+      ) {
         continue;
       }
       expect(known, `HealthPanel renders section "${id}" with no catalog entry`).toContain(id);
@@ -304,7 +307,7 @@ describe("HealthPanel — verdict first, identifiers truncated", () => {
 
   it("truncates package names and paths and keeps the full text on a title", () => {
     for (const cell of [
-      'title={alert.package}',
+      "title={alert.package}",
       "title={vuln.name}",
       "title={pkg.name}",
       "title={sym.symbol_name}",

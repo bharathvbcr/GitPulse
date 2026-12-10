@@ -111,11 +111,7 @@ export interface ApprovalTicket {
  * STRICTLY `allow_once | deny | deny_and_interrupt` (Opus P0-4).
  * Never `updatedInput` or `updatedPermissions`.
  */
-export const APPROVAL_DECISION_KINDS = [
-  "allow_once",
-  "deny",
-  "deny_and_interrupt",
-] as const;
+export const APPROVAL_DECISION_KINDS = ["allow_once", "deny", "deny_and_interrupt"] as const;
 
 export type ApprovalDecisionKind = (typeof APPROVAL_DECISION_KINDS)[number];
 
@@ -143,23 +139,15 @@ const ALLOWED_DECISION_KEYS = new Set<string>([
   "sig_p256_der_b64",
 ]);
 
-export function isValidApprovalDecisionKind(
-  value: unknown,
-): value is ApprovalDecisionKind {
-  return (
-    value === "allow_once" ||
-    value === "deny" ||
-    value === "deny_and_interrupt"
-  );
+export function isValidApprovalDecisionKind(value: unknown): value is ApprovalDecisionKind {
+  return value === "allow_once" || value === "deny" || value === "deny_and_interrupt";
 }
 
 /**
  * Defense-in-depth boundary check rejecting `updatedInput`, `updatedPermissions`,
  * or any unknown key on a `SignedApprovalDecision` before transmission (Opus P0-4).
  */
-export function assertCleanSignedApprovalDecision(
-  candidate: unknown,
-): asserts candidate is SignedApprovalDecision {
+export function assertCleanSignedApprovalDecision(candidate: unknown): asserts candidate is SignedApprovalDecision {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
     throw new Error("SignedApprovalDecision must be a plain object");
   }
@@ -174,13 +162,7 @@ export function assertCleanSignedApprovalDecision(
   }
 }
 
-export type ApprovalOutcome =
-  | "applied"
-  | "not_applied"
-  | "expired"
-  | "cancelled"
-  | "rejected"
-  | "revoked";
+export type ApprovalOutcome = "applied" | "not_applied" | "expired" | "cancelled" | "rejected" | "revoked";
 
 export interface ApprovalResolvedEvent {
   ticket_id: string;
@@ -192,11 +174,7 @@ export interface ApprovalResolvedEvent {
   resolved_at: number;
 }
 
-export type SteeringDeliveryMode =
-  | "immediate"
-  | "queued_next_turn"
-  | "wake_resume"
-  | "unsupported";
+export type SteeringDeliveryMode = "immediate" | "queued_next_turn" | "wake_resume" | "unsupported";
 
 export interface SteeringPreviewReq {
   request_id: string;
@@ -244,9 +222,7 @@ const ALLOWED_STEERING_SIGN_KEYS = new Set<string>([
  * Defense-in-depth boundary check rejecting unexpected keys on `SignedSteeringConfirm`
  * before transmission (Opus review #23).
  */
-export function assertCleanSignedSteeringConfirm(
-  candidate: unknown,
-): asserts candidate is SignedSteeringConfirm {
+export function assertCleanSignedSteeringConfirm(candidate: unknown): asserts candidate is SignedSteeringConfirm {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
     throw new Error("SignedSteeringConfirm must be a plain object");
   }
@@ -256,10 +232,7 @@ export function assertCleanSignedSteeringConfirm(
       throw new Error(`Forbidden field on SignedSteeringConfirm: ${key}`);
     }
   }
-  if (
-    typeof obj.text_sha256 !== "string" ||
-    !/^[0-9a-f]{64}$/.test(obj.text_sha256)
-  ) {
+  if (typeof obj.text_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(obj.text_sha256)) {
     throw new Error("SignedSteeringConfirm.text_sha256 must be 64 lowercase hex chars");
   }
 }

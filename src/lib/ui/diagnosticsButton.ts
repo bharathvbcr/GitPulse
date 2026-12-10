@@ -10,16 +10,10 @@ export const DIAGNOSTICS_BUTTON_MODES = ["always", "issues"] as const;
 export type DiagnosticsButtonMode = (typeof DIAGNOSTICS_BUTTON_MODES)[number];
 
 export function isDiagnosticsButtonMode(value: unknown): value is DiagnosticsButtonMode {
-  return (
-    typeof value === "string" &&
-    (DIAGNOSTICS_BUTTON_MODES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && (DIAGNOSTICS_BUTTON_MODES as readonly string[]).includes(value);
 }
 
 /** `recordedCount` is every diagnostics entry, not just the errors. */
-export function showsDiagnosticsButton(
-  mode: DiagnosticsButtonMode,
-  recordedCount: number,
-): boolean {
+export function showsDiagnosticsButton(mode: DiagnosticsButtonMode, recordedCount: number): boolean {
   return mode === "always" || recordedCount > 0;
 }

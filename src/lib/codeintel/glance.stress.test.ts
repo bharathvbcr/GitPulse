@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  STRESS_TIMEOUT_MS,
-  expectWithinBudget,
-  fastestCpuOf,
-  fastestOf,
-} from "../__tests__/perfBudget";
+import { STRESS_TIMEOUT_MS, expectWithinBudget, fastestCpuOf, fastestOf } from "../__tests__/perfBudget";
 import { blastGlance, confidenceLabel, hedgedCount } from "./blastGlance";
 import { nodeLabel, nodeLabelText, nodeFilePath, looksLikePath } from "./codeMap";
 import { firstClause, summarizeWalkIncomplete, tooltipWalkIncomplete } from "./walkIncomplete";
@@ -108,9 +103,7 @@ describe("engine prose folding survives hostile shapes", () => {
       // costs most of a minute. Fail on the first call rather than spend
       // several more minutes measuring a ratio that is already decided.
       const firstCall = fastestCpuOf(1, foldLarge(1));
-      expect(firstCall, `one fold of the large input took ${firstCall.toFixed(0)}ms`).toBeLessThan(
-        1000,
-      );
+      expect(firstCall, `one fold of the large input took ${firstCall.toFixed(0)}ms`).toBeLessThan(1000);
       let reps = 1;
       while (reps < 1 << 16 && fastestCpuOf(1, foldLarge(reps)) < 250) reps *= 2;
       let cpuSmallBatch = Number.POSITIVE_INFINITY;
@@ -138,10 +131,7 @@ describe("engine prose folding survives hostile shapes", () => {
   it(
     "folds 200 per-seed essays without dumping 200 copies",
     () => {
-      const parts = Array.from(
-        { length: 200 },
-        (_, i) => `${KERNEL_ESSAY}; ${i} traversed edges unrecorded`,
-      );
+      const parts = Array.from({ length: 200 }, (_, i) => `${KERNEL_ESSAY}; ${i} traversed edges unrecorded`);
       let folded = "";
       const ms = fastestOf(3, () => {
         folded = summarizeWalkIncomplete(parts) ?? "";
@@ -181,9 +171,7 @@ describe("blastGlance under load and abuse", () => {
   it(
     "summarizes a 5,000-hop radius within budget",
     () => {
-      const layers = Array.from({ length: 5_000 }, (_, i) =>
-        layer(i + 1, [`src/f${i}.ts::T${i}.m`]),
-      );
+      const layers = Array.from({ length: 5_000 }, (_, i) => layer(i + 1, [`src/f${i}.ts::T${i}.m`]));
       const big = radius({
         layers,
         total_impacted: 5_000_000,

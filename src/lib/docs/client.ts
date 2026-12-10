@@ -102,11 +102,7 @@ export function docsStatus(repoPath: string): Promise<DocsStatus> {
   return invoke<DocsStatus>("cmd_docs_status", { repoPath });
 }
 
-export function docsSearch(
-  repoPath: string,
-  query: string,
-  limit?: number,
-): Promise<DocsSearchHit[]> {
+export function docsSearch(repoPath: string, query: string, limit?: number): Promise<DocsSearchHit[]> {
   return invoke<DocsSearchHit[]>("cmd_docs_search", { repoPath, query, limit });
 }
 

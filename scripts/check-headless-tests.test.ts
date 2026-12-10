@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
-import { CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+import {
+  CARGO_ARGS,
+  cargoEnv,
+  executedHeadlessTests,
+  headlessTargetDir,
+  judge,
+  main,
+} from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");

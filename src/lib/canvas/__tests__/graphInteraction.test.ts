@@ -111,44 +111,24 @@ describe("graph gutter horizontal pan", () => {
     const list = { scrollTop: 80, scrollHeight: 2_000, clientHeight: 400 };
 
     expect(
-      applyGraphGutterWheel(
-        { ctrlKey: true, shiftKey: false, deltaX: 0, deltaY: 40, deltaMode: 0 },
-        gutter,
-        list,
-        36,
-      ),
+      applyGraphGutterWheel({ ctrlKey: true, shiftKey: false, deltaX: 0, deltaY: 40, deltaMode: 0 }, gutter, list, 36),
     ).toBe(true);
     expect(gutter.scrollLeft).toBe(0);
     expect(list.scrollTop).toBe(80);
 
     expect(
-      applyGraphGutterWheel(
-        { ctrlKey: false, shiftKey: true, deltaX: 0, deltaY: 50, deltaMode: 0 },
-        gutter,
-        list,
-        36,
-      ),
+      applyGraphGutterWheel({ ctrlKey: false, shiftKey: true, deltaX: 0, deltaY: 50, deltaMode: 0 }, gutter, list, 36),
     ).toBe(true);
     expect(gutter.scrollLeft).toBe(50);
     expect(list.scrollTop).toBe(80);
 
     expect(
-      applyGraphGutterWheel(
-        { ctrlKey: false, shiftKey: false, deltaX: 30, deltaY: 4, deltaMode: 0 },
-        gutter,
-        list,
-        36,
-      ),
+      applyGraphGutterWheel({ ctrlKey: false, shiftKey: false, deltaX: 30, deltaY: 4, deltaMode: 0 }, gutter, list, 36),
     ).toBe(true);
     expect(gutter.scrollLeft).toBe(80);
 
     expect(
-      applyGraphGutterWheel(
-        { ctrlKey: false, shiftKey: false, deltaX: 0, deltaY: 20, deltaMode: 0 },
-        gutter,
-        list,
-        36,
-      ),
+      applyGraphGutterWheel({ ctrlKey: false, shiftKey: false, deltaX: 0, deltaY: 20, deltaMode: 0 }, gutter, list, 36),
     ).toBe(true);
     expect(list.scrollTop).toBe(100);
     expect(gutter.scrollLeft).toBe(80);

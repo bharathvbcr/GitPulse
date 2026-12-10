@@ -17,7 +17,12 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
     switch (cmd) {
       case "cmd_resolve_repo":
         if (!trusted.has(path)) throw new IpcError("repository_trust_required", `REPOSITORY_TRUST_REQUIRED: ${path}`);
-        return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path.replace(/\/\.claude\/worktrees\/.*$/, "")}/.git` } as never;
+        return {
+          path,
+          name: path.split("/").pop(),
+          is_bare: false,
+          common_dir: `${path.replace(/\/\.claude\/worktrees\/.*$/, "")}/.git`,
+        } as never;
       case "cmd_repository_trust":
         return { path, scope: "none", worktrees: 1, identity: "id" } as never;
       case "cmd_grant_repository_trust":
@@ -45,7 +50,12 @@ function makeStore(trusted: Set<string>, storage: StorageLike = memoryStorage())
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
   });
 }
 
@@ -101,7 +111,12 @@ describe("openRefusal", () => {
     savePersistedWorkspace(storage, {
       version: WORKSPACE_VERSION,
       tabs: Array.from({ length: MAX_OPEN_TABS }, (_, i) => ({
-        path: `/code/r${i}`, pinned: false, viewTab: "work" as const, terminalOpen: false, searchQuery: "", selectedBranch: null,
+        path: `/code/r${i}`,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
       })),
       activePath: "/code/r0",
       recents: [],

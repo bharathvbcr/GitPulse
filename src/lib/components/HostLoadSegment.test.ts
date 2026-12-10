@@ -74,9 +74,7 @@ describe("HostLoadSegment", () => {
 
   it("stays quiet in minimal mode unless an alert is active", () => {
     publishHostLoadPulseForTests(samplePulse());
-    expect(
-      stripMarkupComments(render(HostLoadSegment, { props: { detail: "minimal" } }).body).trim(),
-    ).toBe("");
+    expect(stripMarkupComments(render(HostLoadSegment, { props: { detail: "minimal" } }).body).trim()).toBe("");
 
     publishHostLoadPulseForTests(samplePulse({ level: "critical", pressure: "critical" }));
     const alerting = render(HostLoadSegment, { props: { detail: "minimal" } }).body;

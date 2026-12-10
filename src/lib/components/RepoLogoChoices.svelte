@@ -88,7 +88,10 @@
       data-logo-choice="auto"
       aria-label={choice.kind === "auto" ? "Find automatically, selected" : "Find automatically"}
       title="Find the logo automatically"
-      class="grid size-6 place-items-center rounded-md border border-border bg-surface text-textMuted hover:text-textPrimary {choice.kind === 'auto' ? 'ring-2 ring-textPrimary' : ''}"
+      class="grid size-6 place-items-center rounded-md border border-border bg-surface text-textMuted hover:text-textPrimary {choice.kind ===
+      'auto'
+        ? 'ring-2 ring-textPrimary'
+        : ''}"
       onclick={() => pick({ kind: "auto" })}
     >
       <WandSparkles size={12} aria-hidden="true" />
@@ -99,10 +102,14 @@
       data-logo-choice="initials"
       aria-label={choice.kind === "initials" ? `Initials ${initials}, selected` : `Initials ${initials}`}
       title="Initials only"
-      class="grid size-6 place-items-center rounded-md text-micro font-semibold text-white {choice.kind === 'initials' ? 'ring-2 ring-textPrimary' : ''}"
+      class="grid size-6 place-items-center rounded-md text-micro font-semibold text-white {choice.kind === 'initials'
+        ? 'ring-2 ring-textPrimary'
+        : ''}"
       style:background-color={TAB_COLOR_INK[tile]}
       onclick={() => pick({ kind: "initials" })}
-    >{initials}</button>
+    >
+      {initials}
+    </button>
     {#if subject.target.blocked}
       <!-- No images to offer: the repository may not be read. -->
     {:else if failed}
@@ -118,7 +125,9 @@
           data-logo-choice={candidate.path}
           aria-label={selected ? `${candidate.path}, selected` : candidate.path}
           title={candidate.path}
-          class="grid size-6 place-items-center overflow-hidden rounded-md border border-border bg-surface p-0.5 {selected ? 'ring-2 ring-textPrimary' : ''}"
+          class="grid size-6 place-items-center overflow-hidden rounded-md border border-border bg-surface p-0.5 {selected
+            ? 'ring-2 ring-textPrimary'
+            : ''}"
           onclick={() => pick({ kind: "file", path: candidate.path })}
         >
           <img src={candidate.url} alt="" class="h-full w-full object-contain" draggable="false" />
@@ -127,14 +136,20 @@
     {/if}
     {#if onbrowse && !subject.target.blocked}
       {@const browsedFile =
-        choice.kind === "file" && candidates !== null && !candidates.some((candidate) => candidate.path === choice.path)}
+        choice.kind === "file" &&
+        candidates !== null &&
+        !candidates.some((candidate) => candidate.path === choice.path)}
       <button
         type="button"
         role="menuitem"
         data-logo-choice="browse"
-        aria-label={browsedFile ? "Browse the repository's images, a file from there is selected" : "Browse the repository's images"}
+        aria-label={browsedFile
+          ? "Browse the repository's images, a file from there is selected"
+          : "Browse the repository's images"}
         title="Browse all of the repository's images…"
-        class="grid size-6 place-items-center rounded-md border border-dashed border-border bg-surface text-textMuted hover:text-textPrimary {browsedFile ? 'ring-2 ring-textPrimary' : ''}"
+        class="grid size-6 place-items-center rounded-md border border-dashed border-border bg-surface text-textMuted hover:text-textPrimary {browsedFile
+          ? 'ring-2 ring-textPrimary'
+          : ''}"
         onclick={onbrowse}
       >
         <FolderOpen size={12} aria-hidden="true" />

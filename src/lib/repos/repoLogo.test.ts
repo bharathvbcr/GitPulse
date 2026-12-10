@@ -95,7 +95,10 @@ describe("logoFolderView", () => {
   });
 
   it("caps the entries shown, folders first, and reports the full count", () => {
-    const many = [...Array.from({ length: 5 }, (_, i) => `f${i}/x.png`), ...Array.from({ length: 5 }, (_, i) => `${i}.png`)];
+    const many = [
+      ...Array.from({ length: 5 }, (_, i) => `f${i}/x.png`),
+      ...Array.from({ length: 5 }, (_, i) => `${i}.png`),
+    ];
     const view = logoFolderView(many, "", "", 7);
     expect(view.folders).toHaveLength(5);
     expect(view.files).toHaveLength(2);
@@ -165,7 +168,10 @@ describe("rankLogoCandidates", () => {
   });
 
   it("ranks a plain logo above its theme variants", () => {
-    expect(rankLogoCandidates(["assets/logo-dark.svg", "assets/logo.svg"], 2)).toEqual(["assets/logo.svg", "assets/logo-dark.svg"]);
+    expect(rankLogoCandidates(["assets/logo-dark.svg", "assets/logo.svg"], 2)).toEqual([
+      "assets/logo.svg",
+      "assets/logo-dark.svg",
+    ]);
   });
 
   it("finds an Android launcher icon and an Xcode AppIcon set", () => {
@@ -235,9 +241,18 @@ describe("logoDataUrl", () => {
   });
 
   it("knows the other image signatures", () => {
-    expect(logoDataUrl("a.gif", { base64: b64([...Array.from("GIF89a", (c) => c.charCodeAt(0)), 0, 0, 0, 0, 0, 0]) })).toMatch(/^data:image\/gif/);
-    expect(logoDataUrl("a.ico", { base64: b64([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 0, 0]) })).toMatch(/^data:image\/x-icon/);
-    const webp = [..."RIFF"].map((c) => c.charCodeAt(0)).concat([0, 0, 0, 0], [..."WEBP"].map((c) => c.charCodeAt(0)));
+    expect(
+      logoDataUrl("a.gif", { base64: b64([...Array.from("GIF89a", (c) => c.charCodeAt(0)), 0, 0, 0, 0, 0, 0]) }),
+    ).toMatch(/^data:image\/gif/);
+    expect(logoDataUrl("a.ico", { base64: b64([0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 0, 0]) })).toMatch(
+      /^data:image\/x-icon/,
+    );
+    const webp = [..."RIFF"]
+      .map((c) => c.charCodeAt(0))
+      .concat(
+        [0, 0, 0, 0],
+        [..."WEBP"].map((c) => c.charCodeAt(0)),
+      );
     expect(logoDataUrl("a.webp", { base64: b64(webp) })).toMatch(/^data:image\/webp/);
   });
 });

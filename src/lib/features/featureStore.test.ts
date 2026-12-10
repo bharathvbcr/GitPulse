@@ -107,7 +107,9 @@ describe("featureStore", () => {
       .fn()
       .mockResolvedValueOnce(answer({ disabled: [] }))
       .mockImplementationOnce(() => new Promise<FeaturesView>((resolve) => (finishFirst = resolve)))
-      .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) => answer({ disabled: args.disabled }));
+      .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) =>
+        answer({ disabled: args.disabled }),
+      );
     const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
     await store.load();
     const first = store.setFeature("view:mavi", false);

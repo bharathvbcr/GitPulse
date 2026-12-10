@@ -24,18 +24,8 @@ import { filterStore } from "./filterStore";
 import { graphStore, type InvokeFn } from "./graphStore";
 import { sessionsByRepo, terminalSessions } from "../terminal/sessionRegistry";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
-import {
-  displayName,
-  isCaseInsensitiveFs,
-  sameRepo,
-  type PathIdentityOptions,
-} from "../repos/paths";
-import {
-  browserStorage,
-  savePersistedWorkspace,
-  workspaceToPersisted,
-  type ViewTab,
-} from "../repos/persist";
+import { displayName, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import { browserStorage, savePersistedWorkspace, workspaceToPersisted, type ViewTab } from "../repos/persist";
 import { emptyWorkspace, MAX_OPEN_TABS, type WorkspaceTabs } from "../repos/tabModel";
 import * as workspaceSync from "../codeintel/workspaceSync";
 import { autoInit } from "../codeintel/autoInit";
@@ -44,12 +34,7 @@ import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
-import {
-  parseGitPreflight,
-  type GitIdentity,
-  type GitPreflight,
-  type IdentityScope,
-} from "../repos/gitPreflight";
+import { parseGitPreflight, type GitIdentity, type GitPreflight, type IdentityScope } from "../repos/gitPreflight";
 import {
   AUTO_FETCH_TICK_MS,
   createAutoFetchScheduler,
@@ -75,25 +60,10 @@ import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
 import { parseRemoteList, type RemoteChange, type RemoteInfo } from "../repos/remotes";
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
-import {
-  runAcrossRepos,
-  type BulkRunReport,
-  type RepoTarget,
-  type RunOptions,
-} from "../repos/workspaceOps";
+import { runAcrossRepos, type BulkRunReport, type RepoTarget, type RunOptions } from "../repos/workspaceOps";
 import { mapItems, DEFAULT_FAN_OUT } from "../async/pool";
-import {
-  summarizeWorkspace,
-  bulkSkipReason,
-  type RepoWipInput,
-  type WorkspaceWip,
-} from "../repos/wipSummary";
-import {
-  collectRepoFacts,
-  pathsTrustedForBackground,
-  toWipInput,
-  type RepoFacts,
-} from "../repos/facts";
+import { summarizeWorkspace, bulkSkipReason, type RepoWipInput, type WorkspaceWip } from "../repos/wipSummary";
+import { collectRepoFacts, pathsTrustedForBackground, toWipInput, type RepoFacts } from "../repos/facts";
 import { watchStatesEqual, type WatchState } from "../repos/watchState";
 import { createSessionBook } from "../repos/sessionBook";
 import { createCommitDraftStore } from "./commitDraftStore";
@@ -113,10 +83,7 @@ import {
   type HydrationFacet,
   type MetadataFacetPayload,
 } from "../repos/hydration";
-import {
-  createStatusPoller,
-  STATUS_UNAVAILABLE_AFTER_FAILURES,
-} from "../repos/statusPoller";
+import { createStatusPoller, STATUS_UNAVAILABLE_AFTER_FAILURES } from "../repos/statusPoller";
 import { createWatchCoordinator } from "../repos/watchCoordinator";
 import { createTabActions } from "../repos/tabActions";
 import { createViewNavigation } from "../repos/viewNavigation";
@@ -167,12 +134,7 @@ export type { WatchState };
 export type { BulkRunReport, WorkspaceWip };
 export type { RepoFacts };
 export type { InvokeFn };
-export type {
-  FileStatusFacetPayload,
-  BranchGraphFacetPayload,
-  MetadataFacetPayload,
-  HydrationFacet,
-};
+export type { FileStatusFacetPayload, BranchGraphFacetPayload, MetadataFacetPayload, HydrationFacet };
 export {
   facetForChange,
   mergeFacets,
@@ -293,9 +255,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     commitDrafts.setActiveTab(activeId);
     set(project(internal, options, projection));
     persist();
-    const active = internal.workspace.activeId
-      ? internal.sessions[internal.workspace.activeId]
-      : undefined;
+    const active = internal.workspace.activeId ? internal.sessions[internal.workspace.activeId] : undefined;
     const trusted = pathsTrustedForBackground(
       internal.workspace.tabs.map((tab) => ({
         path: tab.path,
@@ -402,9 +362,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         return false;
       }
       if (key === "operation") {
-        if (
-          operationStatesEqual(session.operation, incoming as unknown as OperationState)
-        ) {
+        if (operationStatesEqual(session.operation, incoming as unknown as OperationState)) {
           continue;
         }
         return false;
@@ -476,10 +434,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     if (syncingFilter) return;
     const session = activeSession();
     if (!session) return;
-    if (
-      session.searchQuery === value.searchQuery &&
-      session.selectedBranch === value.selectedBranch
-    ) {
+    if (session.searchQuery === value.searchQuery && session.selectedBranch === value.selectedBranch) {
       return;
     }
     putSession({
@@ -493,10 +448,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   function setError(error: string | null): void {
     if (error) mirrorUserFacingError("repo", error);
     const session = activeSession();
-    if (
-      internal.workspaceError === error &&
-      (session === undefined || session.error === error)
-    ) {
+    if (internal.workspaceError === error && (session === undefined || session.error === error)) {
       return;
     }
     if (session) {
@@ -534,11 +486,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     });
     await hydration.hydrate(session.id, session.path, generation, facet);
     const latest = internal.sessions[session.id];
-    if (
-      latest &&
-      internal.workspace.activeId === session.id &&
-      (facet === "all" || facet === "branches")
-    ) {
+    if (latest && internal.workspace.activeId === session.id && (facet === "all" || facet === "branches")) {
       void graph.loadGraph(latest.path, latest.searchQuery, latest.selectedBranch);
     }
   }
@@ -699,10 +647,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
    * repository that was refused, not whichever tab is active by then. No
    * member takes the override from a caller, so no other path can send it.
    */
-  function offerPushPastSecretScan(
-    outcome: MutationOutcome,
-    again: () => Promise<MutationOutcome>,
-  ): MutationOutcome {
+  function offerPushPastSecretScan(outcome: MutationOutcome, again: () => Promise<MutationOutcome>): MutationOutcome {
     if (outcome.ok || !secretScanRefused(outcome.cause)) return outcome;
     // Sticky (duration 0): an action toast otherwise expires, and this one is
     // the only place the refusal's findings are shown.
@@ -739,9 +684,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
-      kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
-    );
+    const files = session.statuses.filter((file) => (kind === "unstage" ? file.is_staged : hasUnstagedChanges(file)));
     if (files.length === 0) return { ok: true };
     if (kind === "stage" && files.some((file) => file.is_conflicted)) {
       return {
@@ -799,8 +742,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     retainedSessionRecords: (): number => sessionBook.size(),
     ...tabActions,
     refresh,
-    hydrateFacet: async (repoPath?: string, facet: HydrationFacet = "all") =>
-      refresh(repoPath, facet),
+    hydrateFacet: async (repoPath?: string, facet: HydrationFacet = "all") => refresh(repoPath, facet),
     loadFileStatusFacet: hydration.loadFileStatusFacet,
     loadBranchGraphFacet: hydration.loadBranchGraphFacet,
     loadMetadataFacet: hydration.loadMetadataFacet,
@@ -812,18 +754,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     ...viewNav,
     stageFile: async (filePath: string) =>
-      runMutating(
-        "stage",
-        filePath,
-        (path) => invokeFn("cmd_stage_file", { repoPath: path, filePath }),
-        WORKTREE_ONLY,
-      ),
+      runMutating("stage", filePath, (path) => invokeFn("cmd_stage_file", { repoPath: path, filePath }), WORKTREE_ONLY),
     unstageFile: async (filePath: string) => {
       const session = activeSession();
       if (!session) return { ok: false, error: "No active repository" };
-      const file = session.statuses.find(
-        (entry) => entry.path === filePath && entry.is_staged,
-      );
+      const file = session.statuses.find((entry) => entry.path === filePath && entry.is_staged);
       const filePaths = file ? indexSelectionPaths([file], "unstage") : [filePath];
       return runMutating(
         "unstage",
@@ -855,12 +790,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
-      runMutating(
-        "discard",
-        filePath,
-        (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
-        { target, ...WORKTREE_ONLY },
-      ),
+      runMutating("discard", filePath, (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }), {
+        target,
+        ...WORKTREE_ONLY,
+      }),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
     commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
@@ -872,29 +805,17 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
       ),
     checkoutBranch: async (branchName: string) =>
-      runMutating("checkout", branchName, (path) =>
-        invokeFn("cmd_checkout_branch", { repoPath: path, branchName }),
-      ),
+      runMutating("checkout", branchName, (path) => invokeFn("cmd_checkout_branch", { repoPath: path, branchName })),
     checkoutDetached: async (revision: string) =>
-      runMutating("checkout", revision, (path) =>
-        invokeFn("cmd_checkout_detached", { repoPath: path, revision }),
-      ),
-    createBranch: async (
-      branchName: string,
-      startPoint?: string,
-      target?: MutationTarget | null,
-    ) =>
+      runMutating("checkout", revision, (path) => invokeFn("cmd_checkout_detached", { repoPath: path, revision })),
+    createBranch: async (branchName: string, startPoint?: string, target?: MutationTarget | null) =>
       runMutating(
         "branch",
         branchName,
         (path) => invokeFn("cmd_create_branch", { repoPath: path, branchName, startPoint }),
         { target, facet: "branches" },
       ),
-    renameBranch: async (
-      oldName: string,
-      newName: string,
-      target?: MutationTarget | null,
-    ) =>
+    renameBranch: async (oldName: string, newName: string, target?: MutationTarget | null) =>
       runMutating(
         "branch-rename",
         `${oldName} → ${newName}`,
@@ -935,17 +856,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating("revert", commits.join(", "), (path) =>
         invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
       ),
-    resetTo: async (
-      mode: ResetMode,
-      target: string,
-      repository?: MutationTarget | null,
-    ) =>
-      runMutating(
-        `reset-${mode}`,
-        target,
-        (path) => invokeFn("cmd_reset", { repoPath: path, mode, target }),
-        { target: repository },
-      ),
+    resetTo: async (mode: ResetMode, target: string, repository?: MutationTarget | null) =>
+      runMutating(`reset-${mode}`, target, (path) => invokeFn("cmd_reset", { repoPath: path, mode, target }), {
+        target: repository,
+      }),
     listRemotes: async (): Promise<{ remotes: RemoteInfo[]; truncated: boolean }> => {
       const session = activeSession();
       if (!session) return { remotes: [], truncated: false };
@@ -976,17 +890,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       return { submodules: parsed.submodules, truncated: parsed.truncated };
     },
     submoduleChange: async (change: SubmoduleChange) =>
-      runMutating(
-        `submodule-${change.kind}`,
-        ("path" in change && change.path) || "all submodules",
-        (path) => invokeFn("cmd_submodule_change", { repoPath: path, change }),
+      runMutating(`submodule-${change.kind}`, ("path" in change && change.path) || "all submodules", (path) =>
+        invokeFn("cmd_submodule_change", { repoPath: path, change }),
       ),
-    createTag: async (
-      tagName: string,
-      commitId?: string,
-      message?: string,
-      target?: MutationTarget | null,
-    ) =>
+    createTag: async (tagName: string, commitId?: string, message?: string, target?: MutationTarget | null) =>
       runMutating(
         "tag",
         tagName,
@@ -1000,32 +907,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         { target },
       ),
     deleteTag: async (tagName: string, target?: MutationTarget | null) =>
-      runMutating(
-        "tag-delete",
-        tagName,
-        (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
-        { target },
-      ),
+      runMutating("tag-delete", tagName, (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }), { target }),
     createFile: async (filePath: string, target?: MutationTarget | null) =>
-      runMutating(
-        "create",
-        filePath,
-        (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }),
-        {
-          target,
-          expected: (err) => {
-            const refusal = readFileWriteError(err);
-            return refusal?.code === "already_exists" && refusal.path === filePath;
-          },
+      runMutating("create", filePath, (path) => invokeFn("cmd_create_file", { repoPath: path, filePath }), {
+        target,
+        expected: (err) => {
+          const refusal = readFileWriteError(err);
+          return refusal?.code === "already_exists" && refusal.path === filePath;
         },
-      ),
+      }),
     movePath: async (from: string, to: string, target?: MutationTarget | null) =>
-      runMutating(
-        "move",
-        `${from} → ${to}`,
-        (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
-        { target },
-      ),
+      runMutating("move", `${from} → ${to}`, (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }), {
+        target,
+      }),
     deletePath: async (filePath: string, target?: MutationTarget | null) =>
       runMutating<DeleteOutcome>(
         "delete",
@@ -1040,15 +934,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_prune_worktree", { repoPath: path }),
         { target },
       ),
-    worktreeCowSync: async (
-      worktreePath: string,
-      target?: MutationTarget | null,
-    ) =>
+    worktreeCowSync: async (worktreePath: string, target?: MutationTarget | null) =>
       runMutating(
         "worktree-cow-sync",
         worktreePath,
-        (path) =>
-          invokeFn("cmd_worktree_cow_sync", { repoPath: path, targetPath: worktreePath }),
+        (path) => invokeFn("cmd_worktree_cow_sync", { repoPath: path, targetPath: worktreePath }),
         { target },
       ),
     addWorktree: async (
@@ -1080,9 +970,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             cowCaches: request.cowCaches,
             runHooks: request.runHooks,
             ...(request.seedDevmap !== undefined ? { seedDevmap: request.seedDevmap } : {}),
-            ...(request.zeroCopyDevmap !== undefined
-              ? { zeroCopyDevmap: request.zeroCopyDevmap }
-              : {}),
+            ...(request.zeroCopyDevmap !== undefined ? { zeroCopyDevmap: request.zeroCopyDevmap } : {}),
             ...(request.sparsePaths !== undefined ? { sparsePaths: request.sparsePaths } : {}),
             ...(request.forkFrom !== undefined ? { forkFrom: request.forkFrom } : {}),
           }),
@@ -1100,23 +988,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_remove_worktree", { repoPath: path, targetPath, force }),
         { target, expected: handled ? () => true : undefined },
       ),
-    lockWorktree: async (
-      targetPath: string,
-      target?: MutationTarget | null,
-      handled: boolean = false,
-    ) =>
+    lockWorktree: async (targetPath: string, target?: MutationTarget | null, handled: boolean = false) =>
       runMutating(
         "worktree-lock",
         targetPath,
-        (path) =>
-          invokeFn("cmd_lock_worktree", { repoPath: path, targetPath, reason: null }),
+        (path) => invokeFn("cmd_lock_worktree", { repoPath: path, targetPath, reason: null }),
         { target, expected: handled ? () => true : undefined },
       ),
-    unlockWorktree: async (
-      targetPath: string,
-      target?: MutationTarget | null,
-      handled: boolean = false,
-    ) =>
+    unlockWorktree: async (targetPath: string, target?: MutationTarget | null, handled: boolean = false) =>
       runMutating(
         "worktree-unlock",
         targetPath,
@@ -1212,9 +1091,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               kind,
               target.label,
               (path) =>
-                kind === "fetch"
-                  ? invokeFn("cmd_fetch", { repoPath: path })
-                  : invokeFn("cmd_pull", { repoPath: path }),
+                kind === "fetch" ? invokeFn("cmd_fetch", { repoPath: path }) : invokeFn("cmd_pull", { repoPath: path }),
               { target: mutationTarget, skipRefresh: true },
             );
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
@@ -1244,18 +1121,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
     fetch: async (remote?: string, target?: MutationTarget | null) =>
-      runMutating(
-        "fetch",
-        remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
-        { target },
-      ),
-    pull: async (
-      remote?: string,
-      branch?: string,
-      rebase?: boolean,
-      target?: MutationTarget | null,
-    ) =>
+      runMutating("fetch", remote ?? "origin", (path) => invokeFn("cmd_fetch", { repoPath: path, remote }), { target }),
+    pull: async (remote?: string, branch?: string, rebase?: boolean, target?: MutationTarget | null) =>
       runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
@@ -1298,10 +1165,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       try {
         saveAutoFetchPrefs(autoFetchPrefs);
       } catch (error) {
-        diagnostics.warn(
-          "autoFetch",
-          `couldn't save auto-fetch settings: ${formatErrorRaw(error)}`,
-        );
+        diagnostics.warn("autoFetch", `couldn't save auto-fetch settings: ${formatErrorRaw(error)}`);
       }
     },
     startAutoFetch: (): (() => void) => {
@@ -1322,10 +1186,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         },
         fetch: (path) => autoFetchRepo(path),
         onError: (path, error) =>
-          diagnostics.warn(
-            "autoFetch",
-            `auto-fetch of ${path} failed: ${formatErrorRaw(error)}`,
-          ),
+          diagnostics.warn("autoFetch", `auto-fetch of ${path} failed: ${formatErrorRaw(error)}`),
       });
       return createAdaptiveTimer(() => void scheduler.tick(), AUTO_FETCH_TICK_MS);
     },
@@ -1360,8 +1221,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       labels: string[] = [],
       target?: { repoPath: string },
     ): Promise<MutationOutcome<string>> => {
-      const create = (path: string) =>
-        invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels });
+      const create = (path: string) => invokeFn("cmd_github_create_issue", { repoPath: path, title, body, labels });
       const label = title.slice(0, 80);
       if (!target) return runMutating<string>("issue-report", label, create);
       const path = target.repoPath.trim();
@@ -1394,21 +1254,15 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ...(allowSecrets ? { allowSecrets } : {}),
         }),
       ),
-    stashSave: async (
-      message?: string,
-      stashOptions?: StashSaveOptions,
-      target?: MutationTarget | null,
-    ) =>
+    stashSave: async (message?: string, stashOptions?: StashSaveOptions, target?: MutationTarget | null) =>
       runMutating(
         "stash",
         message ?? "",
-        (path) =>
-          invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
+        (path) => invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
         { target },
       ),
     stashPop: async (target?: MutationTarget | null) => {
-      const session =
-        target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
+      const session = target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
       if (!session) {
         return target === undefined
           ? { ok: false as const, error: "No repository is open." }
@@ -1422,8 +1276,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (session.stashFailed) {
         return {
           ok: false as const,
-          error:
-            "The stash list couldn't be read, so popping it would target the wrong entry.",
+          error: "The stash list couldn't be read, so popping it would target the wrong entry.",
         };
       }
       const top = session.stashEntries[0];

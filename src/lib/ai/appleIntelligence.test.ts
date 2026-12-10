@@ -52,12 +52,22 @@ describe("appleBadge", () => {
     // A reader can act on two of these and not on the third. One shared word
     // would send someone to System Settings to fix their build.
     expect(appleBadge(available)).toBe("On this Mac");
-    expect(appleBadge({ compiled: false, state: "unsupported_os", reason: "not_compiled", detail: "x" })).toBe("Not in this build");
-    expect(appleBadge({ compiled: true, state: "unavailable", reason: "apple_intelligence_not_enabled", detail: "x" })).toBe("Turned off");
-    expect(appleBadge({ compiled: true, state: "unavailable", reason: "model_not_ready", detail: "x" })).toBe("Preparing");
-    expect(appleBadge({ compiled: true, state: "unavailable", reason: "device_not_eligible", detail: "x" })).toBe("Unsupported Mac");
+    expect(appleBadge({ compiled: false, state: "unsupported_os", reason: "not_compiled", detail: "x" })).toBe(
+      "Not in this build",
+    );
+    expect(
+      appleBadge({ compiled: true, state: "unavailable", reason: "apple_intelligence_not_enabled", detail: "x" }),
+    ).toBe("Turned off");
+    expect(appleBadge({ compiled: true, state: "unavailable", reason: "model_not_ready", detail: "x" })).toBe(
+      "Preparing",
+    );
+    expect(appleBadge({ compiled: true, state: "unavailable", reason: "device_not_eligible", detail: "x" })).toBe(
+      "Unsupported Mac",
+    );
     // A reason this version has never heard of still gets an honest word.
-    expect(appleBadge({ compiled: true, state: "unavailable", reason: "invented_later", detail: "x" })).toBe("Unavailable");
+    expect(appleBadge({ compiled: true, state: "unavailable", reason: "invented_later", detail: "x" })).toBe(
+      "Unavailable",
+    );
     expect(appleBadge(null)).toBe("");
   });
 
@@ -70,8 +80,9 @@ describe("appleBadge", () => {
 
 describe("appleContext", () => {
   it("carries only facts the task already holds", () => {
-    expect(appleContext({ kind: "bug", repositories: ["GitPulse", "Manvi"], labels: ["ci", "flake"] }))
-      .toBe("Repository: GitPulse, Manvi. Task type: bug. Labels: ci, flake");
+    expect(appleContext({ kind: "bug", repositories: ["GitPulse", "Manvi"], labels: ["ci", "flake"] })).toBe(
+      "Repository: GitPulse, Manvi. Task type: bug. Labels: ci, flake",
+    );
     expect(appleContext({})).toBe("");
     expect(appleContext({ repositories: ["", "  "], labels: [" "] })).toBe("");
   });
@@ -96,8 +107,9 @@ describe("appleContext", () => {
     expect(context).toContain(`(and ${40 - MAX_CONTEXT_REPOSITORIES} more not listed)`);
     expect(context).toContain(`(and ${40 - MAX_CONTEXT_LABELS} more not listed)`);
     // A list that fits is stated plainly; a marker there would be a lie.
-    expect(appleContext({ repositories: ["GitPulse", "Manvi"], labels: ["ci"] }))
-      .toBe("Repository: GitPulse, Manvi. Labels: ci");
+    expect(appleContext({ repositories: ["GitPulse", "Manvi"], labels: ["ci"] })).toBe(
+      "Repository: GitPulse, Manvi. Labels: ci",
+    );
     // The cap counts what survives filtering, not what was passed in.
     const padded = [...Array.from({ length: MAX_CONTEXT_REPOSITORIES }, (_, i) => `r${i}`), "  ", ""];
     expect(appleContext({ repositories: padded })).not.toContain("not listed");

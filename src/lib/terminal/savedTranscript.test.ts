@@ -48,7 +48,10 @@ describe("parseSavedTranscript", () => {
 
   it("keeps the states the host can answer apart", () => {
     expect(parseSavedTranscript({ state: "missing" })).toEqual({ kind: "missing" });
-    expect(parseSavedTranscript({ state: "unreadable", reason: "denied" })).toEqual({ kind: "unreadable", reason: "denied" });
+    expect(parseSavedTranscript({ state: "unreadable", reason: "denied" })).toEqual({
+      kind: "unreadable",
+      reason: "denied",
+    });
     expect(parseSavedTranscript({ state: "reused", reason: "a later session reused this terminal id" })).toEqual({
       kind: "reused",
       reason: "a later session reused this terminal id",
@@ -211,7 +214,14 @@ describe("transcriptNotices", () => {
   });
 
   it("says both when the start was rotated away and the read was clipped", () => {
-    const notices = transcriptNotices({ ...base, bytes: 1000, retained: 5000, truncated: true, rotated: true, clipped: true });
+    const notices = transcriptNotices({
+      ...base,
+      bytes: 1000,
+      retained: 5000,
+      truncated: true,
+      rotated: true,
+      clipped: true,
+    });
     expect(notices).toHaveLength(2);
     expect(notices.join("\n")).toContain("rotated away");
     expect(notices.join("\n")).toContain("last 1,000 of 5,000");
@@ -220,7 +230,14 @@ describe("transcriptNotices", () => {
   it("does not compare a masked byte count with an on-disk one", () => {
     // `bytes` is counted after masking, `retained` before: their difference
     // says nothing about how much was left out.
-    const [notice] = transcriptNotices({ ...base, bytes: 4990, retained: 5000, truncated: true, clipped: true, redacted: true });
+    const [notice] = transcriptNotices({
+      ...base,
+      bytes: 4990,
+      retained: 5000,
+      truncated: true,
+      clipped: true,
+      redacted: true,
+    });
     expect(notice).not.toContain("5,000");
   });
 });

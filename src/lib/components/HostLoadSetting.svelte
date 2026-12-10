@@ -124,22 +124,24 @@
       {/each}
     </select>
     <p class="text-textMuted text-micro leading-snug" data-testid="host-load-profile-note">
-      Sizes how much Waylode keeps ready in memory. Every terminal you can see always keeps its GPU drawing
-      (up to 8, about 49 MB each), whatever you pick here. Only terminals that are out of sight are limited:
-      the number allowed to keep theirs is
+      Sizes how much Waylode keeps ready in memory. Every terminal you can see always keeps its GPU drawing (up to 8,
+      about 49 MB each), whatever you pick here. Only terminals that are out of sight are limited: the number allowed to
+      keep theirs is
       {#if $resourceProfile}{$resourceProfile.budgets.gpu_contexts}{:else}this setting's limit{/if}
-      minus the terminals on screen, never below zero, and each is let go after a while. While you
-      switch terminals quickly (about six new ones in a minute), hidden terminals keep theirs for the full
-      hold time (15 seconds, 1 minute or 5 minutes, by size), up to 8 in all, and the limit applies again once you slow down. It also sets how many repositories
-      keep their commit graph.
-      It never changes your session limits or scrollback. Automatic picks from this computer's memory.
+      minus the terminals on screen, never below zero, and each is let go after a while. While you switch terminals quickly
+      (about six new ones in a minute), hidden terminals keep theirs for the full hold time (15 seconds, 1 minute or 5 minutes,
+      by size), up to 8 in all, and the limit applies again once you slow down. It also sets how many repositories keep their
+      commit graph. It never changes your session limits or scrollback. Automatic picks from this computer's memory.
       {#if $resourceProfile}{profileNote($resourceProfile)}{/if}
     </p>
   </div>
   <div class="space-y-1 pt-1" data-testid="host-load-hook-mode">
     <p class="text-text">Command gate: heavy commands in agent sessions</p>
     <p class="text-textMuted text-micro leading-snug">
-      Refuse (the default): when the machine is overloaded, Waylode's hook refuses a build or test command (cargo, go, npm test, vitest) in any Claude session with a reason telling the agent to wait, even a session Waylode did not launch. Advise: the same message, but the command runs. Off: the hook says nothing about load. A command it couldn't check (Waylode not running, or too old) is never refused; the agent is told it was not checked.
+      Refuse (the default): when the machine is overloaded, Waylode's hook refuses a build or test command (cargo, go,
+      npm test, vitest) in any Claude session with a reason telling the agent to wait, even a session Waylode did not
+      launch. Advise: the same message, but the command runs. Off: the hook says nothing about load. A command it
+      couldn't check (Waylode not running, or too old) is never refused; the agent is told it was not checked.
     </p>
     <SettingSegment
       ariaLabel="What the command gate does with a heavy command under load"
@@ -155,10 +157,10 @@
   <div class="space-y-1 pt-1" data-testid="host-load-supervisor">
     <p class="text-text">When memory runs out</p>
     <p class="text-textMuted text-micro leading-snug">
-      Act (the default): pause the heaviest build or test under an agent Waylode launched, never the agent
-      itself, until the pressure eases or 10 minutes pass; first, agent processes are slowed to background
-      priority. A build under an agent Waylode did not start is only offered for pausing, and you decide.
-      Advise: only tell me what it would pause. Off: do nothing.
+      Act (the default): pause the heaviest build or test under an agent Waylode launched, never the agent itself, until
+      the pressure eases or 10 minutes pass; first, agent processes are slowed to background priority. A build under an
+      agent Waylode did not start is only offered for pausing, and you decide. Advise: only tell me what it would pause.
+      Off: do nothing.
     </p>
     <SettingSegment
       ariaLabel="What Waylode does when memory runs out"
@@ -179,10 +181,10 @@
   <div class="space-y-1 pt-1" data-testid="host-load-lease-settings">
     <p class="text-text">Build slots: heavy cargo and go builds</p>
     <p class="text-textMuted text-micro leading-snug">
-      Queue (the default): a cargo or go build started from an agent session takes one of this many slots and
-      waits when they are all held, so a handful of sessions cannot compile at once. Under elevated load it
-      halves the count, and under severe load it starts nothing new. A build that cannot be leased still runs and
-      says so. Off: builds run at once.
+      Queue (the default): a cargo or go build started from an agent session takes one of this many slots and waits when
+      they are all held, so a handful of sessions cannot compile at once. Under elevated load it halves the count, and
+      under severe load it starts nothing new. A build that cannot be leased still runs and says so. Off: builds run at
+      once.
     </p>
     <SettingSegment
       ariaLabel="Whether heavy builds queue for a slot"
@@ -210,7 +212,8 @@
   />
   <div class="flex items-center gap-2 pt-1">
     <p class="text-textMuted text-micro leading-snug flex-1">
-      Each input below can slow Waylode's background work, also refuse agent launches, or be ignored. The starting values come from one crash and are a protective guess, not a measured optimum.
+      Each input below can slow Waylode's background work, also refuse agent launches, or be ignored. The starting
+      values come from one crash and are a protective guess, not a measured optimum.
     </p>
     <button
       type="button"
@@ -224,6 +227,8 @@
   </div>
   {#if error}
     <p class="text-warn">{error}</p>
-    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>Try again</button>
+    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>
+      Try again
+    </button>
   {/if}
 </div>

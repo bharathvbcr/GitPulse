@@ -80,7 +80,6 @@ describe("GraphRenderer and Palette", () => {
     expect(custom.getConfig().laneWidth).toBe(28);
   });
 
-
   it("calculates getRowY correctly for scrolled viewports", () => {
     const renderer = new GraphRenderer({ rowHeight: 36 });
     // Row 0 at scrollTop = 0 -> center is 18
@@ -277,9 +276,7 @@ describe("GraphRenderer and Palette", () => {
     const branchX = renderer.laneXForRow(rows[1], 8);
     const mainX = renderer.laneXForRow(rows[1], 0);
     expect(branchX).not.toBe(mainX);
-    expect(renderer.getCommitAtPoint(branchX, renderer.getRowY(1, 0), rows, 0, 2, 0)?.id).toBe(
-      "feature",
-    );
+    expect(renderer.getCommitAtPoint(branchX, renderer.getRowY(1, 0), rows, 0, 2, 0)?.id).toBe("feature");
     expect(renderer.getCommitAtPoint(mainX, renderer.getRowY(1, 0), rows, 0, 2, 0)?.id).toBe("main");
   });
 
@@ -299,9 +296,7 @@ describe("GraphRenderer and Palette", () => {
         color_index: 0,
         active_lanes: [0],
         active_lane_colors: [0],
-        connections: [
-          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
         is_merge: false,
         is_root: false,
       },
@@ -367,9 +362,7 @@ describe("GraphRenderer and Palette", () => {
         color_index: 0,
         active_lanes: [0, 1],
         active_lane_colors: [0, 1],
-        connections: [
-          { from_lane: 0, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 0 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 0 }],
         is_merge: false,
         is_root: false,
       },
@@ -384,9 +377,7 @@ describe("GraphRenderer and Palette", () => {
         color_index: 1,
         active_lanes: [0, 1],
         active_lane_colors: [0, 1],
-        connections: [
-          { from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1 },
-        ],
+        connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1 }],
         is_merge: false,
         is_root: false,
       },
@@ -463,9 +454,7 @@ describe("GraphRenderer and Palette", () => {
         // Lane 1 is passing through from an in-flight branch
         active_lanes: [0, 1],
         active_lane_colors: [0, 1],
-        connections: [
-          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
         is_merge: false,
         is_root: false,
       },
@@ -523,23 +512,31 @@ describe("GraphRenderer and Palette", () => {
       alphas.push(ctx.globalAlpha);
     });
 
-    renderer.render(ctx, [
-      {
-        id: "c1",
-        parent_ids: [],
-        summary: "Commit 1",
-        author_name: "Dev",
-        author_email: "dev@example.com",
-        timestamp: 1000,
-        lane: 0,
-        color_index: 0,
-        active_lanes: [0],
-        active_lane_colors: [0],
-        connections: [],
-        is_merge: false,
-        is_root: false,
-      },
-    ], 0, 1, 0, undefined, { hoveredCommitId: "c1", hoverStrength: 0.4 });
+    renderer.render(
+      ctx,
+      [
+        {
+          id: "c1",
+          parent_ids: [],
+          summary: "Commit 1",
+          author_name: "Dev",
+          author_email: "dev@example.com",
+          timestamp: 1000,
+          lane: 0,
+          color_index: 0,
+          active_lanes: [0],
+          active_lane_colors: [0],
+          connections: [],
+          is_merge: false,
+          is_root: false,
+        },
+      ],
+      0,
+      1,
+      0,
+      undefined,
+      { hoveredCommitId: "c1", hoverStrength: 0.4 },
+    );
 
     expect(alphas).toContain(0.4);
     expect(ctx.globalAlpha).toBe(1);
@@ -587,9 +584,7 @@ describe("GraphRenderer and Palette", () => {
         color_index: 0,
         active_lanes: [0],
         active_lane_colors: [0],
-        connections: [
-          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
         is_merge: false,
         is_root: false,
       },
@@ -617,7 +612,8 @@ describe("GraphRenderer and Palette", () => {
     expect(overlay.bezierCurveTo).not.toHaveBeenCalled(); // no connectors either
   });
 
-  it("reuses module scratch state without leaking between consecutive renders", () => {    const renderer = new GraphRenderer();
+  it("reuses module scratch state without leaking between consecutive renders", () => {
+    const renderer = new GraphRenderer();
     const rows: VisualCommitRow[] = [
       {
         id: "a",
@@ -630,9 +626,7 @@ describe("GraphRenderer and Palette", () => {
         color_index: 0,
         active_lanes: [0, 1, 2],
         active_lane_colors: [0, 1, 2],
-        connections: [
-          { from_lane: 0, to_lane: 1, to_row_offset: 1, is_merge: false, color_index: 1 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 1, to_row_offset: 1, is_merge: false, color_index: 1 }],
         is_merge: false,
         is_root: false,
       },
@@ -661,19 +655,20 @@ describe("GraphRenderer and Palette", () => {
 
     // Interleave a second renderer instance: shared scratch must stay clean.
     const first = trace();
-    void new GraphRenderer({ rowHeight: 40 }).render(
-      createRecordingContextForScratch().ctx,
-      rows,
-      0,
-      2,
-      0
-    );
+    void new GraphRenderer({ rowHeight: 40 }).render(createRecordingContextForScratch().ctx, rows, 0, 2, 0);
     expect(trace()).toBe(first);
   });
 });
 
 describe("drawDanglingStubs overlay API", () => {
-  const DANGLING: LaneConnection = { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 3, is_dangling: true };
+  const DANGLING: LaneConnection = {
+    from_lane: 0,
+    to_lane: 0,
+    to_row_offset: 1,
+    is_merge: false,
+    color_index: 3,
+    is_dangling: true,
+  };
   const PLAIN: LaneConnection = { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 };
 
   function danglingRow(id: string, connections: LaneConnection[] = [DANGLING]): VisualCommitRow {
@@ -780,8 +775,12 @@ describe("drawDanglingStubs overlay API", () => {
 });
 
 /** Records every path op so two renders can be compared byte-for-byte. */
-function createRecordingContextForScratch() {  const calls: Array<{ op: string; args: unknown[] }> = [];
-  const record = (op: string) => (...args: unknown[]) => calls.push({ op, args });
+function createRecordingContextForScratch() {
+  const calls: Array<{ op: string; args: unknown[] }> = [];
+  const record =
+    (op: string) =>
+    (...args: unknown[]) =>
+      calls.push({ op, args });
   return {
     calls,
     ctx: {
@@ -938,11 +937,9 @@ describe("long connectors: strip/overlay ownership split", () => {
     ];
     const bezierEndYs: number[] = [];
     const ctx = createMockContext();
-    (ctx.bezierCurveTo as ReturnType<typeof vi.fn>).mockImplementation(
-      (...args: number[]) => {
-        bezierEndYs.push(args[5]);
-      },
-    );
+    (ctx.bezierCurveTo as ReturnType<typeof vi.fn>).mockImplementation((...args: number[]) => {
+      bezierEndYs.push(args[5]);
+    });
     const scroll = 85 * 36;
     renderer.drawLongConnectors(ctx, rows, 85, 95, scroll, 800, {});
     const parentY = renderer.getRowY(90, scroll);

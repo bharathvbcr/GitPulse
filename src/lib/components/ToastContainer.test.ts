@@ -119,7 +119,12 @@ describe("the live region exists before the content lands in it", () => {
     expect(hiddenText).not.toContain("Undo");
 
     const pile = body.slice(body.indexOf('data-testid="toast-pile"'));
-    expect(body.slice(body.lastIndexOf("<div", body.indexOf('data-testid="toast-pile"')), body.indexOf('data-testid="toast-pile"'))).not.toContain("aria-hidden");
+    expect(
+      body.slice(
+        body.lastIndexOf("<div", body.indexOf('data-testid="toast-pile"')),
+        body.indexOf('data-testid="toast-pile"'),
+      ),
+    ).not.toContain("aria-hidden");
     expect(pile).toContain('aria-label="Undo: Created branch topic"');
     // Stacked toasts must not offer identical, context-free Dismiss buttons.
     expect(pile).toContain('aria-label="Dismiss: Created branch topic"');

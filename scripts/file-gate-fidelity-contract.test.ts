@@ -23,10 +23,7 @@ import { readCommandsSource } from "./commands-source";
  * commands, so a newly destructive writer is caught the day it lands.
  */
 const COMMANDS = readCommandsSource();
-const WRITER = readFileSync(
-  new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url),
-  "utf8",
-);
+const WRITER = readFileSync(new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url), "utf8");
 
 describe("conflict file authorization", () => {
   // The operation itself (create / modify / delete / stage-deletion) is derived
@@ -41,7 +38,9 @@ describe("conflict file authorization", () => {
     expect(body).not.toBeNull();
     const call = /guard_file\(\s*&repo_path\s*,\s*(\w+)\s*,\s*([^)]+?)\)/s.exec(body!);
     expect(call, "cmd_save_conflict no longer reaches guard_file").not.toBeNull();
-    expect(call![2].trim(), "a quoted operation here would gate every conflict save as one fixed act").not.toMatch(/^"/);
+    expect(call![2].trim(), "a quoted operation here would gate every conflict save as one fixed act").not.toMatch(
+      /^"/,
+    );
   });
 });
 
@@ -84,9 +83,7 @@ interface FileGateSite {
 function fileGateSites(): FileGateSite[] {
   const source = production(COMMANDS);
   const sites: FileGateSite[] = [];
-  for (const match of source.matchAll(
-    /pub async fn (cmd_\w+)\s*\(/g,
-  )) {
+  for (const match of source.matchAll(/pub async fn (cmd_\w+)\s*\(/g)) {
     const body = fnBody(source, match[1]);
     if (!body) continue;
     for (const call of body.matchAll(/guard_file\(\s*&repo_path\s*,\s*&file_path\s*,\s*([^)]+?)\)/gs)) {
@@ -107,9 +104,7 @@ function writerSubcommands(name: string, seen = new Set<string>()): string[] {
   const body = fnBody(production(WRITER), name);
   if (!body) return [];
   const own = [...body.matchAll(/git_\w+\(\s*&?\w+\s*,\s*&\[\s*"([^"]+)"/g)].map((m) => m[1]);
-  const nested = [...body.matchAll(/(?:Self::|GitWriter::)(\w+)/g)].flatMap((m) =>
-    writerSubcommands(m[1], seen),
-  );
+  const nested = [...body.matchAll(/(?:Self::|GitWriter::)(\w+)/g)].flatMap((m) => writerSubcommands(m[1], seen));
   return [...own, ...nested];
 }
 

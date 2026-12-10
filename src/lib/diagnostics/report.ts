@@ -1,9 +1,4 @@
-import {
-  diagnostics,
-  formatDiagnosticFailure,
-  redactDiagnosticText,
-  type DiagnosticsStore,
-} from "./diagnostics";
+import { diagnostics, formatDiagnosticFailure, redactDiagnosticText, type DiagnosticsStore } from "./diagnostics";
 import type { PersistedLog } from "./types";
 import { formatError, INTERNAL_ERROR_COPY, isProgrammingError, markProgrammingErrorRecorded } from "../ui/formatError";
 
@@ -113,14 +108,6 @@ export function withPersistedLogSection(report: string, log: PersistedLog): stri
   const header = log.path
     ? `Durable backend log (${log.lines.length} line(s) from ${redactDiagnosticText(log.path)})`
     : "Durable backend log — unavailable";
-  const note = log.degraded
-    ? [`  ! incomplete: ${redactDiagnosticText(log.degraded)}`]
-    : [];
-  return [
-    report,
-    "",
-    header,
-    ...note,
-    ...log.lines.map((line) => `  ${redactDiagnosticText(line)}`),
-  ].join("\n");
+  const note = log.degraded ? [`  ! incomplete: ${redactDiagnosticText(log.degraded)}`] : [];
+  return [report, "", header, ...note, ...log.lines.map((line) => `  ${redactDiagnosticText(line)}`)].join("\n");
 }

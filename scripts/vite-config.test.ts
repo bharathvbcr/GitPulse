@@ -2,11 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
-  gitpulseManualChunk,
-  gitpulseTauriFullReload,
-  tauriHotUpdateDecision,
-} from "../vite.config.ts";
+import { gitpulseManualChunk, gitpulseTauriFullReload, tauriHotUpdateDecision } from "../vite.config.ts";
 import vitestConfig from "../vitest.config.ts";
 
 const tsconfig = JSON.parse(
@@ -15,30 +11,18 @@ const tsconfig = JSON.parse(
 
 describe("gitpulseManualChunk", () => {
   it("isolates the large runtimes from the application entry", () => {
-    expect(gitpulseManualChunk("/repo/node_modules/@xterm/xterm/lib/xterm.js")).toBe(
-      "vendor-xterm",
-    );
+    expect(gitpulseManualChunk("/repo/node_modules/@xterm/xterm/lib/xterm.js")).toBe("vendor-xterm");
     // Deliberately unclaimed: a named chunk would hoist EVERY glyph into one
     // startup chunk, including the 120 that only lazily-loaded views import.
     // Rollup places each icon with its importers instead.
-    expect(
-      gitpulseManualChunk("/repo/node_modules/@lucide/svelte/dist/icons/bug.js"),
-    ).toBeUndefined();
-    expect(gitpulseManualChunk("/repo/node_modules/svelte/src/internal/client/index.js")).toBe(
-      "vendor-svelte",
-    );
-    expect(gitpulseManualChunk("/repo/node_modules/@tauri-apps/api/core.js")).toBe(
-      "vendor-tauri",
-    );
+    expect(gitpulseManualChunk("/repo/node_modules/@lucide/svelte/dist/icons/bug.js")).toBeUndefined();
+    expect(gitpulseManualChunk("/repo/node_modules/svelte/src/internal/client/index.js")).toBe("vendor-svelte");
+    expect(gitpulseManualChunk("/repo/node_modules/@tauri-apps/api/core.js")).toBe("vendor-tauri");
   });
 
   it("is cross-platform and leaves application modules in the entry graph", () => {
-    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\addon-webgl\\lib.js")).toBe(
-      "vendor-xterm-addons",
-    );
-    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\xterm\\lib\\xterm.js")).toBe(
-      "vendor-xterm",
-    );
+    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\addon-webgl\\lib.js")).toBe("vendor-xterm-addons");
+    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\xterm\\lib\\xterm.js")).toBe("vendor-xterm");
     expect(gitpulseManualChunk("/repo/src/lib/components/CoverageViewer.svelte")).toBeUndefined();
     expect(gitpulseManualChunk("/repo/node_modules/tiny-package/index.js")).toBe("vendor");
   });

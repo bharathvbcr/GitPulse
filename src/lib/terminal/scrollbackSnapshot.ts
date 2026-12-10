@@ -54,9 +54,7 @@ function clipSnapshotBytes(serialized: string, maxBytes: number): string {
   return `${SGR_RESET_PREFIX}${tail}`;
 }
 
-export function createScrollbackSnapshots(
-  options: ScrollbackSnapshotsOptions = {},
-): ScrollbackSnapshots {
+export function createScrollbackSnapshots(options: ScrollbackSnapshotsOptions = {}): ScrollbackSnapshots {
   const maxBytes = options.maxBytesPerEntry ?? MAX_SCROLLBACK_SNAPSHOT_BYTES;
   const maxEntries = Math.max(1, options.maxEntries ?? MAX_SCROLLBACK_SNAPSHOT_ENTRIES);
   const entries = new Map<string, string>();

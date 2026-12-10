@@ -1,12 +1,6 @@
 import { get } from "svelte/store";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  FOLD_MIN_WIDTH,
-  contextSlot,
-  foldTarget,
-  registerContextSlot,
-  reportViewBarWidth,
-} from "./headerSlots";
+import { FOLD_MIN_WIDTH, contextSlot, foldTarget, registerContextSlot, reportViewBarWidth } from "./headerSlots";
 
 // Stand-ins for the view bar's slot node: the module only compares identity.
 const node = (name: string) => ({ name }) as unknown as HTMLElement;

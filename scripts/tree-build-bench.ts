@@ -18,12 +18,22 @@ function paths(count: number): string[] {
 
 function stats(samples: number[]) {
   const sorted = [...samples].sort((a, b) => a - b);
-  return { n: sorted.length, minMs: +sorted[0].toFixed(2), medianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(2) };
+  return {
+    n: sorted.length,
+    minMs: +sorted[0].toFixed(2),
+    medianMs: +sorted[Math.floor(sorted.length / 2)].toFixed(2),
+  };
 }
 
 const loadBefore = loadavg()[0];
 if (loadBefore > LOAD_LIMIT) {
-  console.log(JSON.stringify({ skipped: true, reason: `1-minute load ${loadBefore.toFixed(1)} is above ${LOAD_LIMIT} at the start`, loadBefore }));
+  console.log(
+    JSON.stringify({
+      skipped: true,
+      reason: `1-minute load ${loadBefore.toFixed(1)} is above ${LOAD_LIMIT} at the start`,
+      loadBefore,
+    }),
+  );
   process.exit(0);
 }
 

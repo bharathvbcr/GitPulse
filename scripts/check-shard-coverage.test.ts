@@ -24,7 +24,10 @@ const listing = (suites: Record<string, Record<string, { ignored?: boolean; stat
 
 const report = (cases: [string, string][]) =>
   `<?xml version="1.0" encoding="UTF-8"?><testsuites name="nextest-run">${cases
-    .map(([binary, name]) => `<testsuite name="${binary}"><testcase name="${name}" classname="${binary}" time="0.1"/></testsuite>`)
+    .map(
+      ([binary, name]) =>
+        `<testsuite name="${binary}"><testcase name="${name}" classname="${binary}" time="0.1"/></testsuite>`,
+    )
     .join("")}</testsuites>`;
 
 const SUITES = { waylode_lib: { "a::one": {}, "a::two": {}, "b::three": {} }, native: { native: {} } };
@@ -74,7 +77,11 @@ describe("compare", () => {
   const all = [...expected];
 
   it("accepts a partition into disjoint buckets that covers the list", () => {
-    expect(compare(expected, [all.slice(0, 2), all.slice(2, 3), all.slice(3)])).toEqual({ missing: [], unlisted: [], duplicated: [] });
+    expect(compare(expected, [all.slice(0, 2), all.slice(2, 3), all.slice(3)])).toEqual({
+      missing: [],
+      unlisted: [],
+      duplicated: [],
+    });
   });
 
   it("names a test no shard ran, which is a shard that never ran", () => {
@@ -122,7 +129,10 @@ describe("main", () => {
   };
 
   const FULL: [string, string][][] = [
-    [["waylode_lib", "a::one"], ["native", "native"]],
+    [
+      ["waylode_lib", "a::one"],
+      ["native", "native"],
+    ],
     [["waylode_lib", "a::two"]],
     [["waylode_lib", "b::three"]],
   ];
@@ -140,7 +150,9 @@ describe("main", () => {
   it("could not run when a shard report is absent", () => {
     const { list, reports } = stage(FULL);
     expect(run(["--list", list, "--shards", "3", ...reports.slice(0, 2)])).toBe(2);
-    expect(run(["--list", list, "--shards", "3", ...reports.slice(0, 2), path.join(path.dirname(list), "nope.xml")])).toBe(2);
+    expect(
+      run(["--list", list, "--shards", "3", ...reports.slice(0, 2), path.join(path.dirname(list), "nope.xml")]),
+    ).toBe(2);
   });
 
   it("could not run on a list that is not JSON", () => {

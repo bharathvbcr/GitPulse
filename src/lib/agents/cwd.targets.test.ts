@@ -2,13 +2,21 @@ import { describe, expect, it } from "vitest";
 import { identityKey } from "../repos/paths";
 import { MAX_AGENT_CWD_READS, agentCwdTargets, nearestContaining } from "./cwd";
 
-const rec = (sessionId: string | undefined, label: string, fields: Record<string, unknown> = {}) =>
-  ({ sessionId, label, ...fields });
+const rec = (sessionId: string | undefined, label: string, fields: Record<string, unknown> = {}) => ({
+  sessionId,
+  label,
+  ...fields,
+});
 
 describe("agentCwdTargets", () => {
   it("puts agents ahead of shells, so shells only fill what the cap leaves", () => {
     const shells = Array.from({ length: MAX_AGENT_CWD_READS }, (_, index) => rec(`sh-${index}`, "Shell"));
-    const ids = agentCwdTargets([...shells, rec("claude-1", "Claude"), rec(undefined, "Codex"), rec("codex-1", "Codex")]);
+    const ids = agentCwdTargets([
+      ...shells,
+      rec("claude-1", "Claude"),
+      rec(undefined, "Codex"),
+      rec("codex-1", "Codex"),
+    ]);
     expect(ids.slice(0, 2)).toEqual(["claude-1", "codex-1"]);
     expect(ids).toHaveLength(MAX_AGENT_CWD_READS);
     expect(ids.filter((id) => id.startsWith("sh-"))).toHaveLength(MAX_AGENT_CWD_READS - 2);
@@ -16,7 +24,10 @@ describe("agentCwdTargets", () => {
 
   it("does not change when only a title, a status or the order changes", () => {
     const before = agentCwdTargets([rec("a", "Claude", { title: "one", status: "starting" }), rec("b", "Shell")]);
-    const after = agentCwdTargets([rec("b", "Shell", { status: "exited" }), rec("a", "Claude", { title: "two", status: "running" })]);
+    const after = agentCwdTargets([
+      rec("b", "Shell", { status: "exited" }),
+      rec("a", "Claude", { title: "two", status: "running" }),
+    ]);
     expect(after).toEqual(before);
   });
 

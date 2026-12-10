@@ -48,10 +48,7 @@ export interface ComposedBlastRadius {
   cancelled_seeds: number;
 }
 
-function pushWalkIncomplete(
-  parts: Array<string | null | undefined>,
-  value: string | null | undefined,
-): void {
+function pushWalkIncomplete(parts: Array<string | null | undefined>, value: string | null | undefined): void {
   if (!value || !value.trim()) return;
   const last = parts[parts.length - 1];
   if (last === value) return;
@@ -59,14 +56,8 @@ function pushWalkIncomplete(
 }
 
 /** Merge layered impact results from a changed-file (or symbol) seed set. */
-export function composeLayeredImpacts(
-  results: CodeintelLayeredImpact[],
-  seedLabels?: string[],
-): ComposedBlastRadius {
-  const seeds =
-    seedLabels && seedLabels.length > 0
-      ? [...seedLabels]
-      : results.flatMap((r) => r.blast_radius.seeds);
+export function composeLayeredImpacts(results: CodeintelLayeredImpact[], seedLabels?: string[]): ComposedBlastRadius {
+  const seeds = seedLabels && seedLabels.length > 0 ? [...seedLabels] : results.flatMap((r) => r.blast_radius.seeds);
 
   const unmatched = new Set<string>();
   const unavailable_seeds: Array<{ seed: string; reason: string }> = [];
@@ -80,10 +71,7 @@ export function composeLayeredImpacts(
 
   for (let index = 0; index < results.length; index++) {
     const result = results[index]!;
-    const seedHint =
-      result.blast_radius.seeds[0] ??
-      seedLabels?.[index] ??
-      `seed[${index}]`;
+    const seedHint = result.blast_radius.seeds[0] ?? seedLabels?.[index] ?? `seed[${index}]`;
 
     if (!result.available) {
       const rawReason = result.reason ?? "layered impact unavailable";
@@ -103,10 +91,7 @@ export function composeLayeredImpacts(
     for (const u of result.blast_radius.unmatched_targets) unmatched.add(u);
 
     anyAvailable = true;
-    total_impacted = saturateAdd(
-      total_impacted,
-      finiteCount(result.blast_radius.total_impacted),
-    );
+    total_impacted = saturateAdd(total_impacted, finiteCount(result.blast_radius.total_impacted));
     const layers = result.blast_radius.layers;
     layers_truncated = layers_truncated || layers.truncated;
     pushWalkIncomplete(walkParts, layers.walk_incomplete);
@@ -136,10 +121,7 @@ export function composeLayeredImpacts(
       }
       prev.node_count = saturateAdd(prev.node_count, nodeCount);
       prev.nodes_omitted = saturateAdd(prev.nodes_omitted, omitted);
-      if (
-        confidence != null &&
-        (prev.lowest_confidence == null || confidence < prev.lowest_confidence)
-      ) {
+      if (confidence != null && (prev.lowest_confidence == null || confidence < prev.lowest_confidence)) {
         prev.lowest_confidence = confidence;
       }
     }
@@ -151,8 +133,8 @@ export function composeLayeredImpacts(
     available: anyAvailable,
     reason: anyAvailable
       ? null
-      : summarizeWalkIncomplete(reasons) ??
-        (results.length === 0 ? "no targets" : "layered impact unavailable for every seed"),
+      : (summarizeWalkIncomplete(reasons) ??
+        (results.length === 0 ? "no targets" : "layered impact unavailable for every seed")),
     seeds: [...new Set(seeds)],
     unmatched_targets: [...unmatched],
     total_impacted,

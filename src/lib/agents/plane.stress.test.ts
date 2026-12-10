@@ -31,7 +31,13 @@ const KINDS = ["claude", "codex", "grok", "cursor", ""];
 const STATUSES = ["starting", "running", "exited", "closed"];
 const ATTENTIONS = [null, "needs-you", "error", "signalled", "finished"] as const;
 
-function snapshot(items: WorktreeSummary[], agentsOk: boolean, agentsTruncated: boolean, sessions: number, collision: "clear" | "partial" | "failed"): InsightsSnapshot {
+function snapshot(
+  items: WorktreeSummary[],
+  agentsOk: boolean,
+  agentsTruncated: boolean,
+  sessions: number,
+  collision: "clear" | "partial" | "failed",
+): InsightsSnapshot {
   return {
     repo_path: "/repo",
     branch: "main",
@@ -39,20 +45,70 @@ function snapshot(items: WorktreeSummary[], agentsOk: boolean, agentsTruncated: 
     deadline_expired: false,
     duration_ms: 1,
     worktrees: {
-      ok: true, error: "", count: items.length, scanned: items.length, dirty: 0, dirty_unknown: 0,
-      blocked: 0, blocked_unknown: 0, truncated: agentsTruncated, items,
+      ok: true,
+      error: "",
+      count: items.length,
+      scanned: items.length,
+      dirty: 0,
+      dirty_unknown: 0,
+      blocked: 0,
+      blocked_unknown: 0,
+      truncated: agentsTruncated,
+      items,
     },
-    agents: { ok: agentsOk, sessions, kinds: [], truncated: agentsTruncated, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+    agents: {
+      ok: agentsOk,
+      sessions,
+      kinds: [],
+      truncated: agentsTruncated,
+      live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+    },
     changes: {
-      ok: true, error: "", files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0,
-      additions: 0, deletions: 0, churn_warnings: 0, churn_overflowed: false, truncated: false,
+      ok: true,
+      error: "",
+      files: 0,
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      conflicted: 0,
+      additions: 0,
+      deletions: 0,
+      churn_warnings: 0,
+      churn_overflowed: false,
+      truncated: false,
     },
-    collisions: collision === "failed"
-      ? { ok: false, error: "scan failed", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 0, unscanned_worktrees: 0, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [] }
-      : {
-          ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: items.length,
-          unscanned_worktrees: collision === "partial" ? 1 : 0, failed_worktrees: 0, truncated: false, shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "", items: [],
-        },
+    collisions:
+      collision === "failed"
+        ? {
+            ok: false,
+            error: "scan failed",
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: 0,
+            unscanned_worktrees: 0,
+            failed_worktrees: 0,
+            truncated: false,
+            shared_worktree_files: 0,
+            shared_worktrees: [],
+            sessions_ok: true,
+            sessions_error: "",
+            items: [],
+          }
+        : {
+            ok: true,
+            error: "",
+            overlapping_files: 0,
+            worktrees_involved: 0,
+            scanned_worktrees: items.length,
+            unscanned_worktrees: collision === "partial" ? 1 : 0,
+            failed_worktrees: 0,
+            truncated: false,
+            shared_worktree_files: 0,
+            shared_worktrees: [],
+            sessions_ok: true,
+            sessions_error: "",
+            items: [],
+          },
     ledger: ledgerStatus({ recording: true, path: "", dropped: 0, error: "", error_code: "" }),
     codeintel: { available: false, db_path: "" },
   };
@@ -65,14 +121,21 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
     let failedGaps = 0;
     for (let seed = 1; seed <= 400; seed += 1) {
       const random = mulberry32(seed);
-      const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
       const repoCount = 1 + Math.floor(random() * 3);
       const probes: PlaneProbe[] = [];
       for (let repo = 0; repo < repoCount; repo += 1) {
         const path = `/repo-${repo}`;
         const mode = random();
         if (mode < 0.15) {
-          probes.push({ path, label: `R${repo}`, snapshot: null, error: "", skipped: true, skipReason: random() < 0.5 ? "cap" : "deadline" });
+          probes.push({
+            path,
+            label: `R${repo}`,
+            snapshot: null,
+            error: "",
+            skipped: true,
+            skipReason: random() < 0.5 ? "cap" : "deadline",
+          });
           continue;
         }
         if (mode < 0.25) {
@@ -111,7 +174,11 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
       }
       // A second probe of the first repository, sometimes a success after a failure.
       if (random() < 0.4 && probes[0]) {
-        probes.push({ ...probes[0], error: random() < 0.5 ? "late" : probes[0].error, snapshot: random() < 0.5 ? null : probes[0].snapshot });
+        probes.push({
+          ...probes[0],
+          error: random() < 0.5 ? "late" : probes[0].error,
+          snapshot: random() < 0.5 ? null : probes[0].snapshot,
+        });
       }
       // Another tab of the first repository at a different path: one family
       // whose common directory was not read, so the sweep probed it twice.
@@ -128,9 +195,10 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
         sessionId: `sid-${index}`,
         taskRunId: random() < 0.3 ? "run-shared" : "",
         continuesRunId: "",
-        cwd: random() < 0.3
-          ? null
-          : `/wt/${Math.floor(random() * repoCount)}/${Math.floor(random() * 4)}${random() < 0.3 ? "/src/lib" : ""}`,
+        cwd:
+          random() < 0.3
+            ? null
+            : `/wt/${Math.floor(random() * repoCount)}/${Math.floor(random() * 4)}${random() < 0.3 ? "/src/lib" : ""}`,
         attention: pick(ATTENTIONS),
       }));
 
@@ -150,13 +218,14 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
       const plane = projectAgentPlane({
         probes,
         terminals,
-        tasks: random() < 0.15
-          ? null
-          : random() < 0.25
-            ? { ok: false, unread: true, error: "", complete: false, tasks: [] }
-            : random() < 0.35
-              ? { ok: false, unread: false, error: "store", complete: false, tasks: [] }
-              : { ok: true, unread: false, error: "", complete: random() > 0.2, tasks },
+        tasks:
+          random() < 0.15
+            ? null
+            : random() < 0.25
+              ? { ok: false, unread: true, error: "", complete: false, tasks: [] }
+              : random() < 0.35
+                ? { ok: false, unread: false, error: "store", complete: false, tasks: [] }
+                : { ok: true, unread: false, error: "", complete: random() > 0.2, tasks },
         paths: PATHS,
       });
 
@@ -220,13 +289,17 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
         if (row.presence === "live" || row.presence === "exited") expect(row.attention).not.toContain("disconnected");
       }
       // One row per checkout, however many tabs listed it.
-      const onDisk = plane.rows.filter((row) => row.liveKey === null && row.presence === "on-disk").map((row) => row.worktreePath);
+      const onDisk = plane.rows
+        .filter((row) => row.liveKey === null && row.presence === "on-disk")
+        .map((row) => row.worktreePath);
       expect(new Set(onDisk).size).toBe(onDisk.length);
       // The live count is the live rows, and the headline's two attention
       // numbers are exactly what the attention filter keeps.
       expect(plane.rows.filter((row) => row.presence === "live")).toHaveLength(plane.live);
       if (!plane.truncated) {
-        expect(applyAgentFilter(plane.rows, "attention")).toHaveLength(plane.attention.needing + plane.attention.unread);
+        expect(applyAgentFilter(plane.rows, "attention")).toHaveLength(
+          plane.attention.needing + plane.attention.unread,
+        );
       }
       const taskGaps = plane.gaps.filter((gap) => gap.label === "Tasks");
       expect(taskGaps.length).toBeLessThanOrEqual(1);

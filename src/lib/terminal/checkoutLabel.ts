@@ -86,11 +86,7 @@ interface ResolvedCheckout {
   groupKey: string;
 }
 
-function resolveCheckout(
-  path: string,
-  tabs: readonly CheckoutTab[],
-  options: PathIdentityOptions,
-): ResolvedCheckout {
+function resolveCheckout(path: string, tabs: readonly CheckoutTab[], options: PathIdentityOptions): ResolvedCheckout {
   const identity = (candidate: string) => identityKey(candidate, options);
   const key = identity(path);
   const tab = key ? tabs.find((candidate) => identity(candidate.path) === key) : undefined;
@@ -179,7 +175,13 @@ export interface SessionRow extends CheckoutLabel {
 }
 
 export function sessionRow(
-  session: { repoPath: string; checkout?: string; launcher?: LauncherKind; taskRunId?: string; continuesRunId?: string },
+  session: {
+    repoPath: string;
+    checkout?: string;
+    launcher?: LauncherKind;
+    taskRunId?: string;
+    continuesRunId?: string;
+  },
   panelPath: string | null,
   tabs: readonly CheckoutTab[],
   options: PathIdentityOptions,

@@ -23,7 +23,11 @@ describe("settleKill", () => {
   });
   it("throws the typed skip for a protected session", () => {
     let caught: unknown;
-    try { settleKill("term-1", "skipped_protected"); } catch (error) { caught = error; }
+    try {
+      settleKill("term-1", "skipped_protected");
+    } catch (error) {
+      caught = error;
+    }
     expect(protectedSkipOf(caught)).toBe("term-1");
   });
 });

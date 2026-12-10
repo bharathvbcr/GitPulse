@@ -33,9 +33,13 @@ const CASES = [
 ] as const;
 
 describe("deferred component loaders", () => {
-  it.each(CASES)("loadX for %s resolves to that component", async (_name, loader, direct) => {
-    const [viaLoader, viaImport] = await Promise.all([loader(), direct()]);
-    expect(typeof viaLoader.default).toBe("function");
-    expect(viaLoader.default).toBe(viaImport.default);
-  }, 30_000);
+  it.each(CASES)(
+    "loadX for %s resolves to that component",
+    async (_name, loader, direct) => {
+      const [viaLoader, viaImport] = await Promise.all([loader(), direct()]);
+      expect(typeof viaLoader.default).toBe("function");
+      expect(viaLoader.default).toBe(viaImport.default);
+    },
+    30_000,
+  );
 });

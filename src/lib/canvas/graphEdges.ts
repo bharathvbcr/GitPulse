@@ -33,11 +33,7 @@ export interface IncomingEdgeIndex {
 const indexCache = new WeakMap<VisualCommitRow[], IncomingEdgeIndex>();
 
 /** Parent row for a child-owned connector, or null when the offset is not a live forward edge. */
-export function connectionTargetIndex(
-  fromIndex: number,
-  offset: number,
-  rowCount: number,
-): number | null {
+export function connectionTargetIndex(fromIndex: number, offset: number, rowCount: number): number | null {
   if (!Number.isFinite(offset)) return null;
   const target = fromIndex + offset;
   if (!(target > fromIndex && target < rowCount)) return null;
@@ -86,11 +82,7 @@ export function buildIncomingEdgeIndex(rows: VisualCommitRow[]): IncomingEdgeInd
  * edge touching the window is started from its own child. Returns `fromRow`
  * when no incoming edge reaches the window (nothing to extend toward).
  */
-export function deepestChildTargetingRange(
-  index: IncomingEdgeIndex,
-  fromRow: number,
-  toRow: number,
-): number {
+export function deepestChildTargetingRange(index: IncomingEdgeIndex, fromRow: number, toRow: number): number {
   const lo = Math.max(0, Math.min(fromRow, index.rowCount));
   const hi = Math.min(Math.max(toRow, lo), index.rowCount);
   let best = fromRow;
@@ -112,10 +104,7 @@ export function deepestChildTargetingRange(
  * see {@link GraphRenderer.drawLongConnectors}. Single owner of the
  * threshold so the two layers can never disagree about who owns an edge.
  */
-export function isLongConnection(
-  conn: Pick<LaneConnection, "to_row_offset">,
-  lookbackRows: number,
-): boolean {
+export function isLongConnection(conn: Pick<LaneConnection, "to_row_offset">, lookbackRows: number): boolean {
   return conn.to_row_offset > lookbackRows;
 }
 
@@ -151,17 +140,12 @@ const longEdgeCache = new WeakMap<VisualCommitRow[], LongEdge[]>();
  */
 const longEdgeCacheThreshold = new WeakMap<VisualCommitRow[], number>();
 
-export function collectLongEdges(
-  rows: VisualCommitRow[],
-  lookbackRows: number,
-): LongEdge[] {
+export function collectLongEdges(rows: VisualCommitRow[], lookbackRows: number): LongEdge[] {
   const cached = longEdgeCache.get(rows);
   if (cached) {
     const cachedThreshold = longEdgeCacheThreshold.get(rows);
     if (cachedThreshold !== lookbackRows) {
-      throw new Error(
-        `collectLongEdges called with threshold ${lookbackRows} after caching ${cachedThreshold}`,
-      );
+      throw new Error(`collectLongEdges called with threshold ${lookbackRows} after caching ${cachedThreshold}`);
     }
     return cached;
   }

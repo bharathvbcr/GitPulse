@@ -84,10 +84,17 @@ export function mapDocument(over: Partial<RepoMapDocument> = {}): RepoMapDocumen
       dead_symbol: { ...cap(12, 12), count: 12 },
       entry_roots: cap(3, 3),
       subsystems: {
-        ...cap(subsystems.length, subsystems.length), dropped_no_area: 0,
-        neighbors_shown: 9, neighbors_total: 9, neighbors_truncated: false,
-        handoff_paths_shown: 0, handoff_paths_total: 0, handoff_paths_truncated: false,
-        role_files_shown: 12, role_files_total: 20, role_files_truncated: true,
+        ...cap(subsystems.length, subsystems.length),
+        dropped_no_area: 0,
+        neighbors_shown: 9,
+        neighbors_total: 9,
+        neighbors_truncated: false,
+        handoff_paths_shown: 0,
+        handoff_paths_total: 0,
+        handoff_paths_truncated: false,
+        role_files_shown: 12,
+        role_files_total: 20,
+        role_files_truncated: true,
         neighbors_endpoints_unresolved: 0,
       },
       important_files: cap(7, 7),
@@ -103,7 +110,11 @@ export function mapDocument(over: Partial<RepoMapDocument> = {}): RepoMapDocumen
 }
 
 export const mapLoad = (map: RepoMapDocument): RepoMapLoad => ({
-  available: true, reason: null, path: `${FIXTURE_REPO}/repo_map.json`, failure: null, map,
+  available: true,
+  reason: null,
+  path: `${FIXTURE_REPO}/repo_map.json`,
+  failure: null,
+  map,
 });
 
 /** `degraded` is a current index that nonetheless reports a reason it is not whole. */
@@ -133,7 +144,11 @@ const statusLoad = (fresh: boolean, degraded = !fresh): DevmapCliStatus => ({
 
 const searchHits = (query: string): DocsSearchHit[] =>
   Array.from({ length: 8 }, (_, i) => ({
-    path: `docs/guide-${i + 1}.md`, title: `Guide ${i + 1}`, context: `${query} hit ${i + 1}`, line: i + 1, score: 1 - i / 10,
+    path: `docs/guide-${i + 1}.md`,
+    title: `Guide ${i + 1}`,
+    context: `${query} hit ${i + 1}`,
+    line: i + 1,
+    score: 1 - i / 10,
   }));
 
 const brokenLinks = (): BrokenLink[] =>
@@ -141,9 +156,15 @@ const brokenLinks = (): BrokenLink[] =>
 
 const linkCandidates = (): WorkspaceLinksResult => ({
   links: Array.from({ length: 7 }, (_, i) => ({
-    from_repo: "app", from_file: `src/use-${i + 1}.ts`, module_specifier: `shared/mod-${i + 1}`, to_repo: "shared", evidence: `import ${i + 1}`,
+    from_repo: "app",
+    from_file: `src/use-${i + 1}.ts`,
+    module_specifier: `shared/mod-${i + 1}`,
+    to_repo: "shared",
+    evidence: `import ${i + 1}`,
   })),
-  coverage_gaps: [], count: 7, repos_considered: 2,
+  coverage_gaps: [],
+  count: 7,
+  repos_considered: 2,
 });
 
 /** The state the installed IPC handler answers from. The checks swap it. */
@@ -165,53 +186,111 @@ export const panel = {
  * `panel.unexpected` and refused.
  */
 export function installPanelIpc(): void {
-  mockIPC((cmd, args) => {
-    const arg = (name: string): string => {
-      const value: unknown = args && typeof args === "object" ? Reflect.get(args, name) : undefined;
-      return typeof value === "string" ? value : "";
-    };
-    switch (cmd) {
-      case "cmd_resolve_repo": return { path: arg("path") || arg("repoPath") || FIXTURE_REPO, name: "map", is_bare: false };
-      case "cmd_devmap_repo_map":
-        panel.mapReads += 1;
-        // A copy, as the IPC bridge hands back: a refresh gives the panel new objects.
-        return structuredClone(panel.scenario.map);
-      case "cmd_devmap_status": {
-        switch (panel.scenario.status) {
-          case "fresh": return statusLoad(true);
-          case "stale": return statusLoad(false);
-          case "degraded": return statusLoad(true, true);
-          case "failed": throw new Error("Fixture status probe failed");
-          case "pending": return new Promise<DevmapCliStatus>((resolve) => { panel.releaseStatus = () => resolve(statusLoad(true)); });
+  mockIPC(
+    (cmd, args) => {
+      const arg = (name: string): string => {
+        const value: unknown = args && typeof args === "object" ? Reflect.get(args, name) : undefined;
+        return typeof value === "string" ? value : "";
+      };
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path: arg("path") || arg("repoPath") || FIXTURE_REPO, name: "map", is_bare: false };
+        case "cmd_devmap_repo_map":
+          panel.mapReads += 1;
+          // A copy, as the IPC bridge hands back: a refresh gives the panel new objects.
+          return structuredClone(panel.scenario.map);
+        case "cmd_devmap_status": {
+          switch (panel.scenario.status) {
+            case "fresh":
+              return statusLoad(true);
+            case "stale":
+              return statusLoad(false);
+            case "degraded":
+              return statusLoad(true, true);
+            case "failed":
+              throw new Error("Fixture status probe failed");
+            case "pending":
+              return new Promise<DevmapCliStatus>((resolve) => {
+                panel.releaseStatus = () => resolve(statusLoad(true));
+              });
+          }
+          return null;
         }
-        return null;
+        case "cmd_docs_refresh":
+          return { noteCount: 9, truncated: false, skippedOversized: 0, skippedUnreadable: 0 };
+        case "cmd_docs_broken_links":
+          return brokenLinks();
+        case "cmd_docs_search":
+          return searchHits(arg("query"));
+        case "cmd_workspace_link_candidates":
+          return linkCandidates();
+        case "cmd_workspace_sync":
+          return { repos: [] };
+        case "cmd_devmap_viz":
+        case "cmd_devmap_map_preview":
+          return { available: false, reason: "Harness: no graph", path: null, kind: "code_graph", payload: null };
+        case "cmd_external_tools_status":
+          return {
+            devmap: {
+              tool: "devmap",
+              installed: true,
+              path: "/fixture/devmap",
+              lookup: "path",
+              version: "1",
+              reason: null,
+              source_checkout: null,
+              install_ready: true,
+              install_block: null,
+              install_command: "",
+            },
+          };
+        case "cmd_devcouncil_init":
+          return {
+            repo: FIXTURE_REPO,
+            state_dir: `${FIXTURE_REPO}/.devmap`,
+            exclude: { status: "already_ignored", source: "harness" },
+            workspace_registry: null,
+            workspace_reason: null,
+            skipped_untrusted: [],
+            skipped_unavailable: [],
+            devmap_available: false,
+          };
+        case "cmd_devmap_maybe_refresh":
+          return {
+            decision: "skip_unavailable",
+            facts: { available: false, is_fresh: false, schema_ok: false, already_building: false },
+            reason: null,
+          };
+        case "cmd_list_branches":
+        case "cmd_get_status":
+        case "cmd_degraded_subsystems":
+        case "cmd_diagnostic_log_tail":
+          return [];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+        case "cmd_get_commit_graph":
+          return { nodes: [], edges: [], total_commits: 0, truncated: false };
+        case "cmd_daemon_status":
+          return { running: false, pid: null, version: null, app_version: "0.0.0", mismatch: false, error: null };
+        case "cmd_list_repo_files":
+          return [];
+        case "cmd_repo_operation":
+        case "cmd_watch_repo":
+        case "cmd_unwatch_repo":
+        case "cmd_last_fetch_at":
+        case "cmd_note_tab_activated":
+        case "cmd_set_recent_menu":
+          return null;
+        default:
+          if (cmd.startsWith("plugin:")) return null;
+          panel.unexpected.add(cmd);
+          throw new Error(`Unconfigured harness command: ${cmd}`);
       }
-      case "cmd_docs_refresh": return { noteCount: 9, truncated: false, skippedOversized: 0, skippedUnreadable: 0 };
-      case "cmd_docs_broken_links": return brokenLinks();
-      case "cmd_docs_search": return searchHits(arg("query"));
-      case "cmd_workspace_link_candidates": return linkCandidates();
-      case "cmd_workspace_sync": return { repos: [] };
-      case "cmd_devmap_viz": case "cmd_devmap_map_preview":
-        return { available: false, reason: "Harness: no graph", path: null, kind: "code_graph", payload: null };
-      case "cmd_external_tools_status":
-        return { devmap: { tool: "devmap", installed: true, path: "/fixture/devmap", lookup: "path", version: "1", reason: null, source_checkout: null, install_ready: true, install_block: null, install_command: "" } };
-      case "cmd_devcouncil_init":
-        return { repo: FIXTURE_REPO, state_dir: `${FIXTURE_REPO}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
-      case "cmd_devmap_maybe_refresh":
-        return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
-      case "cmd_list_branches": case "cmd_get_status": case "cmd_degraded_subsystems": case "cmd_diagnostic_log_tail": return [];
-      case "cmd_list_tags": return { tags: [], truncated: false };
-      case "cmd_stash_list": return { entries: [], truncated: false };
-      case "cmd_branch_stats": return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
-      case "cmd_get_commit_graph": return { nodes: [], edges: [], total_commits: 0, truncated: false };
-      case "cmd_daemon_status": return { running: false, pid: null, version: null, app_version: "0.0.0", mismatch: false, error: null };
-      case "cmd_list_repo_files": return [];
-      case "cmd_repo_operation": case "cmd_watch_repo": case "cmd_unwatch_repo": case "cmd_last_fetch_at":
-      case "cmd_note_tab_activated": case "cmd_set_recent_menu": return null;
-      default:
-        if (cmd.startsWith("plugin:")) return null;
-        panel.unexpected.add(cmd);
-        throw new Error(`Unconfigured harness command: ${cmd}`);
-    }
-  }, { shouldMockEvents: true });
+    },
+    { shouldMockEvents: true },
+  );
 }

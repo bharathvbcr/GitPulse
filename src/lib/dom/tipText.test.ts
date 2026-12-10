@@ -25,13 +25,12 @@ class FakeTipHost implements TipHost {
       this.attributes.set(name, value);
     }
     this.nodeName = options.nodeName ?? "DIV";
-    this._closest = options.closest ?? (() =>
-      this.hasAttribute("title") ||
-      this.hasAttribute("data-tip-text") ||
-      this.hasAttribute("data-tip-guide")
-        ? this
-        : null
-    );
+    this._closest =
+      options.closest ??
+      (() =>
+        this.hasAttribute("title") || this.hasAttribute("data-tip-text") || this.hasAttribute("data-tip-guide")
+          ? this
+          : null);
   }
   private _closest: () => unknown;
   closest(_selectors: string): unknown {
@@ -167,9 +166,7 @@ describe("tooltipAnchorFromTarget", () => {
     expect(tooltipAnchorFromTarget(canvas)).toBeNull();
     // Ancestor must stay untouched: migrating it would still pop the layout
     // hint on the next non-canvas mouseover.
-    expect(gutter.getAttribute("title")).toBe(
-      "Wide graph — scroll horizontally to see more lanes",
-    );
+    expect(gutter.getAttribute("title")).toBe("Wide graph — scroll horizontally to see more lanes");
     expect(gutter.getAttribute("data-tip-text")).toBeNull();
   });
 
@@ -189,10 +186,7 @@ describe("tooltipAnchorFromTarget", () => {
   });
 
   it("strips a leftover title so the OS bubble cannot flash beside the card", () => {
-    const tab = new FakeTipHost(
-      { "data-tip-guide": "history:diff", title: "Diff (⌥2)" },
-      "Diff",
-    );
+    const tab = new FakeTipHost({ "data-tip-guide": "history:diff", title: "Diff (⌥2)" }, "Diff");
     expect(tooltipAnchorFromTarget(tab)).toBe(tab);
     expect(tab.getAttribute("title")).toBeNull();
     expect(tab.getAttribute("data-tip-text")).toBeNull();
@@ -263,7 +257,12 @@ describe("tipShowDelay", () => {
   });
 
   it("stays a real wait for any input, and the warm one is shorter", () => {
-    for (const [now, until] of [[Number.NaN, 5], [5, Number.NaN], [Number.POSITIVE_INFINITY, 0], [0, Number.POSITIVE_INFINITY]]) {
+    for (const [now, until] of [
+      [Number.NaN, 5],
+      [5, Number.NaN],
+      [Number.POSITIVE_INFINITY, 0],
+      [0, Number.POSITIVE_INFINITY],
+    ]) {
       const delay = tipShowDelay(now, until);
       expect(delay === TIP_SHOW_DELAY_MS || delay === TIP_WARM_DELAY_MS).toBe(true);
     }

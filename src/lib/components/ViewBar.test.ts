@@ -26,7 +26,7 @@ afterEach(async () => {
 describe("ViewBar", () => {
   it("is the Views landmark: the switcher, the Terminal pill and Refresh, in that order", () => {
     const body = bar();
-    expect(body).toContain('<nav');
+    expect(body).toContain("<nav");
     expect(body).toContain('aria-label="Views"');
     const switcher = body.indexOf("data-view-group=");
     const terminal = body.indexOf('data-testid="terminal-pill"');
@@ -76,7 +76,11 @@ describe("ViewBar", () => {
   // was inert and invisible. Now only the repository-only groups are; the
   // search field stays live as the repository palette.
   it("under a global surface stays mounted, its repository-only controls inert and hidden, the surface named, the search field live", () => {
-    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "Tasks"]] as const) {
+    for (const [surface, label] of [
+      ["fleet", "Fleet"],
+      ["agents", "Agents"],
+      ["tasks", "Tasks"],
+    ] as const) {
       interfaceStore.setGlobalSurface(surface);
       const body = bar();
       // Mounted at the same height: the nav and its controls are still there.

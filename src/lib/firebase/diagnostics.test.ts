@@ -6,12 +6,7 @@ import {
   formatFirebaseDiagnostics,
   type FirebaseDiagnosticsInput,
 } from "./diagnostics";
-import type {
-  FirebaseAttempt,
-  FirebaseBackendsReport,
-  FirebaseFailureKind,
-  FirebaseStatus,
-} from "./types";
+import type { FirebaseAttempt, FirebaseBackendsReport, FirebaseFailureKind, FirebaseStatus } from "./types";
 
 /** What the beta's probe recorded when it ran from `/` (captured 2026-11-14). */
 const STARTUP_STDERR =
@@ -136,7 +131,10 @@ describe("formatFirebaseDiagnostics", () => {
   it("names the permission, the account and every command of a refused listing", () => {
     const text = formatFirebaseDiagnostics(
       input({
-        status: { ...brokenCliStatus(), cli: { ...brokenCliStatus().cli, present: true, version: "15.34.2", failure: null, reason: null } },
+        status: {
+          ...brokenCliStatus(),
+          cli: { ...brokenCliStatus().cli, present: true, version: "15.34.2", failure: null, reason: null },
+        },
         projectAlias: "default",
         projectId: "acme-prod",
         backends: refusedBackends(),
@@ -150,9 +148,7 @@ describe("formatFirebaseDiagnostics", () => {
     expect(text).toContain("$ firebase apphosting:backends:list --project acme-prod");
     expect(text).toContain("$ firebase login:list");
     // Newest first: the account question ran after the listing.
-    expect(text.indexOf("$ firebase login:list")).toBeLessThan(
-      text.indexOf("$ firebase apphosting:backends:list"),
-    );
+    expect(text.indexOf("$ firebase login:list")).toBeLessThan(text.indexOf("$ firebase apphosting:backends:list"));
   });
 
   it("never lets a credential the panel produced itself reach the clipboard", () => {
@@ -163,9 +159,7 @@ describe("formatFirebaseDiagnostics", () => {
   });
 
   it("says a section is empty rather than leaving it out", () => {
-    const text = formatFirebaseDiagnostics(
-      input({ status: null, statusError: "IPC timed out", generatedAt: null }),
-    );
+    const text = formatFirebaseDiagnostics(input({ status: null, statusError: "IPC timed out", generatedAt: null }));
     expect(text).not.toContain("Generated:");
     expect(text).toContain("Firebase CLI: not probed");
     expect(text).toContain("== Failures ==\nnone classified");
@@ -208,7 +202,13 @@ describe("a refused deploy", () => {
           },
           attempts: [
             attempt({
-              argv: ["firebase", "apphosting:rollouts:create", "web", "--git-commit", "0123456789abcdef0123456789abcdef01234567"],
+              argv: [
+                "firebase",
+                "apphosting:rollouts:create",
+                "web",
+                "--git-commit",
+                "0123456789abcdef0123456789abcdef01234567",
+              ],
               started_at_ms: Date.UTC(2026, 10, 14, 9, 3, 0),
               stderr_tail: "HTTP Error: 403",
             }),

@@ -61,7 +61,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "mods",
     label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    summary:
+      "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
   },
   {
     id: "terminal",
@@ -107,8 +108,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "hygiene",
     label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+    summary: "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
   },
   {
     id: "awake",
@@ -123,8 +123,5 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
 ];
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
-  return (
-    typeof value === "string" &&
-    (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && (SETTINGS_SECTION_IDS as readonly string[]).includes(value);
 }

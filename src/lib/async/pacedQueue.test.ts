@@ -9,7 +9,10 @@ const limits = { debounceMs: 200, maxWaitMs: 1_000, restMs: 1_000, capacity: 64 
 it("retains hidden-window changes without starting work or scheduling wakeups", async () => {
   const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
   const queue = createPacedQueue({
-    ...limits, run, onError: vi.fn(), onOverflow: vi.fn(),
+    ...limits,
+    run,
+    onError: vi.fn(),
+    onOverflow: vi.fn(),
     scope: { activeKey: "/a", retainedKeys: ["/a", "/b"], visible: false },
   });
   for (let i = 0; i < 10_000; i++) queue.enqueue(i % 2 ? "/a" : "/b");
@@ -24,7 +27,11 @@ it("retains hidden-window changes without starting work or scheduling wakeups", 
 it("retained mode runs every open repository while the window is visible", async () => {
   const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
   const queue = createPacedQueue({
-    ...limits, runWhen: "retained", run, onError: vi.fn(), onOverflow: vi.fn(),
+    ...limits,
+    runWhen: "retained",
+    run,
+    onError: vi.fn(),
+    onOverflow: vi.fn(),
     scope: { activeKey: "/a", retainedKeys: ["/a", "/b"], visible: true },
   });
   queue.enqueue("/b");
@@ -43,7 +50,11 @@ it("runs the focused repository first when every restored tab is due at once", a
   const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
   const tabs = ["/one", "/two", "/three", "/four"];
   const queue = createPacedQueue({
-    ...limits, runWhen: "retained", run, onError: vi.fn(), onOverflow: vi.fn(),
+    ...limits,
+    runWhen: "retained",
+    run,
+    onError: vi.fn(),
+    onOverflow: vi.fn(),
     scope: { activeKey: "/four", retainedKeys: tabs, visible: true },
   });
   // Launch: tabs are offered in tab order, and the focused tab is the last.
@@ -62,7 +73,11 @@ it("runs the focused repository first when every restored tab is due at once", a
 it("a delayed retry is not pulled forward by a later enqueue, nor clamped by maxWait", async () => {
   const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
   const queue = createPacedQueue({
-    ...limits, runWhen: "retained", run, onError: vi.fn(), onOverflow: vi.fn(),
+    ...limits,
+    runWhen: "retained",
+    run,
+    onError: vi.fn(),
+    onOverflow: vi.fn(),
     scope: { activeKey: "/a", retainedKeys: ["/a"], visible: true },
   });
   expect(queue.enqueue("/a", { delayMs: 30_000 })).toBe(true);
@@ -85,7 +100,10 @@ it("a delayed retry is not pulled forward by a later enqueue, nor clamped by max
 it("does not run an inactive repository or a late event for a closed repository", async () => {
   const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
   const queue = createPacedQueue({
-    ...limits, run, onError: vi.fn(), onOverflow: vi.fn(),
+    ...limits,
+    run,
+    onError: vi.fn(),
+    onOverflow: vi.fn(),
     scope: { activeKey: "/a", retainedKeys: ["/a", "/b"], visible: true },
   });
   queue.enqueue("/b");
@@ -121,11 +139,15 @@ it("resumes only the active dirty key after an activation grace period", async (
 it("closing and reopening an active operation invalidates its result without overlap", async () => {
   let release!: () => void;
   let stillCurrent!: () => boolean;
-  const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>()
+  const run = vi
+    .fn<(key: string, isCurrent: () => boolean) => Promise<void>>()
     .mockImplementationOnce((_key, isCurrent) => {
       stillCurrent = isCurrent;
-      return new Promise((done) => { release = done; });
-    }).mockResolvedValue(undefined);
+      return new Promise((done) => {
+        release = done;
+      });
+    })
+    .mockResolvedValue(undefined);
   const queue = createPacedQueue({ ...limits, run, onError: vi.fn(), onOverflow: vi.fn() });
   queue.setScope({ activeKey: "/a", retainedKeys: ["/a"], visible: true });
   queue.enqueue("/a");
@@ -148,11 +170,15 @@ it("closing and reopening an active operation invalidates its result without ove
 it("hiding during a scan retains its follow-up without a timer or stale publication", async () => {
   let release!: () => void;
   let current!: () => boolean;
-  const run = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>()
+  const run = vi
+    .fn<(key: string, isCurrent: () => boolean) => Promise<void>>()
     .mockImplementationOnce((_key, isCurrent) => {
       current = isCurrent;
-      return new Promise((done) => { release = done; });
-    }).mockResolvedValue(undefined);
+      return new Promise((done) => {
+        release = done;
+      });
+    })
+    .mockResolvedValue(undefined);
   const queue = createPacedQueue({ ...limits, run, onError: vi.fn(), onOverflow: vi.fn() });
   const scope = { activeKey: "/a", retainedKeys: ["/a"], visible: true };
   queue.setScope(scope);

@@ -18,23 +18,27 @@ const snap = { repo_path: "/repo" } as InsightsSnapshot;
 
 describe("sweepTargets", () => {
   it("reads one repository once, from its own checkout", () => {
-    expect(sweepTargets([
-      { path: "/repo/.claude/worktrees/alpha", label: "alpha", family: "git", familyRoot: "/repo" },
-      { path: "/repo", label: "Repo", family: "git", familyRoot: "/repo" },
-      { path: "/repo/.claude/worktrees/beta", label: "beta", family: "git", familyRoot: "/repo" },
-      { path: "/other", label: "Other", family: "other-git", familyRoot: "/other" },
-      { path: "", label: "blank", family: "git", familyRoot: "/repo" },
-    ])).toEqual([
+    expect(
+      sweepTargets([
+        { path: "/repo/.claude/worktrees/alpha", label: "alpha", family: "git", familyRoot: "/repo" },
+        { path: "/repo", label: "Repo", family: "git", familyRoot: "/repo" },
+        { path: "/repo/.claude/worktrees/beta", label: "beta", family: "git", familyRoot: "/repo" },
+        { path: "/other", label: "Other", family: "other-git", familyRoot: "/other" },
+        { path: "", label: "blank", family: "git", familyRoot: "/repo" },
+      ]),
+    ).toEqual([
       { path: "/repo", label: "Repo" },
       { path: "/other", label: "Other" },
     ]);
   });
 
   it("does not merge checkouts whose family was not read", () => {
-    expect(sweepTargets([
-      { path: "/repo", label: "Repo", family: null, familyRoot: null },
-      { path: "/repo-wt", label: "wt", family: null, familyRoot: null },
-    ])).toEqual([
+    expect(
+      sweepTargets([
+        { path: "/repo", label: "Repo", family: null, familyRoot: null },
+        { path: "/repo-wt", label: "wt", family: null, familyRoot: null },
+      ]),
+    ).toEqual([
       { path: "/repo", label: "Repo" },
       { path: "/repo-wt", label: "wt" },
     ]);
@@ -117,7 +121,8 @@ describe("createAgentPlaneStore", () => {
     // A read that resolves to nothing is not a snapshot. Stored as one with
     // no error, it reached the page as the generic "could not be read".
     const store = createAgentPlaneStore({
-      snapshot: async (path) => (path === "/empty" ? (null as unknown as InsightsSnapshot) : { ...snap, repo_path: path }),
+      snapshot: async (path) =>
+        path === "/empty" ? (null as unknown as InsightsSnapshot) : { ...snap, repo_path: path },
       paths: { caseInsensitive: false },
     });
     await store.refresh([

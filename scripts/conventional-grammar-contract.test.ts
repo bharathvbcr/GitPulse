@@ -47,7 +47,7 @@ const CORPUS = [
   // Non-conventional shapes.
   "just a normal commit message",
   "Merge branch 'main' into feature",
-  "Revert \"feat: add pulse view\"",
+  'Revert "feat: add pulse view"',
   "fix",
   "fix -- not a colon",
   "123: numeric type",
@@ -65,13 +65,8 @@ describe("conventional-commit grammar matches the canonical Rust parser", () => 
     const rust = rustHeaderPattern();
     // `ConventionalCommitParser::parse` takes `lines().next()?.trim()` before
     // applying the pattern, so the comparison has to do the same.
-    const disagreements = CORPUS.filter(
-      (subject) => isConventionalCommit(subject) !== rust.test(headerLine(subject)),
-    );
-    expect(
-      disagreements,
-      `frontend and ${RUST_SOURCE} disagree on these subjects`,
-    ).toEqual([]);
+    const disagreements = CORPUS.filter((subject) => isConventionalCommit(subject) !== rust.test(headerLine(subject)));
+    expect(disagreements, `frontend and ${RUST_SOURCE} disagree on these subjects`).toEqual([]);
   });
 
   it("accepts types outside the classic vocabulary, as the backend does", () => {

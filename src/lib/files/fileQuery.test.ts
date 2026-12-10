@@ -78,10 +78,7 @@ describe("parseFileQuery", () => {
   it("refuses them fast enough that the explorer never blocks", () => {
     // The shape that hangs: a long run the pattern can consume many ways,
     // ending in something it cannot match, so the engine explores every split.
-    const hostile = Array.from(
-      { length: 50 },
-      (_, i) => `src/lib/components/${"a".repeat(24)}${i}.ts`,
-    );
+    const hostile = Array.from({ length: 50 }, (_, i) => `src/lib/components/${"a".repeat(24)}${i}.ts`);
     const query = parseFileQuery(nestedQuantifierFileQueries()[0]);
     const started = performance.now();
     expect(filterPathsByFileQuery(hostile, query).paths).toEqual([]);
@@ -197,12 +194,8 @@ describe("globToRegExp", () => {
 
 describe("normalizeFilterRelativePath", () => {
   it("normalizes slashes, leading ./, quotes, duplicate separators, and :line:col", () => {
-    expect(normalizeFilterRelativePath("./src/lib/files/fileQuery.ts")).toBe(
-      "src/lib/files/fileQuery.ts",
-    );
-    expect(normalizeFilterRelativePath(".\\src\\lib\\files\\fileQuery.ts")).toBe(
-      "src/lib/files/fileQuery.ts",
-    );
+    expect(normalizeFilterRelativePath("./src/lib/files/fileQuery.ts")).toBe("src/lib/files/fileQuery.ts");
+    expect(normalizeFilterRelativePath(".\\src\\lib\\files\\fileQuery.ts")).toBe("src/lib/files/fileQuery.ts");
     expect(normalizeFilterRelativePath("src\\lib//./main.ts:42:10")).toBe("src/lib/main.ts");
     expect(normalizeFilterRelativePath('"./src/lib/main.ts"')).toBe("src/lib/main.ts");
     expect(normalizeFilterRelativePath("'src/lib/main.ts':9")).toBe("src/lib/main.ts");
@@ -306,9 +299,7 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
   });
 
   it("handles outer quotes, spaces in paths, file:// URIs, Windows drives, and UNC paths", () => {
-    expect(
-      classifyExplorerPathInput('"/Users/someone/Code/My Shorts/SHORTS.md":42:8', ROOT),
-    ).toEqual({
+    expect(classifyExplorerPathInput('"/Users/someone/Code/My Shorts/SHORTS.md":42:8', ROOT)).toEqual({
       kind: "external",
       rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
       relativePath: null,
@@ -318,12 +309,7 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
       column: 8,
     });
 
-    expect(
-      classifyExplorerPathInput(
-        "file:///Users/someone/Code/My%20Shorts/SHORTS.md:15",
-        ROOT,
-      ),
-    ).toEqual({
+    expect(classifyExplorerPathInput("file:///Users/someone/Code/My%20Shorts/SHORTS.md:15", ROOT)).toEqual({
       kind: "external",
       rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
       relativePath: null,
@@ -391,12 +377,10 @@ describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () =>
     expect(classifyExplorerPathInput("../other/README.md", ROOT)?.kind).toBe("external");
 
     // Relative `./` and Windows `\` paths filter cleanly inside the repo.
-    expect(filterPathsByFileQuery(paths, parseFileQuery("./src/lib/main.ts", ROOT)).paths).toEqual([
+    expect(filterPathsByFileQuery(paths, parseFileQuery("./src/lib/main.ts", ROOT)).paths).toEqual(["src/lib/main.ts"]);
+    expect(filterPathsByFileQuery(paths, parseFileQuery(".\\src\\lib\\main.ts", ROOT)).paths).toEqual([
       "src/lib/main.ts",
     ]);
-    expect(
-      filterPathsByFileQuery(paths, parseFileQuery(".\\src\\lib\\main.ts", ROOT)).paths,
-    ).toEqual(["src/lib/main.ts"]);
     expect(filterPathsByFileQuery(paths, parseFileQuery("is:staged ./src/lib/main.ts", ROOT)).paths).toEqual([
       "src/lib/main.ts",
     ]);

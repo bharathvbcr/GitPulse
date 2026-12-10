@@ -26,10 +26,14 @@ describe("taskCreation", () => {
 
   it("seeds a repository scope with itself and a global scope with the first catalog entry", () => {
     expect(taskCreation(repository, ready).seed).toEqual({
-      repositoryIds: ["repo-1"], primaryRepositoryId: "repo-1", homeWorkspaceId: null,
+      repositoryIds: ["repo-1"],
+      primaryRepositoryId: "repo-1",
+      homeWorkspaceId: null,
     });
     expect(taskCreation(global, ready).seed).toEqual({
-      repositoryIds: ["repo-0"], primaryRepositoryId: "repo-0", homeWorkspaceId: null,
+      repositoryIds: ["repo-0"],
+      primaryRepositoryId: "repo-0",
+      homeWorkspaceId: null,
     });
   });
 
@@ -38,7 +42,9 @@ describe("taskCreation", () => {
     expect(creation.allowed).toBe(true);
     expect(creation.caveat).toBeNull();
     expect(creation.seed).toEqual({
-      repositoryIds: ["repo-1"], primaryRepositoryId: "repo-1", homeWorkspaceId: "ws-1",
+      repositoryIds: ["repo-1"],
+      primaryRepositoryId: "repo-1",
+      homeWorkspaceId: "ws-1",
     });
   });
 
@@ -47,7 +53,9 @@ describe("taskCreation", () => {
     // profile has repositories, so the sheet can link one. A refusal was a
     // dead end, not a safeguard.
     const creation = taskCreation(workspace, {
-      ...ready, workspaceMembers: [], workspaceName: "Developer tools",
+      ...ready,
+      workspaceMembers: [],
+      workspaceName: "Developer tools",
     });
     expect(creation.allowed).toBe(true);
     expect(creation.blocked).toBeNull();
@@ -89,8 +97,9 @@ describe("taskCreation", () => {
 
 describe("quickAddRefusal", () => {
   it("repeats the board's own refusal when creation is blocked outright", () => {
-    expect(quickAddRefusal(taskCreation(global, { ...ready, repositories: [] })))
-      .toBe("Add a repository to create tasks.");
+    expect(quickAddRefusal(taskCreation(global, { ...ready, repositories: [] }))).toBe(
+      "Add a repository to create tasks.",
+    );
   });
 
   it("names the marker and the editor when the scope seeds no repository", () => {

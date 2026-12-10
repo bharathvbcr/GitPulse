@@ -2,13 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
-  createPortRadarGate,
-  HINT_WINDOW_MS,
-  PROBE_BASE_MS,
-  PROBE_MAX_MS,
-  UNINTEGRATED_MS,
-} from "./portRadarGate";
+import { createPortRadarGate, HINT_WINDOW_MS, PROBE_BASE_MS, PROBE_MAX_MS, UNINTEGRATED_MS } from "./portRadarGate";
 
 /** Ticks the gate every 3 s for `seconds` and returns the times it probed. */
 function run(gate: ReturnType<typeof createPortRadarGate>, from: number, seconds: number): number[] {

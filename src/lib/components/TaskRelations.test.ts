@@ -171,13 +171,22 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
     // sheet's live list created children for criteria the parent never kept
     // when the edits were then discarded. The sheet says when they differ.
     expect(editorSource).toMatch(/<TaskRelations[^>]*?acceptanceCriteria=\{current\?\.acceptance_criteria \?\? \[\]\}/);
-    expect(editorSource).toMatch(/<TaskRelations[^>]*?criteriaUnsaved=\{criteriaList\.join\("\\n"\) !== \(current\?\.acceptance_criteria \?\? \[\]\)\.join\("\\n"\)\}/);
+    expect(editorSource).toMatch(
+      /<TaskRelations[^>]*?criteriaUnsaved=\{criteriaList\.join\("\\n"\) !== \(current\?\.acceptance_criteria \?\? \[\]\)\.join\("\\n"\)\}/,
+    );
     expect(editorSource).toMatch(/<TaskRelations[^>]*?\brepositories=\{known\}/);
   });
 
   it("says what each list is for, and draws no breakdown before the task exists", () => {
     const saved = render(TaskRelations, {
-      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, acceptanceCriteria: [], onchange: () => {} },
+      props: {
+        checklist: [],
+        links: [],
+        taskId: savedParent.id,
+        task: savedParent,
+        acceptanceCriteria: [],
+        onchange: () => {},
+      },
     }).body;
     expect(saved).toContain('data-testid="task-checklist-hint"');
     expect(saved).toContain('data-testid="task-breakdown-hint"');
@@ -206,7 +215,14 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
       total_subtask_count: 0,
     };
     const readyHtml = render(TaskRelations, {
-      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: ready, onchange: () => {} },
+      props: {
+        checklist: [],
+        links: [],
+        taskId: savedParent.id,
+        task: savedParent,
+        initialReadiness: ready,
+        onchange: () => {},
+      },
     }).body;
     expect(readyHtml).toContain('data-testid="task-readiness"');
     expect(readyHtml).toContain('data-ready="true"');
@@ -220,7 +236,14 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
       blocked_by: [{ id: "task-blocker-1", title: "Ship schema 17", status: "in_progress" }],
     };
     const blockedHtml = render(TaskRelations, {
-      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: blocked, onchange: () => {} },
+      props: {
+        checklist: [],
+        links: [],
+        taskId: savedParent.id,
+        task: savedParent,
+        initialReadiness: blocked,
+        onchange: () => {},
+      },
     }).body;
     expect(blockedHtml).toContain('data-ready="false"');
     expect(blockedHtml).toContain("Blocked");
@@ -236,7 +259,14 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
       total_subtask_count: 2,
     };
     const waitingHtml = render(TaskRelations, {
-      props: { checklist: [], links: [], taskId: savedParent.id, task: savedParent, initialReadiness: waiting, onchange: () => {} },
+      props: {
+        checklist: [],
+        links: [],
+        taskId: savedParent.id,
+        task: savedParent,
+        initialReadiness: waiting,
+        onchange: () => {},
+      },
     }).body;
     expect(waitingHtml).toContain('data-ready="false"');
     expect(waitingHtml).toContain("Waiting");

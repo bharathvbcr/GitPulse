@@ -12,8 +12,14 @@ class Visibility extends EventTarget {
   }
 }
 
-beforeEach(() => { resetForegroundFocus(); vi.useFakeTimers(); });
-afterEach(() => { resetForegroundFocus(); vi.useRealTimers(); });
+beforeEach(() => {
+  resetForegroundFocus();
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  resetForegroundFocus();
+  vi.useRealTimers();
+});
 
 it("updates both queue consumers on workspace/visibility changes and unwires on teardown", () => {
   const workspace = writable({ currentPath: "/a", openTabs: [{ path: "/a" }, { path: "/b" }] });
@@ -43,12 +49,23 @@ it("keeps two independent queues dormant through a 50,000-event background storm
   target.set("hidden");
   const workspace = writable({ currentPath: "/a", openTabs: [{ path: "/a" }, { path: "/b" }] });
   const calls = vi.fn<(key: string, isCurrent: () => boolean) => Promise<void>>(async () => {});
-  const queues = Array.from({ length: 2 }, () => createPacedQueue({
-    debounceMs: 200, maxWaitMs: 1_000, restMs: 1_000, capacity: 64,
-    run: calls, onError: vi.fn(), onOverflow: vi.fn(),
-  }));
-  const dispose = installBackgroundScope({ subscribe: workspace.subscribe, target,
-    apply: (scope) => { for (const queue of queues) queue.setScope(scope); },
+  const queues = Array.from({ length: 2 }, () =>
+    createPacedQueue({
+      debounceMs: 200,
+      maxWaitMs: 1_000,
+      restMs: 1_000,
+      capacity: 64,
+      run: calls,
+      onError: vi.fn(),
+      onOverflow: vi.fn(),
+    }),
+  );
+  const dispose = installBackgroundScope({
+    subscribe: workspace.subscribe,
+    target,
+    apply: (scope) => {
+      for (const queue of queues) queue.setScope(scope);
+    },
   });
   for (let i = 0; i < 50_000; i++) {
     for (const queue of queues) queue.enqueue(i % 2 ? "/a" : "/b");

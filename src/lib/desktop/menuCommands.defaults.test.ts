@@ -111,9 +111,7 @@ describe("Check for Updates from the menu", () => {
 
   it("omits the Releases page action when a failed check carries no releaseUrl", async () => {
     const error = vi.spyOn(toastStore, "error").mockImplementation(() => "" as never);
-    checkMock.mockResolvedValue(
-      result({ checked: false, updateAvailable: false, releaseUrl: "", error: "offline" }),
-    );
+    checkMock.mockResolvedValue(result({ checked: false, updateAvailable: false, releaseUrl: "", error: "offline" }));
     await checkUpdatesFromMenu();
     expect(error).toHaveBeenCalledWith(expect.stringContaining("offline"));
   });

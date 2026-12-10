@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  eventToAction,
-  kindForAction,
-  labelFor,
-  mergeEvents,
-  verdictOf,
-} from "./projection";
+import { eventToAction, kindForAction, labelFor, mergeEvents, verdictOf } from "./projection";
 import type { LedgerEvent } from "./types";
 import type { AgentActionEntry } from "../agents/activity";
 
@@ -124,15 +118,9 @@ describe("eventToAction", () => {
   });
 
   it("includes both canonical repository and ULID in durable identity", () => {
-    const base = eventToAction(
-      event({ id: 7, repo_path: "/repo/a", ulid: "01DURABLE000000000000000007" }),
-    );
-    const otherRepository = eventToAction(
-      event({ id: 7, repo_path: "/repo/b", ulid: "01DURABLE000000000000000007" }),
-    );
-    const otherUlid = eventToAction(
-      event({ id: 7, repo_path: "/repo/a", ulid: "01DURABLE000000000000000008" }),
-    );
+    const base = eventToAction(event({ id: 7, repo_path: "/repo/a", ulid: "01DURABLE000000000000000007" }));
+    const otherRepository = eventToAction(event({ id: 7, repo_path: "/repo/b", ulid: "01DURABLE000000000000000007" }));
+    const otherUlid = eventToAction(event({ id: 7, repo_path: "/repo/a", ulid: "01DURABLE000000000000000008" }));
 
     expect(base.identity).not.toBe(otherRepository.identity);
     expect(base.identity).not.toBe(otherUlid.identity);
@@ -214,9 +202,6 @@ describe("mergeEvents", () => {
       100,
     );
 
-    expect(merged.map((action) => action.label)).toEqual([
-      "older durable action",
-      "new ephemeral action",
-    ]);
+    expect(merged.map((action) => action.label)).toEqual(["older durable action", "new ephemeral action"]);
   });
 });

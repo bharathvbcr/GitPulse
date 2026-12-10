@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  moveRebaseItem,
+  rebasePlanProblem,
+  seedRebasePlan,
+  shouldReseed,
+  shouldSeed,
+  type PlannerAction,
+} from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -90,7 +97,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "a,b",
         seededSignature: "a",
-      })
+      }),
     ).toBe(true);
     expect(
       shouldReseed({
@@ -99,7 +106,7 @@ describe("shouldReseed", () => {
         dirty: true,
         currentSignature: "a,b",
         seededSignature: "a",
-      })
+      }),
     ).toBe(false);
   });
 
@@ -111,7 +118,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "a,b",
         seededSignature: "a,b",
-      })
+      }),
     ).toBe(false);
   });
 
@@ -123,7 +130,7 @@ describe("shouldReseed", () => {
         dirty: false,
         currentSignature: "z",
         seededSignature: "a",
-      })
+      }),
     ).toBe(false);
   });
 });

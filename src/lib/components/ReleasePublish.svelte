@@ -135,18 +135,16 @@
   <div class="flex flex-wrap items-center justify-between gap-2">
     <p class="min-w-0 text-meta text-textMuted">
       {#if latest}
-        Latest release <span class="font-mono text-textPrimary">{latest.tag_name}</span>{#if latest.published_at || latest.created_at}, {formatReleaseDate(latest.published_at || latest.created_at)}{/if}.
+        Latest release <span class="font-mono text-textPrimary">
+          {latest.tag_name}
+        </span>{#if latest.published_at || latest.created_at}, {formatReleaseDate(
+            latest.published_at || latest.created_at,
+          )}{/if}.
       {:else}
         No release has been published yet.
       {/if}
     </p>
-    <button
-      type="button"
-      class="gp-btn"
-      data-size="sm"
-      aria-expanded={open}
-      onclick={() => (open = !open)}
-    >
+    <button type="button" class="gp-btn" data-size="sm" aria-expanded={open} onclick={() => (open = !open)}>
       <Tag size={13} /> Push release tag…
     </button>
   </div>
@@ -179,7 +177,14 @@
         value={releaseTag}
         oninput={(event) => editTag(event.currentTarget.value)}
       />
-      <input class="gp-field w-full" maxlength="4096" placeholder="Release message" aria-label="Release message" bind:value={releaseMessage} oninput={() => (messageEdited = true)} />
+      <input
+        class="gp-field w-full"
+        maxlength="4096"
+        placeholder="Release message"
+        aria-label="Release message"
+        bind:value={releaseMessage}
+        oninput={() => (messageEdited = true)}
+      />
       <div class="rounded-lg bg-surfaceHover p-2">
         <Checkbox
           checked={releaseConfirmed}
@@ -189,9 +194,16 @@
         />
       </div>
       {#if error}
-        <div class="gp-notice" data-tone="danger" role="alert" data-secret-scan-blocked={secretScanBlocked || undefined}>
+        <div
+          class="gp-notice"
+          data-tone="danger"
+          role="alert"
+          data-secret-scan-blocked={secretScanBlocked || undefined}
+        >
           <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
-          <span class="min-w-0 flex-1 {secretScanBlocked ? 'whitespace-pre-wrap font-mono text-micro' : ''}">{error}</span>
+          <span class="min-w-0 flex-1 {secretScanBlocked ? 'whitespace-pre-wrap font-mono text-micro' : ''}">
+            {error}
+          </span>
         </div>
         {#if secretScanBlocked}
           <button
@@ -207,7 +219,13 @@
           </button>
         {/if}
       {/if}
-      <button type="button" class="gp-btn w-full justify-center" data-variant="primary" onclick={() => void publishRelease()} disabled={!canPush}>
+      <button
+        type="button"
+        class="gp-btn w-full justify-center"
+        data-variant="primary"
+        onclick={() => void publishRelease()}
+        disabled={!canPush}
+      >
         {#if publishing}<LoaderCircle size={14} class="animate-spin" />{:else}<Rocket size={14} />{/if} Push release tag
       </button>
     </div>

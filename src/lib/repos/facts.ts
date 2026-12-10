@@ -167,9 +167,7 @@ export function collectRepoFacts(
   return tabs.map((tab) => {
     const session = sessions[tab.id];
     const statuses = session?.statuses ?? [];
-    const current = session?.branches.find(
-      (branch) => branch.is_current || branch.name === session?.currentBranch,
-    );
+    const current = session?.branches.find((branch) => branch.is_current || branch.name === session?.currentBranch);
     let additions = 0;
     let deletions = 0;
     let churnPartial = false;

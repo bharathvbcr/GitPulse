@@ -68,9 +68,6 @@ export function isCommitSearchChord(e: {
  * repository palette there), so the surface does not decide. A key another
  * handler already took is not the field's.
  */
-export function fieldOwnsFindChord(state: {
-  hasRepository: boolean;
-  defaultPrevented: boolean;
-}): boolean {
+export function fieldOwnsFindChord(state: { hasRepository: boolean; defaultPrevented: boolean }): boolean {
   return state.hasRepository && !state.defaultPrevented;
 }

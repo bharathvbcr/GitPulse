@@ -15,7 +15,7 @@ const KEY = "gitpulse_interface_prefs";
 async function withStored<T>(
   stored: Record<string, unknown> | undefined,
   run: (
-    store: (typeof import("../interfaceStore"))["interfaceStore"],
+    store: typeof import("../interfaceStore")["interfaceStore"],
     storage: ReturnType<typeof memoryStorage>,
   ) => Promise<T> | T,
 ): Promise<T> {
@@ -114,9 +114,7 @@ describe("branch row layout read from storage", () => {
   });
 
   it("keeps a two-line that was saved with the current revision", async () => {
-    expect(
-      await layoutOf({ branchRowLayout: "two-line", branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV }),
-    ).toBe("two-line");
+    expect(await layoutOf({ branchRowLayout: "two-line", branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV })).toBe("two-line");
   });
 
   it("migrates once: a later deliberate two-line survives a restart", async () => {

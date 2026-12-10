@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  formatRunDetail,
-  formatRunSummary,
-  runPassed,
-  type TerminalRunResult,
-} from "./runResult";
+import { formatRunDetail, formatRunSummary, runPassed, type TerminalRunResult } from "./runResult";
 
 function result(overrides: Partial<TerminalRunResult> = {}): TerminalRunResult {
   return {
@@ -84,9 +79,7 @@ describe("formatRunDetail never discards a captured stream", () => {
   });
 
   it("distinguishes a silent success", () => {
-    expect(formatRunDetail(result({ exit_code: 0 }))).toContain(
-      "Command completed (exit 0)",
-    );
+    expect(formatRunDetail(result({ exit_code: 0 }))).toContain("Command completed (exit 0)");
   });
 });
 
@@ -128,9 +121,7 @@ describe("formatRunSummary stays a single usable line", () => {
   });
 
   it("skips leading blank lines rather than summarizing a command as nothing", () => {
-    expect(formatRunSummary(result({ stderr_tail: "\n\n   \nreal error here" }))).toBe(
-      "real error here",
-    );
+    expect(formatRunSummary(result({ stderr_tail: "\n\n   \nreal error here" }))).toBe("real error here");
   });
 
   it("falls back through stderr, then stdout, then the exit status", () => {
@@ -176,9 +167,7 @@ describe("formatRunSummary names the cause of a failed run", () => {
   it("skips rustc's file pointer and gutter instead of summarizing them", () => {
     const summary = formatRunSummary(
       result({
-        stderr_tail: [" --> src/lib.rs:10:5", "  |", "10 |     missing", "  |     ^^^^^^^", "error: boom"].join(
-          "\n",
-        ),
+        stderr_tail: [" --> src/lib.rs:10:5", "  |", "10 |     missing", "  |     ^^^^^^^", "error: boom"].join("\n"),
       }),
     );
     expect(summary).toBe("error: boom");

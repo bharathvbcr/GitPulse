@@ -9,12 +9,7 @@
  */
 import { invoke } from "../ipc/invoke";
 import type { Guarded } from "../stores/harnessStore";
-import type {
-  FirebaseBackendsReport,
-  FirebaseRolloutsReport,
-  FirebaseStatus,
-  RolloutCreateOutcome,
-} from "./types";
+import type { FirebaseBackendsReport, FirebaseRolloutsReport, FirebaseStatus, RolloutCreateOutcome } from "./types";
 
 export type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -24,10 +19,7 @@ export type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promi
  * Free: files plus a bounded CLI probe, no network and no credential. Safe to
  * call on panel mount, unlike everything below it.
  */
-export function getFirebaseStatus(
-  repoPath: string,
-  invokeFn: InvokeFn = invoke,
-): Promise<FirebaseStatus> {
+export function getFirebaseStatus(repoPath: string, invokeFn: InvokeFn = invoke): Promise<FirebaseStatus> {
   return invokeFn<FirebaseStatus>("cmd_firebase_status", { repoPath });
 }
 

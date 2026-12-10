@@ -147,7 +147,10 @@ describe("scrollPin", () => {
 
   it("enforces 96px/24px deadband hysteresis on pillVisible", () => {
     // Does not overflow -> never shows pill.
-    let fit = createScrollPinState({ autoScroll: true, initialMetrics: { scrollTop: 0, scrollHeight: 500, clientHeight: 600 } });
+    let fit = createScrollPinState({
+      autoScroll: true,
+      initialMetrics: { scrollTop: 0, scrollHeight: 500, clientHeight: 600 },
+    });
     fit = onUserIntent(fit, { kind: "wheel", deltaY: -10 }, 100);
     expect(fit.overflows).toBe(false);
     expect(fit.pillVisible).toBe(false);
@@ -162,14 +165,24 @@ describe("scrollPin", () => {
     expect(shouldShowLatestPill(s)).toBe(false);
 
     // Crosses 97 px from bottom -> pill becomes visible.
-    s = onScroll(s, { scrollTop: 1400 - (PILL_SHOW_THRESHOLD_PX + 1), scrollHeight: 2000, clientHeight: 600 }, 150, true);
+    s = onScroll(
+      s,
+      { scrollTop: 1400 - (PILL_SHOW_THRESHOLD_PX + 1), scrollHeight: 2000, clientHeight: 600 },
+      150,
+      true,
+    );
     expect(s.pillVisible).toBe(true);
     expect(shouldShowLatestPill(s)).toBe(true);
 
     // Scrolling back down into deadband (e.g. 50 px, or 25 px > 24 px) keeps pill visible (no flicker).
     s = onScroll(s, { scrollTop: 1400 - 50, scrollHeight: 2000, clientHeight: 600 }, 400, true);
     expect(s.pillVisible).toBe(true);
-    s = onScroll(s, { scrollTop: 1400 - (PILL_HIDE_THRESHOLD_PX + 1), scrollHeight: 2000, clientHeight: 600 }, 450, true);
+    s = onScroll(
+      s,
+      { scrollTop: 1400 - (PILL_HIDE_THRESHOLD_PX + 1), scrollHeight: 2000, clientHeight: 600 },
+      450,
+      true,
+    );
     expect(s.pillVisible).toBe(true);
 
     // Crossing <= 24 px hides pill cleanly.
@@ -237,9 +250,19 @@ describe("scrollPin", () => {
     let timeoutCase = createScrollPinState({ autoScroll: true, initialMetrics: bottom(2000, 600) });
     timeoutCase = onScroll(timeoutCase, { scrollTop: 800, scrollHeight: 2000, clientHeight: 600 }, 100, true);
     timeoutCase = startJump(timeoutCase, 200);
-    timeoutCase = onJumpTimeout(timeoutCase, { scrollTop: 1000, scrollHeight: 2000, clientHeight: 600 }, 200 + JUMP_TIMEOUT_MS - 1, true);
+    timeoutCase = onJumpTimeout(
+      timeoutCase,
+      { scrollTop: 1000, scrollHeight: 2000, clientHeight: 600 },
+      200 + JUMP_TIMEOUT_MS - 1,
+      true,
+    );
     expect(timeoutCase.jumping).toBe(true);
-    timeoutCase = onJumpTimeout(timeoutCase, { scrollTop: 1000, scrollHeight: 2000, clientHeight: 600 }, 200 + JUMP_TIMEOUT_MS, true);
+    timeoutCase = onJumpTimeout(
+      timeoutCase,
+      { scrollTop: 1000, scrollHeight: 2000, clientHeight: 600 },
+      200 + JUMP_TIMEOUT_MS,
+      true,
+    );
     expect(timeoutCase.jumping).toBe(false);
     expect(timeoutCase.pinned).toBe(false);
     expect(shouldShowLatestPill(timeoutCase)).toBe(true);
@@ -261,7 +284,10 @@ describe("scrollPin", () => {
   });
 
   it("respects autoScroll=false and ResizeObserver gating", () => {
-    let s = createScrollPinState({ autoScroll: false, initialMetrics: { scrollTop: 0, scrollHeight: 2000, clientHeight: 600 } });
+    let s = createScrollPinState({
+      autoScroll: false,
+      initialMetrics: { scrollTop: 0, scrollHeight: 2000, clientHeight: 600 },
+    });
     expect(s.pinned).toBe(false);
     expect(shouldShowLatestPill(s)).toBe(true);
     expect(shouldAutoScrollOnResize(s, false, true, true)).toBe(false);
@@ -291,7 +317,9 @@ describe("scrollPin", () => {
 
     // Toggling autoScroll dynamically:
     const scrolledUp = onScroll(pinnedState, { scrollTop: 800, scrollHeight: 2000, clientHeight: 600 }, 700, true);
-    expect(setAutoScroll(scrolledUp, true, { scrollTop: 800, scrollHeight: 2000, clientHeight: 600 }).pinned).toBe(false);
+    expect(setAutoScroll(scrolledUp, true, { scrollTop: 800, scrollHeight: 2000, clientHeight: 600 }).pinned).toBe(
+      false,
+    );
     expect(setAutoScroll(scrolledUp, true, bottom(2000, 600)).pinned).toBe(true);
   });
 });

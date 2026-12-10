@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "../ipc/invoke";
-import { POST_CONFIRM, postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled, type PostedVerifyStatus } from "./verifyStatus";
+import {
+  POST_CONFIRM,
+  postAvailability,
+  postConfirm,
+  postedSummary,
+  postVerifyResult,
+  setVerifyStatus,
+  verifyStatusEnabled,
+  type PostedVerifyStatus,
+} from "./verifyStatus";
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
 beforeEach(() => native.mockReset());
@@ -8,9 +17,19 @@ describe("verify status", () => {
   it("never comments or posts for real unless asked", async () => {
     native.mockResolvedValue({});
     await postVerifyResult("/repo", "task");
-    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", comment: false, dryRun: false });
+    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", {
+      repoPath: "/repo",
+      taskId: "task",
+      comment: false,
+      dryRun: false,
+    });
     await postVerifyResult("/repo", "task", { comment: true, dryRun: true });
-    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", { repoPath: "/repo", taskId: "task", comment: true, dryRun: true });
+    expect(native).toHaveBeenLastCalledWith("cmd_verify_status_post", {
+      repoPath: "/repo",
+      taskId: "task",
+      comment: true,
+      dryRun: true,
+    });
   });
   it("reads and saves the per-repository opt-in", async () => {
     native.mockResolvedValue(false);
@@ -28,7 +47,12 @@ describe("verify status", () => {
 describe("when the sheet may post", () => {
   it("is enabled only by an opt-in that was read as true", () => {
     expect(postAvailability(true, "", "/repo")).toEqual({ allowed: true, reason: "" });
-    for (const [enabled, error, path] of [[false, "", "/repo"], [null, "", "/repo"], [true, "denied", "/repo"], [true, "", "  "]] as const) {
+    for (const [enabled, error, path] of [
+      [false, "", "/repo"],
+      [null, "", "/repo"],
+      [true, "denied", "/repo"],
+      [true, "", "  "],
+    ] as const) {
       const out = postAvailability(enabled, error, path);
       expect(out.allowed).toBe(false);
       expect(out.reason.length).toBeGreaterThan(0);
@@ -42,7 +66,16 @@ describe("when the sheet may post", () => {
     expect(postConfirm(true).message).toContain("open pull requests");
   });
   it("says what a post did, surfaces comment notes, and says when a dry result sent nothing", () => {
-    const base: PostedVerifyStatus = { sha: "0123456789abcdef", state: "success", description: "", dry_run: false, status_posted: true, commented: [4, 9], comment_note: null, would_run: [] };
+    const base: PostedVerifyStatus = {
+      sha: "0123456789abcdef",
+      state: "success",
+      description: "",
+      dry_run: false,
+      status_posted: true,
+      commented: [4, 9],
+      comment_note: null,
+      would_run: [],
+    };
     expect(postedSummary(base)).toBe("Posted success for 0123456 and commented on #4, #9.");
     expect(postedSummary({ ...base, commented: [], comment_note: "no open pull request contains this commit" })).toBe(
       "Posted success for 0123456 (no open pull request contains this commit).",

@@ -32,22 +32,14 @@ describe("disambiguatePaths", () => {
   it("adds exactly one parent when that settles it", () => {
     // The regression: this repository's own head commit listed `mod.rs` eight
     // times and `plugin.json` three times, in a 224px column.
-    const map = disambiguatePaths([
-      "src/analyzer/mod.rs",
-      "src/codeintel/mod.rs",
-      "src/desktop/mod.rs",
-    ]);
+    const map = disambiguatePaths(["src/analyzer/mod.rs", "src/codeintel/mod.rs", "src/desktop/mod.rs"]);
     expect(map.get("src/analyzer/mod.rs")).toBe("analyzer");
     expect(map.get("src/codeintel/mod.rs")).toBe("codeintel");
     expect(map.get("src/desktop/mod.rs")).toBe("desktop");
   });
 
   it("goes deeper only for the paths that need it", () => {
-    const map = disambiguatePaths([
-      "a/deep/thing/mod.rs",
-      "b/deep/thing/mod.rs",
-      "solo/other.rs",
-    ]);
+    const map = disambiguatePaths(["a/deep/thing/mod.rs", "b/deep/thing/mod.rs", "solo/other.rs"]);
     expect(map.get("a/deep/thing/mod.rs")).toBe("a/deep/thing");
     expect(map.get("b/deep/thing/mod.rs")).toBe("b/deep/thing");
     // Unique from the first round: it never grew a prefix it did not need.
@@ -177,14 +169,13 @@ describe("buildRailRows tree mode", () => {
       mode: "tree",
       query: "",
     });
-    expect(result.rows.map((row) => [row.kind, row.kind === "dir" ? row.path : row.entry.path, row.depth]))
-      .toEqual([
-        ["file", "README.md", 0],
-        ["dir", "src", 0],
-        ["file", "src/a.ts", 1],
-        ["dir", "src/nested", 1],
-        ["file", "src/nested/b.ts", 2],
-      ]);
+    expect(result.rows.map((row) => [row.kind, row.kind === "dir" ? row.path : row.entry.path, row.depth])).toEqual([
+      ["file", "README.md", 0],
+      ["dir", "src", 0],
+      ["file", "src/a.ts", 1],
+      ["dir", "src/nested", 1],
+      ["file", "src/nested/b.ts", 2],
+    ]);
   });
 
   it("sums churn onto each ancestor directory", () => {
@@ -209,10 +200,7 @@ describe("buildRailRows tree mode", () => {
       query: "",
       isCollapsed: (dir) => dir === "src",
     });
-    expect(result.rows.map((row) => (row.kind === "dir" ? row.path : row.entry.path))).toEqual([
-      "README.md",
-      "src",
-    ]);
+    expect(result.rows.map((row) => (row.kind === "dir" ? row.path : row.entry.path))).toEqual(["README.md", "src"]);
   });
 
   it("emits both sides of a staged/unstaged path under one directory", () => {
@@ -231,10 +219,7 @@ describe("buildRailRows tree mode", () => {
       mode: "tree",
       query: "docs",
     });
-    expect(result.rows.map((row) => (row.kind === "dir" ? row.path : row.entry.path))).toEqual([
-      "docs",
-      "docs/b.md",
-    ]);
+    expect(result.rows.map((row) => (row.kind === "dir" ? row.path : row.entry.path))).toEqual(["docs", "docs/b.md"]);
   });
 
   it("keeps a path the shared tree builder rejects rather than dropping it", () => {
@@ -318,8 +303,7 @@ describe("entryMatchesQuery / filterNote", () => {
 
 describe("row names", () => {
   const nameOf = (over: Partial<RailEntry>) =>
-    (buildRailRows({ entries: [entry("x", over)], mode: "list", query: "" })
-      .rows[0] as RailFileRow).name;
+    (buildRailRows({ entries: [entry("x", over)], mode: "list", query: "" }).rows[0] as RailFileRow).name;
 
   it("names a file by its basename", () => {
     expect(nameOf({ path: "src/lib/a.ts" })).toBe("a.ts");

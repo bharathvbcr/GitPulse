@@ -179,7 +179,7 @@ describe("HtmlPreviewViewer contracts", () => {
     expect(source).toContain('aria-orientation="horizontal"');
     expect(source).toContain('aria-orientation="vertical"');
     expect(source).toContain("use:fileSearchControl={previewSearchController}");
-    expect(source).toContain("const iframeKey = $derived(`${repoPath ?? \"\"}\\0${filePath}\\0${refreshNonce}`);");
+    expect(source).toContain('const iframeKey = $derived(`${repoPath ?? ""}\\0${filePath}\\0${refreshNonce}`);');
     expect(source).toContain("{#key iframeKey}");
     expect(source).toContain("REVEAL_TTL_MS");
     expect(source).toContain('data-testid="html-split-orientation-toggle"');

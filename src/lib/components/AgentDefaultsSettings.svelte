@@ -14,17 +14,8 @@
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
-  import {
-    agentDefaultsStore,
-    loadAgentDefaults,
-    saveAgentDefaults,
-  } from "../stores/agentDefaultsStore";
-  import {
-    BYPASS_MODE,
-    PERMISSION_LABELS,
-    isPermissionMode,
-    type PermissionMode,
-  } from "../terminal/agentDefaults";
+  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import { BYPASS_MODE, PERMISSION_LABELS, isPermissionMode, type PermissionMode } from "../terminal/agentDefaults";
   import { launcherLabel, type LauncherKind } from "../terminal/tabs";
   import { formatError } from "../ui/formatError";
 
@@ -73,24 +64,21 @@
     }
   }
 
-  const chosen = (launcher: LauncherKind): PermissionMode | "" =>
-    view.defaults.permission[launcher] ?? INHERIT;
+  const chosen = (launcher: LauncherKind): PermissionMode | "" => view.defaults.permission[launcher] ?? INHERIT;
 
   /**
    * Launchers whose stored default turns permission checks off. Listed rather
    * than counted: a reader who set one months ago should be able to see which
    * one without opening each select.
    */
-  const bypassing = $derived(
-    view.launchers.filter((launcher) => view.defaults.permission[launcher] === BYPASS_MODE),
-  );
+  const bypassing = $derived(view.launchers.filter((launcher) => view.defaults.permission[launcher] === BYPASS_MODE));
 </script>
 
 <div data-setting="agent-defaults">
   <h3 class="gp-label mb-1.5">Agent launch defaults</h3>
   <p class="text-textMuted text-micro leading-snug mb-2">
-    How much a coding agent may do when you start it from a terminal tab. Applies to new
-    sessions; a task handed to an agent keeps the permission mode chosen for that task.
+    How much a coding agent may do when you start it from a terminal tab. Applies to new sessions; a task handed to an
+    agent keeps the permission mode chosen for that task.
   </p>
 
   {#if error}
@@ -108,7 +96,8 @@
         </label>
         <select
           id="gp-agent-default-{launcher}"
-          class="gp-select text-meta flex-1 min-w-0" data-size="sm"
+          class="gp-select text-meta flex-1 min-w-0"
+          data-size="sm"
           data-testid="agent-default-{launcher}"
           disabled={busy}
           value={chosen(launcher)}
@@ -132,15 +121,12 @@
     <!-- Named rather than counted, and phrased as what will happen rather than
          as a warning about what was chosen: the reader chose it deliberately,
          and what they need is the reminder that it is still in force. -->
-    <div
-      class="flex items-start gap-1.5 text-warn text-micro mt-2.5"
-      data-testid="agent-defaults-bypass-note"
-    >
+    <div class="flex items-start gap-1.5 text-warn text-micro mt-2.5" data-testid="agent-defaults-bypass-note">
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span>
         {bypassing.map(launcherLabel).join(" and ")}
-        {bypassing.length > 1 ? "start" : "starts"} with no permission checks and no sandbox.
-        Waylode asks you to confirm each of those sessions before it opens.
+        {bypassing.length > 1 ? "start" : "starts"} with no permission checks and no sandbox. Waylode asks you to confirm
+        each of those sessions before it opens.
       </span>
     </div>
   {/if}

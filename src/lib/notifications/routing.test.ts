@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  isWithinQuietHours,
-  notificationRoutingStore,
-  routeNotification,
-  severityFromToastKind,
-} from "./routing";
+import { isWithinQuietHours, notificationRoutingStore, routeNotification, severityFromToastKind } from "./routing";
 
 describe("isWithinQuietHours", () => {
   it("handles same-day and overnight quiet-hour ranges", () => {

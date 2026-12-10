@@ -7,10 +7,7 @@ import DeliveryTimeline from "./DeliveryTimeline.svelte";
 import { TIMELINE_PREVIEW_COUNT, type TimelineRow } from "../delivery/timeline";
 import type { MonitorPhase } from "../delivery/phase";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DeliveryTimeline.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DeliveryTimeline.svelte"), "utf8");
 
 const T0 = Date.parse("2026-09-17T08:00:00Z");
 
@@ -158,7 +155,7 @@ describe("DeliveryTimeline collapsed listing", () => {
     });
     expect(countAttr(body, "data-delivery-row=")).toBe(TIMELINE_PREVIEW_COUNT);
     expect(body).not.toContain("Show all");
-    expect(body).not.toContain('data-delivery-expand');
+    expect(body).not.toContain("data-delivery-expand");
   });
 
   it("never dresses a failed listing as an empty preview", () => {

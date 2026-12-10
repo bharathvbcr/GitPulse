@@ -309,9 +309,7 @@ export function outgoingText(view: CrashReportView, text: string): string {
 
 /** The recent-log section on its own, so the checkbox can add and remove it exactly. */
 export function logsSection(view: CrashReportView): string {
-  const lines = view.log_tail
-    .slice(-MAX_REPORT_LOG_LINES)
-    .map((line) => scrubHomeDir(line, view.home_dir));
+  const lines = view.log_tail.slice(-MAX_REPORT_LOG_LINES).map((line) => scrubHomeDir(line, view.home_dir));
   let text = lines.join("\n");
   if (utf8Length(text) > MAX_REPORT_LOG_BYTES) {
     // Keep the end: the last lines before the crash are the ones that matter.
@@ -366,7 +364,12 @@ export function withLogs(text: string, view: CrashReportView, include: boolean):
   if (include) {
     return text.includes(section) ? text : truncateUtf8(text.trimEnd() + "\n\n" + section, MAX_BODY_BYTES);
   }
-  return text.includes(section) ? text.replace("\n\n" + section, "").replace(section, "").trimEnd() : text;
+  return text.includes(section)
+    ? text
+        .replace("\n\n" + section, "")
+        .replace(section, "")
+        .trimEnd()
+    : text;
 }
 
 export interface IssuePayload {

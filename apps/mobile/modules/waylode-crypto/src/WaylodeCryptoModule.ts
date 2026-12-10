@@ -40,9 +40,7 @@ function resolveNativeBinding(): NativeWaylodeCryptoBinding {
 /**
  * Test-only hook for injecting a mock native binding in Node/Vitest unit tests.
  */
-export function __setWaylodeCryptoBindingForTests(
-  binding: NativeWaylodeCryptoBinding | null,
-): void {
+export function __setWaylodeCryptoBindingForTests(binding: NativeWaylodeCryptoBinding | null): void {
   injectedBindingForTests = binding;
 }
 
@@ -65,11 +63,7 @@ export const WaylodeCrypto = {
     return resolveNativeBinding().hashCanonical(toolName, toolInputJson, cwd);
   },
 
-  async renderCanonicalToolInput(
-    toolName: string,
-    toolInputJson: string,
-    cwd: string,
-  ): Promise<string> {
+  async renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string> {
     return resolveNativeBinding().renderCanonicalToolInput(toolName, toolInputJson, cwd);
   },
 
@@ -79,12 +73,7 @@ export const WaylodeCrypto = {
     timestampMs: number,
     bodyBytesB64: string,
   ): Promise<RelayAuthHeaders> {
-    const headers = await resolveNativeBinding().signRelayRequest(
-      method,
-      requestUri,
-      timestampMs,
-      bodyBytesB64,
-    );
+    const headers = await resolveNativeBinding().signRelayRequest(method, requestUri, timestampMs, bodyBytesB64);
     assertNoRawKeyMaterial(headers, "signRelayRequest");
     return headers;
   },
@@ -97,18 +86,12 @@ export const WaylodeCrypto = {
     if (previewCtB64.length === 0) {
       throw new Error("preview_ct_b64 must be non-empty");
     }
-    const preview = await resolveNativeBinding().openPreview(
-      previewCtB64,
-      senderEd25519PubB64,
-      expectedSenderDeviceId,
-    );
+    const preview = await resolveNativeBinding().openPreview(previewCtB64, senderEd25519PubB64, expectedSenderDeviceId);
     assertNoRawKeyMaterial(preview, "openPreview");
     return preview;
   },
 
-  async tunnelInitiatorNew(
-    params: TunnelInitiatorParams,
-  ): Promise<{ session_id: string; handshake_init_b64: string }> {
+  async tunnelInitiatorNew(params: TunnelInitiatorParams): Promise<{ session_id: string; handshake_init_b64: string }> {
     const init = await resolveNativeBinding().tunnelInitiatorNew(params);
     assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
     return init;
@@ -148,9 +131,7 @@ export const WaylodeCrypto = {
    * + `hash_canonical`, verifies `expected_input_sha256`, renders the exact canonical bytes
    * natively, prompts FaceID/TouchID/BiometricPrompt, and signs with the hardware P-256 key.
    */
-  async presentApprovalSheet(
-    request: NativeApprovalSheetRequest,
-  ): Promise<NativeApprovalSheetOutcome> {
+  async presentApprovalSheet(request: NativeApprovalSheetRequest): Promise<NativeApprovalSheetOutcome> {
     const nowSec = Math.floor(Date.now() / 1000);
     if (request.expires_at <= nowSec) {
       return {
@@ -180,9 +161,7 @@ export const WaylodeCrypto = {
    * hashes UTF-8 text via Rust (`text_sha256`), prompts biometrics, and signs
    * `gitpulse-steering/v1\n` + canonical JSON using the hardware P-256 key.
    */
-  async presentSteeringConfirmSheet(
-    request: NativeSteeringSheetRequest,
-  ): Promise<NativeSteeringSheetOutcome> {
+  async presentSteeringConfirmSheet(request: NativeSteeringSheetRequest): Promise<NativeSteeringSheetOutcome> {
     if (!request.text || request.text.trim().length === 0) {
       return {
         status: "error",
@@ -193,9 +172,7 @@ export const WaylodeCrypto = {
     assertNoRawKeyMaterial(outcome, "presentSteeringConfirmSheet");
     if (outcome.status === "signed") {
       if (!outcome.signed_confirm) {
-        throw new Error(
-          "Native steering sheet returned status='signed' without signed_confirm.",
-        );
+        throw new Error("Native steering sheet returned status='signed' without signed_confirm.");
       }
       assertValidSignedSteeringConfirm(outcome.signed_confirm);
       const sc = outcome.signed_confirm;
@@ -223,10 +200,7 @@ export const WaylodeCrypto = {
    * Explicitly rejects `allow_once` (Opus M1).
    */
   async signDenyWithoutApprove(request: DenyOnlySignRequest): Promise<SignedApprovalDecision> {
-    if (
-      (request.decision as string) !== "deny" &&
-      (request.decision as string) !== "deny_and_interrupt"
-    ) {
+    if ((request.decision as string) !== "deny" && (request.decision as string) !== "deny_and_interrupt") {
       throw new Error(
         `SECURITY VIOLATION (Opus M1): signDenyWithoutApprove forbids "${String(request.decision)}". Approvals MUST open the native full-bytes confirmation sheet.`,
       );
@@ -234,16 +208,12 @@ export const WaylodeCrypto = {
     const signed = await resolveNativeBinding().signDenyDecision(request);
     assertValidSignedApprovalDecision(signed);
     if (signed.decision === "allow_once") {
-      throw new Error(
-        "SECURITY VIOLATION (Opus M1): Native deny path unexpectedly returned allow_once.",
-      );
+      throw new Error("SECURITY VIOLATION (Opus M1): Native deny path unexpectedly returned allow_once.");
     }
     return signed;
   },
 
-  async verifyApprovalDecision(
-    params: VerifyApprovalDecisionParams,
-  ): Promise<ApprovalDecisionKind> {
+  async verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind> {
     const parsed = JSON.parse(params.decision_json) as unknown;
     assertValidSignedApprovalDecision(parsed);
     return resolveNativeBinding().verifyApprovalDecision(params);

@@ -7,16 +7,28 @@ const { quitRisks } = await import("./quitGuard");
 import type { TerminalSessionRecord } from "./sessionRegistry";
 
 const record = (patch: Partial<TerminalSessionRecord>): TerminalSessionRecord => ({
-  key: "k", repoPath: "/repos/app", label: "Shell", status: "running", close: async () => {}, ...patch,
+  key: "k",
+  repoPath: "/repos/app",
+  label: "Shell",
+  status: "running",
+  close: async () => {},
+  ...patch,
 });
 const listing = (id: string, launcher: string | null = "claude") => ({
-  id, shell: "claude", cwd: "/repos/app", repo: "/repos/app", launcher, run_id: null, detached: true,
+  id,
+  shell: "claude",
+  cwd: "/repos/app",
+  repo: "/repos/app",
+  launcher,
+  run_id: null,
+  detached: true,
 });
 
 function host(sessions: unknown, contexts: Record<string, unknown> = {}) {
   return vi.fn(async (command: string, args?: Record<string, unknown>) => {
     if (command === "cmd_terminal_sessions") return sessions;
-    if (command === "cmd_terminal_context") return contexts[String(args?.sessionId)] ?? { process: null, busy: false, cwd: null, repo_dir: null };
+    if (command === "cmd_terminal_context")
+      return contexts[String(args?.sessionId)] ?? { process: null, busy: false, cwd: null, repo_dir: null };
     throw new Error(`unexpected ${command}`);
   }) as never;
 }
@@ -58,8 +70,13 @@ describe("what quitting would end", () => {
 
   it("goes ahead on what it knows when a question cannot be answered, and says so", async () => {
     const onError = vi.fn();
-    const invoke = vi.fn(async () => { throw new Error("host busy"); }) as never;
-    const risks = await quitRisks([record({ key: "a", label: "Claude", launcher: "claude", sessionId: "t" })], { invoke, onError });
+    const invoke = vi.fn(async () => {
+      throw new Error("host busy");
+    }) as never;
+    const risks = await quitRisks([record({ key: "a", label: "Claude", launcher: "claude", sessionId: "t" })], {
+      invoke,
+      onError,
+    });
     expect(risks).toEqual([{ label: "Claude", repoPath: "/repos/app" }]);
     expect(onError).toHaveBeenCalledWith("the host's session list", expect.any(Error));
   });

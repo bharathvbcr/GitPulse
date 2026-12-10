@@ -33,9 +33,7 @@ describe("EditorConflictBanner", () => {
   });
 
   it("explains what Overwrite does to a file the editor cannot round-trip, and says nothing otherwise", () => {
-    expect(render(EditorConflictBanner, { props }).body).not.toContain(
-      "editor-conflict-overwrite-note",
-    );
+    expect(render(EditorConflictBanner, { props }).body).not.toContain("editor-conflict-overwrite-note");
     const note = overwriteNote({ invalid_utf8_bytes: 0, eol: "mixed" });
     const { body } = render(EditorConflictBanner, { props: { ...props, overwriteNote: note } });
     expect(body).toContain("editor-conflict-overwrite-note");

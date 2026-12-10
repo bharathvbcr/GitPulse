@@ -12,9 +12,7 @@ function snap(...mods: InstalledModView[]): ModsSnapshot {
 describe("describeSlotNode", () => {
   it("names the text of a text slot and the label and action of a button", () => {
     expect(describeSlotNode({ kind: "text", text: "hi" })).toBe('text "hi"');
-    expect(describeSlotNode({ kind: "button", label: "Go", actionId: "app.quit" })).toBe(
-      'button "Go" runs app.quit',
-    );
+    expect(describeSlotNode({ kind: "button", label: "Go", actionId: "app.quit" })).toBe('button "Go" runs app.quit');
   });
   it("shows a button with no action as having none, never as a bare kind", () => {
     expect(describeSlotNode({ kind: "button", label: "Go" })).toBe('button "Go" runs (none)');

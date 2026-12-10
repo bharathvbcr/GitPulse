@@ -38,7 +38,8 @@ describe("readFileWriteError", () => {
       { code: "refused", message: "   " },
       { code: "exploded", message: "m" },
       { message: "no code" },
-    ]) expect(readFileWriteError(bad), JSON.stringify(bad)).toBeNull();
+    ])
+      expect(readFileWriteError(bad), JSON.stringify(bad)).toBeNull();
   });
 });
 

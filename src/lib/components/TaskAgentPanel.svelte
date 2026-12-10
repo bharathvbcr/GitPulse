@@ -28,15 +28,49 @@
   import SendToAgent from "./SendToAgent.svelte";
   import TaskHandoffForm from "./TaskHandoffForm.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { attemptNotices, clearAttemptNotice, consumeTaskTerminal, noteAttempt, pruneTaskTerminals, taskTerminalRequests } from "../terminal/taskLaunches";
+  import {
+    attemptNotices,
+    clearAttemptNotice,
+    consumeTaskTerminal,
+    noteAttempt,
+    pruneTaskTerminals,
+    taskTerminalRequests,
+  } from "../terminal/taskLaunches";
   import { closeWithConfirmation, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
-  import { attemptWorktreeOffer, discardAttemptWorktree, mergeAttemptWorktree, mergeTargetLabel, reviewAttemptChanges } from "../workbench/attemptWorktree";
+  import {
+    attemptStartNote,
+    openAttemptCheckout,
+    queuedTerminalNote,
+    resumeTaskConversation,
+    showAttemptTerminal,
+    stopWatchingAttempt,
+    trustAttemptCheckout,
+  } from "../workbench/taskTerminal";
+  import {
+    attemptWorktreeOffer,
+    discardAttemptWorktree,
+    mergeAttemptWorktree,
+    mergeTargetLabel,
+    reviewAttemptChanges,
+  } from "../workbench/attemptWorktree";
   import { describeCheckout } from "../terminal/checkoutLabel";
-  import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
+  import {
+    asksForReader,
+    attemptStage,
+    checkoutChanges,
+    monitorAttempt,
+    orderMonitored,
+    readPendingRequests,
+    releasedNote,
+    requestsLine,
+    waitingLabel,
+    type MonitorContext,
+    type MonitoredAttempt,
+    type PendingRequests,
+  } from "../workbench/taskSessions";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { repoStore } from "../stores/repoStore";
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
@@ -73,7 +107,16 @@
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import type { OpenTabRef } from "../workbench/openMembership";
 
-  let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
+  let {
+    task,
+    repositories,
+    openTabs = [],
+    disabled = false,
+    dirty = false,
+    active = true,
+    onCount,
+    onAttention,
+  }: {
     task: Task;
     repositories: Repository[];
     openTabs?: OpenTabRef[];
@@ -147,7 +190,12 @@
    * store answers. Keyed by the id the run will have, so the row the run
    * then fills is the same row.
    */
-  let preparing = $state<{ id: string; provider: TaskRun["provider"]; kind: TaskRun["kind"]; worktree: boolean } | null>(null);
+  let preparing = $state<{
+    id: string;
+    provider: TaskRun["provider"];
+    kind: TaskRun["kind"];
+    worktree: boolean;
+  } | null>(null);
   let runs = $state<TaskRun[]>([]);
   let total = $state(0);
   let cursor = $state<string | null>(null);
@@ -158,7 +206,9 @@
    * row would keep offering Merge and Discard on a directory that is gone.
    */
   let removedWorktrees = $state<ReadonlySet<string>>(new Set());
-  const worktreeRemoved = (runId: string) => { removedWorktrees = new Set(removedWorktrees).add(runId); };
+  const worktreeRemoved = (runId: string) => {
+    removedWorktrees = new Set(removedWorktrees).add(runId);
+  };
   let decisionRefresh = $state(0);
   let expandedForm = $state<boolean | null>(null);
   /**
@@ -192,17 +242,17 @@
   /** What each row action was doing, as a bare verb and its object, for the failure line. */
   const ACTION_FAILURES: Record<string, readonly [verb: string, object: string]> = {
     "Opening terminal": ["open", "the terminal"],
-    "Trusting": ["trust", "the checkout"],
+    Trusting: ["trust", "the checkout"],
     "Opening conversation": ["open", "the conversation"],
-    "Stopping": ["stop", "the agent"],
-    "Canceling": ["cancel", "the preparation"],
-    "Resuming": ["resume", "the run"],
-    "Releasing": ["release", "the checkout"],
+    Stopping: ["stop", "the agent"],
+    Canceling: ["cancel", "the preparation"],
+    Resuming: ["resume", "the run"],
+    Releasing: ["release", "the checkout"],
     "Reading output": ["read", "the output"],
     "Opening checkout": ["open", "the checkout"],
     "Opening changes": ["open", "the changes"],
-    "Merging": ["merge", "the worktree"],
-    "Discarding": ["discard", "the worktree"],
+    Merging: ["merge", "the worktree"],
+    Discarding: ["discard", "the worktree"],
   };
   const STAGE_TONES = { live: "accent", ask: "warn", bad: "danger", done: "neutral" } as const;
 
@@ -248,16 +298,21 @@
   const anyLive = $derived(live.length > 0);
   /** The attempt being prepared, until a run with its id is on the pane. */
   const pendingRow = $derived(preparing && !allRuns.some((run) => run.id === preparing?.id) ? preparing : null);
-  const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock)).sort((a, b) => b.created_at - a.created_at));
+  const ended = $derived(
+    allRuns.filter((run) => !runHoldsCheckout(run, clock)).sort((a, b) => b.created_at - a.created_at),
+  );
   // `asksForReader` reads a module flag Svelte cannot track. Reading the bell
   // setting first is what recomputes the count when it flips; the store pushes
   // the flag in before it notifies, so the recount sees the new answer.
-  const askingCount = $derived(($interfaceStore.bellAsksForReader, monitored.filter((row) => asksForReader(row.tone)).length));
+  const askingCount = $derived(
+    ($interfaceStore.bellAsksForReader, monitored.filter((row) => asksForReader(row.tone)).length),
+  );
   // Null means "nobody has chosen"; the default follows whether a run is live,
   // and waits for a first successful read: an unread history is not an empty one.
   const formOpen = $derived(expandedForm ?? (readOnce && live.length === 0));
   const summary = $derived.by(() => {
-    if (!total && !allRuns.length) return historyError ? "Couldn't read runs." : loading ? "Reading runs…" : "No runs yet.";
+    if (!total && !allRuns.length)
+      return historyError ? "Couldn't read runs." : loading ? "Reading runs…" : "No runs yet.";
     const floor = liveComplete ? "" : "at least ";
     const working = live.length ? `${floor}${live.length} working now` : "Nothing working now";
     const asking = askingCount ? ` · ${askingCount} ${askingCount === 1 ? "needs" : "need"} you` : "";
@@ -265,8 +320,12 @@
     return `${working}${asking} · ${count} ${count === 1 ? "run" : "runs"}`;
   });
 
-  $effect(() => { onCount?.(live.length); });
-  $effect(() => { onAttention?.(askingCount); });
+  $effect(() => {
+    onCount?.(live.length);
+  });
+  $effect(() => {
+    onAttention?.(askingCount);
+  });
 
   $effect(() => {
     // Ticks only while there is a working attempt to describe and the page
@@ -276,11 +335,27 @@
     // moved between two runs (always, on a slow host) until Svelte gave up with effect_update_depth_exceeded.
     if (!active || !anyLive) return;
     let interval: ReturnType<typeof setInterval> | null = null;
-    const start = () => { if (!interval && !readBackgroundDocument()) { now = Date.now(); interval = setInterval(() => { now = Date.now(); }, 1000); } };
-    const stop = () => { if (interval) clearInterval(interval); interval = null; };
+    const start = () => {
+      if (!interval && !readBackgroundDocument()) {
+        now = Date.now();
+        interval = setInterval(() => {
+          now = Date.now();
+        }, 1000);
+      }
+    };
+    const stop = () => {
+      if (interval) clearInterval(interval);
+      interval = null;
+    };
     start();
-    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => { if (readBackgroundDocument()) stop(); else start(); });
-    return () => { unbind(); stop(); };
+    const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, () => {
+      if (readBackgroundDocument()) stop();
+      else start();
+    });
+    return () => {
+      unbind();
+      stop();
+    };
   });
 
   function schedule() {
@@ -299,7 +374,10 @@
       active: true,
     });
     if (delay === null) return;
-    timer = setTimeout(() => { timer = null; void refresh(); }, delay);
+    timer = setTimeout(() => {
+      timer = null;
+      void refresh();
+    }, delay);
   }
   async function refresh(more = false) {
     if (loading || disposed || !active) return;
@@ -307,7 +385,7 @@
     const ticket = generation;
     try {
       const [page, working] = await Promise.all([
-        listTaskRuns(task.id, more ? cursor ?? undefined : undefined),
+        listTaskRuns(task.id, more ? (cursor ?? undefined) : undefined),
         more ? null : listLiveTaskRuns(task.id),
       ]);
       if (disposed || ticket !== generation) return;
@@ -317,9 +395,14 @@
       // live read has ended since, and is not shown as running.
       runs = mergeLoadedPage(runs, page.items, {
         more,
-        dropStale: working?.complete ? (row) => runHoldsCheckout(row, Date.now()) && !working.runs.some((live) => live.id === row.id) : undefined,
+        dropStale: working?.complete
+          ? (row) => runHoldsCheckout(row, Date.now()) && !working.runs.some((live) => live.id === row.id)
+          : undefined,
       });
-      if (working) { liveRuns = working.runs; liveComplete = working.complete; }
+      if (working) {
+        liveRuns = working.runs;
+        liveComplete = working.complete;
+      }
       if (more) pagedBeyond = true;
       total = page.total;
       if (more || !pagedBeyond) cursor = page.next_cursor;
@@ -331,8 +414,12 @@
       historyError = "";
       readOnce = true;
       if (working) void readPending(working.runs, ticket);
-    } catch (cause) { if (!disposed && ticket === generation) historyError = failure("read", "the runs", cause); }
-    finally { loading = false; schedule(); }
+    } catch (cause) {
+      if (!disposed && ticket === generation) historyError = failure("read", "the runs", cause);
+    } finally {
+      loading = false;
+      schedule();
+    }
   }
   /**
    * How many requests each working managed attempt is waiting on. A run whose
@@ -346,20 +433,40 @@
   }
   /** Replaces a run wherever this pane holds it. */
   function replaceRun(next: TaskRun) {
-    runs = runs.map((item) => item.id === next.id ? next : item);
-    liveRuns = liveRuns.map((item) => item.id === next.id ? next : item);
+    runs = runs.map((item) => (item.id === next.id ? next : item));
+    liveRuns = liveRuns.map((item) => (item.id === next.id ? next : item));
   }
   $effect(() => {
-    if (!active) { if (timer) clearTimeout(timer); timer = null; return; }
-    untrack(() => { void refresh(); });
+    if (!active) {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      return;
+    }
+    untrack(() => {
+      void refresh();
+    });
     const wake = () => {
-      if (readBackgroundDocument()) { if (timer) { clearTimeout(timer); timer = null; } return; }
+      if (readBackgroundDocument()) {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        return;
+      }
       void refresh();
     };
     const unbind = bindForegroundChanges(document, typeof window === "undefined" ? null : window, wake);
-    return () => { unbind(); if (timer) clearTimeout(timer); timer = null; };
+    return () => {
+      unbind();
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
   });
-  onDestroy(() => { disposed = true; generation += 1; if (timer) clearTimeout(timer); });
+  onDestroy(() => {
+    disposed = true;
+    generation += 1;
+    if (timer) clearTimeout(timer);
+  });
 
   /** Puts a run on the pane (history first), counted once whichever callback brings it. */
   function admit(run: TaskRun) {
@@ -421,18 +528,19 @@
    */
   async function act(run: Pick<TaskRun, "id">, how: { label: string; mutates: boolean }, work: () => Promise<void>) {
     if (!canAct(run.id, inflight, mutationHolder, how.mutates)) {
-      if (!inflight[run.id]) say(run.id, "note", slotHeldNote(run.id, inflight, mutationHolder) ?? "Another run's action is running.");
+      if (!inflight[run.id])
+        say(run.id, "note", slotHeldNote(run.id, inflight, mutationHolder) ?? "Another run's action is running.");
       return;
     }
     inflight = { ...inflight, [run.id]: how.label };
     if (how.mutates) mutationHolder = run.id;
     unsay(run.id);
-    try { await work(); }
-    catch (cause) {
+    try {
+      await work();
+    } catch (cause) {
       const [verb, object] = ACTION_FAILURES[how.label] ?? ["finish", "the action"];
       say(run.id, "error", failure(verb, object, cause));
-    }
-    finally {
+    } finally {
       if (!disposed) {
         const rest = { ...inflight };
         delete rest[run.id];
@@ -463,9 +571,13 @@
   function stopSession(run: TaskRun, record: TerminalSessionRecord) {
     return act(run, { label: "Stopping", mutates: false }, async () => {
       if (!(await closeWithConfirmation(record))) return;
-      say(run.id, "note", record.taskRunId === run.id
-        ? `${PROVIDER_LABELS[run.provider] ?? run.provider} was stopped. The run has ended; start a new one to continue.`
-        : "The resumed conversation was stopped.");
+      say(
+        run.id,
+        "note",
+        record.taskRunId === run.id
+          ? `${PROVIDER_LABELS[run.provider] ?? run.provider} was stopped. The run has ended; start a new one to continue.`
+          : "The resumed conversation was stopped.",
+      );
     });
   }
   function cancel(run: TaskRun) {
@@ -485,12 +597,24 @@
     replaceRun(current);
     reviewingRunID = current.id;
     // Recovered: whatever failure was recorded for its start is history.
-    if (current.state === "running") noteAttempt(current.id, "running", `Managed ${PROVIDER_LABELS[current.provider]} is running.`);
-    say(current.id, "note", current.state === "running" ? `Managed ${PROVIDER_LABELS[current.provider]} started. Review its requests below.` : `Managed run: ${current.state}.`);
+    if (current.state === "running")
+      noteAttempt(current.id, "running", `Managed ${PROVIDER_LABELS[current.provider]} is running.`);
+    say(
+      current.id,
+      "note",
+      current.state === "running"
+        ? `Managed ${PROVIDER_LABELS[current.provider]} started. Review its requests below.`
+        : `Managed run: ${current.state}.`,
+    );
   }
-  function resumeManaged(run: TaskRun) { return act(run, { label: "Resuming", mutates: true }, () => manage(run)); }
+  function resumeManaged(run: TaskRun) {
+    return act(run, { label: "Resuming", mutates: true }, () => manage(run));
+  }
   function stopManaged(run: TaskRun) {
-    return act(run, { label: "Stopping", mutates: false }, async () => { await stopManagedRun(run.id); say(run.id, "note", "Stop requested. Waiting for process confirmation."); });
+    return act(run, { label: "Stopping", mutates: false }, async () => {
+      await stopManagedRun(run.id);
+      say(run.id, "note", "Stop requested. Waiting for process confirmation.");
+    });
   }
   /**
    * Ask the host to free a checkout this attempt still holds. It decides on
@@ -506,14 +630,22 @@
     });
   }
   function inspect(run: TaskRun) {
-    return act(run, { label: "Reading output", mutates: false }, async () => { const current = await getTaskRun(run.id); if (!disposed) detail = current; });
+    return act(run, { label: "Reading output", mutates: false }, async () => {
+      const current = await getTaskRun(run.id);
+      if (!disposed) detail = current;
+    });
   }
   function resume(run: TaskRun) {
     return act(run, { label: "Resuming", mutates: true }, async () => {
       const result = await resumeTaskConversation(run);
       if (result.outcome === "unavailable") say(run.id, "note", result.reason);
       else if (result.outcome === "queued") say(run.id, "note", queuedTerminalNote(run.cwd));
-      else say(run.id, "note", "Resuming the conversation in its checkout. It is listed under this run; Show conversation to continue it.");
+      else
+        say(
+          run.id,
+          "note",
+          "Resuming the conversation in its checkout. It is listed under this run; Show conversation to continue it.",
+        );
     });
   }
 
@@ -531,7 +663,12 @@
    */
   function openCheckout(run: TaskRun) {
     return act(run, { label: "Opening checkout", mutates: false }, async () => {
-      if (!(await openAttemptCheckout(run))) say(run.id, "error", `${run.cwd} did not open. If its repository tab shows an error, that is why; otherwise try again.`);
+      if (!(await openAttemptCheckout(run)))
+        say(
+          run.id,
+          "error",
+          `${run.cwd} did not open. If its repository tab shows an error, that is why; otherwise try again.`,
+        );
     });
   }
   /** Its uncommitted changes, in the repository view. Moves the reader, on request. */
@@ -571,39 +708,81 @@
   {@const row = monitor(run)}
   {@const view = row.view}
   {@const own = view.sessions.find((session) => session.role === "attempt")}
-  {@const changes = holding ? checkoutChanges(run.cwd, $repoStore.openTabs, pathOpts, { runId: run.id, peers: live }) : null}
+  {@const changes = holding
+    ? checkoutChanges(run.cwd, $repoStore.openTabs, pathOpts, { runId: run.id, peers: live })
+    : null}
   {@const place = describeCheckout(run.cwd, $repoStore.openTabs, pathOpts)}
   {@const asked = requestsLine(holding ? pending.get(run.id) : undefined)}
   {@const stage = attemptStage(row, clock)}
-  {@const offer = removedWorktrees.has(run.id) ? { review: false, ownWorktree: false } : attemptWorktreeOffer(run, clock)}
+  {@const offer = removedWorktrees.has(run.id)
+    ? { review: false, ownWorktree: false }
+    : attemptWorktreeOffer(run, clock)}
   {@const message = messages[run.id]}
   {@const free = canAct(run.id, inflight, mutationHolder, false)}
   {@const mayMutate = canAct(run.id, inflight, mutationHolder, true)}
   {@const working = inflight[run.id]}
   {@const slotNote = slotHeldNote(run.id, inflight, mutationHolder)}
-  {@const hasMutating = offer.ownWorktree || canRelease(run) || ((run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)) || (run.kind === "managed" && ["prepared", "starting"].includes(run.state) && !expired) || (view.waiting?.role === "attempt" && view.waiting.reason === "trust")}
-  <article class="run" class:is-live={holding} data-tone={holding ? row.tone : null} data-testid="agent-run" data-run-id={run.id} data-run-state={run.state}>
+  {@const hasMutating =
+    offer.ownWorktree ||
+    canRelease(run) ||
+    ((run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)) ||
+    (run.kind === "managed" && ["prepared", "starting"].includes(run.state) && !expired) ||
+    (view.waiting?.role === "attempt" && view.waiting.reason === "trust")}
+  <article
+    class="run"
+    class:is-live={holding}
+    data-tone={holding ? row.tone : null}
+    data-testid="agent-run"
+    data-run-id={run.id}
+    data-run-state={run.state}
+  >
     <div class="run-head">
       <strong>{PROVIDER_LABELS[run.provider] ?? run.provider}</strong>
       <span class="kind">{run.kind === "managed" ? "Managed" : "Terminal"}</span>
       <!-- One ladder for every attempt (taskSessions.ts::attemptStage). Polite,
            so a transition is announced without interrupting; fixed in the
            head row, so a longer label wraps the row rather than moving it. -->
-      <span class="state gp-chip" role="status" aria-live="polite" data-tone={STAGE_TONES[stage.tone]} data-stage={stage.stage} data-testid="agent-stage" title={runStatusLabel(run, clock)}>{stage.label}</span>
+      <span
+        class="state gp-chip"
+        role="status"
+        aria-live="polite"
+        data-tone={STAGE_TONES[stage.tone]}
+        data-stage={stage.stage}
+        data-testid="agent-stage"
+        title={runStatusLabel(run, clock)}
+      >
+        {stage.label}
+      </span>
     </div>
     <small class="facts">
-      <span title={run.cwd} data-testid="agent-checkout">{place.repository}{#if place.checkout} / {place.checkout}{/if}</span>
+      <span title={run.cwd} data-testid="agent-checkout">
+        {place.repository}{#if place.checkout}
+          / {place.checkout}{/if}
+      </span>
       · Revision {run.source_revision} · {permissionLabel(run)}
-      {#if run.model_choice} · <span data-testid="agent-model">{modelChoiceLabel(run.model_choice)}</span>{/if}
-      {#if run.created_at} · started {formatRelativeTime(run.created_at, Math.floor(now / 1000))}{/if}
-      {#if run.exit_code !== null} · exit {run.exit_code}{/if}
+      {#if run.model_choice}
+        · <span data-testid="agent-model">{modelChoiceLabel(run.model_choice)}</span>{/if}
+      {#if run.created_at}
+        · started {formatRelativeTime(run.created_at, Math.floor(now / 1000))}{/if}
+      {#if run.exit_code !== null}
+        · exit {run.exit_code}{/if}
     </small>
     {#if changes}
       <!-- From the repository tab GitPulse has open on this checkout, and only
            when that tab has read its status: a 0 from a tab still loading is a
            read that did not happen. A shared checkout's changes may be anyone's. -->
-      <small class="changes" data-testid="agent-changes" title={changes.shared ? "This run uses a worktree it shares, so these changes may not all be its own." : "Uncommitted changes in this run's worktree."}>
-        {changes.files === 0 ? "No uncommitted changes" : `${changes.files} ${changes.files === 1 ? "file" : "files"} changed`}{changes.shared ? " in this shared worktree" : ""}{changes.branch ? ` · ${changes.branch}` : ""}
+      <small
+        class="changes"
+        data-testid="agent-changes"
+        title={changes.shared
+          ? "This run uses a worktree it shares, so these changes may not all be its own."
+          : "Uncommitted changes in this run's worktree."}
+      >
+        {changes.files === 0
+          ? "No uncommitted changes"
+          : `${changes.files} ${changes.files === 1 ? "file" : "files"} changed`}{changes.shared
+          ? " in this shared worktree"
+          : ""}{changes.branch ? ` · ${changes.branch}` : ""}
       </small>
     {/if}
 
@@ -614,30 +793,59 @@
           <li data-phase={session.phase} data-tone={glance.tone} data-testid="agent-session">
             <span class="dot" aria-hidden="true"></span>
             <span class="glance">
-              <span class="headline">{session.role === "resumed" ? "Resumed conversation · " : ""}{glance.headline}</span>
+              <span class="headline">
+                {session.role === "resumed" ? "Resumed conversation · " : ""}{glance.headline}
+              </span>
               {#if glance.detail}<span class="said" data-testid="agent-said">{glance.detail}</span>{/if}
-              {#if glance.title}<span class="doing" title="What the program calls itself right now" data-testid="agent-title">{glance.title}</span>{/if}
+              {#if glance.title}<span
+                  class="doing"
+                  title="What the program calls itself right now"
+                  data-testid="agent-title"
+                >
+                  {glance.title}
+                </span>{/if}
             </span>
           </li>
         {/each}
         {#if asked}
-          <li data-phase="requests" data-tone={asked.tone} data-testid="agent-requests"><span class="dot" aria-hidden="true"></span><span class="glance"><span class="headline">{asked.text}</span></span></li>
+          <li data-phase="requests" data-tone={asked.tone} data-testid="agent-requests">
+            <span class="dot" aria-hidden="true"></span><span class="glance">
+              <span class="headline">{asked.text}</span>
+            </span>
+          </li>
         {/if}
         {#if view.waiting}
-          <li data-phase="waiting" data-reason={view.waiting.reason} data-tone={view.waiting.reason === "trust" ? "needs-you" : "starting"} data-testid="agent-session-waiting"><span class="dot" aria-hidden="true"></span><span class="glance">{waitingLabel(view.waiting, $terminalSessionLimit)}</span></li>
+          <li
+            data-phase="waiting"
+            data-reason={view.waiting.reason}
+            data-tone={view.waiting.reason === "trust" ? "needs-you" : "starting"}
+            data-testid="agent-session-waiting"
+          >
+            <span class="dot" aria-hidden="true"></span><span class="glance">
+              {waitingLabel(view.waiting, $terminalSessionLimit)}
+            </span>
+          </li>
         {/if}
         {#if row.failure}
           <!-- Recorded by this window when the start failed: the checkout
                would not open, the host refused the spawn (a missing or old
                CLI), a managed start failed. Without it, a spawn refused in a
                hidden tab read as a quiet "not connected". -->
-          <li data-phase="failed" data-tone="error" data-testid="agent-session-failed"><span class="dot" aria-hidden="true"></span><span class="glance"><span class="headline">{RUN_START_FAILED_LABEL}</span><span class="cause">{row.failure}</span></span></li>
+          <li data-phase="failed" data-tone="error" data-testid="agent-session-failed">
+            <span class="dot" aria-hidden="true"></span><span class="glance">
+              <span class="headline">{RUN_START_FAILED_LABEL}</span><span class="cause">{row.failure}</span>
+            </span>
+          </li>
         {/if}
         {#if row.disconnected}
           <!-- The store says it runs; no session in this window is attached
                to it (its start reply was lost, another window holds it, or a
                reload has not adopted it). Never "running here". -->
-          <li data-phase="elsewhere" data-tone="problem" data-testid="agent-session-elsewhere"><span class="dot" aria-hidden="true"></span><span class="glance">Running, but no terminal in this window is connected to it. Show terminal to reconnect.</span></li>
+          <li data-phase="elsewhere" data-tone="problem" data-testid="agent-session-elsewhere">
+            <span class="dot" aria-hidden="true"></span><span class="glance">
+              Running, but no terminal in this window is connected to it. Show terminal to reconnect.
+            </span>
+          </li>
         {/if}
         {#if row.unstarted}
           <!-- Prepared, and no session here is attached: never started in
@@ -645,7 +853,12 @@
                forgets it), or its start reply was lost. Either way the one
                honest statement is "not connected", and Show terminal is the
                path for both: it starts the attempt or reconnects to it. -->
-          <li data-phase="unstarted" data-tone="quiet" data-testid="agent-session-unstarted"><span class="dot" aria-hidden="true"></span><span class="glance">Not connected to a terminal in this window. Show terminal starts it or reconnects to it; Cancel preparation withdraws it.</span></li>
+          <li data-phase="unstarted" data-tone="quiet" data-testid="agent-session-unstarted">
+            <span class="dot" aria-hidden="true"></span><span class="glance">
+              Not connected to a terminal in this window. Show terminal starts it or reconnects to it; Cancel
+              preparation withdraws it.
+            </span>
+          </li>
         {/if}
       </ul>
     {/if}
@@ -653,10 +866,25 @@
     <RunActivity {run} {now} {active} />
 
     {#if run.reason}<p>{run.reason}</p>{/if}
-    {#if run.state === "unresolved"}<div class="gp-notice" data-tone="danger">This run's outcome is unresolved and it still holds its checkout. Release it once its agent has stopped; another worktree can run meanwhile.</div>
-    {:else if run.outcome_uncertain}<div class="gp-notice" data-tone="warn">Released without an observed exit. Review what it changed before relying on it.</div>{/if}
-    {#if expired}<p>This preparation expired before it started, so it no longer holds its checkout. Cancel it to clear it from the history, then prepare a new run.</p>{/if}
-    {#if message}<p class="gp-notice row-message" data-tone={message.tone === "error" ? "danger" : "info"} role={message.tone === "error" ? "alert" : "status"} data-testid="agent-run-message">{message.text}</p>{/if}
+    {#if run.state === "unresolved"}<div class="gp-notice" data-tone="danger">
+        This run's outcome is unresolved and it still holds its checkout. Release it once its agent has stopped; another
+        worktree can run meanwhile.
+      </div>
+    {:else if run.outcome_uncertain}<div class="gp-notice" data-tone="warn">
+        Released without an observed exit. Review what it changed before relying on it.
+      </div>{/if}
+    {#if expired}<p>
+        This preparation expired before it started, so it no longer holds its checkout. Cancel it to clear it from the
+        history, then prepare a new run.
+      </p>{/if}
+    {#if message}<p
+        class="gp-notice row-message"
+        data-tone={message.tone === "error" ? "danger" : "info"}
+        role={message.tone === "error" ? "alert" : "status"}
+        data-testid="agent-run-message"
+      >
+        {message.text}
+      </p>{/if}
 
     <!-- Why a button is disabled: this card's own action, or (only on cards with
          a mutating button) another attempt holding the git/checkout slot. -->
@@ -665,55 +893,234 @@
 
     <div class="actions">
       {#if run.kind === "external_terminal" && OPENABLE.includes(run.state) && !expired}
-        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showTerminal(run)} disabled={!free}><SquareTerminal size={12} /> Show terminal</button>
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          type="button"
+          onclick={() => showTerminal(run)}
+          disabled={!free}
+        >
+          <SquareTerminal size={12} /> Show terminal
+        </button>
       {/if}
       {#if view.waiting?.role === "attempt" && view.waiting.reason === "trust"}
-        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => trust(run)} disabled={!mayMutate} data-testid="agent-trust" title="Asks whether to trust this checkout's repository. The agent starts once you do.">Trust checkout…</button>
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          type="button"
+          onclick={() => trust(run)}
+          disabled={!mayMutate}
+          data-testid="agent-trust"
+          title="Asks whether to trust this checkout's repository. The agent starts once you do."
+        >
+          Trust checkout…
+        </button>
       {/if}
       {#if own && own.phase !== "adopted"}
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => stopSession(run, own.record)} disabled={!free} title="Stops the agent. You are asked first, because stopping ends this run.">Stop agent</button>
+        <button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => stopSession(run, own.record)}
+          disabled={!free}
+          title="Stops the agent. You are asked first, because stopping ends this run."
+        >
+          Stop agent
+        </button>
       {/if}
       {#if view.waiting?.role === "resumed" && view.waiting.reason === "checkout"}
         <!-- Its checkout did not open in the background; opening it in front
              is what starts the conversation, and says why if it cannot. -->
-        <button class="gp-btn" data-variant="primary" data-size="sm" type="button" onclick={() => showWaitingConversation(run)} disabled={!free}><SquareTerminal size={12} /> Show conversation</button>
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          type="button"
+          onclick={() => showWaitingConversation(run)}
+          disabled={!free}
+        >
+          <SquareTerminal size={12} /> Show conversation
+        </button>
       {/if}
       {#each view.sessions.filter((session) => session.role === "resumed") as session (session.record.key)}
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => showSession(run, session.record)} disabled={!free}>Show conversation</button>
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => stopSession(run, session.record)} disabled={!free}>Stop conversation</button>
+        <button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => showSession(run, session.record)}
+          disabled={!free}
+        >
+          Show conversation
+        </button>
+        <button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => stopSession(run, session.record)}
+          disabled={!free}
+        >
+          Stop conversation
+        </button>
       {/each}
       {#if run.kind === "managed"}
-        {#if ["prepared", "starting"].includes(run.state) && !expired}<button class="gp-btn" data-size="sm" type="button" onclick={() => resumeManaged(run)} disabled={!mayMutate}>Start or recover managed run</button>{/if}
-        {#if ["starting", "running", "unresolved"].includes(run.state)}<button class="gp-btn" data-size="sm" type="button" onclick={() => stopManaged(run)} disabled={!free}>Stop managed run</button>{/if}
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>View output and settings</button>{/if}
-      {#if (run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state) && !view.sessions.some((session) => session.role === "resumed")}<button class="gp-btn" data-size="sm" type="button" onclick={() => resume(run)} disabled={!mayMutate} title={`Starts ${run.provider === "agy" ? "an Antigravity" : "a Claude Code"} tab in this run's checkout that continues its conversation, in the same permission mode. You stay on this task.`}>Resume conversation</button>{/if}
-      {#if run.state === "prepared"}<button class="gp-btn" data-size="sm" type="button" onclick={() => cancel(run)} disabled={!free}>Cancel preparation</button>{/if}
-      <button class="gp-btn" data-size="sm" type="button" onclick={() => openCheckout(run)} disabled={!free} data-testid="agent-open-checkout" title={`Opens ${run.cwd} as the active repository tab. Starts nothing.`}>Open checkout</button>
-      {#if offer.review}<button class="gp-btn" data-size="sm" type="button" onclick={() => review(run)} disabled={!free} data-testid="agent-review" title={`Opens ${run.cwd} on its uncommitted changes.`}>Review changes</button>{/if}
+        {#if ["prepared", "starting"].includes(run.state) && !expired}<button
+            class="gp-btn"
+            data-size="sm"
+            type="button"
+            onclick={() => resumeManaged(run)}
+            disabled={!mayMutate}
+          >
+            Start or recover managed run
+          </button>{/if}
+        {#if ["starting", "running", "unresolved"].includes(run.state)}<button
+            class="gp-btn"
+            data-size="sm"
+            type="button"
+            onclick={() => stopManaged(run)}
+            disabled={!free}
+          >
+            Stop managed run
+          </button>{/if}
+        <button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>
+          View output and settings
+        </button>{/if}
+      {#if (run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state) && !view.sessions.some((session) => session.role === "resumed")}<button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => resume(run)}
+          disabled={!mayMutate}
+          title={`Starts ${run.provider === "agy" ? "an Antigravity" : "a Claude Code"} tab in this run's checkout that continues its conversation, in the same permission mode. You stay on this task.`}
+        >
+          Resume conversation
+        </button>{/if}
+      {#if run.state === "prepared"}<button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => cancel(run)}
+          disabled={!free}
+        >
+          Cancel preparation
+        </button>{/if}
+      <button
+        class="gp-btn"
+        data-size="sm"
+        type="button"
+        onclick={() => openCheckout(run)}
+        disabled={!free}
+        data-testid="agent-open-checkout"
+        title={`Opens ${run.cwd} as the active repository tab. Starts nothing.`}
+      >
+        Open checkout
+      </button>
+      {#if offer.review}<button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => review(run)}
+          disabled={!free}
+          data-testid="agent-review"
+          title={`Opens ${run.cwd} on its uncommitted changes.`}
+        >
+          Review changes
+        </button>{/if}
       {#if offer.ownWorktree}
         {@const target = mergeTargetLabel(run.cwd)}
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => merge(run)} disabled={!mayMutate} data-testid="agent-merge" title="Merges this run's branch into the main worktree's branch and removes its worktree. You are asked first.">{target ? `Merge into ${target}` : "Merge into main worktree"}</button>
-        <button class="gp-btn" data-size="sm" type="button" onclick={() => discard(run)} disabled={!mayMutate} data-testid="agent-discard" title="Removes this run's worktree. You are told how many uncommitted files are lost, and asked first.">Discard worktree</button>
+        <button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => merge(run)}
+          disabled={!mayMutate}
+          data-testid="agent-merge"
+          title="Merges this run's branch into the main worktree's branch and removes its worktree. You are asked first."
+        >
+          {target ? `Merge into ${target}` : "Merge into main worktree"}
+        </button>
+        <button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => discard(run)}
+          disabled={!mayMutate}
+          data-testid="agent-discard"
+          title="Removes this run's worktree. You are told how many uncommitted files are lost, and asked first."
+        >
+          Discard worktree
+        </button>
       {/if}
-      {#if canRelease(run)}<button class="gp-btn" data-size="sm" type="button" onclick={() => release(run)} disabled={!mayMutate} title="Frees the checkout if the agent and the Waylode that launched it have both stopped. A running agent is never released. The worktree and its changes stay on disk.">Release checkout</button>{/if}
-      {#if run.session_id && run.kind === "managed"}<button class="gp-btn" data-size="sm" type="button" onclick={() => { reviewingRunID = reviewingRunID === run.id ? null : run.id; }}>{reviewingRunID === run.id ? "Hide requests" : "Review requests"}</button>{/if}
+      {#if canRelease(run)}<button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => release(run)}
+          disabled={!mayMutate}
+          title="Frees the checkout if the agent and the Waylode that launched it have both stopped. A running agent is never released. The worktree and its changes stay on disk."
+        >
+          Release checkout
+        </button>{/if}
+      {#if run.session_id && run.kind === "managed"}<button
+          class="gp-btn"
+          data-size="sm"
+          type="button"
+          onclick={() => {
+            reviewingRunID = reviewingRunID === run.id ? null : run.id;
+          }}
+        >
+          {reviewingRunID === run.id ? "Hide requests" : "Review requests"}
+        </button>{/if}
     </div>
 
     <!-- A message back to this attempt's agent. Offered whenever there is an agent that ran; the host says which
          way it would go, or why none, and nothing is sent until the reader confirms (SendToAgent). -->
     {#if SENDABLE.includes(run.state)}<SendToAgent runId={run.id} taskTitle={run.task_title} />{/if}
 
-    {#if run.kind === "managed" && run.provider_state}<p>Provider turn: {run.provider_state}. {run.provider_state === "completed" ? "Review the result before accepting the task." : ""}</p>{/if}
+    {#if run.kind === "managed" && run.provider_state}<p>
+        Provider turn: {run.provider_state}. {run.provider_state === "completed"
+          ? "Review the result before accepting the task."
+          : ""}
+      </p>{/if}
     {#if run.kind === "managed" && detail?.id === run.id}
       <section aria-label="Managed run details">
         <p>Saved output · revision {detail.revision}</p>
-        <textarea class="gp-field gp-field-multi" readonly rows="7" aria-label="Managed agent output" value={detail.output ?? "No output saved yet."}></textarea>
+        <textarea
+          class="gp-field gp-field-multi"
+          readonly
+          rows="7"
+          aria-label="Managed agent output"
+          value={detail.output ?? "No output saved yet."}></textarea>
         {#if detail.output_truncated}<p>Output reached the 128 KiB retention limit.</p>{/if}
-        <details><summary>Effective provider settings</summary><textarea class="gp-field gp-field-multi" readonly rows="7" aria-label="Effective provider settings" value={detail.effective_configuration ?? "Settings are not recorded yet."}></textarea></details>
-        <div class="actions"><button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>Refresh output</button><button class="gp-btn" data-size="sm" type="button" onclick={() => { detail = null; }}>Close details</button></div>
+        <details>
+          <summary>Effective provider settings</summary><textarea
+            class="gp-field gp-field-multi"
+            readonly
+            rows="7"
+            aria-label="Effective provider settings"
+            value={detail.effective_configuration ?? "Settings are not recorded yet."}></textarea>
+        </details>
+        <div class="actions">
+          <button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>
+            Refresh output
+          </button><button
+            class="gp-btn"
+            data-size="sm"
+            type="button"
+            onclick={() => {
+              detail = null;
+            }}
+          >
+            Close details
+          </button>
+        </div>
       </section>
     {/if}
-    {#if offer.ownWorktree || removedWorktrees.has(run.id)}<AttemptReview {run} onlanded={() => worktreeRemoved(run.id)} />{/if}
+    {#if offer.ownWorktree || removedWorktrees.has(run.id)}<AttemptReview
+        {run}
+        onlanded={() => worktreeRemoved(run.id)}
+      />{/if}
     {#if reviewingRunID === run.id}<AgentDecisions {run} {active} refreshToken={decisionRefresh} />{/if}
   </article>
 {/snippet}
@@ -724,10 +1131,29 @@
       <h3 class="text-sm font-semibold">Agents</h3>
       <p class="meta" data-testid="agents-summary">{summary}</p>
     </div>
-    <button class="gp-btn" data-size="sm" type="button" onclick={() => refresh()} disabled={loading} title="Refresh this task's runs"><RotateCw size={12} /> Refresh</button>
+    <button
+      class="gp-btn"
+      data-size="sm"
+      type="button"
+      onclick={() => refresh()}
+      disabled={loading}
+      title="Refresh this task's runs"
+    >
+      <RotateCw size={12} /> Refresh
+    </button>
   </header>
 
-  {#if historyError}<div class="gp-notice" data-tone="danger" role="alert"><span class="min-w-0 flex-1">{historyError}</span><button class="gp-btn shrink-0" data-size="sm" type="button" onclick={() => refresh()} disabled={loading}>Try again</button></div>{/if}
+  {#if historyError}<div class="gp-notice" data-tone="danger" role="alert">
+      <span class="min-w-0 flex-1">{historyError}</span><button
+        class="gp-btn shrink-0"
+        data-size="sm"
+        type="button"
+        onclick={() => refresh()}
+        disabled={loading}
+      >
+        Try again
+      </button>
+    </div>{/if}
 
   {#if live.length || pendingRow}
     <h4 class="gp-label">Working now</h4>
@@ -739,9 +1165,22 @@
           <div class="run-head">
             <strong>{PROVIDER_LABELS[pendingRow.provider] ?? pendingRow.provider}</strong>
             <span class="kind">{pendingRow.kind === "managed" ? "Managed" : "Terminal"}</span>
-            <span class="state gp-chip" role="status" aria-live="polite" data-tone="accent" data-stage="preparing" data-testid="agent-stage">{pendingRow.worktree ? "Preparing worktree" : "Preparing"}</span>
+            <span
+              class="state gp-chip"
+              role="status"
+              aria-live="polite"
+              data-tone="accent"
+              data-stage="preparing"
+              data-testid="agent-stage"
+            >
+              {pendingRow.worktree ? "Preparing worktree" : "Preparing"}
+            </span>
           </div>
-          <small class="facts">{pendingRow.worktree ? "Creating its worktree and running the repository's setup, then the agent starts." : "Checking the task and the checkout, then the agent starts."}</small>
+          <small class="facts">
+            {pendingRow.worktree
+              ? "Creating its worktree and running the repository's setup, then the agent starts."
+              : "Checking the task and the checkout, then the agent starts."}
+          </small>
         </article>
       {/if}
       {#each live as run (run.id)}{@render runCard(run)}{/each}
@@ -754,10 +1193,14 @@
     data-testid="task-agent-toggle"
     aria-expanded={formOpen}
     aria-controls="task-agent-launch"
-    onclick={() => { expandedForm = !formOpen; }}
+    onclick={() => {
+      expandedForm = !formOpen;
+    }}
   >
     {#if formOpen}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
-    <span class="flex-1 text-left" data-testid="task-agent-toggle-label">{live.length ? "New run" : "Send to an agent"}</span>
+    <span class="flex-1 text-left" data-testid="task-agent-toggle-label">
+      {live.length ? "New run" : "Send to an agent"}
+    </span>
     <span class="text-meta font-normal text-textMuted">Revision {task.revision}</span>
   </button>
 
@@ -781,21 +1224,46 @@
         // not fold the form before its start is confirmed (see `launched`).
         if (draft && formOpen) expandedForm = true;
       }}
-      onGate={(next) => { gate = next; }}
-      onBusy={(next) => { launching = next; }}
-      onPending={(next) => { preparePending = next; }}
+      onGate={(next) => {
+        gate = next;
+      }}
+      onBusy={(next) => {
+        launching = next;
+      }}
+      onPending={(next) => {
+        preparePending = next;
+      }}
     />
     <div class="launch-row">
-      <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
-        {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+      <button
+        class="gp-btn"
+        data-variant="primary"
+        data-size="md"
+        type="button"
+        onclick={() => void form?.launch()}
+        disabled={!gate.ok}
+      >
+        {launching
+          ? "Preparing…"
+          : preparePending
+            ? "Try preparing again"
+            : settings.kind === "managed"
+              ? `Start managed ${PROVIDER_LABELS[settings.provider]}`
+              : `Run in ${PROVIDER_LABELS[settings.provider]}`}
       </button>
       {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>
-    <p class="meta">The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes. Its process ending never does.</p>
+    <p class="meta">
+      The agent starts in the background and you stay on this task; it is listed above with a Show terminal button. An
+      agent with the Waylode MCP server moves this task to Done — or to Review, saying what remains — when it finishes.
+      Its process ending never does.
+    </p>
   </div>
 
   <div class="history-heading">
-    <h4 class="gp-label">History{#if ended.length}<span class="meta"> · {ended.length}{cursor ? "+" : ""}</span>{/if}</h4>
+    <h4 class="gp-label">
+      History{#if ended.length}<span class="meta"> · {ended.length}{cursor ? "+" : ""}</span>{/if}
+    </h4>
     {#if total}<span class="meta">{runs.length} of {total} loaded</span>{/if}
   </div>
   {#if !runs.length}
@@ -805,57 +1273,233 @@
   <div class="run-list" data-testid="agents-history">
     {#each ended as run (run.id)}{@render runCard(run)}{/each}
   </div>
-  {#if cursor && runs.length >= MAX_LOADED_RUNS}<p class="meta" data-testid="agents-history-cap">Showing the newest {runs.length} of {total} runs. Older ones are not loaded here.</p>
-  {:else if cursor}<button class="gp-btn" data-size="sm" type="button" onclick={() => refresh(true)} disabled={loading}>Load more ({runs.length} of {total})</button>{/if}
+  {#if cursor && runs.length >= MAX_LOADED_RUNS}<p class="meta" data-testid="agents-history-cap">
+      Showing the newest {runs.length} of {total} runs. Older ones are not loaded here.
+    </p>
+  {:else if cursor}<button class="gp-btn" data-size="sm" type="button" onclick={() => refresh(true)} disabled={loading}>
+      Load more ({runs.length} of {total})
+    </button>{/if}
 </section>
 
 <style>
-  .task-runs{font-size:var(--text-xs);padding-top:2px;display:flex;flex-direction:column;gap:10px}
-  .agents-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
-  .agents-head h3{margin:0}
-  .agents-head .meta{margin:2px 0 0}
-  h4{margin:0}
-  p{color:rgb(var(--c-text-muted));line-height:1.5;margin:0}
-  .meta{color:rgb(var(--c-text-muted));font-size:var(--text-meta)}
-  #task-agent-launch[hidden]{display:none}
-  .launch-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:12px 0 8px}
-  .gate{flex:1;min-width:8rem}
-  .history-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
-  .run-list{display:flex;flex-direction:column;gap:8px}
-  .run{padding:10px 11px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg)/.3);min-width:0}
-  .run.is-live{border-color:rgb(var(--c-accent)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-accent))}
-  .run p{margin:7px 0 0}
-  .run > :global(.gp-notice){margin:7px 0 0}
-  .run-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
-  .kind{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .state{margin-left:auto}
-  .row-message{overflow-wrap:anywhere}
-  .cause{color:rgb(var(--c-text));overflow-wrap:anywhere}
-  li[data-tone="error"] .cause{color:rgb(var(--c-danger))}
-  .facts{display:block;color:rgb(var(--c-text-muted));margin:5px 0 0;overflow-wrap:anywhere}
-  .sessions{list-style:none;margin:8px 0 0;padding:0;display:flex;flex-direction:column;gap:5px}
-  .sessions li{display:flex;align-items:baseline;gap:7px;color:rgb(var(--c-text));line-height:1.45;min-width:0}
-  .glance{display:flex;flex-direction:column;min-width:0;flex:1}
-  .headline{font-weight:500}
-  .said{color:rgb(var(--c-text));overflow-wrap:anywhere}
-  .said::before{content:"“"}
-  .said::after{content:"”"}
-  .doing{color:rgb(var(--c-text-muted));font-size:var(--text-meta);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .changes{display:block;margin-top:3px;color:rgb(var(--c-text-muted))}
-  .dot{width:7px;height:7px;border-radius:var(--gp-r-full);flex-shrink:0;transform:translateY(-1px);background:rgb(var(--c-text-muted)/.6)}
-  li[data-tone="active"] .dot{background:rgb(var(--c-ok))}
-  li[data-tone="needs-you"] .dot{background:rgb(var(--c-warn));box-shadow:0 0 0 3px rgb(var(--c-warn)/.22)}
-  li[data-tone="starting"] .dot,li[data-tone="signalled"] .dot{background:rgb(var(--c-warn))}
-  li[data-tone="finished"] .dot{background:rgb(var(--c-accent))}
-  li[data-tone="error"] .dot,li[data-tone="problem"] .dot{background:rgb(var(--c-danger))}
-  li[data-tone="adopted"] .dot{background:rgb(var(--c-accent)/.6)}
-  li[data-tone="needs-you"] .headline{color:rgb(var(--c-warn))}
-  li[data-tone="error"] .headline{color:rgb(var(--c-danger))}
-  .run[data-tone="needs-you"]{border-color:rgb(var(--c-warn)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-warn))}
-  .run[data-tone="error"]{border-color:rgb(var(--c-danger)/.65);box-shadow:inset 3px 0 0 rgb(var(--c-danger))}
-  @media (prefers-reduced-motion:no-preference){li[data-tone="active"] .dot{animation:gp-agent-pulse calc(var(--gp-dur-emphasis) * 3) var(--gp-ease-effect) infinite}}
-  @keyframes gp-agent-pulse{50%{opacity:.45}}
-  .actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:9px}
-  .actions :global(svg){display:inline;vertical-align:-2px;margin-right:3px}
-  textarea{min-width:0;width:100%;margin-top:6px}
+  .task-runs {
+    font-size: var(--text-xs);
+    padding-top: 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .agents-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .agents-head h3 {
+    margin: 0;
+  }
+  .agents-head .meta {
+    margin: 2px 0 0;
+  }
+  h4 {
+    margin: 0;
+  }
+  p {
+    color: rgb(var(--c-text-muted));
+    line-height: 1.5;
+    margin: 0;
+  }
+  .meta {
+    color: rgb(var(--c-text-muted));
+    font-size: var(--text-meta);
+  }
+  #task-agent-launch[hidden] {
+    display: none;
+  }
+  .launch-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-wrap: wrap;
+    margin: 12px 0 8px;
+  }
+  .gate {
+    flex: 1;
+    min-width: 8rem;
+  }
+  .history-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 12px;
+  }
+  .run-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .run {
+    padding: 10px 11px;
+    border: 1px solid var(--gp-edge);
+    border-radius: var(--gp-r-md);
+    background: rgb(var(--c-bg) / 0.3);
+    min-width: 0;
+  }
+  .run.is-live {
+    border-color: rgb(var(--c-accent) / 0.65);
+    box-shadow: inset 3px 0 0 rgb(var(--c-accent));
+  }
+  .run p {
+    margin: 7px 0 0;
+  }
+  .run > :global(.gp-notice) {
+    margin: 7px 0 0;
+  }
+  .run-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .kind {
+    font-size: var(--text-meta);
+    color: rgb(var(--c-text-muted));
+  }
+  .state {
+    margin-left: auto;
+  }
+  .row-message {
+    overflow-wrap: anywhere;
+  }
+  .cause {
+    color: rgb(var(--c-text));
+    overflow-wrap: anywhere;
+  }
+  li[data-tone="error"] .cause {
+    color: rgb(var(--c-danger));
+  }
+  .facts {
+    display: block;
+    color: rgb(var(--c-text-muted));
+    margin: 5px 0 0;
+    overflow-wrap: anywhere;
+  }
+  .sessions {
+    list-style: none;
+    margin: 8px 0 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .sessions li {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    color: rgb(var(--c-text));
+    line-height: 1.45;
+    min-width: 0;
+  }
+  .glance {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+  .headline {
+    font-weight: 500;
+  }
+  .said {
+    color: rgb(var(--c-text));
+    overflow-wrap: anywhere;
+  }
+  .said::before {
+    content: "“";
+  }
+  .said::after {
+    content: "”";
+  }
+  .doing {
+    color: rgb(var(--c-text-muted));
+    font-size: var(--text-meta);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .changes {
+    display: block;
+    margin-top: 3px;
+    color: rgb(var(--c-text-muted));
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: var(--gp-r-full);
+    flex-shrink: 0;
+    transform: translateY(-1px);
+    background: rgb(var(--c-text-muted) / 0.6);
+  }
+  li[data-tone="active"] .dot {
+    background: rgb(var(--c-ok));
+  }
+  li[data-tone="needs-you"] .dot {
+    background: rgb(var(--c-warn));
+    box-shadow: 0 0 0 3px rgb(var(--c-warn) / 0.22);
+  }
+  li[data-tone="starting"] .dot,
+  li[data-tone="signalled"] .dot {
+    background: rgb(var(--c-warn));
+  }
+  li[data-tone="finished"] .dot {
+    background: rgb(var(--c-accent));
+  }
+  li[data-tone="error"] .dot,
+  li[data-tone="problem"] .dot {
+    background: rgb(var(--c-danger));
+  }
+  li[data-tone="adopted"] .dot {
+    background: rgb(var(--c-accent) / 0.6);
+  }
+  li[data-tone="needs-you"] .headline {
+    color: rgb(var(--c-warn));
+  }
+  li[data-tone="error"] .headline {
+    color: rgb(var(--c-danger));
+  }
+  .run[data-tone="needs-you"] {
+    border-color: rgb(var(--c-warn) / 0.65);
+    box-shadow: inset 3px 0 0 rgb(var(--c-warn));
+  }
+  .run[data-tone="error"] {
+    border-color: rgb(var(--c-danger) / 0.65);
+    box-shadow: inset 3px 0 0 rgb(var(--c-danger));
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    li[data-tone="active"] .dot {
+      animation: gp-agent-pulse calc(var(--gp-dur-emphasis) * 3) var(--gp-ease-effect) infinite;
+    }
+  }
+  @keyframes gp-agent-pulse {
+    50% {
+      opacity: 0.45;
+    }
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 9px;
+  }
+  .actions :global(svg) {
+    display: inline;
+    vertical-align: -2px;
+    margin-right: 3px;
+  }
+  textarea {
+    min-width: 0;
+    width: 100%;
+    margin-top: 6px;
+  }
 </style>

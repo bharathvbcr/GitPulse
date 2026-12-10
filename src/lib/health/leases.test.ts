@@ -52,17 +52,37 @@ describe("lease wording", () => {
     expect(capacityLine(status())).toBe("4 of 4 build slots may run.");
     expect(
       capacityLine(
-        status({ capacity: { configured: 4, slots: 2, refuses: false, tier: "elevated", note: "halved from 4 while the host load is elevated" } }),
+        status({
+          capacity: {
+            configured: 4,
+            slots: 2,
+            refuses: false,
+            tier: "elevated",
+            note: "halved from 4 while the host load is elevated",
+          },
+        }),
       ),
     ).toBe("2 of 4 build slots may run (halved from 4 while the host load is elevated).");
     expect(
-      capacityLine(status({ capacity: { configured: 4, slots: 0, refuses: true, tier: "severe", note: "no new builds while the host load is severe" } })),
+      capacityLine(
+        status({
+          capacity: {
+            configured: 4,
+            slots: 0,
+            refuses: true,
+            tier: "severe",
+            note: "no new builds while the host load is severe",
+          },
+        }),
+      ),
     ).toContain("No new build may start");
     expect(capacityLine(status({ on: false }))).toContain("switched off");
   });
 
   it("never reads a count that couldn't be taken as zero", () => {
-    expect(missesLine(status({ misses: null, misses_error: "no such directory" }))).toContain("couldn't be counted: no such directory");
+    expect(missesLine(status({ misses: null, misses_error: "no such directory" }))).toContain(
+      "couldn't be counted: no such directory",
+    );
     expect(missesLine(status({ misses: 0 }))).toContain("No build ran without a lease");
     expect(missesLine(status({ misses: 2 }))).toBe("2 builds ran without a lease in the last 15 minutes.");
     // A capped read is a floor and never says "No build".
@@ -70,7 +90,9 @@ describe("lease wording", () => {
     expect(capped).toContain("At least 0 builds");
     expect(capped).not.toContain("No build ran");
     expect(missesLine(status({ misses: 3, misses_truncated: true }))).toContain("At least 3 builds");
-    expect(unleasedLine(status({ unleased_running: null, unleased_error: "the process table couldn't be read" }))).toContain("couldn't be counted");
+    expect(
+      unleasedLine(status({ unleased_running: null, unleased_error: "the process table couldn't be read" })),
+    ).toContain("couldn't be counted");
     expect(unleasedLine(status({ unleased_running: 0 }))).toContain("Every running heavy build holds a slot");
     expect(unleasedLine(status({ unleased_running: 3 }))).toContain("3 cargo or go builds running hold no slot");
   });
@@ -97,19 +119,31 @@ describe("lease wording", () => {
 
   it("explains each activity state", () => {
     const base: IdleSession = {
-      terminal_session: "term-1", kind: "claude", pid: 1, start_us: 1, cwd: "/w",
-      footprint: { status: "value", value: 1 }, park_blocked: null,
+      terminal_session: "term-1",
+      kind: "claude",
+      pid: 1,
+      start_us: 1,
+      cwd: "/w",
+      footprint: { status: "value", value: 1 },
+      park_blocked: null,
       activity: { state: "idle", since_ms: 1_200_000, why: "it waits" },
     };
     expect(activityLine(base)).toBe("Idle for 20 min: it waits.");
     expect(activityLine({ ...base, activity: { state: "busy", why: "it builds" } })).toBe("Not idle: it builds.");
-    expect(activityLine({ ...base, activity: { state: "unknown", why: "CPU unreadable" } })).toContain("Not known to be idle");
+    expect(activityLine({ ...base, activity: { state: "unknown", why: "CPU unreadable" } })).toContain(
+      "Not known to be idle",
+    );
   });
 
   it("offers Park only for an idle, resumable session that has been idle past the park time", () => {
     const idle: IdleSession = {
-      terminal_session: "term-1", kind: "claude", pid: 1, start_us: 1, cwd: "/w",
-      footprint: { status: "value", value: 1 }, park_blocked: null,
+      terminal_session: "term-1",
+      kind: "claude",
+      pid: 1,
+      start_us: 1,
+      cwd: "/w",
+      footprint: { status: "value", value: 1 },
+      park_blocked: null,
       activity: { state: "idle", since_ms: 3_600_000, why: "it waits" },
     };
     const report = { park_after_s: 3600 };
@@ -129,17 +163,13 @@ describe("overflowLine", () => {
   });
 
   it("names the build running beyond the capacity", () => {
-    const line = overflowLine(
-      status({ overflow: { slot: 0, pid: 77, record: record({ overflow: true }) } }),
-    );
+    const line = overflowLine(status({ overflow: { slot: 0, pid: 77, record: record({ overflow: true }) } }));
     expect(line).toContain("beyond the capacity");
     expect(line).toContain("cargo build in /work/repo");
     expect(line).toContain("pid 77");
   });
 
   it("does not pretend to know an unrecorded build", () => {
-    expect(overflowLine(status({ overflow: { slot: 0, pid: 5, record: null } }))).toContain(
-      "an unrecorded build",
-    );
+    expect(overflowLine(status({ overflow: { slot: 0, pid: 5, record: null } }))).toContain("an unrecorded build");
   });
 });

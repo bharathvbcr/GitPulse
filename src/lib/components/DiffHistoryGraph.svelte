@@ -147,9 +147,7 @@
    * filter that drops it leaves nothing to compare against, so it stops
    * counting (derived, never cleared from an effect that reads it back).
    */
-  const armedBase = $derived(
-    armedPick !== null && indexOfCommit(ids, armedPick) >= 0 ? armedPick : null,
-  );
+  const armedBase = $derived(armedPick !== null && indexOfCommit(ids, armedPick) >= 0 ? armedPick : null);
   const selectedIndex = $derived(indexOfCommit(ids, selectedCommitId));
   const onWorkingTree = $derived(selectedCommitId === null);
   const comparing = $derived(compareBase !== null && selectedCommitId !== null);
@@ -574,7 +572,9 @@
                 ? 'bg-accent/10 text-accent'
                 : isBase || armed
                   ? 'bg-accent/5 text-textPrimary'
-                  : 'text-textMuted hover:bg-surfaceHover'} {index === cursor ? 'ring-1 ring-inset ring-accent/40' : ''}"
+                  : 'text-textMuted hover:bg-surfaceHover'} {index === cursor
+                ? 'ring-1 ring-inset ring-accent/40'
+                : ''}"
               style="height: {ROW}px; padding-left: {gutter.width}px"
               onpointerenter={() => onRowEnter(index)}
               onclick={(event) => activate(index, event.shiftKey)}
@@ -587,7 +587,9 @@
                   class="gp-chip max-w-20 shrink-0 font-mono"
                   data-tone="neutral"
                   title={refs.map((ref) => ref.name).join(", ")}
-                >{refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}</span>
+                >
+                  {refs[0].name}{refs.length > 1 ? ` +${refs.length - 1}` : ""}
+                </span>
               {/if}
               <span class="min-w-0 flex-1 truncate">{commitLabel(row.summary)}</span>
               <!-- What the lanes and the card show, in words: the canvas is

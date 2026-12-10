@@ -75,9 +75,7 @@ export function expectWithinBudget(actualMs: number, units: number, label: strin
   const allowedMs = units * unitMs;
   if (process.env.GITPULSE_PERF_REPORT) {
     // eslint-disable-next-line no-console
-    console.log(
-      `PERF ${label}: observed ${(actualMs / unitMs).toFixed(1)} units (budget ${units})`,
-    );
+    console.log(`PERF ${label}: observed ${(actualMs / unitMs).toFixed(1)} units (budget ${units})`);
   }
   expect(
     actualMs,

@@ -5,19 +5,10 @@
  */
 
 import type { DevmapPreviewFileResult, DevmapPreviewReport } from "./types";
-import {
-  boundText,
-  firstClause,
-  summarizeWalkIncomplete,
-  tooltipWalkIncomplete,
-} from "./walkIncomplete";
+import { boundText, firstClause, summarizeWalkIncomplete, tooltipWalkIncomplete } from "./walkIncomplete";
 
 /** Per-file marker for the diff rail, sourced from the shared preview call. */
-export type PreviewMarkerKind =
-  | "breaks"
-  | "unreliable"
-  | "clean"
-  | "unavailable";
+export type PreviewMarkerKind = "breaks" | "unreliable" | "clean" | "unavailable";
 
 export interface PreviewMarker {
   kind: PreviewMarkerKind;
@@ -96,9 +87,7 @@ export function fileHonesty(result: DevmapPreviewFileResult): PreviewFileHonesty
       broken_total: report?.broken_callers.total ?? 0,
       broken_shown: report?.broken_callers.shown ?? 0,
       broken_truncated: report?.broken_callers.truncated ?? false,
-      walk_incomplete: summarizeWalkIncomplete([
-        report?.broken_callers.walk_incomplete,
-      ]),
+      walk_incomplete: summarizeWalkIncomplete([report?.broken_callers.walk_incomplete]),
       unreliable: true,
       claim_clean: false,
     };
@@ -106,10 +95,7 @@ export function fileHonesty(result: DevmapPreviewFileResult): PreviewFileHonesty
   return honestyFromReport(report, result.reason ?? null);
 }
 
-export function honestyFromReport(
-  report: DevmapPreviewReport,
-  reason: string | null = null,
-): PreviewFileHonesty {
+export function honestyFromReport(report: DevmapPreviewReport, reason: string | null = null): PreviewFileHonesty {
   const unreliable =
     isUnreliableParseStatus(report.parse_status) ||
     Boolean(report.degraded_reason) ||
@@ -163,9 +149,7 @@ export function markerForHonesty(h: PreviewFileHonesty): PreviewMarker {
     ];
     if (h.degraded_reason) bits.push(`degraded: ${h.degraded_reason}`);
     if (h.walk_incomplete) {
-      bits.push(
-        `walk incomplete: ${tooltipWalkIncomplete([h.walk_incomplete]) ?? h.walk_incomplete}`,
-      );
+      bits.push(`walk incomplete: ${tooltipWalkIncomplete([h.walk_incomplete]) ?? h.walk_incomplete}`);
     }
     return {
       kind: "unreliable",
@@ -178,9 +162,7 @@ export function markerForHonesty(h: PreviewFileHonesty): PreviewMarker {
     return {
       kind: "breaks",
       label: String(h.broken_total),
-      title: `${h.broken_total} broken caller(s) (showing ${h.broken_shown}${
-        h.broken_truncated ? ", truncated" : ""
-      })`,
+      title: `${h.broken_total} broken caller(s) (showing ${h.broken_shown}${h.broken_truncated ? ", truncated" : ""})`,
       brokenTotal: h.broken_total,
     };
   }
@@ -247,11 +229,7 @@ export function fileGlance(h: PreviewFileHonesty): string {
     return reason ? `not previewed — ${reason}` : "not previewed";
   }
   if (h.degraded_reason) {
-    return (
-      firstClause(h.degraded_reason) ??
-      boundText(h.degraded_reason, GLANCE_MAX_CHARS) ??
-      "preview degraded"
-    );
+    return firstClause(h.degraded_reason) ?? boundText(h.degraded_reason, GLANCE_MAX_CHARS) ?? "preview degraded";
   }
   if (!h.file_is_indexed) return "not in the index — callers unknown";
   if (isUnreliableParseStatus(h.parse_status)) {
@@ -262,9 +240,7 @@ export function fileGlance(h: PreviewFileHonesty): string {
   if (h.broken_total > 0) {
     const n = formatCount(h.broken_total);
     const caller = h.broken_total === 1 ? "caller" : "callers";
-    return h.broken_truncated
-      ? `at least ${n} ${caller} would break`
-      : `${n} ${caller} would break`;
+    return h.broken_truncated ? `at least ${n} ${caller} would break` : `${n} ${caller} would break`;
   }
   if (h.walk_incomplete) return "search did not finish — cannot say it is clean";
   if (h.bodies_not_compared > 0) {
@@ -336,9 +312,7 @@ export function summarizePreview(
 }
 
 /** Build a path → marker map from one preview batch (shared A1 path). */
-export function markersByPath(
-  files: DevmapPreviewFileResult[],
-): Map<string, PreviewMarker> {
+export function markersByPath(files: DevmapPreviewFileResult[]): Map<string, PreviewMarker> {
   const map = new Map<string, PreviewMarker>();
   for (const file of files) {
     map.set(file.file_path, markerForHonesty(fileHonesty(file)));

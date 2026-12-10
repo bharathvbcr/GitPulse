@@ -56,16 +56,28 @@ function rng(seed: number): () => number {
 const PIECES = ["a", "Z", "7", " ", "\r", "\x7f", "é", "世", "🚀", "𝒳", "\x1b[200~", "\x1b[201~", "\x1b[A", "ls -la\n"];
 const utf8 = new TextEncoder();
 
-interface InFlight { minAtStart: number; maxAtStart: number; settled: boolean }
+interface InFlight {
+  minAtStart: number;
+  maxAtStart: number;
+  settled: boolean;
+}
 
-interface Stats { slowNotices: number; hardFatals: number; goneFatals: number; drops: number; refusedForRoom: number }
+interface Stats {
+  slowNotices: number;
+  hardFatals: number;
+  goneFatals: number;
+  drops: number;
+  refusedForRoom: number;
+}
 
 async function simulate(seed: number): Promise<{ violations: string[]; stats: Stats }> {
   const stats: Stats = { slowNotices: 0, hardFatals: 0, goneFatals: 0, drops: 0, refusedForRoom: 0 };
   const random = rng(seed);
-  const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)];
+  const pick = <T>(items: readonly T[]) => items[Math.floor(random() * items.length)];
   const violations: string[] = [];
-  const violate = (what: string) => { if (violations.length < 12) violations.push(`seed ${seed}: ${what}`); };
+  const violate = (what: string) => {
+    if (violations.length < 12) violations.push(`seed ${seed}: ${what}`);
+  };
 
   vi.useFakeTimers();
   try {
@@ -78,12 +90,17 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
     const counted = { min: 0, max: 0, mark: performance.now() };
     const sync = () => {
       const t = performance.now();
-      if (!hidden) { counted.min += t - counted.mark; counted.max += t - counted.mark; }
+      if (!hidden) {
+        counted.min += t - counted.mark;
+        counted.max += t - counted.mark;
+      }
       counted.mark = t;
     };
 
     let accepted = "";
-    let acceptedBytes = 0, okBytes = 0, droppedBytes = 0;
+    let acceptedBytes = 0,
+      okBytes = 0,
+      droppedBytes = 0;
     let cursor = 0;
     let dropMark: number | null = null;
     let inflight: InFlight | null = null;
@@ -97,7 +114,9 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
       if (fatal !== null) violate(`send after fatal stop: ${JSON.stringify(data.slice(0, 20))}`);
       const start = dropMark ?? cursor;
       if (accepted.slice(start, start + data.length) !== data) {
-        violate(`send is not the next slice of the stream (cursor ${cursor}, dropMark ${dropMark}, len ${data.length}, got ${JSON.stringify(data.slice(0, 20))})`);
+        violate(
+          `send is not the next slice of the stream (cursor ${cursor}, dropMark ${dropMark}, len ${data.length}, got ${JSON.stringify(data.slice(0, 20))})`,
+        );
       }
       cursor = start + data.length;
       dropMark = null;
@@ -105,24 +124,35 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
       inflight = entry;
       // How the host answers this send.
       const roll = random();
-      const latency = roll < 0.5 ? Math.floor(random() * 40)
-        : roll < 0.72 ? 1000 + Math.floor(random() * 5000)
-        : roll < 0.9 ? 6000 + Math.floor(random() * 49_000)
-        : roll < 0.96 ? 55_000 + Math.floor(random() * 15_000)
-        : Infinity;
+      const latency =
+        roll < 0.5
+          ? Math.floor(random() * 40)
+          : roll < 0.72
+            ? 1000 + Math.floor(random() * 5000)
+            : roll < 0.9
+              ? 6000 + Math.floor(random() * 49_000)
+              : roll < 0.96
+                ? 55_000 + Math.floor(random() * 15_000)
+                : Infinity;
       const outcome = random();
-      const rejection = outcome < 0.85 ? null
-        : outcome < 0.92 ? "Terminal input timed out after writing 3 of 6 bytes"
-        : outcome < 0.97 ? "Terminal session 'native-a' not found"
-        : "pty write failed";
+      const rejection =
+        outcome < 0.85
+          ? null
+          : outcome < 0.92
+            ? "Terminal input timed out after writing 3 of 6 bytes"
+            : outcome < 0.97
+              ? "Terminal session 'native-a' not found"
+              : "pty write failed";
       return new Promise<void>((resolve, reject) => {
         if (latency === Infinity) return;
         const answer = () => {
           sync();
           entry.settled = true;
           if (inflight === entry) inflight = null;
-          if (rejection === null) { okBytes += utf8.encode(data).length; resolve(); }
-          else {
+          if (rejection === null) {
+            okBytes += utf8.encode(data).length;
+            resolve();
+          } else {
             if (/not found/.test(rejection)) goneSeen = true;
             reject(new Error(rejection));
           }
@@ -143,15 +173,22 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
           fatalCount += 1;
           if (fatalCount > 1) violate("a second fatal stop");
           fatal = message;
-          if (goneSeen && /not found/.test(message)) { stats.goneFatals += 1; return; }
+          if (goneSeen && /not found/.test(message)) {
+            stats.goneFatals += 1;
+            return;
+          }
           const current = inflight as InFlight | null;
-          if (current === null) { violate(`fatal stop with nothing in flight and no gone answer: ${message}`); return; }
+          if (current === null) {
+            violate(`fatal stop with nothing in flight and no gone answer: ${message}`);
+            return;
+          }
           stats.hardFatals += 1;
           const mostItCouldHave = counted.max - current.minAtStart;
           if (mostItCouldHave < HARD - TOLERANCE) {
             violate(`fatal stop with at most ${Math.round(mostItCouldHave)} ms counted: ${message}`);
           }
-          if (!/no answer from the terminal backend for 60 s/.test(message)) violate(`fatal message does not say what is known: ${message}`);
+          if (!/no answer from the terminal backend for 60 s/.test(message))
+            violate(`fatal message does not say what is known: ${message}`);
         } else if (/not delivered/.test(message)) {
           // Everything accepted so far is gone: the chunk that failed and what was behind it.
           stats.drops += 1;
@@ -169,7 +206,8 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
             slowActive = true;
             const current = inflight as InFlight | null;
             if (current === null) violate("slow notice with nothing in flight");
-            else if (counted.max - current.minAtStart < SOFT - TOLERANCE) violate(`slow notice after at most ${Math.round(counted.max - current.minAtStart)} ms counted`);
+            else if (counted.max - current.minAtStart < SOFT - TOLERANCE)
+              violate(`slow notice after at most ${Math.round(counted.max - current.minAtStart)} ms counted`);
           } else {
             if (!slowActive) violate("retraction of a notice that was not shown");
             slowActive = false;
@@ -178,14 +216,28 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
       },
     );
 
-    const flush = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const flush = async () => {
+      for (let i = 0; i < 40; i++) await Promise.resolve();
+    };
     const randomText = () => {
       const roll = random();
-      if (roll < 0.9) { let s = ""; const n = 1 + Math.floor(random() * 12); for (let i = 0; i < n; i++) s += pick(PIECES); return s; }
-      if (roll < 0.95) { let s = ""; const n = 1500 + Math.floor(random() * 9000); for (let i = 0; i < n; i++) s += pick(PIECES); return s; }
+      if (roll < 0.9) {
+        let s = "";
+        const n = 1 + Math.floor(random() * 12);
+        for (let i = 0; i < n; i++) s += pick(PIECES);
+        return s;
+      }
+      if (roll < 0.95) {
+        let s = "";
+        const n = 1500 + Math.floor(random() * 9000);
+        for (let i = 0; i < n; i++) s += pick(PIECES);
+        return s;
+      }
       // A paste big enough to fill the bound when the host is not answering.
       const unit = pick(PIECES.slice(6, 10)).repeat(40) + "\n";
-      return "\x1b[200~" + unit.repeat(Math.floor((300_000 + random() * 600_000) / utf8.encode(unit).length)) + "\x1b[201~";
+      return (
+        "\x1b[200~" + unit.repeat(Math.floor((300_000 + random() * 600_000) / utf8.encode(unit).length)) + "\x1b[201~"
+      );
     };
 
     const checks = () => {
@@ -195,10 +247,13 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
       const current = inflight as InFlight | null;
       if (fatal === null && current !== null) {
         const leastItHad = counted.min - current.maxAtStart;
-        if (leastItHad >= HARD + TOLERANCE) violate(`no fatal stop after at least ${Math.round(leastItHad)} ms counted with no answer`);
-        if (leastItHad >= SOFT + TOLERANCE && !slowActive) violate(`no slow notice after at least ${Math.round(leastItHad)} ms counted`);
+        if (leastItHad >= HARD + TOLERANCE)
+          violate(`no fatal stop after at least ${Math.round(leastItHad)} ms counted with no answer`);
+        if (leastItHad >= SOFT + TOLERANCE && !slowActive)
+          violate(`no slow notice after at least ${Math.round(leastItHad)} ms counted`);
       }
-      if ((fatal !== null || current === null) && slowActive) violate("slow notice still shown with no send being waited on");
+      if ((fatal !== null || current === null) && slowActive)
+        violate("slow notice still shown with no send being waited on");
     };
 
     for (let op = 0; op < OPS; op++) {
@@ -210,20 +265,40 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
         const length = utf8.encode(text).length;
         sync();
         const pending = acceptedBytes - okBytes - droppedBytes;
-        const roomFor = !lone && fatal === null && length <= MAX_PENDING && data.length <= MAX_PENDING && pending + length <= MAX_PENDING;
+        const roomFor =
+          !lone &&
+          fatal === null &&
+          length <= MAX_PENDING &&
+          data.length <= MAX_PENDING &&
+          pending + length <= MAX_PENDING;
         // The queue may send the first chunk before `write` returns, so the
         // stream the sends are checked against has to hold the data already.
-        if (roomFor) { accepted += data; acceptedBytes += length; }
+        if (roomFor) {
+          accepted += data;
+          acceptedBytes += length;
+        }
         const ok = queue.write(data);
         if (!ok && !roomFor && !lone && fatal === null) stats.refusedForRoom += 1;
         if (ok !== roomFor) {
-          violate(`write of ${length} bytes with ${pending} pending: accepted=${ok}, expected ${roomFor} (lone=${lone}, fatal=${fatal !== null})`);
-          if (roomFor) { accepted = accepted.slice(0, accepted.length - data.length); acceptedBytes -= length; }
-          else if (ok) { accepted += data; acceptedBytes += length; }
+          violate(
+            `write of ${length} bytes with ${pending} pending: accepted=${ok}, expected ${roomFor} (lone=${lone}, fatal=${fatal !== null})`,
+          );
+          if (roomFor) {
+            accepted = accepted.slice(0, accepted.length - data.length);
+            acceptedBytes -= length;
+          } else if (ok) {
+            accepted += data;
+            acceptedBytes += length;
+          }
         }
       } else if (roll < 0.85) {
         const size = random();
-        const ms = size < 0.5 ? Math.floor(random() * 300) : size < 0.85 ? 300 + Math.floor(random() * 5700) : 6000 + Math.floor(random() * 64_000);
+        const ms =
+          size < 0.5
+            ? Math.floor(random() * 300)
+            : size < 0.85
+              ? 300 + Math.floor(random() * 5700)
+              : 6000 + Math.floor(random() * 64_000);
         await vi.advanceTimersByTimeAsync(ms);
       } else if (roll < 0.93) {
         // The page's thread blocks: the clock the queue reads jumps, no timer fires.
@@ -235,7 +310,8 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
         sync();
         hidden = !hidden;
         // A tick armed before the toggle credits its whole period to the state it finds.
-        counted.min -= TICK; counted.max += TICK;
+        counted.min -= TICK;
+        counted.max += TICK;
       }
       await flush();
       checks();
@@ -243,9 +319,18 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 
     // Let everything that can settle settle, in view.
     sync();
-    if (hidden) { hidden = false; counted.min -= TICK; counted.max += TICK; }
-    for (let i = 0; i < 12; i++) { await vi.advanceTimersByTimeAsync(20_000); await flush(); checks(); }
-    if (fatal === null && !(dropMark !== null || cursor === accepted.length)) violate(`everything accepted was neither sent nor dropped (cursor ${cursor} of ${accepted.length})`);
+    if (hidden) {
+      hidden = false;
+      counted.min -= TICK;
+      counted.max += TICK;
+    }
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      await flush();
+      checks();
+    }
+    if (fatal === null && !(dropMark !== null || cursor === accepted.length))
+      violate(`everything accepted was neither sent nor dropped (cursor ${cursor} of ${accepted.length})`);
     if (slowActive) violate("a slow notice is still showing after everything settled");
     queue.dispose();
     await flush();
@@ -256,7 +341,9 @@ async function simulate(seed: number): Promise<{ violations: string[]; stats: St
 }
 
 describe("terminal input queue against a slow, silent or failing host", () => {
-  afterEach(() => { vi.useRealTimers(); });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
   const total: Stats = { slowNotices: 0, hardFatals: 0, goneFatals: 0, drops: 0, refusedForRoom: 0 };
   for (const seed of SEEDS) {
     it(`seed ${seed}: ${OPS} operations keep order, bounds and the evidence rule`, async () => {

@@ -10,10 +10,7 @@ import { groupBranches } from "../branches/groupBranches";
 import type { BranchInfo, BranchSection } from "../branches/types";
 import BranchList from "./BranchList.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),
-  "utf8"
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"), "utf8");
 
 /** Header action: the visible title, the label it was shortened from, and the click handler. */
 const HEADER_ACTIONS = [
@@ -63,7 +60,7 @@ describe("BranchList header", () => {
     // The section label is the sentence-case gp-label (design-lint rules 1 and
     // 2 refuse the uppercase + tracking + text-[10px] spelling).
     const titleRow = header.match(
-      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/
+      /<div class="[^"]*\bgp-label\b[^"]*">\s*Branches \(\{\$repoStore\.branches\.length\}\)\s*<\/div>/,
     );
     expect(header).not.toContain("uppercase");
     expect(titleRow).not.toBeNull();
@@ -74,10 +71,7 @@ describe("BranchList header", () => {
     expect(header).not.toContain("+All");
     expect(header).not.toContain("-All");
 
-    const actionClass = source.slice(
-      source.indexOf("const headerActionClass"),
-      source.indexOf("let gapChips"),
-    );
+    const actionClass = source.slice(source.indexOf("const headerActionClass"), source.indexOf("let gapChips"));
     expect(actionClass).toContain("h-6");
     expect(actionClass).toContain("flex-1");
     expect(actionClass).toContain("basis-0");
@@ -205,9 +199,7 @@ describe("BranchList header", () => {
       ref({ name: "origin/main", is_remote: true, remote_name: "origin" }),
     ]);
     expect(folderToggleAction(withRemote, lookup({})).action).toBe("expand");
-    expect(
-      folderToggleAction(withRemote, lookup({ local: false, "remote:origin": false })).action,
-    ).toBe("collapse");
+    expect(folderToggleAction(withRemote, lookup({ local: false, "remote:origin": false })).action).toBe("collapse");
   });
 });
 
@@ -291,10 +283,7 @@ describe("BranchList pin persistence via branches/pins", () => {
     // previous repo's pin set survived loadPinned and was later persisted
     // into the new repo's key. The parse must run even when raw is null,
     // yielding an empty set that overwrites stale state.
-    const fn = source.slice(
-      source.indexOf("function loadPinned"),
-      source.indexOf("function savePinned")
-    );
+    const fn = source.slice(source.indexOf("function loadPinned"), source.indexOf("function savePinned"));
     expect(fn).toContain("const names = parsePinned(raw);");
     expect(fn).not.toContain("if (raw)");
     // Empty-set overwrite happens BEFORE the identity check can skip it.
@@ -339,7 +328,9 @@ describe("BranchList virtual window tail guarantee", () => {
     expect(source).toContain("let rowOffsets = $derived(buildRowOffsets(rowHeights));");
     expect(source).toContain("totalRowHeight(rowOffsets)");
     expect(source).toContain("rowTop(rowOffsets, win.start)");
-    expect(source).toContain("scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)");
+    expect(source).toContain(
+      "scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)",
+    );
     expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, viewportHeight)");
     // No surviving uniform-height arithmetic.
     expect(source).not.toMatch(/idx \* [A-Z_]*HEIGHT/);
@@ -352,9 +343,7 @@ describe("BranchList virtual window tail guarantee", () => {
     // One helper call feeds both the offsets array and the inline heights.
     // Two independent height decisions is how a variable-height list drifts
     // into blank bands and overlapping rows.
-    expect(source).toContain(
-      "allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))",
-    );
+    expect(source).toContain("allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))");
   });
 
   it("takes overscan from the shared metrics module, not a local constant", () => {
@@ -378,10 +367,7 @@ describe("BranchList two-line branch rows", () => {
   // of an empty branch list cannot.
 
   it("gives the name a line of its own, with the numbers on the second", () => {
-    const row = source.slice(
-      source.indexOf("{#snippet branchRow("),
-      source.indexOf("{#snippet tagRow("),
-    );
+    const row = source.slice(source.indexOf("{#snippet branchRow("), source.indexOf("{#snippet tagRow("));
     const multiLineBranch = row.indexOf("{#if multiLine}");
     const oneLineBranch = row.indexOf("{:else}", multiLineBranch);
     const multiLineBody = row.slice(multiLineBranch, oneLineBranch);
@@ -406,10 +392,7 @@ describe("BranchList two-line branch rows", () => {
   });
 
   it("puts the age and author on line three of the three-line row, line two of the two-line row", () => {
-    const row = source.slice(
-      source.indexOf("{#snippet branchRow("),
-      source.indexOf("{#snippet tagRow("),
-    );
+    const row = source.slice(source.indexOf("{#snippet branchRow("), source.indexOf("{#snippet tagRow("));
     const lineTwo = row.indexOf("{@render branchNumbers(branch, statsMissing)}");
     const twoLineAge = row.indexOf("{#if rowLines === 2}", lineTwo);
     const threeLineAge = row.indexOf("{#if rowLines === 3}", twoLineAge);
@@ -483,7 +466,7 @@ describe("BranchList two-line branch rows", () => {
   });
 
   it("offers the denser layouts rather than forcing three lines on everyone", () => {
-    expect(source).toContain('$interfaceStore.branchRowLayout');
+    expect(source).toContain("$interfaceStore.branchRowLayout");
     expect(source).toContain("branchRowLines(rowLayout)");
     expect(source).not.toContain('rowLayout === "two-line"');
   });
@@ -542,7 +525,7 @@ describe("BranchList menu keyboard accessibility", () => {
   it("implements the WAI-ARIA key set on the menu container", () => {
     const handler = source.slice(
       source.indexOf("function handleMenuKeydown"),
-      source.indexOf("// A background refresh")
+      source.indexOf("// A background refresh"),
     );
     for (const key of ['"Escape"', '"Tab"', '"ArrowDown"', '"ArrowUp"', '"Home"', '"End"']) {
       expect(handler).toContain(key);
@@ -558,10 +541,7 @@ describe("BranchList menu keyboard accessibility", () => {
       source.indexOf("function handleMenuKeydown"),
       source.indexOf("// A background refresh"),
     );
-    const tabBranch = handler.slice(
-      handler.indexOf('e.key === "Tab"'),
-      handler.indexOf('e.key === "Escape"'),
-    );
+    const tabBranch = handler.slice(handler.indexOf('e.key === "Tab"'), handler.indexOf('e.key === "Escape"'));
 
     expect(tabBranch).toContain("focusAdjacentToMenuOpener(");
     expect(tabBranch).toContain("e.shiftKey");
@@ -603,9 +583,7 @@ describe("BranchList density-aware rows", () => {
     }
     for (const name of new Set(declared)) {
       const heights = (source.match(new RegExp(`height: \\{${name}\\}px`, "g")) ?? []).length;
-      const hints = (
-        source.match(new RegExp(`contain-intrinsic-size: auto \\{${name}\\}px`, "g")) ?? []
-      ).length;
+      const hints = (source.match(new RegExp(`contain-intrinsic-size: auto \\{${name}\\}px`, "g")) ?? []).length;
       expect(hints).toBe(heights);
     }
     // Branch rows are the only kind that grows; the other three stay headers.
@@ -616,9 +594,9 @@ describe("BranchList density-aware rows", () => {
   });
 
   it("varies chrome spacing by density without dynamic class fragments", () => {
-    expect(source).toContain('{gapBand}');
-    expect(source).toContain('{gapChips}');
-    expect(source).toContain('{scrollerAir}');
+    expect(source).toContain("{gapBand}");
+    expect(source).toContain("{gapChips}");
+    expect(source).toContain("{scrollerAir}");
     // Tailwind scans literal class strings; interpolated fragments would be purged.
     for (const cls of ["mb-1.5", "mb-2", "pb-1"]) {
       expect(source).toContain(`"${cls}"`);
@@ -668,7 +646,8 @@ describe("BranchList freshness badges", () => {
 });
 
 describe("BranchList mutation contract", () => {
-  const firstPrompt = (body: string) => Math.min(...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0));
+  const firstPrompt = (body: string) =>
+    Math.min(...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0));
 
   it.each([
     ["runCreateTag", "repoStore.createTag(trimmed, at?.commitId, undefined, target)"],
@@ -691,7 +670,7 @@ describe("BranchList mutation contract", () => {
     const body = functionBody(source, "runDelete");
     expect(body.match(/offerBranchUndo\(/g)).toHaveLength(2);
     expect(body).not.toContain("repoStore.createBranch(");
-    expect(body).not.toContain('toastStore.success(`Restored');
+    expect(body).not.toContain("toastStore.success(`Restored");
   });
 });
 

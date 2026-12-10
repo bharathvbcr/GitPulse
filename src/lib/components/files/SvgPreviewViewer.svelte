@@ -34,11 +34,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { describeError } from "../../ui/copy/describeFailure";
   import { consumeReveal, REVEAL_TTL_MS, revealRequest } from "../../files/revealRequests";
-  import {
-    fileSearchControl,
-    triggerFileSearch,
-    type FileSearchController,
-  } from "../../files/fileSearchTarget";
+  import { fileSearchControl, triggerFileSearch, type FileSearchController } from "../../files/fileSearchTarget";
   import type { FileBlob, LineEnding } from "../../files/types";
   import {
     clearSvgViewModeIfMatches,
@@ -125,10 +121,7 @@
 
   let lastHandledModeNonce = 0;
 
-  function resolveInitialMode(
-    repo: string | null,
-    path: string,
-  ): { mode: SvgViewMode; explicit: boolean } {
+  function resolveInitialMode(repo: string | null, path: string): { mode: SvgViewMode; explicit: boolean } {
     const matched = matchSvgViewMode(get(svgViewModeRequest), repo, path);
     if (matched) {
       lastHandledModeNonce = matched.nonce;
@@ -246,8 +239,7 @@
       const choice = resolveInitialMode(repo, file);
       viewMode = choice.mode;
       rememberSvgViewMode(repo, file, choice.mode);
-      lastHandledRevealSeq =
-        choice.explicit && choice.mode === "preview" ? (revealTarget?.seq ?? 0) : 0;
+      lastHandledRevealSeq = choice.explicit && choice.mode === "preview" ? (revealTarget?.seq ?? 0) : 0;
       fitMode = true;
       zoom = 100;
       imgLoadError = null;
@@ -261,8 +253,7 @@
     const target = revealTarget;
     const file = filePath;
     untrack(() => {
-      const hasFreshTarget =
-        target !== null && target.line !== null && target.seq > lastHandledRevealSeq;
+      const hasFreshTarget = target !== null && target.line !== null && target.seq > lastHandledRevealSeq;
       const now = Date.now();
       const isStoreRevealExpired = req !== null && now - req.at > REVEAL_TTL_MS;
       if (isStoreRevealExpired) {
@@ -335,9 +326,7 @@
         : (prepared.parseError ?? domXmlError ?? imgLoadError),
   );
 
-  const hasLocalSvgRef = $derived(
-    prepared.stats.localImageRefs.some((ref) => isSvgFile(ref)),
-  );
+  const hasLocalSvgRef = $derived(prepared.stats.localImageRefs.some((ref) => isSvgFile(ref)));
 
   // Include `blob.disk_base` so saves and disk reloads re-read local `<image>` assets
   // automatically without re-fetching per keystroke; include `canvasSurface` only when
@@ -526,9 +515,7 @@
   );
 
   const shownPercent = $derived(fitMode ? displaySize.effectivePercent : zoom);
-  const totalInlinedImages = $derived(
-    Math.max(prepared.inlinedImageCount, inlinedAssets.inlinedImageCount),
-  );
+  const totalInlinedImages = $derived(Math.max(prepared.inlinedImageCount, inlinedAssets.inlinedImageCount));
   const sanitizedCount = $derived(
     prepared.stats.scriptCount +
       prepared.stats.eventHandlerCount +
@@ -561,9 +548,7 @@
 
   /** The zoom the stage shows now: the fitted percent while fitting, else the set zoom. */
   function currentZoomPercent(): number {
-    return fitMode
-      ? Math.max(SVG_ZOOM_MIN, Math.min(SVG_ZOOM_MAX, displaySize.effectivePercent))
-      : zoom;
+    return fitMode ? Math.max(SVG_ZOOM_MIN, Math.min(SVG_ZOOM_MAX, displaySize.effectivePercent)) : zoom;
   }
 
   function handleStepZoom(delta: 1 | -1) {
@@ -609,15 +594,12 @@
       // Preserve native classic scrollbar dragging when scrollbars occupy layout space.
       const rect = el.getBoundingClientRect();
       const onVerticalScrollbar =
-        el.offsetWidth > el.clientWidth + el.clientLeft &&
-        event.clientX >= rect.left + el.clientLeft + el.clientWidth;
+        el.offsetWidth > el.clientWidth + el.clientLeft && event.clientX >= rect.left + el.clientLeft + el.clientWidth;
       const onHorizontalScrollbar =
-        el.offsetHeight > el.clientHeight + el.clientTop &&
-        event.clientY >= rect.top + el.clientTop + el.clientHeight;
+        el.offsetHeight > el.clientHeight + el.clientTop && event.clientY >= rect.top + el.clientTop + el.clientHeight;
       if (onVerticalScrollbar || onHorizontalScrollbar) return;
       el.focus({ preventScroll: true });
-      const overflows =
-        canPan || el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+      const overflows = canPan || el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
       if (!overflows || !canRenderStageImage) return;
       event.preventDefault();
       stopPanDrag?.();
@@ -913,10 +895,7 @@
 {/snippet}
 
 {#snippet previewFrame()}
-  <div
-    class="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden bg-background relative"
-    data-svg-preview-pane
-  >
+  <div class="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden bg-background relative" data-svg-preview-pane>
     <!-- Preview Controls Bar (fit, 1:1, zoom, bounds, canvas surface) -->
     <div class="relative shrink-0 select-none" data-tip-place="above" data-svg-controls-bar>
       <div bind:this={subBar} class="gp-header-scroll">
@@ -953,7 +932,11 @@
               <span>1:1</span>
             </button>
 
-            <div class="flex items-center rounded-full border border-edge bg-surface px-1 gap-0.5" role="group" aria-label="SVG zoom">
+            <div
+              class="flex items-center rounded-full border border-edge bg-surface px-1 gap-0.5"
+              role="group"
+              aria-label="SVG zoom"
+            >
               <button
                 type="button"
                 onclick={() => handleStepZoom(-1)}
@@ -963,7 +946,9 @@
                 data-testid="svg-zoom-out"
                 class="gp-icon-btn text-xs"
                 data-size="sm"
-              >−</button>
+              >
+                −
+              </button>
               <button
                 type="button"
                 onclick={resetZoomActual}
@@ -971,7 +956,9 @@
                 title="Reset zoom to 100% (1)"
                 data-testid="svg-zoom-reset"
                 class="text-micro font-mono text-textMuted hover:text-textPrimary min-w-10 text-center tabular-nums"
-              >{shownPercent}%</button>
+              >
+                {shownPercent}%
+              </button>
               <button
                 type="button"
                 onclick={() => handleStepZoom(1)}
@@ -981,7 +968,9 @@
                 data-testid="svg-zoom-in"
                 class="gp-icon-btn text-xs"
                 data-size="sm"
-              >+</button>
+              >
+                +
+              </button>
             </div>
 
             <span class="text-micro font-mono text-textMuted tabular-nums shrink-0" data-testid="svg-dimensions">
@@ -1006,7 +995,11 @@
               <span>Bounds</span>
             </button>
 
-            <div class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5" role="group" aria-label="SVG canvas surface">
+            <div
+              class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5"
+              role="group"
+              aria-label="SVG canvas surface"
+            >
               <button
                 type="button"
                 onclick={() => setCanvasSurface("light")}
@@ -1077,13 +1070,31 @@
     </div>
 
     {#if hasPendingPausedEdit}
-      <div class="shrink-0 mx-2.5 mb-1.5 gp-notice text-meta flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="svg-paused-banner">
+      <div
+        class="shrink-0 mx-2.5 mb-1.5 gp-notice text-meta flex items-center justify-between gap-2"
+        data-tone="warn"
+        role="status"
+        data-testid="svg-paused-banner"
+      >
         <span>Live preview is paused — edits are not yet reflected.</span>
         <div class="flex items-center gap-1 shrink-0">
-          <button type="button" class="gp-btn text-micro" data-size="sm" data-testid="svg-paused-refresh" onclick={refreshPreview}>
+          <button
+            type="button"
+            class="gp-btn text-micro"
+            data-size="sm"
+            data-testid="svg-paused-refresh"
+            onclick={refreshPreview}
+          >
             Refresh now
           </button>
-          <button type="button" class="gp-btn text-micro" data-variant="primary" data-size="sm" data-testid="svg-paused-resume" onclick={toggleLiveUpdates}>
+          <button
+            type="button"
+            class="gp-btn text-micro"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="svg-paused-resume"
+            onclick={toggleLiveUpdates}
+          >
             Resume live
           </button>
         </div>
@@ -1112,8 +1123,8 @@
           <div class="space-y-1">
             <p class="text-sm font-semibold text-textPrimary">This SVG file is too large for inline live preview</p>
             <p class="text-meta text-textMuted">
-              File size is {formatBytes(prepared.stats.byteCount)} (limit {formatBytes(MAX_SVG_PREVIEW_BYTES)}).
-              Inspect it in Code view or open it in an external application.
+              File size is {formatBytes(prepared.stats.byteCount)} (limit {formatBytes(MAX_SVG_PREVIEW_BYTES)}). Inspect
+              it in Code view or open it in an external application.
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -1122,10 +1133,16 @@
               <span>Open Code</span>
             </button>
             {#if !readOnly}
-            <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openExternally}>
-              <ExternalLink size={12} />
-              <span>Open in app</span>
-            </button>
+              <button
+                type="button"
+                class="gp-btn text-meta"
+                data-variant="primary"
+                data-size="sm"
+                onclick={openExternally}
+              >
+                <ExternalLink size={12} />
+                <span>Open in app</span>
+              </button>
             {/if}
           </div>
         </div>
@@ -1166,7 +1183,13 @@
             </p>
           </div>
           {#if viewMode === "preview"}
-            <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={() => setMode("split")}>
+            <button
+              type="button"
+              class="gp-btn text-meta"
+              data-variant="primary"
+              data-size="sm"
+              onclick={() => setMode("split")}
+            >
               <Columns size={12} />
               <span>Open Split</span>
             </button>
@@ -1174,7 +1197,8 @@
         </div>
       {:else}
         <div
-          class="m-auto shrink-0 rounded-xl border border-edgeStrong shadow-card p-3 flex items-center justify-center svg-canvas-surface {canvasSurface === 'grid'
+          class="m-auto shrink-0 rounded-xl border border-edgeStrong shadow-card p-3 flex items-center justify-center svg-canvas-surface {canvasSurface ===
+          'grid'
             ? 'svg-grid-surface'
             : canvasSurface === 'dark-grid'
               ? 'svg-grid-dark-surface'
@@ -1223,13 +1247,19 @@
   <!-- Top Toolbar (sits on page ground, matches HtmlPreviewViewer) -->
   <div class="relative shrink-0 select-none" data-tip-place="above" data-svg-toolbar>
     <div bind:this={svgBar} class="gp-header-scroll">
-      <div class="flex items-center justify-between gap-1.5 @md/svgview:gap-2 px-2 @md/svgview:px-3 py-1.5 min-w-max w-full">
+      <div
+        class="flex items-center justify-between gap-1.5 @md/svgview:gap-2 px-2 @md/svgview:px-3 py-1.5 min-w-max w-full"
+      >
         <!-- Left: SVG Brand, Title & Details Toggle -->
         <div class="flex items-center gap-1.5 @md/svgview:gap-2 shrink-0">
-          <div class="hidden @3xs/svgview:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs">
+          <div
+            class="hidden @3xs/svgview:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs"
+          >
             <LanguageLogo {filePath} size={13} class="shrink-0" />
             <span class="hidden @2xl/svgview:inline font-semibold text-textPrimary text-meta">SVG Preview</span>
-            <span class="hidden @3xl/svgview:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count">.SVG</span>
+            <span class="hidden @3xl/svgview:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count">
+              .SVG
+            </span>
             {#if viewMode !== "code"}
               <span
                 class="w-1.5 h-1.5 rounded-full shrink-0 {liveAutoUpdate ? 'bg-ok' : 'bg-warn'}"
@@ -1243,7 +1273,9 @@
             <span
               class="hidden @4xl/svgview:inline text-meta text-textMuted max-w-44 truncate"
               title={`SVG title: ${prepared.stats.title}`}
-            >{prepared.stats.title}</span>
+            >
+              {prepared.stats.title}
+            </span>
           {/if}
 
           <button
@@ -1386,19 +1418,19 @@
           </button>
 
           {#if !readOnly}
-          <button
-            type="button"
-            onclick={openExternally}
-            aria-label="Open in external app"
-            title="Open SVG file in default application"
-            data-testid="svg-open-external"
-            class="gp-btn text-meta"
-            data-variant="primary"
-            data-size="sm"
-          >
-            <ExternalLink size={11} />
-            <span class="hidden @3xl/svgview:inline">Open in app</span>
-          </button>
+            <button
+              type="button"
+              onclick={openExternally}
+              aria-label="Open in external app"
+              title="Open SVG file in default application"
+              data-testid="svg-open-external"
+              class="gp-btn text-meta"
+              data-variant="primary"
+              data-size="sm"
+            >
+              <ExternalLink size={11} />
+              <span class="hidden @3xl/svgview:inline">Open in app</span>
+            </button>
           {/if}
         </div>
       </div>
@@ -1413,37 +1445,55 @@
 
   <!-- Collapsible SVG Document & Safety Inspector -->
   {#if showInspector}
-    <div
-      class="shrink-0 mx-2.5 mb-2 gp-card p-2.5 text-meta space-y-1.5 select-text"
-      data-testid="svg-inspector-panel"
-    >
+    <div class="shrink-0 mx-2.5 mb-2 gp-card p-2.5 text-meta space-y-1.5 select-text" data-testid="svg-inspector-panel">
       <div class="flex flex-wrap items-center gap-2">
         <span class="gp-chip font-mono" data-tone="neutral">{formatBytes(prepared.stats.byteCount)}</span>
         <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.lineCount} lines</span>
         <span class="gp-chip font-mono" data-tone="accent">
-          {formatDimension(prepared.stats.intrinsicWidth)} × {formatDimension(prepared.stats.intrinsicHeight)} px{prepared.stats.dimensionSource !== "attributes" ? ` (${prepared.stats.dimensionSource})` : ""}
+          {formatDimension(prepared.stats.intrinsicWidth)} × {formatDimension(prepared.stats.intrinsicHeight)} px{prepared
+            .stats.dimensionSource !== "attributes"
+            ? ` (${prepared.stats.dimensionSource})`
+            : ""}
         </span>
         {#if prepared.stats.viewBox}
           <span class="gp-chip font-mono" data-tone="neutral">viewBox {prepared.stats.viewBox.raw}</span>
         {/if}
-        <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.elementCount} {prepared.stats.elementCount === 1 ? "element" : "elements"}</span>
+        <span class="gp-chip font-mono" data-tone="neutral">
+          {prepared.stats.elementCount}
+          {prepared.stats.elementCount === 1 ? "element" : "elements"}
+        </span>
         {#if prepared.stats.pathCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.pathCount} {prepared.stats.pathCount === 1 ? "path" : "paths"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral">
+            {prepared.stats.pathCount}
+            {prepared.stats.pathCount === 1 ? "path" : "paths"}
+          </span>
         {/if}
         {#if prepared.stats.shapeCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.shapeCount} {prepared.stats.shapeCount === 1 ? "shape" : "shapes"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral">
+            {prepared.stats.shapeCount}
+            {prepared.stats.shapeCount === 1 ? "shape" : "shapes"}
+          </span>
         {/if}
         {#if prepared.stats.textCount > 0}
           <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.textCount} text</span>
         {/if}
         {#if prepared.stats.groupCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.groupCount} {prepared.stats.groupCount === 1 ? "group" : "groups"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral">
+            {prepared.stats.groupCount}
+            {prepared.stats.groupCount === 1 ? "group" : "groups"}
+          </span>
         {/if}
         {#if prepared.stats.imageCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.imageCount} {prepared.stats.imageCount === 1 ? "image" : "images"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral">
+            {prepared.stats.imageCount}
+            {prepared.stats.imageCount === 1 ? "image" : "images"}
+          </span>
         {/if}
         {#if prepared.stats.animationCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.animationCount} {prepared.stats.animationCount === 1 ? "animation" : "animations"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral">
+            {prepared.stats.animationCount}
+            {prepared.stats.animationCount === 1 ? "animation" : "animations"}
+          </span>
         {/if}
         {#if prepared.stats.defsCount > 0}
           <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.defsCount} defs</span>
@@ -1455,19 +1505,26 @@
           <span class="gp-chip font-mono" data-tone="accent">currentColor</span>
         {/if}
         {#if totalInlinedImages > 0}
-          <span class="gp-chip font-mono" data-tone="accent">{totalInlinedImages} local {totalInlinedImages === 1 ? "image" : "images"} inlined</span>
+          <span class="gp-chip font-mono" data-tone="accent">
+            {totalInlinedImages} local {totalInlinedImages === 1 ? "image" : "images"} inlined
+          </span>
         {/if}
       </div>
 
       {#if prepared.stats.description}
         <p class="text-micro text-textMuted" data-testid="svg-inspector-desc">
-          <span class="font-medium text-textPrimary">Description:</span> {prepared.stats.description}
+          <span class="font-medium text-textPrimary">Description:</span>
+          {prepared.stats.description}
         </p>
       {/if}
 
       {#if prepared.synthesizedViewBox}
         <p class="text-micro text-textMuted" data-testid="svg-inspector-viewbox-note">
-          No <code class="font-mono">viewBox</code> declared — preview synthesized <code class="font-mono">0 0 {formatDimension(prepared.stats.intrinsicWidth)} {formatDimension(prepared.stats.intrinsicHeight)}</code> for scaling.
+          No <code class="font-mono">viewBox</code> declared — preview synthesized
+          <code class="font-mono">
+            0 0 {formatDimension(prepared.stats.intrinsicWidth)}
+            {formatDimension(prepared.stats.intrinsicHeight)}
+          </code> for scaling.
         </p>
       {/if}
 
@@ -1482,29 +1539,43 @@
           <Shield size={11} class="shrink-0" />
           <span>
             Stripped in preview for safety:
-            {prepared.stats.scriptCount} {prepared.stats.scriptCount === 1 ? "script" : "scripts"},
+            {prepared.stats.scriptCount}
+            {prepared.stats.scriptCount === 1 ? "script" : "scripts"},
             {prepared.stats.eventHandlerCount} event {prepared.stats.eventHandlerCount === 1 ? "handler" : "handlers"},
-            {prepared.stats.unsafeHrefCount} unsafe {prepared.stats.unsafeHrefCount === 1 ? "link" : "links"}{prepared.stats.unsafeSmilCount > 0 ? `, ${prepared.stats.unsafeSmilCount} unsafe ${prepared.stats.unsafeSmilCount === 1 ? "animation target" : "animation targets"}` : ""}{prepared.stats.strippedStylesheetPiCount > 0 ? `, ${prepared.stats.strippedStylesheetPiCount} xml-stylesheet ${prepared.stats.strippedStylesheetPiCount === 1 ? "instruction" : "instructions"}` : ""}{prepared.stats.strippedDtd ? ", DTD declarations" : ""}.
+            {prepared.stats.unsafeHrefCount} unsafe {prepared.stats.unsafeHrefCount === 1 ? "link" : "links"}{prepared
+              .stats.unsafeSmilCount > 0
+              ? `, ${prepared.stats.unsafeSmilCount} unsafe ${prepared.stats.unsafeSmilCount === 1 ? "animation target" : "animation targets"}`
+              : ""}{prepared.stats.strippedStylesheetPiCount > 0
+              ? `, ${prepared.stats.strippedStylesheetPiCount} xml-stylesheet ${prepared.stats.strippedStylesheetPiCount === 1 ? "instruction" : "instructions"}`
+              : ""}{prepared.stats.strippedDtd ? ", DTD declarations" : ""}.
           </span>
         </p>
       {/if}
 
       {#if prepared.stats.externalRefCount > 0}
         <p class="text-micro text-textMuted">
-          {prepared.stats.externalRefCount} external resource {prepared.stats.externalRefCount === 1 ? "reference is" : "references are"} blocked in isolated SVG preview.
+          {prepared.stats.externalRefCount} external resource {prepared.stats.externalRefCount === 1
+            ? "reference is"
+            : "references are"} blocked in isolated SVG preview.
         </p>
       {/if}
 
       {#if inlinedAssets.missingAssets.length > 0}
         <p class="text-micro text-warn">
-          Couldn't inline {inlinedAssets.missingAssets.length} local {inlinedAssets.missingAssets.length === 1 ? "asset" : "assets"}:
-          <span class="font-mono">{inlinedAssets.missingAssets.slice(0, 4).join(", ")}{inlinedAssets.missingAssets.length > 4 ? "…" : ""}</span>
+          Couldn't inline {inlinedAssets.missingAssets.length} local {inlinedAssets.missingAssets.length === 1
+            ? "asset"
+            : "assets"}:
+          <span class="font-mono">
+            {inlinedAssets.missingAssets.slice(0, 4).join(", ")}{inlinedAssets.missingAssets.length > 4 ? "…" : ""}
+          </span>
         </p>
       {/if}
 
       {#if inlinedAssets.skippedCapCount > 0}
         <p class="text-micro text-textMuted">
-          {inlinedAssets.skippedCapCount} additional local {inlinedAssets.skippedCapCount === 1 ? "asset exceeded" : "assets exceeded"} the inline preview cap.
+          {inlinedAssets.skippedCapCount} additional local {inlinedAssets.skippedCapCount === 1
+            ? "asset exceeded"
+            : "assets exceeded"} the inline preview cap.
         </p>
       {/if}
 
@@ -1515,10 +1586,7 @@
   {/if}
 
   <!-- Main Workspace -->
-  <div
-    bind:this={viewportEl}
-    class="flex-1 flex flex-row min-h-0 min-w-0 overflow-hidden relative"
-  >
+  <div bind:this={viewportEl} class="flex-1 flex flex-row min-h-0 min-w-0 overflow-hidden relative">
     {#if viewMode === "preview"}
       {@render previewFrame()}
     {:else if viewMode === "code"}
@@ -1549,7 +1617,8 @@
         data-svg-split={effectiveSplitDirection}
       >
         <div
-          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] overflow-hidden {effectiveSplitDirection === 'vertical'
+          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] overflow-hidden {effectiveSplitDirection ===
+          'vertical'
             ? 'w-full min-w-0 min-h-0 shrink-0'
             : 'h-full min-h-0 min-w-0 shrink-0'}"
           style={effectiveSplitDirection === "horizontal"
@@ -1592,7 +1661,9 @@
             ondblclick={() => (splitRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
           >
-            <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
+            <span
+              class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"
+            ></span>
           </div>
         {:else}
           <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
@@ -1612,7 +1683,9 @@
             ondblclick={() => (splitVerticalRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
           >
-            <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
+            <span
+              class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"
+            ></span>
           </div>
         {/if}
 

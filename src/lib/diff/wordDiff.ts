@@ -1,4 +1,3 @@
-
 export type DiffChunkKind = "Equal" | "Added" | "Removed";
 
 export interface DiffSegment {
@@ -311,10 +310,7 @@ export function createParseCache(): ParseCache {
  * part of the block still annotate the whole thing correctly instead of
  * mispairing a sub-range of dels against a sub-range of adds.
  */
-export function replacementBlockBounds(
-  lines: AnnotatedDiffLine[],
-  index: number
-): [number, number] | null {
+export function replacementBlockBounds(lines: AnnotatedDiffLine[], index: number): [number, number] | null {
   const block = replacementBlock(lines, index);
   return block ? [block.start, block.end] : null;
 }
@@ -327,10 +323,7 @@ export interface ReplacementBlock {
 }
 
 /** [`replacementBlockBounds`] plus where the del run ends and the add run begins. */
-export function replacementBlock(
-  lines: AnnotatedDiffLine[],
-  index: number
-): ReplacementBlock | null {
+export function replacementBlock(lines: AnnotatedDiffLine[], index: number): ReplacementBlock | null {
   const line = lines[index];
   if (!line || (line.type !== "del" && line.type !== "add")) return null;
   let start = index;
@@ -381,7 +374,7 @@ export function annotateAround(
   lines: AnnotatedDiffLine[],
   index: number,
   block: ReplacementBlock | null = replacementBlock(lines, index),
-  halo: number = WORD_DIFF_PAIR_HALO
+  halo: number = WORD_DIFF_PAIR_HALO,
 ): void {
   if (!block) return;
   const pairCount = Math.min(block.addStart - block.start, block.end - block.addStart);
@@ -414,11 +407,7 @@ export function annotateAround(
  * with what is on screen rather than with the size of the diff. Returns the
  * same array object when the range holds no adjacent del/add pairs.
  */
-export function annotateRange(
-  lines: AnnotatedDiffLine[],
-  start: number,
-  end: number
-): AnnotatedDiffLine[] {
+export function annotateRange(lines: AnnotatedDiffLine[], start: number, end: number): AnnotatedDiffLine[] {
   const lo = Math.max(0, start);
   const hi = Math.min(lines.length, end);
   const slice = lines.slice(lo, hi);
@@ -476,8 +465,7 @@ export function emptyDiffCopy(isMerge: boolean): { title: string; hint: string }
   if (isMerge) {
     return {
       title: "Merge commit — no textual diff",
-      hint:
-        "Git omits the combined diff for merges that resolved cleanly. Open one of its parents or pick a changed file from the commit details.",
+      hint: "Git omits the combined diff for merges that resolved cleanly. Open one of its parents or pick a changed file from the commit details.",
     };
   }
   return {

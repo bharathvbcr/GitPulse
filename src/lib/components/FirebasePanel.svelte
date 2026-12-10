@@ -4,11 +4,7 @@
   // above the rows where it cannot be missed, but as one folded clause rather
   // than the kernel's full essay. The verbatim text stays one disclosure away.
   import { firstClause, summarizeWalkIncomplete } from "../codeintel/walkIncomplete";
-  import type {
-    FirebaseBackendsReport,
-    FirebaseRolloutsReport,
-    FirebaseStatus,
-  } from "../firebase/types";
+  import type { FirebaseBackendsReport, FirebaseRolloutsReport, FirebaseStatus } from "../firebase/types";
 
   /**
    * Everything a revisit needs to render the *same* picture it left.
@@ -141,9 +137,7 @@
   // `?.` on `projects` too: the diagnostics view reads this in every state,
   // including a status too partial to carry a project list, and a throw here
   // takes the whole panel down with it.
-  const selectedProjectId = $derived(
-    status?.projects?.find((p) => p.alias === selectedAlias)?.project_id ?? "",
-  );
+  const selectedProjectId = $derived(status?.projects?.find((p) => p.alias === selectedAlias)?.project_id ?? "");
   const live = $derived(rollouts ? currentRollout(rollouts.rollouts) : null);
   /** The listed rollouts as timeline rows, for the shared visualization. */
   const rolloutRows = $derived(rolloutTimelineRows(rollouts?.rollouts ?? []));
@@ -182,12 +176,8 @@
   const knownBackends = $derived(backends && backends.checked ? backends.backends : []);
 
   /** True when the listing on screen cannot be read as the whole picture. */
-  const bounded = $derived(
-    Boolean(rollouts && (rollouts.truncated || rollouts.walk_incomplete)),
-  );
-  const backendsBounded = $derived(
-    Boolean(backends && (backends.truncated || backends.walk_incomplete)),
-  );
+  const bounded = $derived(Boolean(rollouts && (rollouts.truncated || rollouts.walk_incomplete)));
+  const backendsBounded = $derived(Boolean(backends && (backends.truncated || backends.walk_incomplete)));
 
   /**
    * Whether this CLI can list rollouts at all.
@@ -390,11 +380,7 @@
     rolloutsGuard = guard;
     rolloutsLoading = true;
     try {
-      const result = await listFirebaseRollouts(
-        repoPath,
-        selectedProjectId,
-        selectedBackend,
-      );
+      const result = await listFirebaseRollouts(repoPath, selectedProjectId, selectedBackend);
       if (!guard.isLive()) return;
       harnessStore.recordVerdict(result?.policy ?? null, repoPath);
       lastVerdict = result?.policy ?? null;
@@ -595,9 +581,7 @@
       <span class="font-medium">{what} is incomplete</span>
       {#if lead}<span class="opacity-90"> — {lead}</span>{/if}
       <details class="mt-0.5">
-        <summary class="cursor-pointer text-micro opacity-70 hover:opacity-100">
-          What the engine reported
-        </summary>
+        <summary class="cursor-pointer text-micro opacity-70 hover:opacity-100"> What the engine reported </summary>
         <p class="mt-1 font-mono text-micro leading-relaxed opacity-90">{folded}</p>
       </details>
     </div>
@@ -611,13 +595,12 @@
   classification — a reader who disagrees with the label can check it, and a
   label GitPulse got wrong is still debuggable from what the CLI really said.
 -->
-{#snippet failureNotice(
-  lead: string,
-  failure: FirebaseFailure,
-  account: FirebaseAccount | null,
-  raw: string | null,
-)}
-  <div class="gp-notice mb-2 text-meta" data-tone={failure.kind === "unknown" ? "unknown" : "warn"} data-failure-kind={failure.kind}>
+{#snippet failureNotice(lead: string, failure: FirebaseFailure, account: FirebaseAccount | null, raw: string | null)}
+  <div
+    class="gp-notice mb-2 text-meta"
+    data-tone={failure.kind === "unknown" ? "unknown" : "warn"}
+    data-failure-kind={failure.kind}
+  >
     <div class="min-w-0 flex-1">
       <div>
         <span class="font-medium">{lead}: {failure.title}</span>
@@ -627,8 +610,10 @@
       {#if failure.permission || failure.role || failure.api}
         <p class="mt-0.5 text-micro">
           {#if failure.permission}Permission <span class="font-mono">{failure.permission}</span>{/if}
-          {#if failure.role} · Role <span class="font-mono">{failure.role}</span>{/if}
-          {#if failure.api} · API <span class="font-mono">{failure.api}</span>{/if}
+          {#if failure.role}
+            · Role <span class="font-mono">{failure.role}</span>{/if}
+          {#if failure.api}
+            · API <span class="font-mono">{failure.api}</span>{/if}
         </p>
       {/if}
       {#if account}
@@ -702,8 +687,7 @@
              ours to assume. A capped picker that looks complete would hide the
              very project the reader came to select. -->
         <div class="gp-notice mb-2 text-meta" data-tone="warn">
-          .firebaserc names more project aliases than are listed here. This is not complete
-          coverage of the file.
+          .firebaserc names more project aliases than are listed here. This is not complete coverage of the file.
         </div>
       {/if}
 
@@ -713,9 +697,8 @@
              below still answers. Said plainly so an empty listing is not read as
              a broken panel. -->
         <div class="gp-prose mb-2 text-meta text-textMuted">
-          firebase.json carries no <span class="font-mono">apphosting</span> key, so this
-          checkout is not configured to deploy to App Hosting. Backends that already exist
-          on the project are still listed below.
+          firebase.json carries no <span class="font-mono">apphosting</span> key, so this checkout is not configured to deploy
+          to App Hosting. Backends that already exist on the project are still listed below.
         </div>
       {/if}
 
@@ -765,7 +748,8 @@
         </label>
 
         <button
-          class="gp-btn" data-size="md"
+          class="gp-btn"
+          data-size="md"
           disabled={!selectedProjectId || backendsLoading}
           onclick={() => void loadBackends()}
         >
@@ -775,7 +759,8 @@
 
         {#if rolloutListing?.available}
           <button
-            class="gp-btn" data-size="md"
+            class="gp-btn"
+            data-size="md"
             disabled={!selectedProjectId || !selectedBackend || rolloutsLoading}
             onclick={() => void loadRollouts()}
           >
@@ -789,10 +774,10 @@
            App Hosting API when it is off, and that is a change to the user's
            Google Cloud project, not a read. -->
       <p class="gp-prose mb-3 text-meta text-textMuted">
-        Listing backends or rollouts runs the Firebase CLI as your signed-in Google account.
-        If the App Hosting API is not enabled on
-        <span class="font-mono">{selectedProjectId || "the project"}</span>,
-        the CLI enables it — a change to your Google Cloud project.
+        Listing backends or rollouts runs the Firebase CLI as your signed-in Google account. If the App Hosting API is
+        not enabled on
+        <span class="font-mono">{selectedProjectId || "the project"}</span>, the CLI enables it — a change to your
+        Google Cloud project.
       </p>
 
       {#if rolloutListing && !rolloutListing.available}
@@ -840,18 +825,42 @@
       {#if rolloutsError}
         <div class="gp-notice" data-tone="warn">
           <div class="min-w-0 flex-1">Rollout listing unavailable: {rolloutsError}</div>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={rolloutsLoading}
+            onclick={() => void loadRollouts()}
+          >
+            Rescan
+          </button>
         </div>
       {:else if rollouts && !rollouts.checked && rollouts.failure}
         {@render failureNotice("Rollout listing did not run", rollouts.failure, rollouts.account, rollouts.error)}
-        <button type="button" class="gp-btn mb-2" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+        <button
+          type="button"
+          class="gp-btn mb-2"
+          data-size="sm"
+          disabled={rolloutsLoading}
+          onclick={() => void loadRollouts()}
+        >
+          Rescan
+        </button>
       {:else if rollouts && !rollouts.checked}
         <!-- `checked` is what separates "we could not ask" from "we asked and
              this backend has never deployed". Only the second may render as an
              empty listing. -->
         <div class="gp-notice" data-tone="unknown">
           <div class="min-w-0 flex-1">Rollout listing did not run: {rollouts.error ?? "no reason was reported"}</div>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            disabled={rolloutsLoading}
+            onclick={() => void loadRollouts()}
+          >
+            Rescan
+          </button>
         </div>
       {:else if rolloutsLoading && !rollouts}
         <Skeleton variant="rect" height="7rem" />
@@ -875,9 +884,7 @@
             {#if live.commit}
               <span class="font-mono">{shortSha(live.commit.hash)}</span>
               {#if !live.commit.present_locally}
-                <span class="text-warn text-meta">
-                  (not in this checkout)
-                </span>
+                <span class="text-warn text-meta"> (not in this checkout) </span>
               {/if}
               {#if live.commit.message}
                 <span class="text-textMuted"> · {live.commit.message}</span>
@@ -990,7 +997,8 @@
             </label>
             {#if !deployArmed}
               <button
-                class="gp-btn" data-size="md"
+                class="gp-btn"
+                data-size="md"
                 disabled={Boolean(deployProblem) || deployRunning}
                 onclick={() => {
                   deployError = null;
@@ -1002,18 +1010,15 @@
               </button>
             {:else}
               <button
-                class="gp-btn" data-variant="danger" data-size="md"
+                class="gp-btn"
+                data-variant="danger"
+                data-size="md"
                 disabled={deployRunning}
                 onclick={() => void deploy()}
               >
                 Deploy {shortSha(deploySha.trim())} to {selectedBackend}
               </button>
-              <button
-                class="gp-btn" data-size="md"
-                onclick={() => disarmDeploy()}
-              >
-                Cancel
-              </button>
+              <button class="gp-btn" data-size="md" onclick={() => disarmDeploy()}> Cancel </button>
             {/if}
           </div>
 
@@ -1031,10 +1036,9 @@
                 This starts a build of <span class="font-mono">{shortSha(deploySha.trim())}</span>
                 and moves production traffic on
                 <span class="font-mono">{selectedBackend}</span> in
-                <span class="font-mono">{selectedProjectId}</span> to it. App Hosting has no
-                rollback command, so Waylode cannot undo this — reverting means deploying an
-                earlier commit. The commit must exist in the backend's connected GitHub
-                repository, which is not necessarily this checkout.
+                <span class="font-mono">{selectedProjectId}</span> to it. App Hosting has no rollback command, so Waylode
+                cannot undo this — reverting means deploying an earlier commit. The commit must exist in the backend's connected
+                GitHub repository, which is not necessarily this checkout.
               </div>
             </div>
           {/if}
@@ -1107,12 +1111,15 @@
       {#if diagnosticsCopied}
         <span class="text-micro text-textMuted" role="status">Copied</span>
       {:else if diagnosticsCopyFailed}
-        <span class="text-micro text-warn" role="status">Couldn't copy — select the text under Diagnostics instead.</span>
+        <span class="text-micro text-warn" role="status">
+          Couldn't copy — select the text under Diagnostics instead.
+        </span>
       {/if}
     </div>
     <details class="mt-1">
       <summary class="cursor-pointer text-micro text-textMuted">Diagnostics</summary>
-      <pre class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
+      <pre
+        class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
     </details>
   {/if}
 </section>

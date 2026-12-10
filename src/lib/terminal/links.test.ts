@@ -36,8 +36,14 @@ function makeBuffer(rows: Array<{ text: string; isWrapped?: boolean; widths?: nu
   };
 }
 
-const urls = (line: string) => detectTerminalLinks(line).filter(l => l.kind === "url").map(l => l.text);
-const files = (line: string) => detectTerminalLinks(line).filter(l => l.kind === "file").map(l => l.text);
+const urls = (line: string) =>
+  detectTerminalLinks(line)
+    .filter((l) => l.kind === "url")
+    .map((l) => l.text);
+const files = (line: string) =>
+  detectTerminalLinks(line)
+    .filter((l) => l.kind === "file")
+    .map((l) => l.text);
 
 describe("isOpenableUrl", () => {
   it("accepts the two web schemes, in any case", () => {
@@ -196,7 +202,7 @@ describe("detectTerminalLinks — files", () => {
 
   it("never claims a span a URL already owns", () => {
     const found = detectTerminalLinks("https://example.com/src/a.ts:12 and src/b.ts:3");
-    expect(found.map(l => [l.kind, l.text])).toEqual([
+    expect(found.map((l) => [l.kind, l.text])).toEqual([
       ["url", "https://example.com/src/a.ts:12"],
       ["file", "src/b.ts:3"],
     ]);
@@ -288,16 +294,22 @@ describe("resolveRepoFile", () => {
   const root = "/Users/x/Code/GitPulse";
 
   it("resolves a relative path to a repository-relative POSIX path", () => {
-    expect(resolveRepoFile(root, { path: "src/lib/a.ts", line: 3, column: null }))
-      .toEqual({ path: "src/lib/a.ts", line: 3, column: null });
+    expect(resolveRepoFile(root, { path: "src/lib/a.ts", line: 3, column: null })).toEqual({
+      path: "src/lib/a.ts",
+      line: 3,
+      column: null,
+    });
     expect(resolveRepoFile(root, { path: "./src/a.ts", line: null, column: null })?.path).toBe("src/a.ts");
     expect(resolveRepoFile(root, { path: "src\\lib\\a.ts", line: null, column: null })?.path).toBe("src/lib/a.ts");
     expect(resolveRepoFile(root, { path: "src/./lib/../a.ts", line: null, column: null })?.path).toBe("src/a.ts");
   });
 
   it("resolves an absolute path that is genuinely inside the repository", () => {
-    expect(resolveRepoFile(root, { path: `${root}/src/a.ts`, line: 9, column: 2 }))
-      .toEqual({ path: "src/a.ts", line: 9, column: 2 });
+    expect(resolveRepoFile(root, { path: `${root}/src/a.ts`, line: 9, column: 2 })).toEqual({
+      path: "src/a.ts",
+      line: 9,
+      column: 2,
+    });
   });
 
   it("refuses a relative path that climbs out", () => {
@@ -319,8 +331,9 @@ describe("resolveRepoFile", () => {
 
   it("refuses a path on another Windows drive", () => {
     expect(resolveRepoFile("C:/Code/GitPulse", { path: "D:/secrets.txt", line: null, column: null })).toBeNull();
-    expect(resolveRepoFile("C:/Code/GitPulse", { path: "C:/Code/GitPulse/src/a.ts", line: null, column: null })?.path)
-      .toBe("src/a.ts");
+    expect(
+      resolveRepoFile("C:/Code/GitPulse", { path: "C:/Code/GitPulse/src/a.ts", line: null, column: null })?.path,
+    ).toBe("src/a.ts");
   });
 
   it("refuses when there is no repository to resolve against", () => {
@@ -330,12 +343,12 @@ describe("resolveRepoFile", () => {
   it("round-trips every file span the detector produces without escaping the repo", () => {
     const line = "see ../../../etc/passwd:1 and src/ok.ts:2 and /etc/shadow:3";
     const resolved = detectTerminalLinks(line)
-      .filter(l => l.kind === "file")
-      .map(l => {
+      .filter((l) => l.kind === "file")
+      .map((l) => {
         const target = parseFileTarget(l.text);
         return target ? resolveRepoFile(root, target) : null;
       });
-    expect(resolved.filter(Boolean).map(r => r?.path)).toEqual(["src/ok.ts"]);
+    expect(resolved.filter(Boolean).map((r) => r?.path)).toEqual(["src/ok.ts"]);
   });
 });
 
@@ -354,12 +367,62 @@ describe("detectTerminalLinks — fuzz", () => {
    * prefixes without authorities, unbalanced brackets, separators with no
    * name, drive letters, colon runs, wide characters and control codes. */
   const FRAGMENTS = [
-    "https://", "http://", "://", "file://", "javascript:", "data:text/html,", "vscode://",
-    "a", "z9", "src", "lib", "..", ".", "/", "\\", ":", "::", ":1", ":12:5", "?x=1", "&y=2",
-    "(", ")", "[", "]", "{", "}", '"', "'", "`", "<", ">", "|", ",", ";", "!", "*", "=",
-    ".ts", ".rs", ".example", "C:", "C:/", "//", " ", "\t", "世界", "🚀",
-    String.fromCharCode(0), String.fromCharCode(27), String.fromCharCode(10), String.fromCharCode(160),
-    "example.com", "etc/passwd", "-".repeat(40), "9".repeat(20),
+    "https://",
+    "http://",
+    "://",
+    "file://",
+    "javascript:",
+    "data:text/html,",
+    "vscode://",
+    "a",
+    "z9",
+    "src",
+    "lib",
+    "..",
+    ".",
+    "/",
+    "\\",
+    ":",
+    "::",
+    ":1",
+    ":12:5",
+    "?x=1",
+    "&y=2",
+    "(",
+    ")",
+    "[",
+    "]",
+    "{",
+    "}",
+    '"',
+    "'",
+    "`",
+    "<",
+    ">",
+    "|",
+    ",",
+    ";",
+    "!",
+    "*",
+    "=",
+    ".ts",
+    ".rs",
+    ".example",
+    "C:",
+    "C:/",
+    "//",
+    " ",
+    "\t",
+    "世界",
+    "🚀",
+    String.fromCharCode(0),
+    String.fromCharCode(27),
+    String.fromCharCode(10),
+    String.fromCharCode(160),
+    "example.com",
+    "etc/passwd",
+    "-".repeat(40),
+    "9".repeat(20),
   ];
 
   const root = "/Users/x/Code/GitPulse";
@@ -414,8 +477,11 @@ describe("detectTerminalLinks — fuzz", () => {
       const absolute = next() < 0.5;
       const inside = next() < 0.5;
       const prefix = absolute ? root : "";
-      const path = `${prefix}/${"../".repeat(depth)}${inside ? "src" : "etc"}/passwd${next() < 0.5 ? ":1" : ""}`
-        .replace(/^\//, absolute ? "/" : "");
+      const path =
+        `${prefix}/${"../".repeat(depth)}${inside ? "src" : "etc"}/passwd${next() < 0.5 ? ":1" : ""}`.replace(
+          /^\//,
+          absolute ? "/" : "",
+        );
       const target = parseFileTarget(path);
       const resolved = target ? resolveRepoFile(root, target) : null;
 
@@ -455,8 +521,12 @@ describe("resolveLinkAction", () => {
   });
 
   it("opens a file inside the repository, carrying the line and column", () => {
-    expect(resolveLinkAction("src/lib/a.ts:12:5", root))
-      .toEqual({ kind: "file", path: "src/lib/a.ts", line: 12, column: 5 });
+    expect(resolveLinkAction("src/lib/a.ts:12:5", root)).toEqual({
+      kind: "file",
+      path: "src/lib/a.ts",
+      line: 12,
+      column: 5,
+    });
   });
 
   /**
@@ -513,10 +583,7 @@ describe("logicalLineAt / linksForRow", () => {
   });
 
   it("joins a wrapped line and spans the link across both rows", () => {
-    const buffer = makeBuffer([
-      { text: "visit https://example" },
-      { text: ".com/deep/path ok", isWrapped: true },
-    ]);
+    const buffer = makeBuffer([{ text: "visit https://example" }, { text: ".com/deep/path ok", isWrapped: true }]);
     const [link] = linksForRow(buffer, 1);
     expect(link.text).toBe("https://example.com/deep/path");
     expect(link.range.start).toEqual({ x: 7, y: 1 });
@@ -524,20 +591,14 @@ describe("logicalLineAt / linksForRow", () => {
   });
 
   it("finds the same link when the pointer is on the continuation row", () => {
-    const buffer = makeBuffer([
-      { text: "visit https://example" },
-      { text: ".com/deep/path ok", isWrapped: true },
-    ]);
+    const buffer = makeBuffer([{ text: "visit https://example" }, { text: ".com/deep/path ok", isWrapped: true }]);
     expect(linksForRow(buffer, 2)).toEqual(linksForRow(buffer, 1));
   });
 
   it("does not absorb the row below when that row starts its own line", () => {
-    const buffer = makeBuffer([
-      { text: "https://one.example" },
-      { text: "https://two.example", isWrapped: false },
-    ]);
-    expect(linksForRow(buffer, 1).map(l => l.text)).toEqual(["https://one.example"]);
-    expect(linksForRow(buffer, 2).map(l => l.text)).toEqual(["https://two.example"]);
+    const buffer = makeBuffer([{ text: "https://one.example" }, { text: "https://two.example", isWrapped: false }]);
+    expect(linksForRow(buffer, 1).map((l) => l.text)).toEqual(["https://one.example"]);
+    expect(linksForRow(buffer, 2).map((l) => l.text)).toEqual(["https://two.example"]);
   });
 
   it("counts a double-width character as two cells, not one", () => {
@@ -569,15 +630,16 @@ describe("logicalLineAt / linksForRow", () => {
   });
 
   it("keeps one cell per character across a wrap", () => {
-    const buffer = makeBuffer([
-      { text: "abc" },
-      { text: "def", isWrapped: true },
-    ]);
+    const buffer = makeBuffer([{ text: "abc" }, { text: "def", isWrapped: true }]);
     const line = logicalLineAt(buffer, 1);
     expect(line.text).toBe("abcdef");
     expect(line.cells).toEqual([
-      { x: 1, y: 1 }, { x: 2, y: 1 }, { x: 3, y: 1 },
-      { x: 1, y: 2 }, { x: 2, y: 2 }, { x: 3, y: 2 },
+      { x: 1, y: 1 },
+      { x: 2, y: 1 },
+      { x: 3, y: 1 },
+      { x: 1, y: 2 },
+      { x: 2, y: 2 },
+      { x: 3, y: 2 },
     ]);
   });
 
@@ -588,9 +650,7 @@ describe("logicalLineAt / linksForRow", () => {
       line: 18,
       column: null,
     });
-    expect(
-      resolveLinkAction("src/lib/main.rs:42", "/Users/dev/repo", "packages/ui"),
-    ).toEqual({
+    expect(resolveLinkAction("src/lib/main.rs:42", "/Users/dev/repo", "packages/ui")).toEqual({
       kind: "file",
       path: "packages/ui/src/lib/main.rs",
       fallbackPath: "src/lib/main.rs",
@@ -603,12 +663,8 @@ describe("logicalLineAt / linksForRow", () => {
       line: 4,
       column: null,
     });
-    expect(
-      resolveLinkAction("../../../../etc/passwd:1", "/Users/dev/repo", "packages/ui/src").kind,
-    ).toBe("refused");
-    expect(
-      resolveLinkAction("/Users/dev/repo/Cargo.toml:2", "/Users/dev/repo", "packages/ui/src"),
-    ).toEqual({
+    expect(resolveLinkAction("../../../../etc/passwd:1", "/Users/dev/repo", "packages/ui/src").kind).toBe("refused");
+    expect(resolveLinkAction("/Users/dev/repo/Cargo.toml:2", "/Users/dev/repo", "packages/ui/src")).toEqual({
       kind: "file",
       path: "Cargo.toml",
       line: 2,
@@ -619,15 +675,11 @@ describe("logicalLineAt / linksForRow", () => {
 
 describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
   it("treats Unicode box-drawing borders and Claude TUI bullets/prompts as token boundaries", () => {
-    expect(files("│/Users/someone/Code/devtools/GitPulse│")).toEqual([
-      "/Users/someone/Code/devtools/GitPulse",
-    ]);
+    expect(files("│/Users/someone/Code/devtools/GitPulse│")).toEqual(["/Users/someone/Code/devtools/GitPulse"]);
     expect(files("╭─/Users/someone/Code/devtools/GitPulse/src/App.svelte:42─╮")).toEqual([
       "/Users/someone/Code/devtools/GitPulse/src/App.svelte:42",
     ]);
-    expect(files("├src/lib/terminal/links.ts#L12-L20┤")).toEqual([
-      "src/lib/terminal/links.ts#L12-L20",
-    ]);
+    expect(files("├src/lib/terminal/links.ts#L12-L20┤")).toEqual(["src/lib/terminal/links.ts#L12-L20"]);
     expect(files("⎿/Users/someone/Code/devtools/GitPulse ⏺~/notes/todo.md:5")).toEqual([
       "/Users/someone/Code/devtools/GitPulse",
       "~/notes/todo.md:5",
@@ -696,10 +748,7 @@ describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
     expect(parseFileTarget("javascript:alert(1)")).toBeNull();
     expect(parseFileTarget("data:text/html#L42")).toBeNull();
     // Parenthesized paths in prose still strip surrounding parens cleanly.
-    expect(files("at (src/a.ts:3) and (src/b.ts#L9-L12)")).toEqual([
-      "src/a.ts:3",
-      "src/b.ts#L9-L12",
-    ]);
+    expect(files("at (src/a.ts:3) and (src/b.ts#L9-L12)")).toEqual(["src/a.ts:3", "src/b.ts#L9-L12"]);
   });
 
   it("refuses home paths in resolveRepoFile so ~/... is never treated as repo-relative", () => {
@@ -783,9 +832,7 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
   const nestedWorktree = "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane-a";
 
   it("registers the exact repoPath root (with or without trailing slash and case-insensitively)", () => {
-    expect(
-      resolveLinkAction(gitpulse, gitpulse, null, { allowExternalPaths: true }),
-    ).toEqual({
+    expect(resolveLinkAction(gitpulse, gitpulse, null, { allowExternalPaths: true })).toEqual({
       kind: "external",
       rawPath: gitpulse,
       line: null,
@@ -793,9 +840,7 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
       repoPath: gitpulse,
       repoRelativePath: "",
     });
-    expect(
-      resolveLinkAction(`${gitpulse}/`, gitpulse, null, { allowExternalPaths: true }),
-    ).toEqual({
+    expect(resolveLinkAction(`${gitpulse}/`, gitpulse, null, { allowExternalPaths: true })).toEqual({
       kind: "external",
       rawPath: gitpulse,
       line: null,
@@ -864,9 +909,7 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
   });
 
   it("resolves home paths, non-git external paths, and ../ climbing out of repoPath", () => {
-    expect(
-      resolveLinkAction("~/.claude/plans/foo.md:14", gitpulse, null, { allowExternalPaths: true }),
-    ).toEqual({
+    expect(resolveLinkAction("~/.claude/plans/foo.md:14", gitpulse, null, { allowExternalPaths: true })).toEqual({
       kind: "external",
       rawPath: "~/.claude/plans/foo.md",
       line: 14,
@@ -874,12 +917,9 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     });
 
     expect(
-      resolveLinkAction(
-        "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md#L12-L20",
-        gitpulse,
-        null,
-        { allowExternalPaths: true },
-      ),
+      resolveLinkAction("/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md#L12-L20", gitpulse, null, {
+        allowExternalPaths: true,
+      }),
     ).toEqual({
       kind: "external",
       rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
@@ -903,12 +943,7 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
 
     // Relative climb into a non-git external directory resolves to joined external path.
     expect(
-      resolveLinkAction(
-        "../../content/shorts/111-how-i-build/SHORTS.md",
-        gitpulse,
-        null,
-        { allowExternalPaths: true },
-      ),
+      resolveLinkAction("../../content/shorts/111-how-i-build/SHORTS.md", gitpulse, null, { allowExternalPaths: true }),
     ).toEqual({
       kind: "external",
       rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
@@ -965,6 +1000,8 @@ describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home,
     // Refused URI schemes remain strictly refused.
     expect(resolveLinkAction("file:///etc/passwd", gitpulse, null, opts).kind).toBe("refused");
     expect(resolveLinkAction("javascript:alert(1)", gitpulse, null, opts).kind).toBe("refused");
-    expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe(
+      "refused",
+    );
   });
 });

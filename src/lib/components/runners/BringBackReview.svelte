@@ -11,7 +11,9 @@
     Quarantine review: <code class="font-mono">{review.quarantine_ref}</code> ({review.files_total} file(s))
   </div>
   {#if partial}
-    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-bringback-partial">{partial}</div>
+    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-bringback-partial">
+      {partial}
+    </div>
   {/if}
   <ul class="text-micro font-mono text-textMuted max-h-28 overflow-y-auto space-y-0.5">
     {#each review.files as f (f.path)}

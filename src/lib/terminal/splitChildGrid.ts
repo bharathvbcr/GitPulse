@@ -13,13 +13,7 @@
  * around a pane is the parent's pane box less the box its terminal fits, so the
  * child's grid needs no copy of the panel's padding or scrollbar rules.
  */
-import {
-  computeSplitLayout,
-  leafPaneIds,
-  minimumSplitHeight,
-  planChildSplit,
-  type SplitNode,
-} from "./splitTree";
+import { computeSplitLayout, leafPaneIds, minimumSplitHeight, planChildSplit, type SplitNode } from "./splitTree";
 import { dimensionsAreCurrent, fitCell, type CellDims } from "./cellAdvance";
 
 /** Height of the header a pane has only inside a split (the template's `h-7`). */

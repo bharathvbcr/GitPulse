@@ -59,19 +59,13 @@ describe("openInShell", () => {
    * diagnostics at all — the button simply did nothing.
    */
   it("propagates a refusal instead of resolving", async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(
-      new Error("Refusing to open a path outside the repository: ../etc/passwd"),
-    );
-    await expect(openInDefaultApp("/repos/gitpulse", "../etc/passwd")).rejects.toThrow(
-      "outside the repository",
-    );
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("Refusing to open a path outside the repository: ../etc/passwd"));
+    await expect(openInDefaultApp("/repos/gitpulse", "../etc/passwd")).rejects.toThrow("outside the repository");
   });
 
   it("propagates a reveal refusal too", async () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error("Cannot read src/gone.rs"));
-    await expect(revealInFileManager("/repos/gitpulse", "src/gone.rs")).rejects.toThrow(
-      "Cannot read",
-    );
+    await expect(revealInFileManager("/repos/gitpulse", "src/gone.rs")).rejects.toThrow("Cannot read");
   });
 
   /**

@@ -105,10 +105,7 @@ export interface NativeMenuHandlers {
   setDropActive?: (active: boolean) => void;
 }
 
-export function dispatchNativeMenu(
-  payload: NativeEvent,
-  handlers: NativeMenuHandlers,
-): boolean {
+export function dispatchNativeMenu(payload: NativeEvent, handlers: NativeMenuHandlers): boolean {
   if (handlers.canDispatch && !handlers.canDispatch(payload)) return false;
   switch (payload.id) {
     case "activate-repo":
@@ -310,9 +307,7 @@ export function dispatchNativeMenu(
       // retired sections must not silently navigate to a view's default.
       if (payload.id.startsWith("section:")) {
         for (const view of REGISTERED_VIEWS) {
-          const section = view.sections?.find(
-            (entry) => payload.id === `section:${view.id}:${entry.id}`,
-          );
+          const section = view.sections?.find((entry) => payload.id === `section:${view.id}:${entry.id}`);
           if (section) {
             handlers.setTab(view.id, section.id);
             return true;

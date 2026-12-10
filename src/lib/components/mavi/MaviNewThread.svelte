@@ -150,9 +150,7 @@
       acknowledged = false;
     }
   }
-  let model = $state(
-    untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
-  );
+  let model = $state(untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)));
   let applyAgyModelAsDefault = $state(true);
   let message = $state(untrack(() => prefill));
   let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
@@ -229,21 +227,15 @@
   let claudeCatalogModels = $derived(
     claudeCatalogState?.status === "ready"
       ? claudeCatalogState.catalog.models
-      : claudeCatalogState?.previous?.models ?? [],
+      : (claudeCatalogState?.previous?.models ?? []),
   );
   let agyCatalogModels = $derived(
-    agyCatalogState?.status === "ready"
-      ? agyCatalogState.catalog.models
-      : agyCatalogState?.previous?.models ?? [],
+    agyCatalogState?.status === "ready" ? agyCatalogState.catalog.models : (agyCatalogState?.previous?.models ?? []),
   );
-  let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
-  );
+  let modelsLoading = $derived(claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading");
   let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
-  let activeCatalogError = $derived(
-    activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
-  );
+  let activeCatalogError = $derived(activeCatalogState?.status === "failed" ? activeCatalogState.message : null);
 
   let rawTrigger = $derived(detectTrigger(message, caret));
   $effect(() => {
@@ -265,12 +257,8 @@
   let slashCommands = $derived(
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
   );
-  let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
-  );
-  let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
-  );
+  let matchedFiles = $derived(activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : []);
+  let allAgentModels = $derived(buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }));
   let matchedAgentModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],
   );
@@ -286,9 +274,7 @@
   );
   let activeMenuIndex = $derived(menuCount > 0 ? Math.min(selectedIndex, menuCount - 1) : 0);
 
-  let pickerModelsForActiveAgent = $derived(
-    allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault),
-  );
+  let pickerModelsForActiveAgent = $derived(allAgentModels.filter((opt) => opt.agent === agent && !opt.isAgentDefault));
 
   /** A live thread already works in this repository: the host allows one per worktree. */
   let busyHere = $derived(
@@ -296,7 +282,11 @@
       maviStore.records.some((r) => {
         if (r.target.kind !== "local") return false;
         const phase = maviStore.summaryOf(r)?.phase;
-        return !!phase && phase !== "ended" && r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "");
+        return (
+          !!phase &&
+          phase !== "ended" &&
+          r.target.root.replace(/[\\/]+$/, "") === $currentRepoPath!.replace(/[\\/]+$/, "")
+        );
       }),
   );
   /** Agent terminals already working in this checkout (their edits are not this thread's). */
@@ -326,7 +316,10 @@
   }
 
   onMount(() => {
-    void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void maviClient
+      .sshHosts()
+      .then((list) => (hosts = list))
+      .catch(() => (hosts = []));
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -336,12 +329,8 @@
   let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
-  let agyHasInMemoryImage = $derived(
-    agent === "agy" && attachments.some((a) => a.kind === "image" && !a.path),
-  );
-  let sendKeyLabel = $derived(
-    maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
-  );
+  let agyHasInMemoryImage = $derived(agent === "agy" && attachments.some((a) => a.kind === "image" && !a.path));
+  let sendKeyLabel = $derived(maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os));
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
@@ -787,9 +776,7 @@
     />
 
     {#if localDragOver && !dropActive}
-      <div class="mavi-drop-cue text-micro text-accent font-medium mb-2" aria-hidden="true">
-        Drop files to attach
-      </div>
+      <div class="mavi-drop-cue text-micro text-accent font-medium mb-2" aria-hidden="true">Drop files to attach</div>
     {/if}
 
     {#if attachments.length > 0}
@@ -824,8 +811,7 @@
       onselect={syncCaret}
       onpaste={handlePaste}
       onblur={() => (triggerSuppressed = true)}
-      onkeydown={onKeydown}
-    ></textarea>
+      onkeydown={onKeydown}></textarea>
 
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -938,7 +924,11 @@
                       }}
                     >
                       <span class="min-w-0 flex-1 truncate text-xs font-mono text-textPrimary">{opt.label}</span>
-                      {#if model.trim() === opt.model}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                      {#if model.trim() === opt.model}<Check
+                          size={12}
+                          class="text-accent shrink-0"
+                          aria-hidden="true"
+                        />{/if}
                     </button>
                   {/each}
                 </div>
@@ -1027,7 +1017,9 @@
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
                     disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    title={agent === "agy"
+                      ? "Antigravity sessions run locally in the terminal dock"
+                      : "Run on an SSH host"}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1039,7 +1031,9 @@
                   {#if $currentRepoPath}
                     <div class="rounded-lg bg-background/50 px-2.5 py-2 flex flex-col gap-1">
                       <span class="text-xs font-medium text-textPrimary truncate">{displayName($currentRepoPath)}</span>
-                      <span class="text-micro text-textMuted font-mono truncate" title={$currentRepoPath}>{$currentRepoPath}</span>
+                      <span class="text-micro text-textMuted font-mono truncate" title={$currentRepoPath}>
+                        {$currentRepoPath}
+                      </span>
                     </div>
                     <Checkbox
                       label="Run in a new worktree"
@@ -1053,7 +1047,9 @@
                     <p class="text-meta text-textMuted">Open a repository first.</p>
                   {/if}
                 {:else}
-                  <p class="text-meta text-textMuted">Configure host, directory, and connection check below the composer.</p>
+                  <p class="text-meta text-textMuted">
+                    Configure host, directory, and connection check below the composer.
+                  </p>
                 {/if}
               </div>
             </div>
@@ -1124,9 +1120,7 @@
         </button>
 
         {#if onCancel}
-          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={onCancel}>
-            Cancel
-          </button>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={onCancel}> Cancel </button>
         {/if}
         <button type="submit" class="gp-btn" data-variant="primary" data-size="md" disabled={!ready || starting}>
           {#if starting}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
@@ -1173,15 +1167,24 @@
           {#if probing}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if} Check connection
         </button>
         {#if probe}
-          <span class="text-meta inline-flex items-center gap-1" class:text-ok={probeOk} class:text-danger={!probeOk} role="status">
-            {#if probeOk}<CircleCheck size={12} aria-hidden="true" />{:else}<TriangleAlert size={12} aria-hidden="true" />{/if}
+          <span
+            class="text-meta inline-flex items-center gap-1"
+            class:text-ok={probeOk}
+            class:text-danger={!probeOk}
+            role="status"
+          >
+            {#if probeOk}<CircleCheck size={12} aria-hidden="true" />{:else}<TriangleAlert
+                size={12}
+                aria-hidden="true"
+              />{/if}
             {probe.message}
             <span class="text-textMuted">· {probe.millis} ms</span>
           </span>
         {/if}
       </div>
       <p class="text-micro text-textMuted leading-relaxed">
-        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
+        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if
+        it drops, resume the thread to continue the conversation.
       </p>
     </div>
   {/if}
@@ -1209,7 +1212,8 @@
           />
           {#if !applyAgyModelAsDefault}
             <p class="gp-notice text-meta mx-0" data-tone="warn" role="status">
-              Antigravity reads its model from Settings → Agents ({defaultAgyModel || "Default"}); this choice won't apply unless saved as default.
+              Antigravity reads its model from Settings → Agents ({defaultAgyModel || "Default"}); this choice won't
+              apply unless saved as default.
             </p>
           {/if}
         </div>

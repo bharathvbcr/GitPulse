@@ -81,13 +81,20 @@ describe("DockHeader section switcher", () => {
   it("names each section button by its label text and gives its chord as aria-keyshortcuts", () => {
     const mac = html({ os: "macos" });
     const other = html({ os: "linux" });
-    [["shell", "Shell"], ["agents", "Agents"], ["files", "Explorer"], ["console", "Console"]].forEach(([id, label], i) => {
+    [
+      ["shell", "Shell"],
+      ["agents", "Agents"],
+      ["files", "Explorer"],
+      ["console", "Console"],
+    ].forEach(([id, label], i) => {
       // Named by its (visually collapsible) label text, never an aria-label,
       // which would drop the Agents button's screen-reader attention count.
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).not.toContain("aria-label=");
       expect(mac).toContain(`<span class="@max-[34rem]:sr-only">${label}</span>`);
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).toContain(`aria-keyshortcuts="Alt+Shift+Meta+${i + 1}"`);
-      expect(tagOf(other, `data-testid="dock-section-${id}"`)).toContain(`aria-keyshortcuts="Control+Alt+Shift+${i + 1}"`);
+      expect(tagOf(other, `data-testid="dock-section-${id}"`)).toContain(
+        `aria-keyshortcuts="Control+Alt+Shift+${i + 1}"`,
+      );
     });
   });
 
@@ -146,7 +153,10 @@ describe("DockHeader context and status", () => {
   });
 
   it("shows only the primary status, with the testid of its kind, and lists the rest in the tooltip", () => {
-    const status = dockStatus({ conflictedCount: 2, collision: { ok: true, overlapping_files: 3, shared_worktree_files: 0 } });
+    const status = dockStatus({
+      conflictedCount: 2,
+      collision: { ok: true, overlapping_files: 3, shared_worktree_files: 0 },
+    });
     const body = html({ status, statusDetail: null });
     const chip = tagOf(body, 'data-testid="terminal-conflict-pill"');
     expect(chip).toContain('data-tone="danger"');
@@ -156,10 +166,18 @@ describe("DockHeader context and status", () => {
   });
 
   it("maps collision and unverified to their own testids and tones", () => {
-    const warn = html({ status: dockStatus({ conflictedCount: 0, collision: { ok: true, overlapping_files: 1, shared_worktree_files: 0 } }) });
+    const warn = html({
+      status: dockStatus({
+        conflictedCount: 0,
+        collision: { ok: true, overlapping_files: 1, shared_worktree_files: 0 },
+      }),
+    });
     expect(tagOf(warn, 'data-testid="terminal-collision-pill"')).toContain('data-tone="warn"');
     const quiet = html({
-      status: dockStatus({ conflictedCount: 0, collision: { ok: false, overlapping_files: 0, shared_worktree_files: 0 } }),
+      status: dockStatus({
+        conflictedCount: 0,
+        collision: { ok: false, overlapping_files: 0, shared_worktree_files: 0 },
+      }),
       statusDetail: "git unavailable",
     });
     const chip = tagOf(quiet, 'data-testid="terminal-collision-unverified"');
@@ -168,7 +186,12 @@ describe("DockHeader context and status", () => {
   });
 
   it("offers the way back to Shell only where the panes are off screen, and only with an active session", () => {
-    const session = { launcher: "claude" as const, launcherLabel: "Claude", primary: "Fix tests", fullTitle: "Fix tests" };
+    const session = {
+      launcher: "claude" as const,
+      launcherLabel: "Claude",
+      primary: "Fix tests",
+      fullTitle: "Fix tests",
+    };
     // Shell and Files both keep the active session on screen: the chip would repeat it.
     expect(html({ section: "shell", activeSession: session })).not.toContain("terminal-active-session-summary");
     expect(html({ section: "files", activeSession: session })).not.toContain("terminal-active-session-summary");
@@ -183,9 +206,18 @@ describe("DockHeader context and status", () => {
 
 describe("DockHeader return chip in Agents", () => {
   it("is dropped in Agents when the active session is already a listed row, but kept in Console", () => {
-    const session = { launcher: "claude" as const, launcherLabel: "Claude", primary: "Fix tests", fullTitle: "Fix tests" };
-    expect(html({ section: "agents", activeSession: session, activeSessionListed: true })).not.toContain("terminal-active-session-summary");
-    expect(html({ section: "agents", activeSession: session, activeSessionListed: false })).toContain("terminal-active-session-summary");
+    const session = {
+      launcher: "claude" as const,
+      launcherLabel: "Claude",
+      primary: "Fix tests",
+      fullTitle: "Fix tests",
+    };
+    expect(html({ section: "agents", activeSession: session, activeSessionListed: true })).not.toContain(
+      "terminal-active-session-summary",
+    );
+    expect(html({ section: "agents", activeSession: session, activeSessionListed: false })).toContain(
+      "terminal-active-session-summary",
+    );
     const consoleBody = html({ section: "console", activeSession: session, activeSessionListed: true });
     const chip = tagOf(consoleBody, 'data-testid="terminal-active-session-summary"');
     expect(chip).toContain("gp-chip");
@@ -264,8 +296,20 @@ describe("DockHeader overflow menu", () => {
   });
 
   it("puts the destructive Clear item last, after a separator, so the first item is All sessions", () => {
-    const body = html({ menuOpen: true, canClearScrollback: true, canTabOptions: true, canFindSession: true, onToggleDockMode: () => {} });
-    const order = ["All sessions", "Find session in this repository", "Tab options", "Float over the view", "Clear scrollback"].map((s) => body.indexOf(s));
+    const body = html({
+      menuOpen: true,
+      canClearScrollback: true,
+      canTabOptions: true,
+      canFindSession: true,
+      onToggleDockMode: () => {},
+    });
+    const order = [
+      "All sessions",
+      "Find session in this repository",
+      "Tab options",
+      "Float over the view",
+      "Clear scrollback",
+    ].map((s) => body.indexOf(s));
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     const seps = [...body.matchAll(/role="separator"/g)].map((m) => m.index ?? 0);
@@ -304,6 +348,6 @@ describe("DockHeader overflow menu", () => {
     expect(source).toContain('event.key === "Escape"');
     expect(source).toContain('"ArrowDown"');
     expect(source).toContain('"ArrowUp"');
-    expect(source).toContain("use:portal={\"body\"}");
+    expect(source).toContain('use:portal={"body"}');
   });
 });

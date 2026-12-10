@@ -12,13 +12,7 @@
     onkickoff?: (directive: MobileKickoffDirective, thread: AgentInboxThread) => Promise<void> | void;
   }
 
-  let {
-    initialRepoPath,
-    focusThreadKey = null,
-    focusSeq = 0,
-    onopenTask,
-    onkickoff,
-  }: Props = $props();
+  let { initialRepoPath, focusThreadKey = null, focusSeq = 0, onopenTask, onkickoff }: Props = $props();
 
   let currentRepoPath = $state<string | undefined>(untrack(() => initialRepoPath));
   let currentFocusKey = $state<string | null>(untrack(() => focusThreadKey));

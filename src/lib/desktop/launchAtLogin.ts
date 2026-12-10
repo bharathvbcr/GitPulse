@@ -65,7 +65,10 @@ export function describeLaunchAtLogin(value: LaunchAtLogin): {
  * change fails the answer is the state actually read back (or `unknown` when
  * even that cannot be read) with the failure attached, never a guess.
  */
-export async function writeLaunchAtLogin(next: boolean, load: () => Promise<Autostart> = loadPlugin): Promise<LaunchAtLogin> {
+export async function writeLaunchAtLogin(
+  next: boolean,
+  load: () => Promise<Autostart> = loadPlugin,
+): Promise<LaunchAtLogin> {
   try {
     const plugin = await load();
     if (next) await plugin.enable();

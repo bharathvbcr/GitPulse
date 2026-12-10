@@ -11,7 +11,9 @@ const source = readFileSync(join(here, "CodeViewer.svelte"), "utf8");
 
 describe("CodeViewer", () => {
   it("renders immutable previews without an Edit or Save control", () => {
-    const { body } = render(CodeViewer, { props: { filePath: "stash.diff", content: "+new content\n", readOnly: true } });
+    const { body } = render(CodeViewer, {
+      props: { filePath: "stash.diff", content: "+new content\n", readOnly: true },
+    });
     expect(body).not.toContain("<span>Edit</span>");
     expect(body).not.toContain("Save (⌘S)");
     expect(body).toContain('aria-readonly="true"');
@@ -94,7 +96,9 @@ describe("CodeViewer", () => {
       props: { filePath: "latin1.txt", content: "caf\u{FFFD}\n", eol: "lf", invalidUtf8Bytes: 2 },
     });
     expect(body).toContain("Not UTF-8 · 2 bytes shown as \u{FFFD}");
-    expect(body).toMatch(/<button[^>]*disabled[^>]*title="2 bytes in this file are not valid UTF-8[^"]*saving would replace them permanently/);
+    expect(body).toMatch(
+      /<button[^>]*disabled[^>]*title="2 bytes in this file are not valid UTF-8[^"]*saving would replace them permanently/,
+    );
   });
 
   it("refuses to edit a file with mixed line endings", () => {
@@ -123,9 +127,7 @@ describe("CodeViewer", () => {
       source.indexOf("async function handleCopy"),
     );
     expect(save.indexOf("await onSave(contentToSave)")).toBeGreaterThan(-1);
-    expect(save.indexOf("isEditing = false")).toBeGreaterThan(
-      save.indexOf("await onSave(contentToSave)"),
-    );
+    expect(save.indexOf("isEditing = false")).toBeGreaterThan(save.indexOf("await onSave(contentToSave)"));
     const failed = save.slice(save.indexOf("} catch"), save.indexOf("} finally"));
     expect(failed).not.toContain("isEditing = false");
     expect(failed).not.toContain("onDraftChange");
@@ -168,7 +170,7 @@ describe("CodeViewer", () => {
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");
-    expect(source).toContain("style:height=\"{rowPx}px\"");
+    expect(source).toContain('style:height="{rowPx}px"');
     expect(source).toContain("rowHeight={rowPx}");
     expect(source).not.toContain("leading-5");
     expect(source).not.toContain("min-w-0 pr-4");

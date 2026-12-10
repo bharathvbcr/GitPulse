@@ -13,11 +13,7 @@
  *   `updatedInput` and `updatedPermissions` are forbidden.
  */
 
-export const ALLOWED_APPROVAL_DECISIONS = [
-  "allow_once",
-  "deny",
-  "deny_and_interrupt",
-] as const;
+export const ALLOWED_APPROVAL_DECISIONS = ["allow_once", "deny", "deny_and_interrupt"] as const;
 
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";
@@ -189,9 +185,7 @@ export interface NativeWaylodeCryptoBinding {
   tunnelDecrypt(sessionId: string, ciphertextB64: string): Promise<string>;
   tunnelClose(sessionId: string): Promise<void>;
   presentApprovalSheet(request: NativeApprovalSheetRequest): Promise<NativeApprovalSheetOutcome>;
-  presentSteeringConfirmSheet(
-    request: NativeSteeringSheetRequest,
-  ): Promise<NativeSteeringSheetOutcome>;
+  presentSteeringConfirmSheet(request: NativeSteeringSheetRequest): Promise<NativeSteeringSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
@@ -210,12 +204,7 @@ const FORBIDDEN_KEY_FIELD_PATTERNS = [
   "pkcs8",
 ] as const;
 
-const FORBIDDEN_APPROVAL_KEYS = new Set([
-  "updatedInput",
-  "updated_input",
-  "updatedPermissions",
-  "updated_permissions",
-]);
+const FORBIDDEN_APPROVAL_KEYS = new Set(["updatedInput", "updated_input", "updatedPermissions", "updated_permissions"]);
 
 const ALLOWED_SIGNED_DECISION_KEYS = new Set([
   "host_id",
@@ -237,9 +226,7 @@ export function assertNoRawKeyMaterial(payload: unknown, path = "root"): void {
     return;
   }
   if (payload instanceof Uint8Array || payload instanceof ArrayBuffer) {
-    throw new Error(
-      `SECURITY VIOLATION (Opus M2): Binary key buffer crossed JS bridge at ${path}.`,
-    );
+    throw new Error(`SECURITY VIOLATION (Opus M2): Binary key buffer crossed JS bridge at ${path}.`);
   }
   for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
     const keyLower = key.toLowerCase();
@@ -261,9 +248,7 @@ export function assertNoRawKeyMaterial(payload: unknown, path = "root"): void {
  * Strictly accepts ONLY `allow_once | deny | deny_and_interrupt` and rejects
  * `updatedInput`, `updatedPermissions`, or any unknown field.
  */
-export function assertValidSignedApprovalDecision(
-  candidate: unknown,
-): asserts candidate is SignedApprovalDecision {
+export function assertValidSignedApprovalDecision(candidate: unknown): asserts candidate is SignedApprovalDecision {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
     throw new Error("SECURITY VIOLATION (Opus P0-4): ApprovalDecision must be a JSON object.");
   }
@@ -283,10 +268,7 @@ export function assertValidSignedApprovalDecision(
   }
 
   const decision = record.decision;
-  if (
-    typeof decision !== "string" ||
-    !(ALLOWED_APPROVAL_DECISIONS as readonly string[]).includes(decision)
-  ) {
+  if (typeof decision !== "string" || !(ALLOWED_APPROVAL_DECISIONS as readonly string[]).includes(decision)) {
     throw new Error(
       `SECURITY VIOLATION (Opus P0-4): Invalid approval decision "${String(decision)}". Allowed: allow_once | deny | deny_and_interrupt.`,
     );
@@ -330,20 +312,14 @@ const ALLOWED_SIGNED_STEERING_KEYS = new Set([
  * Opus #23 P1 guard: Strictly validates a hardware-signed `SignedSteeringConfirm`
  * (`#[serde(deny_unknown_fields)]` parity) before sending over the tunnel.
  */
-export function assertValidSignedSteeringConfirm(
-  candidate: unknown,
-): asserts candidate is SignedSteeringConfirm {
+export function assertValidSignedSteeringConfirm(candidate: unknown): asserts candidate is SignedSteeringConfirm {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm must be a JSON object.",
-    );
+    throw new Error("SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm must be a JSON object.");
   }
   const record = candidate as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     if (!ALLOWED_SIGNED_STEERING_KEYS.has(key)) {
-      throw new Error(
-        `SECURITY VIOLATION (Opus #23 P1): Unknown field "${key}" rejected in SignedSteeringConfirm.`,
-      );
+      throw new Error(`SECURITY VIOLATION (Opus #23 P1): Unknown field "${key}" rejected in SignedSteeringConfirm.`);
     }
   }
 
@@ -364,9 +340,7 @@ export function assertValidSignedSteeringConfirm(
   }
 
   if (!/^[0-9a-f]{64}$/.test(record.text_sha256 as string)) {
-    throw new Error(
-      "Invalid SignedSteeringConfirm: text_sha256 must be a 64-char lowercase hex SHA-256.",
-    );
+    throw new Error("Invalid SignedSteeringConfirm: text_sha256 must be a 64-char lowercase hex SHA-256.");
   }
   if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
     throw new Error("Invalid SignedSteeringConfirm: issued_at and expires_at must be numbers.");

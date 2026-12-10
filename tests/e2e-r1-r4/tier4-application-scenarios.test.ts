@@ -8,22 +8,11 @@ import StatusPopover from "../../src/lib/desktop/StatusPopover.svelte";
 import { canDispatchMenuEvent, type MenuAgentRequest } from "../../src/lib/desktop/menuState";
 import { sendableMenuState } from "../../src/lib/desktop/menuContract";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import { repoStore } from "../../src/lib/stores/repoStore";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
-import {
-  asksForReader,
-  sessionActivity,
-  type SessionAttention,
-} from "../../src/lib/terminal/sessionActivity";
-import {
-  openConflicts,
-  takeConflictsFocus,
-  takeConflictsReveal,
-} from "../../src/lib/ui/workConflicts";
+import { asksForReader, sessionActivity, type SessionAttention } from "../../src/lib/terminal/sessionActivity";
+import { openConflicts, takeConflictsFocus, takeConflictsReveal } from "../../src/lib/ui/workConflicts";
 import { runBrowserPage } from "./helpers/browser";
 import {
   assertCargoPassed,
@@ -359,12 +348,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
       const menuWaiting = get(nativeMenuState) as MenuStateFixture;
       expect(menuWaiting.agentsWaiting).toBe(1);
       expect(menuWaiting.agentRequests?.length).toBe(1);
-      assertMenuRequestMatches(
-        menuWaiting.agentRequests?.[0],
-        sid,
-        "blocking",
-        "Allow Bash: git push --dry-run",
-      );
+      assertMenuRequestMatches(menuWaiting.agentRequests?.[0], sid, "blocking", "Allow Bash: git push --dry-run");
 
       // 4. Verify AgentsView in real headless Chrome shows Needs Action, LauncherIcon, gp-chip, detail, and Focus
       const agentsVerdict = await runBrowserPage({
@@ -382,9 +366,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
       });
       expect(popoverVerdict.crashes).toEqual([]);
       expect(popoverVerdict.unexpected).toEqual([]);
-      expect(popoverVerdict.passed, JSON.stringify(popoverVerdict.results)).toBe(
-        popoverVerdict.total,
-      );
+      expect(popoverVerdict.passed, JSON.stringify(popoverVerdict.results)).toBe(popoverVerdict.total);
 
       // 6. Real gitpulse-hook emits PostToolUse (tool_finished) -> clears attention back to 0
       const resolved = await runGitPulseHookWithSocket({
@@ -603,9 +585,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
         });
         expect(popoverVerdict.crashes).toEqual([]);
         expect(popoverVerdict.unexpected).toEqual([]);
-        expect(popoverVerdict.passed, JSON.stringify(popoverVerdict.results)).toBe(
-          popoverVerdict.total,
-        );
+        expect(popoverVerdict.passed, JSON.stringify(popoverVerdict.results)).toBe(popoverVerdict.total);
 
         // Route Resolve CTA -> work/overview -> openConflicts()
         let tabSwitch: [string, string | undefined] | null = null;
@@ -620,9 +600,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
           },
         });
 
-        expect(
-          dispatchNativeMenu({ id: "section:work:overview", repo_path: repoA }, handlers),
-        ).toBe(true);
+        expect(dispatchNativeMenu({ id: "section:work:overview", repo_path: repoA }, handlers)).toBe(true);
         expect(tabSwitch).toEqual(["work", "overview"]);
         expect(takeConflictsReveal()).toBe(true);
         expect(takeConflictsFocus()).toBe(true);
@@ -672,17 +650,12 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
         page: "/tests/e2e-r1-r4/browser/status-popover.html",
         query: { scenario: "waiting" },
       });
-      const logoCheck = popoverVerdict.results.find((r) =>
-        r.name.includes("current GitPulse SVG logo"),
-      );
+      const logoCheck = popoverVerdict.results.find((r) => r.name.includes("current GitPulse SVG logo"));
       expect(logoCheck?.pass, JSON.stringify(popoverVerdict.results)).toBe(true);
 
       // 4. Rust bundled notification icons & tray G-ring glyph tests
       const bundleTest = await execCargoSuite(
-        [
-          "--lib",
-          "workbench::notifications::tests::bundled_notification_icons_and_plugin_logo_match_current_brand",
-        ],
+        ["--lib", "workbench::notifications::tests::bundled_notification_icons_and_plugin_logo_match_current_brand"],
         { timeoutMs: 420_000 },
       );
       assertCargoPassed(
@@ -746,9 +719,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
       });
       expect(overflowPopover.crashes).toEqual([]);
       expect(overflowPopover.unexpected).toEqual([]);
-      expect(overflowPopover.passed, JSON.stringify(overflowPopover.results)).toBe(
-        overflowPopover.total,
-      );
+      expect(overflowPopover.passed, JSON.stringify(overflowPopover.results)).toBe(overflowPopover.total);
 
       // Verify AgentsView filter & dismiss in Chrome
       const fleetDismiss = await runBrowserPage({
@@ -795,20 +766,10 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
       expect(vendorCheck.ok, vendorCheck.stderr || vendorCheck.stdout).toBe(true);
 
       const desktopContracts = await execCargoSuite(
-        [
-          "--test",
-          "acl_contract",
-          "--test",
-          "desktop_menu_integration",
-          "--test",
-          "native_menu_main_thread",
-        ],
+        ["--test", "acl_contract", "--test", "desktop_menu_integration", "--test", "native_menu_main_thread"],
         { timeoutMs: 360_000 },
       );
-      assertCargoPassed(
-        desktopContracts,
-        "acl_contract + desktop_menu_integration + native_menu_main_thread",
-      );
+      assertCargoPassed(desktopContracts, "acl_contract + desktop_menu_integration + native_menu_main_thread");
 
       let rawLint = "";
       try {
@@ -829,9 +790,7 @@ describe("[Tier 4] End-to-End Real-World Application Scenarios (S1–S7)", () =>
         open: { rule: number; file: string; line: number; detail: string }[];
       };
       expect(report.stale).toEqual([]);
-      const nonPreExisting = report.open.filter(
-        (v) => v.file !== "src/lib/components/BrandMark.svelte",
-      );
+      const nonPreExisting = report.open.filter((v) => v.file !== "src/lib/components/BrandMark.svelte");
       expect(nonPreExisting, JSON.stringify(nonPreExisting)).toEqual([]);
     }, 450_000);
   });

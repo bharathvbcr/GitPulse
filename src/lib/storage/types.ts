@@ -144,13 +144,7 @@ export interface ScanStats {
 }
 
 /** Mirrors the Rust `CommitGraphState`; `unknown` is "could not check", never "missing". */
-export type CommitGraphState =
-  | "present"
-  | "no_bloom"
-  | "stale"
-  | "missing"
-  | "no_history"
-  | "unknown";
+export type CommitGraphState = "present" | "no_bloom" | "stale" | "missing" | "no_history" | "unknown";
 
 /** Mirrors the Rust `CommitGraphLayout`. */
 export type CommitGraphLayout = "none" | "single" | "split";

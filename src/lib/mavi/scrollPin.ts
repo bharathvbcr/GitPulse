@@ -93,10 +93,9 @@ function nextPillVisible(
   return prev;
 }
 
-export function createScrollPinState(options: {
-  autoScroll?: boolean;
-  initialMetrics?: ScrollMetrics;
-} = {}): ScrollPinState {
+export function createScrollPinState(
+  options: { autoScroll?: boolean; initialMetrics?: ScrollMetrics } = {},
+): ScrollPinState {
   const autoScroll = options.autoScroll ?? true;
   const m = options.initialMetrics
     ? normalizeMetrics(options.initialMetrics)
@@ -131,11 +130,7 @@ export function isUpwardIntent(intent: UserScrollIntent): boolean {
   return false;
 }
 
-export function onUserIntent(
-  state: ScrollPinState,
-  intent: UserScrollIntent,
-  now: number,
-): ScrollPinState {
+export function onUserIntent(state: ScrollPinState, intent: UserScrollIntent, now: number): ScrollPinState {
   const upward = isUpwardIntent(intent);
   const pointerDown = intent.kind === "pointer" || intent.kind === "touch";
   if (!upward && !pointerDown && !state.jumping && state.programmaticSuppressUntil === 0) {
@@ -173,13 +168,7 @@ export function onPointerEnd(
   const overflows = m ? m.overflows : state.overflows;
   let pinned = !autoScroll ? false : state.pinned;
   let cooldownUntil = state.cooldownUntil;
-  if (
-    autoScroll &&
-    m &&
-    !pinned &&
-    m.distanceFromBottom <= REPIN_THRESHOLD_PX &&
-    m.scrollTop >= state.lastScrollTop
-  ) {
+  if (autoScroll && m && !pinned && m.distanceFromBottom <= REPIN_THRESHOLD_PX && m.scrollTop >= state.lastScrollTop) {
     pinned = true;
     cooldownUntil = 0;
   }
@@ -315,8 +304,7 @@ export function onScroll(
   // distanceFromBottom stays ~0; that is not a user scroll up.
   const prevMaxScrollTop = Math.max(0, state.lastScrollHeight - state.lastClientHeight);
   const maxScrollTopShrank = m.maxScrollTop < prevMaxScrollTop;
-  const layoutShrinkAtBottom =
-    state.pinned && !state.pointerActive && maxScrollTopShrank && m.distanceFromBottom <= 2;
+  const layoutShrinkAtBottom = state.pinned && !state.pointerActive && maxScrollTopShrank && m.distanceFromBottom <= 2;
 
   if (scrolledUp && !layoutShrinkAtBottom) {
     const pillVisible = nextPillVisible(state.pillVisible, {
@@ -371,11 +359,7 @@ export function onScroll(
   };
 }
 
-export function onScrollEnd(
-  state: ScrollPinState,
-  metrics: ScrollMetrics,
-  autoScroll: boolean,
-): ScrollPinState {
+export function onScrollEnd(state: ScrollPinState, metrics: ScrollMetrics, autoScroll: boolean): ScrollPinState {
   const m = normalizeMetrics(metrics);
   const reachedBottom = m.distanceFromBottom <= REPIN_THRESHOLD_PX;
   let pinned = state.pinned;
@@ -453,11 +437,7 @@ export function onJumpTimeout(
   };
 }
 
-export function syncMetrics(
-  state: ScrollPinState,
-  metrics: ScrollMetrics,
-  autoScroll: boolean,
-): ScrollPinState {
+export function syncMetrics(state: ScrollPinState, metrics: ScrollMetrics, autoScroll: boolean): ScrollPinState {
   const m = normalizeMetrics(metrics);
   const pinned = autoScroll ? state.pinned : false;
   const prevMaxScrollTop = Math.max(0, state.lastScrollHeight - state.lastClientHeight);
@@ -491,11 +471,7 @@ export function syncMetrics(
   };
 }
 
-export function setAutoScroll(
-  state: ScrollPinState,
-  autoScroll: boolean,
-  metrics?: ScrollMetrics,
-): ScrollPinState {
+export function setAutoScroll(state: ScrollPinState, autoScroll: boolean, metrics?: ScrollMetrics): ScrollPinState {
   const m = metrics ? normalizeMetrics(metrics) : null;
   const distanceFromBottom = m ? m.distanceFromBottom : state.distanceFromBottom;
   const overflows = m ? m.overflows : state.overflows;

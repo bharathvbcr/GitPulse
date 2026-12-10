@@ -40,13 +40,7 @@ export interface RepoWipInput {
 }
 
 /** Why one repository is considered to hold work at risk. */
-export type WipReasonKind =
-  | "conflicts"
-  | "operation"
-  | "uncommitted"
-  | "unpushed"
-  | "stash"
-  | "unknown";
+export type WipReasonKind = "conflicts" | "operation" | "uncommitted" | "unpushed" | "stash" | "unknown";
 
 export interface WipReason {
   kind: WipReasonKind;
@@ -219,9 +213,7 @@ export function summarizeWorkspace(inputs: readonly RepoWipInput[]): WorkspaceWi
       // Stable, human-predictable ordering within a severity band.
       return bySeverity !== 0 ? bySeverity : a.label.localeCompare(b.label);
     });
-  const unknown = all.filter((repo) =>
-    repo.reasons.some((reason) => reason.kind === "unknown"),
-  ).length;
+  const unknown = all.filter((repo) => repo.reasons.some((reason) => reason.kind === "unknown")).length;
   return {
     repos,
     examined: all.length,
@@ -259,11 +251,12 @@ export function describeWorkspace(summary: WorkspaceWip): string {
  */
 export function shouldWarnBeforeClosing(summary: WorkspaceWip): boolean {
   return summary.repos.some((repo) =>
-    repo.reasons.some((reason) =>
-      reason.kind === "conflicts" ||
-      reason.kind === "operation" ||
-      reason.kind === "uncommitted" ||
-      reason.kind === "unknown",
+    repo.reasons.some(
+      (reason) =>
+        reason.kind === "conflicts" ||
+        reason.kind === "operation" ||
+        reason.kind === "uncommitted" ||
+        reason.kind === "unknown",
     ),
   );
 }

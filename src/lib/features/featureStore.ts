@@ -111,36 +111,35 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
         }
       }),
     save: (disabled) => serial(() => saveNow(() => disabled)),
-    setFeature: (id, on) =>
-      serial(() => saveNow((current) => withFeatureState(current, id, on))),
+    setFeature: (id, on) => serial(() => saveNow((current) => withFeatureState(current, id, on))),
   };
 
   async function saveNow(pick: (current: readonly string[]) => readonly string[]): Promise<boolean> {
-      const current = get(state);
-      if (!current.loaded) {
-        // The state is only the cached copy, which lacks the ids this build
-        // does not know: saving it would overwrite Rust's list with less.
-        state.update((s) => ({
-          ...s,
-          error: "Feature settings have not been read yet. Try again once they load.",
-        }));
-        return false;
-      }
-      if (current.unreadable) {
-        state.update((s) => ({
-          ...s,
-          error: s.error ?? "The features block in tools.json is unreadable. Fix or remove it first.",
-        }));
-        return false;
-      }
-      const next = [...reconcileDisabled(pick(current.disabled)), ...current.unknown];
-      try {
-        adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next }));
-        return true;
-      } catch (error) {
-        state.update((s) => ({ ...s, error: message(error) }));
-        return false;
-      }
+    const current = get(state);
+    if (!current.loaded) {
+      // The state is only the cached copy, which lacks the ids this build
+      // does not know: saving it would overwrite Rust's list with less.
+      state.update((s) => ({
+        ...s,
+        error: "Feature settings have not been read yet. Try again once they load.",
+      }));
+      return false;
+    }
+    if (current.unreadable) {
+      state.update((s) => ({
+        ...s,
+        error: s.error ?? "The features block in tools.json is unreadable. Fix or remove it first.",
+      }));
+      return false;
+    }
+    const next = [...reconcileDisabled(pick(current.disabled)), ...current.unknown];
+    try {
+      adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next }));
+      return true;
+    } catch (error) {
+      state.update((s) => ({ ...s, error: message(error) }));
+      return false;
+    }
   }
 }
 

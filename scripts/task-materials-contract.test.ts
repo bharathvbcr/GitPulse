@@ -4,7 +4,19 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TaskBoard from "../src/lib/components/TaskBoard.svelte";
 
-const panels = ["TaskEditor", "WorkspaceEditor", "AutomaticEnhancements", "AttentionInbox", "TaskManviAssist", "TaskAgentPanel", "TaskHandoffForm", "TaskHandoffSheet", "AgentDecisions", "NativeNotificationSettings", "NativeNotificationBridgeView"];
+const panels = [
+  "TaskEditor",
+  "WorkspaceEditor",
+  "AutomaticEnhancements",
+  "AttentionInbox",
+  "TaskManviAssist",
+  "TaskAgentPanel",
+  "TaskHandoffForm",
+  "TaskHandoffSheet",
+  "AgentDecisions",
+  "NativeNotificationSettings",
+  "NativeNotificationBridgeView",
+];
 const read = (name: string) => readFileSync(new URL(`../src/lib/components/${name}.svelte`, import.meta.url), "utf8");
 
 describe("Tasks material coverage", () => {
@@ -16,7 +28,7 @@ describe("Tasks material coverage", () => {
   });
 
   it("blurs the actual automation popover and sheet headers", () => {
-    expect(read("AutomaticEnhancements")).toContain('class:shadow-float={compact}');
+    expect(read("AutomaticEnhancements")).toContain("class:shadow-float={compact}");
     for (const name of ["TaskEditor", "WorkspaceEditor"]) {
       expect(read(name)).toContain('class="gp-glass shadow-float"');
     }
@@ -60,6 +72,8 @@ describe("Tasks material coverage", () => {
       expect(body).toContain('aria-pressed="true"');
       expect(body).toContain('aria-hidden="true"');
       expect(read("TaskBoard")).toContain("crossfade(liquidSelection())");
-    } finally { vi.unstubAllGlobals(); }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

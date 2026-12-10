@@ -152,10 +152,14 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     const entries = topLevelEntries(app, app.indexOf("{", app.indexOf("=", start)));
     const spreads = entries.filter((entry) => entry.startsWith("..."));
     expect(spreads.map((entry) => entry.slice(0, 26))).toEqual(["...createLazyMenuCommands("]);
-    const keyOf = (entry: string) => entry.match(/^(?:async\s+)?(?:(?:get|set)\s+)?(?:([A-Za-z_$][\w$]*)|"([^"]*)"|'([^']*)')\s*(?:[:(,?]|$)/);
+    const keyOf = (entry: string) =>
+      entry.match(/^(?:async\s+)?(?:(?:get|set)\s+)?(?:([A-Za-z_$][\w$]*)|"([^"]*)"|'([^']*)')\s*(?:[:(,?]|$)/);
     const plain = entries.filter((entry) => !entry.startsWith("..."));
     const unnamed = plain.filter((entry) => !keyOf(entry));
-    expect(unnamed.map((entry) => entry.slice(0, 40)), "a key shape the scan cannot name").toEqual([]);
+    expect(
+      unnamed.map((entry) => entry.slice(0, 40)),
+      "a key shape the scan cannot name",
+    ).toEqual([]);
     const keys = plain.map((entry) => {
       const match = keyOf(entry)!;
       return match[1] ?? match[2] ?? match[3];
@@ -175,7 +179,9 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     // after the guarded set that this scan of the literal cannot see.
     expect(app).toMatch(/\[\.\.\.\$repoStore\.recentRepos\],\n[ \t]*shellHandlers,\n[ \t]*\);/);
     // And no other object literal in App.svelte names a lazy command as a key.
-    const keyed = LAZY_MENU_COMMAND_NAMES.filter((name) => new RegExp(`(?<![\\w$.])${name}\\s*:(?!:)`).test(app.replace(/\/\/[^\n]*/g, "")));
+    const keyed = LAZY_MENU_COMMAND_NAMES.filter((name) =>
+      new RegExp(`(?<![\\w$.])${name}\\s*:(?!:)`).test(app.replace(/\/\/[^\n]*/g, "")),
+    );
     expect(keyed, "a lazy command defined as a key somewhere in App.svelte").toEqual([]);
   });
 

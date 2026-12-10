@@ -81,10 +81,7 @@ export interface SignatureLabel {
  * nobody signed it. A value this build does not know (a backend newer or older
  * than the pane) gets a safe label, never a throw.
  */
-export function signatureLabel(
-  check: CommitSignatureCheck | null | undefined,
-  running = false
-): SignatureLabel {
+export function signatureLabel(check: CommitSignatureCheck | null | undefined, running = false): SignatureLabel {
   if (check === undefined) {
     return { text: running ? "Checking signature…" : "Signature not checked", ok: false };
   }

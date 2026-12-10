@@ -14,12 +14,7 @@
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { fade, scale } from "svelte/transition";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import {
     deadbranchListBackups,
     deadbranchScan,
@@ -30,10 +25,7 @@
     preselectMerged,
     severityBadge,
   } from "../branches/deadbranch";
-  import type {
-    DeadbranchBackupInfo,
-    DeadbranchScanResult,
-  } from "../branches/types";
+  import type { DeadbranchBackupInfo, DeadbranchScanResult } from "../branches/types";
   import {
     AlertCircle,
     Archive,
@@ -118,22 +110,13 @@
 
   const displayedBranches = $derived.by(() => {
     if (!scanResult) return [];
-    return filterStaleBranches(
-      scanResult.branches,
-      query,
-      minDays,
-      mergedOnly,
-      localOnly,
-    );
+    return filterStaleBranches(scanResult.branches, query, minDays, mergedOnly, localOnly);
   });
 
-  const selectableBranches = $derived(
-    displayedBranches.filter((b) => !b.is_protected && !b.is_current_or_worktree),
-  );
+  const selectableBranches = $derived(displayedBranches.filter((b) => !b.is_protected && !b.is_current_or_worktree));
 
   const allSelected = $derived(
-    selectableBranches.length > 0 &&
-      selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
+    selectableBranches.length > 0 && selectableBranches.every((b) => selectedRefs.has(b.full_ref)),
   );
 
   async function runScan() {
@@ -370,12 +353,7 @@
             </button>
           </div>
 
-          <button
-            type="button"
-            class="gp-icon-btn ml-2"
-            onclick={onClose}
-            aria-label="Close dialog"
-          >
+          <button type="button" class="gp-icon-btn ml-2" onclick={onClose} aria-label="Close dialog">
             <X size={16} />
           </button>
         </div>
@@ -389,7 +367,7 @@
           role={actionBanner.kind === "ok" ? "status" : "alert"}
         >
           <div class="flex items-center gap-2">
-            {#if actionBanner.kind === 'ok'}
+            {#if actionBanner.kind === "ok"}
               <Check size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
             {:else}
               <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
@@ -493,13 +471,7 @@
             }}
           />
 
-          <button
-            type="button"
-            class="gp-btn ml-auto"
-            data-size="sm"
-            onclick={() => void runScan()}
-            disabled={loading}
-          >
+          <button type="button" class="gp-btn ml-auto" data-size="sm" onclick={() => void runScan()} disabled={loading}>
             <RefreshCw size={12} class={loading ? "animate-spin text-accent" : ""} />
             <span>Rescan</span>
           </button>
@@ -518,7 +490,9 @@
               <div class="gp-notice mx-0! mt-0! flex items-center gap-2" data-tone="unknown" role="status">
                 <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
                 <span class="min-w-0 flex-1">Couldn't scan branches, so none is shown as stale or clean.</span>
-                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void runScan()}>Rescan</button>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void runScan()}>
+                  Rescan
+                </button>
               </div>
             </div>
           {:else if displayedBranches.length === 0}
@@ -534,11 +508,7 @@
               class="sticky top-0 bg-surfaceSecondary px-6 py-2 flex items-center gap-3 text-meta font-semibold text-textMuted"
               style="z-index: {LAYERS.STICKY};"
             >
-              <Checkbox
-                checked={allSelected}
-                onchange={toggleAll}
-                ariaLabel="Select all candidate branches"
-              />
+              <Checkbox checked={allSelected} onchange={toggleAll} ariaLabel="Select all candidate branches" />
               <span class="flex-1">Branch</span>
               <span class="w-32">Merge status</span>
               <span class="w-28">Age</span>
@@ -551,7 +521,9 @@
               {@const disabled = branch.is_protected || branch.is_current_or_worktree}
 
               <div
-                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled ? 'opacity-50 bg-surfaceSecondary/40' : ''}"
+                class="px-6 py-2.5 flex items-center gap-3 text-xs hover:bg-surfaceHover/50 transition-colors {disabled
+                  ? 'opacity-50 bg-surfaceSecondary/40'
+                  : ''}"
               >
                 <Checkbox
                   checked={isSelected}
@@ -585,7 +557,11 @@
                 <!-- Merge Status Column -->
                 <div class="w-32 shrink-0 flex items-center gap-1.5">
                   {#if branch.merged_by_tree}
-                    <span class="gp-chip" data-tone="ok" title="All changes incorporated into trunk via squash/rebase merge">
+                    <span
+                      class="gp-chip"
+                      data-tone="ok"
+                      title="All changes incorporated into trunk via squash/rebase merge"
+                    >
                       <GitMerge size={10} />
                       Squash-merged
                     </span>
@@ -595,12 +571,14 @@
                       Merged
                     </span>
                   {:else}
-                    <span class="gp-chip" data-tone="warn">
-                      Unmerged
-                    </span>
+                    <span class="gp-chip" data-tone="warn"> Unmerged </span>
                   {/if}
                   {#if branch.upstream_gone && !branch.is_merged}
-                    <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
+                    <span
+                      class="gp-chip"
+                      data-tone="danger"
+                      title="The upstream was deleted, but nothing shows this branch's commits reached the default branch"
+                    >
                       Upstream gone
                     </span>
                   {/if}
@@ -608,7 +586,9 @@
 
                 <!-- Age Column -->
                 <div class="w-28 shrink-0 flex items-center gap-1.5">
-                  <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}">
+                  <span
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-micro font-medium {badge.bgClass} {badge.textClass} {badge.borderClass}"
+                  >
                     <Clock size={10} />
                     {formatBranchAge(branch.age_days)}
                   </span>
@@ -658,17 +638,27 @@
             </button>
           </div>
         </div>
-
       {:else}
         <!-- Backups List View -->
         <div class="flex-1 overflow-y-auto min-h-72 p-6 flex flex-col gap-1">
           {#if backupsError}
-            <div role="alert" class="gp-notice mx-0! mt-0! flex flex-col items-center justify-center gap-2 py-8 text-center" data-tone="unknown">
+            <div
+              role="alert"
+              class="gp-notice mx-0! mt-0! flex flex-col items-center justify-center gap-2 py-8 text-center"
+              data-tone="unknown"
+            >
               <AlertCircle size={24} style="color: var(--gp-notice-ink)" aria-hidden="true" />
               <p class="text-sm font-medium text-textPrimary">Couldn't read branch backups.</p>
               <p class="text-xs text-textMuted break-words max-w-md">{backupsError}</p>
-              <button type="button" class="gp-btn mt-1" data-size="sm" disabled={backupsLoading} onclick={() => void loadBackups()}>
-                <RefreshCw size={12} class={backupsLoading ? "animate-spin" : ""} /> {backupsLoading ? "Trying again…" : "Try again"}
+              <button
+                type="button"
+                class="gp-btn mt-1"
+                data-size="sm"
+                disabled={backupsLoading}
+                onclick={() => void loadBackups()}
+              >
+                <RefreshCw size={12} class={backupsLoading ? "animate-spin" : ""} />
+                {backupsLoading ? "Trying again…" : "Try again"}
               </button>
             </div>
           {:else if backups.length === 0}
@@ -681,7 +671,9 @@
           {:else}
             <div class="mb-4">
               <h3 class="text-xs font-semibold text-textPrimary">Saved branch backups</h3>
-              <p class="text-meta text-textMuted">Backups contain exact branch tips and SHAs for instant restoration.</p>
+              <p class="text-meta text-textMuted">
+                Backups contain exact branch tips and SHAs for instant restoration.
+              </p>
             </div>
 
             {#each backups as b (b.path)}

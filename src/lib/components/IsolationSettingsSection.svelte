@@ -12,11 +12,7 @@
     saveIsolationPolicy,
     setContainerRuntime,
   } from "../stores/isolationStore";
-  import type {
-    ContainerRuntimeKind,
-    EgressMode,
-    IsolationPosture,
-  } from "../isolation/types";
+  import type { ContainerRuntimeKind, EgressMode, IsolationPosture } from "../isolation/types";
 
   let {
     active = true,
@@ -144,7 +140,8 @@
     <div>
       <h3 class="gp-label mb-1">Runtime isolation level</h3>
       <p class="text-textMuted text-micro leading-snug">
-        Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes are never double-wrapped.
+        Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes are never
+        double-wrapped.
       </p>
     </div>
     {#if view.floor && view.trustLevel === "enterprise_enforced"}
@@ -278,12 +275,7 @@
 
       <div class="text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
         <span>Engine status: {runtimeStatusText(view.policy.runtime)}</span>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          onclick={() => void reconcileContainerLanes(true)}
-        >
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => void reconcileContainerLanes(true)}>
           <Shield size={12} />
           Reap orphan containers
         </button>
@@ -309,7 +301,10 @@
           {:else if view.devcontainerAudit.admitted}
             <span class="text-success">admitted</span> ({view.devcontainerAudit.safe_image ?? "custom build"})
           {:else}
-            <span class="text-danger">blocked</span> ({view.devcontainerAudit.findings.length} finding{view.devcontainerAudit.findings.length === 1 ? "" : "s"})
+            <span class="text-danger">blocked</span> ({view.devcontainerAudit.findings.length} finding{view
+              .devcontainerAudit.findings.length === 1
+              ? ""
+              : "s"})
           {/if}
         </span>
         <div class="flex items-center gap-1.5">
@@ -322,12 +317,7 @@
           >
             Audit
           </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            onclick={() => void toggleEgressLog()}
-          >
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => void toggleEgressLog()}>
             {showAuditLog ? "Hide egress log" : "Egress log"}
           </button>
         </div>
@@ -349,7 +339,9 @@
   {/if}
 
   {#if showAuditLog}
-    <div class="rounded border border-borderSubtle bg-bgElevated p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto">
+    <div
+      class="rounded border border-borderSubtle bg-bgElevated p-2 text-micro flex flex-col gap-1 max-h-40 overflow-y-auto"
+    >
       {#if view.egressLog.length === 0}
         <span class="text-textMuted">No egress proxy decisions recorded in this session.</span>
       {:else}

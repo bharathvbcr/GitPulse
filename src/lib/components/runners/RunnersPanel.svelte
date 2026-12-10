@@ -145,7 +145,9 @@
         cfgOwnerTag = nextCfg.owner_tag || "solo";
         cfgInstanceType = nextCfg.instance_type ?? "t3.large";
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
-        budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
+        budgetCapDollars = String(
+          Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100),
+        );
       }
     } catch (err) {
       error = formatError(err);
@@ -171,7 +173,8 @@
       return;
     }
     if (!isValidHostPublicKeyFormat(newHostKey)) {
-      error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
+      error =
+        "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
       return;
     }
     busyId = "add-runner";
@@ -455,7 +458,11 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-4" data-testid="runners-panel" aria-label="Remote SSH Runners and Cloud VMs">
+<section
+  class="gp-card p-4 flex flex-col gap-4"
+  data-testid="runners-panel"
+  aria-label="Remote SSH Runners and Cloud VMs"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="flex items-center gap-2 min-w-0">
       <Server size={15} class="text-accent shrink-0" />
@@ -487,7 +494,11 @@
       <span class="gp-chip" data-tone={status.platform_supported ? "neutral" : "warn"}>
         {status.platform_supported ? "SSH transport supported" : "SSH transport unsupported on this OS"}
       </span>
-      <span class="gp-chip" data-tone={status.multiplexing ? "ok" : "neutral"} title={status.multiplexing_note ?? undefined}>
+      <span
+        class="gp-chip"
+        data-tone={status.multiplexing ? "ok" : "neutral"}
+        title={status.multiplexing_note ?? undefined}
+      >
         Multiplexing: {status.multiplexing ? "on" : "off"}
       </span>
       {#if status.problem || status.kill_switch_problem}
@@ -555,7 +566,8 @@
 
       {#if runners.length === 0}
         <p class="text-meta text-textMuted" data-testid="runners-empty">
-          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host key above.
+          No SSH runners registered yet. Add an <code class="font-mono">~/.ssh/config</code> host alias with a pinned host
+          key above.
         </p>
       {:else}
         <ul class="flex flex-col gap-2">
@@ -633,7 +645,12 @@
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleStartSession}>
         <div class="gp-label">Launch remote session</div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <select class="gp-select" bind:value={startRunnerId} aria-label="Target runner" data-testid="runner-start-select">
+          <select
+            class="gp-select"
+            bind:value={startRunnerId}
+            aria-label="Target runner"
+            data-testid="runner-start-select"
+          >
             <option value="">Select runner…</option>
             {#each runners as runner (runner.id)}
               <option value={runner.id}>{runner.label} ({runner.alias})</option>
@@ -698,16 +715,21 @@
           <div class="flex items-center justify-between text-meta">
             <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
             <span class="font-mono text-textMuted">
-              {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
+              {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set
+                ? formatCentsUsd(budget.monthly_cap_cents)
+                : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
           </div>
           <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
-            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
+            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you
+            typed. It is not AWS billing and does not grow while a VM runs.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
-              Config: {cloudConfig.configured ? `${cloudConfig.provider} · ${cloudConfig.region} · profile "${cloudConfig.profile}"` : "cloud-vms.json not configured yet"}
+              Config: {cloudConfig.configured
+                ? `${cloudConfig.provider} · ${cloudConfig.region} · profile "${cloudConfig.profile}"`
+                : "cloud-vms.json not configured yet"}
             </div>
           {/if}
         </div>
@@ -716,17 +738,56 @@
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleSaveCloudConfig}>
         <div class="gp-label">BYOK AWS Config (<code class="font-mono">cloud-vms.json</code>)</div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="AWS CLI profile (no keys)" bind:value={cfgProfile} aria-label="AWS CLI profile" data-testid="cloud-profile-input" />
-          <input type="text" class="gp-field" placeholder="Region (us-east-1)" bind:value={cfgRegion} aria-label="AWS region" />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="AWS CLI profile (no keys)"
+            bind:value={cfgProfile}
+            aria-label="AWS CLI profile"
+            data-testid="cloud-profile-input"
+          />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="Region (us-east-1)"
+            bind:value={cfgRegion}
+            aria-label="AWS region"
+          />
           <input type="text" class="gp-field" placeholder="Owner tag" bind:value={cfgOwnerTag} aria-label="Owner tag" />
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <input type="text" class="gp-field" placeholder="Instance type (t3.large)" bind:value={cfgInstanceType} aria-label="Instance type" />
-          <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
+          <input
+            type="text"
+            class="gp-field"
+            placeholder="Instance type (t3.large)"
+            bind:value={cfgInstanceType}
+            aria-label="Instance type"
+          />
+          <input
+            type="number"
+            min="1"
+            class="gp-field"
+            placeholder="Monthly cap ($)"
+            bind:value={budgetCapDollars}
+            aria-label="Monthly budget cap USD"
+          />
+          <input
+            type="number"
+            min="60"
+            class="gp-field"
+            placeholder="Idle TTL (s)"
+            bind:value={cfgIdleSeconds}
+            aria-label="Idle destroy seconds"
+          />
         </div>
         <div class="flex justify-end">
-          <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
+          <button
+            type="submit"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busyId === "save-cloud-cfg"}
+            data-testid="cloud-config-save"
+          >
             Save Cloud VM config
           </button>
         </div>
@@ -736,7 +797,8 @@
         <div class="gp-label">Provision Cloud VM</div>
         {#if cloudConfig?.instance_type}
           <p class="text-micro text-textMuted" data-testid="vm-instance-override">
-            The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
+            The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM;
+            the size below applies only when none is configured.
           </p>
         {/if}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -750,8 +812,22 @@
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
-          <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
-          <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
+          <input
+            type="number"
+            min="60"
+            class="gp-field"
+            placeholder="Idle TTL (s)"
+            bind:value={vmIdleSeconds}
+            aria-label="VM idle TTL"
+          />
+          <input
+            type="number"
+            min="1"
+            class="gp-field"
+            placeholder="Est. ¢/hr (only for an unpriced instance type)"
+            bind:value={vmHourlyCents}
+            aria-label="Estimated hourly cents"
+          />
         </div>
         <div class="flex justify-end">
           <button
@@ -779,7 +855,8 @@
                     {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
-                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
+                    {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back}
+                    unquarantined
                   </div>
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
@@ -826,11 +903,16 @@
     {:else}
       <ul class="flex flex-col gap-1.5">
         {#each sessions as session (session.id)}
-          <li class="gp-card p-2.5 flex items-center justify-between gap-2 flex-wrap bg-background/40" data-testid="runner-session-row">
+          <li
+            class="gp-card p-2.5 flex items-center justify-between gap-2 flex-wrap bg-background/40"
+            data-testid="runner-session-row"
+          >
             <div class="min-w-0">
               <div class="text-xs font-medium text-textPrimary">
                 {session.runner_label} · {session.launcher}
-                <span class="gp-chip ml-1" data-tone={session.state === "active" ? "ok" : "neutral"}>{session.state}</span>
+                <span class="gp-chip ml-1" data-tone={session.state === "active" ? "ok" : "neutral"}>
+                  {session.state}
+                </span>
                 {#if session.ungated}<UngatedChip />{/if}
                 {#if session.brought_back}
                   <span class="gp-chip ml-1" data-tone="ok">Brought back</span>
@@ -841,19 +923,43 @@
               </div>
             </div>
             <div class="flex items-center gap-1 shrink-0">
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleReconnect(session.id)} disabled={busyId === `reconnect:${session.id}`}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void handleReconnect(session.id)}
+                disabled={busyId === `reconnect:${session.id}`}
+              >
                 <RotateCcw size={11} />
                 <span>Reconnect</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleStopSession(session.id)} disabled={busyId === `stop:${session.id}`}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void handleStopSession(session.id)}
+                disabled={busyId === `stop:${session.id}`}
+              >
                 <Square size={11} />
                 <span>Stop</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleBringBack(session.id)} disabled={busyId === `bringback:${session.id}`}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void handleBringBack(session.id)}
+                disabled={busyId === `bringback:${session.id}`}
+              >
                 <Download size={11} />
                 <span>Bring back</span>
               </button>
-              <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCleanup(session.id)} disabled={busyId === `cleanup:${session.id}`}>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void handleCleanup(session.id)}
+                disabled={busyId === `cleanup:${session.id}`}
+              >
                 <Trash2 size={11} />
                 <span>Cleanup</span>
               </button>

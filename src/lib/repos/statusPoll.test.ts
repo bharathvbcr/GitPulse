@@ -125,7 +125,7 @@ describe("shouldRunStatusPoll", () => {
         hasSession: true,
         isLoading: false,
         inflight: false,
-      })
+      }),
     ).toBe(true);
   });
 
@@ -136,7 +136,7 @@ describe("shouldRunStatusPoll", () => {
         hasSession: true,
         isLoading: false,
         inflight: false,
-      })
+      }),
     ).toBe(false);
   });
 
@@ -147,7 +147,7 @@ describe("shouldRunStatusPoll", () => {
         hasSession: false,
         isLoading: false,
         inflight: false,
-      })
+      }),
     ).toBe(false);
   });
 
@@ -158,7 +158,7 @@ describe("shouldRunStatusPoll", () => {
         hasSession: true,
         isLoading: true,
         inflight: false,
-      })
+      }),
     ).toBe(false);
     expect(
       shouldRunStatusPoll({
@@ -166,7 +166,7 @@ describe("shouldRunStatusPoll", () => {
         hasSession: true,
         isLoading: false,
         inflight: true,
-      })
+      }),
     ).toBe(false);
   });
 });
@@ -186,12 +186,8 @@ describe("shallowRecordListEqual", () => {
 
   it("detects any declared field changing on any element", () => {
     const fields = ["name", "tip"] as const;
-    expect(
-      shallowRecordListEqual([{ name: "main", tip: "abc" }], [{ name: "dev", tip: "abc" }], fields),
-    ).toBe(false);
-    expect(
-      shallowRecordListEqual([{ name: "main", tip: "abc" }], [{ name: "main", tip: "def" }], fields),
-    ).toBe(false);
+    expect(shallowRecordListEqual([{ name: "main", tip: "abc" }], [{ name: "dev", tip: "abc" }], fields)).toBe(false);
+    expect(shallowRecordListEqual([{ name: "main", tip: "abc" }], [{ name: "main", tip: "def" }], fields)).toBe(false);
   });
 
   it("ignores identity: fresh clones with equal fields are equal", () => {
@@ -203,9 +199,15 @@ describe("shallowRecordListEqual", () => {
   });
 });
 
-
 it("publishes side churn changes even when total churn and porcelain are unchanged", () => {
-  const before = status({ path: "mixed", status_code: "MM", is_staged: true, additions: 3, staged_additions: 1, unstaged_additions: 2 });
+  const before = status({
+    path: "mixed",
+    status_code: "MM",
+    is_staged: true,
+    additions: 3,
+    staged_additions: 1,
+    unstaged_additions: 2,
+  });
   const after = { ...before, staged_additions: 2, unstaged_additions: 1 };
   expect(statusesEqual([before], [after])).toBe(false);
   expect(statusesEqual([after], [{ ...after }])).toBe(true);

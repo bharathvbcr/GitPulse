@@ -21,11 +21,7 @@ export function extractSelectionSeed(
   scopeRoot?: Node | null,
 ): string | undefined {
   let raw = "";
-  if (
-    textarea &&
-    typeof document !== "undefined" &&
-    document.activeElement === textarea
-  ) {
+  if (textarea && typeof document !== "undefined" && document.activeElement === textarea) {
     const start = textarea.selectionStart ?? 0;
     const end = textarea.selectionEnd ?? 0;
     if (end > start) {
@@ -49,10 +45,7 @@ export function extractSelectionSeed(
 const controllers = new WeakMap<HTMLElement, FileSearchController>();
 
 /** Registers a viewer's inline find/go-to-line controller on its DOM node. */
-export function fileSearchControl(
-  node: HTMLElement,
-  controller: FileSearchController | null,
-) {
+export function fileSearchControl(node: HTMLElement, controller: FileSearchController | null) {
   function sync(next: FileSearchController | null) {
     if (next) {
       node.dataset.fileSearchControl = "";

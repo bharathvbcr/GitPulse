@@ -21,11 +21,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { sessionAlerts, loadSessionAlerts } from "../../stores/sessionAlertsStore";
-  import {
-    notificationRoutingStore,
-    routeNotification,
-    type NotificationSeverity,
-  } from "../../notifications/routing";
+  import { notificationRoutingStore, routeNotification, type NotificationSeverity } from "../../notifications/routing";
   import { getNotificationSettings } from "../../workbench/client";
   import { agentEvents } from "../../terminal/agentEvents";
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
@@ -85,7 +81,12 @@
   onMount(() =>
     maviStore.onFileChanged((record, path) => {
       if (record.target.kind !== "local") return;
-      agentEvents.dispatchTouchedFile({ id: `mavi:${record.key}`, repo_path: record.target.root, path, artifact: false });
+      agentEvents.dispatchTouchedFile({
+        id: `mavi:${record.key}`,
+        repo_path: record.target.root,
+        path,
+        artifact: false,
+      });
     }),
   );
 
@@ -130,8 +131,7 @@
   // attendance list terminals use, since the host keeps one.
   let attended: string[] = [];
   $effect(() => {
-    const shown =
-      $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
+    const shown = $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
     const ids = shown
       ? maviStore.panes.flatMap((pane) => {
           const sessionId = pane.key ? maviStore.record(pane.key)?.sessionId : undefined;

@@ -16,7 +16,11 @@ import {
 } from "./taskArchive";
 import { STATUSES, type TaskStatus } from "./vocabulary";
 
-const at = (archived: boolean, id: string = String(archived), status: TaskStatus = "ready") => ({ id, archived, status });
+const at = (archived: boolean, id: string = String(archived), status: TaskStatus = "ready") => ({
+  id,
+  archived,
+  status,
+});
 
 describe("what the archive holds", () => {
   // Archived is its own flag now. Every status can be archived and every
@@ -87,7 +91,11 @@ describe("the summary line", () => {
   // are reported together whenever they differ, so 30 rows on screen can
   // never read as the complete archive.
   it("carries both numbers while the archive is only partly loaded", () => {
-    expect(archiveSummary(30, 412)).toEqual({ text: "Showing 30 of 412 archived tasks.", partial: true, pending: false });
+    expect(archiveSummary(30, 412)).toEqual({
+      text: "Showing 30 of 412 archived tasks.",
+      partial: true,
+      pending: false,
+    });
     expect(archiveSummary(1, 2)).toEqual({ text: "Showing 1 of 2 archived tasks.", partial: true, pending: false });
   });
 
@@ -105,8 +113,16 @@ describe("the summary line", () => {
   // rows loaded" once rendered as an empty archive under a header badge
   // reading 34. A query that never ran must not answer like one that ran.
   it("keeps an unread archive distinct from an empty one", () => {
-    expect(archiveSummary(null, 0)).toEqual({ text: "Archived tasks have not loaded yet.", partial: false, pending: true });
-    expect(archiveSummary(null, 34)).toEqual({ text: "Archived tasks have not loaded yet.", partial: false, pending: true });
+    expect(archiveSummary(null, 0)).toEqual({
+      text: "Archived tasks have not loaded yet.",
+      partial: false,
+      pending: true,
+    });
+    expect(archiveSummary(null, 34)).toEqual({
+      text: "Archived tasks have not loaded yet.",
+      partial: false,
+      pending: true,
+    });
     expect(archiveSummary(0, 0).pending).toBe(false);
     expect(archiveSummary(null, 34).text).not.toBe(archiveSummary(0, 0).text);
   });
@@ -190,7 +206,8 @@ describe("refreshing in place", () => {
 
 describe("what the selection bar's Archive says", () => {
   it("is disabled for an entirely archived selection, busy or not, and still says why", () => {
-    for (const busy of [false, true]) expect(archiveControl("all", busy)).toEqual({ disabled: true, title: ALREADY_ARCHIVED });
+    for (const busy of [false, true])
+      expect(archiveControl("all", busy)).toEqual({ disabled: true, title: ALREADY_ARCHIVED });
     expect(ALREADY_ARCHIVED).toBe("Already archived");
   });
 

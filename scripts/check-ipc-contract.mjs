@@ -88,9 +88,7 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
     if (typeof entry === "string") granted.add(entry);
     else if (entry && typeof entry.identifier === "string") granted.add(entry.identifier);
   }
-  return [...invoked.keys()]
-    .filter((name) => registered.has(name) && !granted.has(allowPermissionFor(name)))
-    .sort();
+  return [...invoked.keys()].filter((name) => registered.has(name) && !granted.has(allowPermissionFor(name))).sort();
 }
 
 /**
@@ -206,9 +204,7 @@ export function scanAnnotatedCommands(roots) {
         // The fn may sit a few lines below the attribute (other attributes,
         // doc comments, or a multi-line signature can intervene).
         for (let ahead = index + 1; ahead < Math.min(index + 8, lines.length); ahead += 1) {
-          const match = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(
-            lines[ahead],
-          );
+          const match = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(lines[ahead]);
           if (match) {
             if (!found.has(match[1])) {
               found.set(match[1], { file: repoRelative(full), line: ahead + 1 });
@@ -589,12 +585,7 @@ export function scanHostRequestConsumerReachability(files, invoked) {
     for (const match of content.matchAll(importRe)) {
       const spec = match[2];
       const base = path.resolve(dir, spec);
-      for (const candidate of [
-        base,
-        `${base}.ts`,
-        `${base}.svelte`,
-        path.join(base, "index.ts"),
-      ]) {
+      for (const candidate of [base, `${base}.ts`, `${base}.svelte`, path.join(base, "index.ts")]) {
         const resolved = byResolved.get(candidate);
         if (resolved && path.resolve(resolved) !== path.resolve(importer)) {
           importedModules.add(repoRelative(resolved));
@@ -634,22 +625,12 @@ export function unimplementedHostWorkbenchMethods(libPath, declaredMethods) {
   const workbenchRs = path.join(crateSrc, "workbench.rs");
   if (!existsSync(workbenchRs)) return null;
   const sources = [readFileSync(workbenchRs, "utf8")];
-  const dcStoreWorkbench = path.resolve(
-    crateSrc,
-    "..",
-    "vendored",
-    "dc-store",
-    "src",
-    "workbench",
-    "mod.rs",
-  );
+  const dcStoreWorkbench = path.resolve(crateSrc, "..", "vendored", "dc-store", "src", "workbench", "mod.rs");
   if (existsSync(dcStoreWorkbench)) {
     sources.push(readFileSync(dcStoreWorkbench, "utf8"));
   }
   const combined = sources.join("\n");
-  return [...declaredMethods]
-    .filter((method) => !combined.includes(`"${method}"`))
-    .sort();
+  return [...declaredMethods].filter((method) => !combined.includes(`"${method}"`)).sort();
 }
 
 /**
@@ -695,10 +676,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   const unregistered = [...annotated.keys()].filter((name) => !registered.has(name)).sort();
   const files = collectFrontendFiles(srcDirs);
   const { invoked, manualReviews, siteCount } = scanInvokeCallSites(files);
-  const { missing, orphans, allowedOrphans, staleAllowlist } = compareContract(
-    registered,
-    invoked,
-  );
+  const { missing, orphans, allowedOrphans, staleAllowlist } = compareContract(registered, invoked);
 
   /** @type {string[]} */
   const violations = [];
@@ -734,15 +712,15 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   // The real crate always has a capability file; not finding it there is a
   // check that could not run, not one that passed.
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
-    violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
+    violations.push(
+      `capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`,
+    );
   }
   for (const review of manualReviews) {
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
   }
 
-  const hostRequestFile = files.find((file) =>
-    file.replace(/\\/g, "/").endsWith("/lib/workbench/hostRequest.ts"),
-  );
+  const hostRequestFile = files.find((file) => file.replace(/\\/g, "/").endsWith("/lib/workbench/hostRequest.ts"));
   /** @type {null | {
    *   source: string,
    *   declaredCount: number,
@@ -760,21 +738,17 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     const declaredMethods = parseHostWorkbenchMethods(readFileSync(hostRequestFile, "utf8"));
     const hostRel = repoRelative(hostRequestFile);
     if (declaredMethods.size === 0) {
-      violations.push(
-        `workbench: no HostWorkbenchMethod literals found in ${hostRel}`,
-      );
+      violations.push(`workbench: no HostWorkbenchMethod literals found in ${hostRel}`);
     }
     const consumerFiles = files.filter((file) => path.resolve(file) !== path.resolve(hostRequestFile));
     const hostCalls = scanHostRequestCallSites(consumerFiles);
-    const missingMethods = [...hostCalls.invoked.keys()]
-      .filter((method) => !declaredMethods.has(method))
-      .sort();
-    const orphanMethods = [...declaredMethods]
-      .filter((method) => !hostCalls.invoked.has(method))
-      .sort();
+    const missingMethods = [...hostCalls.invoked.keys()].filter((method) => !declaredMethods.has(method)).sort();
+    const orphanMethods = [...declaredMethods].filter((method) => !hostCalls.invoked.has(method)).sort();
     const unimplemented = unimplementedHostWorkbenchMethods(libPath, declaredMethods);
-    const { unwiredConsumerMethods, unwiredConsumerModules } =
-      scanHostRequestConsumerReachability(consumerFiles, hostCalls.invoked);
+    const { unwiredConsumerMethods, unwiredConsumerModules } = scanHostRequestConsumerReachability(
+      consumerFiles,
+      hostCalls.invoked,
+    );
 
     for (const method of missingMethods) {
       const sites = hostCalls.invoked.get(method) ?? [];
@@ -859,8 +833,12 @@ export function formatReport(result, libLabel) {
     },
     {
       label: "ungranted commands",
-      value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
-      note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+      value:
+        result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
+      note:
+        result.ungranted === null || result.ungranted === undefined
+          ? "no capability file to read"
+          : "invoked, but no allow-* in capabilities/default.json",
     },
     {
       label: "manual-review sites",
@@ -905,13 +883,19 @@ export function formatReport(result, libLabel) {
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
   detail("ungranted commands", result.ungranted ?? []);
-  detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
+  detail(
+    "manual-review sites",
+    result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`),
+  );
   detail("annotated but never registered", result.unregistered ?? []);
   if (hw) {
     detail("missing workbench methods", hw.missing);
     detail("orphaned workbench methods", hw.orphans);
     detail("unimplemented workbench methods", hw.unimplemented ?? []);
-    detail("workbench manual-review sites", hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
+    detail(
+      "workbench manual-review sites",
+      hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`),
+    );
   }
   // Anything else the check objected to. Without this a failing run printed
   // "FAIL: IPC contract violated." and nothing else — the reason was only ever
@@ -969,9 +953,12 @@ export function usage() {
     summary: "Verify every Rust `cmd_*` handler matches a frontend invoke() call, with no orphans on either side.",
     flags: [
       { flag: "--lib <path>".replace(/^"|"$/g, ""), description: "path to lib.rs holding the command registry" },
-      { flag: "--src <dir>".replace(/^"|"$/g, ""), description: "frontend source directory to scan for invoke() calls" },
+      {
+        flag: "--src <dir>".replace(/^"|"$/g, ""),
+        description: "frontend source directory to scan for invoke() calls",
+      },
       { flag: "--extra-dir <dir>".replace(/^"|"$/g, ""), description: "additional directory to scan (repeatable)" },
-      { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
+      { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" },
     ],
     exits: "0 the contract holds · 1 drift was found · 2 the check could not run",
   });

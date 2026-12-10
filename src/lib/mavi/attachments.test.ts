@@ -108,10 +108,7 @@ describe("mergeAttachments", () => {
 
 describe("planPathAttachments", () => {
   it("deduplicates against existing and incoming paths before applying remaining capacity", () => {
-    const existing = [
-      makeDraft({ id: "1", path: "/repo/a.ts" }),
-      makeDraft({ id: "2", path: "/repo/b.ts" }),
-    ];
+    const existing = [makeDraft({ id: "1", path: "/repo/a.ts" }), makeDraft({ id: "2", path: "/repo/b.ts" })];
     const plan = planPathAttachments(
       existing,
       ["/repo/a.ts", "", "/repo/c.ts", "/repo/c.ts", "/repo/d.ts", "/repo/e.ts"],
@@ -186,9 +183,7 @@ describe("formatAttachmentsForPlainPrompt & fallbackTitleForAttachments", () => 
         "- clipboard.png (image, clipboard/in-memory — no disk path)",
       ].join("\n"),
     );
-    expect(formatAttachmentsForPlainPrompt("", [drafts[0]!], "/repo")).toBe(
-      "Attached files:\n- src/main.ts (file)",
-    );
+    expect(formatAttachmentsForPlainPrompt("", [drafts[0]!], "/repo")).toBe("Attached files:\n- src/main.ts (file)");
   });
 
   it("builds fallback titles for empty, single, and multiple attachments", () => {

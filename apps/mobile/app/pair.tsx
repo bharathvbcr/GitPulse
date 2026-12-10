@@ -1,10 +1,7 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
-import {
-  parsePairingQrPayload,
-  type PairingQrPayload,
-} from "@/protocol/types";
+import { parsePairingQrPayload, type PairingQrPayload } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -40,15 +37,11 @@ export default function PairAndDevicesScreen() {
               Backend: {deviceKeys.key_storage_backend} (
               {deviceKeys.hardware_backed ? "Hardware-Backed" : "TEE Fallback"})
             </Text>
-            <Text style={styles.mono}>
-              P-256 Approval Pub: {deviceKeys.approval_pub_p256_b64.slice(0, 24)}…
-            </Text>
-            <Text style={styles.mono}>
-              Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…
-            </Text>
+            <Text style={styles.mono}>P-256 Approval Pub: {deviceKeys.approval_pub_p256_b64.slice(0, 24)}…</Text>
+            <Text style={styles.mono}>Ed25519 Identity Pub: {deviceKeys.ed25519_pub_b64.slice(0, 24)}…</Text>
             <Text style={styles.hint}>
-              Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore
-              and never cross the JS bridge.
+              Private keys remain locked inside Secure Enclave / StrongBox & Keychain/Keystore and never cross the JS
+              bridge.
             </Text>
           </>
         ) : (
@@ -127,9 +120,7 @@ export default function PairAndDevicesScreen() {
 
       {/* Paired Devices & Revocation UI */}
       <View style={styles.card}>
-        <Text style={styles.sectionTitle}>
-          Paired Devices ({state.pairedDevices.length})
-        </Text>
+        <Text style={styles.sectionTitle}>Paired Devices ({state.pairedDevices.length})</Text>
         {state.pairedDevices.length === 0 ? (
           <Text style={styles.hint}>No paired devices synced yet.</Text>
         ) : (
@@ -145,10 +136,7 @@ export default function PairAndDevicesScreen() {
                 </Text>
               </View>
               {!device.revoked && (
-                <Pressable
-                  style={styles.revokeBtn}
-                  onPress={() => void revokeDevice(device.device_id)}
-                >
+                <Pressable style={styles.revokeBtn} onPress={() => void revokeDevice(device.device_id)}>
                   <Text style={styles.revokeText}>Revoke</Text>
                 </Pressable>
               )}

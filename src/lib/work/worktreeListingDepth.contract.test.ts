@@ -32,13 +32,16 @@ function listingCalls(): Array<{ location: string; args: string | null }> {
     for (const match of source.matchAll(/"cmd_list_worktrees"\s*,/g)) {
       const line = source.slice(0, match.index).split("\n").length;
       const literal = /^\s*(\{[^}]*\})/.exec(source.slice((match.index ?? 0) + match[0].length));
-      calls.push({ location: `${relative(srcRoot, path).split(sep).join("/")}:${line}`, args: literal ? literal[1] : null });
+      calls.push({
+        location: `${relative(srcRoot, path).split(sep).join("/")}:${line}`,
+        args: literal ? literal[1] : null,
+      });
     }
   }
   return calls;
 }
 
-const depthOf = (args: string | null) => (args ? /\bdepth:\s*"(listing|dirty|full)"/.exec(args)?.[1] ?? null : null);
+const depthOf = (args: string | null) => (args ? (/\bdepth:\s*"(listing|dirty|full)"/.exec(args)?.[1] ?? null) : null);
 
 describe("worktree listing depth", () => {
   it("names a depth at every call, in an argument literal", () => {

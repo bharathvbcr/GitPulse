@@ -51,7 +51,8 @@ export function parseAutoFetchOutcome(value: unknown): AutoFetchOutcome {
 }
 
 export function clampMinutes(minutes: unknown): number {
-  const value = typeof minutes === "number" && Number.isFinite(minutes) ? Math.round(minutes) : DEFAULT_AUTO_FETCH_MINUTES;
+  const value =
+    typeof minutes === "number" && Number.isFinite(minutes) ? Math.round(minutes) : DEFAULT_AUTO_FETCH_MINUTES;
   return Math.min(MAX_AUTO_FETCH_MINUTES, Math.max(MIN_AUTO_FETCH_MINUTES, value));
 }
 

@@ -175,10 +175,7 @@ export function actionLabel(kind: OperationKind, action: OperationAction): strin
  * What the action will do, in the words of consequence rather than mechanism.
  * Rendered as the button's tooltip and as the confirmation body.
  */
-export function actionConsequence(
-  kind: OperationKind,
-  action: OperationAction,
-): string {
+export function actionConsequence(kind: OperationKind, action: OperationAction): string {
   const label = kindLabel(kind);
   switch (action) {
     case "abort":
@@ -228,9 +225,7 @@ export function tabMarker(state: OperationState): string | null {
   if (!state.operation) return null;
   const op = state.operation;
   const progress = progressLabel(op);
-  return progress
-    ? `${kindTitle(op.kind)} ${op.current_step}/${op.total_steps}`
-    : kindTitle(op.kind);
+  return progress ? `${kindTitle(op.kind)} ${op.current_step}/${op.total_steps}` : kindTitle(op.kind);
 }
 
 /**

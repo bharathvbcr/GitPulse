@@ -9,10 +9,7 @@ const list = readFileSync(join(here, "SuspectsList.svelte"), "utf8");
 const bar = readFileSync(join(here, "SuspectsQueryBar.svelte"), "utf8");
 const details = readFileSync(join(here, "CommitDetails.svelte"), "utf8");
 const query = readFileSync(join(here, "..", "codeintel", "suspectsQuery.ts"), "utf8");
-const rust = readFileSync(
-  join(here, "..", "..", "..", "src-tauri", "src", "codeintel", "suspects.rs"),
-  "utf8",
-);
+const rust = readFileSync(join(here, "..", "..", "..", "src-tauri", "src", "codeintel", "suspects.rs"), "utf8");
 
 describe("the depth bound the UI offers is the one the backend accepts", () => {
   it("mirrors MAX_CONE_DEPTH from the Rust module that enforces it", () => {
@@ -155,7 +152,10 @@ describe("the list is one of Graph's lists", () => {
 
 describe("SuspectsList missing-code-map notice", () => {
   it("mounts the shared notice in the refused state, keeping the honest text for other causes", () => {
-    const refused = list.slice(list.indexOf("{#if !answer.available}"), list.indexOf("{:else if suspects.length === 0}"));
+    const refused = list.slice(
+      list.indexOf("{#if !answer.available}"),
+      list.indexOf("{:else if suspects.length === 0}"),
+    );
     expect(refused).toContain("<MissingToolNotice");
     expect(refused).toContain('feature="ranked suspects"');
     expect(refused).toContain("not the same as no suspects");

@@ -70,12 +70,7 @@ export const MENU_AGENT_SOURCES = ["terminal", "managed", "inbox", "external"] a
 export const MENU_AGENT_PROVIDERS = ["claude", "agy", "codex", "manvi", "grok", "shell", "other"] as const;
 export const MENU_AGENT_URGENCIES = ["blocking", "error", "informational"] as const;
 /** The only actions the tray summary row may invoke. */
-export const TRAY_SUMMARY_IDS = [
-  "open",
-  "refresh",
-  "section:work:overview",
-  "section:history:graph",
-] as const;
+export const TRAY_SUMMARY_IDS = ["open", "refresh", "section:work:overview", "section:history:graph"] as const;
 
 export const REPOSITORY_PREFIX = "activate-repo:";
 export const RECENT_PREFIX = "open-recent:";
@@ -89,19 +84,70 @@ export const FOCUS_AGENT_PREFIX = "focus-agent:";
  * because those lists are matched by exact id and a path is not a constant.
  */
 export const MENU_ACTION_IDS: readonly string[] = [
-  "clear-recents", "check-updates", "stage-all", "unstage-all", "create-branch",
-  "rename-branch", "operation-continue", "operation-abort", "operation-skip",
-  "copy-repo-path", "copy-branch", "copy-commit", "reveal-repo", "open-remote",
-  "open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions",
-  "zoom-in", "zoom-out",
-  "reset-zoom", "refresh", "toggle-theme", "theme-system", "theme-light",
-  "theme-dark", "tab-work", "tab-history", "tab-code", "tab-insights", "tab-mavi", "fleet", "agents",
-  "terminal-dock", "fetch", "pull", "push", "stash", "stash-pop",
-  "quick-commit", "rebase", "palette", "focus-filter", "close-tab",
-  "next-repo-tab", "prev-repo-tab", "reopen-repo-tab",
-  "repo-tab-1", "repo-tab-2", "repo-tab-3", "repo-tab-4", "repo-tab-5", "repo-tab-6",
-  "repo-tab-7", "repo-tab-8", "repo-tab-9",
+  "clear-recents",
+  "check-updates",
+  "stage-all",
+  "unstage-all",
+  "create-branch",
+  "rename-branch",
+  "operation-continue",
+  "operation-abort",
+  "operation-skip",
+  "copy-repo-path",
+  "copy-branch",
+  "copy-commit",
+  "reveal-repo",
+  "open-remote",
+  "open",
+  "clone",
+  "settings",
+  "shortcuts",
+  "diagnostics",
+  "documentation",
+  "release-notes",
+  "report-issue",
+  "setup-tools",
+  "safe-mode",
+  "walkthrough",
+  "permissions",
+  "zoom-in",
+  "zoom-out",
+  "reset-zoom",
+  "refresh",
+  "toggle-theme",
+  "theme-system",
+  "theme-light",
+  "theme-dark",
+  "tab-work",
+  "tab-history",
+  "tab-code",
+  "tab-insights",
+  "tab-mavi",
+  "fleet",
+  "agents",
+  "terminal-dock",
+  "fetch",
+  "pull",
+  "push",
+  "stash",
+  "stash-pop",
+  "quick-commit",
+  "rebase",
+  "palette",
+  "focus-filter",
+  "close-tab",
+  "next-repo-tab",
+  "prev-repo-tab",
+  "reopen-repo-tab",
+  "repo-tab-1",
+  "repo-tab-2",
+  "repo-tab-3",
+  "repo-tab-4",
+  "repo-tab-5",
+  "repo-tab-6",
+  "repo-tab-7",
+  "repo-tab-8",
+  "repo-tab-9",
 ];
 
 /**
@@ -110,9 +156,7 @@ export const MENU_ACTION_IDS: readonly string[] = [
  * `actions::REPO_TAB_IDS`; both are entries of `MENU_ACTION_IDS`, which the
  * contract test holds to `NativeAction::parse`.
  */
-export const REPO_TAB_JUMP_IDS: readonly string[] = MENU_ACTION_IDS.filter((id) =>
-  /^repo-tab-[1-9]$/.test(id),
-);
+export const REPO_TAB_JUMP_IDS: readonly string[] = MENU_ACTION_IDS.filter((id) => /^repo-tab-[1-9]$/.test(id));
 
 /**
  * Section destinations, taken from the registry rather than spelled again.
@@ -190,12 +234,7 @@ export function menuStateProblem(state: MenuState): string | null {
   }
   const paths = new Set<string>();
   for (const repo of state.repositories) {
-    if (
-      !repo.path ||
-      byteLength(repo.path) > MENU_LIMITS.path ||
-      over(repo.label) ||
-      paths.has(repo.path)
-    ) {
+    if (!repo.path || byteLength(repo.path) > MENU_LIMITS.path || over(repo.label) || paths.has(repo.path)) {
       return "Native menu state contains an invalid repository";
     }
     paths.add(repo.path);
@@ -218,8 +257,7 @@ export function menuStateProblem(state: MenuState): string | null {
     state.trayDetails.some(over) ||
     over(state.traySummary.text) ||
     over(state.trayDetail) ||
-    (state.trayTitle !== null &&
-      Array.from(state.trayTitle).length > MENU_LIMITS.trayTitleChars)
+    (state.trayTitle !== null && Array.from(state.trayTitle).length > MENU_LIMITS.trayTitleChars)
   ) {
     return "Native menu text exceeds its limit";
   }
@@ -397,18 +435,12 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
         : null;
     agentRequests.push({
       id: cleanId,
-      source: (MENU_AGENT_SOURCES as readonly string[]).includes(req.source)
-        ? req.source
-        : "terminal",
-      provider: (MENU_AGENT_PROVIDERS as readonly string[]).includes(req.provider)
-        ? req.provider
-        : "other",
+      source: (MENU_AGENT_SOURCES as readonly string[]).includes(req.source) ? req.source : "terminal",
+      provider: (MENU_AGENT_PROVIDERS as readonly string[]).includes(req.provider) ? req.provider : "other",
       agentLabel,
       repoLabel: clampText(req.repoLabel, MENU_LIMITS.text),
       repoPath,
-      urgency: (MENU_AGENT_URGENCIES as readonly string[]).includes(req.urgency)
-        ? req.urgency
-        : "blocking",
+      urgency: (MENU_AGENT_URGENCIES as readonly string[]).includes(req.urgency) ? req.urgency : "blocking",
       reason,
       detail: req.detail === null ? null : clampText(req.detail, MENU_LIMITS.text),
       atMs: req.atMs !== null && Number.isSafeInteger(req.atMs) ? req.atMs : null,
@@ -417,20 +449,14 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
   const repaired: MenuState = {
     ...state,
     enabled: state.enabled.filter(isKnownAction).slice(0, MENU_LIMITS.enabled),
-    checked: state.checked
-      .filter((id) => isKnownAction(id) && isCheckable(id))
-      .slice(0, MENU_LIMITS.checked),
+    checked: state.checked.filter((id) => isKnownAction(id) && isCheckable(id)).slice(0, MENU_LIMITS.checked),
     labels,
     repositories: [],
     repositoriesHidden: 0,
     activePath: null,
-    trayDetails: state.trayDetails
-      .slice(0, MENU_LIMITS.trayDetails)
-      .map((row) => clampText(row, MENU_LIMITS.text)),
+    trayDetails: state.trayDetails.slice(0, MENU_LIMITS.trayDetails).map((row) => clampText(row, MENU_LIMITS.text)),
     traySummary: {
-      id: (TRAY_SUMMARY_IDS as readonly string[]).includes(state.traySummary.id)
-        ? state.traySummary.id
-        : "open",
+      id: (TRAY_SUMMARY_IDS as readonly string[]).includes(state.traySummary.id) ? state.traySummary.id : "open",
       text: clampText(state.traySummary.text, MENU_LIMITS.text),
     },
     trayDetail: clampText(state.trayDetail, MENU_LIMITS.text),
@@ -443,9 +469,7 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
     agentsRunning: clampCount(state.agentsRunning, MENU_LIMITS.agentsWaiting) ?? 0,
     agentsInformational: clampCount(state.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0,
     trayTitle:
-      state.trayTitle === null
-        ? null
-        : Array.from(state.trayTitle).slice(0, MENU_LIMITS.trayTitleChars).join(""),
+      state.trayTitle === null ? null : Array.from(state.trayTitle).slice(0, MENU_LIMITS.trayTitleChars).join(""),
     accelerators: Object.fromEntries(
       Object.entries(state.accelerators ?? {})
         .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
@@ -462,9 +486,7 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
       operation: card.operation === null ? null : clampText(card.operation, MENU_LIMITS.text),
       activity: card.activity === null ? null : clampText(card.activity, MENU_LIMITS.text),
       tone: (MENU_TONES as readonly string[]).includes(card.tone) ? card.tone : "neutral",
-      watchStatus: (MENU_WATCH_STATUSES as readonly string[]).includes(card.watchStatus)
-        ? card.watchStatus
-        : "unknown",
+      watchStatus: (MENU_WATCH_STATUSES as readonly string[]).includes(card.watchStatus) ? card.watchStatus : "unknown",
       changed: clampCount(card.changed),
       staged: clampCount(card.staged),
       conflicts: clampCount(card.conflicts),

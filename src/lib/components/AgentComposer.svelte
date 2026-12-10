@@ -93,9 +93,10 @@
       spellcheck="true"
       {disabled}
       data-testid="agent-composer-input"
-      oninput={() => { if (note?.tone === "error") note = null; }}
-      onkeydown={onKeydown}
-    ></textarea>
+      oninput={() => {
+        if (note?.tone === "error") note = null;
+      }}
+      onkeydown={onKeydown}></textarea>
     <button
       type="button"
       class="gp-btn shrink-0 flex items-center gap-1"
@@ -117,6 +118,8 @@
       class="text-micro {note.tone === 'error' ? 'text-danger' : 'text-warn'}"
       role="status"
       data-testid="agent-composer-note"
-    >{note.text}</p>
+    >
+      {note.text}
+    </p>
   {/if}
 </div>

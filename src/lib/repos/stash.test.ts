@@ -17,16 +17,29 @@ describe("stash listing contract", () => {
   it("preserves explicit truncation and duplicate objects at distinct positions", () => {
     const first = entry();
     const second = entry({ index: 1, selector: "stash@{1}" });
-    expect(parseStashList({ entries: [first, second], truncated: true })).toEqual({ entries: [first, second], truncated: true });
+    expect(parseStashList({ entries: [first, second], truncated: true })).toEqual({
+      entries: [first, second],
+      truncated: true,
+    });
     expect(stashEntryKey(first)).not.toBe(stashEntryKey(second));
   });
-  it.each([null, [], {}, { entries: [], truncated: "false" }, { entries: Array(501).fill(entry()), truncated: false }])("rejects malformed or oversized listings (%j)", (value) => {
-    expect(() => parseStashList(value)).toThrow("Invalid stash listing");
-  });
+  it.each([null, [], {}, { entries: [], truncated: "false" }, { entries: Array(501).fill(entry()), truncated: false }])(
+    "rejects malformed or oversized listings (%j)",
+    (value) => {
+      expect(() => parseStashList(value)).toThrow("Invalid stash listing");
+    },
+  );
   it.each([
-    { index: -1 }, { index: 0.5 }, { selector: "stash@{9}" }, { oid: "--help" }, { timestamp: NaN }, { message: null },
+    { index: -1 },
+    { index: 0.5 },
+    { selector: "stash@{9}" },
+    { oid: "--help" },
+    { timestamp: NaN },
+    { message: null },
   ])("refuses an invalid entry without fabricating defaults (%j)", (bad) => {
-    expect(() => parseStashList({ entries: [{ ...entry(), ...bad }], truncated: false })).toThrow("Invalid stash entry");
+    expect(() => parseStashList({ entries: [{ ...entry(), ...bad }], truncated: false })).toThrow(
+      "Invalid stash entry",
+    );
   });
   it("rejects duplicate stack positions", () => {
     expect(() => parseStashList({ entries: [entry(), entry()], truncated: false })).toThrow("Invalid stash entry");
@@ -82,9 +95,7 @@ describe("titles", () => {
   });
 
   it("falls back through subject to selector rather than rendering blank", () => {
-    expect(stashTitle(entry({ message: "  ", subject: "On main: something" }))).toBe(
-      "On main: something",
-    );
+    expect(stashTitle(entry({ message: "  ", subject: "On main: something" }))).toBe("On main: something");
     expect(stashTitle(entry({ message: "", subject: "" }))).toBe("stash@{0}");
   });
 
@@ -103,19 +114,24 @@ describe("isStaleStackError", () => {
   it("recognizes the backend's refusal by its kind so the UI can refresh instead of erroring", () => {
     expect(
       isStaleStackError(
-        stale('Stash entry 2 changed since it was listed — it now holds "On main: other". Refresh the stash list and try again.'),
+        stale(
+          'Stash entry 2 changed since it was listed — it now holds "On main: other". Refresh the stash list and try again.',
+        ),
       ),
     ).toBe(true);
     expect(isStaleStackError(stale("any wording at all"))).toBe(true);
   });
 
   it("does not swallow unrelated failures", () => {
-    expect(isStaleStackError(new IpcError("unclassified", "error: could not restore untracked files from stash"))).toBe(false);
+    expect(isStaleStackError(new IpcError("unclassified", "error: could not restore untracked files from stash"))).toBe(
+      false,
+    );
     expect(isStaleStackError(undefined)).toBe(false);
   });
 
   it("never reads the wording: the same text without the kind is not the refusal", () => {
-    const text = "Stash entry 5 no longer exists — the stash stack now holds 2 entries. Refresh the stash list and try again.";
+    const text =
+      "Stash entry 5 no longer exists — the stash stack now holds 2 entries. Refresh the stash list and try again.";
     expect(isStaleStackError(text)).toBe(false);
     expect(isStaleStackError(new Error(text))).toBe(false);
     expect(isStaleStackError(new IpcError("unclassified", text))).toBe(false);

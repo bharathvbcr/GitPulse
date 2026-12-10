@@ -14,10 +14,7 @@ import { readCommandsSource } from "./commands-source";
  * name, in addition to the generic stale-entry check.
  */
 const COMMANDS = readCommandsSource();
-const WRITER = readFileSync(
-  new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url),
-  "utf8",
-);
+const WRITER = readFileSync(new URL("../src-tauri/src/engine/git_writer.rs", import.meta.url), "utf8");
 
 function fnBody(source: string, name: string): string {
   const signature = new RegExp(`fn ${name}\\s*[(<]`).exec(source);
@@ -41,7 +38,7 @@ const TABLE: Array<[string, string[], string, string[]]> = [
   ["cmd_create_tag", ["create_tag_argv"], "create_tag", ["create_tag_argv"]],
   ["cmd_delete_tag", ["delete_tag_argv"], "delete_tag", ["delete_tag_argv"]],
   ["cmd_commit_graph_write", ["commit_graph_write_argv"], "commit_graph_write_checked", ["commit_graph_write_argv"]],
-  ["cmd_publish_release",["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
+  ["cmd_publish_release", ["create_tag_argv", "push_tag_argv"], "push_tag_with_policy", ["push_tag_argv"]],
   ["cmd_stage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
   ["cmd_unstage_selective_patch", ["apply_patch_to_index_argv"], "apply_patch_to_index", ["apply_patch_to_index_argv"]],
 ];

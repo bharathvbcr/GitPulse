@@ -85,7 +85,10 @@ describe("applyNativeRendering", () => {
   const request = { liquidGlass: true, highRefresh: true };
 
   it("publishes what the backend observed and records only the refusals", async () => {
-    const d = deps(async () => ({ liquid_glass: on, high_refresh: refused("Frame pacing is unchanged: no such feature.") }));
+    const d = deps(async () => ({
+      liquid_glass: on,
+      high_refresh: refused("Frame pacing is unchanged: no such feature."),
+    }));
     const status = await applyNativeRendering(request, d);
     expect(status.liquid_glass.active).toBe(true);
     expect(d.publish).toHaveBeenCalledWith(status);
@@ -189,7 +192,13 @@ describe("installNativeRendering", () => {
   });
 
   it("does not ask a host without the capability", async () => {
-    resetHostPlatformForTests({ ...MAC, os: "windows", liquid_glass: false, high_refresh: false, native_material: false });
+    resetHostPlatformForTests({
+      ...MAC,
+      os: "windows",
+      liquid_glass: false,
+      high_refresh: false,
+      native_material: false,
+    });
     interfaceStore.setNativeGlass(true);
     const apply = vi.fn(async () => ({ liquid_glass: OFF, high_refresh: OFF }));
     const stop = installNativeRendering(deps(apply));

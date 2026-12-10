@@ -106,7 +106,8 @@
       min="1"
       {max}
       step="1"
-      class="gp-field text-meta w-16 text-right" data-size="sm"
+      class="gp-field text-meta w-16 text-right"
+      data-size="sm"
       data-testid={testid}
       disabled={busy}
       value={current}

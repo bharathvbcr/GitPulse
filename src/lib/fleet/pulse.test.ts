@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { describePulseCoverage, fleetLanguageMix, fleetPulse, trendOf, TREND_DAYS } from "./pulse";
-import {
-  UNSCANNED,
-  failedCell,
-  readCell,
-  type CommitsCellValue,
-  type FleetLanguageStat,
-  type FleetRow,
-} from "./types";
+import { UNSCANNED, failedCell, readCell, type CommitsCellValue, type FleetLanguageStat, type FleetRow } from "./types";
 
 const WINDOW = 90;
 
@@ -223,10 +216,7 @@ describe("fleetLanguageMix", () => {
       row({
         path: "/b",
         label: "b",
-        loc: readCell(
-          { lines: 200_000, language: "TypeScript", languages: [language("TypeScript", 200_000, 100)] },
-          1,
-        ),
+        loc: readCell({ lines: 200_000, language: "TypeScript", languages: [language("TypeScript", 200_000, 100)] }, 1),
       }),
     ];
     const mix = fleetLanguageMix(rows);
@@ -267,9 +257,7 @@ describe("fleetLanguageMix", () => {
   });
 
   it("carries a capped language scan through as a floor", () => {
-    const rows = [
-      row({ loc: readCell({ lines: 10, language: "Go", languages: [language("Go", 10)] }, 1, true) }),
-    ];
+    const rows = [row({ loc: readCell({ lines: 10, language: "Go", languages: [language("Go", 10)] }, 1, true) })];
     expect(fleetLanguageMix(rows).partial).toBe(true);
   });
 });

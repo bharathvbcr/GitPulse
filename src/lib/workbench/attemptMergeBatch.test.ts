@@ -32,10 +32,12 @@ vi.mock("../stores/repoStore", async () => {
   };
 });
 vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setGlobalSurface: () => {} } }));
-const live = vi.fn(async (): Promise<{ runs: { cwd: string }[]; complete: boolean }> => ({
-  runs: [],
-  complete: true,
-}));
+const live = vi.fn(
+  async (): Promise<{ runs: { cwd: string }[]; complete: boolean }> => ({
+    runs: [],
+    complete: true,
+  }),
+);
 vi.mock("./client", async (original) => ({
   ...(await original<typeof import("./client")>()),
   listAllLiveRuns: () => live(),
@@ -136,7 +138,12 @@ describe("mergeVerifiedAttemptBatch", () => {
       throw new Error(`unexpected ${cmd}`);
     });
 
-    repoState.set({ openTabs: [{ id: "tab-a", path: WT_A }, { id: "tab-b", path: WT_B }] });
+    repoState.set({
+      openTabs: [
+        { id: "tab-a", path: WT_A },
+        { id: "tab-b", path: WT_B },
+      ],
+    });
     const results = await mergeVerifiedAttemptBatch([
       { run: { id: "r1", cwd: WT_A, state: "exited", expires_at: 0 }, expectedHead: "headA", taskId: "t1" },
       { run: { id: "r2", cwd: WT_B, state: "exited", expires_at: 0 }, expectedHead: "headB", taskId: "t2" },

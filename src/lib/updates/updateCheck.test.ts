@@ -40,27 +40,20 @@ function result(overrides: Partial<UpdateCheck> = {}): UpdateCheck {
     arch: "aarch64",
     installMethod: "macos_app",
     recommendedAsset: "Waylode_1.2.3_universal.dmg",
-    checksumsUrl:
-      "https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/Waylode_1.2.3_SHA256SUMS.txt",
+    checksumsUrl: "https://github.com/bharathvbcr/GitPulse/releases/download/v1.2.3/Waylode_1.2.3_SHA256SUMS.txt",
     ...overrides,
   };
 }
 
 describe("shouldAutoCheck", () => {
   it("never runs while the preference is off", () => {
-    expect(
-      shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 0 }, 1_000_000),
-    ).toBe(false);
+    expect(shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 0 }, 1_000_000)).toBe(false);
     // Even with an ancient last-check, opting out wins.
-    expect(
-      shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 1 }, 1e12),
-    ).toBe(false);
+    expect(shouldAutoCheck({ checkForUpdates: false, lastUpdateCheckAt: 1 }, 1e12)).toBe(false);
   });
 
   it("runs on the first enabled launch", () => {
-    expect(
-      shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: 0 }, 1_000_000),
-    ).toBe(true);
+    expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: 0 }, 1_000_000)).toBe(true);
   });
 
   it("throttles to one check per interval", () => {
@@ -79,32 +72,24 @@ describe("shouldAutoCheck", () => {
     // Matches Rust `updates::evaluate_with_backoff_mode`: a future timestamp
     // is not evidence of recency and must not lock out updates indefinitely.
     const now = 1_000_000_000;
-    expect(
-      shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: now + 5e9 }, now),
-    ).toBe(true);
+    expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: now + 5e9 }, now)).toBe(true);
   });
 
   it("treats a corrupt timestamp as never checked", () => {
     const now = 1_000_000_000;
     for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
-      expect(
-        shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: bad }, now),
-      ).toBe(true);
+      expect(shouldAutoCheck({ checkForUpdates: true, lastUpdateCheckAt: bad }, now)).toBe(true);
     }
   });
 });
 
 describe("describeUpdateCheck", () => {
   it("distinguishes a failed check from an up-to-date one", () => {
-    const failed = describeUpdateCheck(
-      result({ checked: false, updateAvailable: false, error: "host unreachable" }),
-    );
+    const failed = describeUpdateCheck(result({ checked: false, updateAvailable: false, error: "host unreachable" }));
     expect(failed.kind).toBe("failed");
     expect(failed.message).toContain("host unreachable");
 
-    const current = describeUpdateCheck(
-      result({ updateAvailable: false, latestVersion: "0.0.3" }),
-    );
+    const current = describeUpdateCheck(result({ updateAvailable: false, latestVersion: "0.0.3" }));
     expect(current.kind).toBe("current");
     expect(current.message).not.toContain("Couldn't");
   });
@@ -163,17 +148,11 @@ describe("isBetaVersion, checksums, and install guidance", () => {
     expect(mac).toContain("Waylode_1.2.3_universal.dmg");
     expect(mac).toContain("Waylode_1.2.3_SHA256SUMS.txt");
 
-    const linux = formatChecksumsCommand(
-      result({ recommendedAsset: "Waylode_1.2.3_amd64.deb" }),
-      "linux",
-    );
+    const linux = formatChecksumsCommand(result({ recommendedAsset: "Waylode_1.2.3_amd64.deb" }), "linux");
     expect(linux).toContain("sha256sum -c -");
     expect(linux).toContain("Waylode_1.2.3_amd64.deb");
 
-    const win = formatChecksumsCommand(
-      result({ recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
-      "windows",
-    );
+    const win = formatChecksumsCommand(result({ recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }), "windows");
     expect(win).toContain("Get-FileHash");
     expect(win).toContain("Waylode_1.2.3_x64-setup.exe");
 
@@ -184,44 +163,35 @@ describe("isBetaVersion, checksums, and install guidance", () => {
 
   it("returns install-method-specific upgrade instructions across all platforms", () => {
     expect(describeInstallGuidance(result({ updateAvailable: false }))).toBeNull();
-    expect(describeInstallGuidance(result({ installMethod: "macos_app" }))?.warning).toContain(
-      "launchctl",
+    expect(describeInstallGuidance(result({ installMethod: "macos_app" }))?.warning).toContain("launchctl");
+    expect(describeInstallGuidance(result({ installMethod: "macos_translocated" }))?.warning).toContain(
+      "App Translocation",
     );
-    expect(
-      describeInstallGuidance(result({ installMethod: "macos_translocated" }))?.warning,
-    ).toContain("App Translocation");
     expect(
       describeInstallGuidance(
         result({ installMethod: "linux_appimage", recommendedAsset: "Waylode_1.2.3_amd64.AppImage" }),
       )?.steps,
     ).toContain("chmod +x");
     expect(
-      describeInstallGuidance(
-        result({ installMethod: "linux_deb", recommendedAsset: "Waylode_1.2.3_amd64.deb" }),
-      )?.steps,
+      describeInstallGuidance(result({ installMethod: "linux_deb", recommendedAsset: "Waylode_1.2.3_amd64.deb" }))
+        ?.steps,
     ).toContain("apt install");
     expect(
-      describeInstallGuidance(
-        result({ installMethod: "linux_rpm", recommendedAsset: "Waylode-1.2.3-1.x86_64.rpm" }),
-      )?.steps,
+      describeInstallGuidance(result({ installMethod: "linux_rpm", recommendedAsset: "Waylode-1.2.3-1.x86_64.rpm" }))
+        ?.steps,
     ).toContain("dnf upgrade");
-    expect(
-      describeInstallGuidance(
-        result({ installMethod: "linux_rpm", recommendedAsset: null }),
-      )?.title,
-    ).toContain("stable-only");
+    expect(describeInstallGuidance(result({ installMethod: "linux_rpm", recommendedAsset: null }))?.title).toContain(
+      "stable-only",
+    );
     expect(
       describeInstallGuidance(
         result({ installMethod: "windows_installer", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
       )?.steps,
     ).toContain("upgrade in place");
-    expect(
-      describeInstallGuidance(result({ installMethod: "dev_build", recommendedAsset: null }))
-        ?.steps,
-    ).toContain("check:schema-parity");
-    expect(describeInstallGuidance(result({ installMethod: "unknown" }))?.title).toBe(
-      "Manual upgrade",
+    expect(describeInstallGuidance(result({ installMethod: "dev_build", recommendedAsset: null }))?.steps).toContain(
+      "check:schema-parity",
     );
+    expect(describeInstallGuidance(result({ installMethod: "unknown" }))?.title).toBe("Manual upgrade");
   });
 });
 
@@ -318,12 +288,18 @@ describe("checkForAppUpdate", () => {
     let resolveSlowStable!: (value: UpdateCheck) => void;
     let resolveFastBeta!: (value: UpdateCheck) => void;
     const slowStable = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveSlowStable = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveSlowStable = resolve;
+        }),
     );
 
     interfaceStore.setIncludeBetaUpdates(true);
     const fastBeta = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveFastBeta = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveFastBeta = resolve;
+        }),
     );
 
     const betaRes = result({ channel: "beta", latestVersion: "1.3.0-beta.2" });
@@ -340,10 +316,16 @@ describe("checkForAppUpdate", () => {
     let resolveOlder!: (value: UpdateCheck) => void;
     let resolveNewer!: (value: UpdateCheck) => void;
     const older = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveOlder = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveOlder = resolve;
+        }),
     );
     const newer = checkForAppUpdate(
-      () => new Promise<UpdateCheck>((resolve) => { resolveNewer = resolve; }),
+      () =>
+        new Promise<UpdateCheck>((resolve) => {
+          resolveNewer = resolve;
+        }),
     );
     const newerRes = result({ channel: "beta", latestVersion: "1.3.0-beta.4" });
     resolveNewer(newerRes);
@@ -434,9 +416,7 @@ describe("maybeNotifyUpdate", () => {
 
   it("routes a failed check to diagnostics and does not burn the throttle", async () => {
     const d = deps({
-      check: vi.fn().mockResolvedValue(
-        result({ checked: false, updateAvailable: false, error: "offline" }),
-      ),
+      check: vi.fn().mockResolvedValue(result({ checked: false, updateAvailable: false, error: "offline" })),
     });
     await expect(maybeNotifyUpdate(d)).resolves.toBe("failed");
     expect(d.onError).toHaveBeenCalledTimes(1);
@@ -447,9 +427,7 @@ describe("maybeNotifyUpdate", () => {
 
   it("never notifies when the running build is current", async () => {
     const d = deps({
-      check: vi
-        .fn()
-        .mockResolvedValue(result({ updateAvailable: false, latestVersion: "0.0.3" })),
+      check: vi.fn().mockResolvedValue(result({ updateAvailable: false, latestVersion: "0.0.3" })),
     });
     await expect(maybeNotifyUpdate(d)).resolves.toBe("current");
     expect(d.notify).not.toHaveBeenCalled();

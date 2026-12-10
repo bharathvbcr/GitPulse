@@ -67,7 +67,10 @@ describe("HistoryView", () => {
     expect(bar).not.toContain("<FilterBar");
     expect(history).not.toContain("SuspectsQueryBar from");
     expect(history).not.toContain("<SuspectsQueryBar");
-    const filter = history.slice(history.indexOf('registerPageSearch("history:graph"') - 200, history.indexOf('registerPageSearch("history:graph"'));
+    const filter = history.slice(
+      history.indexOf('registerPageSearch("history:graph"') - 200,
+      history.indexOf('registerPageSearch("history:graph"'),
+    );
     expect(filter).toContain("if (asksSuspects) return;");
     const standing = history.slice(history.indexOf('registerStandingFilter("history"'));
     expect(standing.slice(0, 200)).toContain("if (asksSuspects) return null;");
@@ -82,7 +85,7 @@ describe("HistoryView", () => {
     // `() => import(...)` would be a fresh function each render, and LazyView
     // keys its cache on the loader's identity.
     expect(history).toContain("loadReflog: ViewLoader");
-    expect(history).not.toContain('import ReflogViewer');
+    expect(history).not.toContain("import ReflogViewer");
   });
 
   it("hosts the suspects list on the same lazy contract", () => {
@@ -175,7 +178,9 @@ describe("ViewSectionTabs", () => {
     expect(sectionBar).toContain("data-tip-guide={guideKey}");
     expect(sectionBar).not.toContain('title="{section.label}');
     for (const view of ["work", "code", "history", "insights"] as const) {
-      const body = render(ViewSectionTabs, { props: { view, attention: { conflictedCount: 0, verdictStatus: null } } }).body;
+      const body = render(ViewSectionTabs, {
+        props: { view, attention: { conflictedCount: 0, verdictStatus: null } },
+      }).body;
       for (const section of sectionsFor(view)) {
         const key = tipGuideKey(view, section.id);
         const guide = destinationGuide(key);

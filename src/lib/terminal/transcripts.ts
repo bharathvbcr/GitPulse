@@ -64,7 +64,7 @@ export function readTranscripts(raw: unknown, asked: readonly string[]): Map<str
       const state = STATES.find((known) => known === r.transcript);
       if (!state) continue;
       const reason = typeof r.reason === "string" ? r.reason.slice(0, 512) : null;
-      answers.set(r.session_id, { state, reason: state === "unknown" ? reason ?? "no reason given" : null });
+      answers.set(r.session_id, { state, reason: state === "unknown" ? (reason ?? "no reason given") : null });
     }
   }
   for (const id of asked) {
@@ -82,7 +82,10 @@ export async function checkTranscripts(
   sessionIds: readonly string[],
   invoke: Invoke = tauriInvoke as Invoke,
 ): Promise<Map<string, TranscriptAnswer>> {
-  const asked = [...new Set(sessionIds.map((id) => id.toLowerCase()).filter(isSessionId))].slice(0, MAX_TRANSCRIPT_QUERIES);
+  const asked = [...new Set(sessionIds.map((id) => id.toLowerCase()).filter(isSessionId))].slice(
+    0,
+    MAX_TRANSCRIPT_QUERIES,
+  );
   if (asked.length === 0) return new Map();
   try {
     return readTranscripts(await invoke<unknown>("cmd_terminal_conversations", { sessionIds: asked }), asked);

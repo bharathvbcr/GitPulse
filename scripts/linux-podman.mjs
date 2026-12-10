@@ -169,10 +169,16 @@ export function usage() {
       { flag: "--all", description: "Run all registered browser harnesses in `webview` mode" },
       { flag: "--filter <expr>", description: "cargo-nextest filter expression for `rust-test` mode" },
       { flag: "--lib", description: "Compile and run only the library test target in `rust-test` mode" },
-      { flag: "--test <name>", description: "Compile and run a specific integration test target in `rust-test` mode (repeatable)" },
+      {
+        flag: "--test <name>",
+        description: "Compile and run a specific integration test target in `rust-test` mode (repeatable)",
+      },
       { flag: "--shard <M/N>", description: "Run nextest partition hash:M/N in `rust-test` mode" },
       { flag: "--platform <arch>", description: "Override container arch: linux/arm64 or linux/amd64" },
-      { flag: "--artifacts <dir>", description: "Host output dir for E2E screenshots (default: .gitpulse/scratch/e2e-artifacts)" },
+      {
+        flag: "--artifacts <dir>",
+        description: "Host output dir for E2E screenshots (default: .gitpulse/scratch/e2e-artifacts)",
+      },
       { flag: "--image <tag>", description: `Container image tag (default: ${DEFAULT_IMAGE})` },
       { flag: "--rebuild-image", description: "Force rebuilding the container image before running" },
       { flag: "--help, -h", description: "Show this message" },
@@ -197,19 +203,13 @@ export function shellQuote(value) {
  */
 export function buildContainerScript(opts, display) {
   const syncFrontend = [
-    "if [ ! -f /workspace/node_modules/.gitpulse-bun-lock.sha ] || [ \"$(sha256sum /workspace/bun.lock | awk '{print $1}')\" != \"$(cat /workspace/node_modules/.gitpulse-bun-lock.sha)\" ]; then",
+    'if [ ! -f /workspace/node_modules/.gitpulse-bun-lock.sha ] || [ "$(sha256sum /workspace/bun.lock | awk \'{print $1}\')" != "$(cat /workspace/node_modules/.gitpulse-bun-lock.sha)" ]; then',
     "  bun install --frozen-lockfile",
     "  sha256sum /workspace/bun.lock | awk '{print $1}' > /workspace/node_modules/.gitpulse-bun-lock.sha",
     "fi",
   ].join("\n");
-  const ensureDist = [
-    syncFrontend,
-    "if [ ! -f /workspace/dist/index.html ]; then bun run build; fi",
-  ].join("\n");
-  const buildDistFresh = [
-    syncFrontend,
-    "bun run build",
-  ].join("\n");
+  const ensureDist = [syncFrontend, "if [ ! -f /workspace/dist/index.html ]; then bun run build; fi"].join("\n");
+  const buildDistFresh = [syncFrontend, "bun run build"].join("\n");
 
   switch (opts.mode) {
     case "gtk-runtime":
@@ -330,11 +330,15 @@ function runPodman(args, capture = false) {
 function ensurePodmanReady(opts) {
   const probe = runPodman(["info", "--format", "{{.Host.Arch}}"], true);
   if (probe.error) {
-    console.error(`FAIL: podman could not run (${probe.error.message}). Install Podman and start its machine with \`podman machine start\`.`);
+    console.error(
+      `FAIL: podman could not run (${probe.error.message}). Install Podman and start its machine with \`podman machine start\`.`,
+    );
     return false;
   }
   if (probe.status !== 0) {
-    console.error(`FAIL: podman machine is not reachable (${(probe.stderr || probe.stdout).trim()}). Start it with \`podman machine start\`.`);
+    console.error(
+      `FAIL: podman machine is not reachable (${(probe.stderr || probe.stdout).trim()}). Start it with \`podman machine start\`.`,
+    );
     return false;
   }
   const hasImage = runPodman(["image", "exists", opts.image], true).status === 0;
@@ -382,11 +386,7 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   /** @type {Array<"x11" | "wayland">} */
-  const displays = opts.mode === "clippy"
-    ? ["x11"]
-    : opts.display === "both"
-      ? ["x11", "wayland"]
-      : [opts.display];
+  const displays = opts.mode === "clippy" ? ["x11"] : opts.display === "both" ? ["x11", "wayland"] : [opts.display];
 
   for (const display of displays) {
     console.log(`=== Linux Podman [${opts.mode}] (display: ${display}) ===`);

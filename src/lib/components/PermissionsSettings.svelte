@@ -76,9 +76,7 @@
   const signing = $derived(bundle ? signingGuidance(bundle) : null);
   const permissions = $derived<SystemPermissionEntry[]>(snapshot?.permissions ?? []);
   const neverRequested = $derived(
-    snapshot?.never_requested.length
-      ? snapshot.never_requested
-      : DEFAULT_NEVER_REQUESTED_PERMISSIONS,
+    snapshot?.never_requested.length ? snapshot.never_requested : DEFAULT_NEVER_REQUESTED_PERMISSIONS,
   );
   const nonMacHost = $derived(isTauri() && $hostPlatform.os !== "macos");
 
@@ -223,10 +221,7 @@
 
       <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <span
-            class="gp-pill {badgeClass(signing.tone)}"
-            data-testid="permissions-signing-badge"
-          >
+          <span class="gp-pill {badgeClass(signing.tone)}" data-testid="permissions-signing-badge">
             <ShieldCheck size={10} />
             {signing.label}
           </span>
@@ -234,11 +229,7 @@
             class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
             data-testid="permissions-applications-badge"
           >
-            {bundle.in_applications
-              ? "In /Applications"
-              : bundle.is_bundled
-                ? "Outside /Applications"
-                : "Unbundled"}
+            {bundle.in_applications ? "In /Applications" : bundle.is_bundled ? "Outside /Applications" : "Unbundled"}
           </span>
           {#if bundle.bundle_id}
             <span class="font-mono text-micro text-textMuted">{bundle.bundle_id}</span>
@@ -264,16 +255,14 @@
   </div>
 
   <!-- Card 2: Operating system permissions -->
-  <div
-    class="gp-card p-4 flex flex-col gap-3"
-    data-setting="permissions-macos"
-    hidden={!shown("permissions-macos")}
-  >
+  <div class="gp-card p-4 flex flex-col gap-3" data-setting="permissions-macos" hidden={!shown("permissions-macos")}>
     <div>
       <h3 class="gp-label">Operating system permissions</h3>
       {#if !filtering}
         <p class="text-textMuted text-micro mt-1">
-          Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName($hostPlatform.os)} directly when needed.
+          Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName(
+            $hostPlatform.os,
+          )} directly when needed.
         </p>
       {/if}
     </div>
@@ -316,9 +305,7 @@
                   <p class="text-micro text-textMuted mt-0.5">{entry.detail}</p>
                 {/if}
                 {#if entry.requires_relaunch}
-                  <p class="text-micro text-warn mt-1">
-                    Quit and reopen Waylode for changes to take effect.
-                  </p>
+                  <p class="text-micro text-warn mt-1">Quit and reopen Waylode for changes to take effect.</p>
                 {/if}
                 {#if entry.settings_path}
                   <div class="text-micro text-textMuted mt-1">{entry.settings_path}</div>
@@ -385,7 +372,9 @@
 
     {#if trustedRepos.length === 0}
       <p class="text-micro text-textMuted" data-testid="permissions-trusted-empty">
-        No individual repository approvals are recorded. Repositories inside a trusted folder (Settings, Agents, Trusted folders) are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools without asking; scripts, installs, agents and terminals in it still need your approval.
+        No individual repository approvals are recorded. Repositories inside a trusted folder (Settings, Agents, Trusted
+        folders) are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools
+        without asking; scripts, installs, agents and terminals in it still need your approval.
       </p>
     {:else}
       <div class="flex flex-col gap-2" data-testid="permissions-trusted-list">
@@ -403,9 +392,7 @@
                   </span>
                 {/if}
                 {#if entry.exists === false}
-                  <span class="gp-pill border-warn/35 bg-warn/15 text-warn">
-                    Folder missing
-                  </span>
+                  <span class="gp-pill border-warn/35 bg-warn/15 text-warn"> Folder missing </span>
                 {/if}
               </div>
             </div>
@@ -443,10 +430,7 @@
       {/if}
     </div>
 
-    <div
-      class="grid grid-cols-1 sm:grid-cols-2 gap-2.5"
-      data-testid="permissions-never-requested-grid"
-    >
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5" data-testid="permissions-never-requested-grid">
       {#each neverRequested as item (item.id)}
         <div class="rounded-xl border border-edge bg-surfaceHover/35 p-2.5 flex items-start gap-2">
           <ShieldOff size={13} class="shrink-0 mt-0.5 text-textMuted" />
@@ -459,7 +443,9 @@
     </div>
 
     <p class="text-micro text-textMuted leading-relaxed">
-      Local-first guarantee: Waylode reads only the repositories and configuration files you choose to open. Repository state, code maps, and task boards stay on your computer; network calls occur only when you fetch or push Git remotes, query GitHub, install optional tools, check releases, or configure a remote AI provider.
+      Local-first guarantee: Waylode reads only the repositories and configuration files you choose to open. Repository
+      state, code maps, and task boards stay on your computer; network calls occur only when you fetch or push Git
+      remotes, query GitHub, install optional tools, check releases, or configure a remote AI provider.
     </p>
   </div>
 </div>

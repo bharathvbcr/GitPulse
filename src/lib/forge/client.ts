@@ -69,11 +69,7 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
-export function postForgeNote(
-  repo: ForgeRepoRef,
-  prNumber: number,
-  body: string,
-): Promise<ForgeNoteReceipt> {
+export function postForgeNote(repo: ForgeRepoRef, prNumber: number, body: string): Promise<ForgeNoteReceipt> {
   return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
     repo,
     prNumber,
@@ -81,10 +77,7 @@ export function postForgeNote(
   });
 }
 
-export function importLinearIssues(
-  teamKey: string | null | undefined,
-  limit = 20,
-): Promise<WorkbenchImportedTask[]> {
+export function importLinearIssues(teamKey: string | null | undefined, limit = 20): Promise<WorkbenchImportedTask[]> {
   return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,

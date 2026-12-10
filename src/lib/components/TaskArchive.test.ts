@@ -40,11 +40,11 @@ describe("the dock takes its grounds from the shared material", () => {
   const styles = source.slice(source.lastIndexOf("<style>"));
   const rule = (selector: string) => {
     const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const match = styles.match(new RegExp(`(?:^|[;}\\s])${escaped}\\{([^}]*)\\}`, "m"));
+    const match = styles.match(new RegExp(`(?:^|[;}\\s])${escaped}\\s*\\{([^}]*)\\}`, "m"));
     expect(match, `no CSS rule for \`${selector}\``).not.toBeNull();
     return match?.[1] ?? "";
   };
-  const ownFill = /(?:^|;)background(?:-color)?:/;
+  const ownFill = /(?:^|;)\s*background(?:-color)?:/;
 
   it("paints the panel and the pinned action bar with the shared class, not a token fill", () => {
     expect(rule(".archive")).not.toMatch(ownFill);
@@ -125,8 +125,8 @@ describe("what the fixture cannot reach", () => {
   });
 
   it("teaches the archive rule in the empty state from the same constant as the header", () => {
-    expect(source).toContain('title="Nothing here yet" hint={ARCHIVE_RULE}');
-    expect(source).toContain("ARCHIVE_RULE :");
+    expect(source).toMatch(/title="Nothing here yet"\s+hint=\{ARCHIVE_RULE\}/);
+    expect(source).toMatch(/ARCHIVE_RULE\s*:/);
   });
 
   it("does not count tasks in the board's undo window toward the archive total", () => {

@@ -63,9 +63,7 @@
   const blocked = $derived(preflight?.blocked ?? (view ? postBlockedReason(view.marker) : null));
   const hits = $derived(preflight?.duplicates.status === "found" ? preflight.duplicates.hits : []);
   /** Posting waits for the duplicate answer, and for "Post anyway" when there is one. */
-  const mayPost = $derived(
-    !!preflight && !blocked && !problem && (hits.length === 0 || postAnyway),
-  );
+  const mayPost = $derived(!!preflight && !blocked && !problem && (hits.length === 0 || postAnyway));
 
   onMount(() => {
     // Only the main window mounts this, and only once per launch.
@@ -73,7 +71,9 @@
       try {
         safeMode = await deps.safeMode();
       } catch (failure) {
-        toastStore.warning("Couldn't tell whether Waylode started in safe mode: " + describeError(failure, "crash-report"));
+        toastStore.warning(
+          "Couldn't tell whether Waylode started in safe mode: " + describeError(failure, "crash-report"),
+        );
       }
     })();
     void (async () => {
@@ -114,7 +114,9 @@
       await resolveCrash(deps, view, dontAskAgain);
     } catch (failure) {
       toastStore.warning(
-        "Couldn't record your answer (" + describeError(failure, "crash-report") + "). The report was closed here and may be offered again at the next launch.",
+        "Couldn't record your answer (" +
+          describeError(failure, "crash-report") +
+          "). The report was closed here and may be offered again at the next launch.",
       );
     } finally {
       busy = false;
@@ -134,7 +136,9 @@
           : "The issue form is open, but the clipboard was unavailable, so the form holds only a shortened report.",
       );
       if (!recorded) {
-        toastStore.warning("Couldn't record that the report was opened, so it may be offered again at the next launch.");
+        toastStore.warning(
+          "Couldn't record that the report was opened, so it may be offered again at the next launch.",
+        );
       }
       close();
     } catch (failure) {
@@ -207,7 +211,11 @@
     try {
       const bundle = await deps.bundle({ signature: view.signature });
       bundleNote =
-        "Saved " + bundle.path + " (" + bundle.redacted_count + " secret(s) redacted) and opened its folder. Drag the file into the issue: the posting tool cannot attach files.";
+        "Saved " +
+        bundle.path +
+        " (" +
+        bundle.redacted_count +
+        " secret(s) redacted) and opened its folder. Drag the file into the issue: the posting tool cannot attach files.";
     } catch (failure) {
       error = describeError(failure, "crash-report");
     } finally {
@@ -222,7 +230,9 @@
         // Safe mode the person asked for (a flag or WAYLODE_SAFE_MODE) is not
         // this button's to end; the backend left it on and says why.
         safeMode = after;
-        toastStore.info(after.reason ?? "Safe mode was requested at launch and stays on until Waylode is restarted without it.");
+        toastStore.info(
+          after.reason ?? "Safe mode was requested at launch and stays on until Waylode is restarted without it.",
+        );
         return;
       }
       await modStore.setSafeMode(false);
@@ -278,11 +288,19 @@
       <div class="p-5 pb-3 flex items-start justify-between gap-3">
         <div>
           <h2 id="crash-report-title" class="flex items-center gap-2 text-base font-semibold">
-            <AlertTriangle size={18} class="text-accent" /> {crashHeadline(view.marker)}
+            <AlertTriangle size={18} class="text-accent" />
+            {crashHeadline(view.marker)}
           </h2>
           <p id="crash-report-description" class="mt-1.5 text-textMuted">{crashSummary(view.marker)}</p>
         </div>
-        <button type="button" class="gp-icon-btn shrink-0" data-size="md" aria-label="Close without sending" disabled={busy} onclick={() => resolve(false)}>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="md"
+          aria-label="Close without sending"
+          disabled={busy}
+          onclick={() => resolve(false)}
+        >
           <X size={16} />
         </button>
       </div>
@@ -311,8 +329,7 @@
               spellcheck="false"
               bind:value={text}
               disabled={busy}
-              data-testid="crash-report-text"
-            ></textarea>
+              data-testid="crash-report-text"></textarea>
           </label>
           <Checkbox
             label="Include recent logs (up to 200 lines from the crashed session, redacted)"
@@ -321,7 +338,14 @@
             onchange={toggleLogs}
           />
           <div class="flex flex-col gap-1">
-            <button type="button" class="gp-btn self-start" data-size="sm" disabled={busy} onclick={attachBundle} data-testid="crash-report-bundle">
+            <button
+              type="button"
+              class="gp-btn self-start"
+              data-size="sm"
+              disabled={busy}
+              onclick={attachBundle}
+              data-testid="crash-report-bundle"
+            >
               Save a diagnostics bundle…
             </button>
             {#if bundleNote}
@@ -330,15 +354,22 @@
           </div>
         {:else if outgoing}
           <p class="text-textMuted">
-            This exact title and body will be posted to the Waylode issue tracker, using your own GitHub account through the <code>gh</code> command-line tool.
+            This exact title and body will be posted to the Waylode issue tracker, using your own GitHub account through
+            the <code>gh</code> command-line tool.
           </p>
           <div data-testid="crash-report-identity">
             {#if !preflight}
-              <span class="text-textMuted">Checking which GitHub account will post and whether this crash was already reported…</span>
+              <span class="text-textMuted">
+                Checking which GitHub account will post and whether this crash was already reported…
+              </span>
             {:else if preflight.identity}
               Will post as <strong>@{preflight.identity}</strong>
             {:else}
-              <span class="text-warning">Couldn't tell which GitHub account will post{preflight.identity_error ? ": " + preflight.identity_error : ""}.</span>
+              <span class="text-warning">
+                Couldn't tell which GitHub account will post{preflight.identity_error
+                  ? ": " + preflight.identity_error
+                  : ""}.
+              </span>
             {/if}
           </div>
           {#if preflight}
@@ -349,31 +380,57 @@
                   {#each preflight.duplicates.hits as hit (hit.number)}
                     <li class="flex flex-wrap items-center gap-2">
                       <span>#{hit.number} {hit.title} ({hit.state.toLowerCase()})</span>
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => openIssue(hit)}>Open issue</button>
-                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => plusOne(hit)}>Add a +1 comment</button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => openIssue(hit)}
+                      >
+                        Open issue
+                      </button>
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => plusOne(hit)}>
+                        Add a +1 comment
+                      </button>
                     </li>
                   {/each}
                 </ul>
                 {#if !postAnyway}
-                  <button type="button" class="gp-btn mt-2" data-size="sm" disabled={busy} onclick={() => (postAnyway = true)}>Post anyway</button>
+                  <button
+                    type="button"
+                    class="gp-btn mt-2"
+                    data-size="sm"
+                    disabled={busy}
+                    onclick={() => (postAnyway = true)}
+                  >
+                    Post anyway
+                  </button>
                 {/if}
               {:else if preflight.duplicates.status === "none"}
                 <span class="text-textMuted">No similar report was found.</span>
               {:else}
-                <span class="text-warning">Couldn't check for duplicates{preflight.duplicates.reason ? ": " + preflight.duplicates.reason : ""}.</span>
+                <span class="text-warning">
+                  Couldn't check for duplicates{preflight.duplicates.reason ? ": " + preflight.duplicates.reason : ""}.
+                </span>
               {/if}
             </div>
           {/if}
           {#if blocked}
-            <p class="text-warning" role="status" data-testid="crash-report-blocked">{blocked} Use Open in browser instead.</p>
+            <p class="text-warning" role="status" data-testid="crash-report-blocked">
+              {blocked} Use Open in browser instead.
+            </p>
           {/if}
           <div>
             <div class="font-medium">Title</div>
-            <pre class="gp-field whitespace-pre-wrap break-words" data-testid="crash-report-confirm-title">{outgoing.title}</pre>
+            <pre
+              class="gp-field whitespace-pre-wrap break-words"
+              data-testid="crash-report-confirm-title">{outgoing.title}</pre>
           </div>
           <div>
             <div class="font-medium">Body</div>
-            <pre class="gp-field gp-field-multi font-mono text-micro whitespace-pre-wrap break-words max-h-64 overflow-auto" data-testid="crash-report-confirm-body">{outgoing.body}</pre>
+            <pre
+              class="gp-field gp-field-multi font-mono text-micro whitespace-pre-wrap break-words max-h-64 overflow-auto"
+              data-testid="crash-report-confirm-body">{outgoing.body}</pre>
           </div>
         {/if}
         {#if problem && step === "review"}
@@ -386,16 +443,42 @@
 
       <div class="p-5 pt-3 flex flex-wrap items-center justify-between gap-2">
         <div class="flex gap-2">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(false)}>Don't send</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(true)}>Don't ask again for this crash</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(false)}>
+            Don't send
+          </button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => resolve(true)}>
+            Don't ask again for this crash
+          </button>
         </div>
         <div class="flex gap-2">
           {#if step === "review"}
-            <button type="button" class="gp-btn" data-size="sm" disabled={busy || !text.trim()} onclick={openInBrowser}>Open in browser</button>
-            <button type="button" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !!problem || !!blocked} onclick={review}>Post with my GitHub account…</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || !text.trim()} onclick={openInBrowser}>
+              Open in browser
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={busy || !!problem || !!blocked}
+              onclick={review}
+            >
+              Post with my GitHub account…
+            </button>
           {:else}
-            <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => (step = "review")}>Back</button>
-            <button type="button" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !mayPost} onclick={post}>Post this issue</button>
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => (step = "review")}>
+              Back
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={busy || !mayPost}
+              onclick={post}
+            >
+              Post this issue
+            </button>
           {/if}
         </div>
       </div>

@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  editorTabBadge,
-  editorTabHint,
-  editorTabs,
-  isTaskEditorTab,
-  resolveEditorTab,
-} from "./taskEditorTabs";
+import { editorTabBadge, editorTabHint, editorTabs, isTaskEditorTab, resolveEditorTab } from "./taskEditorTabs";
 
 describe("editorTabs", () => {
   it("gives a draft exactly one pane, so a new task is never a navigation", () => {

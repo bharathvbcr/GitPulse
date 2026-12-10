@@ -165,22 +165,15 @@
 
 <div class="flex-1 min-h-0 flex flex-col">
   {#if showEditor}
-    <div
-      class="shrink-0 flex items-center gap-2 px-4 py-1.5 text-meta text-textMuted"
-      data-testid="work-conflicts-bar"
-    >
-      <span>{live ? "Resolve conflicts" : retainedDrafts > 0 ? "Retained conflict drafts" : "Conflicts and resolve"}</span>
+    <div class="shrink-0 flex items-center gap-2 px-4 py-1.5 text-meta text-textMuted" data-testid="work-conflicts-bar">
+      <span>
+        {live ? "Resolve conflicts" : retainedDrafts > 0 ? "Retained conflict drafts" : "Conflicts and resolve"}
+      </span>
       <div class="ml-auto flex items-center gap-1.5">
-        <button type="button" class="gp-btn" data-size="sm" onclick={focusConflictsSection}>
-          Conflicts
-        </button>
-        <button type="button" class="gp-btn" data-size="sm" onclick={focusOverviewSection}>
-          Overview
-        </button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={focusConflictsSection}> Conflicts </button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={focusOverviewSection}> Overview </button>
         {#if !live}
-          <button type="button" class="gp-btn" data-size="sm" onclick={hideConflicts}>
-            Hide
-          </button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={hideConflicts}> Hide </button>
         {/if}
       </div>
     </div>
@@ -193,7 +186,13 @@
     {#if showEditor}
       <!-- One scroller for the pane. The editor keeps the full pane height it
            had as its own section, so resolving is unchanged; Overview follows. -->
-      <section id={WORK_CONFLICTS_ID} tabindex="-1" use:probeDrafts aria-label="Conflicts" class="work-conflicts shrink-0 flex flex-col">
+      <section
+        id={WORK_CONFLICTS_ID}
+        tabindex="-1"
+        use:probeDrafts
+        aria-label="Conflicts"
+        class="work-conflicts shrink-0 flex flex-col"
+      >
         <LazyView load={loadConflict} name="the conflict editor" />
       </section>
     {:else if blockedVerdict}
@@ -206,7 +205,12 @@
         role="status"
       >
         <span>Manvi blocked the last action.</span>
-        <button type="button" class="gp-btn ml-auto" title={manviFocusHint("activity")} onclick={() => openManviFocus("activity")}>
+        <button
+          type="button"
+          class="gp-btn ml-auto"
+          title={manviFocusHint("activity")}
+          onclick={() => openManviFocus("activity")}
+        >
           Show activity
         </button>
       </div>

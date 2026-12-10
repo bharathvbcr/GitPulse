@@ -111,11 +111,7 @@ describe("buildConsoleSuggestions", () => {
 
     const warnItems = suggestions.filter((s) => s.priority === 92);
     expect(warnItems.every((s) => s.tone === "warn" && s.recommended)).toBe(true);
-    expect(warnItems.map((s) => s.command)).toEqual([
-      "git status --short",
-      "git worktree list",
-      "git diff --stat",
-    ]);
+    expect(warnItems.map((s) => s.command)).toEqual(["git status --short", "git worktree list", "git diff --stat"]);
   });
 
   it("promotes diagnostic follow-ups at priority 85 when lastExecution failed", () => {
@@ -265,9 +261,15 @@ describe("filterConsoleSuggestions & matchConsoleAutocomplete", () => {
 
   it("filters by category and multi-term query", () => {
     expect(filterConsoleSuggestions(suggestions, { category: "recommended" }).every((s) => s.recommended)).toBe(true);
-    expect(filterConsoleSuggestions(suggestions, { category: "verify" }).map((s) => s.command)).toContain("bun run check");
-    expect(filterConsoleSuggestions(suggestions, { category: "pinned" }).map((s) => s.command)).toEqual(["git log -n 10 --oneline"]);
-    expect(filterConsoleSuggestions(suggestions, { query: "staged diff" }).map((s) => s.command)).toEqual(["git diff --cached --stat"]);
+    expect(filterConsoleSuggestions(suggestions, { category: "verify" }).map((s) => s.command)).toContain(
+      "bun run check",
+    );
+    expect(filterConsoleSuggestions(suggestions, { category: "pinned" }).map((s) => s.command)).toEqual([
+      "git log -n 10 --oneline",
+    ]);
+    expect(filterConsoleSuggestions(suggestions, { query: "staged diff" }).map((s) => s.command)).toEqual([
+      "git diff --cached --stat",
+    ]);
   });
 
   it("returns empty autocomplete for blank input and ranks prefix matches first", () => {

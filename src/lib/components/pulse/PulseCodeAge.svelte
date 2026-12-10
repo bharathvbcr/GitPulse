@@ -43,18 +43,36 @@
    * the accent: the roles have no fifth hue), and every cohort also carries
    * its range as text, so colour is never the only carrier.
    */
-  const cohorts = $derived([
-    { key: "fresh", name: "Fresh (< 30d)", range: "< 30 days", lines: dist?.fresh_lines ?? 0, swatch: "bg-ok" },
-    { key: "recent", name: "Recent (30-90d)", range: "30–90 days", lines: dist?.recent_lines ?? 0, swatch: "bg-info" },
-    { key: "maturing", name: "Maturing (90-365d)", range: "90–365 days", lines: dist?.maturing_lines ?? 0, swatch: "bg-accent" },
-    { key: "legacy", name: "Legacy (1-2y)", range: "1–2 years", lines: dist?.legacy_lines ?? 0, swatch: "bg-warn" },
-    { key: "ancient", name: "Ancient (> 2y)", range: "> 2 years", lines: dist?.ancient_lines ?? 0, swatch: "bg-danger" },
-  ].map((c) => ({ ...c, pct: pct(c.lines) })));
+  const cohorts = $derived(
+    [
+      { key: "fresh", name: "Fresh (< 30d)", range: "< 30 days", lines: dist?.fresh_lines ?? 0, swatch: "bg-ok" },
+      {
+        key: "recent",
+        name: "Recent (30-90d)",
+        range: "30–90 days",
+        lines: dist?.recent_lines ?? 0,
+        swatch: "bg-info",
+      },
+      {
+        key: "maturing",
+        name: "Maturing (90-365d)",
+        range: "90–365 days",
+        lines: dist?.maturing_lines ?? 0,
+        swatch: "bg-accent",
+      },
+      { key: "legacy", name: "Legacy (1-2y)", range: "1–2 years", lines: dist?.legacy_lines ?? 0, swatch: "bg-warn" },
+      {
+        key: "ancient",
+        name: "Ancient (> 2y)",
+        range: "> 2 years",
+        lines: dist?.ancient_lines ?? 0,
+        swatch: "bg-danger",
+      },
+    ].map((c) => ({ ...c, pct: pct(c.lines) })),
+  );
 
   const ninetyDayTotalPct = $derived(
-    total > 0
-      ? Math.round((((dist?.fresh_lines ?? 0) + (dist?.recent_lines ?? 0)) / total) * 100)
-      : 0
+    total > 0 ? Math.round((((dist?.fresh_lines ?? 0) + (dist?.recent_lines ?? 0)) / total) * 100) : 0,
   );
 
   const failure = $derived(error ? describeFailure({ verb: "read", object: "blame data" }, error) : null);

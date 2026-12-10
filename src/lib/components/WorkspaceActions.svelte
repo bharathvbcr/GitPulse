@@ -119,7 +119,9 @@
       inside: "[data-workspace-wip], [data-workspace-wip-trigger]",
       escape: "bubble" as const,
     },
-    onDismiss: () => { detailsOpen = false; },
+    onDismiss: () => {
+      detailsOpen = false;
+    },
   };
 
   async function run(kind: "fetch" | "pull") {
@@ -155,7 +157,14 @@
     {#if running && progress}
       <!-- While a sweep runs, the button becomes its own pill: a progress ring,
            the count and Stop. -->
-      <div class="gp-chip shrink-0 gap-1.5 pr-1" data-tone="accent" role="group" aria-label={runLabel} in:markEnter out:markExit>
+      <div
+        class="gp-chip shrink-0 gap-1.5 pr-1"
+        data-tone="accent"
+        role="group"
+        aria-label={runLabel}
+        in:markEnter
+        out:markExit
+      >
         <svg
           viewBox="0 0 14 14"
           width="14"
@@ -236,7 +245,8 @@
     {#if detailsOpen}
       <div
         use:portal
-        use:popover={dismissal} out:popoverExit
+        use:popover={dismissal}
+        out:popoverExit
         data-workspace-wip
         class="fixed right-3 top-20 w-80 gp-menu gp-pop shadow-float text-meta"
         style="z-index: {LAYERS.MENU}"
@@ -291,15 +301,20 @@
                       </span>
                     </span>
                   </button>
-                  {#if repo.severity !== "uncommitted" && repo.reasons.some(reason => reason.kind === "uncommitted")}
+                  {#if repo.severity !== "uncommitted" && repo.reasons.some((reason) => reason.kind === "uncommitted")}
                     <button
                       type="button"
                       class="gp-btn text-warn"
                       data-variant="ghost"
                       data-size="sm"
                       title="Preview uncommitted files in {repo.label}"
-                      onclick={() => { void repoStore.previewUncommitted(repo.path); detailsOpen = false; }}
-                    >Preview uncommitted changes</button>
+                      onclick={() => {
+                        void repoStore.previewUncommitted(repo.path);
+                        detailsOpen = false;
+                      }}
+                    >
+                      Preview uncommitted changes
+                    </button>
                   {/if}
                 </li>
               {/each}
@@ -321,10 +336,7 @@
                     onclick={() => reveal(result.path)}
                     title="Open {result.label} — {describeDestination(to.tab, to.section)}"
                   >
-                    <span
-                      class="gp-chip mt-0.5 shrink-0"
-                      data-tone={result.status === 'failed' ? 'danger' : 'warn'}
-                    >
+                    <span class="gp-chip mt-0.5 shrink-0" data-tone={result.status === "failed" ? "danger" : "warn"}>
                       {result.status}
                     </span>
                     <span class="min-w-0">

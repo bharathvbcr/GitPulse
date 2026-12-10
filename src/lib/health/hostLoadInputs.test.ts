@@ -93,7 +93,8 @@ describe("every binding has words", () => {
       tier: "severe",
       binding: "swap",
       shed: { background: true, reactive: true, cause: null },
-      message: "swap used is 0.83x physical memory (53.4 GiB of 64.0 GiB), at or above 0.75x: agent launches are refused until it clears",
+      message:
+        "swap used is 0.83x physical memory (53.4 GiB of 64.0 GiB), at or above 0.75x: agent launches are refused until it clears",
     };
     expect(governorLine(report)).toContain("swap used is 0.83x physical memory");
   });

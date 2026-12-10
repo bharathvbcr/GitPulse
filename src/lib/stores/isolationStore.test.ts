@@ -14,12 +14,7 @@ import {
   setEgressMode,
   setIsolationPosture,
 } from "./isolationStore";
-import type {
-  BackendProbe,
-  DevcontainerAudit,
-  EgressAuditEntry,
-  EnforcedIsolationPolicy,
-} from "../isolation/types";
+import type { BackendProbe, DevcontainerAudit, EgressAuditEntry, EnforcedIsolationPolicy } from "../isolation/types";
 
 const invokeMock = vi.hoisted(() => vi.fn());
 
@@ -179,9 +174,7 @@ describe("isolationStore", () => {
     await saveIsolationPolicy({ ...DEFAULT_ISOLATION_POLICY, posture: "container" });
 
     invokeMock.mockRejectedValueOnce(
-      new Error(
-        "Isolation settings were not changed: weakening them was not confirmed (posture container -> native)",
-      ),
+      new Error("Isolation settings were not changed: weakening them was not confirmed (posture container -> native)"),
     );
     const failed = await setIsolationPosture("native");
     expect(failed).toBeNull();

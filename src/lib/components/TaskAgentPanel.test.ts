@@ -79,8 +79,8 @@ describe("a history that could not be read is not an empty task", () => {
   it("keeps the launch form shut until a first read has succeeded, and offers Try again in the banner", () => {
     expect(source).toMatch(/const formOpen = \$derived\(expandedForm \?\? \(readOnce && live\.length === 0\)\);/);
     expect(source).toContain("readOnce = true;");
-    const banner = /\{#if historyError\}[^\n]*\{\/if\}/.exec(source)?.[0] ?? "";
-    expect(banner).toContain(">Try again</button>");
+    const banner = /\{#if historyError\}[\s\S]*?\{\/if\}/.exec(source)?.[0] ?? "";
+    expect(banner).toMatch(/>\s*Try again\s*<\/button>/);
   });
 });
 
@@ -125,7 +125,9 @@ describe("one action in flight no longer freezes every card", () => {
   });
 
   it("only merge, discard, release, resume, recover and trust take the slot", () => {
-    const taking = (source.match(/act\(run, \{ label: "[^"]*", mutates: true \}/g) ?? []).map((call) => /label: "([^"]*)"/.exec(call)?.[1]).sort();
+    const taking = (source.match(/act\(run, \{ label: "[^"]*", mutates: true \}/g) ?? [])
+      .map((call) => /label: "([^"]*)"/.exec(call)?.[1])
+      .sort();
     expect(taking).toEqual(["Discarding", "Merging", "Releasing", "Resuming", "Resuming", "Trusting"]);
   });
 });
@@ -134,8 +136,10 @@ describe("TaskAgentPanel Resume conversation supports both Claude Code and Antig
   it("gates both the mutating slot check and Resume conversation button on claude or agy", () => {
     expect(source).not.toContain('run.provider === "claude" && RESUMABLE.includes(run.state)');
     expect(source).toContain('(run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)');
-    const resumeBtnMatches = source.match(/\(run\.provider === "claude" \|\| run\.provider === "agy"\) && RESUMABLE\.includes\(run\.state\)/g) ?? [];
+    const resumeBtnMatches =
+      source.match(
+        /\(run\.provider === "claude" \|\| run\.provider === "agy"\) && RESUMABLE\.includes\(run\.state\)/g,
+      ) ?? [];
     expect(resumeBtnMatches.length).toBe(2);
   });
 });
-

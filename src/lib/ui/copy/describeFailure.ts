@@ -87,7 +87,12 @@ export function toOneLine(text: string, max: number = DETAIL_MAX_CHARS): string 
   const collapsed = text.replace(ANSI_ESCAPE, "").replace(CONTROL_OR_SPACE, " ").trim();
   const points = Array.from(collapsed);
   if (points.length <= limit) return collapsed;
-  return points.slice(0, limit - 1).join("").trimEnd() + ELLIPSIS;
+  return (
+    points
+      .slice(0, limit - 1)
+      .join("")
+      .trimEnd() + ELLIPSIS
+  );
 }
 
 function bareWord(text: string, fallback: string): string {
@@ -135,9 +140,7 @@ export function describeFailure(action: FailureAction, err: unknown, opts: Failu
   const object = bareWord(action.object, "that");
   const headline = `Couldn't ${verb} ${object}${object.endsWith(ELLIPSIS) ? "" : "."}`;
   const detail = toOneLine(describeError(err, "failure"), opts.maxDetailChars ?? DETAIL_MAX_CHARS);
-  return detail.length > 0
-    ? { headline, detail, retryLabel: "Try again" }
-    : { headline, retryLabel: "Try again" };
+  return detail.length > 0 ? { headline, detail, retryLabel: "Try again" } : { headline, retryLabel: "Try again" };
 }
 
 /**

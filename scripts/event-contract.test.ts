@@ -37,9 +37,7 @@ function emittedEvents(): string[] {
   for (const m of rustSource.matchAll(/\.emit(?:_to)?\(\s*"([a-z][a-z0-9-]*)"/g)) {
     names.add(m[1]);
   }
-  for (const m of rustSource.matchAll(
-    /const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9-]*)"/g,
-  )) {
+  for (const m of rustSource.matchAll(/const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9-]*)"/g)) {
     names.add(m[1]);
   }
   return [...names].sort();
@@ -76,19 +74,16 @@ describe("cross-language event contract", () => {
 
   for (const event of emitted.filter((name) => !(name in PROCESS_LOCAL))) {
     it(`"${event}" is listened for somewhere in the frontend`, () => {
-      expect(
-        frontendSource.includes(`"${event}"`),
-        `Rust emits "${event}" and nothing in the frontend names it`,
-      ).toBe(true);
+      expect(frontendSource.includes(`"${event}"`), `Rust emits "${event}" and nothing in the frontend names it`).toBe(
+        true,
+      );
     });
   }
 
   it("every event emitted through a named constant is also emitted somewhere", () => {
     // A constant defined and never emitted is a listener contract with no
     // producer — the mirror of the case above.
-    for (const m of rustSource.matchAll(
-      /const ([A-Z_]*EVENT[A-Z_]*): &str = "([a-z][a-z0-9-]*)"/g,
-    )) {
+    for (const m of rustSource.matchAll(/const ([A-Z_]*EVENT[A-Z_]*): &str = "([a-z][a-z0-9-]*)"/g)) {
       const [, constName, value] = m;
       const usedByName = new RegExp(`\\b${constName}\\b`, "g");
       const uses = [...rustSource.matchAll(usedByName)].length;

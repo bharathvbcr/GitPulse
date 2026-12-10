@@ -22,12 +22,7 @@ import {
   type AppearancePrefs,
 } from "./apply";
 import { DEFAULT_ACCENT } from "../accents";
-import {
-  exportTheme,
-  validateTheme,
-  type GitPulseTheme,
-  type ThemeError,
-} from "./themeSchema";
+import { exportTheme, validateTheme, type GitPulseTheme, type ThemeError } from "./themeSchema";
 import {
   MAX_VSCODE_JSON_BYTES,
   MAX_VSIX_BYTES,
@@ -167,20 +162,13 @@ export type ThemeExportResult =
  * The theme file for the window as it is now, in `appearance` mode. Colours are
  * the resolved ones (after the guard), so a theme round-trips.
  */
-export function exportCurrentTheme(
-  prefs: AppearancePrefs,
-  appearance: Appearance,
-  name: string,
-): ThemeExportResult {
-  const active =
-    prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
+export function exportCurrentTheme(prefs: AppearancePrefs, appearance: Appearance, name: string): ThemeExportResult {
+  const active = prefs.customTheme !== null && prefs.customTheme.appearance === appearance ? prefs.customTheme : null;
   const base = active?.colors.base ?? SHIPPED_BASE_HEX[appearance];
   const contrast = active?.colors.contrast ?? SHIPPED_CONTRAST;
   const accentChosen = prefs.customAccent !== "" || prefs.accent !== DEFAULT_ACCENT;
   const accent =
-    active !== null && !accentChosen
-      ? active.colors.accent
-      : resolveAccent(prefs, appearance, base, contrast).resolved;
+    active !== null && !accentChosen ? active.colors.accent : resolveAccent(prefs, appearance, base, contrast).resolved;
   const colors = { ...(active?.colors ?? {}), base, accent, contrast };
   const shipped = SHIPPED_FIELD[appearance];
   const sourceHues = active?.field?.hues ?? shipped.hues.map((hue) => formatHex(hue));
@@ -194,9 +182,7 @@ export function exportCurrentTheme(
     appearance,
     colors,
     field,
-    ...(Math.abs(prefs.radiusScale - SHIPPED_RADIUS_SCALE) > 1e-6
-      ? { shape: { radiusScale: prefs.radiusScale } }
-      : {}),
+    ...(Math.abs(prefs.radiusScale - SHIPPED_RADIUS_SCALE) > 1e-6 ? { shape: { radiusScale: prefs.radiusScale } } : {}),
     ...(prefs.fontUi !== "" || prefs.fontMono !== ""
       ? { fonts: { ui: prefs.fontUi || SYSTEM_UI, mono: prefs.fontMono || SYSTEM_MONO } }
       : {}),

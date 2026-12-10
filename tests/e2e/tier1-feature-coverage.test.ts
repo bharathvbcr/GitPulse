@@ -1,15 +1,6 @@
 import { describe, it, expect, afterAll } from "vitest";
 import path from "node:path";
-import {
-  existsSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-  mkdirSync,
-  openSync,
-  readSync,
-  closeSync,
-} from "node:fs";
+import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync, openSync, readSync, closeSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import {
@@ -21,28 +12,12 @@ import {
   DEVCOUNCIL_ROOT,
   SCHEMA_CONSTANTS,
 } from "./helpers/test-utils";
-import {
-  parsePriority,
-  DEFAULT_PRIORITY,
-  PRIORITY_LABELS,
-  priorityLabel,
-} from "../../src/lib/workbench/taskPriority";
+import { parsePriority, DEFAULT_PRIORITY, PRIORITY_LABELS, priorityLabel } from "../../src/lib/workbench/taskPriority";
 import { tabProps } from "../../src/lib/dom/tablist";
 import { stripMarkupComments } from "../../src/lib/dom/markupText";
-import {
-  taskWrite,
-  taskDraft,
-  task,
-  WorkbenchError,
-  type Task,
-  type TaskStatus,
-} from "../../src/lib/workbench/client";
+import { taskWrite, taskDraft, task, WorkbenchError, type Task, type TaskStatus } from "../../src/lib/workbench/client";
 import { TaskBatch } from "../../src/lib/workbench/taskActions";
-import {
-  decodeVerification,
-  VERDICT_STATES,
-  VERDICT_HINTS,
-} from "../../src/lib/workbench/verification";
+import { decodeVerification, VERDICT_STATES, VERDICT_HINTS } from "../../src/lib/workbench/verification";
 import { inferTaskPriority } from "../../src/lib/workbench/issueTask";
 import { pagesLoaded, reloadSize, sameRecords } from "../../src/lib/workbench/boardPaging";
 import { scrollTopForNewFilter } from "../../src/lib/graph/currentCommit";
@@ -160,7 +135,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "fts_hostile_queries_are_syntax_safe",
           "count_search_symbols_is_driven_by_the_fts_match_not_the_generation_map",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+2 passed;\s+0 failed/);
@@ -178,7 +153,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "unresolved_calls_are_persisted_and_pruned_with_their_generation",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -267,7 +242,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -283,7 +258,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -292,14 +267,8 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
     it("4.4: only a few status probes run at once (concurrency bounding)", () => {
       const res = runCommand(
         "cargo",
-        [
-          "test",
-          "--lib",
-          "devmap::live::tests::only_a_few_status_probes_run_at_once",
-          "--",
-          "--test-threads=1",
-        ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 }
+        ["test", "--lib", "devmap::live::tests::only_a_few_status_probes_run_at_once", "--", "--test-threads=1"],
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 60_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -342,7 +311,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::a_rust_builder_method_chain_propagates_receiver_type",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -360,7 +329,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::a_typescript_method_chain_propagates_receiver_type",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -378,7 +347,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::adversarial_builder_chain_depth_20",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -396,7 +365,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "factory_return_types::adversarial_cyclic_receiver_chain",
         ],
-        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 }
+        { cwd: path.join(DEVCOUNCIL_ROOT, "rust"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -709,8 +678,12 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
     it("6.5: Routine file edit triggers exactly 1 git child process invocation", async () => {
       // 1. Facet routing: verify correct mapping from file change kinds to hydration facets
-      expect(facetForChange({ kinds: ["worktree", "index"], paths: ["src/lib.rs"], paths_truncated: false })).toBe("status");
-      expect(facetForChange({ kinds: ["refs"], paths: [".git/refs/heads/main"], paths_truncated: false })).toBe("branches");
+      expect(facetForChange({ kinds: ["worktree", "index"], paths: ["src/lib.rs"], paths_truncated: false })).toBe(
+        "status",
+      );
+      expect(facetForChange({ kinds: ["refs"], paths: [".git/refs/heads/main"], paths_truncated: false })).toBe(
+        "branches",
+      );
       expect(facetForChange({ kinds: ["config"], paths: [".git/config"], paths_truncated: false })).toBe("metadata");
 
       // 2. Hydration execution: routine edit triggers exactly 1 status query (Lane 2 decoupled architecture)
@@ -759,7 +732,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -775,7 +748,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -791,7 +764,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -807,7 +780,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -831,7 +804,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -852,7 +825,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -868,7 +841,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -884,7 +857,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -900,7 +873,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -916,7 +889,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
           "--",
           "--test-threads=1",
         ],
-        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 }
+        { cwd: path.join(PROJECT_ROOT, "src-tauri"), timeout: 30_000 },
       );
       expect(res.status).toBe(0);
       expect(res.stdout).toMatch(/test result: ok\.\s+1 passed;\s+0 failed/);
@@ -1453,11 +1426,20 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       expect(sizeToReload).toBe(pageSize);
 
       // Comparing unchanged records returns true, preserving DOM without blanking
-      const recordsA = [{ id: "t1", revision: 1 }, { id: "t2", revision: 1 }];
-      const recordsB = [{ id: "t1", revision: 1 }, { id: "t2", revision: 1 }];
+      const recordsA = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 1 },
+      ];
+      const recordsB = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 1 },
+      ];
       expect(sameRecords(recordsA, recordsB)).toBe(true);
 
-      const modifiedB = [{ id: "t1", revision: 1 }, { id: "t2", revision: 2 }];
+      const modifiedB = [
+        { id: "t1", revision: 1 },
+        { id: "t2", revision: 2 },
+      ];
       expect(sameRecords(recordsA, modifiedB)).toBe(false);
     });
 
@@ -1502,7 +1484,10 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         },
         write: async (input: Record<string, unknown>) => {
           if (input.expected_revision !== currentTask.revision) {
-            throw new WorkbenchError("revision_conflict", `Revision mismatch: expected ${input.expected_revision}, current is ${currentTask.revision}`);
+            throw new WorkbenchError(
+              "revision_conflict",
+              `Revision mismatch: expected ${input.expected_revision}, current is ${currentTask.revision}`,
+            );
           }
           currentTask = task({
             ...currentTask,
@@ -1608,12 +1593,22 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         timeout: 30_000,
       });
       expect(res.status).toBe(0);
-      expect(res.stdout).toContain("workbench::intake::gate_tests::an_agent_claiming_done_with_no_verification_record_lands_in_review ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_failed_record_does_not_let_an_agent_finish_and_names_the_unmet_criterion ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_degraded_record_does_not_let_an_agent_finish ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_verification_still_running_is_not_a_verdict ... ok");
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::an_agent_claiming_done_with_no_verification_record_lands_in_review ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_failed_record_does_not_let_an_agent_finish_and_names_the_unmet_criterion ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_degraded_record_does_not_let_an_agent_finish ... ok",
+      );
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_verification_still_running_is_not_a_verdict ... ok",
+      );
       expect(res.stdout).toContain("workbench::intake::gate_tests::a_passed_record_for_an_older_head_is_stale ... ok");
-      expect(res.stdout).toContain("workbench::intake::gate_tests::a_passed_record_for_the_current_head_lets_the_agent_finish_and_is_attached ... ok");
+      expect(res.stdout).toContain(
+        "workbench::intake::gate_tests::a_passed_record_for_the_current_head_lets_the_agent_finish_and_is_attached ... ok",
+      );
     });
   });
 
@@ -1784,7 +1779,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
       db.exec("PRAGMA synchronous = NORMAL;");
       db.exec("PRAGMA page_size = 16384;");
       db.exec(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');",
       );
 
       // DevMap FTS_50_SQL chunking: 50 tuples per batch (200 parameters)
@@ -1822,7 +1817,7 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
         db.exec("PRAGMA synchronous = NORMAL;");
         db.exec("PRAGMA page_size = 16384;");
         db.exec(
-          "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');"
+          "CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(name, qualified_name, path, tokenize='trigram');",
         );
 
         const placeholders = Array.from({ length: 50 }, () => "(?, ?, ?, ?)").join(", ");
@@ -1871,7 +1866,10 @@ describe("Tier 1: Feature Coverage (Features 1–15)", () => {
 
       const pragmaRes = runCommand("sqlite3", [prodDb, "PRAGMA journal_mode; PRAGMA page_size;"]);
       expect(pragmaRes.status).toBe(0);
-      const [journalMode, pageSize] = pragmaRes.stdout.trim().split("\n").map((s) => s.trim());
+      const [journalMode, pageSize] = pragmaRes.stdout
+        .trim()
+        .split("\n")
+        .map((s) => s.trim());
       expect(journalMode.toLowerCase()).toBe("wal");
       expect(Number(pageSize)).toBe(16384);
 

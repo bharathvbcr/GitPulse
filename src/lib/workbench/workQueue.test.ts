@@ -164,15 +164,15 @@ describe("workQueue", () => {
 
   it("surfaces typed WorkbenchError failures from host or store", async () => {
     native.mockRejectedValueOnce({ code: "repository_mismatch", message: "wrong repo checkout" });
-    await expect(
-      cancelWorkQueue({ id: "q-1", request_id: "req-c", expected_revision: 1 }),
-    ).rejects.toMatchObject({ code: "repository_mismatch" });
+    await expect(cancelWorkQueue({ id: "q-1", request_id: "req-c", expected_revision: 1 })).rejects.toMatchObject({
+      code: "repository_mismatch",
+    });
 
     native.mockResolvedValueOnce(
       JSON.stringify({ ok: false, code: "queue_timed_out", message: "elapsed limit exceeded" }),
     );
-    await expect(
-      cancelWorkQueue({ id: "q-1", request_id: "req-c2", expected_revision: 1 }),
-    ).rejects.toBeInstanceOf(WorkbenchError);
+    await expect(cancelWorkQueue({ id: "q-1", request_id: "req-c2", expected_revision: 1 })).rejects.toBeInstanceOf(
+      WorkbenchError,
+    );
   });
 });

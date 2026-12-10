@@ -19,7 +19,11 @@
     <!-- The slot keeps the schematic's 76px so the card does not resize, and the
          tooltip is not re-placed, when the chunk lands. -->
     <div class="h-[76px]">
-      <LazyMount load={loadViewGuideArt} name="The view schematic" props={{ view: guide.view, section: guide.section }} />
+      <LazyMount
+        load={loadViewGuideArt}
+        name="The view schematic"
+        props={{ view: guide.view, section: guide.section }}
+      />
     </div>
   </div>
   <div class="px-3 py-2.5">

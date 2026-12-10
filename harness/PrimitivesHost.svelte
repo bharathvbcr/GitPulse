@@ -30,40 +30,111 @@
 
 <div class="flex w-96 flex-col gap-4 p-6">
   <div data-testid="toggles" class="flex flex-col gap-2">
-    <Toggle ariaLabel="Bare switch" checked={on} onchange={(next) => { on = next; changes += 1; }} />
+    <Toggle
+      ariaLabel="Bare switch"
+      checked={on}
+      onchange={(next) => {
+        on = next;
+        changes += 1;
+      }}
+    />
     <Toggle label="Labelled switch" checked={labelled} onchange={(next) => (labelled = next)} />
     <Toggle ariaLabel="Disabled switch" disabled onchange={() => (disabledChanges += 1)} />
   </div>
   <div data-testid="checkboxes" class="flex flex-col gap-2">
-    <Checkbox ariaLabel="Bare box" checked={ticked} onchange={(next) => { ticked = next; tickChanges += 1; }} />
-    <Checkbox label="Labelled box" description="Says what ticking commits to." checked={confirmed} onchange={(next) => (confirmed = next)} />
+    <Checkbox
+      ariaLabel="Bare box"
+      checked={ticked}
+      onchange={(next) => {
+        ticked = next;
+        tickChanges += 1;
+      }}
+    />
+    <Checkbox
+      label="Labelled box"
+      description="Says what ticking commits to."
+      checked={confirmed}
+      onchange={(next) => (confirmed = next)}
+    />
     <Checkbox ariaLabel="Mixed box" indeterminate={mixed} checked={false} onchange={() => (mixed = false)} />
     <Checkbox ariaLabel="Refusing box" checked={refused} onchange={() => {}} />
     <Checkbox ariaLabel="Disabled box" disabled onchange={() => (disabledTicks += 1)} />
   </div>
-  <div data-testid="checkbox-state" data-ticked={ticked} data-tick-changes={tickChanges} data-confirmed={confirmed} data-mixed={mixed} data-disabled-ticks={disabledTicks}></div>
+  <div
+    data-testid="checkbox-state"
+    data-ticked={ticked}
+    data-tick-changes={tickChanges}
+    data-confirmed={confirmed}
+    data-mixed={mixed}
+    data-disabled-ticks={disabledTicks}
+  ></div>
   <!-- One of each sized control, unmarked and at both declared sizes, for the
        height checks. The icon is an inline 14px box, the size every icon
        button in the app draws. -->
   <div data-testid="sizes" class="flex items-start gap-2">
     {#each ["", "sm", "md"] as size (size)}
-      <button type="button" class="gp-btn" data-size={size || undefined} data-control="btn" data-sized={size}>Label</button>
-      <button type="button" class="gp-icon-btn" data-size={size || undefined} data-control="icon-btn" data-sized={size} aria-label="Icon {size}"><svg width="14" height="14" aria-hidden="true"></svg></button>
+      <button type="button" class="gp-btn" data-size={size || undefined} data-control="btn" data-sized={size}>
+        Label
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn"
+        data-size={size || undefined}
+        data-control="icon-btn"
+        data-sized={size}
+        aria-label="Icon {size}"
+      >
+        <svg width="14" height="14" aria-hidden="true"></svg>
+      </button>
     {/each}
     {#each ["", "sm"] as size (size)}
-      <input class="gp-field" data-size={size || undefined} data-control="field" data-sized={size} aria-label="Field {size}" />
-      <select class="gp-select" data-size={size || undefined} data-control="select" data-sized={size} aria-label="Select {size}"><option>One</option></select>
+      <input
+        class="gp-field"
+        data-size={size || undefined}
+        data-control="field"
+        data-sized={size}
+        aria-label="Field {size}"
+      />
+      <select
+        class="gp-select"
+        data-size={size || undefined}
+        data-control="select"
+        data-sized={size}
+        aria-label="Select {size}"
+      >
+        <option>One</option>
+      </select>
     {/each}
   </div>
   <div data-testid="slider">
-    <Slider label="Level" min={0} max={100} step={5} bind:value={level} format={(n) => `${n}%`} oninput={() => (inputs += 1)} />
+    <Slider
+      label="Level"
+      min={0}
+      max={100}
+      step={5}
+      bind:value={level}
+      format={(n) => `${n}%`}
+      oninput={() => (inputs += 1)}
+    />
   </div>
   <div class="flex gap-2">
     <button type="button" id="open-md" class="gp-btn" onclick={() => (md = true)}>Open md</button>
     <button type="button" id="open-sheet" class="gp-btn" onclick={() => (sheet = true)}>Open sheet</button>
     <button type="button" id="open-locked" class="gp-btn" onclick={() => (locked = true)}>Open locked</button>
   </div>
-  <div data-testid="state" data-changes={changes} data-on={on} data-labelled={labelled} data-disabled-changes={disabledChanges} data-level={level} data-inputs={inputs} data-md={md} data-sheet={sheet} data-locked={locked} data-closes={closes}></div>
+  <div
+    data-testid="state"
+    data-changes={changes}
+    data-on={on}
+    data-labelled={labelled}
+    data-disabled-changes={disabledChanges}
+    data-level={level}
+    data-inputs={inputs}
+    data-md={md}
+    data-sheet={sheet}
+    data-locked={locked}
+    data-closes={closes}
+  ></div>
 </div>
 
 <Dialog bind:open={md} title="Delete branch?" onclose={() => (closes += 1)}>

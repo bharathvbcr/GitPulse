@@ -18,9 +18,13 @@ import type { StorageLike } from "../../repos/persist";
 function memory(seed: Record<string, string> = {}): StorageLike & { keys(): string[] } {
   const map = new Map<string, string>(Object.entries(seed));
   return {
-    getItem: key => map.get(key) ?? null,
-    setItem: (key, value) => { map.set(key, value); },
-    removeItem: key => { map.delete(key); },
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
     keys: () => [...map.keys()],
   };
 }
@@ -41,16 +45,36 @@ describe("host-wide hygiene defaults", () => {
     const store = memory({
       "gitpulse:hygiene:defaults:v2": legacy({ retentionDays: 0, reviewSharedCaches: true, lastSharedReview: -1 }),
     });
-    expect(readDefaults(store)).toEqual({ retentionDays: DEFAULT_RETENTION_DAYS, reviewSharedCaches: true, lastSharedReview: 0 });
+    expect(readDefaults(store)).toEqual({
+      retentionDays: DEFAULT_RETENTION_DAYS,
+      reviewSharedCaches: true,
+      lastSharedReview: 0,
+    });
   });
 
   it("rejects corrupted and hostile persisted values", () => {
-    for (const raw of ["{", "null", "7", "[]", legacy({ retentionDays: 5000, reviewSharedCaches: "true", lastSharedReview: "yesterday" })]) {
+    for (const raw of [
+      "{",
+      "null",
+      "7",
+      "[]",
+      legacy({ retentionDays: 5000, reviewSharedCaches: "true", lastSharedReview: "yesterday" }),
+    ]) {
       expect(readDefaults({ ...memory(), getItem: () => raw })).toEqual(DEFAULT_HYGIENE_DEFAULTS);
     }
     expect(readDefaults(null)).toEqual(DEFAULT_HYGIENE_DEFAULTS);
     expect(saveDefaults(null, DEFAULT_HYGIENE_DEFAULTS)).toBe(false);
-    expect(saveDefaults({ ...memory(), setItem: () => { throw new Error("quota"); } }, DEFAULT_HYGIENE_DEFAULTS)).toBe(false);
+    expect(
+      saveDefaults(
+        {
+          ...memory(),
+          setItem: () => {
+            throw new Error("quota");
+          },
+        },
+        DEFAULT_HYGIENE_DEFAULTS,
+      ),
+    ).toBe(false);
   });
 });
 
@@ -73,15 +97,24 @@ describe("retention across repositories", () => {
     saveOverride(store, "/pinned", { retentionDays: 7 });
     saveDefaults(store, { ...DEFAULT_HYGIENE_DEFAULTS, retentionDays: 90 });
 
-    expect(resolveRetention(readDefaults(store), readOverride(store, "/inherits"))).toEqual({ days: 90, source: "default" });
-    expect(resolveRetention(readDefaults(store), readOverride(store, "/pinned"))).toEqual({ days: 7, source: "repository" });
+    expect(resolveRetention(readDefaults(store), readOverride(store, "/inherits"))).toEqual({
+      days: 90,
+      source: "default",
+    });
+    expect(resolveRetention(readDefaults(store), readOverride(store, "/pinned"))).toEqual({
+      days: 7,
+      source: "repository",
+    });
   });
 
   it("returns to the default when an override is cleared", () => {
     const store = memory();
     saveOverride(store, "/a", { retentionDays: 7 });
     saveOverride(store, "/a", { ...INHERITED_OVERRIDE });
-    expect(resolveRetention(readDefaults(store), readOverride(store, "/a"))).toEqual({ days: DEFAULT_RETENTION_DAYS, source: "default" });
+    expect(resolveRetention(readDefaults(store), readOverride(store, "/a"))).toEqual({
+      days: DEFAULT_RETENTION_DAYS,
+      source: "default",
+    });
   });
 
   it("inherits rather than inventing a number when an override is unreadable", () => {
@@ -136,8 +169,14 @@ describe("adopting the per-repository records this model replaces", () => {
     expect(loadHygieneSettings(store, "/left-alone").override).toEqual(INHERITED_OVERRIDE);
 
     saveDefaults(store, { ...readDefaults(store), retentionDays: 7 });
-    expect(resolveRetention(readDefaults(store), readOverride(store, "/left-alone"))).toEqual({ days: 7, source: "default" });
-    expect(resolveRetention(readDefaults(store), readOverride(store, "/chose"))).toEqual({ days: 90, source: "repository" });
+    expect(resolveRetention(readDefaults(store), readOverride(store, "/left-alone"))).toEqual({
+      days: 7,
+      source: "default",
+    });
+    expect(resolveRetention(readDefaults(store), readOverride(store, "/chose"))).toEqual({
+      days: 90,
+      source: "repository",
+    });
   });
 
   it("promotes a weekly review to the host and carries the newest stamp", () => {
@@ -185,11 +224,22 @@ describe("adopting the per-repository records this model replaces", () => {
   it("survives a corrupt legacy record and a storage that refuses removal", () => {
     for (const raw of ["{", "null", "[]", legacy({ retentionDays: "ninety", weeklyReview: "yes" })]) {
       const store = { ...memory(), getItem: (key: string) => (key.startsWith("gitpulse:hygiene:v1:") ? raw : null) };
-      expect(loadHygieneSettings(store, "/a")).toEqual({ defaults: DEFAULT_HYGIENE_DEFAULTS, override: INHERITED_OVERRIDE });
+      expect(loadHygieneSettings(store, "/a")).toEqual({
+        defaults: DEFAULT_HYGIENE_DEFAULTS,
+        override: INHERITED_OVERRIDE,
+      });
     }
-    const stubborn = { ...memory({ [legacyKey("/a")]: legacy({ retentionDays: 90, weeklyReview: false, lastReview: 0 }) }), removeItem: () => { throw new Error("read only"); } };
+    const stubborn = {
+      ...memory({ [legacyKey("/a")]: legacy({ retentionDays: 90, weeklyReview: false, lastReview: 0 }) }),
+      removeItem: () => {
+        throw new Error("read only");
+      },
+    };
     expect(loadHygieneSettings(stubborn, "/a").override).toEqual({ retentionDays: 90 });
-    expect(loadHygieneSettings(null, "/a")).toEqual({ defaults: DEFAULT_HYGIENE_DEFAULTS, override: INHERITED_OVERRIDE });
+    expect(loadHygieneSettings(null, "/a")).toEqual({
+      defaults: DEFAULT_HYGIENE_DEFAULTS,
+      override: INHERITED_OVERRIDE,
+    });
   });
 
   it("prefers an adopted override to the legacy record it replaced", () => {
@@ -213,6 +263,18 @@ describe("literal ignore rules", () => {
     expect(ignoreRule("a\\b")).toBeNull();
   });
   it("refuses traversal, control characters and Git internals", () => {
-    for (const path of ["", "/target", "../target", "a/./target", "a//target", "a/.git/cache", "a\\b", "target\n.env", "a\u007f", "x".repeat(4097)]) expect(ignoreRule(path)).toBeNull();
+    for (const path of [
+      "",
+      "/target",
+      "../target",
+      "a/./target",
+      "a//target",
+      "a/.git/cache",
+      "a\\b",
+      "target\n.env",
+      "a\u007f",
+      "x".repeat(4097),
+    ])
+      expect(ignoreRule(path)).toBeNull();
   });
 });

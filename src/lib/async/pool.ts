@@ -37,9 +37,7 @@ export async function mapWithConcurrency<T>(
   // A non-finite width must fall back rather than propagate: `Array.from({
   // length: NaN })` is empty, which would spawn zero workers and resolve with
   // a hole-filled array while nothing had actually run.
-  const requested = Number.isFinite(concurrency)
-    ? Math.floor(concurrency)
-    : DEFAULT_FAN_OUT;
+  const requested = Number.isFinite(concurrency) ? Math.floor(concurrency) : DEFAULT_FAN_OUT;
   const width = Math.max(1, Math.min(requested, total));
 
   const results = new Array<T>(total);
@@ -79,7 +77,5 @@ export async function mapItems<I, T>(
   concurrency: number,
   task: (item: I, index: number) => Promise<T>,
 ): Promise<T[]> {
-  return mapWithConcurrency(items.length, concurrency, (index) =>
-    task(items[index], index),
-  );
+  return mapWithConcurrency(items.length, concurrency, (index) => task(items[index], index));
 }

@@ -159,7 +159,9 @@ function capitalizeFirst(word: string): string {
 }
 
 function isShoutingLabel(label: string): boolean {
-  const tokens = (label.match(TOKEN) ?? []).filter((token) => Array.from(token).filter((c) => hasLetter(c)).length >= 2);
+  const tokens = (label.match(TOKEN) ?? []).filter(
+    (token) => Array.from(token).filter((c) => hasLetter(c)).length >= 2,
+  );
   if (tokens.length < 2) return false;
   if (!tokens.every((token) => token === token.toUpperCase())) return false;
   return tokens.some((token) => Array.from(token).filter((c) => hasLetter(c)).length >= 5);

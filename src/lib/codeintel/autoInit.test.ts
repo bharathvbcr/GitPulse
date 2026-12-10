@@ -9,7 +9,8 @@ function report(overrides: Partial<InitReport> = {}): InitReport {
     exclude: { status: "added", file: "/a/.git/info/exclude", pattern: "/.devmap/" },
     workspace_registry: "/a/.devmap/workspace.json",
     workspace_reason: null,
-    skipped_untrusted: [], skipped_unavailable: [],
+    skipped_untrusted: [],
+    skipped_unavailable: [],
     devmap_available: true,
     ...overrides,
   };
@@ -104,10 +105,7 @@ describe("autoInit", () => {
     });
     index.setScope(scope("/a", ["/a"]));
     await vi.advanceTimersByTimeAsync(0);
-    expect(warn).toHaveBeenCalledWith(
-      "devcouncil-init",
-      expect.stringContaining("couldn't be hidden from git status"),
-    );
+    expect(warn).toHaveBeenCalledWith("devcouncil-init", expect.stringContaining("couldn't be hidden from git status"));
     expect(warn).toHaveBeenCalledWith(
       "devcouncil-init",
       expect.stringContaining("cross-repository search has no registry"),
@@ -120,7 +118,8 @@ describe("autoInit", () => {
   });
 
   it("retries a deferred ignore check after the backoff instead of remembering it", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const initialize = vi
       .fn<(repo: string, open: string[]) => Promise<InitReport>>()
       .mockResolvedValueOnce(
@@ -153,7 +152,8 @@ describe("autoInit", () => {
   });
 
   it("spreads a deferred retry upward, through the shared jitter", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const shed = report({
       exclude: { status: "refused", reason: deferred },
       workspace_registry: null,
@@ -181,7 +181,8 @@ describe("autoInit", () => {
   });
 
   it("keeps initializing a different repository while one deferral is backing off", async () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     const initialize = vi.fn(async (repo: string) => {
       if (repo === "/a") {
         return report({
@@ -212,7 +213,8 @@ describe("autoInit", () => {
   });
 
   it("stops retrying a deferral that never clears", async () => {
-    const deferred = "git check-ignore deferred under load after 0.000s: background work is shed while the git spawn rate budget is low";
+    const deferred =
+      "git check-ignore deferred under load after 0.000s: background work is shed while the git spawn rate budget is low";
     const initialize = vi.fn(async () =>
       report({
         exclude: { status: "refused", reason: deferred },
@@ -286,8 +288,7 @@ describe("autoInit", () => {
       warn,
       initialize: async (repo) => report({ repo, skipped_unavailable: skipped }),
     });
-    const omitted = () =>
-      warn.mock.calls.filter(([, message]) => String(message).includes("couldn't register"));
+    const omitted = () => warn.mock.calls.filter(([, message]) => String(message).includes("couldn't register"));
 
     for (const active of ["/a", "/b", "/c"]) {
       index.setScope(scope(active, ["/a", "/b", "/c", "/gone"]));
@@ -432,9 +433,7 @@ describe("autoInit", () => {
     const initialize = vi
       .fn<(repo: string, open: string[]) => Promise<InitReport>>()
       .mockResolvedValueOnce(report({ devmap_available: false, workspace_registry: null }))
-      .mockResolvedValue(
-        report({ workspace_registry: null, workspace_reason: "registry lock is held" }),
-      );
+      .mockResolvedValue(report({ workspace_registry: null, workspace_reason: "registry lock is held" }));
     const index = createAutoInit({ debounceMs: 0, initialize, warn: vi.fn() });
     index.setScope(scope("/a", ["/a"]));
     await vi.advanceTimersByTimeAsync(0);
@@ -493,7 +492,8 @@ describe("blockedOnMissingTool", () => {
 
 describe("stoppedShortUnderLoad", () => {
   it("is only a probe the spawn gate did not run", () => {
-    const deferred = "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
+    const deferred =
+      "git check-ignore deferred under load after 2.008s: the git spawn rate limit admitted nothing sooner";
     expect(
       stoppedShortUnderLoad(
         report({

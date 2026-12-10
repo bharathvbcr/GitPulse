@@ -20,13 +20,23 @@ describe("runSessionIds", () => {
 
 describe("runWindowOf", () => {
   it("carries the run's own clock and whether it is going", () => {
-    expect(runWindowOf({ state: "running", claimed_at: 10, started_at: 12, finished_at: null, outcome_uncertain: false })).toEqual({
+    expect(
+      runWindowOf({ state: "running", claimed_at: 10, started_at: 12, finished_at: null, outcome_uncertain: false }),
+    ).toEqual({
       claimedAt: 10,
       startedAt: 12,
       finishedAt: null,
       live: true,
     });
-    expect(runWindowOf({ state: "exited", claimed_at: undefined, started_at: undefined, finished_at: 99, outcome_uncertain: false })).toEqual({
+    expect(
+      runWindowOf({
+        state: "exited",
+        claimed_at: undefined,
+        started_at: undefined,
+        finished_at: 99,
+        outcome_uncertain: false,
+      }),
+    ).toEqual({
       claimedAt: null,
       startedAt: null,
       finishedAt: 99,
@@ -50,7 +60,10 @@ describe("runWindowOf", () => {
     const last = segmentsFrom(transitions, uncertain, 1_000_000).at(-1);
     expect(last).toMatchObject({ state: "unknown", bound: "unknown", endMs: null, durationMs: null });
     const certain = runWindowOf({ state: "exited", started_at: 12, finished_at: 400, outcome_uncertain: false });
-    expect(segmentsFrom(transitions, certain, 1_000_000).at(-1)).toMatchObject({ bound: "finished", durationMs: 380_000 });
+    expect(segmentsFrom(transitions, certain, 1_000_000).at(-1)).toMatchObject({
+      bound: "finished",
+      durationMs: 380_000,
+    });
   });
 
   it("treats every ended or unresolved state as not live", () => {

@@ -63,9 +63,7 @@ const FORMATTER_SEAM = [
 ] as const;
 
 function routesThroughFormatter(source: string): boolean {
-  return FORMATTER_SEAM.some(
-    ({ marker, importNeedle }) => source.includes(marker) && source.includes(importNeedle),
-  );
+  return FORMATTER_SEAM.some(({ marker, importNeedle }) => source.includes(marker) && source.includes(importNeedle));
 }
 
 describe("formatError sweep", () => {

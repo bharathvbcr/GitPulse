@@ -16,7 +16,13 @@ import { Terminal } from "@xterm/xterm";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
-import { createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, gpuPolicy, type GpuPolicy } from "../src/lib/terminal/gpuRenderer";
+import {
+  createGpuRenderer,
+  createGpuSlots,
+  GPU_HIDE_GRACE_MS,
+  gpuPolicy,
+  type GpuPolicy,
+} from "../src/lib/terminal/gpuRenderer";
 
 export type Arm = "held" | "fresh";
 
@@ -64,16 +70,20 @@ const COLS = 120;
 const ROWS = 40;
 
 const frame = () => new Promise<number>((resolve) => requestAnimationFrame(resolve));
-const frames = async (count: number) => { for (let i = 0; i < count; i += 1) await frame(); };
+const frames = async (count: number) => {
+  for (let i = 0; i < count; i += 1) await frame();
+};
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Deterministic: two runs are byte-identical. */
 function rng(seed: number): () => number {
   let state = (seed * 2654435761) >>> 0 || 1;
   return () => {
-    state ^= state << 13; state >>>= 0;
+    state ^= state << 13;
+    state >>>= 0;
     state ^= state >>> 17;
-    state ^= state << 5; state >>>= 0;
+    state ^= state << 5;
+    state >>>= 0;
     return state / 0x100000000;
   };
 }
@@ -85,7 +95,10 @@ function rng(seed: number): () => number {
  */
 export function workload(seed = 7): string {
   const next = rng(seed);
-  const words = "the terminal keeps its context through a hide so switching back reuses the glyph atlas and draws at once while a fresh one compiles shaders and rasterizes every glyph again".split(" ");
+  const words =
+    "the terminal keeps its context through a hide so switching back reuses the glyph atlas and draws at once while a fresh one compiles shaders and rasterizes every glyph again".split(
+      " ",
+    );
   const line = (width: number) => {
     let text = "";
     while (text.length < width - 10) text += `${words[Math.floor(next() * words.length)]} `;
@@ -93,7 +106,9 @@ export function workload(seed = 7): string {
   };
   const out: string[] = ["\x1b[2J\x1b[H"];
   out.push(`\x1b[38;2;215;119;87m╭${"─".repeat(COLS - 2)}╮\x1b[0m\r\n`);
-  out.push(`\x1b[38;2;215;119;87m│\x1b[0m \x1b[1m✻ Welcome\x1b[22m ${" ".repeat(COLS - 14)}\x1b[38;2;215;119;87m│\x1b[0m\r\n`);
+  out.push(
+    `\x1b[38;2;215;119;87m│\x1b[0m \x1b[1m✻ Welcome\x1b[22m ${" ".repeat(COLS - 14)}\x1b[38;2;215;119;87m│\x1b[0m\r\n`,
+  );
   out.push(`\x1b[38;2;215;119;87m╰${"─".repeat(COLS - 2)}╯\x1b[0m\r\n`);
   for (let row = 0; row < ROWS - 12; row += 1) {
     const style = row % 6;
@@ -195,7 +210,10 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
     };
     const show = async (readback: boolean) => {
       const before = canvas;
-      probe.armed = true; probe.at = 0; probe.readback = readback; probe.painted = false;
+      probe.armed = true;
+      probe.at = 0;
+      probe.readback = readback;
+      probe.painted = false;
       const start = performance.now();
       host.style.display = "";
       gpu.sync(true);
@@ -218,7 +236,8 @@ export async function run(host: HTMLElement, trialsPerArm: number): Promise<Row[
     }
 
     const order: Arm[] = [];
-    for (let pair = 0; pair < trialsPerArm; pair += 1) order.push(...(pair % 2 === 0 ? ["held", "fresh"] as const : ["fresh", "held"] as const));
+    for (let pair = 0; pair < trialsPerArm; pair += 1)
+      order.push(...(pair % 2 === 0 ? (["held", "fresh"] as const) : (["fresh", "held"] as const)));
     for (const [index, arm] of order.entries()) {
       const hiddenState = await hide(arm);
       const { syncMs, firstDrawMs, frameMs, sameCanvas } = await show(false);

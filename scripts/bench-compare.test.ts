@@ -30,11 +30,7 @@ afterAll(async () => {
 type Row = { n: number; time_gated?: boolean; min_ns: number; counters: Record<string, number> };
 
 /** A schema-1 report as `benches/common/mod.rs` writes it. */
-function report(
-  bench: string,
-  rows: Record<string, Partial<Row>>,
-  overrides: Record<string, unknown> = {},
-) {
+function report(bench: string, rows: Record<string, Partial<Row>>, overrides: Record<string, unknown> = {}) {
   const filled: Record<string, Row> = {};
   for (const [name, row] of Object.entries(rows)) {
     filled[name] = { n: 7, time_gated: true, min_ns: 1_000_000, counters: { rows: 100 }, ...row };
@@ -56,8 +52,7 @@ function report(
 
 const baselineOf = (...reports: ReturnType<typeof report>[]) =>
   buildBaseline(Object.fromEntries(reports.map((r) => [r.bench, r])));
-const runOf = (...reports: ReturnType<typeof report>[]) =>
-  Object.fromEntries(reports.map((r) => [r.bench, r]));
+const runOf = (...reports: ReturnType<typeof report>[]) => Object.fromEntries(reports.map((r) => [r.bench, r]));
 
 describe("compare: the regression gate", () => {
   const base = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } });
@@ -90,12 +85,12 @@ describe("compare: the regression gate", () => {
   });
 
   it("does not fail a tiny row on an absolute change under the floor", () => {
-    const tiny = report("graph_diff", { "validate": { min_ns: 2_000 } });
+    const tiny = report("graph_diff", { validate: { min_ns: 2_000 } });
     const jitter = report("graph_diff", {
-      "validate": { min_ns: 2_000 + (DEFAULT_FLOOR_US * 1000) / 2 }, // 26x, but 25 us
+      validate: { min_ns: 2_000 + (DEFAULT_FLOOR_US * 1000) / 2 }, // 26x, but 25 us
     });
     expect(compare(baselineOf(tiny), runOf(jitter)).code).toBe(0);
-    const real = report("graph_diff", { "validate": { min_ns: 2_000 + DEFAULT_FLOOR_US * 1000 + 1 } });
+    const real = report("graph_diff", { validate: { min_ns: 2_000 + DEFAULT_FLOOR_US * 1000 + 1 } });
     expect(compare(baselineOf(tiny), runOf(real)).code).toBe(1);
   });
 
@@ -124,9 +119,13 @@ describe("compare: the regression gate", () => {
   it("fails when a baselined row or bench disappears", () => {
     const two = report("graph_diff", { a: {}, b: {} });
     const one = report("graph_diff", { a: {} });
-    expect(compare(baselineOf(two), runOf(one)).failures.join("\n")).toMatch(/graph_diff \/ b: baselined row is missing/);
+    expect(compare(baselineOf(two), runOf(one)).failures.join("\n")).toMatch(
+      /graph_diff \/ b: baselined row is missing/,
+    );
     const other = report("watcher", { a: {} });
-    expect(compare(baselineOf(two), runOf(other)).failures.join("\n")).toMatch(/graph_diff: baselined but produced no report/);
+    expect(compare(baselineOf(two), runOf(other)).failures.join("\n")).toMatch(
+      /graph_diff: baselined but produced no report/,
+    );
   });
 
   it("notes, rather than fails, a row with no baseline, unless strict", () => {
@@ -145,9 +144,13 @@ describe("compare: the regression gate", () => {
   });
 
   it("says when the host was loaded, so a slow wall clock is read for what it is", () => {
-    const loaded = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, {
-      host: { start: { load: { status: "value", value: [40, 30, 20] } } },
-    });
+    const loaded = report(
+      "graph_diff",
+      { "solve 10k": { min_ns: 10_000_000 } },
+      {
+        host: { start: { load: { status: "value", value: [40, 30, 20] } } },
+      },
+    );
     const verdict = compare(baselineOf(base), runOf(loaded));
     expect(verdict.notes.join("\n")).toMatch(/host load 40\.0 on 8 cpus/);
   });
@@ -232,9 +235,7 @@ describe("the CLI", () => {
 });
 
 describe("committed baselines", () => {
-  const files = existsSync(baselinesDir)
-    ? readdirSync(baselinesDir).filter((name) => name.endsWith(".json"))
-    : [];
+  const files = existsSync(baselinesDir) ? readdirSync(baselinesDir).filter((name) => name.endsWith(".json")) : [];
 
   it("exist for at least one runner class", () => {
     expect(files.length).toBeGreaterThan(0);

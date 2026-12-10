@@ -36,11 +36,7 @@ export function clampTerminalDockHeight(px: number): number {
  * replaced the app; the view keeps at least `minViewHeight` so the dock can
  * never become the whole screen by accident.
  */
-export function fitTerminalDockHeight(
-  requested: number,
-  containerHeight: number,
-  minViewHeight = 160,
-): number {
+export function fitTerminalDockHeight(requested: number, containerHeight: number, minViewHeight = 160): number {
   return fitPaneHeight(requested, containerHeight, minViewHeight, TERMINAL_DOCK_BOUNDS);
 }
 

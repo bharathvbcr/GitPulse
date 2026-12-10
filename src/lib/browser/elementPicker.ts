@@ -59,10 +59,7 @@ function toPct(px: number, total: number): number {
 
 function isFiniteRect(rect: BrowserElementRect): boolean {
   return (
-    Number.isFinite(rect.x) &&
-    Number.isFinite(rect.y) &&
-    Number.isFinite(rect.width) &&
-    Number.isFinite(rect.height)
+    Number.isFinite(rect.x) && Number.isFinite(rect.y) && Number.isFinite(rect.width) && Number.isFinite(rect.height)
   );
 }
 
@@ -745,6 +742,9 @@ export function formatRichElementPrompt(
 
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
   const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const singleLine = raw
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .replace(/ {2,}/g, " ")
+    .trim();
   return singleLine ? `${singleLine} ` : "";
 }

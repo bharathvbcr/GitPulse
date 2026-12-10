@@ -73,10 +73,7 @@ export function indexPlansByHost(
  * Same reason as above, one host at a time: a plan filed under the wrong key
  * is both a wrong render and a duplicate key waiting to happen.
  */
-export function acceptPreview(
-  host: IntegrationHost,
-  fresh: IntegrationPlan,
-): IntegrationPlan | { mismatch: string } {
+export function acceptPreview(host: IntegrationHost, fresh: IntegrationPlan): IntegrationPlan | { mismatch: string } {
   if (fresh.host !== host) {
     return {
       mismatch: `asked about ${hostLabel(host)} but the answer was about ${hostLabel(fresh.host)}`,
@@ -107,9 +104,7 @@ export function planSummary(plan: IntegrationPlan): string {
   if (!plan.available) return plan.reason ?? "couldn't be checked";
   if (totalChanges(plan) === 0) return "Already registered and current.";
   const head = `${files(plan.repo_changes)} in this repository`;
-  return plan.outside_changes > 0
-    ? `${head}, ${plan.outside_changes} in your home directory`
-    : head;
+  return plan.outside_changes > 0 ? `${head}, ${plan.outside_changes} in your home directory` : head;
 }
 
 /**
@@ -125,11 +120,7 @@ export function applyConfirmText(plan: IntegrationPlan): string {
     plan.outside_changes > 0
       ? `${files(plan.repo_changes)} in this repository and ${plan.outside_changes} outside it, in your home directory`
       : `${files(plan.repo_changes)} in this repository`;
-  const lines = [
-    `Write DevMap's ${hostLabel(plan.host)} integration?`,
-    "",
-    `This changes ${scope}.`,
-  ];
+  const lines = [`Write DevMap's ${hostLabel(plan.host)} integration?`, "", `This changes ${scope}.`];
   if (plan.repo_changes > 0) {
     lines.push("Repository files will appear in git status.");
   }

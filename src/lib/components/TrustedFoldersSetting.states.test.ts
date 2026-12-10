@@ -4,7 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 
-vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => { throw new Error("not under test"); }) }));
+vi.mock("../ipc/invoke", () => ({
+  invoke: vi.fn(async () => {
+    throw new Error("not under test");
+  }),
+}));
 
 import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
 import {
@@ -31,7 +35,7 @@ describe("trusted folders before the list has been read", () => {
     expect(source).toMatch(/loadState === "loading"/);
     expect(source).toMatch(/\{:else if loadState === "failed"\}[\s\S]*?trusted-folders-load-error/);
     // The empty line sits inside the loaded branch, and not when the list is incomplete.
-    const loaded = source.slice(source.indexOf('{:else}\n    {#if listError}'));
+    const loaded = source.slice(source.indexOf("{:else}\n    {#if listError}"));
     expect(loaded).toContain("trusted-folders-empty");
     expect(loaded).toMatch(/\{#if !notice\}[\s\S]*?trusted-folders-empty/);
   });
@@ -51,7 +55,7 @@ describe("trusted folders before the list has been read", () => {
 
 describe("declining the native approval", () => {
   it("is a status line, not an alert, and leaves the list as it was", () => {
-    expect(source).toContain("const granted = await invoke<boolean>(\"cmd_grant_trusted_folder\"");
+    expect(source).toContain('const granted = await invoke<boolean>("cmd_grant_trusted_folder"');
     expect(source).toMatch(/message = granted \? `Trusted \$\{preview\.path\}\.` : FOLDER_NOT_CONFIRMED;/);
     // `failed` is what makes the line a role="alert"; the decline never sets it.
     const add = source.slice(source.indexOf("async function add()"), source.indexOf("async function remove"));
@@ -75,7 +79,7 @@ describe("a trusted-folder row", () => {
     expect(FOLDER_NOT_LIVE_NOTE).toMatch(/Missing or replaced: trusts nothing\./);
     expect(FOLDER_NOT_LIVE_NOTE).toMatch(/Remove it, and add the folder again/);
     expect(source).toContain("folder.live ? folderSource(folder.granted_by) : FOLDER_NOT_LIVE_NOTE");
-    expect(source).not.toContain("replaced: trusts nothing\"");
+    expect(source).not.toContain('replaced: trusts nothing"');
   });
 
   it("names its remove button with the words on it, so voice control and the accessible name agree", () => {
@@ -93,9 +97,15 @@ describe("a trusted-folder row", () => {
 describe("a list that is not the whole store", () => {
   it("says so, and says nothing for a complete one", () => {
     expect(folderListNotice({ truncated: false, unreadable: 0 })).toBeNull();
-    expect(folderListNotice({ truncated: false, unreadable: 1 })).toBe("1 trusted-folder record is unreadable and trusts nothing.");
-    expect(folderListNotice({ truncated: false, unreadable: 3 })).toBe("3 trusted-folder records are unreadable and trust nothing.");
-    expect(folderListNotice({ truncated: true, unreadable: 0 })).toBe("List incomplete: more trust records exist than were read.");
+    expect(folderListNotice({ truncated: false, unreadable: 1 })).toBe(
+      "1 trusted-folder record is unreadable and trusts nothing.",
+    );
+    expect(folderListNotice({ truncated: false, unreadable: 3 })).toBe(
+      "3 trusted-folder records are unreadable and trust nothing.",
+    );
+    expect(folderListNotice({ truncated: true, unreadable: 0 })).toBe(
+      "List incomplete: more trust records exist than were read.",
+    );
     expect(folderListNotice({ truncated: true, unreadable: 2 })).toContain("List incomplete");
     expect(source).toContain('data-testid="trusted-folders-incomplete"');
   });

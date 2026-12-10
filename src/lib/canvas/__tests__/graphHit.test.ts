@@ -46,9 +46,7 @@ function closingHistory(target: number): VisualCommitRow[] {
       active_lanes: [0, 1],
       active_lane_colors: [0, 1],
       parent_ids: ["c2"],
-      connections: [
-        { from_lane: 0, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 0 },
-      ],
+      connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 0 }],
     }),
   );
   rows.push(
@@ -75,9 +73,7 @@ function closingHistory(target: number): VisualCommitRow[] {
       baseRow(i, {
         lane: 0,
         parent_ids: [`c${i + 1}`],
-        connections: [
-          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
       }),
     );
   }
@@ -97,23 +93,14 @@ describe("in-flight closing connectors are hoverable", () => {
     const laneX = renderer.getLaneX(1);
     for (const probe of [2, 4, 6, 7]) {
       const hit = renderer.getCommitAtPoint(laneX, probeY(renderer, probe), rows, 0, rows.length);
-      expect(
-        hit?.id,
-        `row ${probe}: the drawn descent must attribute to its owning commit`,
-      ).toBe("closer");
+      expect(hit?.id, `row ${probe}: the drawn descent must attribute to its owning commit`).toBe("closer");
     }
   });
 
   it("exposes the merge point through the typed hit", () => {
     const renderer = new GraphRenderer();
     const rows = closingHistory(8);
-    const hit = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 4),
-      rows,
-      0,
-      rows.length,
-    );
+    const hit = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 4), rows, 0, rows.length);
     expect(hit?.kind).toBe("connector");
     expect(hit?.row.id).toBe("closer");
     expect(hit?.connectorTarget?.id).toBe("c8");
@@ -123,34 +110,16 @@ describe("in-flight closing connectors are hoverable", () => {
     const renderer = new GraphRenderer();
     const rows = closingHistory(8);
     // The child row itself is a node hit, not a connector hit.
-    const child = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 1),
-      rows,
-      0,
-      rows.length,
-    );
+    const child = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 1), rows, 0, rows.length);
     expect(child?.kind).toBe("node");
     expect(child?.row.id).toBe("closer");
     // The merge-point row hits main's node on lane 0.
-    const target = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(0),
-      probeY(renderer, 8),
-      rows,
-      0,
-      rows.length,
-    );
+    const target = renderer.getGraphHitAtPoint(renderer.getLaneX(0), probeY(renderer, 8), rows, 0, rows.length);
     expect(target?.kind).toBe("node");
     expect(target?.row.id).toBe("c8");
     // A live pass-through (lane 0 at the closer's row) resolves through
     // occupancy, not the connector index.
-    const lane = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(0),
-      probeY(renderer, 1),
-      rows,
-      0,
-      rows.length,
-    );
+    const lane = renderer.getGraphHitAtPoint(renderer.getLaneX(0), probeY(renderer, 1), rows, 0, rows.length);
     expect(lane?.kind).toBe("lane");
     expect(lane?.connectorTarget).toBeNull();
   });
@@ -158,13 +127,7 @@ describe("in-flight closing connectors are hoverable", () => {
   it("covers spans longer than the strip-cache lookback", () => {
     const renderer = new GraphRenderer();
     const rows = closingHistory(200);
-    const hit = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 130),
-      rows,
-      0,
-      rows.length,
-    );
+    const hit = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 130), rows, 0, rows.length);
     expect(hit?.kind).toBe("connector");
     expect(hit?.row.id).toBe("closer");
   });
@@ -194,22 +157,10 @@ describe("in-flight closing connectors are hoverable", () => {
       baseRow(2, { lane: 0, active_lanes: [0, 2], active_lane_colors: [0, 2] }),
       baseRow(3, { id: "p", lane: 2, active_lanes: [0, 2], active_lane_colors: [0, 2], is_root: true }),
     ];
-    const stub = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 2),
-      rows,
-      0,
-      rows.length,
-    );
+    const stub = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 2), rows, 0, rows.length);
     expect(stub, "a dangling edge must not fabricate a connector hit").toBeNull();
     // The merge peel's column IS occupied (reservation) — it hits as a lane.
-    const peel = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(2),
-      probeY(renderer, 2),
-      rows,
-      0,
-      rows.length,
-    );
+    const peel = renderer.getGraphHitAtPoint(renderer.getLaneX(2), probeY(renderer, 2), rows, 0, rows.length);
     expect(peel?.kind).toBe("lane");
     expect(peel?.row.id).toBe("p");
   });
@@ -226,13 +177,7 @@ describe("in-flight closing connectors are hoverable", () => {
       active_lane_colors: [1],
       is_root: true,
     });
-    const hit = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 4),
-      rows,
-      0,
-      rows.length,
-    );
+    const hit = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 4), rows, 0, rows.length);
     expect(hit?.kind).toBe("node");
     expect(hit?.row.id).toBe("squatter");
   });
@@ -248,19 +193,11 @@ describe("in-flight closing connectors are hoverable", () => {
     );
     for (const x of [-50, 0, 35, 1e9, Number.NaN]) {
       for (const row of [0, 3, 7]) {
-        expect(() =>
-          renderer.getGraphHitAtPoint(x, probeY(renderer, row), rows, 0, rows.length),
-        ).not.toThrow();
+        expect(() => renderer.getGraphHitAtPoint(x, probeY(renderer, row), rows, 0, rows.length)).not.toThrow();
       }
     }
     // The legitimate connector still resolves through the noise.
-    const hit = renderer.getGraphHitAtPoint(
-      renderer.getLaneX(1),
-      probeY(renderer, 4),
-      rows,
-      0,
-      rows.length,
-    );
+    const hit = renderer.getGraphHitAtPoint(renderer.getLaneX(1), probeY(renderer, 4), rows, 0, rows.length);
     expect(hit?.kind).toBe("connector");
     expect(hit?.row.id).toBe("closer");
   });
@@ -269,15 +206,7 @@ describe("in-flight closing connectors are hoverable", () => {
     const renderer = new GraphRenderer();
     const rows = closingHistory(8);
     const avatarX = 300;
-    const hit = renderer.getGraphHitAtPoint(
-      avatarX,
-      probeY(renderer, 3),
-      rows,
-      0,
-      rows.length,
-      0,
-      avatarX,
-    );
+    const hit = renderer.getGraphHitAtPoint(avatarX, probeY(renderer, 3), rows, 0, rows.length, 0, avatarX);
     expect(hit?.kind).toBe("avatar");
     expect(hit?.row.id).toBe("c3");
   });

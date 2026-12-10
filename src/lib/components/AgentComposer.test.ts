@@ -47,6 +47,6 @@ describe("AgentComposer", () => {
 
   it("clears only text that reached the session, and keeps an edit made while sending", () => {
     expect(source).toContain("if (outcome.ok || outcome.inserted)");
-    expect(source).toContain("if (text === sent) text = \"\";");
+    expect(source).toContain('if (text === sent) text = "";');
   });
 });

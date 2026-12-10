@@ -28,11 +28,7 @@ import {
 } from "../workbench/client";
 import { parseSubtaskLines } from "../workbench/intake";
 import { getBoardLineage } from "../workbench/lineage";
-import {
-  checkoutCandidates,
-  normalizeCheckout,
-  preferredCheckout,
-} from "../workbench/taskHandoff";
+import { checkoutCandidates, normalizeCheckout, preferredCheckout } from "../workbench/taskHandoff";
 import { isTaskId } from "../workbench/taskOpen";
 import { startPreparedAttempt } from "../workbench/taskTerminal";
 import type {
@@ -78,10 +74,7 @@ export interface CollaborationDeps {
   newID?: typeof newID;
 }
 
-export function toggleThreadSelection(
-  selected: ReadonlySet<string>,
-  threadKey: string
-): Set<string> {
+export function toggleThreadSelection(selected: ReadonlySet<string>, threadKey: string): Set<string> {
   const next = new Set(selected);
   if (!next.delete(threadKey)) {
     next.add(threadKey);
@@ -89,9 +82,7 @@ export function toggleThreadSelection(
   return next;
 }
 
-export function selectVisibleThreads(
-  visibleThreads: readonly AgentInboxThread[]
-): Set<string> {
+export function selectVisibleThreads(visibleThreads: readonly AgentInboxThread[]): Set<string> {
   return new Set(visibleThreads.map((t) => t.thread_key));
 }
 
@@ -101,7 +92,7 @@ export function selectVisibleThreads(
  */
 export function visibleSelectionState(
   visibleThreads: readonly AgentInboxThread[],
-  selected: ReadonlySet<string>
+  selected: ReadonlySet<string>,
 ): "none" | "some" | "all" {
   let hits = 0;
   for (const t of visibleThreads) {
@@ -147,7 +138,7 @@ export async function batchWithdrawOpenThreads(
     selectedKeys: ReadonlySet<string>;
     reason?: string;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<BatchWithdrawResult> {
   const invokeFn = deps.invoke ?? invoke;
   const reason = params.reason?.trim() || "Batch withdrawn by developer";
@@ -217,7 +208,7 @@ export async function batchResolveThreadsWithNote(
     selectedKeys: ReadonlySet<string>;
     note: string;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<BatchResolveResult> {
   const trimmed = params.note.trim();
   if (!trimmed) {
@@ -291,10 +282,7 @@ export function extractTaskIdFromThreadKey(threadKey: string): string | null {
   return isTaskId(candidate) ? candidate : null;
 }
 
-export function buildInboxHandoffPrompt(
-  thread: AgentInboxThread,
-  ask: StructuredAsk | null
-): string {
+export function buildInboxHandoffPrompt(thread: AgentInboxThread, ask: StructuredAsk | null): string {
   const lines: string[] = [
     `Waylode Inbox Handoff (${thread.thread_key})`,
     `Title: ${thread.title}`,
@@ -318,11 +306,12 @@ export function buildInboxHandoffPrompt(
   } else if (!ask && thread.latest_msg?.body) {
     lines.push(`Latest message: ${thread.latest_msg.body}`);
   }
-  lines.push(
-    `Coordinate progress and post updates on GitPulse inbox thread "${thread.thread_key}".`
-  );
+  lines.push(`Coordinate progress and post updates on GitPulse inbox thread "${thread.thread_key}".`);
 
-  const joined = lines.join("\n").replace(/\u0000/g, "").trim();
+  const joined = lines
+    .join("\n")
+    .replace(/\u0000/g, "")
+    .trim();
   const encoder = new TextEncoder();
   if (encoder.encode(joined).length <= MAX_HANDOFF_PROMPT_BYTES) {
     return joined;
@@ -344,7 +333,7 @@ export async function kickOffAgentForTask(
     openTabs?: readonly OpenTabRef[];
     worktree?: boolean;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<{ run: TaskRun; checkoutPath: string; task: Task }> {
   const readTask = deps.getTask ?? getTask;
   const readRepo = deps.getRepository ?? getRepository;
@@ -369,20 +358,10 @@ export async function kickOffAgentForTask(
   }
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const knownRepos = [
-    repository,
-    ...(params.repositories ?? []).filter((r) => r.id !== repository.id),
-  ];
-  const candidates = checkoutCandidates(
-    repository.id,
-    knownRepos,
-    params.openTabs ?? [],
-    pathOpts
-  );
+  const knownRepos = [repository, ...(params.repositories ?? []).filter((r) => r.id !== repository.id)];
+  const candidates = checkoutCandidates(repository.id, knownRepos, params.openTabs ?? [], pathOpts);
   const checkoutPath =
-    preferredCheckout(candidates) ||
-    normalizeCheckout(params.repoPath) ||
-    normalizeCheckout(repository.identity_key);
+    preferredCheckout(candidates) || normalizeCheckout(params.repoPath) || normalizeCheckout(repository.identity_key);
 
   if (!checkoutPath) {
     throw new Error("Open the task's repository checkout before kicking off an agent.");
@@ -404,10 +383,7 @@ export async function kickOffAgentForTask(
     worktree: params.worktree ?? true,
   });
 
-  const started = await start(
-    run,
-    kind === "managed" ? { maxContinuations: MAX_MANAGED_CONTINUATIONS } : {}
-  );
+  const started = await start(run, kind === "managed" ? { maxContinuations: MAX_MANAGED_CONTINUATIONS } : {});
   if (!started.ok) {
     throw new Error(started.error);
   }
@@ -425,7 +401,7 @@ export async function kickOffAgentFromInboxThread(
     repositories?: readonly Repository[];
     openTabs?: readonly OpenTabRef[];
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<{
   launchedVia: "task_run" | "terminal_tab";
   run?: TaskRun;
@@ -455,7 +431,7 @@ export async function kickOffAgentFromInboxThread(
           openTabs: params.openTabs,
           worktree: true,
         },
-        deps
+        deps,
       );
       launchedRun = res.run;
       effectiveRepoPath = effectiveRepoPath || res.checkoutPath;
@@ -491,7 +467,7 @@ export async function kickOffAgentFromInboxThread(
           openTabs: params.openTabs,
           worktree: true,
         },
-        deps
+        deps,
       );
       launchedRun = res.run;
       launchedVia = "task_run";
@@ -503,8 +479,7 @@ export async function kickOffAgentFromInboxThread(
 
   let handoffMessage: AgentBusMessage | null = null;
   if (effectiveRepoPath) {
-    const modeDesc =
-      params.mode === "managed" ? "warm managed session" : "interactive terminal session";
+    const modeDesc = params.mode === "managed" ? "warm managed session" : "interactive terminal session";
     const runRef = launchedRun ? ` (run ${launchedRun.id})` : "";
     const receipt = await invokeFn<InboxMessageReceipt>("cmd_worktree_send_message", {
       repoPath: effectiveRepoPath,
@@ -526,7 +501,7 @@ export async function createChildSubtasksForParent(
     subtaskTitles: readonly string[];
     repoPath?: string;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<Task[]> {
   const cleaned = parseSubtaskLines(params.subtaskTitles.join("\n"));
   if (cleaned.length === 0) {
@@ -588,7 +563,7 @@ export async function createChildSubtasksForParent(
 export async function loadChildSubtasks(
   parentTaskId: string,
   primaryRepositoryId?: string,
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<TaskCard[]> {
   const listFn = deps.listTasks ?? listTasks;
   const lineageFn = deps.getBoardLineage ?? getBoardLineage;
@@ -621,7 +596,7 @@ export function matchesTaskThread(thread: AgentInboxThread, taskId: string): boo
 export async function loadLinkedTaskThreads(
   repoPath: string,
   taskId: string,
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<AgentInboxThread[]> {
   if (!repoPath.trim() || !taskId.trim()) return [];
   const invokeFn = deps.invoke ?? invoke;
@@ -636,7 +611,7 @@ export async function replyToTaskThread(
     toAgent?: string | null;
     body: string;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<AgentBusMessage | null> {
   const trimmed = params.body.trim();
   if (!trimmed) throw new Error("Reply text is required.");
@@ -660,7 +635,7 @@ export async function postTaskAgentAsk(
     toAgent: string;
     question: string;
   },
-  deps: CollaborationDeps = {}
+  deps: CollaborationDeps = {},
 ): Promise<AgentBusMessage | null> {
   const trimmed = params.question.trim();
   if (!trimmed) throw new Error("Ask or handoff prompt is required.");
@@ -711,10 +686,7 @@ export function isMobileOriginated(fromAgent: string | null | undefined): boolea
   return normalized === "graft-mobile" || normalized === "graft-bridge";
 }
 
-function parseKickoffBracketDirective(
-  rawText: string,
-  fallbackTitle?: string
-): MobileKickoffDirective | null {
+function parseKickoffBracketDirective(rawText: string, fallbackTitle?: string): MobileKickoffDirective | null {
   const trimmed = rawText.trim();
   if (!trimmed.startsWith("[KICKOFF")) return null;
   const closeIdx = trimmed.indexOf("]");
@@ -782,19 +754,12 @@ export function parseMobileKickoffDirective(content: string): MobileKickoffDirec
             return {
               ...fromQuestion,
               sessionId:
-                fromQuestion.sessionId ??
-                (typeof parsed.session_id === "string" ? parsed.session_id : undefined),
-              taskId:
-                fromQuestion.taskId ??
-                (typeof parsed.task_id === "string" ? parsed.task_id : undefined),
-              branch:
-                fromQuestion.branch ??
-                (typeof parsed.branch === "string" ? parsed.branch : undefined),
+                fromQuestion.sessionId ?? (typeof parsed.session_id === "string" ? parsed.session_id : undefined),
+              taskId: fromQuestion.taskId ?? (typeof parsed.task_id === "string" ? parsed.task_id : undefined),
+              branch: fromQuestion.branch ?? (typeof parsed.branch === "string" ? parsed.branch : undefined),
               title: fromQuestion.title ?? title,
               prompt:
-                typeof parsed.prompt === "string" && parsed.prompt.trim()
-                  ? parsed.prompt.trim()
-                  : fromQuestion.prompt,
+                typeof parsed.prompt === "string" && parsed.prompt.trim() ? parsed.prompt.trim() : fromQuestion.prompt,
             };
           }
         }
@@ -836,8 +801,7 @@ export function parseMobileTaskBreakdown(content: string): MobileTaskBreakdown |
       if (parsed && typeof parsed === "object") {
         const isDecompose =
           parsed.kind === "decompose" ||
-          (typeof parsed.question === "string" &&
-            parsed.question.trim().startsWith("[TASK BREAKDOWN]"));
+          (typeof parsed.question === "string" && parsed.question.trim().startsWith("[TASK BREAKDOWN]"));
         if (isDecompose) {
           let title = typeof parsed.title === "string" ? parsed.title.trim() : "";
           if (!title && typeof parsed.question === "string") {
@@ -855,7 +819,7 @@ export function parseMobileTaskBreakdown(content: string): MobileTaskBreakdown |
               .map((item) =>
                 item && typeof item === "object" && typeof (item as { title?: unknown }).title === "string"
                   ? (item as { title: string }).title.trim()
-                  : ""
+                  : "",
               )
               .filter(Boolean);
           } else if (typeof parsed.question === "string") {
@@ -887,14 +851,8 @@ export function parseMobileTaskBreakdown(content: string): MobileTaskBreakdown |
             title,
             steps,
             assignAgent,
-            taskId:
-              typeof parsed.task_id === "string" && parsed.task_id.trim()
-                ? parsed.task_id.trim()
-                : undefined,
-            branch:
-              typeof parsed.branch === "string" && parsed.branch.trim()
-                ? parsed.branch.trim()
-                : undefined,
+            taskId: typeof parsed.task_id === "string" && parsed.task_id.trim() ? parsed.task_id.trim() : undefined,
+            branch: typeof parsed.branch === "string" && parsed.branch.trim() ? parsed.branch.trim() : undefined,
           };
         }
       }
@@ -938,7 +896,7 @@ export async function answerInboxAsk(params: {
  */
 export async function fetchAgentPeers(
   repoPath: string,
-  opts: { includeHidden?: boolean } = {}
+  opts: { includeHidden?: boolean } = {},
 ): Promise<AgentPeersSnapshot> {
   return invoke<AgentPeersSnapshot>("cmd_agent_peers", {
     repoPath,
@@ -948,15 +906,7 @@ export async function fetchAgentPeers(
 
 export async function handoffWork(params: {
   repoPath: string;
-  action:
-    | "list"
-    | "offer"
-    | "accept"
-    | "decline"
-    | "progress"
-    | "complete"
-    | "fail"
-    | "cancel";
+  action: "list" | "offer" | "accept" | "decline" | "progress" | "complete" | "fail" | "cancel";
   actorPeer?: string | null;
   handoffId?: string | null;
   toPeer?: string | null;
@@ -1015,5 +965,3 @@ export async function transferPeerClaims(params: {
     worktreePath: params.worktreePath ?? null,
   });
 }
-
-

@@ -1,17 +1,8 @@
 import { describe, expect, it } from "vitest";
-import {
-  describeLanguageMix,
-  pickLanguageBarStats,
-  type LanguageMixInput,
-  type RepoLanguageStat,
-} from "./barStats";
+import { describeLanguageMix, pickLanguageBarStats, type LanguageMixInput, type RepoLanguageStat } from "./barStats";
 import { wallClockBudget } from "../testing/wallClock";
 
-function stat(
-  language: string,
-  percentage: number,
-  category = "programming",
-): RepoLanguageStat {
+function stat(language: string, percentage: number, category = "programming"): RepoLanguageStat {
   return { language, color_hex: "#000", category, percentage, code_lines: percentage, file_count: 1 };
 }
 
@@ -40,12 +31,7 @@ describe("pickLanguageBarStats", () => {
   });
 
   it("orders and sorts languages per percentage descending", () => {
-    const stats = [
-      stat("HTML", 40, "markup"),
-      stat("TypeScript", 35),
-      stat("CSS", 15, "markup"),
-      stat("Rust", 10),
-    ];
+    const stats = [stat("HTML", 40, "markup"), stat("TypeScript", 35), stat("CSS", 15, "markup"), stat("Rust", 10)];
     const picked = pickLanguageBarStats(stats, 6);
     expect(picked.map((s) => s.language)).toEqual(["HTML", "TypeScript", "CSS", "Rust"]);
     expect(picked.map((s) => s.percentage)).toEqual([40, 35, 15, 10]);
@@ -82,10 +68,7 @@ describe("pickLanguageBarStats", () => {
   });
 
   it("breaks equal percentages alphabetically by language name", () => {
-    const picked = pickLanguageBarStats(
-      [stat("Rust", 20), stat("Go", 20), stat("CSS", 20, "markup")],
-      6,
-    );
+    const picked = pickLanguageBarStats([stat("Rust", 20), stat("Go", 20), stat("CSS", 20, "markup")], 6);
     expect(picked.map((s) => s.language)).toEqual(["CSS", "Go", "Rust"]);
   });
 
@@ -127,10 +110,7 @@ describe("pickLanguageBarStats hardening", () => {
   });
 
   it("floors fractional maxShown", () => {
-    const picked = pickLanguageBarStats(
-      [stat("Rust", 40), stat("Go", 30), stat("JSON", 30, "data")],
-      2.9,
-    );
+    const picked = pickLanguageBarStats([stat("Rust", 40), stat("Go", 30), stat("JSON", 30, "data")], 2.9);
     expect(picked.map((s) => s.language)).toEqual(["Rust", "Go", "Other"]);
   });
 
@@ -165,12 +145,7 @@ describe("pickLanguageBarStats hardening", () => {
 
   it("places a merged language by its summed percentage", () => {
     const picked = pickLanguageBarStats(
-      [
-        stat("JSON", 25, "data"),
-        stat("Rust", 30),
-        stat("JSON", 25, "data"),
-        stat("Markdown", 15, "prose"),
-      ],
+      [stat("JSON", 25, "data"), stat("Rust", 30), stat("JSON", 25, "data"), stat("Markdown", 15, "prose")],
       6,
     );
     expect(picked.map((s) => s.language)).toEqual(["JSON", "Rust", "Markdown"]);
@@ -207,12 +182,7 @@ describe("describeLanguageMix", () => {
     const mix = describeLanguageMix(
       snapshot({
         value: {
-          stats: [
-            stat("HTML", 40, "markup"),
-            stat("TypeScript", 35),
-            stat("CSS", 15, "markup"),
-            stat("Rust", 10),
-          ],
+          stats: [stat("HTML", 40, "markup"), stat("TypeScript", 35), stat("CSS", 15, "markup"), stat("Rust", 10)],
           truncated: false,
           scanned_files: 40,
           candidate_files: 40,
@@ -312,11 +282,7 @@ describe("describeLanguageMix", () => {
 
 describe("code percentage options: code-only vs all", () => {
   it("in code-only mode, excludes markdown and notes and recalculates code percentages to 100%", () => {
-    const rawStats = [
-      stat("Markdown", 80, "prose"),
-      stat("Rust", 15),
-      stat("TypeScript", 5),
-    ];
+    const rawStats = [stat("Markdown", 80, "prose"), stat("Rust", 15), stat("TypeScript", 5)];
     // In code-only mode: Markdown is dropped, Rust and TypeScript scale to 100%
     const picked = pickLanguageBarStats(rawStats, 6, "code-only");
     expect(picked.map((s) => s.language)).toEqual(["Rust", "TypeScript"]);
@@ -349,10 +315,7 @@ describe("code percentage options: code-only vs all", () => {
   });
 
   it("in all mode, includes markdown and notes in the mix", () => {
-    const rawStats = [
-      stat("Markdown", 70, "prose"),
-      stat("Rust", 30),
-    ];
+    const rawStats = [stat("Markdown", 70, "prose"), stat("Rust", 30)];
     const picked = pickLanguageBarStats(rawStats, 6, "all");
     expect(picked.map((s) => s.language)).toContain("Markdown");
     expect(picked.map((s) => s.language)).toContain("Rust");
@@ -381,10 +344,7 @@ describe("code percentage options: code-only vs all", () => {
   });
 
   it("gracefully handles a pure markdown/notes repository in code-only mode without NaN", () => {
-    const rawStats = [
-      stat("Markdown", 90, "prose"),
-      stat("Text", 10, "prose"),
-    ];
+    const rawStats = [stat("Markdown", 90, "prose"), stat("Text", 10, "prose")];
     const picked = pickLanguageBarStats(rawStats, 6, "code-only");
     expect(picked).toEqual([]);
 
@@ -584,11 +544,7 @@ describe("stress testing and maximum hardening", () => {
   });
 
   it("remains deterministic across 1,000 rapid mode switches", () => {
-    const rawStats: RepoLanguageStat[] = [
-      stat("Markdown", 50, "prose"),
-      stat("Rust", 30),
-      stat("Go", 20),
-    ];
+    const rawStats: RepoLanguageStat[] = [stat("Markdown", 50, "prose"), stat("Rust", 30), stat("Go", 20)];
     const snap = snapshot({ value: { stats: rawStats, truncated: false, scanned_files: 3, candidate_files: 3 } });
 
     let lastCodeOnly: string | null = null;
@@ -613,5 +569,3 @@ describe("stress testing and maximum hardening", () => {
     }
   });
 });
-
-

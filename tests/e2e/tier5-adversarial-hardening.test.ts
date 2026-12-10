@@ -18,7 +18,7 @@ describe("Tier 5: Adversarial Hardening & Fault Injection", () => {
   it("5.1-ADV: Malformed SQL injection in task title or symbol name does not compromise query integrity", () => {
     const maliciousInputs = [
       "'; DROP TABLE work_items; --",
-      "\" OR 1=1 --",
+      '" OR 1=1 --',
       "<script>alert('xss')</script>",
       "\x00\x01\x02\x03\x04",
       "UNION SELECT * FROM sqlite_master",

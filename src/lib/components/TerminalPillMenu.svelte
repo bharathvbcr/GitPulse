@@ -110,20 +110,22 @@
   let isSearching = $derived(searchResults.query.length > 0);
   let searchActions = $derived(isSearching ? pillSearchActions(searchResults) : []);
   let clampedResultIndex = $derived(resolvePillActionIndex(searchActions, selectedActionId));
-  let activeOptionId = $derived(
-    clampedResultIndex >= 0 ? searchActions[clampedResultIndex]?.optionId : undefined,
-  );
+  let activeOptionId = $derived(clampedResultIndex >= 0 ? searchActions[clampedResultIndex]?.optionId : undefined);
   let sessionActionByKey = $derived(
     new Map(
       searchActions.flatMap((action, index) =>
-        action.kind === "session" ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const] : [],
+        action.kind === "session"
+          ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const]
+          : [],
       ),
     ),
   );
   let launchActionByKey = $derived(
     new Map(
       searchActions.flatMap((action, index) =>
-        action.kind === "launch" ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const] : [],
+        action.kind === "launch"
+          ? [[action.key, { index, optionId: action.optionId, id: pillActionId(action) }] as const]
+          : [],
       ),
     ),
   );
@@ -200,11 +202,7 @@
         if (searchActions.length === 0) return;
         event.preventDefault();
         event.stopPropagation();
-        const next = stepSearchIndex(
-          searchActions.length,
-          clampedResultIndex,
-          event.key === "ArrowDown" ? 1 : -1,
-        );
+        const next = stepSearchIndex(searchActions.length, clampedResultIndex, event.key === "ArrowDown" ? 1 : -1);
         if (next >= 0 && searchActions[next]) {
           selectedActionId = pillActionId(searchActions[next]);
           revealActiveOption(next);
@@ -248,13 +246,7 @@
       restoreFocusTo(pillEl);
       return;
     }
-    if (
-      event.key === "/" &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey &&
-      searchInputEl
-    ) {
+    if (event.key === "/" && !event.ctrlKey && !event.metaKey && !event.altKey && searchInputEl) {
       event.preventDefault();
       searchInputEl.focus();
       searchInputEl.select();
@@ -476,7 +468,8 @@
   role="group"
   aria-label="Dock sessions"
   use:portal={"body"}
-  use:popover={menuPopover} out:popoverExit
+  use:popover={menuPopover}
+  out:popoverExit
   onpointerenter={onPointerEnter}
   onpointerleave={onPointerLeave}
   onfocusin={onFocusIn}
@@ -488,7 +481,9 @@
   {#snippet highlightedText(text: string)}
     {#if isSearching}
       {#each highlightSearchText(text, searchResults.query) as chunk}
-        {#if chunk.matched}<mark class="rounded-xs bg-accent/20 text-textPrimary">{chunk.text}</mark>{:else}{chunk.text}{/if}
+        {#if chunk.matched}<mark class="rounded-xs bg-accent/20 text-textPrimary">
+            {chunk.text}
+          </mark>{:else}{chunk.text}{/if}
       {/each}
     {:else}
       {text}
@@ -523,44 +518,84 @@
       <span class="flex w-full min-w-0 items-center gap-1.5">
         <LauncherIcon kind={session.launcherKind} size={14} />
         {#if session.parentSessionId}
-          <span class="text-accent shrink-0 text-micro" title="Child session spawned by parent agent" data-testid="terminal-pill-session-child">↳</span>
+          <span
+            class="text-accent shrink-0 text-micro"
+            title="Child session spawned by parent agent"
+            data-testid="terminal-pill-session-child"
+          >
+            ↳
+          </span>
         {/if}
         <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-session-title">
-          <span class="sr-only">Switch to {" "}</span>{@render highlightedText(session.displayTitle ?? session.agentLabel)}
+          <span class="sr-only">Switch to {" "}</span>{@render highlightedText(
+            session.displayTitle ?? session.agentLabel,
+          )}
         </span>
         {#if session.childAlias}
-          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-testid="terminal-pill-session-alias">{session.childAlias}</span>
+          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-testid="terminal-pill-session-alias">
+            {session.childAlias}
+          </span>
         {/if}
         {#if session.splitSlot}
-          <span class="gp-chip shrink-0 tabular-nums" data-tone={session.isActive ? "accent" : "neutral"} data-testid="terminal-pill-session-split">#{session.splitSlot}</span>
+          <span
+            class="gp-chip shrink-0 tabular-nums"
+            data-tone={session.isActive ? "accent" : "neutral"}
+            data-testid="terminal-pill-session-split"
+          >
+            #{session.splitSlot}
+          </span>
         {/if}
         {#if session.isActive}
           <span class="gp-chip shrink-0" data-tone="accent" data-testid="terminal-pill-session-active">Active</span>
         {/if}
         {#if session.attention}
-          <span class="gp-chip shrink-0" data-tone={session.attention === "Failed" ? "danger" : "warn"} data-testid="terminal-pill-session-attention">{session.attention}</span>
+          <span
+            class="gp-chip shrink-0"
+            data-tone={session.attention === "Failed" ? "danger" : "warn"}
+            data-testid="terminal-pill-session-attention"
+          >
+            {session.attention}
+          </span>
         {/if}
       </span>
       <span class="flex w-full min-w-0 items-center gap-1 text-micro text-textMuted">
         <RepoLogo path={session.logoPath} name={session.repository} size={12} />
-        <span class="shrink-0 max-w-[8rem] truncate font-medium text-textSecondary" data-testid="terminal-pill-session-repo">{@render highlightedText(session.repository)}</span>
+        <span
+          class="shrink-0 max-w-[8rem] truncate font-medium text-textSecondary"
+          data-testid="terminal-pill-session-repo"
+        >
+          {@render highlightedText(session.repository)}
+        </span>
         {#if session.checkoutName}
-          <span class="min-w-0 truncate font-mono text-textMuted" data-testid="terminal-pill-session-checkout">/{@render highlightedText(session.checkoutName)}</span>
+          <span class="min-w-0 truncate font-mono text-textMuted" data-testid="terminal-pill-session-checkout">
+            /{@render highlightedText(session.checkoutName)}
+          </span>
         {:else if session.where && (session.where.includes("/") || session.where !== session.repository)}
           <span class="min-w-0 truncate font-mono text-textMuted">/{@render highlightedText(session.where)}</span>
         {/if}
         {#if session.displayTitle}
-          <span class="shrink-0 text-textMuted" data-testid="terminal-pill-session-agent">· {@render highlightedText(session.agentLabel)}</span>
+          <span class="shrink-0 text-textMuted" data-testid="terminal-pill-session-agent">
+            · {@render highlightedText(session.agentLabel)}
+          </span>
         {/if}
         {#if !session.attention && session.phrase}
-          <span class="ml-auto shrink-0 max-w-[9rem] truncate text-textMuted" title={session.phrase} data-testid="terminal-pill-session-phrase">{session.phrase}</span>
+          <span
+            class="ml-auto shrink-0 max-w-[9rem] truncate text-textMuted"
+            title={session.phrase}
+            data-testid="terminal-pill-session-phrase"
+          >
+            {session.phrase}
+          </span>
         {/if}
       </span>
     </button>
   {/snippet}
 
   <div class="flex items-center justify-between gap-2 px-2 py-1">
-    <span class="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-textSecondary" data-testid="terminal-pill-detail">
+    <span
+      class="inline-flex min-w-0 items-center gap-1.5 truncate font-medium text-textSecondary"
+      data-testid="terminal-pill-detail"
+    >
       {#if terminalPill.highlightedLauncher}
         <LauncherIcon kind={terminalPill.highlightedLauncher} size={12} class="shrink-0" />
       {:else}
@@ -568,10 +603,14 @@
       {/if}
       <span class="truncate">{terminalPill.detail}</span>
     </span>
-    <span class="shrink-0 font-mono text-micro text-textMuted">{shortcutTextLabel('⌃`', $hostPlatform.os)}</span>
+    <span class="shrink-0 font-mono text-micro text-textMuted">{shortcutTextLabel("⌃`", $hostPlatform.os)}</span>
   </div>
   <div class="relative px-1 pb-1 pt-0.5">
-    <Search size={12} class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
+    <Search
+      size={12}
+      class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-textMuted"
+      aria-hidden="true"
+    />
     <input
       {@attach trackSearchInput}
       type="text"
@@ -587,7 +626,9 @@
       aria-activedescendant={isSearching ? activeOptionId : undefined}
       placeholder="Search agents, repositories, or new session…"
       bind:value={searchQuery}
-      oninput={() => { selectedActionId = null; }}
+      oninput={() => {
+        selectedActionId = null;
+      }}
       onkeydown={onSearchKeydown}
       class="gp-field w-full pl-6! {searchQuery ? 'pr-6!' : ''}"
       data-size="sm"
@@ -699,7 +740,9 @@
         <div class="flex items-center justify-between gap-2 px-2 pt-0.5" role="presentation">
           <span class="gp-label">New session</span>
           {#if searchResults.sessions.length > 0}
-            <span class="font-mono text-micro text-textMuted" title="Press Shift+Enter to start the top new session">⇧↵</span>
+            <span class="font-mono text-micro text-textMuted" title="Press Shift+Enter to start the top new session">
+              ⇧↵
+            </span>
           {/if}
         </div>
         {#each searchResults.launches as launch (launch.key)}
@@ -710,7 +753,9 @@
             id={action?.optionId}
             role="option"
             aria-selected={highlighted}
-            class="gp-menu-item flex-col! items-stretch! gap-0.5 py-1.5! text-meta {highlighted ? 'bg-accent/15 ring-1 ring-inset ring-accent/35' : ''}"
+            class="gp-menu-item flex-col! items-stretch! gap-0.5 py-1.5! text-meta {highlighted
+              ? 'bg-accent/15 ring-1 ring-inset ring-accent/35'
+              : ''}"
             data-testid="terminal-pill-launch"
             data-launch-source={launch.source}
             disabled={launching}
@@ -722,27 +767,45 @@
           >
             <span class="flex w-full min-w-0 items-center gap-1.5">
               <LauncherIcon kind={launch.launcher} size={13} />
-              <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-launch-label">{@render highlightedText(launch.label)}</span>
+              <span
+                class="min-w-0 flex-1 truncate font-medium text-textPrimary"
+                data-testid="terminal-pill-launch-label"
+              >
+                {@render highlightedText(launch.label)}
+              </span>
               <Plus size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
             </span>
             <span class="flex w-full min-w-0 items-center gap-1 text-micro text-textMuted">
               <RepoLogo path={launch.logoPath} name={launch.repository} size={12} />
-              <span class="shrink-0 max-w-[9rem] truncate font-medium text-textSecondary" data-testid="terminal-pill-launch-repo">{@render highlightedText(launch.repository)}</span>
+              <span
+                class="shrink-0 max-w-[9rem] truncate font-medium text-textSecondary"
+                data-testid="terminal-pill-launch-repo"
+              >
+                {@render highlightedText(launch.repository)}
+              </span>
               {#if launch.checkoutName}
-                <span class="min-w-0 truncate font-mono text-textMuted">/{@render highlightedText(launch.checkoutName)}</span>
+                <span class="min-w-0 truncate font-mono text-textMuted">
+                  /{@render highlightedText(launch.checkoutName)}
+                </span>
               {/if}
               {#if launch.source === "recent"}
                 <span class="ml-auto shrink-0 text-textMuted" data-testid="terminal-pill-launch-recent">Recent</span>
               {:else if launch.isCurrentRepo}
                 <span class="ml-auto shrink-0 text-textMuted">This repository</span>
               {:else if launch.group}
-                <span class="ml-auto shrink-0 max-w-[6rem] truncate text-textMuted">{@render highlightedText(launch.group)}</span>
+                <span class="ml-auto shrink-0 max-w-[6rem] truncate text-textMuted">
+                  {@render highlightedText(launch.group)}
+                </span>
               {/if}
             </span>
           </button>
         {/each}
         {#if searchResults.hiddenLaunches > 0}
-          <p class="px-2 py-1 text-micro text-textMuted" role="presentation" data-testid="terminal-pill-launch-overflow">
+          <p
+            class="px-2 py-1 text-micro text-textMuted"
+            role="presentation"
+            data-testid="terminal-pill-launch-overflow"
+          >
             +{searchResults.hiddenLaunches} more {searchResults.hiddenLaunches === 1 ? "option" : "options"} — type to narrow
           </p>
         {/if}
@@ -768,7 +831,9 @@
         {#each quickLaunchers as item (item.kind)}
           <button
             type="button"
-            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind ? 'border-accent bg-accent/10 text-textPrimary' : ''}"
+            class="gp-btn h-6! gap-1! px-2! text-micro! {item.kind === defaultLauncherKind
+              ? 'border-accent bg-accent/10 text-textPrimary'
+              : ''}"
             data-size="sm"
             data-testid="terminal-pill-quick-launcher"
             data-launcher={item.kind}
@@ -791,11 +856,19 @@
             type="button"
             class="gp-menu-item text-meta"
             title="Open this conversation in Mavi"
-            onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
+            onclick={() => {
+              closeMenu();
+              void showMaviThread(thread.key);
+            }}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />
             <span class="min-w-0 flex-1 truncate">{thread.title}</span>
-            <span class="gp-chip shrink-0" data-tone={thread.status === "needs_you" ? "warn" : thread.status === "failed" ? "danger" : "neutral"}>{STATUS_LABEL[thread.status]}</span>
+            <span
+              class="gp-chip shrink-0"
+              data-tone={thread.status === "needs_you" ? "warn" : thread.status === "failed" ? "danger" : "neutral"}
+            >
+              {STATUS_LABEL[thread.status]}
+            </span>
           </button>
         {/each}
       </div>
@@ -805,9 +878,15 @@
       type="button"
       class="gp-menu-item text-meta"
       data-testid="terminal-pill-toggle"
-      onclick={() => { onToggleDock(); closeMenu(); }}
+      onclick={() => {
+        onToggleDock();
+        closeMenu();
+      }}
     >
-      {#if $repoStore.terminalOpen}<ChevronDown size={13} class="shrink-0 text-textMuted" />{:else}<ChevronUp size={13} class="shrink-0 text-textMuted" />{/if}
+      {#if $repoStore.terminalOpen}<ChevronDown size={13} class="shrink-0 text-textMuted" />{:else}<ChevronUp
+          size={13}
+          class="shrink-0 text-textMuted"
+        />{/if}
       <span>{$repoStore.terminalOpen ? "Hide dock" : "Show dock"}</span>
     </button>
     {#if terminalPill.focusKey}
@@ -815,7 +894,9 @@
         type="button"
         class="gp-menu-item text-meta"
         data-testid="terminal-pill-focus"
-        onclick={() => { if (terminalPill.focusKey) void focusListed(terminalPill.focusKey); }}
+        onclick={() => {
+          if (terminalPill.focusKey) void focusListed(terminalPill.focusKey);
+        }}
       >
         <SquareTerminal size={13} class="shrink-0 text-accent" />
         <span>Focus session</span>

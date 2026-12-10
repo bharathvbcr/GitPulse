@@ -7,8 +7,7 @@ import { AGENTS_ACTION_ID } from "../src/lib/desktop/nativeActions";
  * repository view. The view registry therefore does not force a menu id,
  * a parse arm and a handler into existence. This is that check.
  */
-const repo = (relative: string): string =>
-  readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
+const repo = (relative: string): string => readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
 
 const actions = repo("src-tauri/src/desktop/actions.rs");
 const menu = repo("src-tauri/src/desktop/menu.rs");

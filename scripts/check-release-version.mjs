@@ -188,10 +188,10 @@ export function checkBundleTargets(version, tauriConfPath) {
   if (parsed.beta !== null) {
     const expected = [...BETA_BUNDLE_TARGETS].sort();
     const valid =
-      Array.isArray(targets)
-      && targets.every((t) => typeof t === "string")
-      && new Set(targets).size === targets.length
-      && JSON.stringify([...targets].sort()) === JSON.stringify(expected);
+      Array.isArray(targets) &&
+      targets.every((t) => typeof t === "string") &&
+      new Set(targets).size === targets.length &&
+      JSON.stringify([...targets].sort()) === JSON.stringify(expected);
     if (!valid) {
       return [
         `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
@@ -219,16 +219,22 @@ export function checkBundleTargets(version, tauriConfPath) {
 export function checkMsiVersion(version, tauriConfPath) {
   const parsed = parseReleaseVersion(version);
   if (!parsed) {
-    return [`version ${JSON.stringify(version)} is neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-beta.<n>`];
+    return [
+      `version ${JSON.stringify(version)} is neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-beta.<n>`,
+    ];
   }
   /** @type {string[]} */
   const violations = [];
   if (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX) {
-    violations.push(`version ${version} cannot be an MSI version (major and minor at most ${MSI_MAJOR_MINOR_MAX}, patch at most ${MSI_FIELD_MAX})`);
+    violations.push(
+      `version ${version} cannot be an MSI version (major and minor at most ${MSI_MAJOR_MINOR_MAX}, patch at most ${MSI_FIELD_MAX})`,
+    );
   }
   let wix;
   try {
-    const conf = /** @type {{ bundle?: { windows?: { wix?: { version?: unknown } | null } | null } }} */ (readJson(tauriConfPath));
+    const conf = /** @type {{ bundle?: { windows?: { wix?: { version?: unknown } | null } | null } }} */ (
+      readJson(tauriConfPath)
+    );
     wix = conf.bundle?.windows?.wix?.version ?? null;
   } catch {
     // The version collection above already reports an unreadable tauri.conf.json.
@@ -236,9 +242,13 @@ export function checkMsiVersion(version, tauriConfPath) {
   }
   const expected = msiVersion(version);
   if (expected === null && wix !== null) {
-    violations.push(`stable ${version} must not set bundle.windows.wix.version (found ${JSON.stringify(wix)}); the MSI takes the app version`);
+    violations.push(
+      `stable ${version} must not set bundle.windows.wix.version (found ${JSON.stringify(wix)}); the MSI takes the app version`,
+    );
   } else if (expected !== null && wix !== expected) {
-    violations.push(`beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`);
+    violations.push(
+      `beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`,
+    );
   }
   return violations;
 }
@@ -551,7 +561,12 @@ export function collectVersions(sources) {
     try {
       text = readFileSync(lock, "utf8");
     } catch (err) {
-      found.push({ label: `${rel} (${CRATE_NAME})`, file: lock, version: null, error: /** @type {Error} */ (err).message });
+      found.push({
+        label: `${rel} (${CRATE_NAME})`,
+        file: lock,
+        version: null,
+        error: /** @type {Error} */ (err).message,
+      });
       continue;
     }
     const manifest = path.join(path.dirname(lock), "Cargo.toml");
@@ -594,7 +609,9 @@ export function collectVersions(sources) {
     if (!existsSync(file)) continue;
     const labelBase = relPath.split(path.sep).join("/");
     try {
-      const doc = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (readJson(file));
+      const doc = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (
+        readJson(file)
+      );
       if (typeof doc.version === "string") {
         found.push({ label: `${labelBase} (version)`, file, version: doc.version });
       }
@@ -658,9 +675,7 @@ export function runVersionCheck({ sources, tag }) {
 
   for (const entry of found) {
     if (entry.version === null) {
-      violations.push(
-        `unreadable: ${entry.label} yielded no version${entry.error ? ` (${entry.error})` : ""}`,
-      );
+      violations.push(`unreadable: ${entry.label} yielded no version${entry.error ? ` (${entry.error})` : ""}`);
     }
   }
 
@@ -783,13 +798,19 @@ export function usage() {
     name: "check-release-version",
     summary: "Assert every version manifest names one version, and that it matches the release tag when given.",
     flags: [
-      { flag: "--tag <tag>".replace(/^"|"$/g, ""), description: "release tag the manifests must match (omit for branch checks)" },
-      { flag: "--root <dir>".replace(/^"|"$/g, ""), description: "repository root to resolve the default manifest paths from" },
+      {
+        flag: "--tag <tag>".replace(/^"|"$/g, ""),
+        description: "release tag the manifests must match (omit for branch checks)",
+      },
+      {
+        flag: "--root <dir>".replace(/^"|"$/g, ""),
+        description: "repository root to resolve the default manifest paths from",
+      },
       { flag: "--package <path>".replace(/^"|"$/g, ""), description: "override package.json" },
       { flag: "--tauri-conf <path>".replace(/^"|"$/g, ""), description: "override tauri.conf.json" },
       { flag: "--cargo-toml <path>".replace(/^"|"$/g, ""), description: "override Cargo.toml" },
       { flag: "--cargo-lock <path>".replace(/^"|"$/g, ""), description: "override Cargo.lock" },
-      { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
+      { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" },
     ],
     exits: "0 the manifests agree · 1 they disagree · 2 the check could not run",
   });

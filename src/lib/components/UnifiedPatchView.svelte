@@ -68,10 +68,7 @@
       .map((file, idx) => ({ file, key: `${idx}:${file.path}` }))
       .filter(({ file }) => {
         if (!query) return true;
-        return (
-          file.path.toLowerCase().includes(query) ||
-          (file.oldPath?.toLowerCase().includes(query) ?? false)
-        );
+        return file.path.toLowerCase().includes(query) || (file.oldPath?.toLowerCase().includes(query) ?? false);
       });
   });
 
@@ -144,7 +141,9 @@
 
 <div class="space-y-2 text-meta">
   {#if redacted || truncated}
-    <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
+    <div
+      class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text"
+    >
       {#if redacted}
         <span>Potential secrets/env values were redacted before rendering this diff.</span>
       {/if}
@@ -168,16 +167,15 @@
   {:else}
     <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
       <span>
-        {files.length} {files.length === 1 ? "file" : "files"} ·
+        {files.length}
+        {files.length === 1 ? "file" : "files"} ·
         <span class="text-ok">+{totals.additions}</span>
         <span class="mx-0.5">/</span>
         <span class="text-danger">−{totals.deletions}</span>
       </span>
       {#if files.length > 1}
         <span class="flex items-center gap-1">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}>
-            Expand all
-          </button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}> Expand all </button>
           <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(false)}>
             Collapse all
           </button>
@@ -240,13 +238,9 @@
 
           {#if open}
             {#if file.binary}
-              <div class="px-3 py-2 text-micro font-mono text-textMuted">
-                Binary file differs.
-              </div>
+              <div class="px-3 py-2 text-micro font-mono text-textMuted">Binary file differs.</div>
             {:else if file.hunks.length === 0}
-              <div class="px-3 py-2 text-micro font-mono text-textMuted">
-                No line hunks (mode/rename change only).
-              </div>
+              <div class="px-3 py-2 text-micro font-mono text-textMuted">No line hunks (mode/rename change only).</div>
             {:else}
               {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
               {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
@@ -254,7 +248,11 @@
               {@const shownLines = Math.min(limit, totalLines)}
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
-              {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
+              {@const nextStep = Math.min(
+                LINE_CHUNK_SIZE,
+                Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines),
+                remaining,
+              )}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
@@ -298,14 +296,23 @@
                           </button>
                         {/if}
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
-                        <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
-                        <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
+                        <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">
+                          {line.newLine ?? ""}
+                        </span>
+                        <span class="w-5 shrink-0 text-center select-none">
+                          {line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}
+                        </span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div
+                          class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary"
+                          data-testid="unified-inline-comment"
+                        >
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <span class="font-mono text-accent">
+                              {c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}
+                            </span>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}
@@ -322,7 +329,10 @@
                         </div>
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
-                        <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
+                        <div
+                          class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5"
+                          data-testid="unified-comment-composer"
+                        >
                           <div class="text-micro font-mono text-textMuted">
                             Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
                           </div>
@@ -339,11 +349,27 @@
                                 e.preventDefault();
                                 draftAnchor = null;
                               }
-                            }}
-                          ></textarea>
+                            }}></textarea>
                           <div class="flex items-center justify-end gap-1.5">
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-variant="ghost"
+                              onclick={() => (draftAnchor = null)}
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-variant="primary"
+                              disabled={!draftNote.trim()}
+                              onclick={submitDraftComment}
+                            >
+                              Add comment
+                            </button>
                           </div>
                         </div>
                       {/if}
@@ -358,12 +384,19 @@
                         type="button"
                         class="gp-btn shrink-0"
                         data-size="sm"
-                        onclick={() => (lineLimits = { ...lineLimits, [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, shownLines + LINE_CHUNK_SIZE) })}
+                        onclick={() =>
+                          (lineLimits = {
+                            ...lineLimits,
+                            [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, shownLines + LINE_CHUNK_SIZE),
+                          })}
                       >
                         Show {nextStep} more
                       </button>
                     {:else}
-                      <span>Showing first {shownLines} of {totalLines} lines in {file.path} (capped at {MAX_RENDERED_LINES_PER_FILE} lines)</span>
+                      <span>
+                        Showing first {shownLines} of {totalLines} lines in {file.path} (capped at {MAX_RENDERED_LINES_PER_FILE}
+                        lines)
+                      </span>
                     {/if}
                   </div>
                 {/if}

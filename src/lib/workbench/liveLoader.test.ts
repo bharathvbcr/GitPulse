@@ -11,7 +11,14 @@ function setup(overrides: { canRun?: () => boolean } = {}) {
     canRun: overrides.canRun ?? (() => true),
     read: (mode, isCurrent) =>
       new Promise<void>((resolve, reject) => {
-        gates.push({ resolve: () => { if (isCurrent()) applied.push(mode ?? "default"); resolve(); }, reject, isCurrent });
+        gates.push({
+          resolve: () => {
+            if (isCurrent()) applied.push(mode ?? "default");
+            resolve();
+          },
+          reject,
+          isCurrent,
+        });
       }),
     onError: (cause) => errors.push(cause),
   });
@@ -88,7 +95,9 @@ describe("createLiveLoader", () => {
     const reads: number[] = [];
     const loader = createLiveLoader({
       canRun: () => true,
-      read: async () => { reads.push(Date.now()); },
+      read: async () => {
+        reads.push(Date.now());
+      },
       onError: () => {},
       minGapMs: 2_000,
     });
@@ -171,9 +180,15 @@ describe("createLiveLoader on an unfocused but visible window", () => {
   function fakeWindow() {
     const handlers = new Map<string, Set<() => void>>();
     const target = {
-      addEventListener: (type: string, fn: () => void) => { (handlers.get(type) ?? handlers.set(type, new Set()).get(type)!).add(fn); },
-      removeEventListener: (type: string, fn: () => void) => { handlers.get(type)?.delete(fn); },
-      fire: (type: string) => { for (const fn of [...(handlers.get(type) ?? [])]) fn(); },
+      addEventListener: (type: string, fn: () => void) => {
+        (handlers.get(type) ?? handlers.set(type, new Set()).get(type)!).add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        handlers.get(type)?.delete(fn);
+      },
+      fire: (type: string) => {
+        for (const fn of [...(handlers.get(type) ?? [])]) fn();
+      },
     };
     return target;
   }
@@ -192,7 +207,12 @@ describe("createLiveLoader on an unfocused but visible window", () => {
     const { liveOnScreen } = await import("./liveLoader");
     let visible: boolean | null = null;
     const { loader, gates } = setup({ canRun: () => visible !== false && liveOnScreen() });
-    const disconnect = loader.connect({ onVisibility: (next) => { visible = next; }, onUnavailable: () => {} });
+    const disconnect = loader.connect({
+      onVisibility: (next) => {
+        visible = next;
+      },
+      onUnavailable: () => {},
+    });
     frame.fire("blur");
     expect(visible, "a blurred window that is still on screen is visible").toBe(true);
     loader.schedule();
@@ -228,11 +248,17 @@ describe("createLiveLoader on an unfocused but visible window", () => {
     const { liveOnScreen } = await import("./liveLoader");
     let visible: boolean | null = null;
     const { loader, gates } = setup({ canRun: () => liveOnScreen() });
-    const disconnect = loader.connect({ onVisibility: (next) => { visible = next; }, onUnavailable: () => {} });
+    const disconnect = loader.connect({
+      onVisibility: (next) => {
+        visible = next;
+      },
+      onUnavailable: () => {},
+    });
     loader.schedule();
     vi.advanceTimersByTime(1_000);
     expect(gates).toHaveLength(0);
-    doc.hidden = false; doc.visibilityState = "visible";
+    doc.hidden = false;
+    doc.visibilityState = "visible";
     doc.fire("visibilitychange");
     expect(visible).toBe(true);
     vi.advanceTimersByTime(1_000);
@@ -304,7 +330,10 @@ describe("createLiveLoader retry", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(starts).toHaveLength(2);
     // Failed twice: the next try is due in 2 s. Changes in that window do not bring it forward.
-    for (let t = 0; t < 1_500; t += 100) { loader.schedule(); await vi.advanceTimersByTimeAsync(100); }
+    for (let t = 0; t < 1_500; t += 100) {
+      loader.schedule();
+      await vi.advanceTimersByTimeAsync(100);
+    }
     expect(starts).toHaveLength(2);
     await loader.load();
     expect(starts).toHaveLength(3);

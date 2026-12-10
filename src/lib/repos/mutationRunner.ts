@@ -25,8 +25,7 @@ export function diffPaneShown(
 }
 
 /** The refusal a mutation returns when its captured target no longer names the repository. */
-export const REPOSITORY_CHANGED =
-  "The repository changed while this was waiting; nothing was run.";
+export const REPOSITORY_CHANGED = "The repository changed while this was waiting; nothing was run.";
 
 /**
  * `runMutating` options for a mutation that rewrites the index or worktree
@@ -56,10 +55,7 @@ export const REFETCH_SELECTION_KINDS = new Set([
  * Files a `Guarded<T>` result's verdict with the harness store, and clears the
  * last verdict for an action that carried none.
  */
-export function recordPolicyVerdict(
-  result: unknown,
-  repoPath: string,
-): PolicyVerdict | undefined {
+export function recordPolicyVerdict(result: unknown, repoPath: string): PolicyVerdict | undefined {
   if (result && typeof result === "object" && "policy" in result) {
     const policy = (result as { policy: PolicyVerdict }).policy;
     if (policy && typeof policy.status === "string") {
@@ -83,11 +79,7 @@ export interface MutationRunnerDeps {
   sessionById(id: string): RepoSession | undefined;
   activeId(): string | null;
   resolveTarget(target: MutationTarget): RepoSession | null;
-  applyToSession(
-    id: string,
-    generation: number,
-    patch: Partial<RepoSession>,
-  ): boolean;
+  applyToSession(id: string, generation: number, patch: Partial<RepoSession>): boolean;
   refresh(repoPath?: string, facet?: HydrationFacet): Promise<void>;
   selectFileDiff(filePath: string, isStaged: boolean): Promise<void>;
   markEchoSuccess(path: string): void;
@@ -154,12 +146,16 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     } catch (first: unknown) {
       const refusal = readIpcError(first);
       if (refusal?.kind !== "repository_trust_required" || !deps.requestTrust) throw first;
-      const named = refusal.detail && typeof refusal.detail === "object" ? (refusal.detail as { path?: unknown }).path : undefined;
+      const named =
+        refusal.detail && typeof refusal.detail === "object" ? (refusal.detail as { path?: unknown }).path : undefined;
       // The refusal's path is asked about only when it belongs to the acting
       // tab (the tab's own checkout or a folder inside it); a refusal about
       // another repository never raises a prompt for it from this tab's action.
       const options = { caseInsensitive: isCaseInsensitiveFs() };
-      const belongs = typeof named === "string" && named !== "" && (sameRepo(named, path, options) || named.startsWith(`${path.replace(/[\\/]+$/, "")}/`));
+      const belongs =
+        typeof named === "string" &&
+        named !== "" &&
+        (sameRepo(named, path, options) || named.startsWith(`${path.replace(/[\\/]+$/, "")}/`));
       const trusted = await deps.requestTrust(belongs ? (named as string) : path);
       if (trusted === null) throw new IpcError("repository_trust_required", MUTATION_NOT_TRUSTED, refusal.detail);
       return await action(path);
@@ -211,8 +207,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     }
     const path = session.path;
     const generation = session.generation;
-    const finishActivity =
-      opts.trackActivity === false ? () => {} : beginMutation(path, kind);
+    const finishActivity = opts.trackActivity === false ? () => {} : beginMutation(path, kind);
     const release = await enterPathQueue(path);
     let succeeded = false;
     let refreshed = false;
@@ -241,10 +236,8 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       });
       const still = deps.sessionById(session.id);
       if (still && still.generation === generation && !opts.skipRefresh) {
-        const operationLive =
-          still.operation.operation !== null || still.operation.probeFailed;
-        const refreshFacet: HydrationFacet =
-          opts.facet && still.hasHydrated && !operationLive ? opts.facet : "all";
+        const operationLive = still.operation.operation !== null || still.operation.probeFailed;
+        const refreshFacet: HydrationFacet = opts.facet && still.hasHydrated && !operationLive ? opts.facet : "all";
         await deps.refresh(path, refreshFacet);
         refreshed = true;
         if (
@@ -259,9 +252,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         }
       }
       const output = mutationOutput<T>(result);
-      return output === undefined
-        ? { ok: true, policy }
-        : { ok: true, policy, output };
+      return output === undefined ? { ok: true, policy } : { ok: true, policy, output };
     } catch (err: unknown) {
       const error = describeError(err, "repo");
       harnessStore.recordAction({ repoPath: path, kind, label, ok: false });
@@ -273,9 +264,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
         ok: false,
         error,
         cause: err,
-        surfaced:
-          deps.activeId() === session.id &&
-          deps.sessionById(session.id)?.error === error,
+        surfaced: deps.activeId() === session.id && deps.sessionById(session.id)?.error === error,
       };
     } finally {
       release();

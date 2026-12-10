@@ -19,10 +19,14 @@
 <a href="/projects/lane" id="repo">Open</a>
 <Field name="project" for="harness" />
 <p>Manvi policy, the code map, checks, Settings and a run</p>
-<style>
-  .attempt-lane { content: "project"; }
-</style>
 <p>The log couldn't be read</p>
 <p>{item.reason === "could not run" ? "Done" : "Open"} {invoke("could not")}</p>
 {#if state === "could not"}<p>Done</p>{/if}
+
 <!-- A comment: the scan could not run. -->
+
+<style>
+  .attempt-lane {
+    content: "project";
+  }
+</style>

@@ -3,10 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "GlobalCleaner.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "GlobalCleaner.svelte"), "utf8");
 
 const refreshBody = () => {
   const start = source.indexOf("async function refresh()");
@@ -62,13 +59,23 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
       "Judge uncommitted work per directory, not per repository",
       "Remove stale linked worktrees",
       "Remove agent scratch builds",
-    ]) expect(source).toContain(`ariaLabel="${label}"`);
-    for (const key of ["worktree_caches", "per_tree_vetoes", "prune_worktrees", "worktree_idle_days", "agent_scratch_builds", "agent_scratch_days"]) expect(source).toContain(`"${key}"`);
+    ])
+      expect(source).toContain(`ariaLabel="${label}"`);
+    for (const key of [
+      "worktree_caches",
+      "per_tree_vetoes",
+      "prune_worktrees",
+      "worktree_idle_days",
+      "agent_scratch_builds",
+      "agent_scratch_days",
+    ])
+      expect(source).toContain(`"${key}"`);
     expect(source).toContain("scopesOf(draft)");
     expect(source).toContain("[7, 14, 30, 90]");
   });
   it("shows the evidence for each agent scratch candidate, what was left alone, and temp directories it only lists", () => {
-    for (const marker of ["candidate-evidence", "kept-items", "leaked-temp", "never removed"]) expect(source).toContain(marker);
+    for (const marker of ["candidate-evidence", "kept-items", "leaked-temp", "never removed"])
+      expect(source).toContain(marker);
     expect(source).toContain("row.evidence");
     expect(source).toContain("inventory.kept");
     expect(source).toContain("inventory.leaked_temp");
@@ -84,12 +91,15 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
     expect(source).toContain("not cleaned by Waylode");
     expect(source).toContain("at least ");
     expect(source).toContain("long_lived_paths: paths(longLivedText)");
-    const section = source.slice(source.indexOf('data-testid="long-lived"'), source.indexOf("These are current logical sizes."));
+    const section = source.slice(
+      source.indexOf('data-testid="long-lived"'),
+      source.indexOf("These are current logical sizes."),
+    );
     expect(section).not.toMatch(/<button|onclick|Checkbox/);
     expect(source).toContain("could not be checked");
     expect(source).toContain('row.path.startsWith("/")');
     expect(source).toContain("not limited to the roots above");
-    expect(source).toContain("folders that newly match since your inspection are included");
+    expect(source.replace(/\s+/g, " ")).toContain("folders that newly match since your inspection are included");
     expect(source).toContain("approval lapses 30 days");
   });
 
@@ -100,8 +110,8 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
   });
 
   it("saves scopes and the clone budget through the draft, edited and cmd_cleaner_save flow", () => {
-    expect(source).toContain("draft.scopes = { ...scopesOf(draft), [key]: value }; edited();");
-    expect(source).toContain("draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value }; edited();");
+    expect(source).toMatch(/draft\.scopes = \{ \.\.\.scopesOf\(draft\), \[key\]: value \};\s*edited\(\);/);
+    expect(source).toMatch(/draft\.clone_budget = \{ \.\.\.cloneBudgetOf\(draft\), \[key\]: value \};\s*edited\(\);/);
     expect(source).toContain('invoke<CleanerState>("cmd_cleaner_save", { config })');
   });
 

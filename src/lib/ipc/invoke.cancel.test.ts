@@ -7,7 +7,12 @@ const CANCEL_READ_COMMAND = "cmd_cancel_read";
 
 /** A backend that answers each call when the test says so. */
 function backend() {
-  const pending: Array<{ cmd: string; args: Record<string, unknown> | undefined; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: Record<string, unknown> | undefined;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const raw = vi.fn(
     (cmd: string, args?: Record<string, unknown>) =>
       new Promise<unknown>((answer, fail) => {
@@ -200,7 +205,9 @@ describe("a call without a signal, or to a read that cannot be stopped, is sent 
   it("ids do not repeat across calls", async () => {
     const b = backend();
     for (let n = 0; n < 5; n += 1) {
-      void b.invoke(DIFF, { repoPath: "/r", commitId: String(n) }, { signal: new AbortController().signal }).catch(() => undefined);
+      void b
+        .invoke(DIFF, { repoPath: "/r", commitId: String(n) }, { signal: new AbortController().signal })
+        .catch(() => undefined);
     }
     await settle();
     const ids = new Set(b.sent(DIFF).map((call) => call.args?.requestId));

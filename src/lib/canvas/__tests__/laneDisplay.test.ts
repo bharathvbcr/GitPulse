@@ -9,9 +9,7 @@ import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "../laneDispla
  * hit-testing drift off the drawn pixels.
  */
 
-function row(
-  overrides: Partial<VisualCommitRow> & { id: string },
-): VisualCommitRow {
+function row(overrides: Partial<VisualCommitRow> & { id: string }): VisualCommitRow {
   return {
     parent_ids: [],
     summary: "s",
@@ -112,14 +110,8 @@ describe("collectLiveLanes", () => {
 
 describe("maxOccupiedLane", () => {
   it("returns the highest occupied column, holes included", () => {
-    const gapped = [
-      row({ id: "a", lane: 0, active_lanes: [0, 8] }),
-      row({ id: "b", lane: 8, active_lanes: [8] }),
-    ];
-    const dense = [
-      row({ id: "a", lane: 0, active_lanes: [0, 1] }),
-      row({ id: "b", lane: 1, active_lanes: [1] }),
-    ];
+    const gapped = [row({ id: "a", lane: 0, active_lanes: [0, 8] }), row({ id: "b", lane: 8, active_lanes: [8] })];
+    const dense = [row({ id: "a", lane: 0, active_lanes: [0, 1] }), row({ id: "b", lane: 1, active_lanes: [1] })];
     // A branch on column 8 needs the gutter to reach column 8 — collapsing
     // the hole is exactly the repacking this module no longer does.
     expect(maxOccupiedLane(gapped)).toBe(8);
@@ -131,9 +123,7 @@ describe("maxOccupiedLane", () => {
       row({
         id: "child",
         lane: 0,
-        connections: [
-          { from_lane: 0, to_lane: 6, to_row_offset: 1, is_merge: true, color_index: 1 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 6, to_row_offset: 1, is_merge: true, color_index: 1 }],
       }),
     ];
     const danglingHop = [
@@ -158,20 +148,13 @@ describe("maxOccupiedLane", () => {
 
   it("stays zero for empty or NaN-only rows", () => {
     expect(maxOccupiedLane([])).toBe(0);
-    expect(
-      maxOccupiedLane([
-        row({ id: "n", lane: Number.NaN, active_lanes: [Number.NaN] }),
-      ]),
-    ).toBe(0);
+    expect(maxOccupiedLane([row({ id: "n", lane: Number.NaN, active_lanes: [Number.NaN] })])).toBe(0);
   });
 });
 
 describe("liveLanesByRow", () => {
   it("reports each row's occupancy and memoizes on array identity", () => {
-    const rows = [
-      row({ id: "a", lane: 0, active_lanes: [0, 8] }),
-      row({ id: "b", lane: 8, active_lanes: [8] }),
-    ];
+    const rows = [row({ id: "a", lane: 0, active_lanes: [0, 8] }), row({ id: "b", lane: 8, active_lanes: [8] })];
     const first = liveLanesByRow(rows);
     expect(first[0]).toEqual([0, 8]);
     expect(first[1]).toEqual([8]);

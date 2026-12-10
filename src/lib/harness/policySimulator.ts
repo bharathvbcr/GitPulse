@@ -73,9 +73,7 @@ export async function simulatePolicyCommand(
   });
 }
 
-export async function createCapabilityGrant(
-  input: CreateCapabilityGrantInput,
-): Promise<CapabilityGrant> {
+export async function createCapabilityGrant(input: CreateCapabilityGrantInput): Promise<CapabilityGrant> {
   return invoke<CapabilityGrant>("cmd_create_capability_grant", {
     repoPath: input.repoPath,
     ttlSecs: input.ttlSecs,
@@ -90,10 +88,7 @@ export async function listCapabilityGrants(repoPath: string): Promise<Capability
   return invoke<CapabilityGrant[]>("cmd_list_capability_grants", { repoPath });
 }
 
-export async function revokeCapabilityGrant(
-  repoPath: string,
-  grantId: string,
-): Promise<boolean> {
+export async function revokeCapabilityGrant(repoPath: string, grantId: string): Promise<boolean> {
   return invoke<boolean>("cmd_revoke_capability_grant", { repoPath, grantId });
 }
 

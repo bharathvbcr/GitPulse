@@ -1,7 +1,15 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import { get, writable } from "svelte/store";
 import { IpcError } from "../../ipc/invoke";
-import { createRepoStore, repositoryTrustRefused, STATS_DRAIN_MAX_BATCHES, STATS_PUBLISH_EVERY, pathsTrustedForBackground, type BranchInfo, type InvokeFn } from "../repoStore";
+import {
+  createRepoStore,
+  repositoryTrustRefused,
+  STATS_DRAIN_MAX_BATCHES,
+  STATS_PUBLISH_EVERY,
+  pathsTrustedForBackground,
+  type BranchInfo,
+  type InvokeFn,
+} from "../repoStore";
 import { memoryStorage, STORAGE_KEY_WORKSPACE } from "../../repos/persist";
 import { STATUS_POLL_INTERVAL_MS } from "../../repos/statusPoll";
 import { BACKGROUND_REFRESH_MIN_MS, WATCHER_REFRESH_DEBOUNCE_MS } from "../../repos/watcherRefresh";
@@ -88,7 +96,9 @@ function snapshotFor(path: string) {
         files_changed: 0,
       },
     ],
-    statuses: [{ path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }],
+    statuses: [
+      { path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+    ],
     tags: [],
   };
 }
@@ -182,10 +192,8 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
     if (cmd === "cmd_unwatch_repo") return undefined as never;
     if (cmd === "cmd_note_tab_activated") return undefined as never;
     if (cmd === "cmd_set_recent_menu") return undefined as never;
-    if (cmd === "cmd_get_file_diff")
-      return { text: `diff ${args?.filePath}`, truncated: false } as never;
-    if (cmd === "cmd_get_commit_diff")
-      return { text: `commit ${args?.commitId}`, truncated: false } as never;
+    if (cmd === "cmd_get_file_diff") return { text: `diff ${args?.filePath}`, truncated: false } as never;
+    if (cmd === "cmd_get_commit_diff") return { text: `commit ${args?.commitId}`, truncated: false } as never;
     throw new Error(`unexpected command ${cmd}`);
   };
   return invokeFn;
@@ -205,33 +213,44 @@ function makeStore(invoke: InvokeFn = makeInvoke()) {
 
 describe("explicit repository trust", () => {
   afterEach(() => cancelPrompt());
-  const preview = { path: "/canonical/repo", git_dir: "/canonical/repo/.git", common_dir: "/canonical/repo/.git", identity: "opaque-native-identity", scope: "none", worktrees: 1 };
+  const preview = {
+    path: "/canonical/repo",
+    git_dir: "/canonical/repo/.git",
+    common_dir: "/canonical/repo/.git",
+    identity: "opaque-native-identity",
+    scope: "none",
+    worktrees: 1,
+  };
 
-  it.each([false, true])("does no repository work before approval, including broken-tab restore (%s)", async allowBroken => {
-    const calls: string[] = [];
-    const invokeFn: InvokeFn = async command => {
-      calls.push(command);
-      if (command === "cmd_resolve_repo") throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
-      if (command === "cmd_repository_trust") return preview as never;
-      throw new Error(`Unexpected pre-trust work: ${command}`);
-    };
-    const { store, graph } = makeStore(invokeFn);
-    const opening = store.openRepo("/alias", { allowBroken });
-    await vi.waitFor(() => expect(get(promptState)?.options.title).toBe("Trust this repository?"));
-    expect(get(store).currentPath).toBeNull();
-    expect(get(store).openTabs).toEqual([]);
-    expect(graph.loaded).toEqual([]);
-    // The prompt may also offer the repository's parent folder, so it reads that
-    // folder's metadata (`cmd_inspect_trusted_folder`: a directory snapshot, no
-    // Git, nothing of the repository). Here that read fails, so no folder is
-    // offered and the prompt is the plain one asserted above.
-    const beforeApproval = ["cmd_resolve_repo", "cmd_repository_trust", "cmd_inspect_trusted_folder"];
-    expect(calls).toEqual(beforeApproval);
-    cancelPrompt();
-    expect(await opening).toBe(false);
-    expect(calls).toEqual(beforeApproval);
-    expect(get(store).currentPath).toBeNull();
-  });
+  it.each([false, true])(
+    "does no repository work before approval, including broken-tab restore (%s)",
+    async (allowBroken) => {
+      const calls: string[] = [];
+      const invokeFn: InvokeFn = async (command) => {
+        calls.push(command);
+        if (command === "cmd_resolve_repo")
+          throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
+        if (command === "cmd_repository_trust") return preview as never;
+        throw new Error(`Unexpected pre-trust work: ${command}`);
+      };
+      const { store, graph } = makeStore(invokeFn);
+      const opening = store.openRepo("/alias", { allowBroken });
+      await vi.waitFor(() => expect(get(promptState)?.options.title).toBe("Trust this repository?"));
+      expect(get(store).currentPath).toBeNull();
+      expect(get(store).openTabs).toEqual([]);
+      expect(graph.loaded).toEqual([]);
+      // The prompt may also offer the repository's parent folder, so it reads that
+      // folder's metadata (`cmd_inspect_trusted_folder`: a directory snapshot, no
+      // Git, nothing of the repository). Here that read fails, so no folder is
+      // offered and the prompt is the plain one asserted above.
+      const beforeApproval = ["cmd_resolve_repo", "cmd_repository_trust", "cmd_inspect_trusted_folder"];
+      expect(calls).toEqual(beforeApproval);
+      cancelPrompt();
+      expect(await opening).toBe(false);
+      expect(calls).toEqual(beforeApproval);
+      expect(get(store).currentPath).toBeNull();
+    },
+  );
 
   it("grants only the displayed identity, then resolves again before publishing", async () => {
     let approved = false;
@@ -249,7 +268,10 @@ describe("explicit repository trust", () => {
         order.push("grant");
         return undefined as never;
       },
-      cmd_watch_repo: async () => { order.push("watch"); return preview.path as never; },
+      cmd_watch_repo: async () => {
+        order.push("watch");
+        return preview.path as never;
+      },
     });
     const { store } = makeStore(invokeFn);
     const opening = store.openRepo("/alias");
@@ -265,11 +287,17 @@ describe("explicit repository trust", () => {
   });
 
   it("keeps a changed or failed grant closed even during restore", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_resolve_repo: async () => { throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED"); },
-      cmd_repository_trust: async () => preview as never,
-      cmd_grant_repository_trust: async () => { throw new Error("Repository changed while trust was being requested"); },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async () => {
+          throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED");
+        },
+        cmd_repository_trust: async () => preview as never,
+        cmd_grant_repository_trust: async () => {
+          throw new Error("Repository changed while trust was being requested");
+        },
+      }),
+    );
     const opening = store.openRepo("/alias", { allowBroken: true });
     await vi.waitFor(() => expect(get(promptState)).not.toBeNull());
     completePrompt(true);
@@ -354,7 +382,10 @@ describe("restored untrusted tabs", () => {
         command !== "cmd_repository_trust" &&
         command !== "cmd_grant_repository_trust"
       ) {
-        throw new IpcError("repository_trust_required", `REPOSITORY_TRUST_REQUIRED: Open ${REFUSED} in GitPulse and trust it`);
+        throw new IpcError(
+          "repository_trust_required",
+          `REPOSITORY_TRUST_REQUIRED: Open ${REFUSED} in GitPulse and trust it`,
+        );
       }
       return base(command, args);
     };
@@ -469,18 +500,15 @@ describe("restored untrusted tabs", () => {
     expect(later).not.toContain("cmd_workspace_sync");
     const followedUp = sync.mock.calls as [string | null, readonly string[]][];
     expect(followedUp.some(([root, paths]) => root === REFUSED || paths.includes(REFUSED))).toBe(false);
-    expect(
-      init.mock.calls.some(([scope]) =>
-        scope.activeKey === REFUSED || scope.retainedKeys.includes(REFUSED),
-      ),
-    ).toBe(false);
+    expect(init.mock.calls.some(([scope]) => scope.activeKey === REFUSED || scope.retainedKeys.includes(REFUSED))).toBe(
+      false,
+    );
   });
 });
 
 describe("a snapshot deferred under load", () => {
   afterEach(() => vi.useRealTimers());
-  const DEFERRAL =
-    "git status deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner";
+  const DEFERRAL = "git status deferred under load after 2.013s: the git spawn rate limit admitted nothing sooner";
 
   // Composed the way the app composes it: the store over the one IPC entry
   // point, which owns the retry (src/lib/ipc/invoke.ts).
@@ -576,12 +604,16 @@ describe("repository content revisions", () => {
   it("never publishes a superseded or failed snapshot as fresh content", async () => {
     const slow = deferred<unknown>();
     let call = 0;
-    const { store } = makeStore(makeInvoke({ cmd_get_status: async () => {
-      call++;
-      if (call === 2) return slow.promise as never;
-      if (call === 4) throw new Error("snapshot unavailable");
-      return snapshotFor("/r/content").statuses as never;
-    } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          call++;
+          if (call === 2) return slow.promise as never;
+          if (call === 4) throw new Error("snapshot unavailable");
+          return snapshotFor("/r/content").statuses as never;
+        },
+      }),
+    );
     await store.openRepo("/r/content");
     const opened = get(store.contentRevisions)["/r/content"];
     // The second refresh waits for the slow first one and reads once more
@@ -609,8 +641,8 @@ describe("repository content revisions", () => {
     expect(get(store.contentRevisions)["/r/content"]).not.toBe(initial);
     for (let i = 0; i < 20; i++) {
       const activeId = get(store).activeTabId;
-    if (!activeId) throw new Error("approved repository did not become active");
-    await store.closeTab(activeId);
+      if (!activeId) throw new Error("approved repository did not become active");
+      await store.closeTab(activeId);
       await store.openRepo(`/r/content-${i}`);
       expect(Object.keys(get(store.contentRevisions))).toHaveLength(1);
     }
@@ -841,9 +873,7 @@ describe("repoStore tabs", () => {
       const storage = memoryStorage({
         [STORAGE_KEY_WORKSPACE]: JSON.stringify({
           version: 1,
-          tabs: [
-            { path: "/r/alpha", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
-          ],
+          tabs: [{ path: "/r/alpha", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null }],
           activePath: "/r/alpha",
           recents: [],
           lastClosed: [],
@@ -918,13 +948,19 @@ describe("repoStore tabs", () => {
       // keeps running under Sessions, and the question says so.
       const graph = makeGraph();
       const store = createRepoStore({
-        invoke: makeInvoke(), storage: memoryStorage(), caseInsensitive: true, graph: graph.api, filter: makeFilter(),
+        invoke: makeInvoke(),
+        storage: memoryStorage(),
+        caseInsensitive: true,
+        graph: graph.api,
+        filter: makeFilter(),
         terminals: { countFor: () => 3, hostedFor: () => 2 },
       });
       await store.openRepo("/r/alpha");
       const closing = store.closeTab(get(store).activeTabId!);
       await vi.waitFor(() => expect(get(promptState)?.options.title).toBe("End 3 terminal sessions?"));
-      expect(get(promptState)?.options.message).toContain("2 of them are agents working in another worktree of this repository, hosted here; they keep running.");
+      expect(get(promptState)?.options.message).toContain(
+        "2 of them are agents working in another worktree of this repository, hosted here; they keep running.",
+      );
       cancelPrompt();
       await closing;
       expect(get(store).openTabs).toHaveLength(1);
@@ -1368,9 +1404,12 @@ describe("repoStore tabs", () => {
       store.flushPersistedWorkspace();
       // The search box is debounced state: it waits for the persist timer.
       filter.setSearch("needle");
-      const read = () => (JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
-        tabs?: Array<{ searchQuery?: string }>;
-      }).tabs?.[0]?.searchQuery ?? "";
+      const read = () =>
+        (
+          JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
+            tabs?: Array<{ searchQuery?: string }>;
+          }
+        ).tabs?.[0]?.searchQuery ?? "";
       expect(read()).toBe("");
       for (const fn of listeners.get("pagehide") ?? []) fn();
       expect(read()).toBe("needle");
@@ -1841,9 +1880,27 @@ describe("repoStore branch stats", () => {
       branchFor("feature-c", "tip-c"),
     ];
     const batches = [
-      { compared_to: `${path}-main`, updates: [churnFor("feature-a", "tip-a", 11)], computed: 1, cached: 0, capped: true },
-      { compared_to: `${path}-main`, updates: [churnFor("feature-b", "tip-b", 22)], computed: 1, cached: 0, capped: true },
-      { compared_to: `${path}-main`, updates: [churnFor("feature-c", "tip-c", 33)], computed: 1, cached: 0, capped: false },
+      {
+        compared_to: `${path}-main`,
+        updates: [churnFor("feature-a", "tip-a", 11)],
+        computed: 1,
+        cached: 0,
+        capped: true,
+      },
+      {
+        compared_to: `${path}-main`,
+        updates: [churnFor("feature-b", "tip-b", 22)],
+        computed: 1,
+        cached: 0,
+        capped: true,
+      },
+      {
+        compared_to: `${path}-main`,
+        updates: [churnFor("feature-c", "tip-c", 33)],
+        computed: 1,
+        cached: 0,
+        capped: false,
+      },
     ];
     let calls = 0;
     const invoke = makeInvoke({
@@ -1888,9 +1945,7 @@ describe("repoStore branch stats", () => {
     const sums: number[] = [];
     store.subscribe((s) => {
       if (s.currentPath !== path) return;
-      sums.push(
-        s.branches.filter((b) => b.name.startsWith("f-")).reduce((n, b) => n + b.additions, 0)
-      );
+      sums.push(s.branches.filter((b) => b.name.startsWith("f-")).reduce((n, b) => n + b.additions, 0));
     });
     await store.openRepo(path);
     await flushMicro();
@@ -1966,10 +2021,7 @@ describe("repoStore branch stats", () => {
       cmd_branch_stats: async () =>
         ({
           compared_to: `${path}-main`,
-          updates: [
-            churnFor("origin/foo", "tip-local", 3),
-            churnFor("origin/foo", "tip-remote", 9, true, "origin"),
-          ],
+          updates: [churnFor("origin/foo", "tip-local", 3), churnFor("origin/foo", "tip-remote", 9, true, "origin")],
           computed: 2,
           cached: 0,
           capped: false,
@@ -2028,7 +2080,13 @@ describe("repoStore branch stats", () => {
             capped: true,
           } as never;
         }
-        return { compared_to: `${path}-main`, updates: [churnFor("feat", "tip-f", 5)], computed: 1, cached: 0, capped: false } as never;
+        return {
+          compared_to: `${path}-main`,
+          updates: [churnFor("feat", "tip-f", 5)],
+          computed: 1,
+          cached: 0,
+          capped: false,
+        } as never;
       },
     });
     const { store } = makeStore(invoke);
@@ -2079,9 +2137,10 @@ describe("repoStore status poll lifecycle", () => {
   function pollSpies() {
     const setSpy = vi.spyOn(globalThis, "setTimeout");
     const clearSpy = vi.spyOn(globalThis, "clearTimeout");
-    const arms = () => setSpy.mock.calls
-      .map((call, index) => ({ delay: call[1], handle: setSpy.mock.results[index]?.value }))
-      .filter((row) => row.delay === STATUS_POLL_INTERVAL_MS || row.delay === STATUS_POLL_INTERVAL_MS * 4);
+    const arms = () =>
+      setSpy.mock.calls
+        .map((call, index) => ({ delay: call[1], handle: setSpy.mock.results[index]?.value }))
+        .filter((row) => row.delay === STATUS_POLL_INTERVAL_MS || row.delay === STATUS_POLL_INTERVAL_MS * 4);
     return { setSpy, clearSpy, arms };
   }
 
@@ -2104,10 +2163,16 @@ describe("repoStore status poll lifecycle", () => {
   it("tells subscribers what a poll found moved, since the watcher cannot see nested edits", async () => {
     vi.useFakeTimers();
     let edited = false;
-    const row = { path: "docs/guide.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 };
+    const row = {
+      path: "docs/guide.md",
+      status_code: "M",
+      is_staged: false,
+      is_conflicted: false,
+      additions: 1,
+      deletions: 0,
+    };
     const invoke = makeInvoke({
-      cmd_get_status: async (_cmd, args) =>
-        (edited ? [row] : snapshotFor(String(args?.repoPath)).statuses) as never,
+      cmd_get_status: async (_cmd, args) => (edited ? [row] : snapshotFor(String(args?.repoPath)).statuses) as never,
     });
     const { store } = makeStore(invoke);
     await store.openRepo("/r/poll-nested");
@@ -2117,7 +2182,9 @@ describe("repoStore status poll lifecycle", () => {
     expect(heard, "a quiet poll announces nothing").toEqual([]);
     edited = true;
     await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 100);
-    expect(heard).toEqual([{ path: "/r/poll-nested", kinds: ["worktree", "documents"], paths: ["docs/guide.md", "README.md"] }]);
+    expect(heard).toEqual([
+      { path: "/r/poll-nested", kinds: ["worktree", "documents"], paths: ["docs/guide.md", "README.md"] },
+    ]);
     stop();
   });
 
@@ -2162,14 +2229,19 @@ describe("repoStore status poll lifecycle", () => {
     const doc = {
       hidden: true,
       visibilityState: "hidden" as DocumentVisibilityState,
-      addEventListener(_type: string, listener: () => void) { listeners.add(listener); },
-      removeEventListener(_type: string, listener: () => void) { listeners.delete(listener); },
+      addEventListener(_type: string, listener: () => void) {
+        listeners.add(listener);
+      },
+      removeEventListener(_type: string, listener: () => void) {
+        listeners.delete(listener);
+      },
     };
     vi.stubGlobal("document", doc);
     const setSpy = vi.spyOn(globalThis, "setTimeout");
     const { store } = makeStore();
     await store.openRepo("/r/poll-hidden");
-    const pollDelays = () => setSpy.mock.calls.map((call) => call[1]).filter((delay) => delay === STATUS_POLL_INTERVAL_MS);
+    const pollDelays = () =>
+      setSpy.mock.calls.map((call) => call[1]).filter((delay) => delay === STATUS_POLL_INTERVAL_MS);
     expect(pollDelays()).toHaveLength(0);
 
     doc.hidden = false;
@@ -2194,7 +2266,9 @@ describe("repoStore status poll lifecycle", () => {
       removeEventListener(_type: string, _listener: () => void) {},
     };
     const frame = {
-      addEventListener(type: string, listener: () => void) { frameListeners.push({ type, listener }); },
+      addEventListener(type: string, listener: () => void) {
+        frameListeners.push({ type, listener });
+      },
       removeEventListener(type: string, listener: () => void) {
         const index = frameListeners.findIndex((entry) => entry.type === type && entry.listener === listener);
         if (index >= 0) frameListeners.splice(index, 1);
@@ -2207,9 +2281,10 @@ describe("repoStore status poll lifecycle", () => {
     const scopes = vi.spyOn(autoInit, "setScope");
     const { store } = makeStore();
     await store.openRepo("/r/poll-blur");
-    const pollArms = () => setSpy.mock.calls
-      .map((call, index) => ({ delay: call[1], handle: setSpy.mock.results[index]?.value }))
-      .filter((row) => row.delay === STATUS_POLL_INTERVAL_MS);
+    const pollArms = () =>
+      setSpy.mock.calls
+        .map((call, index) => ({ delay: call[1], handle: setSpy.mock.results[index]?.value }))
+        .filter((row) => row.delay === STATUS_POLL_INTERVAL_MS);
     const fire = (type: string) => {
       for (const entry of frameListeners) if (entry.type === type) entry.listener();
     };
@@ -2314,9 +2389,7 @@ describe("repoStore watcher coalescing", () => {
     expect(loaded["/r/active"]).toBe(60);
     // Was 60; now at most one per floor, and the last event is still paid.
     expect(loaded["/r/busy-bg"]).toBeGreaterThanOrEqual(1);
-    expect(loaded["/r/busy-bg"]).toBeLessThanOrEqual(
-      1 + Math.ceil(150_000 / BACKGROUND_REFRESH_MIN_MS),
-    );
+    expect(loaded["/r/busy-bg"]).toBeLessThanOrEqual(1 + Math.ceil(150_000 / BACKGROUND_REFRESH_MIN_MS));
   });
 
   it("lets an activation's hydrate stand in for a background tab's owed refresh", async () => {
@@ -2392,7 +2465,10 @@ describe("repoStore watcher coalescing", () => {
     log.length = 0;
     await store.activateTab(firstId, { force: true });
     expect(log.length, "the forced activation hydrated").toBeGreaterThan(0);
-    expect(log.some(([cmd]) => cmd === "cmd_note_tab_activated"), "restore presents, nobody clicked").toBe(false);
+    expect(
+      log.some(([cmd]) => cmd === "cmd_note_tab_activated"),
+      "restore presents, nobody clicked",
+    ).toBe(false);
   });
 
   it("hydrates anyway when the activation note fails", async () => {
@@ -2563,8 +2639,7 @@ describe("repoStore diff selection", () => {
     const slowCommit = deferred<string>();
     const invoke = makeInvoke({
       cmd_get_commit_diff: async () => slowCommit.promise as never,
-      cmd_get_file_diff: async (_cmd, args) =>
-        ({ text: `diff ${args?.filePath}`, truncated: false }) as never,
+      cmd_get_file_diff: async (_cmd, args) => ({ text: `diff ${args?.filePath}`, truncated: false }) as never,
     });
     const { store } = makeStore(invoke);
     await store.openRepo("/r/race-mixed");
@@ -2658,12 +2733,20 @@ describe("repoStore diff selection", () => {
       if (paths.length === 1) await first.promise;
       return undefined as never;
     };
-    const { store } = makeStore(makeInvoke({
-      cmd_get_status: async () => ["a.ts", "b.ts"].map((path) => ({
-        path, status_code: "M", is_staged, is_conflicted: false, additions: 1, deletions: 0,
-      })) as never,
-      cmd_change_index: mutate,
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () =>
+          ["a.ts", "b.ts"].map((path) => ({
+            path,
+            status_code: "M",
+            is_staged,
+            is_conflicted: false,
+            additions: 1,
+            deletions: 0,
+          })) as never,
+        cmd_change_index: mutate,
+      }),
+    );
     await store.openRepo("/r/origin");
     const batch = is_staged ? store.unstageAll() : store.stageAll();
     await store.openRepo("/r/other");
@@ -2683,7 +2766,8 @@ describe("repoStore diff selection", () => {
         ] as never,
       cmd_change_index: async (_cmd, args) => {
         const selected = args?.filePaths;
-        if (!Array.isArray(selected) || !selected.every((p: unknown) => typeof p === "string")) throw new Error("Invalid selection");
+        if (!Array.isArray(selected) || !selected.every((p: unknown) => typeof p === "string"))
+          throw new Error("Invalid selection");
         (args?.action === "stage" ? staged : unstaged).push(...selected);
         return selected.length as never;
       },
@@ -2698,11 +2782,30 @@ describe("repoStore diff selection", () => {
 
   it.each([false, true])("unstaging a rename includes both index paths (all=%s)", async (all) => {
     const calls: unknown[] = [];
-    const { store } = makeStore(makeInvoke({
-      cmd_get_status: async () => [{ path: "new.txt", old_path: "old.txt", status_code: "R ", is_staged: true, is_conflicted: false, additions: 0, deletions: 0 }] as never,
-      cmd_unstage_file: async (_cmd, args) => { calls.push(args); return undefined as never; },
-      cmd_change_index: async (_cmd, args) => { calls.push(args); return undefined as never; },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () =>
+          [
+            {
+              path: "new.txt",
+              old_path: "old.txt",
+              status_code: "R ",
+              is_staged: true,
+              is_conflicted: false,
+              additions: 0,
+              deletions: 0,
+            },
+          ] as never,
+        cmd_unstage_file: async (_cmd, args) => {
+          calls.push(args);
+          return undefined as never;
+        },
+        cmd_change_index: async (_cmd, args) => {
+          calls.push(args);
+          return undefined as never;
+        },
+      }),
+    );
     await store.openRepo("/r/rename");
     expect((await (all ? store.unstageAll() : store.unstageFile("new.txt"))).ok).toBe(true);
     expect(calls).toEqual([{ repoPath: "/r/rename", filePaths: ["new.txt", "old.txt"], action: "unstage" }]);
@@ -2712,13 +2815,21 @@ describe("repoStore diff selection", () => {
     const refreshed = deferred<unknown>();
     const refreshStarted = deferred<unknown>();
     let mutated = false;
-    const { store } = makeStore(makeInvoke({
-      cmd_change_index: async () => { mutated = true; throw new Error("Index update stopped after 128 of 129 selected paths: index.lock"); },
-      cmd_get_status: async () => {
-        if (mutated) { refreshStarted.resolve(undefined); await refreshed.promise; }
-        return snapshotFor("/r/batch").statuses as never;
-      },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_change_index: async () => {
+          mutated = true;
+          throw new Error("Index update stopped after 128 of 129 selected paths: index.lock");
+        },
+        cmd_get_status: async () => {
+          if (mutated) {
+            refreshStarted.resolve(undefined);
+            await refreshed.promise;
+          }
+          return snapshotFor("/r/batch").statuses as never;
+        },
+      }),
+    );
     await store.openRepo("/r/batch");
     const work = store.stageAll();
     await refreshStarted.promise;
@@ -2731,10 +2842,18 @@ describe("repoStore diff selection", () => {
 
   it("stageAll includes remaining working edits of a partially staged file", async () => {
     const calls: unknown[] = [];
-    const { store } = makeStore(makeInvoke({
-      cmd_get_status: async () => [{ path: "mixed.txt", status_code: "MM", is_staged: true, is_conflicted: false, additions: 3, deletions: 2 }] as never,
-      cmd_change_index: async (_cmd, args) => { calls.push(args); return undefined as never; },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () =>
+          [
+            { path: "mixed.txt", status_code: "MM", is_staged: true, is_conflicted: false, additions: 3, deletions: 2 },
+          ] as never,
+        cmd_change_index: async (_cmd, args) => {
+          calls.push(args);
+          return undefined as never;
+        },
+      }),
+    );
     await store.openRepo("/r/partial");
     expect((await store.stageAll()).ok).toBe(true);
     expect(calls).toEqual([{ repoPath: "/r/partial", filePaths: ["mixed.txt"], action: "stage" }]);
@@ -2752,24 +2871,37 @@ describe("repoStore diff selection", () => {
   it("bulk activity lasts through the final refresh and is counted once", async () => {
     const refreshed = deferred<unknown>();
     let mutated = false;
-    const { store } = makeStore(makeInvoke({
-      cmd_change_index: async () => { mutated = true; return undefined as never; },
-      cmd_get_status: async () => {
-        if (mutated) await refreshed.promise;
-        return snapshotFor("/r/batch").statuses as never;
-      },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_change_index: async () => {
+          mutated = true;
+          return undefined as never;
+        },
+        cmd_get_status: async () => {
+          if (mutated) await refreshed.promise;
+          return snapshotFor("/r/batch").statuses as never;
+        },
+      }),
+    );
     await store.openRepo("/r/batch");
     const work = store.stageAll();
     await vi.waitFor(() => expect(mutated).toBe(true));
     expect(get(store.mutationActivity)).toEqual({ "/r/batch": ["stage-all"] });
-    refreshed.resolve(undefined); await work;
+    refreshed.resolve(undefined);
+    await work;
     expect(get(store.mutationActivity)).toEqual({});
   });
 
   it("interactive rebase uses the same policy outcome and activity owner", async () => {
     const result = deferred<unknown>();
-    const { store } = makeStore(makeInvoke({ cmd_rebase_interactive: async () => { await result.promise; throw new Error("Rebase blocked"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_rebase_interactive: async () => {
+          await result.promise;
+          throw new Error("Rebase blocked");
+        },
+      }),
+    );
     await store.openRepo("/r/rebase");
     const work = store.rebaseInteractive("main", [{ commit_id: "a".repeat(40), action: "Pick" }]);
     expect(get(store.mutationActivity)).toEqual({ "/r/rebase": ["rebase"] });
@@ -2781,7 +2913,8 @@ describe("repoStore diff selection", () => {
   it("clear recents persists the empty list while retaining open and recently closed tabs", async () => {
     const storage = memoryStorage();
     const store = createRepoStore({ invoke: makeInvoke(), storage, graph: makeGraph().api, filter: makeFilter() });
-    await store.openRepo("/r/a"); await store.openRepo("/r/b");
+    await store.openRepo("/r/a");
+    await store.openRepo("/r/b");
     await store.closeActiveTab();
     const before = get(store);
     store.clearRecents();
@@ -3092,14 +3225,25 @@ describe("repoStore openTabs identity", () => {
 
 describe("repoStore field stores", () => {
   const file = (path: string, extra: Record<string, unknown> = {}) => ({
-    path, status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0, ...extra,
+    path,
+    status_code: "M",
+    is_staged: false,
+    is_conflicted: false,
+    additions: 1,
+    deletions: 0,
+    ...extra,
   });
 
   async function open(statuses: unknown[]) {
     let current = statuses;
     const { store } = makeStore(makeInvoke({ cmd_get_status: async () => current as never }));
     await store.openRepo("/r/fields");
-    return { store, set: (next: unknown[]) => { current = next; } };
+    return {
+      store,
+      set: (next: unknown[]) => {
+        current = next;
+      },
+    };
   }
 
   function watch<T>(readable: { subscribe: (run: (value: T) => void) => () => void }) {
@@ -3123,7 +3267,9 @@ describe("repoStore field stores", () => {
     expect(statuses.seen).toHaveLength(2);
     expect(statuses.seen[1]).toHaveLength(2);
     expect(branches.seen).toHaveLength(1);
-    statuses.stop(); branches.stop(); tabs.stop();
+    statuses.stop();
+    branches.stop();
+    tabs.stop();
   });
 
   it("with no repository open, a publish wakes no field-store subscriber", () => {
@@ -3141,11 +3287,18 @@ describe("repoStore field stores", () => {
     // The same shared empty array every time, and one nobody can push into.
     expect(Object.isFrozen(get(store.statuses))).toBe(true);
     expect(get(store.statuses)).toBe(get(store.branches));
-    statuses.stop(); branches.stop(); tabs.stop(); conflicts.stop();
+    statuses.stop();
+    branches.stop();
+    tabs.stop();
+    conflicts.stop();
   });
 
   it("counts conflicted and staged files once per statuses array", async () => {
-    const { store, set } = await open([file("a.ts", { is_conflicted: true }), file("b.ts", { is_staged: true }), file("c.ts", { is_staged: true })]);
+    const { store, set } = await open([
+      file("a.ts", { is_conflicted: true }),
+      file("b.ts", { is_staged: true }),
+      file("c.ts", { is_staged: true }),
+    ]);
     expect(get(store.conflictedCount)).toBe(1);
     expect(get(store.stagedCount)).toBe(2);
     expect(get(store).conflictedCount).toBe(1);
@@ -3169,7 +3322,10 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   ];
   type Store = ReturnType<typeof makeStore>["store"];
 
-  async function afterMutation(mutate: (store: Store) => Promise<unknown>, extra: Partial<Record<string, InvokeFn>> = {}) {
+  async function afterMutation(
+    mutate: (store: Store) => Promise<unknown>,
+    extra: Partial<Record<string, InvokeFn>> = {},
+  ) {
     let recording = false;
     const calls: string[] = [];
     const base = makeInvoke({
@@ -3201,8 +3357,14 @@ describe("repoStore index and worktree mutations refresh the status facet only",
   }
 
   const merge = {
-    kind: "Merge", current_step: null, total_steps: null, head_ref: "main", incoming_ref: "feature",
-    conflicted_paths: ["a.ts"], conflicted_total: 1, available: ["abort"],
+    kind: "Merge",
+    current_step: null,
+    total_steps: null,
+    head_ref: "main",
+    incoming_ref: "feature",
+    conflicted_paths: ["a.ts"],
+    conflicted_total: 1,
+    available: ["abort"],
   };
 
   it("with no operation in progress, staging re-reads neither the operation, the branches nor the revision", async () => {
@@ -3226,7 +3388,9 @@ describe("repoStore index and worktree mutations refresh the status facet only",
 
   it("an operation probe that failed is not taken for an idle repository", async () => {
     const { calls } = await afterMutation((s) => s.stageFile("a.ts"), {
-      cmd_repo_operation: async () => { throw new Error("probe failed"); },
+      cmd_repo_operation: async () => {
+        throw new Error("probe failed");
+      },
     });
     // The failed probe at open leaves `probeFailed`; the mutation re-asks.
     expect(calls).toContain("cmd_repo_operation");
@@ -3255,7 +3419,9 @@ describe("repoStore index and worktree mutations refresh the status facet only",
 
   it("a failed bulk index change recovers with the status facet only", async () => {
     const { calls, graphLoads } = await afterMutation((s) => s.stageAll(), {
-      cmd_change_index: async () => { throw new Error("Index update stopped: index.lock"); },
+      cmd_change_index: async () => {
+        throw new Error("Index update stopped: index.lock");
+      },
     });
     expect(calls).toContain("cmd_get_status");
     expect(calls).not.toContain("cmd_list_branches");
@@ -3537,7 +3703,16 @@ describe("repoStore background-refresh flicker hardening", () => {
       cmd_get_status: async () => {
         call += 1;
         if (call === armedAt) return stalePoll.promise as never;
-        return [{ path: `probe-${call}`, status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }] as never;
+        return [
+          {
+            path: `probe-${call}`,
+            status_code: "M",
+            is_staged: false,
+            is_conflicted: false,
+            additions: 1,
+            deletions: 0,
+          },
+        ] as never;
       },
     });
     const { store } = makeStore(invoke);
@@ -3551,7 +3726,9 @@ describe("repoStore background-refresh flicker hardening", () => {
     await refreshSettled;
     expect(get(store).statuses[0]?.path).not.toBe("probe-stale");
 
-    stalePoll.resolve([{ path: "probe-stale", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }] as never);
+    stalePoll.resolve([
+      { path: "probe-stale", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+    ] as never);
     await vi.advanceTimersByTimeAsync(1);
     await vi.advanceTimersByTimeAsync(1);
 
@@ -3663,8 +3840,7 @@ describe("repoStore parked operations", () => {
     // A merge parked in one repo must never bleed into another tab's banner.
     const { store } = makeStore(
       makeInvoke({
-        cmd_repo_operation: async (_cmd, args) =>
-          (String(args?.repoPath) === "/r/parked" ? mergeOp : null) as never,
+        cmd_repo_operation: async (_cmd, args) => (String(args?.repoPath) === "/r/parked" ? mergeOp : null) as never,
       }),
     );
     await store.openRepo("/r/parked");
@@ -3702,8 +3878,7 @@ describe("repoStore parked operations", () => {
     let conflicts = 2;
     const { store } = makeStore(
       makeInvoke({
-        cmd_repo_operation: async () =>
-          ({ ...mergeOp, conflicted_total: conflicts }) as never,
+        cmd_repo_operation: async () => ({ ...mergeOp, conflicted_total: conflicts }) as never,
       }),
     );
     await store.openRepo("/r/moving");
@@ -3831,9 +4006,7 @@ describe("repoStore workspace-wide operations", () => {
     const report = await store.runAcrossOpenRepos("fetch");
     expect(report.succeeded).toBe(2);
     expect(report.failed).toBe(1);
-    expect(report.results.find((r) => r.status === "failed")?.error).toContain(
-      "remote unreachable",
-    );
+    expect(report.results.find((r) => r.status === "failed")?.error).toContain("remote unreachable");
   });
 
   it("pulls rather than fetches when asked", async () => {
@@ -3889,17 +4062,20 @@ describe("repoStore workspace work-in-progress", () => {
       makeInvoke({
         cmd_get_status: async () => [] as never,
         cmd_stash_list: async () =>
-          ({ entries: [
-            {
-              index: 0,
-              selector: "stash@{0}",
-              oid: "abc123",
-              subject: "On main: wip",
-              message: "wip",
-              branch: "main",
-              timestamp: 1,
-            },
-          ], truncated: false }) as never,
+          ({
+            entries: [
+              {
+                index: 0,
+                selector: "stash@{0}",
+                oid: "abc123",
+                subject: "On main: wip",
+                message: "wip",
+                branch: "main",
+                timestamp: 1,
+              },
+            ],
+            truncated: false,
+          }) as never,
       }),
     );
     await store.openRepo("/r/stashed");
@@ -4083,17 +4259,20 @@ describe("repoStore stash actions", () => {
     const { store } = makeStore(
       makeInvoke({
         cmd_stash_list: async () =>
-          ({ entries: [
-            {
-              index: 0,
-              selector: "stash@{0}",
-              oid: "abc123",
-              subject: "On main: wip",
-              message: "wip",
-              branch: "main",
-              timestamp: 1,
-            },
-          ], truncated: false }) as never,
+          ({
+            entries: [
+              {
+                index: 0,
+                selector: "stash@{0}",
+                oid: "abc123",
+                subject: "On main: wip",
+                message: "wip",
+                branch: "main",
+                timestamp: 1,
+              },
+            ],
+            truncated: false,
+          }) as never,
         cmd_stash_action: async (_cmd, args) => {
           calls.push(args ?? {});
           return { policy: null, output: "Dropped refs/stash@{0}" } as never;
@@ -4103,9 +4282,7 @@ describe("repoStore stash actions", () => {
     await store.openRepo("/r/stashed");
     const outcome = await store.stashPop();
     expect(outcome.ok).toBe(true);
-    expect(calls).toEqual([
-      { repoPath: "/r/stashed", action: "pop", index: 0, expectedOid: "abc123" },
-    ]);
+    expect(calls).toEqual([{ repoPath: "/r/stashed", action: "pop", index: 0, expectedOid: "abc123" }]);
   });
 
   it("refuses to pop when the stash list could not be read", async () => {
@@ -4137,9 +4314,7 @@ describe("repoStore stash actions", () => {
     const { store } = makeStore(
       makeInvoke({
         cmd_stash_action: async () => {
-          throw new Error(
-            "Stash entry 2 changed since it was listed. Refresh the stash list and try again.",
-          );
+          throw new Error("Stash entry 2 changed since it was listed. Refresh the stash list and try again.");
         },
       }),
     );
@@ -4386,8 +4561,6 @@ describe("repoStore.removeRepo", () => {
   });
 });
 
-
-
 describe("repoStore seeds the whitespace default from the preference", () => {
   afterEach(() => interfaceStore.reset());
 
@@ -4422,7 +4595,9 @@ describe("repoStore seeds the whitespace default from the preference", () => {
 
 describe("Overview repository-open destinations", () => {
   it("runs the destination only after successful canonical hydration", async () => {
-    const { store } = makeStore(makeInvoke({ cmd_resolve_repo: async () => ({ path: "/real", name: "real", is_bare: false }) as never }));
+    const { store } = makeStore(
+      makeInvoke({ cmd_resolve_repo: async () => ({ path: "/real", name: "real", is_bare: false }) as never }),
+    );
     const ready = vi.fn(() => store.setActiveTab("work", "resolve"));
     const options = { activate: true, onReady: ready };
     await store.openRepo("/alias", options);
@@ -4435,7 +4610,13 @@ describe("Overview repository-open destinations", () => {
 
   it("does not run a destination after resolution or hydration fails", async () => {
     for (const command of ["cmd_resolve_repo", "cmd_get_status"]) {
-      const { store } = makeStore(makeInvoke({ [command]: async () => { throw new Error("denied"); } }));
+      const { store } = makeStore(
+        makeInvoke({
+          [command]: async () => {
+            throw new Error("denied");
+          },
+        }),
+      );
       const ready = vi.fn();
       await store.openRepo("/failed", { activate: true, onReady: ready });
       expect(ready).not.toHaveBeenCalled();
@@ -4445,7 +4626,12 @@ describe("Overview repository-open destinations", () => {
 
   it("lets a newer open win over an older hydration", async () => {
     const pending = deferred<never>();
-    const { store } = makeStore(makeInvoke({ cmd_get_status: async (_cmd, args) => args?.repoPath === "/slow" ? pending.promise : snapshotFor("/fast").statuses as never }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async (_cmd, args) =>
+          args?.repoPath === "/slow" ? pending.promise : (snapshotFor("/fast").statuses as never),
+      }),
+    );
     const ready = vi.fn();
     const slow = store.openRepo("/slow", { activate: true, onReady: ready });
     await vi.waitFor(() => expect(get(store).currentPath).toBe("/slow"));
@@ -4468,10 +4654,16 @@ describe("Overview repository-open destinations", () => {
   it("lets a background open finish without cancelling the reader's own open", async () => {
     const resolving = deferred<{ path: string; name: string; is_bare: boolean }>();
     const hydrating = deferred<never>();
-    const { store } = makeStore(makeInvoke({
-      cmd_resolve_repo: async (_cmd, args) => args?.repoPath === "/mine" ? resolving.promise as never : { path: args?.repoPath, name: "agent", is_bare: false } as never,
-      cmd_get_status: async (_cmd, args) => args?.repoPath === "/mine" ? hydrating.promise : snapshotFor("/agent").statuses as never,
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) =>
+          args?.repoPath === "/mine"
+            ? (resolving.promise as never)
+            : ({ path: args?.repoPath, name: "agent", is_bare: false } as never),
+        cmd_get_status: async (_cmd, args) =>
+          args?.repoPath === "/mine" ? hydrating.promise : (snapshotFor("/agent").statuses as never),
+      }),
+    );
     const ready = vi.fn();
     const mine = store.openRepo("/mine", { onReady: ready });
     // The agent's checkout opens while the reader's is still resolving…
@@ -4495,12 +4687,24 @@ describe("Overview repository-open destinations", () => {
     // run, and no background checkout may ever take the screen.
     for (let seed = 1; seed <= 30; seed += 1) {
       let state = seed;
-      const random = () => { state = (state * 1103515245 + 12345) % 2147483648; return state / 2147483648; };
+      const random = () => {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state / 2147483648;
+      };
       const settle = () => new Promise<void>((resolve) => setTimeout(resolve, Math.floor(random() * 3)));
-      const { store } = makeStore(makeInvoke({
-        cmd_resolve_repo: async (_cmd, args) => { await settle(); const path = String(args?.repoPath); return { path, name: path, is_bare: false } as never; },
-        cmd_get_status: async (_cmd, args) => { await settle(); return snapshotFor(String(args?.repoPath)).statuses as never; },
-      }));
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_resolve_repo: async (_cmd, args) => {
+            await settle();
+            const path = String(args?.repoPath);
+            return { path, name: path, is_bare: false } as never;
+          },
+          cmd_get_status: async (_cmd, args) => {
+            await settle();
+            return snapshotFor(String(args?.repoPath)).statuses as never;
+          },
+        }),
+      );
       const opens: Promise<boolean>[] = [];
       let newest: { path: string; ready: ReturnType<typeof vi.fn> } | null = null;
       const background: string[] = [];
@@ -4524,7 +4728,11 @@ describe("Overview repository-open destinations", () => {
       } else {
         expect(get(store).currentPath, where).toBeNull();
       }
-      for (const path of background) expect(get(store).openTabs.some((tab) => tab.path === path), where).toBe(true);
+      for (const path of background)
+        expect(
+          get(store).openTabs.some((tab) => tab.path === path),
+          where,
+        ).toBe(true);
       expect(background, where).not.toContain(get(store).currentPath);
       for (const tab of get(store).openTabs) await store.closeTab(tab.id);
     }
@@ -4557,7 +4765,14 @@ describe("Overview repository-open destinations", () => {
 describe("uncommitted previews", () => {
   it("keeps the current preview when an older repository resolution finishes", async () => {
     const resolving = deferred<never>();
-    const { store } = makeStore(makeInvoke({ cmd_resolve_repo: async (_cmd, args) => args?.repoPath === "/slow" ? resolving.promise : { path: args?.repoPath, name: "current", is_bare: false } as never }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) =>
+          args?.repoPath === "/slow"
+            ? resolving.promise
+            : ({ path: args?.repoPath, name: "current", is_bare: false } as never),
+      }),
+    );
     await store.openRepo("/current");
     const olderOpen = store.openRepo("/slow");
     await store.previewUncommitted();
@@ -4582,7 +4797,14 @@ describe("uncommitted previews", () => {
     await store.openRepo("/r/alpha");
     await store.selectCommitDiff("old");
     const preview = store.previewUncommitted();
-    expect(get(store)).toMatchObject({ selectedCommitId: null, selectedFilePath: "README.md", selectedDiff: null, selectedDiffPending: true, activeTab: "history", viewSections: { history: "diff" } });
+    expect(get(store)).toMatchObject({
+      selectedCommitId: null,
+      selectedFilePath: "README.md",
+      selectedDiff: null,
+      selectedDiffPending: true,
+      activeTab: "history",
+      viewSections: { history: "diff" },
+    });
     pending.resolve({ text: "working modifications", truncated: false } as never);
     await preview;
     expect(get(store).selectedDiff).toBe("working modifications");
@@ -4590,10 +4812,16 @@ describe("uncommitted previews", () => {
 
   it.each([true, false])("opens the requested index side (%s) for a partially staged file", async (isStaged) => {
     const calls: unknown[] = [];
-    const { store } = makeStore(makeInvoke({
-      cmd_get_status: async () => [true, false].map(staged => ({ ...snapshotFor("/r").statuses[0], is_staged: staged })) as never,
-      cmd_get_file_diff: async (_cmd, args) => { calls.push(args); return { text: "patch", truncated: false } as never; },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () =>
+          [true, false].map((staged) => ({ ...snapshotFor("/r").statuses[0], is_staged: staged })) as never,
+        cmd_get_file_diff: async (_cmd, args) => {
+          calls.push(args);
+          return { text: "patch", truncated: false } as never;
+        },
+      }),
+    );
     await store.openRepo("/r");
     await store.previewUncommitted(undefined, isStaged);
     expect(calls).toEqual([{ repoPath: "/r", filePath: "README.md", isStaged, ignoreWhitespace: false }]);
@@ -4602,29 +4830,56 @@ describe("uncommitted previews", () => {
 
   it("clears a clean tree's old commit and ignores its late response", async () => {
     const pending = deferred<never>();
-    const { store } = makeStore(makeInvoke({ cmd_get_status: async () => [] as never, cmd_get_commit_diff: () => pending.promise }));
+    const { store } = makeStore(
+      makeInvoke({ cmd_get_status: async () => [] as never, cmd_get_commit_diff: () => pending.promise }),
+    );
     await store.openRepo("/clean");
     const old = store.selectCommitDiff("old");
     await store.previewUncommitted();
     pending.resolve({ text: "old commit", truncated: false } as never);
     await old;
-    expect(get(store)).toMatchObject({ selectedDiff: null, selectedCommitId: null, selectedFilePath: null, selectedDiffPending: false, activeTab: "history" });
+    expect(get(store)).toMatchObject({
+      selectedDiff: null,
+      selectedCommitId: null,
+      selectedFilePath: null,
+      selectedDiffPending: false,
+      activeTab: "history",
+    });
   });
 
   it("shows an error with the new file list instead of stale commit contents", async () => {
-    const { store } = makeStore(makeInvoke({ cmd_get_file_diff: async () => { throw new Error("file disappeared"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_file_diff: async () => {
+          throw new Error("file disappeared");
+        },
+      }),
+    );
     await store.openRepo("/r");
     await store.selectCommitDiff("old");
     await store.previewUncommitted();
-    expect(get(store)).toMatchObject({ error: null, selectedDiffError: "file disappeared", selectedDiff: null, selectedCommitId: null, selectedDiffPending: false, selectedFilePath: "README.md" });
+    expect(get(store)).toMatchObject({
+      error: null,
+      selectedDiffError: "file disappeared",
+      selectedDiff: null,
+      selectedCommitId: null,
+      selectedDiffPending: false,
+      selectedFilePath: "README.md",
+    });
   });
 
   it("resolves another worktree and fetches its files, never the previous repository's", async () => {
     const calls: unknown[] = [];
-    const { store } = makeStore(makeInvoke({
-      cmd_resolve_repo: async (_cmd, args) => ({ path: args?.repoPath === "/alias" ? "/real" : args?.repoPath, name: "repo", is_bare: false }) as never,
-      cmd_get_file_diff: async (_cmd, args) => { calls.push(args); return { text: "patch", truncated: false } as never; },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) =>
+          ({ path: args?.repoPath === "/alias" ? "/real" : args?.repoPath, name: "repo", is_bare: false }) as never,
+        cmd_get_file_diff: async (_cmd, args) => {
+          calls.push(args);
+          return { text: "patch", truncated: false } as never;
+        },
+      }),
+    );
     await store.openRepo("/previous");
     await store.previewUncommitted("/alias");
     expect(get(store).currentPath).toBe("/real");
@@ -4632,7 +4887,13 @@ describe("uncommitted previews", () => {
   });
 
   it("does not navigate after failed hydration", async () => {
-    const { store } = makeStore(makeInvoke({ cmd_get_status: async () => { throw new Error("status unavailable"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () => {
+          throw new Error("status unavailable");
+        },
+      }),
+    );
     await store.previewUncommitted("/failed");
     expect(get(store).error).toBe("status unavailable");
     expect(get(store).selectedFilePath).toBeNull();
@@ -4640,7 +4901,12 @@ describe("uncommitted previews", () => {
 
   it.each(["repository", "view", "file"])("does not override a newer %s choice during hydration", async (choice) => {
     const pending = deferred<never>();
-    const { store } = makeStore(makeInvoke({ cmd_get_status: async (_cmd, args) => args?.repoPath === "/slow" ? pending.promise : snapshotFor("/fast").statuses as never }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async (_cmd, args) =>
+          args?.repoPath === "/slow" ? pending.promise : (snapshotFor("/fast").statuses as never),
+      }),
+    );
     const preview = store.previewUncommitted("/slow");
     await vi.waitFor(() => expect(get(store).currentPath).toBe("/slow"));
     if (choice === "repository") await store.openRepo("/fast");
@@ -4724,10 +4990,40 @@ describe("repoStore tab grouping", () => {
 
   it("restores groups and collapsed groups, and a quit mid-restore cannot drop the unsaved half", async () => {
     const tabs = [
-      { path: "/projects/devtools/alpha", pinned: false, group: "devtools", color: "blue", viewTab: "work", searchQuery: "", selectedBranch: null },
-      { path: "/projects/devtools/beta", pinned: true, group: "devtools", viewTab: "history", searchQuery: "", selectedBranch: null },
-      { path: "/projects/web/gamma", pinned: false, group: "web", color: "orange", viewTab: "work", searchQuery: "", selectedBranch: null },
-      { path: "/projects/web/delta", pinned: false, group: "web", viewTab: "code", searchQuery: "", selectedBranch: null },
+      {
+        path: "/projects/devtools/alpha",
+        pinned: false,
+        group: "devtools",
+        color: "blue",
+        viewTab: "work",
+        searchQuery: "",
+        selectedBranch: null,
+      },
+      {
+        path: "/projects/devtools/beta",
+        pinned: true,
+        group: "devtools",
+        viewTab: "history",
+        searchQuery: "",
+        selectedBranch: null,
+      },
+      {
+        path: "/projects/web/gamma",
+        pinned: false,
+        group: "web",
+        color: "orange",
+        viewTab: "work",
+        searchQuery: "",
+        selectedBranch: null,
+      },
+      {
+        path: "/projects/web/delta",
+        pinned: false,
+        group: "web",
+        viewTab: "code",
+        searchQuery: "",
+        selectedBranch: null,
+      },
     ];
     const storage = memoryStorage({
       [STORAGE_KEY_WORKSPACE]: JSON.stringify({
@@ -4834,7 +5130,6 @@ describe("repoStore tab grouping", () => {
     expect(get(store).collapsedGroups).toEqual(["web"]);
   });
 });
-
 
 describe("repoStore mutation targets", () => {
   afterEach(() => {
@@ -5252,7 +5547,8 @@ describe("repoStore echo replay and queue release", () => {
 describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   const guarded = (output: unknown) => ({ policy: null, output }) as never;
   const sent: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-  const record = (cmd: string, output: unknown = null) =>
+  const record =
+    (cmd: string, output: unknown = null) =>
     async (_c: string, args?: Record<string, unknown>) => {
       sent.push({ cmd, args: args ?? {} });
       return guarded(output);
@@ -5275,7 +5571,9 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     hold.resolve({ policy: null, output: null });
     expect((await pending).ok).toBe(true);
     expect(gitActionCount(get(store.mutationActivity))).toBe(0);
-    expect(action).toHaveBeenCalledWith(expect.objectContaining({ repoPath: "/r/a", kind: "worktree-prune", ok: true }));
+    expect(action).toHaveBeenCalledWith(
+      expect.objectContaining({ repoPath: "/r/a", kind: "worktree-prune", ok: true }),
+    );
   });
 
   it("queue behind one another per repository", async () => {
@@ -5300,7 +5598,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
 
   it("a worktree cache sync that fails is journalled as failed and returns the failure", async () => {
     const action = vi.spyOn(harnessStore, "recordAction");
-    const { store } = makeStore(makeInvoke({ cmd_worktree_cow_sync: async () => { throw new Error("cow refused"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_worktree_cow_sync: async () => {
+          throw new Error("cow refused");
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const outcome = await store.worktreeCowSync("/r/a/.claude/worktrees/x", store.captureTarget());
     expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining("cow refused") });
@@ -5308,11 +5612,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("move, delete and create send their arguments to the target's repository and return the delete outcome", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_move_path: record("cmd_move_path"),
-      cmd_delete_path: record("cmd_delete_path", { left_behind: true }),
-      cmd_create_file: record("cmd_create_file"),
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_move_path: record("cmd_move_path"),
+        cmd_delete_path: record("cmd_delete_path", { left_behind: true }),
+        cmd_create_file: record("cmd_create_file"),
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     await store.openRepo("/r/b");
@@ -5329,18 +5635,27 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
 
   it("add, remove, lock, unlock, merge-teardown and branch delete send to the target's repository, journalled by kind", async () => {
     const action = vi.spyOn(harnessStore, "recordAction");
-    const { store } = makeStore(makeInvoke({
-      cmd_add_worktree: record("cmd_add_worktree", { path: "/w" }),
-      cmd_remove_worktree: record("cmd_remove_worktree", {}),
-      cmd_lock_worktree: record("cmd_lock_worktree"),
-      cmd_unlock_worktree: record("cmd_unlock_worktree"),
-      cmd_worktree_merge_teardown: record("cmd_worktree_merge_teardown", { merged: true }),
-      cmd_delete_branch: record("cmd_delete_branch"),
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_add_worktree: record("cmd_add_worktree", { path: "/w" }),
+        cmd_remove_worktree: record("cmd_remove_worktree", {}),
+        cmd_lock_worktree: record("cmd_lock_worktree"),
+        cmd_unlock_worktree: record("cmd_unlock_worktree"),
+        cmd_worktree_merge_teardown: record("cmd_worktree_merge_teardown", { merged: true }),
+        cmd_delete_branch: record("cmd_delete_branch"),
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     await store.openRepo("/r/b");
-    const request = { targetPath: "/w", newBranch: "feat", startPoint: null, detach: false, cowCaches: true, runHooks: false };
+    const request = {
+      targetPath: "/w",
+      newBranch: "feat",
+      startPoint: null,
+      detach: false,
+      cowCaches: true,
+      runHooks: false,
+    };
     expect(await store.addWorktree(request, a)).toMatchObject({ ok: true, output: { path: "/w" } });
     expect((await store.removeWorktree("/w", true, a)).ok).toBe(true);
     expect((await store.lockWorktree("/w", a)).ok).toBe(true);
@@ -5357,30 +5672,56 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
       { cmd: "cmd_delete_branch", args: { repoPath: "/r/a", branchName: "feat", force: false } },
     ]);
     const kinds = action.mock.calls.map(([entry]) => entry.kind);
-    expect(kinds).toEqual(expect.arrayContaining(["worktree", "worktree-remove", "worktree-lock", "worktree-unlock", "worktree-merge", "branch-delete"]));
+    expect(kinds).toEqual(
+      expect.arrayContaining([
+        "worktree",
+        "worktree-remove",
+        "worktree-lock",
+        "worktree-unlock",
+        "worktree-merge",
+        "branch-delete",
+      ]),
+    );
     expect(action.mock.calls.every(([entry]) => entry.repoPath === "/r/a" && entry.ok === true)).toBe(true);
   });
 
   it("a worktree command for a repository whose tab is gone is refused and nothing is sent", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_remove_worktree: record("cmd_remove_worktree"),
-      cmd_worktree_merge_teardown: record("cmd_worktree_merge_teardown"),
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_remove_worktree: record("cmd_remove_worktree"),
+        cmd_worktree_merge_teardown: record("cmd_worktree_merge_teardown"),
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     await store.openRepo("/r/b");
     await store.closeTab(a.tabId);
     expect(await store.removeWorktree("/w", false, a)).toMatchObject({ ok: false, refused: true });
-    expect(await store.worktreeMergeTeardown({ worktreePath: "/w", targetBranch: null, squash: false, expectedTip: "x" }, a)).toMatchObject({ ok: false, refused: true });
+    expect(
+      await store.worktreeMergeTeardown({ worktreePath: "/w", targetBranch: null, squash: false, expectedTip: "x" }, a),
+    ).toMatchObject({ ok: false, refused: true });
     expect(await store.removeWorktree("/w", false, null)).toMatchObject({ ok: false, refused: true });
     expect(sent).toEqual([]);
   });
 
   it("handled keeps a failure off the session's error banner, while it is still returned and journalled as failed", async () => {
     const action = vi.spyOn(harnessStore, "recordAction");
-    const { store } = makeStore(makeInvoke({ cmd_add_worktree: async () => { throw new Error("add refused"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_add_worktree: async () => {
+          throw new Error("add refused");
+        },
+      }),
+    );
     await store.openRepo("/r/a");
-    const request = { targetPath: "/w", newBranch: null, startPoint: null, detach: true, cowCaches: true, runHooks: false };
+    const request = {
+      targetPath: "/w",
+      newBranch: null,
+      startPoint: null,
+      detach: true,
+      cowCaches: true,
+      runHooks: false,
+    };
     const handled = await store.addWorktree(request, store.captureTarget(), true);
     expect(handled).toMatchObject({ ok: false, error: expect.stringContaining("add refused"), surfaced: false });
     expect(get(store).error).toBeNull();
@@ -5404,13 +5745,14 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   describe("targetForPath adversarial", () => {
-    const resolving = (aliases: Record<string, string>) => makeInvoke({
-      cmd_resolve_repo: async (_cmd, args) => {
-        const raw = String(args?.repoPath ?? "");
-        const path = aliases[raw] ?? raw;
-        return { path, name: path.split("/").pop(), is_bare: false } as never;
-      },
-    });
+    const resolving = (aliases: Record<string, string>) =>
+      makeInvoke({
+        cmd_resolve_repo: async (_cmd, args) => {
+          const raw = String(args?.repoPath ?? "");
+          const path = aliases[raw] ?? raw;
+          return { path, name: path.split("/").pop(), is_bare: false } as never;
+        },
+      });
 
     it("names the tab a symlinked or aliased spelling resolves to, opening it once and keeping the screen", async () => {
       const { store } = makeStore(resolving({ "/link/main": "/real/main" }));
@@ -5457,10 +5799,14 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
 
     it("is null, not a target that will only be refused later, for a checkout that is gone", async () => {
       let gone = false;
-      const { store } = makeStore(makeInvoke({ cmd_resolve_repo: async (_cmd, args) => {
-        if (gone) throw new Error("not a git repository");
-        return { path: String(args?.repoPath ?? ""), name: "r", is_bare: false } as never;
-      } }));
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_resolve_repo: async (_cmd, args) => {
+            if (gone) throw new Error("not a git repository");
+            return { path: String(args?.repoPath ?? ""), name: "r", is_bare: false } as never;
+          },
+        }),
+      );
       await store.openRepo("/r/a");
       await store.openRepo("/r/b");
       gone = true;
@@ -5469,7 +5815,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
     });
 
     it("a path that cannot be opened is null and leaves no tab behind", async () => {
-      const { store } = makeStore(makeInvoke({ cmd_resolve_repo: async () => { throw new Error("not a git repository"); } }));
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_resolve_repo: async () => {
+            throw new Error("not a git repository");
+          },
+        }),
+      );
       expect(await store.targetForPath("/nowhere")).toBeNull();
       expect(get(store).openTabs).toEqual([]);
     });
@@ -5489,7 +5841,14 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
       // not a session instance. A same-path reopen is the same repository, so the run is not refused;
       // a repository whose tab is closed is, and nothing is sent.
       const sent: string[] = [];
-      const { store } = makeStore(makeInvoke({ cmd_worktree_merge_teardown: async (cmd) => { sent.push(cmd); return { policy: null, output: { merged: true } } as never; } }));
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_worktree_merge_teardown: async (cmd) => {
+            sent.push(cmd);
+            return { policy: null, output: { merged: true } } as never;
+          },
+        }),
+      );
       await store.openRepo("/r/a");
       const a = store.captureTarget()!;
       await store.openRepo("/r/b");
@@ -5504,7 +5863,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
 
   it("an already-existing file comes back on cause and is not filed as the session's error", async () => {
     const refusal = { code: "already_exists", message: "'a.ts' already exists", path: "a.ts" };
-    const { store } = makeStore(makeInvoke({ cmd_create_file: async () => { throw refusal; } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_create_file: async () => {
+          throw refusal;
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const outcome = await store.createFile("a.ts", store.captureTarget());
     expect(outcome).toMatchObject({ ok: false, cause: refusal, surfaced: false });
@@ -5513,7 +5878,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
 
   it("an already_exists for a different path than the one created is not expected: it is filed", async () => {
     const refusal = { code: "already_exists", message: "'other.ts' already exists", path: "other.ts" };
-    const { store } = makeStore(makeInvoke({ cmd_create_file: async () => { throw refusal; } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_create_file: async () => {
+          throw refusal;
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const outcome = await store.createFile("a.ts", store.captureTarget());
     expect(outcome.ok).toBe(false);
@@ -5525,7 +5896,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
       { code: "refused", message: "outside the repository" },
       { code: "changed_on_disk", message: "changed", path: "a.ts", expected: "x", actual: "y" },
     ]) {
-      const { store } = makeStore(makeInvoke({ cmd_create_file: async () => { throw refusal; } }));
+      const { store } = makeStore(
+        makeInvoke({
+          cmd_create_file: async () => {
+            throw refusal;
+          },
+        }),
+      );
       await store.openRepo("/r/a");
       await store.createFile("a.ts", store.captureTarget());
       expect(get(store).error, refusal.code).toContain(refusal.message);
@@ -5533,10 +5910,16 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("an exception thrown synchronously by the wrapped call, and a failed delete, release the quit guard", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_delete_path: () => { throw new Error("sync boom"); },
-      cmd_move_path: async () => { throw new Error("async boom"); },
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_delete_path: () => {
+          throw new Error("sync boom");
+        },
+        cmd_move_path: async () => {
+          throw new Error("async boom");
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget();
     expect(await store.deletePath("x", a)).toMatchObject({ ok: false });
@@ -5560,7 +5943,9 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
         paths.push(args?.repoPath);
         return hold.promise as never;
       };
-      const { store } = makeStore(makeInvoke({ cmd_fetch: gate, cmd_pull: gate, cmd_push: gate, cmd_stash_save: gate }));
+      const { store } = makeStore(
+        makeInvoke({ cmd_fetch: gate, cmd_pull: gate, cmd_push: gate, cmd_stash_save: gate }),
+      );
       await store.openRepo("/r/a");
       const pending = run(store);
       await store.openRepo("/r/b");
@@ -5571,7 +5956,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("any other create failure is filed as an error", async () => {
-    const { store } = makeStore(makeInvoke({ cmd_create_file: async () => { throw new Error("disk full"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_create_file: async () => {
+          throw new Error("disk full");
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const outcome = await store.createFile("a.ts", store.captureTarget());
     expect(outcome.ok).toBe(false);
@@ -5579,10 +5970,17 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("deadbranch clean and restore send what the dialog had and unwrap the guarded result", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_deadbranch_clean: record("cmd_deadbranch_clean", { deleted: ["a"], failed: [], backup_path: null, message: "ok" }),
-      cmd_deadbranch_restore: record("cmd_deadbranch_restore", { restored: ["a"], failed: [], message: "ok" }),
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_deadbranch_clean: record("cmd_deadbranch_clean", {
+          deleted: ["a"],
+          failed: [],
+          backup_path: null,
+          message: "ok",
+        }),
+        cmd_deadbranch_restore: record("cmd_deadbranch_restore", { restored: ["a"], failed: [], message: "ok" }),
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     const cleaned = await store.deadbranchClean(["a"], true, false, a);
@@ -5596,7 +5994,13 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("a failed deadbranch clean is not an empty success", async () => {
-    const { store } = makeStore(makeInvoke({ cmd_deadbranch_clean: async () => { throw new Error("guard refused"); } }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_deadbranch_clean: async () => {
+          throw new Error("guard refused");
+        },
+      }),
+    );
     await store.openRepo("/r/a");
     const outcome = await store.deadbranchClean(["a"], false, true, store.captureTarget());
     expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining("guard refused") });
@@ -5628,12 +6032,14 @@ describe("file, worktree and branch-cleanup mutations (ft-d61584de)", () => {
   });
 
   it("the palette's commands run in the target's repository after another tab became active, or are refused", async () => {
-    const { store } = makeStore(makeInvoke({
-      cmd_fetch: record("cmd_fetch"),
-      cmd_pull: record("cmd_pull"),
-      cmd_push: record("cmd_push"),
-      cmd_stash_save: record("cmd_stash_save"),
-    }));
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_fetch: record("cmd_fetch"),
+        cmd_pull: record("cmd_pull"),
+        cmd_push: record("cmd_push"),
+        cmd_stash_save: record("cmd_stash_save"),
+      }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     await store.openRepo("/r/b");
@@ -5704,7 +6110,13 @@ describe("a push the secret scan refused", () => {
     // The person moves to another repository before pressing the button.
     await store.openRepo("/r/b");
     expect(await toast!.action!.onClick()).toBe(true);
-    expect(pushes[1]).toEqual({ repoPath: "/r/a", remote: undefined, branch: undefined, force: false, allowSecrets: true });
+    expect(pushes[1]).toEqual({
+      repoPath: "/r/a",
+      remote: undefined,
+      branch: undefined,
+      force: false,
+      allowSecrets: true,
+    });
     expect(pushes).toHaveLength(2);
   });
 
@@ -5730,7 +6142,10 @@ describe("a push the secret scan refused", () => {
     // `run(true, …)` is the override; it is reached only through the toast's button.
     expect(push.match(/run\(true/g)).toHaveLength(1);
     expect(push).toContain("offerPushPastSecretScan(await run(false, target), () => run(true, refused))");
-    const offer = source.slice(source.indexOf("function offerPushPastSecretScan"), source.indexOf("function repoFacts"));
+    const offer = source.slice(
+      source.indexOf("function offerPushPastSecretScan"),
+      source.indexOf("function repoFacts"),
+    );
     expect(offer).toContain('label: "Push anyway"');
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });

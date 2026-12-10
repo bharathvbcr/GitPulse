@@ -93,7 +93,12 @@ export interface TranscriptReadOptions {
 
 export interface TranscriptDeps {
   /** `cmd_terminal_transcript`. */
-  readonly read: (args: { sessionId: string; maxBytes: number; redact: boolean; runId: string | null }) => Promise<unknown>;
+  readonly read: (args: {
+    sessionId: string;
+    maxBytes: number;
+    redact: boolean;
+    runId: string | null;
+  }) => Promise<unknown>;
   readonly deadlineMs: number;
 }
 
@@ -135,7 +140,8 @@ function nonNegativeInteger(value: unknown): number | null {
 
 /** Validates the host's answer at the boundary. A malformed answer is `failed`. */
 export function parseSavedTranscript(raw: unknown): SavedTranscript {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return failed("The terminal host's answer was not an object.");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw))
+    return failed("The terminal host's answer was not an object.");
   const record = raw as Record<string, unknown>;
   switch (record.state) {
     case "missing":
@@ -164,7 +170,13 @@ function parseFound(record: Record<string, unknown>): SavedTranscript {
     return failed("The terminal host's transcript was malformed.");
   }
   const flags = ["truncated", "rotated", "clipped", "redacted", "live", "settled"] as const;
-  if (typeof record.data_b64 !== "string" || bytes === null || retained === null || gapMarkers === null || unrecordedBytes === null) {
+  if (
+    typeof record.data_b64 !== "string" ||
+    bytes === null ||
+    retained === null ||
+    gapMarkers === null ||
+    unrecordedBytes === null
+  ) {
     return failed("The terminal host's transcript was malformed.");
   }
   for (const flag of flags) {

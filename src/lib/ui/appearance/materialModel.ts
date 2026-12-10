@@ -153,11 +153,7 @@ const DESKTOPS: Readonly<Record<Desktop, Rgb>> = {
 /** Source-over of `color` at `alpha` onto `under`. */
 export function over(color: Rgb, alpha: number, under: Rgb): Rgb {
   const a = Math.min(1, Math.max(0, alpha));
-  return [
-    color[0] * a + under[0] * (1 - a),
-    color[1] * a + under[1] * (1 - a),
-    color[2] * a + under[2] * (1 - a),
-  ];
+  return [color[0] * a + under[0] * (1 - a), color[1] * a + under[1] * (1 - a), color[2] * a + under[2] * (1 - a)];
 }
 
 /** What `--gp-material` = `t` does to an alpha: `a + (1 - a) * t`. */
@@ -187,8 +183,7 @@ export function grounds(appearance: Appearance, t: number, palette: Palette = sh
     const shell = over(palette.shell, stack.veil, DESKTOPS[desktop]);
     const choices: (number | "none")[] = ["none", ...stack.blobs.map((_, index) => index)];
     for (const blob of choices) {
-      const field =
-        blob === "none" ? shell : over(stack.blobs[blob], stack.blobAlpha * stack.gain, shell);
+      const field = blob === "none" ? shell : over(stack.blobs[blob], stack.blobAlpha * stack.gain, shell);
       const plate = over(stack.plate.color, thicken(stack.plate.alpha, t), field);
       const panel = over(stack.surface.color, thicken(stack.surface.alpha, t), plate);
       out.push({ kind: "panel", desktop, blob, color: panel });
@@ -248,10 +243,7 @@ export interface FloorMeasurement {
   readonly atFloor: { readonly text: Worst; readonly textMuted: Worst };
 }
 
-export function measureFloor(
-  appearance: Appearance,
-  palette: Palette = shippedPalette(appearance),
-): FloorMeasurement {
+export function measureFloor(appearance: Appearance, palette: Palette = shippedPalette(appearance)): FloorMeasurement {
   const ink = { text: palette.text, textMuted: palette.textMuted };
   const at = (t: number) => ({
     text: worstContrast(appearance, t, ink.text, palette),

@@ -106,9 +106,7 @@ describe("commandBlocks", () => {
     expect(extractLoopbackServerUrl("\x1b[32m  ➜  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\r\n")).toBe(
       "http://localhost:5173/",
     );
-    expect(extractLoopbackServerUrl("Listening on http://0.0.0.0:3000/app.")).toBe(
-      "http://localhost:3000/app",
-    );
+    expect(extractLoopbackServerUrl("Listening on http://0.0.0.0:3000/app.")).toBe("http://localhost:3000/app");
     expect(extractLoopbackServerUrl("Fetched https://api.github.com:443/repos")).toBeNull();
     expect(extractLoopbackServerUrl("Invalid port http://localhost:99999/")).toBeNull();
   });

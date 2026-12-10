@@ -79,7 +79,13 @@ function facet(path: string, overrides: Partial<FleetRepoFacet> = {}): FleetRepo
     worktrees_ok: true,
     worktrees_error: "",
     worktrees: 1,
-    agents: { ok: true, sessions: 0, kinds: [], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+    agents: {
+      ok: true,
+      sessions: 0,
+      kinds: [],
+      truncated: false,
+      live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+    },
     last_commit_ok: true,
     last_commit_epoch: 1_757_000_000,
     commits_ok: true,
@@ -173,9 +179,7 @@ describe("Tier 0 cells", () => {
   });
 
   it("flags churn as partial when a status row could not be parsed", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a", { changedFiles: 1, churnPartial: true })] }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a", { changedFiles: 1, churnPartial: true })] }));
     expect(row.changes).toMatchObject({ kind: "read", partial: true });
   });
 
@@ -185,9 +189,7 @@ describe("Tier 0 cells", () => {
   });
 
   it("takes its severity and headline from the shared risk model", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a", { changedFiles: 3, conflictedFiles: 3 })] }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a", { changedFiles: 3, conflictedFiles: 3 })] }));
     expect(row.severity).toBe("conflicts");
     expect(row.headline).toBe("3 files with conflicts");
   });
@@ -206,9 +208,7 @@ describe("watch warnings", () => {
   });
 
   it("names the reason a watch is degraded", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a", { watch: watchFailed("watch table is full") })] }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a", { watch: watchFailed("watch table is full") })] }));
     expect(row.watchWarning).toContain("watch table is full");
   });
 
@@ -234,7 +234,13 @@ describe("Tier 1 cells", () => {
         snapshot: snapshot([
           facet("/repo/a", {
             worktrees: 4,
-            agents: { ok: true, sessions: 3, kinds: [{ kind: "claude", sessions: 3 }], truncated: false, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+            agents: {
+              ok: true,
+              sessions: 3,
+              kinds: [{ kind: "claude", sessions: 3 }],
+              truncated: false,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
             last_commit_epoch: 1_757_000_000,
           }),
         ]),
@@ -260,7 +266,13 @@ describe("Tier 1 cells", () => {
         snapshot: snapshot([
           facet("/repo/a", {
             worktrees: 400,
-            agents: { ok: true, sessions: 3, kinds: [{ kind: "claude", sessions: 3 }], truncated: true, live: { ok: true, sessions: 0, kinds: [], worktrees: [] } },
+            agents: {
+              ok: true,
+              sessions: 3,
+              kinds: [{ kind: "claude", sessions: 3 }],
+              truncated: true,
+              live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+            },
           }),
         ]),
       }),
@@ -273,10 +285,7 @@ describe("Tier 1 cells", () => {
     const rows = buildFleetRows(
       inputs({
         open: [facts("/repo/a"), facts("/repo/b")],
-        snapshot: snapshot([
-          facet("/repo/a", { ok: false, error: "permission denied" }),
-          facet("/repo/b"),
-        ]),
+        snapshot: snapshot([facet("/repo/a", { ok: false, error: "permission denied" }), facet("/repo/b")]),
       }),
     );
     expect(rows[0].work).toEqual({ kind: "failed", reason: "permission denied" });
@@ -287,9 +296,7 @@ describe("Tier 1 cells", () => {
     const [row] = buildFleetRows(
       inputs({
         open: [facts("/repo/a")],
-        snapshot: snapshot([
-          facet("/repo/a", { worktrees_ok: false, worktrees_error: "git worktree failed" }),
-        ]),
+        snapshot: snapshot([facet("/repo/a", { worktrees_ok: false, worktrees_error: "git worktree failed" })]),
       }),
     );
     expect(row.work).toEqual({ kind: "failed", reason: "git worktree failed" });
@@ -323,9 +330,7 @@ describe("Tier 1 cells", () => {
 
 describe("Tier 2 cells", () => {
   it("is unscanned when the repository has no ledger metrics at all", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], snapshot: snapshot([facet("/repo/a")]) }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a")], snapshot: snapshot([facet("/repo/a")]) }));
     for (const cell of [row.loc, row.storage, row.health, row.coverage]) {
       expect(cell.kind).toBe("unscanned");
     }
@@ -429,9 +434,7 @@ describe("Tier 2 cells", () => {
       }),
     );
     expect(row.storage.kind).toBe("failed");
-    expect(row.storage.kind === "failed" && row.storage.reason).toBe(
-      "scan timed out — last successful scan 3d ago",
-    );
+    expect(row.storage.kind === "failed" && row.storage.reason).toBe("scan timed out — last successful scan 3d ago");
   });
 
   it("reports a failure with no cached value plainly", () => {
@@ -442,9 +445,7 @@ describe("Tier 2 cells", () => {
   });
 
   it("never leaves a failure reason empty", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], scanFailures: { "/repo/a": { loc: "   " } } }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a")], scanFailures: { "/repo/a": { loc: "   " } } }));
     expect(row.loc.kind === "failed" && row.loc.reason.length).toBeGreaterThan(0);
   });
 });
@@ -466,9 +467,7 @@ describe("a row is never called clean over a check that could not run", () => {
   });
 
   it("downgrades clean when the sweep as a whole failed", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], snapshotError: "backend unavailable" }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a")], snapshotError: "backend unavailable" }));
     expect(row.severity).toBe("unknown");
     expect(row.headline).toContain("backend unavailable");
   });
@@ -477,9 +476,7 @@ describe("a row is never called clean over a check that could not run", () => {
     const [row] = buildFleetRows(
       inputs({
         open: [facts("/repo/a")],
-        snapshot: snapshot([
-          facet("/repo/a", { worktrees_ok: false, worktrees_error: "git worktree failed" }),
-        ]),
+        snapshot: snapshot([facet("/repo/a", { worktrees_ok: false, worktrees_error: "git worktree failed" })]),
       }),
     );
     expect(row.severity).toBe("unknown");
@@ -490,10 +487,7 @@ describe("a row is never called clean over a check that could not run", () => {
     // must not make a repository with real conflicts look merely unreadable.
     const rows = buildFleetRows(
       inputs({
-        open: [
-          facts("/repo/a", { changedFiles: 2, conflictedFiles: 2 }),
-          facts("/repo/b", { changedFiles: 4 }),
-        ],
+        open: [facts("/repo/a", { changedFiles: 2, conflictedFiles: 2 }), facts("/repo/b", { changedFiles: 4 })],
         snapshotError: "backend unavailable",
       }),
     );
@@ -504,9 +498,7 @@ describe("a row is never called clean over a check that could not run", () => {
   });
 
   it("leaves a fully-read clean repository clean", () => {
-    const [row] = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], snapshot: snapshot([facet("/repo/a")]) }),
-    );
+    const [row] = buildFleetRows(inputs({ open: [facts("/repo/a")], snapshot: snapshot([facet("/repo/a")]) }));
     expect(row.severity).toBe("clean");
     expect(row.headline).toBe("clean");
   });
@@ -517,9 +509,7 @@ describe("an unreadable ledger", () => {
     const [row] = buildFleetRows(
       inputs({
         open: [facts("/repo/a")],
-        snapshot: snapshot([
-          facet("/repo/a", { metrics_ok: false, metrics_error: "database is locked" }),
-        ]),
+        snapshot: snapshot([facet("/repo/a", { metrics_ok: false, metrics_error: "database is locked" })]),
       }),
     );
     // "We could not read this repository's scan history" and "nobody has
@@ -570,17 +560,13 @@ describe("recents rows", () => {
   });
 
   it("never renders a path twice when it is both open and recent", () => {
-    const rows = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], recents: [{ path: "/repo/a", label: "a" }] }),
-    );
+    const rows = buildFleetRows(inputs({ open: [facts("/repo/a")], recents: [{ path: "/repo/a", label: "a" }] }));
     expect(rows).toHaveLength(1);
     expect(rows[0].presence).toBe("open");
   });
 
   it("keeps open repositories ahead of recents", () => {
-    const rows = buildFleetRows(
-      inputs({ open: [facts("/repo/z")], recents: [{ path: "/repo/a", label: "a" }] }),
-    );
+    const rows = buildFleetRows(inputs({ open: [facts("/repo/z")], recents: [{ path: "/repo/a", label: "a" }] }));
     expect(rows.map((row) => row.presence)).toEqual(["open", "recent"]);
   });
 });
@@ -677,9 +663,7 @@ describe("the commits cell", () => {
   });
 
   it("fails with the sweep when the sweep itself failed", () => {
-    const rows = buildFleetRows(
-      inputs({ open: [facts("/repo/a")], snapshotError: "the backend is not answering" }),
-    );
+    const rows = buildFleetRows(inputs({ open: [facts("/repo/a")], snapshotError: "the backend is not answering" }));
     const cell = rows[0].commits;
     expect(cell.kind).toBe("failed");
     if (cell.kind !== "failed") return;

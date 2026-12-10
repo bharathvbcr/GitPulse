@@ -96,20 +96,28 @@
       <div class="p-2.5 flex flex-col gap-2">
         <div class="flex flex-col gap-0.5">
           <span class="text-xs font-semibold text-textPrimary">Share context</span>
-          <span class="text-meta text-textMuted">Goes with this thread's next message, ahead of what you write. You can read or remove it before sending.</span>
+          <span class="text-meta text-textMuted">
+            Goes with this thread's next message, ahead of what you write. You can read or remove it before sending.
+          </span>
         </div>
         {#if sources.length === 0}
-          <p class="text-meta text-textMuted py-2">No other thread to share from. Start or open another thread first.</p>
+          <p class="text-meta text-textMuted py-2">
+            No other thread to share from. Start or open another thread first.
+          </p>
         {:else}
           <ul class="flex flex-col gap-1 max-h-80 overflow-y-auto">
             {#each sources as { record, inPane } (record.key)}
               <li class="mavi-share-row rounded-lg flex flex-col gap-1.5">
                 <div class="flex items-center gap-1.5 min-w-0">
-                  <span class="text-xs text-textPrimary truncate min-w-0 flex-1" title={record.title}>{record.title}</span>
+                  <span class="text-xs text-textPrimary truncate min-w-0 flex-1" title={record.title}>
+                    {record.title}
+                  </span>
                   {#if inPane}<span class="gp-chip shrink-0" data-tone="accent">In a pane</span>{/if}
                   {#if pending.has(record.key)}<span class="gp-chip shrink-0" data-tone="neutral">Added</span>{/if}
                 </div>
-                <span class="text-micro text-textMuted truncate">{targetLabel(record.target)} · {STATUS_LABEL[maviStore.status(record)]}</span>
+                <span class="text-micro text-textMuted truncate">
+                  {targetLabel(record.target)} · {STATUS_LABEL[maviStore.status(record)]}
+                </span>
                 <div class="flex items-center gap-1.5">
                   {#if record.workSummary?.text.trim()}
                     <button

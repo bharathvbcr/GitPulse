@@ -55,7 +55,9 @@ describe("canContinueInTerminal", () => {
 });
 
 describe("terminalConversation", () => {
-  const hosted = (startDir: string | null, mode: "ask" | "edit" | "bypass" | null = "edit") => () => ({ sessionId: UUID.toUpperCase(), repoPath: "/r", startDir, mode });
+  const hosted =
+    (startDir: string | null, mode: "ask" | "edit" | "bypass" | null = "edit") =>
+    () => ({ sessionId: UUID.toUpperCase(), repoPath: "/r", startDir, mode });
 
   it("reads the conversation, where it ran, and its mode before anything ends", async () => {
     const { terminalConversation } = await import("./handoff");

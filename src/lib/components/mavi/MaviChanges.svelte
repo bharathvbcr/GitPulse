@@ -12,8 +12,27 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import {
+    FileCode2,
+    FilePlus2,
+    FileMinus2,
+    ShieldQuestion,
+    Ban,
+    TriangleAlert,
+    LoaderCircle,
+    ExternalLink,
+    GitCompareArrows,
+    Pencil,
+    PanelRightClose,
+  } from "@lucide/svelte";
+  import {
+    changedTurns,
+    collectChanges,
+    describeCode,
+    parsePatch,
+    type ChangeScope,
+    type FileChange,
+  } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
@@ -48,14 +67,20 @@
     added: changes.reduce((n, c) => n + c.added, 0),
     removed: changes.reduce((n, c) => n + c.removed, 0),
   });
-  let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
-  let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
+  let turnFiles = $derived(wholeThread ? null : (thread.turnFiles[shownTurn] ?? null));
+  let liveTurn = $derived(
+    !wholeThread &&
+      shownTurn === thread.turn &&
+      !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn),
+  );
 
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
    * the last turn that moved the file, so a later turn reads it again.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<
+    Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">
+  >({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -63,7 +88,8 @@
     if (!target) return;
     untrack(() => {
       const change = collectChanges(thread, root, { kind: "thread" }).find((c) => c.path === target);
-      if (change && !wholeThread && !change.turns.includes(shownTurn)) turn = change.turns[change.turns.length - 1] ?? null;
+      if (change && !wholeThread && !change.turns.includes(shownTurn))
+        turn = change.turns[change.turns.length - 1] ?? null;
     });
   });
 
@@ -165,7 +191,10 @@
     {#if changes.length}
       <span class="gp-chip" data-kind="count" data-tone="neutral">{changes.length}</span>
       {#if totals.added || totals.removed}
-        <span class="text-meta tabular-nums">{#if totals.added}<span class="text-ok">+{totals.added}</span>{/if} {#if totals.removed}<span class="text-danger">−{totals.removed}</span>{/if}</span>
+        <span class="text-meta tabular-nums">
+          {#if totals.added}<span class="text-ok">+{totals.added}</span>{/if}
+          {#if totals.removed}<span class="text-danger">−{totals.removed}</span>{/if}
+        </span>
       {/if}
     {/if}
     <span class="ml-auto"></span>
@@ -181,26 +210,37 @@
   {#if !wholeThread && turns.length > 1}
     <div class="mavi-turns flex gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
       {#each [...turns].reverse() as t (t)}
-        <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
+        <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>
+          Turn {t}
+        </button>
       {/each}
     </div>
   {/if}
 
   <div class="flex-1 min-h-0 overflow-y-auto mavi-changes-body">
     {#if liveTurn && changes.length}
-      <p class="text-micro text-textMuted px-3 pt-2.5 pb-1" aria-live="polite">Live: edits appear as the agent makes them; other changes are listed when the turn ends.</p>
+      <p class="text-micro text-textMuted px-3 pt-2.5 pb-1" aria-live="polite">
+        Live: edits appear as the agent makes them; other changes are listed when the turn ends.
+      </p>
     {/if}
     {#if turnFiles && !turnFiles.available}
       <p class="gp-notice text-meta mx-3 mt-2" data-tone="unknown">
-        {thread.turnFiles[shownTurn]?.reason ?? "Changes made outside the agent's edit tools were not tracked for this turn."}
+        {thread.turnFiles[shownTurn]?.reason ??
+          "Changes made outside the agent's edit tools were not tracked for this turn."}
       </p>
     {:else if turnFiles?.partial}
-      <p class="gp-notice text-meta mx-3 mt-2" data-tone="warn">The worktree had too many changed paths to compare in full; this list may be incomplete.</p>
+      <p class="gp-notice text-meta mx-3 mt-2" data-tone="warn">
+        The worktree had too many changed paths to compare in full; this list may be incomplete.
+      </p>
     {/if}
 
     {#if changes.length === 0}
       <p class="text-xs text-textMuted px-3 py-6 text-center">
-        {wholeThread ? "Nothing changed in this thread yet." : liveTurn ? "Nothing changed yet in this turn." : "This turn changed no files."}
+        {wholeThread
+          ? "Nothing changed in this thread yet."
+          : liveTurn
+            ? "Nothing changed yet in this turn."
+            : "This turn changed no files."}
       </p>
     {/if}
 
@@ -209,7 +249,12 @@
         {@const parts = split(change.path)}
         {@const open = focus === change.path}
         <li class="mavi-file" class:mavi-file-open={open}>
-          <button class="mavi-file-row flex items-center gap-2 w-full text-left" data-path={change.path} aria-expanded={open} onclick={() => toggle(change)}>
+          <button
+            class="mavi-file-row flex items-center gap-2 w-full text-left"
+            data-path={change.path}
+            aria-expanded={open}
+            onclick={() => toggle(change)}
+          >
             {#if change.latestState === "proposed"}
               <ShieldQuestion size={13} class="text-warn shrink-0" aria-hidden="true" />
             {:else if change.latestState === "applying"}
@@ -226,17 +271,34 @@
               <FileCode2 size={13} class="text-textMuted shrink-0" aria-hidden="true" />
             {/if}
             <span class="min-w-0 flex-1 truncate text-xs">
-              <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>
+              <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">
+                {parts.name}
+              </span>
             </span>
             {#if STATE_LABEL[change.latestState]}
-              <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
+              <span
+                class="text-micro shrink-0"
+                class:text-warn={change.latestState === "proposed"}
+                class:text-textMuted={change.latestState !== "proposed"}
+              >
+                {STATE_LABEL[change.latestState]}
+              </span>
             {/if}
             {#if change.attributed}
               {#if change.added || change.removed}
-                <span class="text-meta tabular-nums shrink-0">{#if change.added}<span class="text-ok">+{change.added}</span>{/if} {#if change.removed}<span class="text-danger">−{change.removed}</span>{/if}</span>
+                <span class="text-meta tabular-nums shrink-0">
+                  {#if change.added}<span class="text-ok">+{change.added}</span>{/if}
+                  {#if change.removed}<span class="text-danger">−{change.removed}</span>{/if}
+                </span>
               {/if}
             {:else}
-              <span class="gp-chip shrink-0" data-tone="unknown" title="Changed during this turn, but no agent edit names it">Other · {describeCode(change.code)}</span>
+              <span
+                class="gp-chip shrink-0"
+                data-tone="unknown"
+                title="Changed during this turn, but no agent edit names it"
+              >
+                Other · {describeCode(change.code)}
+              </span>
             {/if}
           </button>
           {#if open}
@@ -246,7 +308,15 @@
                   <div class="text-micro text-textMuted mb-1.5 mt-2.5 flex items-center gap-1.5">
                     <span class="font-medium text-textPrimary">{edit.toolName}</span>
                     {#if wholeThread}<span>· turn {edit.turn}</span>{/if}
-                    <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
+                    <span>
+                      · {edit.state === "proposed"
+                        ? "proposed, waiting for you"
+                        : edit.state === "applying"
+                          ? "being applied"
+                          : edit.state === "not_applied"
+                            ? "not applied"
+                            : edit.state}
+                    </span>
                   </div>
                   {#if edit.hunks.length}
                     <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
@@ -256,7 +326,10 @@
                 {/each}
               {:else}
                 {@const patch = fetched[patchKey(change)]}
-                <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                <p class="text-micro text-textMuted mt-2 mb-1.5">
+                  Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another
+                  program. Shown against HEAD.
+                </p>
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
@@ -264,10 +337,14 @@
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}
-                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
+                  <p class="text-meta text-textMuted">
+                    {change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}
+                  </p>
                 {:else}
                   <MaviHunks hunks={patch.hunks} maxLines={400} />
-                  {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
+                  {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">
+                      The patch was cut at 256 KiB.
+                    </p>{/if}
                 {/if}
               {/if}
               {#if canOpen}

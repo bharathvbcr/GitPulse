@@ -29,7 +29,11 @@ function fakeAddon() {
     },
     onContextLoss(listener: () => void) {
       loss = listener;
-      return { dispose: () => { loss = null; } };
+      return {
+        dispose: () => {
+          loss = null;
+        },
+      };
     },
   };
   return addon;
@@ -51,7 +55,15 @@ function harness(slots: GpuSlots = createGpuSlots()) {
     policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
     onChange: (state) => changes.push(state),
   });
-  return { renderer, made, changes, slots, failAttach: () => { failNext = true; } };
+  return {
+    renderer,
+    made,
+    changes,
+    slots,
+    failAttach: () => {
+      failNext = true;
+    },
+  };
 }
 
 describe("terminal GPU renderer lifecycle", () => {
@@ -186,7 +198,13 @@ function fakeCanvas(classes: string[] = []): WebglHostCanvas & {
       return {
         isContextLost: () => canvas.contextLost,
         getExtension: (name: "WEBGL_lose_context") =>
-          name === "WEBGL_lose_context" ? { loseContext: () => { canvas.contextLost = true; } } : null,
+          name === "WEBGL_lose_context"
+            ? {
+                loseContext: () => {
+                  canvas.contextLost = true;
+                },
+              }
+            : null,
       };
     },
     remove() {
@@ -532,7 +550,11 @@ describe("renderer notifications for the resize log", () => {
     const losses = vi.fn();
     const addons: ReturnType<typeof fakeAddon>[] = [];
     const renderer = createGpuRenderer({
-      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      attach: (): GpuAddon => {
+        const addon = fakeAddon();
+        addons.push(addon);
+        return addon;
+      },
       slots: createGpuSlots(),
       policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
       onChange: (state, previous) => states.push([state, previous]),
@@ -551,7 +573,11 @@ describe("renderer notifications for the resize log", () => {
     const losses = vi.fn();
     const addons: ReturnType<typeof fakeAddon>[] = [];
     const renderer = createGpuRenderer({
-      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      attach: (): GpuAddon => {
+        const addon = fakeAddon();
+        addons.push(addon);
+        return addon;
+      },
       slots: createGpuSlots(),
       policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
       onContextLoss: losses,

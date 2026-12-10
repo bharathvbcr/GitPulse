@@ -33,7 +33,8 @@ import type { TaskAction } from "./taskActions";
  * a Restore button and nothing that says how a task gets in leaves the reader
  * to guess — which used to be "it reached Done", and no longer is.
  */
-export const ARCHIVE_RULE = "Archive files a task away from the board in any column; Restore puts it back where it was.";
+export const ARCHIVE_RULE =
+  "Archive files a task away from the board in any column; Restore puts it back where it was.";
 
 /**
  * Whether a task is in the archive.
@@ -160,7 +161,8 @@ const NOUN: Record<ArchiveView, string> = { archived: "archived task", deleted: 
  */
 export function archiveSummary(loaded: number | null, total: number, view: ArchiveView = "archived"): ArchiveSummary {
   const noun = NOUN[view];
-  if (loaded === null) return { text: `${noun[0].toUpperCase()}${noun.slice(1)}s have not loaded yet.`, partial: false, pending: true };
+  if (loaded === null)
+    return { text: `${noun[0].toUpperCase()}${noun.slice(1)}s have not loaded yet.`, partial: false, pending: true };
   const shown = Math.max(0, Math.trunc(loaded));
   const all = Math.max(shown, Math.trunc(total));
   if (all === 0) return { text: `No ${noun}s in this scope.`, partial: false, pending: false };
@@ -173,7 +175,10 @@ export function archiveSummary(loaded: number | null, total: number, view: Archi
  * dock is ordered by, or — for a task archived without being finished — that
  * it never was, with its last update. Never a completion time it does not have.
  */
-export function archiveStamp(task: { completed_at: number | null; updated_at: number }, relative: (at: number) => string): string {
+export function archiveStamp(
+  task: { completed_at: number | null; updated_at: number },
+  relative: (at: number) => string,
+): string {
   return task.completed_at !== null
     ? `Completed ${relative(task.completed_at)}`
     : `Not completed · updated ${relative(task.updated_at)}`;
@@ -194,12 +199,15 @@ export async function refreshPages<T extends { id: string }>(
   read: (cursor: string | undefined) => Promise<{ items: T[]; total: number; next_cursor: string | null }>,
 ): Promise<{ items: T[]; total: number; next_cursor: string | null; pages: number }> {
   const items = new Map<string, T>();
-  let total = 0, next: string | null = null, read_ = 0;
+  let total = 0,
+    next: string | null = null,
+    read_ = 0;
   do {
     const result = await read(next ?? undefined);
     read_++;
     for (const item of result.items) items.set(item.id, item);
-    total = result.total; next = result.next_cursor;
+    total = result.total;
+    next = result.next_cursor;
   } while (read_ < Math.max(1, pages) && next !== null);
   return { items: [...items.values()], total, next_cursor: next, pages: read_ };
 }

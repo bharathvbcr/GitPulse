@@ -94,10 +94,7 @@ export function formatAgentReference(
   let suffix = "";
   if (range && Number.isFinite(range.startLine) && range.startLine >= 1) {
     const start = Math.floor(range.startLine);
-    const end =
-      range.endLine !== undefined && Number.isFinite(range.endLine)
-        ? Math.floor(range.endLine)
-        : start;
+    const end = range.endLine !== undefined && Number.isFinite(range.endLine) ? Math.floor(range.endLine) : start;
     suffix = end > start ? `#L${start}-L${end}` : `#L${start}`;
   }
   const combined = `${display}${suffix}`;
@@ -120,9 +117,7 @@ export function formatDroppedPathsForSession(
   if (valid.length === 0) return "";
 
   if (isPromptLauncher(options.launcher)) {
-    const refs = valid
-      .map((p) => formatAgentReference(p, options.repoPath))
-      .filter((r) => r.length > 0);
+    const refs = valid.map((p) => formatAgentReference(p, options.repoPath)).filter((r) => r.length > 0);
     return refs.length > 0 ? `${refs.join(" ")} ` : "";
   }
 

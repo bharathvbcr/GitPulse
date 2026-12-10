@@ -12,7 +12,10 @@ import {
 
 // Drafts are the open-file store's (`openDocuments.test.ts`); the tabs are
 // told which paths are dirty.
-const dirtyAmong = (...paths: string[]) => (path: string) => paths.includes(path);
+const dirtyAmong =
+  (...paths: string[]) =>
+  (path: string) =>
+    paths.includes(path);
 
 describe("editorTabs", () => {
   it("reuses a single preview tab on browse", () => {

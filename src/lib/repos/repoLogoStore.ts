@@ -521,7 +521,8 @@ export function createRepoLogoStore(deps: RepoLogoDeps) {
       refusedAt.delete(target.key);
       refusals.delete(target.key);
       if (choice.kind === "initials") remember(target.key, { path: null, at: now(), choice: "initials" });
-      else if (choice.kind === "file" && validPath(choice.path)) remember(target.key, { path: choice.path, at: now(), choice: "file" });
+      else if (choice.kind === "file" && validPath(choice.path))
+        remember(target.key, { path: choice.path, at: now(), choice: "file" });
       else forget(target.key);
       const next = { ...current };
       delete next[target.key];

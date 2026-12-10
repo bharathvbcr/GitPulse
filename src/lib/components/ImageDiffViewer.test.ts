@@ -58,7 +58,7 @@ describe("ImageDiffViewer states", () => {
 
   it("wires Try again to the caller's handler", () => {
     const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ImageDiffViewer.svelte"), "utf8");
-    expect(source).toContain('onclick={onRetry}>Try again</button>');
+    expect(source).toContain("onclick={onRetry}>Try again</button>");
   });
 
   it("offers Light, Dark, and Grid canvas toggles and propagates explicit canvas surface onto the stage", () => {

@@ -187,7 +187,14 @@ function schemaNumber(value) {
 
 /** @param {string} error @returns {ManifestIdentity} */
 function unidentified(error) {
-  return { storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error };
+  return {
+    storeSchema: null,
+    dcStoreSchema: null,
+    workbenchSchema: null,
+    extractSchema: null,
+    leaseSchema: null,
+    error,
+  };
 }
 
 /**
@@ -206,21 +213,26 @@ export function parseServerManifest(stdout, id, acceptLegacyUri = false) {
   for (const line of stdout.split(/\r?\n/)) {
     /** @type {unknown} */
     let message;
-    try { message = JSON.parse(line); } catch { continue; }
+    try {
+      message = JSON.parse(line);
+    } catch {
+      continue;
+    }
     if (!isRecord(message) || message.id !== id) continue;
-    if (!isRecord(message.result) || !Array.isArray(message.result.contents)
-        || message.result.contents.length !== 1) {
+    if (!isRecord(message.result) || !Array.isArray(message.result.contents) || message.result.contents.length !== 1) {
       return unidentified("server did not return its manifest resource");
     }
     const content = message.result.contents[0];
-    const validUri = isRecord(content)
-      && (content.uri === MANIFEST_URI || (acceptLegacyUri && content.uri === LEGACY_MANIFEST_URI));
+    const validUri =
+      isRecord(content) && (content.uri === MANIFEST_URI || (acceptLegacyUri && content.uri === LEGACY_MANIFEST_URI));
     if (!validUri || content.mimeType !== "application/json" || typeof content.text !== "string") {
       return unidentified("server manifest is missing or truncated");
     }
     /** @type {unknown} */
     let manifest;
-    try { manifest = JSON.parse(content.text); } catch {
+    try {
+      manifest = JSON.parse(content.text);
+    } catch {
       return unidentified("server manifest is invalid JSON");
     }
     if (!isRecord(manifest)) return unidentified("server manifest is not an object");
@@ -260,7 +272,15 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) 
     try {
       child = spawn(binPath, [], { stdio: ["pipe", "pipe", "pipe"] });
     } catch (err) {
-      resolve({ version: null, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: /** @type {Error} */ (err).message });
+      resolve({
+        version: null,
+        storeSchema: null,
+        dcStoreSchema: null,
+        workbenchSchema: null,
+        extractSchema: null,
+        leaseSchema: null,
+        error: /** @type {Error} */ (err).message,
+      });
       return;
     }
     let stdout = "";
@@ -278,18 +298,45 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) 
       resolve(outcome);
     };
     const timer = setTimeout(
-      () => finish({ version, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: `no complete identity response within ${timeoutMs}ms` }),
+      () =>
+        finish({
+          version,
+          storeSchema: null,
+          dcStoreSchema: null,
+          workbenchSchema: null,
+          extractSchema: null,
+          leaseSchema: null,
+          error: `no complete identity response within ${timeoutMs}ms`,
+        }),
       timeoutMs,
     );
 
-    child.on("error", (err) => finish({ version, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: err.message }));
+    child.on("error", (err) =>
+      finish({
+        version,
+        storeSchema: null,
+        dcStoreSchema: null,
+        workbenchSchema: null,
+        extractSchema: null,
+        leaseSchema: null,
+        error: err.message,
+      }),
+    );
     child.stderr.resume();
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       if (settled) return;
       receivedBytes += Buffer.byteLength(chunk, "utf8");
       if (receivedBytes > MAX_RESPONSE_BYTES) {
-        finish({ version, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: `identity response exceeded ${MAX_RESPONSE_BYTES} bytes` });
+        finish({
+          version,
+          storeSchema: null,
+          dcStoreSchema: null,
+          workbenchSchema: null,
+          extractSchema: null,
+          leaseSchema: null,
+          error: `identity response exceeded ${MAX_RESPONSE_BYTES} bytes`,
+        });
         return;
       }
       stdout += chunk;
@@ -297,13 +344,17 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) 
       if (version !== null && !requestedManifest) {
         requestedManifest = true;
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: MANIFEST_URI } })}\n`);
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "resources/read", params: { uri: MANIFEST_URI } })}\n`,
+        );
       }
       const manifest = requestedManifest ? parseServerManifest(stdout, 2, allowLegacyManifestUri) : null;
       if (manifest !== null) {
         if (manifest.error !== null && allowLegacyManifestUri && !requestedLegacyManifest) {
           requestedLegacyManifest = true;
-          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: LEGACY_MANIFEST_URI } })}\n`);
+          child.stdin.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "resources/read", params: { uri: LEGACY_MANIFEST_URI } })}\n`,
+          );
         } else if (!requestedLegacyManifest) {
           finish({ version, ...manifest });
         }
@@ -314,9 +365,18 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) 
       }
     });
     child.on("close", () => {
-      finish({ version, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: version === null
-        ? "server exited without a usable initialize response"
-        : "server exited without its manifest schema identity" });
+      finish({
+        version,
+        storeSchema: null,
+        dcStoreSchema: null,
+        workbenchSchema: null,
+        extractSchema: null,
+        leaseSchema: null,
+        error:
+          version === null
+            ? "server exited without a usable initialize response"
+            : "server exited without its manifest schema identity",
+      });
     });
 
     child.stdin.on("error", () => {
@@ -346,7 +406,16 @@ export function probeServer(binPath, timeoutMs = DEFAULT_TIMEOUT_MS, opts = {}) 
  * @param {{ binPath: string | null, version: string | null, storeSchema: number | null, error: string | null, expected: string, expectedSchema: number, commands?: string[] | null, commandsError?: string | null }} observed
  * @returns {{ status: "ok" | "stale" | "unresponsive" | "absent", violations: string[] }}
  */
-export function classify({ binPath, version, storeSchema, error, expected, expectedSchema, commands = null, commandsError = null }) {
+export function classify({
+  binPath,
+  version,
+  storeSchema,
+  error,
+  expected,
+  expectedSchema,
+  commands = null,
+  commandsError = null,
+}) {
   if (binPath === null) {
     return {
       status: "absent",
@@ -380,7 +449,10 @@ export function classify({ binPath, version, storeSchema, error, expected, expec
   if (storeSchema !== expectedSchema) {
     return {
       status: "stale",
-      violations: [`${binPath} reads store schema ${storeSchema} but this tree reads ${expectedSchema}`, "refresh it with: bun run mcp:install"],
+      violations: [
+        `${binPath} reads store schema ${storeSchema} but this tree reads ${expectedSchema}`,
+        "refresh it with: bun run mcp:install",
+      ],
     };
   }
   if (commands === null && commandsError !== null) {
@@ -611,9 +683,7 @@ export async function probeHook(binPath, timeoutMs = DEFAULT_TIMEOUT_MS) {
   return {
     version,
     subcommands,
-    error: version !== null && subcommands !== null
-      ? null
-      : "binary exited without a complete identity line",
+    error: version !== null && subcommands !== null ? null : "binary exited without a complete identity line",
   };
 }
 
@@ -743,7 +813,9 @@ export function classifyProvenance({ record, treeDigest, treeFileCount, binPaths
       status: "unverifiable",
       violations: [
         ...unknown.map((bin) => `${bin} is on PATH but the install record does not describe it`),
-        ...replaced.map((bin) => `${bin} has changed since it was recorded — something other than bun run mcp:install wrote it`),
+        ...replaced.map(
+          (bin) => `${bin} has changed since it was recorded — something other than bun run mcp:install wrote it`,
+        ),
         "re-record with: bun run mcp:install",
       ],
     };
@@ -761,7 +833,6 @@ export function classifyProvenance({ record, treeDigest, treeFileCount, binPaths
   }
   return { status: "ok", violations: [] };
 }
-
 
 /* ── the installed plugin cache ──────────────────────────────────────────── */
 
@@ -809,7 +880,11 @@ export function readInstalledPluginHooks(configDir = claudeConfigDir()) {
     const code = /** @type {NodeJS.ErrnoException} */ (err).code;
     return code === "ENOENT"
       ? { registry: "missing", registryError: null, installs: [] }
-      : { registry: "unreadable", registryError: `${registryPath}: ${/** @type {Error} */ (err).message}`, installs: [] };
+      : {
+          registry: "unreadable",
+          registryError: `${registryPath}: ${/** @type {Error} */ (err).message}`,
+          installs: [],
+        };
   }
   const entries = isRecord(registry) && isRecord(registry.plugins) ? registry.plugins[PLUGIN_ID] : undefined;
   if (!Array.isArray(entries)) return { registry: "ok", registryError: null, installs: [] };
@@ -848,18 +923,28 @@ export function readInstalledPluginHooks(configDir = claudeConfigDir()) {
 export function classifyPluginCache(installed, repoHooks) {
   const installPaths = installed.installs.map((install) => install.installPath);
   if (installed.registry === "unreadable") {
-    return { status: "unverifiable", violations: [`could not read the plugin registry: ${installed.registryError}`], installPaths };
+    return {
+      status: "unverifiable",
+      violations: [`could not read the plugin registry: ${installed.registryError}`],
+      installPaths,
+    };
   }
   if (installed.installs.length === 0) {
     return {
       status: "absent",
-      violations: [`${PLUGIN_ID} is not installed from the host's plugin cache, so there is no cached hooks.json to compare`],
+      violations: [
+        `${PLUGIN_ID} is not installed from the host's plugin cache, so there is no cached hooks.json to compare`,
+      ],
       installPaths,
     };
   }
   const repoEvents = isRecord(repoHooks) && isRecord(repoHooks.hooks) ? repoHooks.hooks : null;
   if (repoEvents === null) {
-    return { status: "unverifiable", violations: [`${HOOKS_MANIFEST} in this tree has no "hooks" object`], installPaths };
+    return {
+      status: "unverifiable",
+      violations: [`${HOOKS_MANIFEST} in this tree has no "hooks" object`],
+      installPaths,
+    };
   }
   /** @type {string[]} */
   const violations = [];
@@ -879,7 +964,10 @@ export function classifyPluginCache(installed, repoHooks) {
     );
     if (missing.length + extra.length + changed.length === 0) continue;
     violations.push(`${install.installPath}/hooks/hooks.json differs from ${HOOKS_MANIFEST}:`);
-    if (missing.length > 0) violations.push(`  declared here, missing from the installed cache (these hooks never run from it): ${missing.join(", ")}`);
+    if (missing.length > 0)
+      violations.push(
+        `  declared here, missing from the installed cache (these hooks never run from it): ${missing.join(", ")}`,
+      );
     if (changed.length > 0) violations.push(`  declared differently: ${changed.join(", ")}`);
     if (extra.length > 0) violations.push(`  installed but no longer declared here: ${extra.join(", ")}`);
   }
@@ -899,7 +987,6 @@ export function readRepoHooks(root = REPO_ROOT) {
     return null;
   }
 }
-
 
 /**
  * Where the app keeps its per-user state (`tool_config::default_config_dir`).
@@ -943,7 +1030,10 @@ export function appConfigDir({
 export function classifyLease({ binDir, linkTarget, servesLease = null, targetIdentity = null, resolved, error }) {
   const link = path.join(binDir, "cargo");
   if (linkTarget === null) {
-    return { status: "absent", detail: `${link} does not exist: Waylode has not made its lease links, so builds are not leased` };
+    return {
+      status: "absent",
+      detail: `${link} does not exist: Waylode has not made its lease links, so builds are not leased`,
+    };
   }
   if (servesLease === false) {
     return {
@@ -952,10 +1042,16 @@ export function classifyLease({ binDir, linkTarget, servesLease = null, targetId
     };
   }
   if (servesLease !== true) {
-    return { status: "unverifiable", detail: `could not ask ${linkTarget} whether it is a build-lease wrapper${targetIdentity ? ` (${targetIdentity})` : ""}` };
+    return {
+      status: "unverifiable",
+      detail: `could not ask ${linkTarget} whether it is a build-lease wrapper${targetIdentity ? ` (${targetIdentity})` : ""}`,
+    };
   }
   if (resolved === null) {
-    return { status: "unverifiable", detail: `could not ask a login shell which cargo it runs${error ? ` (${error})` : ""}` };
+    return {
+      status: "unverifiable",
+      detail: `could not ask a login shell which cargo it runs${error ? ` (${error})` : ""}`,
+    };
   }
   if (resolved === link) return { status: "gated", detail: `cargo resolves to ${link}` };
   return {
@@ -980,7 +1076,8 @@ export function probeLease(binDir, { shell = process.env.SHELL || "/bin/zsh", ti
   } catch {
     linkTarget = null;
   }
-  if (linkTarget === null) return { binDir, linkTarget, servesLease: null, targetIdentity: null, resolved: null, error: null };
+  if (linkTarget === null)
+    return { binDir, linkTarget, servesLease: null, targetIdentity: null, resolved: null, error: null };
   // The link resolving is not enough: the binary behind it must be a lease
   // wrapper, or `cargo build` through it is a silent exit 0. Asked by its own
   // path, so it answers as gitpulse-hook rather than as cargo.
@@ -1009,7 +1106,14 @@ export function probeLease(binDir, { shell = process.env.SHELL || "/bin/zsh", ti
   });
   const out = (asked.stdout ?? "").trim().split("\n").pop() ?? "";
   if (asked.error || asked.status !== 0 || out === "") {
-    return { binDir, linkTarget, servesLease, targetIdentity, resolved: null, error: asked.error?.message ?? `exit ${asked.status}` };
+    return {
+      binDir,
+      linkTarget,
+      servesLease,
+      targetIdentity,
+      resolved: null,
+      error: asked.error?.message ?? `exit ${asked.status}`,
+    };
   }
   return { binDir, linkTarget, servesLease, targetIdentity, resolved: out, error: null };
 }
@@ -1088,11 +1192,12 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
     if ("gitpulse" in servers) return true;
     return Object.values(servers).some((entry) => {
       if (!isRecord(entry)) return false;
-      const cmd = typeof entry.command === "string"
-        ? entry.command
-        : Array.isArray(entry.command) && typeof entry.command[0] === "string"
-          ? entry.command[0]
-          : "";
+      const cmd =
+        typeof entry.command === "string"
+          ? entry.command
+          : Array.isArray(entry.command) && typeof entry.command[0] === "string"
+            ? entry.command[0]
+            : "";
       return /(?:^|[\\/])gitpulse-mcp(?:\.exe)?$/.test(cmd);
     });
   };
@@ -1183,7 +1288,8 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
         host: "cursor",
         path: cursorMcpPath,
         issue: `legacy gitpulse MCP server entry found in ${cursorMcpPath}`,
-        remediation: "replace gitpulse entry with waylode (`waylode-mcp`) via `devmap integrate cursor --servers-only --scope user --servers-stdin`",
+        remediation:
+          "replace gitpulse entry with waylode (`waylode-mcp`) via `devmap integrate cursor --servers-only --scope user --servers-stdin`",
       });
     }
   }
@@ -1227,7 +1333,8 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
         host: "opencode",
         path: opencodePath,
         issue: `legacy gitpulse MCP entry found in ${opencodePath}`,
-        remediation: "migrate gitpulse entry to waylode via `devmap integrate opencode --servers-only --scope user --servers-stdin`",
+        remediation:
+          "migrate gitpulse entry to waylode via `devmap integrate opencode --servers-only --scope user --servers-stdin`",
       });
     }
   }
@@ -1271,7 +1378,9 @@ export function formatReport(result) {
   const provenance = result.provenance;
   if (provenance) {
     lines.push("", "  source provenance", "");
-    lines.push(`  ${"this tree's source digest".padEnd(26)} : ${provenance.treeDigest.slice(0, 16)}… (${provenance.treeFileCount} files)`);
+    lines.push(
+      `  ${"this tree's source digest".padEnd(26)} : ${provenance.treeDigest.slice(0, 16)}… (${provenance.treeFileCount} files)`,
+    );
     lines.push(`  ${"recorded at install".padEnd(26)} : ${provenance.installedAt ?? "<never recorded>"}`);
     if (provenance.violations.length > 0) {
       lines.push("", "  violations:");
@@ -1284,13 +1393,16 @@ export function formatReport(result) {
     lines.push(`  ${"installed copies".padEnd(26)} : ${pluginCache.installPaths.join(", ") || "<none>"}`);
     if (pluginCache.violations.length > 0) {
       lines.push("", pluginCache.status === "absent" ? "  note:" : "  violations:");
-      for (const violation of pluginCache.violations) lines.push(`    ${pluginCache.status === "absent" ? "" : "- "}${violation}`);
+      for (const violation of pluginCache.violations)
+        lines.push(`    ${pluginCache.status === "absent" ? "" : "- "}${violation}`);
     }
   }
   const lease = result.lease;
   if (lease) {
     lines.push("", "  build leases", "");
-    lines.push(`  ${"lease: ".trim().padEnd(26)} : ${lease.status === "gated" ? "gated" : lease.status === "shadowed" ? `shadowed by ${lease.resolved}` : lease.status}`);
+    lines.push(
+      `  ${"lease: ".trim().padEnd(26)} : ${lease.status === "gated" ? "gated" : lease.status === "shadowed" ? `shadowed by ${lease.resolved}` : lease.status}`,
+    );
     lines.push(`  ${"detail".padEnd(26)} : ${lease.detail}`);
   }
   const hosts = result.hosts;
@@ -1399,13 +1511,20 @@ export function usage() {
       { flag: "--bin <path>", description: `probe this executable instead of resolving ${SERVER_BIN} on PATH` },
       { flag: "--hook-bin <path>", description: `probe this executable instead of resolving ${HOOK_BIN} on PATH` },
       { flag: "--expect <ver>", description: "version to require instead of package.json's" },
-      { flag: "--claude-dir <path>", description: "Claude config directory holding plugins/ (default $CLAUDE_CONFIG_DIR, else ~/.claude)" },
-      { flag: "--config-dir <path>", description: "Waylode's per-user config directory holding lease-bin/ (default: the app's own)" },
+      {
+        flag: "--claude-dir <path>",
+        description: "Claude config directory holding plugins/ (default $CLAUDE_CONFIG_DIR, else ~/.claude)",
+      },
+      {
+        flag: "--config-dir <path>",
+        description: "Waylode's per-user config directory holding lease-bin/ (default: the app's own)",
+      },
       { flag: "--timeout <ms>", description: `handshake budget (default ${DEFAULT_TIMEOUT_MS})` },
       { flag: "--json", description: "print the result as JSON" },
       { flag: "--help, -h", description: "print this message and exit 0" },
     ],
-    exits: "0 the installed server matches · 1 absent, stale, unresponsive, unverifiable, the installed plugin cache has drifted, or cargo would not run a working lease wrapper (a stale link target, or a login shell that finds another cargo first) · 2 the check could not run",
+    exits:
+      "0 the installed server matches · 1 absent, stale, unresponsive, unverifiable, the installed plugin cache has drifted, or cargo would not run a working lease wrapper (a stale link target, or a login shell that finds another cargo first) · 2 the check could not run",
   });
 }
 
@@ -1428,22 +1547,35 @@ export async function main(argv = process.argv.slice(2)) {
     const expected = opts.expect ?? expectedVersion();
     const expectedSchema = readVendoredSchema();
     const binPath = opts.bin ?? resolveOnPath(SERVER_BIN);
-    const probe = binPath === null ? { version: null, storeSchema: null, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: null } : await probeServer(binPath, opts.timeoutMs);
-    const commandProbe = binPath === null
-      ? { commands: null, error: null }
-      : await probeServerCommands(binPath, opts.timeoutMs);
+    const probe =
+      binPath === null
+        ? {
+            version: null,
+            storeSchema: null,
+            dcStoreSchema: null,
+            workbenchSchema: null,
+            extractSchema: null,
+            leaseSchema: null,
+            error: null,
+          }
+        : await probeServer(binPath, opts.timeoutMs);
+    const commandProbe =
+      binPath === null ? { commands: null, error: null } : await probeServerCommands(binPath, opts.timeoutMs);
     const { status, violations } = classify({
-      binPath, ...probe, expected, expectedSchema,
-      commands: commandProbe.commands, commandsError: commandProbe.error,
+      binPath,
+      ...probe,
+      expected,
+      expectedSchema,
+      commands: commandProbe.commands,
+      commandsError: commandProbe.error,
     });
 
     // Derived from the shipped manifest, so a hook added there is checked
     // against the installed binary without this file being touched.
     const declared = declaredHookSubcommands();
     const hookPath = opts.hookBin ?? resolveOnPath(HOOK_BIN);
-    const hookProbe = hookPath === null
-      ? { version: null, subcommands: null, error: null }
-      : await probeHook(hookPath, opts.timeoutMs);
+    const hookProbe =
+      hookPath === null ? { version: null, subcommands: null, error: null } : await probeHook(hookPath, opts.timeoutMs);
     const hookVerdict = classifyHook({ binPath: hookPath, ...hookProbe, expected, declared });
     const hook = {
       binPath: hookPath,
@@ -1459,7 +1591,11 @@ export async function main(argv = process.argv.slice(2)) {
     const { digest: treeDigest, fileCount: treeFileCount } = sourceDigest(REPO_ROOT);
     const record = readInstallRecord();
     const provenanceVerdict = classifyProvenance({
-      record, treeDigest, treeFileCount, binPaths: [binPath, hookPath], root: REPO_ROOT,
+      record,
+      treeDigest,
+      treeFileCount,
+      binPaths: [binPath, hookPath],
+      root: REPO_ROOT,
     });
     const provenance = {
       status: provenanceVerdict.status,
@@ -1494,9 +1630,14 @@ export async function main(argv = process.argv.slice(2)) {
     const hosts = auditHostRegistrations({ claudeDir: opts.claudeDir });
 
     const result = {
-      binPath, version: probe.version, storeSchema: probe.storeSchema, expected, expectedSchema,
+      binPath,
+      version: probe.version,
+      storeSchema: probe.storeSchema,
+      expected,
+      expectedSchema,
       commands: commandProbe.commands,
-      status, violations,
+      status,
+      violations,
       // Kept as the server's own verdict so an existing reader of this field
       // is not silently told something new; `ok` below is the whole package.
       serverOk: status === "ok",

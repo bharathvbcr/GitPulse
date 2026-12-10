@@ -48,12 +48,7 @@ export function overflowLine(status: LeaseStatus): string | null {
 /** One waiter as table cells: place, build, session, waiting. */
 export function waiterCells(waiter: LeaseWaiter, position: number, nowNs: number): string[] {
   const r = waiter.record;
-  return [
-    `${position + 1}`,
-    `${r.label} in ${r.cwd}`,
-    r.session_key,
-    recordAge(nowNs, null, r.enqueued_mono_ns),
-  ];
+  return [`${position + 1}`, `${r.label} in ${r.cwd}`, r.session_key, recordAge(nowNs, null, r.enqueued_mono_ns)];
 }
 
 /** Builds that ran unleased lately, or why that couldn't be counted. */

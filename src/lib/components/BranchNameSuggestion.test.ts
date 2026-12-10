@@ -58,7 +58,9 @@ describe("WorktreesPanel hosts the suggestion beside the new-branch field", () =
     expect(branchField).toBeGreaterThan(-1);
     expect(suggestion).toBeGreaterThan(branchField);
     expect(worktrees.slice(branchField, suggestion)).toContain('placeholder="start point"');
-    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");');
+    expect(worktrees).toContain(
+      'const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");',
+    );
     expect(worktrees).toContain("onUse: (name: string) => (newBranch = name)");
   });
 });

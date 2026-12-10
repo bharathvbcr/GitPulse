@@ -31,10 +31,7 @@ export interface RepoFamily {
 }
 
 /** Family of a checkout from the backend's `common_dir`; null when unknown. */
-export function familyFromCommonDir(
-  commonDir: unknown,
-  options: PathIdentityOptions,
-): RepoFamily | null {
+export function familyFromCommonDir(commonDir: unknown, options: PathIdentityOptions): RepoFamily | null {
   if (typeof commonDir !== "string") return null;
   const normalized = normalizeRepoPath(commonDir);
   if (!normalized) return null;

@@ -16,11 +16,7 @@
   } from "../ui/appearance/apply";
   import type { Density } from "../ui/appearance/density";
   import { isFamilyInstalled, normalizeFamily } from "../ui/appearance/fonts";
-  import {
-    BRAND_LOGO_PALETTES,
-    BRAND_LOGO_STYLES,
-    brandGradientCss,
-  } from "../ui/appearance/brandLogo";
+  import { BRAND_LOGO_PALETTES, BRAND_LOGO_STYLES, brandGradientCss } from "../ui/appearance/brandLogo";
   import { liquidGlassRequirement, shortcutTextLabel } from "../ui/platformCopy";
   import { formatTimestamp, type TimestampStyle } from "../ui/timestampStyle";
   import type { BranchRowLayout } from "../sidebar/metrics";
@@ -90,12 +86,13 @@
     { value: "reduced", label: "Reduced", title: "Always draw solid surfaces" },
   ] as const;
 
-  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
-    [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
-      value: String(rows),
-      label: rows.toLocaleString("en-US"),
-      title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
-    }));
+  const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] = [
+    500, 1000, 2000, 4000, 5000, 10000, 20000,
+  ].map((rows) => ({
+    value: String(rows),
+    label: rows.toLocaleString("en-US"),
+    title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
+  }));
 
   const TIMESTAMP_OPTIONS: readonly { value: TimestampStyle; label: string; title: string }[] = [
     { value: "relative", label: "Relative", title: "How long ago, e.g. 3d ago" },
@@ -166,7 +163,10 @@
   // An imported theme brings its own accent; with the default preset still
   // selected, that accent is what draws, so no swatch may read as picked.
   const themeDrawsAccent = $derived(
-    prefs.customTheme !== null && prefs.customTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
+    prefs.customTheme !== null &&
+      prefs.customTheme.appearance === theme &&
+      prefs.customAccent === "" &&
+      prefs.accent === "blue",
   );
   // Drafts follow the stored value, but only when that value itself changes:
   // reading the whole preference object here would reset a half-typed field on
@@ -231,9 +231,7 @@
     label: style.label,
     title: `Corner radius ${style.scale}× the default`,
   }));
-  const cornerId = $derived(
-    CORNER_STYLES.find((style) => Math.abs(style.scale - prefs.radiusScale) < 1e-6)?.id ?? "",
-  );
+  const cornerId = $derived(CORNER_STYLES.find((style) => Math.abs(style.scale - prefs.radiusScale) < 1e-6)?.id ?? "");
 
   // --- material ---------------------------------------------------------------
   // Measured over the palette in force: an applied theme or preset has its own floor.
@@ -250,7 +248,9 @@
 {#snippet outcome(asked: boolean, answer: FlagStatus | null, setting: string, restartNote: string | null)}
   {#if asked && answer !== null && !answer.active}
     <div class="gp-notice" data-tone="warn" role="status" data-native-outcome="refused" data-native-for={setting}>
-      <div class="min-w-0 flex-1">Not in effect. {answer.reason ?? "The window gave no reason."} Diagnostics has the same note.</div>
+      <div class="min-w-0 flex-1">
+        Not in effect. {answer.reason ?? "The window gave no reason."} Diagnostics has the same note.
+      </div>
     </div>
   {:else if restartNote !== null}
     <p class="text-micro text-textMuted" data-native-outcome="restart" data-native-for={setting}>{restartNote}</p>
@@ -264,39 +264,37 @@
 {/snippet}
 
 {#snippet fontRow(kind: FontKind, label: string, placeholder: string, ok: boolean | null, chosen: string)}
-        <label class="flex items-center gap-2 text-meta">
-          <span class="w-24 shrink-0 font-medium text-textPrimary">{label}</span>
-          <input
-            type="text"
-            class="gp-field min-w-0 flex-1"
-            bind:value={fontDraft[kind]}
-            placeholder={placeholder}
-            maxlength="64"
-            spellcheck="false"
-            autocomplete="off"
-            aria-label={label}
-            aria-invalid={fontInvalid[kind]}
-            data-invalid={fontInvalid[kind] ? "" : undefined}
-            onchange={(event) => commitFont(kind, event.currentTarget.value)}
-          />
-        </label>
-        {#if fontInvalid[kind]}
-          <p class="text-meta text-danger" role="alert">
-            Use one font family name: letters, digits, spaces and hyphens.
-          </p>
-        {:else if chosen !== ""}
-          {#if ok === true}
-            <p class="text-meta text-ok" role="status">“{chosen}” is installed on this computer.</p>
-          {:else if ok === false}
-            <p class="text-meta text-warn" role="status">
-              “{chosen}” isn't installed on this computer, so the system font draws instead.
-            </p>
-          {:else}
-            <p class="text-meta text-unknown" role="status">
-              Couldn't check whether “{chosen}” is installed. The system font draws if it isn't.
-            </p>
-          {/if}
-        {/if}
+  <label class="flex items-center gap-2 text-meta">
+    <span class="w-24 shrink-0 font-medium text-textPrimary">{label}</span>
+    <input
+      type="text"
+      class="gp-field min-w-0 flex-1"
+      bind:value={fontDraft[kind]}
+      {placeholder}
+      maxlength="64"
+      spellcheck="false"
+      autocomplete="off"
+      aria-label={label}
+      aria-invalid={fontInvalid[kind]}
+      data-invalid={fontInvalid[kind] ? "" : undefined}
+      onchange={(event) => commitFont(kind, event.currentTarget.value)}
+    />
+  </label>
+  {#if fontInvalid[kind]}
+    <p class="text-meta text-danger" role="alert">Use one font family name: letters, digits, spaces and hyphens.</p>
+  {:else if chosen !== ""}
+    {#if ok === true}
+      <p class="text-meta text-ok" role="status">“{chosen}” is installed on this computer.</p>
+    {:else if ok === false}
+      <p class="text-meta text-warn" role="status">
+        “{chosen}” isn't installed on this computer, so the system font draws instead.
+      </p>
+    {:else}
+      <p class="text-meta text-unknown" role="status">
+        Couldn't check whether “{chosen}” is installed. The system font draws if it isn't.
+      </p>
+    {/if}
+  {/if}
 {/snippet}
 
 <div class="flex flex-col gap-4" data-appearance-settings>
@@ -308,12 +306,7 @@
   >
     <h3 class="gp-label">Theme and wallpaper</h3>
     <div data-setting="theme" hidden={!shown("theme")}>
-      <SettingSegment
-        ariaLabel="Theme appearance"
-        options={THEME_OPTIONS}
-        value={themePreference}
-        onselect={onTheme}
-      />
+      <SettingSegment ariaLabel="Theme appearance" options={THEME_OPTIONS} value={themePreference} onselect={onTheme} />
     </div>
     <div data-setting="theme-gallery" hidden={!shown("theme-gallery")}>
       <ThemeGallery />
@@ -480,14 +473,18 @@
       {/each}
 
       <p class="text-micro text-textMuted">
-        Tints selection, focus rings and the commit graph's current-row marker. Every color is checked against WCAG
-        AA in light and dark before it is drawn, so switching theme never leaves the accent unreadable.
+        Tints selection, focus rings and the commit graph's current-row marker. Every color is checked against WCAG AA
+        in light and dark before it is drawn, so switching theme never leaves the accent unreadable.
       </p>
     </div>
   </section>
 
   <!-- Type -->
-  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["ui-scale", "font-ui", "font-mono"])} data-group="type">
+  <section
+    class="gp-card p-4 flex flex-col gap-3"
+    hidden={!any(["ui-scale", "font-ui", "font-mono"])}
+    data-group="type"
+  >
     <h3 class="gp-label">Type</h3>
     <div data-setting="ui-scale" hidden={!shown("ui-scale")} class="flex flex-col gap-1.5">
       <Slider
@@ -540,8 +537,8 @@
     {#if any(["font-ui", "font-mono"])}
       <p class="text-micro text-textMuted">
         Installed fonts only. Waylode never downloads a font; a name that isn't installed falls back to the system
-        stack. The code font applies to diffs, code views and Markdown; terminals and the commit graph still draw
-        their own.
+        stack. The code font applies to diffs, code views and Markdown; terminals and the commit graph still draw their
+        own.
       </p>
     {/if}
   </section>
@@ -554,8 +551,7 @@
         ariaLabel="Corner style"
         options={CORNER_OPTIONS}
         value={cornerId}
-        onselect={(id) =>
-          interfaceStore.setRadiusScale(CORNER_STYLES.find((style) => style.id === id)?.scale ?? 1)}
+        onselect={(id) => interfaceStore.setRadiusScale(CORNER_STYLES.find((style) => style.id === id)?.scale ?? 1)}
       />
       {#if cornerId === ""}
         <p class="text-micro text-textMuted">Custom corners at {prefs.radiusScale}× from an imported theme.</p>
@@ -594,8 +590,8 @@
       <p class="text-micro text-textMuted">
         More transparent on the left, more opaque on the right.
         {#if floor > 0}
-          In {theme} mode it can't go below {Math.round(floor * 100)}%: thinner glass drops muted text under 4.5:1
-          over a dark desktop.
+          In {theme} mode it can't go below {Math.round(floor * 100)}%: thinner glass drops muted text under 4.5:1 over
+          a dark desktop.
         {/if}
         Reduce Transparency in the system or below always wins.
       </p>
@@ -612,8 +608,7 @@
         oninput={(next) => interfaceStore.setFloatBlur(next)}
       />
       <p class="text-micro text-textMuted">
-        Blur behind menus, popovers and dialogs only. Larger radii cost graphics time; Off draws them without any
-        blur.
+        Blur behind menus, popovers and dialogs only. Larger radii cost graphics time; Off draws them without any blur.
       </p>
     </div>
 
@@ -658,7 +653,9 @@
     <div data-setting="native-glass" hidden={!shown("native-glass")} class="flex flex-col gap-1.5">
       <SettingToggle
         label="Liquid Glass window"
-        description="Draws the window on Apple's Liquid Glass material instead of the standard one. {liquidGlassRequirement($hostPlatform.os)} It stays off unless you turn it on."
+        description="Draws the window on Apple's Liquid Glass material instead of the standard one. {liquidGlassRequirement(
+          $hostPlatform.os,
+        )} It stays off unless you turn it on."
         ariaLabel="Use the Liquid Glass window material"
         checked={prefs.nativeGlass}
         onchange={(next) => interfaceStore.setNativeGlass(next)}
@@ -679,8 +676,8 @@
         onchange={(next) => interfaceStore.setReduceMotion(next)}
       />
       <p class="text-micro text-textMuted">
-        Leaving this off follows the system setting. It can only add reduction: if the operating system already asks
-        for less motion, Waylode honors that whatever this says.
+        Leaving this off follows the system setting. It can only add reduction: if the operating system already asks for
+        less motion, Waylode honors that whatever this says.
       </p>
     </div>
     <div data-setting="high-refresh" hidden={!shown("high-refresh")} class="flex flex-col gap-1.5">
@@ -706,8 +703,8 @@
         onselect={(density) => interfaceStore.setDensity(density)}
       />
       <p class="text-micro text-textMuted">
-        Sets row height, header height and padding everywhere, and how tightly the commit graph, branch list, diff
-        and file tree pack their rows.
+        Sets row height, header height and padding everywhere, and how tightly the commit graph, branch list, diff and
+        file tree pack their rows.
       </p>
     </div>
   </section>
@@ -737,8 +734,8 @@
       />
       <p class="text-micro text-textMuted">
         Off by default because the tree is rebuilt as output arrives, which costs time on a session that prints
-        continuously. It does not make the shell's input line an editable field: text-expansion tools that rewrite
-        the focused field still cannot act inside a terminal.
+        continuously. It does not make the shell's input line an editable field: text-expansion tools that rewrite the
+        focused field still cannot act inside a terminal.
       </p>
     </div>
 
@@ -765,9 +762,9 @@
         onchange={(next) => interfaceStore.setTerminalOptionAsMeta(next)}
       />
       <p class="text-micro text-textMuted">
-        On by default. Turn it off if your keyboard layout types a character with Option, such as @ on a German
-        layout: with it on, that character cannot be typed inside a terminal. Option-click still selects text in
-        programs that capture the mouse. Applies to open terminals at once.
+        On by default. Turn it off if your keyboard layout types a character with Option, such as @ on a German layout:
+        with it on, that character cannot be typed inside a terminal. Option-click still selects text in programs that
+        capture the mouse. Applies to open terminals at once.
       </p>
     </div>
 
@@ -780,8 +777,8 @@
         onchange={(next) => interfaceStore.setTerminalSmoothWheel(next)}
       />
       <p class="text-micro text-textMuted">
-        On by default. A trackpad always scrolls directly, and a system setting for reduced motion turns the glide
-        off whatever this says. Applies to open terminals at once.
+        On by default. A trackpad always scrolls directly, and a system setting for reduced motion turns the glide off
+        whatever this says. Applies to open terminals at once.
       </p>
     </div>
 
@@ -794,8 +791,8 @@
         onchange={(next) => interfaceStore.setTerminalCopyOnSelect(next)}
       />
       <p class="text-micro text-textMuted">
-        On by default. Applies to open terminals at once. You can also toggle it per pane from the terminal context
-        menu or tab options.
+        On by default. Applies to open terminals at once. You can also toggle it per pane from the terminal context menu
+        or tab options.
       </p>
     </div>
 
@@ -809,8 +806,8 @@
       />
       <p class="text-micro text-textMuted">
         Off by default. A terminal's input line is not a text field, so dictation, proofreading and other tools that
-        edit the focused field cannot work inside it; they work in this box. Applies to open sessions at once, and
-        can be toggled from the tab options of an agent tab.
+        edit the focused field cannot work inside it; they work in this box. Applies to open sessions at once, and can
+        be toggled from the tab options of an agent tab.
       </p>
     </div>
 
@@ -830,9 +827,9 @@
         onselect={(rows) => interfaceStore.setTerminalAgentScrollback(Number(rows))}
       />
       <p class="text-micro text-textMuted">
-        Rows of history each terminal keeps. Every terminal holds about twelve bytes per column per row whether or
-        not the row has text (roughly 12 MB for 5,000 rows at 200 columns), and the terminals of every repository
-        tab you have visited stay open, so agents default to 4,000. Lowering a value trims open terminals at once.
+        Rows of history each terminal keeps. Every terminal holds about twelve bytes per column per row whether or not
+        the row has text (roughly 12 MB for 5,000 rows at 200 columns), and the terminals of every repository tab you
+        have visited stay open, so agents default to 4,000. Lowering a value trims open terminals at once.
       </p>
     </div>
   </section>
@@ -859,8 +856,7 @@
       />
       <p class="text-micro text-textMuted">
         Applies to the commit list, branch tooltips, the diff's change picker, Work and the stack. Hovering a commit
-        time in the list shows the other form, and the graph's node card keeps showing both whichever way this is
-        set.
+        time in the list shows the other form, and the graph's node card keeps showing both whichever way this is set.
       </p>
     </div>
 
@@ -873,19 +869,14 @@
         onselect={(layout) => interfaceStore.setBranchRowLayout(layout)}
       />
       <p class="text-micro text-textMuted">
-        On one line the branch name is the only thing that can shrink, so a row of counters and buttons squeezes it
-        down to a few characters. Two lines give the name the full width and move every number — lines changed,
-        ahead and behind, files, age and author — underneath it. Three lines also give the age and author a line of
-        their own, so a branch with many numbers never loses the author to them. Density still sets how tall each
-        line is.
+        On one line the branch name is the only thing that can shrink, so a row of counters and buttons squeezes it down
+        to a few characters. Two lines give the name the full width and move every number — lines changed, ahead and
+        behind, files, age and author — underneath it. Three lines also give the age and author a line of their own, so
+        a branch with many numbers never loses the author to them. Density still sets how tall each line is.
       </p>
     </div>
 
-    <div
-      data-setting="coach-marks"
-      hidden={!shown("coach-marks")}
-      class="flex items-center justify-between gap-3"
-    >
+    <div data-setting="coach-marks" hidden={!shown("coach-marks")} class="flex items-center justify-between gap-3">
       <div class="min-w-0">
         <div class="text-meta font-medium text-textPrimary">First-run coach marks</div>
         <div class="text-micro text-textMuted">Bring back the one-time tips shown on a fresh install.</div>

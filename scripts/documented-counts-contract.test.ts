@@ -18,12 +18,7 @@ import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../src/lib/workbench/vocabular
 // This committed contract covers versioned docs. PROMO.md is ignored and
 // absent from fresh checkouts; track it before bringing its counts under this
 // contract. A local copy must never be required for these checks to run.
-const TRACKED_DOCS = [
-  "README.md",
-  "CONTRIBUTING.md",
-  "docs/ARCHITECTURE.md",
-  "docs/FEATURES.md",
-] as const;
+const TRACKED_DOCS = ["README.md", "CONTRIBUTING.md", "docs/ARCHITECTURE.md", "docs/FEATURES.md"] as const;
 
 /**
  * Promotional copy that `.gitignore` deliberately keeps out of the repository.
@@ -83,10 +78,7 @@ function read(relative: string): string {
  * about 2 views; a trailing "+" marks a floor rather than an exact figure.
  */
 function claimPattern(noun: string): RegExp {
-  return new RegExp(
-    String.raw`(?<![\d.])(\d[\d,]*)(\+)?(?:\s+[A-Za-z][\w-]*){0,3}\s+(?:${noun})\b`,
-    "gi",
-  );
+  return new RegExp(String.raw`(?<![\d.])(\d[\d,]*)(\+)?(?:\s+[A-Za-z][\w-]*){0,3}\s+(?:${noun})\b`, "gi");
 }
 
 const HANDLER_CLAIM = claimPattern("handlers?|commands?");
@@ -118,13 +110,7 @@ function claimsIn(pattern: RegExp, docs: readonly string[]): Claim[] {
 }
 
 /** Assert each claim in `docs`; `require` demands the docs make one at all. */
-function expectClaims(
-  docs: readonly string[],
-  pattern: RegExp,
-  actual: number,
-  label: string,
-  require = true,
-): void {
+function expectClaims(docs: readonly string[], pattern: RegExp, actual: number, label: string, require = true): void {
   const found = claimsIn(pattern, docs);
   if (require) expect(found.length, `no document states a ${label} count`).toBeGreaterThan(0);
   for (const claim of found) {
@@ -219,9 +205,7 @@ describe("documented counts match the code", () => {
 
   it("rejects a count check when no document makes a matching claim", () => {
     // The negative lookahead never matches, regardless of document contents.
-    expect(() => expectClaims(TRACKED_DOCS, /(\d+)(?!)/g, 0, "handler")).toThrow(
-      "no document states a handler count",
-    );
+    expect(() => expectClaims(TRACKED_DOCS, /(\d+)(?!)/g, 0, "handler")).toThrow("no document states a handler count");
   });
 
   it("states the real number of IPC handlers", () => {
@@ -278,10 +262,7 @@ describe("promotional drafts state the real counts too", () => {
         timeout: 5_000,
       });
       expect(ignored.error, "git check-ignore could not run").toBeUndefined();
-      expect(
-        ignored.status,
-        `${draft} is missing and not ignored: restore it or drop it from LOCAL_DRAFTS`,
-      ).toBe(0);
+      expect(ignored.status, `${draft} is missing and not ignored: restore it or drop it from LOCAL_DRAFTS`).toBe(0);
     });
   }
 
@@ -295,14 +276,16 @@ describe("promotional drafts state the real counts too", () => {
    * A draft that states no counts passes: there is no claim to be wrong.
    */
   for (const draft of LOCAL_DRAFTS) {
-    it.skipIf(process.env.GITPULSE_CHECK_LOCAL_DRAFTS !== "1" || !existsSync(fileURLToPath(docUrl(draft))))(`${draft} matches the code`, () => {
-      expectClaims([draft], HANDLER_CLAIM, handlerCount(), "handler", false);
-      expectClaims([draft], VIEW_CLAIM, REGISTERED_VIEWS.length, "view", false);
-      expectClaims([draft], FIELD_CLAIM, fieldCount(), "field", false);
-    });
+    it.skipIf(process.env.GITPULSE_CHECK_LOCAL_DRAFTS !== "1" || !existsSync(fileURLToPath(docUrl(draft))))(
+      `${draft} matches the code`,
+      () => {
+        expectClaims([draft], HANDLER_CLAIM, handlerCount(), "handler", false);
+        expectClaims([draft], VIEW_CLAIM, REGISTERED_VIEWS.length, "view", false);
+        expectClaims([draft], FIELD_CLAIM, fieldCount(), "field", false);
+      },
+    );
   }
 });
-
 
 describe("documentation does not cite files that will not exist", () => {
   const root = fileURLToPath(new URL("..", import.meta.url));
@@ -330,13 +313,8 @@ describe("documentation does not cite files that will not exist", () => {
   });
 
   it("cites no /tmp log as evidence", () => {
-    const offenders = tracked.flatMap((doc) =>
-      [...read(doc).matchAll(TMP_EVIDENCE)].map((m) => `${doc}: ${m[0]}`),
-    );
-    expect(
-      offenders,
-      "summarise the numbers inline or commit the evidence; /tmp is cleaned",
-    ).toEqual([]);
+    const offenders = tracked.flatMap((doc) => [...read(doc).matchAll(TMP_EVIDENCE)].map((m) => `${doc}: ${m[0]}`));
+    expect(offenders, "summarise the numbers inline or commit the evidence; /tmp is cleaned").toEqual([]);
   });
 });
 
@@ -367,15 +345,15 @@ describe("the MCP server's documented surface matches its code", () => {
   ] as const;
 
   it("states the real number of devmap_* tools", () => {
-    const names = [...read("src-tauri/src/mcp/devmap_parity.rs")
-      .match(/TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/)![1]
-      .matchAll(/"(devmap_\w+)"/g)];
+    const names = [
+      ...read("src-tauri/src/mcp/devmap_parity.rs")
+        .match(/TOOL_NAMES: &\[&str\] = &\[([^\]]*)\]/)![1]
+        .matchAll(/"(devmap_\w+)"/g),
+    ];
     expect(names.length).toBeGreaterThan(0);
     const claim = /\((\d+) tools:/.exec(read(SKILL));
     expect(claim, `${SKILL} must state how many devmap_* tools it maps`).toBeTruthy();
-    expect(Number(claim![1]), `${SKILL} says ${claim![1]}; the code lists ${names.length}`).toBe(
-      names.length,
-    );
+    expect(Number(claim![1]), `${SKILL} says ${claim![1]}; the code lists ${names.length}`).toBe(names.length);
   });
 
   it("names every write tool the server defines across task-board and worktree surfaces", () => {
@@ -389,9 +367,7 @@ describe("the MCP server's documented surface matches its code", () => {
 
   it("does not describe the server as read-only in any plugin manifest", () => {
     for (const manifest of MANIFESTS) {
-      expect(read(manifest), `${manifest} calls a server with write tools read-only`).not.toMatch(
-        /read-only/i,
-      );
+      expect(read(manifest), `${manifest} calls a server with write tools read-only`).not.toMatch(/read-only/i);
     }
   });
 });
@@ -415,18 +391,14 @@ describe("the contract-test table in CONTRIBUTING stays honest", () => {
    * plain unit test, and the honest fix would look like noise.
    */
   const SCRIPT_UNIT_TESTS = new Set(
-    files.filter((name) =>
-      existsSync(fileURLToPath(new URL(`./${name}.mjs`, import.meta.url))),
-    ),
+    files.filter((name) => existsSync(fileURLToPath(new URL(`./${name}.mjs`, import.meta.url)))),
   );
   // vite-config tests vite.config.ts, the one script-shaped test whose subject
   // is not a sibling .mjs.
   SCRIPT_UNIT_TESTS.add("vite-config");
 
   it("names only tests that exist", () => {
-    const named = [...contributing.matchAll(/`([a-z-]+-contract|release-workflow)`/g)].map(
-      (m) => m[1],
-    );
+    const named = [...contributing.matchAll(/`([a-z-]+-contract|release-workflow)`/g)].map((m) => m[1]);
     expect(named.length).toBeGreaterThan(10);
     for (const name of new Set(named)) {
       expect(files, `CONTRIBUTING names ${name}, which does not exist`).toContain(name);
@@ -434,11 +406,7 @@ describe("the contract-test table in CONTRIBUTING stays honest", () => {
   });
 
   it("mentions every contract test that is not a script's own unit test", () => {
-    const undocumented = files.filter(
-      (name) =>
-        !SCRIPT_UNIT_TESTS.has(name) &&
-        !contributing.includes(`\`${name}\``),
-    );
+    const undocumented = files.filter((name) => !SCRIPT_UNIT_TESTS.has(name) && !contributing.includes(`\`${name}\``));
     expect(undocumented).toEqual([]);
   });
 });

@@ -44,9 +44,7 @@ export function chromeBinary(): string {
         : "google-chrome");
 
   if (path.isAbsolute(bin) && !existsSync(bin)) {
-    throw new Error(
-      `Headless Chrome binary not found at "${bin}". Install Google Chrome or set CHROME_BIN.`,
-    );
+    throw new Error(`Headless Chrome binary not found at "${bin}". Install Google Chrome or set CHROME_BIN.`);
   }
   return bin;
 }
@@ -112,11 +110,10 @@ function startChrome(
     detached: process.platform !== "win32",
   });
   if (child.pid) {
-    spawn(
-      process.execPath,
-      ["-e", WATCHDOG_SCRIPT, String(process.pid), String(child.pid), profile],
-      { detached: true, stdio: "ignore" },
-    ).unref();
+    spawn(process.execPath, ["-e", WATCHDOG_SCRIPT, String(process.pid), String(child.pid), profile], {
+      detached: true,
+      stdio: "ignore",
+    }).unref();
   }
   return child;
 }
@@ -149,10 +146,7 @@ function parseVerdictPayload<TData>(rawBody: string): BrowserVerdict<TData> {
   };
 }
 
-function buildQueryString(
-  reportPath: string,
-  query?: Record<string, string | number | boolean> | string,
-): string {
+function buildQueryString(reportPath: string, query?: Record<string, string | number | boolean> | string): string {
   const params = new URLSearchParams();
   params.set("check", "1");
   params.set("report", reportPath);
@@ -425,8 +419,7 @@ export async function runBrowserPage<TData = Record<string, unknown>>(
     )?.environments?.client?.depsOptimizer;
     const discoveredKeys = Object.keys(depsOptimizer?.metadata?.discovered ?? {});
     const optimizedMeta = depsOptimizer?.metadata?.optimized ?? {};
-    const hadInflightOptimize =
-      Boolean(depsOptimizer) && discoveredKeys.some((key) => !(key in optimizedMeta));
+    const hadInflightOptimize = Boolean(depsOptimizer) && discoveredKeys.some((key) => !(key in optimizedMeta));
     try {
       await server?.close();
     } finally {

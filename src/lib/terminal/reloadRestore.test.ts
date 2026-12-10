@@ -22,7 +22,10 @@ function fact(sessionId: string, over: Partial<AdoptedFact> = {}): AdoptedFact {
   return { sessionId, repoPath: REPO, launcher: "shell", ...over };
 }
 
-function strip(entries: Array<{ id: string; session: string; launcher?: "shell" | "claude"; checkout?: string; parent?: string }>, activeId: string | null = null): PersistedTabStrip {
+function strip(
+  entries: Array<{ id: string; session: string; launcher?: "shell" | "claude"; checkout?: string; parent?: string }>,
+  activeId: string | null = null,
+): PersistedTabStrip {
   const leaves: PersistedTabStrip["leaves"] = {};
   entries.forEach((e, i) => {
     leaves[e.id] = {
@@ -41,7 +44,14 @@ const plan = (s: PersistedTabStrip | null, available: AdoptedFact[], splitLeafId
 
 describe("planReloadRestore", () => {
   it("restores every saved tab in order with the saved active tab", () => {
-    const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "b", launcher: "claude" }, { id: "tab-3", session: "c" }], "tab-2");
+    const s = strip(
+      [
+        { id: "tab-1", session: "a" },
+        { id: "tab-2", session: "b", launcher: "claude" },
+        { id: "tab-3", session: "c" },
+      ],
+      "tab-2",
+    );
     const p = plan(s, [fact("a"), fact("b", { launcher: "claude" }), fact("c")]);
     expect(p.tabs.map((t) => t.sessionId)).toEqual(["a", "b", "c"]);
     expect(p.activeOldId).toBe("tab-2");
@@ -49,7 +59,16 @@ describe("planReloadRestore", () => {
   });
 
   it("drops a saved id the host no longer has, silently, and keeps the rest", () => {
-    const p = plan(strip([{ id: "tab-1", session: "gone" }, { id: "tab-2", session: "b" }], "tab-1"), [fact("b")]);
+    const p = plan(
+      strip(
+        [
+          { id: "tab-1", session: "gone" },
+          { id: "tab-2", session: "b" },
+        ],
+        "tab-1",
+      ),
+      [fact("b")],
+    );
     expect(p.tabs.map((t) => t.sessionId)).toEqual(["b"]);
     expect(p.dropped).toEqual(["tab-1"]);
     expect(p.activeOldId).toBe("tab-2");
@@ -71,7 +90,13 @@ describe("planReloadRestore", () => {
   });
 
   it("leaves a session another dock showed to Sessions: wrong repository, no recorded checkout", () => {
-    const p = plan(strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "sib" }]), [fact("a"), fact("sib", { repoPath: "/work/sibling" })]);
+    const p = plan(
+      strip([
+        { id: "tab-1", session: "a" },
+        { id: "tab-2", session: "sib" },
+      ]),
+      [fact("a"), fact("sib", { repoPath: "/work/sibling" })],
+    );
     expect(p.tabs.map((t) => t.sessionId)).toEqual(["a"]);
     expect(p.dropped).toEqual(["tab-2"]);
   });
@@ -82,17 +107,38 @@ describe("planReloadRestore", () => {
   });
 
   it("restores a session once when the strip names it twice", () => {
-    const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "a" }]);
+    const s = strip([
+      { id: "tab-1", session: "a" },
+      { id: "tab-2", session: "a" },
+    ]);
     expect(plan(s, [fact("a")]).tabs).toHaveLength(1);
   });
 
   it("focuses the first restored tab when the saved active tab was dropped", () => {
-    const p = plan(strip([{ id: "tab-1", session: "gone" }, { id: "tab-2", session: "b" }, { id: "tab-3", session: "c" }], "tab-1"), [fact("b"), fact("c")]);
+    const p = plan(
+      strip(
+        [
+          { id: "tab-1", session: "gone" },
+          { id: "tab-2", session: "b" },
+          { id: "tab-3", session: "c" },
+        ],
+        "tab-1",
+      ),
+      [fact("b"), fact("c")],
+    );
     expect(p.activeOldId).toBe("tab-2");
   });
 
   it("attaches split leaves eagerly along with the active tab; the rest wait", () => {
-    const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "b" }, { id: "tab-3", session: "c" }, { id: "tab-4", session: "d" }], "tab-1");
+    const s = strip(
+      [
+        { id: "tab-1", session: "a" },
+        { id: "tab-2", session: "b" },
+        { id: "tab-3", session: "c" },
+        { id: "tab-4", session: "d" },
+      ],
+      "tab-1",
+    );
     const p = plan(s, [fact("a"), fact("b"), fact("c"), fact("d")], ["tab-3", "tab-4"]);
     expect(p.tabs.map((t) => [t.oldId, t.eager])).toEqual([
       ["tab-1", true],
@@ -126,8 +172,17 @@ describe("planReloadRestore", () => {
 
 describe("buildRestoredStrip", () => {
   it("builds attach tabs in order, focuses the saved tab, and defers background ones", () => {
-    const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "b", launcher: "claude" }, { id: "tab-3", session: "c" }], "tab-2");
-    const built = buildRestoredStrip(plan(s, [fact("a", { title: "build" }), fact("b", { launcher: "claude" }), fact("c")]));
+    const s = strip(
+      [
+        { id: "tab-1", session: "a" },
+        { id: "tab-2", session: "b", launcher: "claude" },
+        { id: "tab-3", session: "c" },
+      ],
+      "tab-2",
+    );
+    const built = buildRestoredStrip(
+      plan(s, [fact("a", { title: "build" }), fact("b", { launcher: "claude" }), fact("c")]),
+    );
     expect(built.state.tabs.map((t) => t.attachSessionId)).toEqual(["a", "b", "c"]);
     expect(built.state.tabs.map((t) => t.launcher)).toEqual(["shell", "claude", "shell"]);
     expect(built.state.activeId).toBe(built.idMap.get("tab-2"));
@@ -143,7 +198,15 @@ describe("buildRestoredStrip", () => {
 });
 
 describe("restoreStep (the timeout may only release the fallback shell)", () => {
-  const base = { pending: true, settled: false, failed: false, timedOut: false, hasTabs: false, requestWillOpenFirstTab: false, fallbackOpened: false };
+  const base = {
+    pending: true,
+    settled: false,
+    failed: false,
+    timedOut: false,
+    hasTabs: false,
+    requestWillOpenFirstTab: false,
+    fallbackOpened: false,
+  };
 
   it("settled before the timeout: restores, with no fallback shell ever opened", () => {
     expect(restoreStep(base)).toBe("wait");
@@ -153,7 +216,9 @@ describe("restoreStep (the timeout may only release the fallback shell)", () => 
   it("settled after the timeout: the shell opens first, then the restore still runs", () => {
     expect(restoreStep({ ...base, timedOut: true })).toBe("open-fallback-shell");
     expect(restoreStep({ ...base, timedOut: true, hasTabs: true, fallbackOpened: true })).toBe("wait");
-    expect(restoreStep({ ...base, timedOut: true, hasTabs: true, fallbackOpened: true, settled: true })).toBe("restore");
+    expect(restoreStep({ ...base, timedOut: true, hasTabs: true, fallbackOpened: true, settled: true })).toBe(
+      "restore",
+    );
   });
 
   it("timeout with nothing ever settling keeps the shell and never restores or gives up", () => {
@@ -178,19 +243,34 @@ describe("mergeRestoredTabs", () => {
   const tabs = (...ids: string[]) => ids.map((id) => ({ id, launcher: "shell" as const, title: null }));
 
   it("puts restored tabs ahead of the fallback shell, kept after them, and focuses the restored active tab", () => {
-    const merged = mergeRestoredTabs({ tabs: tabs("r1", "r2"), activeId: "r2" }, { tabs: tabs("fb"), activeId: "fb" }, "fb", 32);
+    const merged = mergeRestoredTabs(
+      { tabs: tabs("r1", "r2"), activeId: "r2" },
+      { tabs: tabs("fb"), activeId: "fb" },
+      "fb",
+      32,
+    );
     expect(merged.tabs.map((t) => t.id)).toEqual(["r1", "r2", "fb"]);
     expect(merged.activeId).toBe("r2");
   });
 
   it("leaves focus on a tab a request opened", () => {
-    const merged = mergeRestoredTabs({ tabs: tabs("r1"), activeId: "r1" }, { tabs: tabs("req"), activeId: "req" }, null, 32);
+    const merged = mergeRestoredTabs(
+      { tabs: tabs("r1"), activeId: "r1" },
+      { tabs: tabs("req"), activeId: "req" },
+      null,
+      32,
+    );
     expect(merged.tabs.map((t) => t.id)).toEqual(["r1", "req"]);
     expect(merged.activeId).toBe("req");
   });
 
   it("is bounded, with restored tabs first, and never focuses a cut tab", () => {
-    const merged = mergeRestoredTabs({ tabs: tabs("r1", "r2"), activeId: "r1" }, { tabs: tabs("a", "b"), activeId: "b" }, null, 3);
+    const merged = mergeRestoredTabs(
+      { tabs: tabs("r1", "r2"), activeId: "r1" },
+      { tabs: tabs("a", "b"), activeId: "b" },
+      null,
+      3,
+    );
     expect(merged.tabs.map((t) => t.id)).toEqual(["r1", "r2", "a"]);
     expect(merged.activeId).toBe("r1");
   });
@@ -204,19 +284,36 @@ describe("strip persistence", () => {
   it("saves terminal tabs with a live backend id, in order, and skips ended, id-less and browser tabs", () => {
     const [a, b, c, d, e] = [tab("shell"), tab("claude"), tab("shell"), tab("browser"), tab("shell")];
     const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc", [d.id]: "sd" };
-    const saved = buildTabStrip([a, b, c, d, e], b.id, (t) => ids[t.id], (t) => t.id === c.id);
+    const saved = buildTabStrip(
+      [a, b, c, d, e],
+      b.id,
+      (t) => ids[t.id],
+      (t) => t.id === c.id,
+    );
     expect(saved?.order).toEqual([a.id, b.id]);
     expect(saved?.activeId).toBe(b.id);
     expect(saved?.leaves[b.id].backendSessionId).toBe("sb");
   });
 
   it("saves nothing, not an empty strip, when no tab has a session", () => {
-    expect(buildTabStrip([tab("shell")], null, () => null, () => false)).toBeNull();
+    expect(
+      buildTabStrip(
+        [tab("shell")],
+        null,
+        () => null,
+        () => false,
+      ),
+    ).toBeNull();
   });
 
   it("round-trips through the split storage value without inventing a split", () => {
     const a = tab("shell");
-    const saved = buildTabStrip([a], a.id, () => "sa", () => false)!;
+    const saved = buildTabStrip(
+      [a],
+      a.id,
+      () => "sa",
+      () => false,
+    )!;
     const raw = composeWorkspaceWithStrip(null, saved)!;
     expect(parsePersistedTabStrip(raw)).toEqual(saved);
     expect(parsePersistedSplitWorkspace(raw)).toBeNull();
@@ -224,15 +321,27 @@ describe("strip persistence", () => {
 
   it("keeps split groups and the strip side by side", () => {
     const groups = [{ id: "pair-1", tree: splitPane(leaf("tab-1"), "tab-1", "tab-2", "row", "after", 0.5) as never }];
-    const split = serializeSplitWorkspace(groups as never, { "tab-1": { launcher: "shell", slotIndex: 0 }, "tab-2": { launcher: "shell", slotIndex: 1 } }, "pair-1");
-    const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "b" }, { id: "tab-3", session: "c" }]);
+    const split = serializeSplitWorkspace(
+      groups as never,
+      { "tab-1": { launcher: "shell", slotIndex: 0 }, "tab-2": { launcher: "shell", slotIndex: 1 } },
+      "pair-1",
+    );
+    const s = strip([
+      { id: "tab-1", session: "a" },
+      { id: "tab-2", session: "b" },
+      { id: "tab-3", session: "c" },
+    ]);
     const raw = composeWorkspaceWithStrip(split, s)!;
     expect(parsePersistedSplitWorkspace(raw)?.groups).toHaveLength(1);
     expect(parsePersistedTabStrip(raw)?.order).toEqual(["tab-1", "tab-2", "tab-3"]);
   });
 
   it("an old value with no strip parses as no strip", () => {
-    const split = serializeSplitWorkspace([{ id: "pair-1", tree: splitPane(leaf("a"), "a", "b", "row", "after", 0.5) as never }] as never, {}, null);
+    const split = serializeSplitWorkspace(
+      [{ id: "pair-1", tree: splitPane(leaf("a"), "a", "b", "row", "after", 0.5) as never }] as never,
+      {},
+      null,
+    );
     expect(parsePersistedTabStrip(split)).toBeNull();
     expect(parsePersistedTabStrip("not json")).toBeNull();
     expect(parsePersistedTabStrip(null)).toBeNull();
@@ -245,7 +354,10 @@ describe("strip persistence", () => {
       strip: {
         activeId: "ghost",
         order: ["tab-1", "tab-1", 7, "", "tab-9", "tab-2"],
-        leaves: { "tab-1": { launcher: "shell", slotIndex: 0, backendSessionId: "a" }, "tab-2": { launcher: "claude" } },
+        leaves: {
+          "tab-1": { launcher: "shell", slotIndex: 0, backendSessionId: "a" },
+          "tab-2": { launcher: "claude" },
+        },
       },
     });
     const parsed = parsePersistedTabStrip(raw)!;
@@ -260,7 +372,15 @@ describe("strip persistence", () => {
 });
 
 describe("a failed listing is not an empty one", () => {
-  const base = { pending: true, settled: false, failed: false, timedOut: false, hasTabs: false, requestWillOpenFirstTab: false, fallbackOpened: false };
+  const base = {
+    pending: true,
+    settled: false,
+    failed: false,
+    timedOut: false,
+    hasTabs: false,
+    requestWillOpenFirstTab: false,
+    fallbackOpened: false,
+  };
 
   it("failed: opens the fallback shell at once and never restores from nothing", () => {
     expect(restoreStep({ ...base, failed: true })).toBe("open-fallback-shell");

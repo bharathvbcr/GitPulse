@@ -53,11 +53,17 @@ export function reviewSummary(view: AttemptReview): string {
   const range = `${view.branch} @ ${short(view.head_oid)} (${view.files_changed} file${view.files_changed === 1 ? "" : "s"} since ${short(view.base_oid)})`;
   const note = (text: string | null) => (text ? ` Note: ${text}` : "");
   switch (view.review.status) {
-    case "approved": return `Approved for merge: ${range}.${note(view.review.note)}`;
-    case "overridden": return `Recorded as merged without review: ${range}.${note(view.review.note)}`;
-    case "changes_requested": return `Changes requested on ${range}.${note(view.review.note)}`;
-    case "denied": return `Denied in review: ${range}.${note(view.review.note)}`;
-    case "stale": return `Approved at ${short(view.review.reviewed_head)}, but the branch has moved: ${range} needs a new review.`;
-    case "unreviewed": return view.ended ? `Not reviewed: ${range}.` : `Reviewable once the run ends: ${range}.`;
+    case "approved":
+      return `Approved for merge: ${range}.${note(view.review.note)}`;
+    case "overridden":
+      return `Recorded as merged without review: ${range}.${note(view.review.note)}`;
+    case "changes_requested":
+      return `Changes requested on ${range}.${note(view.review.note)}`;
+    case "denied":
+      return `Denied in review: ${range}.${note(view.review.note)}`;
+    case "stale":
+      return `Approved at ${short(view.review.reviewed_head)}, but the branch has moved: ${range} needs a new review.`;
+    case "unreviewed":
+      return view.ended ? `Not reviewed: ${range}.` : `Reviewable once the run ends: ${range}.`;
   }
 }

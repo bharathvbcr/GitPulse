@@ -7,11 +7,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { sameTheme } from "../ui/appearance/presets";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
-  import {
-    exportCurrentTheme,
-    importThemeFile,
-    themeToPatch,
-  } from "../ui/appearance/themeFile";
+  import { exportCurrentTheme, importThemeFile, themeToPatch } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
   import type { GitPulseTheme } from "../ui/appearance/themeSchema";
   import ThemeTile from "./ThemeTile.svelte";
@@ -86,7 +82,11 @@
       return;
     }
     if (!/\.vsix$/i.test(file.name) && file.size > MAX_VSCODE_JSON_BYTES) {
-      fail("import", "the theme", `The file is larger than ${MAX_VSCODE_JSON_BYTES / 1024} KB, which is more than a theme needs.`);
+      fail(
+        "import",
+        "the theme",
+        `The file is larger than ${MAX_VSCODE_JSON_BYTES / 1024} KB, which is more than a theme needs.`,
+      );
       return;
     }
     let result;
@@ -243,7 +243,8 @@
   {/if}
 
   <p class="text-micro text-textMuted">
-    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> (and legacy <code>.gitpulse-theme.json</code>) and VS Code
+    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> (and legacy
+    <code>.gitpulse-theme.json</code>) and VS Code
     <code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering are refused.
   </p>
 </div>

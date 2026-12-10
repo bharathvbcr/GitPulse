@@ -202,7 +202,11 @@ function thermalSeverity(thermal: Thermal | null | undefined, tempC: number | nu
   return "normal";
 }
 
-function storageSeverity(pulse: HostLoadPulse, free: number | null | undefined, total: number | null | undefined): MetricSeverity {
+function storageSeverity(
+  pulse: HostLoadPulse,
+  free: number | null | undefined,
+  total: number | null | undefined,
+): MetricSeverity {
   if (pulse.governor.binding === "low_disk" || pulse.governor.binding === "disk_filling") {
     if (!pulse.governor.admit && !pulse.governor.overridden) return "critical";
     return "warn";
@@ -264,7 +268,11 @@ export function bottomBarMetrics(
       title: `CPU usage: ${pulse.cpu_pct.toFixed(1)}%${pulse.load_per_core != null ? ` · load ${pulse.load_per_core.toFixed(2)}/core` : ""}`,
       severity: cpuSeverity(pulse.cpu_pct, pulse.load_per_core),
     });
-  } else if (pulse.load_per_core !== null && pulse.load_per_core !== undefined && Number.isFinite(pulse.load_per_core)) {
+  } else if (
+    pulse.load_per_core !== null &&
+    pulse.load_per_core !== undefined &&
+    Number.isFinite(pulse.load_per_core)
+  ) {
     items.push({
       kind: "cpu",
       label: `${pulse.load_per_core.toFixed(1)}x`,
@@ -285,8 +293,7 @@ export function bottomBarMetrics(
   if (pulse.mem_used_bytes !== null && pulse.mem_used_bytes !== undefined) {
     const total = pulse.mem_total_bytes ?? null;
     const pct = total && total > 0 ? Math.round((pulse.mem_used_bytes / total) * 100) : null;
-    const label =
-      detail === "compact" && pct !== null ? `${pct}%` : compactSize(pulse.mem_used_bytes);
+    const label = detail === "compact" && pct !== null ? `${pct}%` : compactSize(pulse.mem_used_bytes);
     items.push({
       kind: "memory",
       label,
@@ -299,9 +306,7 @@ export function bottomBarMetrics(
   }
 
   const hasTemp =
-    pulse.thermal_temp_c !== null &&
-    pulse.thermal_temp_c !== undefined &&
-    Number.isFinite(pulse.thermal_temp_c);
+    pulse.thermal_temp_c !== null && pulse.thermal_temp_c !== undefined && Number.isFinite(pulse.thermal_temp_c);
   if (hasTemp || pulse.thermal != null) {
     const thermalName = pulse.thermal ? THERMAL_LABEL[pulse.thermal] : "Unknown";
     const tempText = hasTemp ? `${pulse.thermal_temp_c!.toFixed(1)} °C` : null;
@@ -313,7 +318,9 @@ export function bottomBarMetrics(
     items.push({
       kind: "thermal",
       label,
-      title: tempText ? `Thermal: ${thermalName.toLowerCase()} · ${tempText}` : `Thermal state: ${thermalName.toLowerCase()}`,
+      title: tempText
+        ? `Thermal: ${thermalName.toLowerCase()} · ${tempText}`
+        : `Thermal state: ${thermalName.toLowerCase()}`,
       severity: thermalSeverity(pulse.thermal, pulse.thermal_temp_c),
     });
   }
@@ -361,9 +368,7 @@ export function sparklineGeometry(
 ): SparklineGeometry {
   const slots = Math.max(1, Math.floor(maxSlots));
   const slice = values.length > slots ? values.slice(values.length - slots) : values;
-  const finiteValues = slice.filter(
-    (v): v is number => v !== null && v !== undefined && Number.isFinite(v),
-  );
+  const finiteValues = slice.filter((v): v is number => v !== null && v !== undefined && Number.isFinite(v));
   if (finiteValues.length === 0 || width <= 0 || height <= 0) {
     return {
       linePath: "",
@@ -376,10 +381,7 @@ export function sparklineGeometry(
 
   const peak = Math.max(...finiteValues);
   const rawLatest = slice[slice.length - 1];
-  const latest =
-    rawLatest !== null && rawLatest !== undefined && Number.isFinite(rawLatest)
-      ? rawLatest
-      : null;
+  const latest = rawLatest !== null && rawLatest !== undefined && Number.isFinite(rawLatest) ? rawLatest : null;
 
   const padY = Math.min(2, height / 6);
   const usableH = Math.max(1, height - padY * 2);
@@ -427,9 +429,7 @@ export function sparklineGeometry(
     } else {
       const segs = run.map((pt, idx) => `${idx === 0 ? "M" : "L"} ${pt.x} ${pt.y}`).join(" ");
       lineParts.push(segs);
-      areaParts.push(
-        `M ${first.x} ${baselineY} ${segs.replace(/^M/, "L")} L ${last.x} ${baselineY} Z`,
-      );
+      areaParts.push(`M ${first.x} ${baselineY} ${segs.replace(/^M/, "L")} L ${last.x} ${baselineY} Z`);
     }
   }
 
@@ -598,9 +598,7 @@ export function popoverDetailModel(
     (status.sensor.enabled ?? false) &&
     (status.sensor.state === "fresh" || status.sensor.state === "stale_recent");
   const statusMatchesPulse =
-    status !== null &&
-    status.sensor.state === pulse.state &&
-    (status.sensor.enabled ?? false) === pulse.enabled;
+    status !== null && status.sensor.state === pulse.state && (status.sensor.enabled ?? false) === pulse.enabled;
 
   return {
     sensorLabel: !pulse.enabled ? "switched off" : sensorStateLabel(pulse.state, pulse.age_ms),
@@ -645,11 +643,12 @@ export function popoverDetailModel(
     },
     gpu: {
       available: gpuAvailable,
-      primaryText: gpuPctNow !== null
-        ? `${gpuPctNow.toFixed(1)}%`
-        : !live
-          ? unavailableLabel
-          : describeReading(host?.gpu, (g) => `${g.utilization_pct.toFixed(1)}%`),
+      primaryText:
+        gpuPctNow !== null
+          ? `${gpuPctNow.toFixed(1)}%`
+          : !live
+            ? unavailableLabel
+            : describeReading(host?.gpu, (g) => `${g.utilization_pct.toFixed(1)}%`),
       subtext: gpuAvailable
         ? gpuSubParts.length > 0
           ? gpuSubParts.join(" · ")
@@ -712,9 +711,7 @@ export function popoverDetailModel(
               ? inactiveSubtext
               : describeReading(host?.thermal_temp_c, (t) => `${t.toFixed(1)} °C`),
       severity: live ? thermalSeverity(thermalState, tempNow) : "normal",
-      series: history.map((item) =>
-        isLiveHostLoadPulse(item) ? (item.thermal_temp_c ?? null) : null,
-      ),
+      series: history.map((item) => (isLiveHostLoadPulse(item) ? (item.thermal_temp_c ?? null) : null)),
     },
     storage: {
       available: live && diskFree !== null,

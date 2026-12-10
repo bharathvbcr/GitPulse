@@ -15,12 +15,7 @@ import {
   usage,
   validateTargetVersion,
 } from "./bump-release-version.mjs";
-import {
-  BETA_BUNDLE_TARGETS,
-  CRATE_NAME,
-  defaultSources,
-  runVersionCheck,
-} from "./check-release-version.mjs";
+import { BETA_BUNDLE_TARGETS, CRATE_NAME, defaultSources, runVersionCheck } from "./check-release-version.mjs";
 
 const execFileAsync = promisify(execFile);
 const scriptPath = fileURLToPath(new URL("./bump-release-version.mjs", import.meta.url));
@@ -113,10 +108,7 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
     "plugins/waylode/.codex-plugin/plugin.json",
     "plugins/waylode/.cursor-plugin/plugin.json",
   ]) {
-    await writeFile(
-      path.join(dir, rel),
-      `${JSON.stringify({ name: CRATE_NAME, version: initial }, null, 2)}\n`,
-    );
+    await writeFile(path.join(dir, rel), `${JSON.stringify({ name: CRATE_NAME, version: initial }, null, 2)}\n`);
   }
   await writeFile(
     path.join(dir, ".claude-plugin", "marketplace.json"),
@@ -225,7 +217,11 @@ describe("bump-release-version", () => {
       promoteChangelog("# Changelog\n\n## [Unreleased]\n\n## [0.4.0] - 2026-11-18\n\n- x\n", "0.5.0", "2026-12-01"),
     ).toThrow(/empty/);
     expect(() =>
-      promoteChangelog("# Changelog\n\n## [Unreleased]\n\n- y\n\n## [0.5.0] - 2026-11-18\n\n- x\n", "0.5.0", "2026-12-01"),
+      promoteChangelog(
+        "# Changelog\n\n## [Unreleased]\n\n- y\n\n## [0.5.0] - 2026-11-18\n\n- x\n",
+        "0.5.0",
+        "2026-12-01",
+      ),
     ).toThrow(/already has a section/);
   });
 
@@ -234,7 +230,8 @@ describe("bump-release-version", () => {
     expect(rewriteCargoTomlVersion(toml, "0.5.0")).toBe(
       '[dependencies]\nserde = { version = "1.0.0" }\n\n[package]\nname = "waylode"\nversion = "0.5.0"\n',
     );
-    const lock = 'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.4.0"\n';
+    const lock =
+      'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.4.0"\n';
     expect(rewriteCargoLockVersion(lock, "waylode", "0.5.0")).toBe(
       'version = 4\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n\n[[package]]\nname = "waylode"\nversion = "0.5.0"\n',
     );
@@ -295,25 +292,28 @@ describe("bump-release-version", () => {
 
   // A read-only mode bit does not stop a write on Windows, so the failure this
   // test needs cannot be made there.
-  it.skipIf(process.platform === "win32")("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
-    const dir = await scratchRepo("rollback", "0.4.0-beta.1");
-    const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
-    const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");
-    // Make a later plugin manifest directory read-only so writing its temp file fails mid-bump.
-    const targetPlugin = path.join(dir, "plugins", "waylode", ".cursor-plugin", "plugin.json");
-    const parentDir = path.dirname(targetPlugin);
-    const { chmod, readdir } = await import("node:fs/promises");
-    await chmod(parentDir, 0o555);
-    try {
-      expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow();
-    } finally {
-      await chmod(parentDir, 0o755);
-    }
-    expect(await readFile(path.join(dir, "package.json"), "utf8")).toBe(pkgBefore);
-    expect(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8")).toBe(tauriBefore);
-    const leftover = (await readdir(dir)).filter((name) => name.includes(".tmp."));
-    expect(leftover).toEqual([]);
-  });
+  it.skipIf(process.platform === "win32")(
+    "rolls back all earlier edits and cleans up temp files if a later write fails",
+    async () => {
+      const dir = await scratchRepo("rollback", "0.4.0-beta.1");
+      const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
+      const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");
+      // Make a later plugin manifest directory read-only so writing its temp file fails mid-bump.
+      const targetPlugin = path.join(dir, "plugins", "waylode", ".cursor-plugin", "plugin.json");
+      const parentDir = path.dirname(targetPlugin);
+      const { chmod, readdir } = await import("node:fs/promises");
+      await chmod(parentDir, 0o555);
+      try {
+        expect(() => bumpReleaseVersion({ root: dir, version: "0.4.0" })).toThrow();
+      } finally {
+        await chmod(parentDir, 0o755);
+      }
+      expect(await readFile(path.join(dir, "package.json"), "utf8")).toBe(pkgBefore);
+      expect(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8")).toBe(tauriBefore);
+      const leftover = (await readdir(dir)).filter((name) => name.includes(".tmp."));
+      expect(leftover).toEqual([]);
+    },
+  );
 
   it("answers --help with exit 0 and emits valid --json on CLI dry-run", async () => {
     const help = await execFileAsync(process.execPath, [scriptPath, "--help"]);

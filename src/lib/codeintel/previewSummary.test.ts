@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizePreviewReport } from "./previewNormalize";
-import {
-  fileHonesty,
-  isUnreliableParseStatus,
-  markersByPath,
-  summarizePreview,
-} from "./previewSummary";
+import { fileHonesty, isUnreliableParseStatus, markersByPath, summarizePreview } from "./previewSummary";
 import type { DevmapPreviewFileResult } from "./types";
 
 describe("previewNormalize", () => {
@@ -40,8 +35,9 @@ describe("previewNormalize", () => {
   it("folds a concatenated walk_incomplete essay at the CLI ingress", () => {
     const coverage =
       "28637 of 69195 unresolved attribution site(s) have no indexed target after excluding 40548 known builtin, runtime-global, and external-import site(s); these repository-wide counts are not specific to this target, so this answer may omit callers or dependencies";
-    const walk = Array.from({ length: 20 }, (_, i) =>
-      `the walk did not complete: stopped at depth 10, ${i + 1} traversed edges unrecorded; ${coverage}`,
+    const walk = Array.from(
+      { length: 20 },
+      (_, i) => `the walk did not complete: stopped at depth 10, ${i + 1} traversed edges unrecorded; ${coverage}`,
     ).join(" · ");
     const report = normalizePreviewReport({
       file_path: "src/a.ts",
@@ -116,7 +112,6 @@ describe("previewSummary honesty", () => {
           shown: 0,
           truncated: false,
         },
-
       },
     };
     const h = fileHonesty(file);
@@ -134,8 +129,9 @@ describe("previewSummary honesty", () => {
   it("bounds a walk_incomplete essay in the rail marker tooltip", () => {
     const coverage =
       "28637 of 69195 unresolved attribution site(s) have no indexed target after excluding 40548 known builtin, runtime-global, and external-import site(s); these repository-wide counts are not specific to this target, so this answer may omit callers or dependencies";
-    const walk = Array.from({ length: 20 }, (_, i) =>
-      `the walk did not complete: stopped at depth 10, ${i + 1} traversed edges unrecorded; ${coverage}`,
+    const walk = Array.from(
+      { length: 20 },
+      (_, i) => `the walk did not complete: stopped at depth 10, ${i + 1} traversed edges unrecorded; ${coverage}`,
     ).join(" · ");
     const file: DevmapPreviewFileResult = {
       file_path: "src/a.ts",
@@ -161,7 +157,6 @@ describe("previewSummary honesty", () => {
           truncated: false,
           walk_incomplete: walk,
         },
-
       },
     };
     const marker = markersByPath([file]).get("src/a.ts");
@@ -194,7 +189,6 @@ describe("previewSummary honesty", () => {
           truncated: true,
           walk_incomplete: "partial",
         },
-
       },
     };
     const summary = summarizePreview([file]);
@@ -228,7 +222,6 @@ describe("previewSummary honesty", () => {
           shown: 0,
           truncated: false,
         },
-
       },
     };
     const summary = summarizePreview([file], { filesOmitted: 4, filesTotal: 20 });

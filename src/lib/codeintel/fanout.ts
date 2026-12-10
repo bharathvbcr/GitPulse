@@ -10,19 +10,13 @@
  * `MAX_PREVIEW_FILES` in src-tauri.
  */
 
-import {
-  unverifiedSourceFreshness,
-  type CodeintelLayeredImpact,
-  type DevmapPreviewFileResult,
-} from "./types";
+import { unverifiedSourceFreshness, type CodeintelLayeredImpact, type DevmapPreviewFileResult } from "./types";
 
 export const CODEINTEL_FANOUT_CAP = 16;
 
-export const FANOUT_OMITTED_REASON =
-  "layered-impact fan-out capped; this seed was not walked";
+export const FANOUT_OMITTED_REASON = "layered-impact fan-out capped; this seed was not walked";
 
-export const PREVIEW_FANOUT_OMITTED_REASON =
-  "preview fan-out capped; this file was not previewed";
+export const PREVIEW_FANOUT_OMITTED_REASON = "preview fan-out capped; this file was not previewed";
 
 export interface FanoutCap<T> {
   kept: T[];
@@ -31,10 +25,7 @@ export interface FanoutCap<T> {
   total: number;
 }
 
-export function capFanout<T>(
-  items: readonly T[],
-  cap = CODEINTEL_FANOUT_CAP,
-): FanoutCap<T> {
+export function capFanout<T>(items: readonly T[], cap = CODEINTEL_FANOUT_CAP): FanoutCap<T> {
   const total = items.length;
   if (total <= cap) {
     return { kept: [...items], omitted: [], truncated: false, total };

@@ -127,9 +127,7 @@ export function entryMatchesQuery(entry: RailEntry, needle: string): boolean {
 }
 
 function rowTitle(entry: RailEntry): string {
-  return entry.oldPath && entry.oldPath !== entry.path
-    ? `${entry.oldPath} → ${entry.path}`
-    : entry.path;
+  return entry.oldPath && entry.oldPath !== entry.path ? `${entry.oldPath} → ${entry.path}` : entry.path;
 }
 
 /** Display name, keeping the rename arrow the old rail showed. */
@@ -172,10 +170,7 @@ function buildListRows(entries: readonly RailEntry[]): RailRow[] {
   }));
 }
 
-function buildTreeRows(
-  entries: readonly RailEntry[],
-  isCollapsed: (dirPath: string) => boolean,
-): RailRow[] {
+function buildTreeRows(entries: readonly RailEntry[], isCollapsed: (dirPath: string) => boolean): RailRow[] {
   // Entries whose path the shared tree builder rejects (absolute, `..`, a
   // Windows drive) would vanish from a tree silently. They keep their own
   // flat rows at the root so the tree can never show fewer files than the
@@ -265,14 +260,10 @@ function buildTreeRows(
 export function buildRailRows(input: RailRowsInput): RailRowsResult {
   const total = input.entries.length;
   const needle = input.query.trim().toLowerCase();
-  const entries = needle
-    ? input.entries.filter((entry) => entryMatchesQuery(entry, needle))
-    : input.entries;
+  const entries = needle ? input.entries.filter((entry) => entryMatchesQuery(entry, needle)) : input.entries;
   if (entries.length === 0) return { rows: [], matched: 0, total };
   const rows =
-    input.mode === "tree"
-      ? buildTreeRows(entries, input.isCollapsed ?? (() => false))
-      : buildListRows(entries);
+    input.mode === "tree" ? buildTreeRows(entries, input.isCollapsed ?? (() => false)) : buildListRows(entries);
   return { rows, matched: entries.length, total };
 }
 

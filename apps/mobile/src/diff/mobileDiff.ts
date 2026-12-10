@@ -4,12 +4,7 @@
  * and desktop share one intra-line diff engine while rendering 120fps native diffs without WebViews.
  */
 
-import {
-  computeWordDiff,
-  type DiffChunkKind,
-  type DiffSegment,
-  type IntraLineDiff,
-} from "@waylode/core/diff";
+import { computeWordDiff, type DiffChunkKind, type DiffSegment, type IntraLineDiff } from "@waylode/core/diff";
 
 export { computeWordDiff, type DiffChunkKind, type DiffSegment, type IntraLineDiff };
 
@@ -24,10 +19,7 @@ export interface AnnotatedDiffLine {
 
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
 
-export function parseUnifiedDiffToFlatLines(
-  filePath: string,
-  unifiedDiff: string,
-): AnnotatedDiffLine[] {
+export function parseUnifiedDiffToFlatLines(filePath: string, unifiedDiff: string): AnnotatedDiffLine[] {
   const rawLines = unifiedDiff.split("\n");
   const parsed: AnnotatedDiffLine[] = [];
   let oldLineNo = 0;

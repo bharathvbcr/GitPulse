@@ -43,13 +43,18 @@ function transition(frame: Frame, entering: boolean, media?: MediaMatch | null):
 }
 
 const tabFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.94 + 0.06 * t});`;
-const popupFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: translate3d(0, ${(1 - t) * -4}px, 0) scale(${0.985 + 0.015 * t});`;
+const popupFrame: Frame = (t) =>
+  `opacity: ${Math.min(1, Math.max(0, t))}; transform: translate3d(0, ${(1 - t) * -4}px, 0) scale(${0.985 + 0.015 * t});`;
 const markFrame: Frame = (t) => `opacity: ${Math.min(1, Math.max(0, t))}; transform: scale(${0.6 + 0.4 * t});`;
 
 /** The frames by name, so a test can play any of them under a given media preference. */
 export const HEADER_FRAMES = { tab: tabFrame, popup: popupFrame, mark: markFrame } as const;
 
-export function headerTransition(kind: keyof typeof HEADER_FRAMES, entering: boolean, media?: MediaMatch | null): TransitionConfig {
+export function headerTransition(
+  kind: keyof typeof HEADER_FRAMES,
+  entering: boolean,
+  media?: MediaMatch | null,
+): TransitionConfig {
   return transition(HEADER_FRAMES[kind], entering, media);
 }
 

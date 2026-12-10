@@ -6,12 +6,7 @@
  * it: *installed* is not *versioned*, and *unchecked* is not *healthy*.
  */
 
-import type {
-  ComponentNeed,
-  ComponentStatus,
-  SuiteReport,
-  VersionReading,
-} from "../codeintel/types";
+import type { ComponentNeed, ComponentStatus, SuiteReport, VersionReading } from "../codeintel/types";
 
 export const NEED_LABEL: Record<ComponentNeed, string> = {
   required: "Required",
@@ -45,9 +40,7 @@ export function versionText(version: VersionReading): string {
 
 /** Components GitPulse or its host needs that are not installed. */
 export function missingNeeded(components: readonly ComponentStatus[]): ComponentStatus[] {
-  return components.filter(
-    (component) => !component.installed && component.need !== "optional",
-  );
+  return components.filter((component) => !component.installed && component.need !== "optional");
 }
 
 export function missingSummary(components: readonly ComponentStatus[]): string {
@@ -56,9 +49,7 @@ export function missingSummary(components: readonly ComponentStatus[]): string {
     return "Every component Waylode or its Manvi host uses is installed.";
   }
   const ids = missing.map((component) => component.id).join(", ");
-  return missing.length === 1
-    ? `1 component is missing: ${ids}`
-    : `${missing.length} components are missing: ${ids}`;
+  return missing.length === 1 ? `1 component is missing: ${ids}` : `${missing.length} components are missing: ${ids}`;
 }
 
 export type HealthSummary =
@@ -90,14 +81,7 @@ export function healthSummary(report: SuiteReport): HealthSummary {
 }
 
 /** `devmap · 2 of 3 installed — missing dcgrep`, for one install preset. */
-export function presetSummary(preset: {
-  id: string;
-  present: number;
-  total: number;
-  missing: string[];
-}): string {
+export function presetSummary(preset: { id: string; present: number; total: number; missing: string[] }): string {
   const head = `${preset.present} of ${preset.total} installed`;
-  return preset.missing.length > 0
-    ? `${head} — missing ${preset.missing.join(", ")}`
-    : head;
+  return preset.missing.length > 0 ? `${head} — missing ${preset.missing.join(", ")}` : head;
 }

@@ -51,11 +51,20 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
   const lines = body === "" ? 0 : body.split(/\r\n|\r|\n/).length;
   if (injected || controls > 0) {
     const parts: string[] = [];
-    if (injected) parts.push("It contained a sequence that ends a paste early, which would make the rest run as typed commands; that sequence was removed.");
-    if (controls > 0) parts.push(`It holds ${plural(controls, "control character", "control characters")}, which act on the shell rather than type into it.`);
+    if (injected)
+      parts.push(
+        "It contained a sequence that ends a paste early, which would make the rest run as typed commands; that sequence was removed.",
+      );
+    if (controls > 0)
+      parts.push(
+        `It holds ${plural(controls, "control character", "control characters")}, which act on the shell rather than type into it.`,
+      );
     return {
       text,
-      question: { title: "Paste text with control characters?", message: `${parts.join(" ")} Paste only if you trust where this came from.` },
+      question: {
+        title: "Paste text with control characters?",
+        message: `${parts.join(" ")} Paste only if you trust where this came from.`,
+      },
     };
   }
   if (!bracketed && lines > 1) {
@@ -70,9 +79,7 @@ export function planPaste(raw: string, bracketed: boolean): PastePlan {
   return { text, question: null };
 }
 
-export type InsertPlan =
-  | { kind: "input" | "paste"; text: string }
-  | { kind: "refuse"; reason: string };
+export type InsertPlan = { kind: "input" | "paste"; text: string } | { kind: "refuse"; reason: string };
 
 /**
  * How text GitPulse itself inserts (a reference, a code block) reaches a
@@ -88,12 +95,16 @@ export function planInsert(raw: string, session: { bracketed: boolean; shell: bo
     return { kind: session.shell && session.bracketed ? "paste" : "input", text };
   }
   if (text.match(CONTROL)) {
-    return { kind: "refuse", reason: "The text holds control characters, which would act on the session instead of being typed into it." };
+    return {
+      kind: "refuse",
+      reason: "The text holds control characters, which would act on the session instead of being typed into it.",
+    };
   }
   if (!session.bracketed) {
     return {
       kind: "refuse",
-      reason: "This session is not in bracketed-paste mode, so a block of several lines would be submitted line by line. Nothing was inserted.",
+      reason:
+        "This session is not in bracketed-paste mode, so a block of several lines would be submitted line by line. Nothing was inserted.",
     };
   }
   return { kind: "paste", text };

@@ -24,7 +24,17 @@ describe("agent models", () => {
   it("is findable by the words a reader would type, in its own wrapper", () => {
     const entry = SETTINGS_CATALOG.find((item) => item.id === "agent-models");
     expect(entry?.section).toBe("agents");
-    for (const word of ["model", "effort", "fallback", "advisor", "antigravity", "opus", "fable", "gemini", "routing"]) {
+    for (const word of [
+      "model",
+      "effort",
+      "fallback",
+      "advisor",
+      "antigravity",
+      "opus",
+      "fable",
+      "gemini",
+      "routing",
+    ]) {
       expect(entry?.keywords, `"${word}" does not find this setting`).toContain(word);
     }
     // Its own wrapper: nested in another entry's, a search matching only
@@ -85,7 +95,9 @@ describe("agent models", () => {
   });
 
   it("warns about a stored model the listing does not know, and only from a successful listing", () => {
-    expect(markup).toContain('view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false');
+    expect(markup).toContain(
+      'view.modelListing[launcher] === "listed" && listedModel(catalogs[launcher], model) === false',
+    );
   });
 
   it("warns about an unlisted commit model too, from the same check as the main one", () => {
@@ -101,8 +113,15 @@ describe("agent models", () => {
 
   it("decides unlisted per model: a listed slug is not warned about, an unlisted one is", () => {
     const catalog: AgentModelCatalog = {
-      launcher: "agy", models: [{ id: "gemini-4-hydrogen", label: null }], listing: "listed", command: "agy models",
-      cached: false, fetched_at: 1, skipped: 0, truncated: false, error: null,
+      launcher: "agy",
+      models: [{ id: "gemini-4-hydrogen", label: null }],
+      listing: "listed",
+      command: "agy models",
+      cached: false,
+      fetched_at: 1,
+      skipped: 0,
+      truncated: false,
+      error: null,
     } as unknown as AgentModelCatalog;
     const state = { status: "ready", catalog } as unknown as CatalogState;
     expect(listedModel(state, "gemini-4-hydrogen")).toBe(true);
@@ -110,7 +129,7 @@ describe("agent models", () => {
   });
 
   it("says what it cannot check and what it does not reach", () => {
-    const note = row.slice(row.indexOf('data-testid="agent-models-note"'));
+    const note = row.slice(row.indexOf('data-testid="agent-models-note"')).replace(/\s+/g, " ");
     expect(note).toContain("not that the model exists");
     expect(note).toContain("falls back to its default model");
     expect(note).toContain("Managed sessions are not affected");

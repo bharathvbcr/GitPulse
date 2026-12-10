@@ -549,7 +549,9 @@ export function hostRoomOf(host: HostSample | undefined): Pick<HostLoadPulse, "p
     power: host.power.status === "value" ? host.power.value : null,
     thermal: host.thermal.status === "value" ? host.thermal.value : null,
     load_per_core:
-      load !== null && Number.isFinite(load) && load >= 0 && logical > 0 ? Math.round((load / logical) * 100) / 100 : null,
+      load !== null && Number.isFinite(load) && load >= 0 && logical > 0
+        ? Math.round((load / logical) * 100) / 100
+        : null,
   };
 }
 
@@ -595,9 +597,7 @@ export function hostMetricsOf(snapshot: Snapshot | null | undefined): HostPulseM
       ? h.gpu.value.utilization_pct
       : null;
   const tempC =
-    h.thermal_temp_c?.status === "value" && Number.isFinite(h.thermal_temp_c.value)
-      ? h.thermal_temp_c.value
-      : null;
+    h.thermal_temp_c?.status === "value" && Number.isFinite(h.thermal_temp_c.value) ? h.thermal_temp_c.value : null;
   return {
     cpu_pct: cpuPct,
     gpu_pct: gpuPct,
@@ -746,10 +746,7 @@ export function thresholdsAreDefault(thresholds: Thresholds): boolean {
   const base = DEFAULT_THRESHOLDS;
   const disk = (value: Thresholds) =>
     value.disk_auto ? { auto: true, mode: value.disk.mode } : { auto: false, ...value.disk };
-  return (
-    JSON.stringify({ ...thresholds, disk: disk(thresholds) }) ===
-    JSON.stringify({ ...base, disk: disk(base) })
-  );
+  return JSON.stringify({ ...thresholds, disk: disk(thresholds) }) === JSON.stringify({ ...base, disk: disk(base) });
 }
 
 /** The event the app's sampler emits after every tick. */
@@ -810,9 +807,7 @@ export function pulseOf(status: HostLoadStatus): HostLoadPulse {
     },
     ...hostRoomOf(liveSnapshot?.host),
     ...hostMetricsOf(liveSnapshot),
-    ...(status.snapshot && typeof status.snapshot.seq === "number"
-      ? { snapshot_seq: status.snapshot.seq }
-      : {}),
+    ...(status.snapshot && typeof status.snapshot.seq === "number" ? { snapshot_seq: status.snapshot.seq } : {}),
   };
 }
 
@@ -826,10 +821,7 @@ let lastReaderSeq: number | null = null;
 function appendHistory(rawPulse: HostLoadPulse, seedOnly = false): void {
   const pulse = sanitizePulse(rawPulse);
   const live = isLiveHostLoadPulse(pulse);
-  const seq =
-    pulse.role === "reader" && typeof pulse.snapshot_seq === "number"
-      ? pulse.snapshot_seq
-      : null;
+  const seq = pulse.role === "reader" && typeof pulse.snapshot_seq === "number" ? pulse.snapshot_seq : null;
 
   historyStore.update((items) => {
     // Polls only seed empty history when live, so live sampler events aren't duplicated;
@@ -1209,10 +1201,7 @@ export const resourceProfile: Readable<ResourceProfile | null> = derived(
  * The memory-pressure input for features that defer background work under
  * load (card 1c): a level only while the sensor may be acted on.
  */
-export const hostPressure: Readable<PressureInput> = derived(
-  pulseStore,
-  (pulse) => pulse?.pressure ?? "unavailable",
-);
+export const hostPressure: Readable<PressureInput> = derived(pulseStore, (pulse) => pulse?.pressure ?? "unavailable");
 
 /**
  * Test seam: publishes `pulse` as if the sampler had just ticked, for a page

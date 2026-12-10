@@ -350,14 +350,28 @@ describe("sibling discovery", () => {
       execFileSync("git", ["init", "-q", canonical]);
       writeFileSync(path.join(canonical, "seed"), "seed\n");
       execFileSync("git", ["-C", canonical, "add", "seed"]);
-      execFileSync("git", ["-C", canonical, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"]);
+      execFileSync("git", [
+        "-C",
+        canonical,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "seed",
+      ]);
       mkdirSync(path.dirname(worktree), { recursive: true });
       execFileSync("git", ["-C", canonical, "worktree", "add", "-q", "--detach", worktree, "HEAD"]);
 
       const moduleUrl = pathToFileURL(path.join(import.meta.dirname, "vendor-crates.mjs")).href;
       const result = spawnSync(
         process.execPath,
-        ["--input-type=module", "-e", `import { sources } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(sources({}, ${JSON.stringify(worktree)}).map(s => s.root)))`],
+        [
+          "--input-type=module",
+          "-e",
+          `import { sources } from ${JSON.stringify(moduleUrl)}; console.log(JSON.stringify(sources({}, ${JSON.stringify(worktree)}).map(s => s.root)))`,
+        ],
         { encoding: "utf8" },
       );
       expect(result.status, result.stderr).toBe(0);

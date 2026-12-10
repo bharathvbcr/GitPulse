@@ -29,9 +29,7 @@ function defaultStorage(): StorageLike | null {
 }
 
 /** Field-wise defensive parse: anything unusable reads as the default. */
-export function readLivePulsePrefs(
-  storage: Pick<StorageLike, "getItem"> | null = defaultStorage(),
-): LivePulsePrefs {
+export function readLivePulsePrefs(storage: Pick<StorageLike, "getItem"> | null = defaultStorage()): LivePulsePrefs {
   if (!storage) return { ...DEFAULTS };
   try {
     const raw = storage.getItem(LIVE_PULSE_STORAGE_KEY);
@@ -61,9 +59,7 @@ export interface LivePulsePrefStore extends Readable<LivePulsePrefs> {
   setVisible(visible: boolean): void;
 }
 
-export function createLivePulsePrefStore(
-  storage: StorageLike | null = defaultStorage(),
-): LivePulsePrefStore {
+export function createLivePulsePrefStore(storage: StorageLike | null = defaultStorage()): LivePulsePrefStore {
   const { subscribe, update } = writable<LivePulsePrefs>(readLivePulsePrefs(storage));
   return {
     subscribe,

@@ -32,8 +32,24 @@ export function readMergeTeardownError(cause: unknown): MergeTeardownError | nul
   if (!isText(message) || message.trim() === "") return null;
   switch (v.code) {
     case "conflict": {
-      if (!(Array.isArray(v.paths) && v.paths.every(isText) && isCount(v.total) && typeof v.rolled_back === "boolean" && (v.rollback_error === null || isText(v.rollback_error)))) return null;
-      const error: MergeTeardownError = { code: "conflict", message, paths: v.paths, total: v.total, rolled_back: v.rolled_back, rollback_error: v.rollback_error };
+      if (
+        !(
+          Array.isArray(v.paths) &&
+          v.paths.every(isText) &&
+          isCount(v.total) &&
+          typeof v.rolled_back === "boolean" &&
+          (v.rollback_error === null || isText(v.rollback_error))
+        )
+      )
+        return null;
+      const error: MergeTeardownError = {
+        code: "conflict",
+        message,
+        paths: v.paths,
+        total: v.total,
+        rolled_back: v.rolled_back,
+        rollback_error: v.rollback_error,
+      };
       if (!("candidate" in v)) return error;
       if (v.candidate !== null && !isText(v.candidate)) return null;
       return { ...error, candidate: v.candidate as string | null };
@@ -44,7 +60,13 @@ export function readMergeTeardownError(cause: unknown): MergeTeardownError | nul
         : null;
     case "base_mismatch":
       return isText(v.base_branch) && isText(v.target_branch) && isText(v.base_oid)
-        ? { code: "base_mismatch", message, base_branch: v.base_branch, target_branch: v.target_branch, base_oid: v.base_oid }
+        ? {
+            code: "base_mismatch",
+            message,
+            base_branch: v.base_branch,
+            target_branch: v.target_branch,
+            base_oid: v.base_oid,
+          }
         : null;
     case "squash_parked":
       return { code: "squash_parked", message };
@@ -64,5 +86,10 @@ export function readMergeTeardownError(cause: unknown): MergeTeardownError | nul
 }
 
 function isHeldReason(value: unknown): value is HeldReason {
-  return value === "checkout_dirty" || value === "checkout_unreadable" || value === "checkout_locked" || value === "commit_hooks";
+  return (
+    value === "checkout_dirty" ||
+    value === "checkout_unreadable" ||
+    value === "checkout_locked" ||
+    value === "commit_hooks"
+  );
 }

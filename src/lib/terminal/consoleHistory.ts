@@ -8,12 +8,16 @@ export function retainCommand(history: string[], command: string): string[] {
   if (history.at(-1) === command) return history;
   return [...history.slice(-99), command];
 }
-export function retainExecutions<T extends { command: string; error?: string; result?: TerminalRunResult }>(entries: T[]): T[] {
+export function retainExecutions<T extends { command: string; error?: string; result?: TerminalRunResult }>(
+  entries: T[],
+): T[] {
   let bytes = 0;
   const retained: T[] = [];
   for (let i = entries.length - 1; i >= 0 && retained.length < 100; i--) {
     const entry = entries[i];
-    bytes += encoder.encode(entry.command + (entry.error ?? "") + (entry.result?.stdout_tail ?? "") + (entry.result?.stderr_tail ?? "")).length;
+    bytes += encoder.encode(
+      entry.command + (entry.error ?? "") + (entry.result?.stdout_tail ?? "") + (entry.result?.stderr_tail ?? ""),
+    ).length;
     if (bytes > 8 * 1024 * 1024) break;
     retained.push(entry);
   }

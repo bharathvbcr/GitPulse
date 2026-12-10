@@ -59,7 +59,8 @@ const RUST_EXCLUDED = [
 ];
 
 /** Frontend files whose text is written for an agent to read (Phase 2). */
-const AGENT_FACING_TS = /(agentPrompt|agentConnect|collaboration|selectionContent|sendToAgent|taskCompose|handoff)[^/]*\.ts$/;
+const AGENT_FACING_TS =
+  /(agentPrompt|agentConnect|collaboration|selectionContent|sendToAgent|taskCompose|handoff)[^/]*\.ts$/;
 
 /**
  * A string holding one of these is a marker or a value something reads back
@@ -107,11 +108,7 @@ const KEPT_STANDALONE_PATHS = new Set([
  */
 const RUST_EXCLUDED_ITEMS = {
   "src-tauri/src/workbench/terminal_command.rs": new Set(["arguments", "COMPLETION"]),
-  "src-tauri/src/workbench/agy_plugin.rs": new Set([
-    "build_mcp_wrapper",
-    "build_hook_wrapper",
-    "rewrite_hooks_json",
-  ]),
+  "src-tauri/src/workbench/agy_plugin.rs": new Set(["build_mcp_wrapper", "build_hook_wrapper", "rewrite_hooks_json"]),
 };
 
 /** Markdown that is history, legal text, rename plans, or agent instructions. */
@@ -148,7 +145,8 @@ export function kindOf(path) {
     if (MD_EXCLUDED.has(path)) return null;
     // Release notes and published posts record what shipped under the old name.
     if (/^docs\/(RELEASE_NOTES_|launch\/social-)/.test(path)) return null;
-    if (["README.md", "CONTRIBUTING.md", "SUPPORT.md", "GOVERNANCE.md", "CODE_OF_CONDUCT.md"].includes(path)) return "md";
+    if (["README.md", "CONTRIBUTING.md", "SUPPORT.md", "GOVERNANCE.md", "CODE_OF_CONDUCT.md"].includes(path))
+      return "md";
     if (path.startsWith("docs/") || path.startsWith("wiki/")) return "md";
   }
   return null;
@@ -397,7 +395,8 @@ function rustExcludedItemRanges(text, from, to, names) {
   if (!names || names.size === 0) return [];
   /** @type {Range[]} */
   const out = [];
-  const item = /(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  const item =
+    /(?:^|\n)[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:fn|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b/g;
   item.lastIndex = from;
   for (let m = item.exec(text); m && m.index < to; m = item.exec(text)) {
     if (!names.has(m[1])) continue;

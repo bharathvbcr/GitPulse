@@ -29,7 +29,8 @@ export function grabPoint(
   press: { x: number; y: number },
   box: { left: number; top: number; width: number; height: number },
 ): GrabPoint {
-  const width = extent(box.width), height = extent(box.height);
+  const width = extent(box.width),
+    height = extent(box.height);
   return { dx: within(press.x - box.left, width), dy: within(press.y - box.top, height), width, height };
 }
 
@@ -55,7 +56,12 @@ export function neighborStatus(status: TaskStatus, delta: -1 | 1): TaskStatus | 
  * `null`, and the caller reads the rest of the column before asking again.
  */
 export function insertionPosition(before: number | null, after: number | null, now?: number, more?: false): number;
-export function insertionPosition(before: number | null, after: number | null, now: number | undefined, more: boolean): number | null;
+export function insertionPosition(
+  before: number | null,
+  after: number | null,
+  now: number | undefined,
+  more: boolean,
+): number | null;
 export function insertionPosition(
   before: number | null,
   after: number | null,

@@ -122,17 +122,16 @@ export function buildFileRail(input: RailInput): FileRail {
         isStaged: false,
       })),
       truncated: input.commitFilesTruncated,
-      totalCount:
-        input.commitFilesTruncated && input.commitFilesTotal > files.length
-          ? input.commitFilesTotal
-          : 0,
+      totalCount: input.commitFilesTruncated && input.commitFilesTotal > files.length ? input.commitFilesTotal : 0,
     };
   }
 
   if (input.selectionKind === "file") {
-    const sides = input.statuses.flatMap((file) => file.is_staged && hasUnstagedChanges(file)
-      ? [statusForSide(file, true), statusForSide(file, false)]
-      : [statusForSide(file, file.is_staged)]);
+    const sides = input.statuses.flatMap((file) =>
+      file.is_staged && hasUnstagedChanges(file)
+        ? [statusForSide(file, true), statusForSide(file, false)]
+        : [statusForSide(file, file.is_staged)],
+    );
     const entries = sides.map((file) => ({
       path: file.path,
       oldPath: file.old_path ?? undefined,
@@ -187,9 +186,7 @@ export function stepFile(
   delta: number,
 ): RailEntry | null {
   if (rail.entries.length === 0 || delta === 0) return null;
-  const index = rail.entries.findIndex((entry) =>
-    isCurrent(entry, currentPath, currentIsStaged, rail.source),
-  );
+  const index = rail.entries.findIndex((entry) => isCurrent(entry, currentPath, currentIsStaged, rail.source));
   // Nothing selected yet: a forward step opens the first file, a backward one
   // the last, so the controls do something sensible from a cold start.
   if (index < 0) return delta > 0 ? rail.entries[0] : rail.entries[rail.entries.length - 1];
@@ -205,9 +202,7 @@ export function railPosition(
   currentIsStaged: boolean,
 ): { index: number; total: number } {
   const total = rail.entries.length;
-  const found = rail.entries.findIndex((entry) =>
-    isCurrent(entry, currentPath, currentIsStaged, rail.source),
-  );
+  const found = rail.entries.findIndex((entry) => isCurrent(entry, currentPath, currentIsStaged, rail.source));
   return { index: found < 0 ? 0 : found + 1, total };
 }
 

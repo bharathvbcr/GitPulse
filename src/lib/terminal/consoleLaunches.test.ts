@@ -1,10 +1,6 @@
 import { get } from "svelte/store";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  consoleLaunchRequests,
-  consumeConsoleLaunch,
-  enqueueConsoleLaunch,
-} from "./consoleLaunches";
+import { consoleLaunchRequests, consumeConsoleLaunch, enqueueConsoleLaunch } from "./consoleLaunches";
 
 afterEach(() => {
   while (consumeConsoleLaunch()) {
@@ -32,9 +28,7 @@ describe("consoleLaunchRequests", () => {
   });
 
   it("refuses a command larger than the console bound", () => {
-    expect(() =>
-      enqueueConsoleLaunch({ command: "x".repeat(9000), label: "big" }),
-    ).toThrow(/bound|long|large/i);
+    expect(() => enqueueConsoleLaunch({ command: "x".repeat(9000), label: "big" })).toThrow(/bound|long|large/i);
   });
 
   it("caps the waiting queue at two", () => {

@@ -127,7 +127,9 @@ describe("RunnerApprovals", () => {
     const { body } = render(RunnerApprovals, {
       props: {
         list: list({
-          approvals: [approval({ use_mac_signin: true, mac_signin_label: "uses your Mac's sign-in", status: "unverified" })],
+          approvals: [
+            approval({ use_mac_signin: true, mac_signin_label: "uses your Mac's sign-in", status: "unverified" }),
+          ],
         }),
         runners,
         ...handlers,

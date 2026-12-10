@@ -105,17 +105,12 @@ describe("the panel's template", () => {
   });
 
   it("renders the record's error as its own role=alert paragraph, not inside the line", () => {
-    expect(source).toMatch(
-      /<p role="alert" data-testid="session-alerts-hook-record-error">\{misses\.error\}<\/p>/,
-    );
+    expect(source).toMatch(/<p role="alert" data-testid="session-alerts-hook-record-error">\{misses\.error\}<\/p>/);
     expect(source).toMatch(/<p data-testid="session-alerts-hook-misses">\{misses\.line\}<\/p>/);
   });
 
   it("never sums the count with bridge_rejected or any other counter", () => {
-    const own = source.slice(
-      source.indexOf("const misses"),
-      source.indexOf("async function load"),
-    );
+    const own = source.slice(source.indexOf("const misses"), source.indexOf("async function load"));
     expect(own).not.toContain("bridge_rejected");
     expect(own).not.toContain("lost");
     expect(source).not.toMatch(/hook_replies_missed\s*\+|\+\s*view\.status\.hook_replies_missed/);

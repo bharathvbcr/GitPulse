@@ -17,17 +17,38 @@ const HOUR = 60 * MIN;
 
 function pr(over: Partial<PullRequestInfo> = {}): PullRequestInfo {
   return {
-    number: 42, title: "Cache the graph", state: "OPEN", head_ref: "feat/cache", base_ref: "main",
-    url: "https://example.test/pr/42", is_draft: false, ci_status: "success", created_at: "", updated_at: "",
-    review_decision: "", first_review_at: "", ...over,
+    number: 42,
+    title: "Cache the graph",
+    state: "OPEN",
+    head_ref: "feat/cache",
+    base_ref: "main",
+    url: "https://example.test/pr/42",
+    is_draft: false,
+    ci_status: "success",
+    created_at: "",
+    updated_at: "",
+    review_decision: "",
+    first_review_at: "",
+    ...over,
   };
 }
 
 function collisions(over: Partial<CollisionRisk> = {}): CollisionRisk {
   return {
-    ok: true, error: "", overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 3, unscanned_worktrees: 0,
-    failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true,
-    sessions_error: "", ...over,
+    ok: true,
+    error: "",
+    overlapping_files: 0,
+    worktrees_involved: 0,
+    scanned_worktrees: 3,
+    unscanned_worktrees: 0,
+    failed_worktrees: 0,
+    truncated: false,
+    items: [],
+    shared_worktree_files: 0,
+    shared_worktrees: [],
+    sessions_ok: true,
+    sessions_error: "",
+    ...over,
   };
 }
 
@@ -73,7 +94,10 @@ describe("stashGlance", () => {
   });
 
   it("counts entries, and a capped list as a floor", () => {
-    expect(stashGlance({ entries: 1, truncated: false, failed: false })).toMatchObject({ text: "1", label: "1 stash entry" });
+    expect(stashGlance({ entries: 1, truncated: false, failed: false })).toMatchObject({
+      text: "1",
+      label: "1 stash entry",
+    });
     expect(stashGlance({ entries: 3, truncated: false, failed: false })?.label).toBe("3 stash entries");
     const capped = stashGlance({ entries: 50, truncated: true, failed: false });
     expect(capped?.text).toBe("50+");
@@ -127,10 +151,13 @@ describe("overlapGlance", () => {
   it("counts files changed in more than one worktree, names the age of the read, and opens Agents", () => {
     const glance = overlapGlance(collisions({ overlapping_files: 2, worktrees_involved: 3 }), NOW - 20 * MIN, NOW);
     expect(glance).toMatchObject({ text: "2", tone: "warn" });
-    expect(glance?.label).toBe("2 files changed in more than one worktree across 3 worktrees, as of 20m ago. Open Agents");
+    expect(glance?.label).toBe(
+      "2 files changed in more than one worktree across 3 worktrees, as of 20m ago. Open Agents",
+    );
     // No sweep has finished: nothing to date it by, so no age is claimed.
-    expect(overlapGlance(collisions({ overlapping_files: 1, worktrees_involved: 2 }), null, NOW)?.label)
-      .toBe("1 file changed in more than one worktree across 2 worktrees. Open Agents");
+    expect(overlapGlance(collisions({ overlapping_files: 1, worktrees_involved: 2 }), null, NOW)?.label).toBe(
+      "1 file changed in more than one worktree across 2 worktrees. Open Agents",
+    );
   });
 
   it("is a floor when the scan was capped, skipped worktrees or lost one", () => {

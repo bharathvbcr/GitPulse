@@ -114,28 +114,41 @@ describe("pathsTrustedForBackground", () => {
 
 describe("collectRepoFacts", () => {
   it("extracts churnPartial floors, folds stashTruncated into stashFailed, and defaults unhydrated tabs", () => {
-    const partial = createSession({ id: "a", path: "/work/app/core", pinned: false }, {
-      hasHydrated: true,
-      currentBranch: "feat",
-      statuses: [
-        { path: "a.ts", status_code: "M", is_staged: true, is_conflicted: false, additions: 3, deletions: 1, warnings: ["numstat skipped"] },
-        { path: "b.ts", status_code: "UU", is_staged: false, is_conflicted: true, additions: 2, deletions: 4 },
-      ],
-      branches: [{
-        name: "feat",
-        is_remote: false,
-        remote_name: null,
-        is_current: true,
-        is_default: false,
-        ahead_count: 2,
-        behind_count: 1,
-        last_commit_id: "abc",
-        tip_commit_id: "abc",
-        last_commit_summary: "wip",
-        last_commit_time: 1,
-      } as never],
-      stashTruncated: true,
-    });
+    const partial = createSession(
+      { id: "a", path: "/work/app/core", pinned: false },
+      {
+        hasHydrated: true,
+        currentBranch: "feat",
+        statuses: [
+          {
+            path: "a.ts",
+            status_code: "M",
+            is_staged: true,
+            is_conflicted: false,
+            additions: 3,
+            deletions: 1,
+            warnings: ["numstat skipped"],
+          },
+          { path: "b.ts", status_code: "UU", is_staged: false, is_conflicted: true, additions: 2, deletions: 4 },
+        ],
+        branches: [
+          {
+            name: "feat",
+            is_remote: false,
+            remote_name: null,
+            is_current: true,
+            is_default: false,
+            ahead_count: 2,
+            behind_count: 1,
+            last_commit_id: "abc",
+            tip_commit_id: "abc",
+            last_commit_summary: "wip",
+            last_commit_time: 1,
+          } as never,
+        ],
+        stashTruncated: true,
+      },
+    );
     const list = collectRepoFacts(
       [
         { id: "a", path: "/work/app/core" },

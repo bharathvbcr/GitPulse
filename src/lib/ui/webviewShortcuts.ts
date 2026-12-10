@@ -15,13 +15,7 @@ import { isMacOS } from "../platform";
  * In plain browser builds no native menu exists, so nothing is skipped.
  */
 
-export type ShortcutFamily =
-  | "closeActiveTab"
-  | "jumpToTab"
-  | "cycleTabs"
-  | "zoom"
-  | "shortcuts"
-  | "openRepo";
+export type ShortcutFamily = "closeActiveTab" | "jumpToTab" | "cycleTabs" | "zoom" | "shortcuts" | "openRepo";
 
 export interface ShortcutKeyState {
   key: string;
@@ -73,19 +67,13 @@ export function classifyShortcut(e: ShortcutKeyState, macOS = isMacOS()): Shortc
  * True when this key event must NOT be handled by the webview because the
  * native Tauri menu accelerator already performs the action.
  */
-export function shouldSkipWebviewShortcut(
-  event: ShortcutKeyState,
-  tauri: boolean,
-  macOS = isMacOS(),
-): boolean {
+export function shouldSkipWebviewShortcut(event: ShortcutKeyState, tauri: boolean, macOS = isMacOS()): boolean {
   if (!tauri) return false;
   const family = classifyShortcut(event, macOS);
   if (family === null || !NATIVE_OWNED_FAMILIES.has(family)) return false;
   // Ctrl+Tab is Control everywhere. CmdOrCtrl resolves to Command on macOS
   // and Control elsewhere; the other modifier remains a webview alias.
   if (family === "cycleTabs") return true;
-  const nativeModifier = macOS
-    ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
+  const nativeModifier = macOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   return nativeModifier && !event.altKey;
 }

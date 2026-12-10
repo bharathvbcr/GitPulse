@@ -124,7 +124,10 @@ class FakeElement extends FakeNode {
   readonly classList = new FakeClassList();
   scrollCalls: unknown[] = [];
 
-  constructor(tagName: string, readonly ownerDocument: FakeDocument) {
+  constructor(
+    tagName: string,
+    readonly ownerDocument: FakeDocument,
+  ) {
     super();
     this.tagName = tagName.toUpperCase();
   }
@@ -198,11 +201,7 @@ class FakeDocument {
     return new FakeDocumentFragment();
   }
 
-  createTreeWalker(
-    root: FakeNode,
-    _whatToShow: number,
-    filter: { acceptNode(node: FakeNode): number },
-  ) {
+  createTreeWalker(root: FakeNode, _whatToShow: number, filter: { acceptNode(node: FakeNode): number }) {
     const list: FakeNode[] = [];
     const visit = (node: FakeNode) => {
       for (const child of node.childNodes) {

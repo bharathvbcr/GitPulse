@@ -277,7 +277,7 @@ describe("analyzeSvgDocument & prepareSvgPreviewDocument", () => {
     const pctXml = decodeDataUrl(pct.dataUrl);
     expect(pctXml).toContain('width="80"');
     expect(pctXml).toContain('height="40"');
-    expect(pctXml).not.toContain('100%');
+    expect(pctXml).not.toContain("100%");
 
     const bare = prepareSvgPreviewDocument("<svg><circle r='5'/></svg>");
     expect(bare.stats.intrinsicWidth).toBe(300);
@@ -334,7 +334,7 @@ describe("analyzeSvgDocument & prepareSvgPreviewDocument", () => {
     expect(out).not.toContain("onclick=");
     expect(out).not.toContain("alert(2)");
     expect(out).not.toContain("alert(3)");
-    expect(out).toContain("<!-- <script>alert(\"comment\")</script> -->");
+    expect(out).toContain('<!-- <script>alert("comment")</script> -->');
     expect(out).toContain("<![CDATA[<script>not executed</script>]]>");
   });
 
@@ -380,7 +380,13 @@ describe("inlineLocalSvgAssets", () => {
     </svg>`;
 
     const blobs: Record<string, FileBlob> = {
-      "art/chip.png": makeBlob({ path: "art/chip.png", is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
+      "art/chip.png": makeBlob({
+        path: "art/chip.png",
+        is_binary: true,
+        is_image: true,
+        mime: "image/png",
+        base64: "iVBORw==",
+      }),
       "art/badge.svg": makeBlob({
         path: "art/badge.svg",
         is_image: true,
@@ -435,24 +441,30 @@ describe("inlineLocalSvgAssets", () => {
     const parent = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><image href="./badge.svg" width="16" height="16"/></svg>`;
     const child = `<svg viewBox="0 0 16 16"><path fill="currentColor" d="M0 0h16v16z"/></svg>`;
     const read = async (_repo: string, path: string) =>
-      path === "art/badge.svg"
-        ? makeBlob({ path, is_image: true, mime: "image/svg+xml", text: child })
-        : null;
+      path === "art/badge.svg" ? makeBlob({ path, is_image: true, mime: "image/svg+xml", text: child }) : null;
 
-    const darkRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "dark" });
+    const darkRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, {
+      canvas: "dark",
+    });
     expect(decodeDataUrl(darkRes.images["./badge.svg"]!)).toContain('color="#f1f5f9"');
 
-    const darkGridRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "dark-grid" });
+    const darkGridRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, {
+      canvas: "dark-grid",
+    });
     expect(decodeDataUrl(darkGridRes.images["./badge.svg"]!)).toContain('color="#f1f5f9"');
 
-    const lightRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, { canvas: "light" });
+    const lightRes = await inlineLocalSvgAssets(parent, { repoPath: "/repo", filePath: "art/p.svg" }, read, {
+      canvas: "light",
+    });
     expect(decodeDataUrl(lightRes.images["./badge.svg"]!)).toContain('color="#0f172a"');
   });
 });
 
 describe("SVG viewBox synthesis, strict XML root/case handling, and extended sanitization", () => {
   it("synthesizes viewBox on non-viewBox SVGs (explicit width/height, dimensionless, and malformed viewBox)", () => {
-    const explicit = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>');
+    const explicit = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>',
+    );
     expect(explicit.parseError).toBeNull();
     expect(explicit.stats.viewBox).toBeNull();
     expect(explicit.synthesizedViewBox).toBe(true);
@@ -467,13 +479,17 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
     expect(bareXml).toContain('width="300"');
     expect(bareXml).toContain('height="150"');
 
-    const invalidVb = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="bad"><rect/></svg>');
+    const invalidVb = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="bad"><rect/></svg>',
+    );
     expect(invalidVb.synthesizedViewBox).toBe(true);
     const invalidVbXml = decodeDataUrl(invalidVb.dataUrl);
     expect(invalidVbXml).toContain('viewBox="0 0 40 20"');
     expect(invalidVbXml.match(/\bviewBox=/g)?.length).toBe(1);
 
-    const existingVb = prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect/></svg>');
+    const existingVb = prepareSvgPreviewDocument(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect/></svg>',
+    );
     expect(existingVb.synthesizedViewBox).toBe(false);
     expect(existingVb.addedXmlns).toBe(false);
   });
@@ -546,11 +562,19 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
   });
 
   it("rejects non-root <svg> wrappers, uppercase <SVG>, and non-SVG root namespaces while preserving exact XML case on <SVG:svg>, ViewBox, and Color", () => {
-    expect(prepareSvgPreviewDocument("<div><svg viewBox='0 0 10 10'><rect/></svg></div>").parseError).toContain("Missing root <svg> element.");
-    expect(prepareSvgPreviewDocument("<SVG width='10' height='10'></SVG>").parseError).toContain("Missing root <svg> element.");
-    expect(prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/1999/xhtml"><rect/></svg>').parseError).toContain("SVG namespace");
+    expect(prepareSvgPreviewDocument("<div><svg viewBox='0 0 10 10'><rect/></svg></div>").parseError).toContain(
+      "Missing root <svg> element.",
+    );
+    expect(prepareSvgPreviewDocument("<SVG width='10' height='10'></SVG>").parseError).toContain(
+      "Missing root <svg> element.",
+    );
+    expect(prepareSvgPreviewDocument('<svg xmlns="http://www.w3.org/1999/xhtml"><rect/></svg>').parseError).toContain(
+      "SVG namespace",
+    );
 
-    const prefixed = prepareSvgPreviewDocument('<SVG:svg width="24" height="24"><SVG:rect width="24" height="24"/></SVG:svg>');
+    const prefixed = prepareSvgPreviewDocument(
+      '<SVG:svg width="24" height="24"><SVG:rect width="24" height="24"/></SVG:svg>',
+    );
     expect(prefixed.parseError).toBeNull();
     expect(prefixed.addedXmlns).toBe(true);
     const prefixedXml = decodeDataUrl(prefixed.dataUrl);

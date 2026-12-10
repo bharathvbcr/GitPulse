@@ -21,7 +21,18 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import {
+    ChevronRight,
+    Clipboard,
+    History,
+    Play,
+    Plus,
+    Shield,
+    ShieldAlert,
+    ShieldCheck,
+    Trash2,
+    X,
+  } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -370,7 +381,11 @@
           </button>
         </div>
 
-        <form class="flex flex-wrap items-center gap-2" onsubmit={runDryRunSimulation} data-testid="policy-dry-run-form">
+        <form
+          class="flex flex-wrap items-center gap-2"
+          onsubmit={runDryRunSimulation}
+          data-testid="policy-dry-run-form"
+        >
           <input
             type="text"
             class="gp-field flex-1 min-w-48 font-mono text-xs"
@@ -445,7 +460,9 @@
 
         {#if capabilityGrants.length > 0}
           <div class="space-y-1" data-testid="policy-capability-grants-list">
-            <div class="text-micro text-textMuted font-medium">Active scoped capability grants ({capabilityGrants.length})</div>
+            <div class="text-micro text-textMuted font-medium">
+              Active scoped capability grants ({capabilityGrants.length})
+            </div>
             {#each capabilityGrants as cap (cap.id)}
               <div class="rounded-lg bg-background px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro">
                 <div class="min-w-0">
@@ -478,9 +495,7 @@
           <h3 class="gp-label flex items-center gap-1.5">
             <ShieldAlert size={11} />
             <span>
-              {grants?.available
-                ? `Grants (${activeGrantCount} active of ${grants.grants.length})`
-                : "Grants"}
+              {grants?.available ? `Grants (${activeGrantCount} active of ${grants.grants.length})` : "Grants"}
             </span>
           </h3>
           {#if grantsLoading}
@@ -488,9 +503,8 @@
           {:else}
             {#if grantsLoadError}
               <div class="gp-notice" data-tone="unknown" role="alert">
-                {grantsLoadError} {grants
-                  ? "The last verified snapshot remains below."
-                  : "No authority state is inferred."}
+                {grantsLoadError}
+                {grants ? "The last verified snapshot remains below." : "No authority state is inferred."}
               </div>
             {/if}
             {#if grants?.error}
@@ -499,17 +513,21 @@
                 remain visible. The warning and list must therefore be independent.
               -->
               <div class="gp-notice" data-tone="warn" role="status">
-                Some grant records were refused, so this list is not the whole
-                truth: {redactDiagnosticText(grants.error)}
+                Some grant records were refused, so this list is not the whole truth: {redactDiagnosticText(
+                  grants.error,
+                )}
               </div>
             {/if}
             {#if grants?.grants.length === 0}
               {#if grants.error}
-                <div class="gp-notice" data-tone="unknown" role="status">
-                  No valid grant record could be displayed.
-                </div>
+                <div class="gp-notice" data-tone="unknown" role="status">No valid grant record could be displayed.</div>
               {:else}
-                <EmptyState compact icon={ShieldCheck} title="No rules waived" hint="A grant appears here when someone waives a policy rule in this repository." />
+                <EmptyState
+                  compact
+                  icon={ShieldCheck}
+                  title="No rules waived"
+                  hint="A grant appears here when someone waives a policy rule in this repository."
+                />
               {/if}
             {:else if grants && grants.grants.length > 0}
               <div class="rounded-xl bg-background p-1 flex flex-col gap-0.5 max-h-40 overflow-y-auto">
@@ -542,8 +560,8 @@
                 {/each}
               </div>
               <p class="text-micro text-textMuted">
-                Current Manvi CLI has no grant-revocation command. A grant stops applying after it is consumed or expires.
-                Waylode only reads the ledger at <code class="font-mono break-all">{grants.path}</code>.
+                Current Manvi CLI has no grant-revocation command. A grant stops applying after it is consumed or
+                expires. Waylode only reads the ledger at <code class="font-mono break-all">{grants.path}</code>.
               </p>
             {/if}
           {/if}
@@ -569,12 +587,7 @@
                 <Clipboard size={11} />
                 <span>{logCopied ? "Copied" : "Copy log"}</span>
               </button>
-              <button
-                onclick={() => harnessStore.clearActions()}
-                class="gp-btn"
-                data-variant="ghost"
-                data-size="sm"
-              >
+              <button onclick={() => harnessStore.clearActions()} class="gp-btn" data-variant="ghost" data-size="sm">
                 Clear
               </button>
             {/if}
@@ -597,18 +610,12 @@
         {#if adoptable}
           <div class="rounded-xl bg-background p-3 flex flex-col gap-2">
             <p class="text-meta text-textMuted leading-relaxed">
-              If this checkout is a repository whose activity history was recorded elsewhere (moved
-              across devices, restored from a backup, or copied with the original gone), adopt that
-              history to keep recording into it. You will be asked to confirm in a system dialog, and
-              Waylode says why if the history cannot be adopted.
+              If this checkout is a repository whose activity history was recorded elsewhere (moved across devices,
+              restored from a backup, or copied with the original gone), adopt that history to keep recording into it.
+              You will be asked to confirm in a system dialog, and Waylode says why if the history cannot be adopted.
             </p>
             <div>
-              <button
-                onclick={() => void adoptLedger()}
-                disabled={adopting}
-                class="gp-btn"
-                data-size="sm"
-              >
+              <button onclick={() => void adoptLedger()} disabled={adopting} class="gp-btn" data-size="sm">
                 {adopting ? "Adopting…" : ADOPT_LEDGER_LABEL}
               </button>
             </div>
@@ -619,18 +626,23 @@
         {/if}
         {#if recentActions.length === 0}
           <div class="gp-notice" data-tone="unknown" role="status">
-            No activity rows are currently available. The history status above says whether this
-            means no recorded actions or incomplete data.
+            No activity rows are currently available. The history status above says whether this means no recorded
+            actions or incomplete data.
           </div>
         {:else}
           <div class="rounded-xl bg-background p-1 flex flex-col gap-0.5 max-h-56 overflow-y-auto">
             {#each recentActions as action, i (`${action.identity}#${i}`)}
-              <div class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover" title={action.verdict?.detail ?? action.label}>
+              <div
+                class="rounded-lg px-2 py-1.5 flex flex-col gap-0.5 text-meta hover:bg-surfaceHover"
+                title={action.verdict?.detail ?? action.label}
+              >
                 <div class="flex items-center gap-2">
                   <span class="font-mono text-micro text-textMuted shrink-0">{actionTime(action.ts)}</span>
-                  <span class="gp-chip shrink-0 font-mono" data-kind="label" data-tone={verdictTone(
-                    !action.ok ? 'blocked' : (action.verdict?.status ?? 'unchecked')
-                  )}>
+                  <span
+                    class="gp-chip shrink-0 font-mono"
+                    data-kind="label"
+                    data-tone={verdictTone(!action.ok ? "blocked" : (action.verdict?.status ?? "unchecked"))}
+                  >
                     {action.verdict?.status ?? action.kind}
                   </span>
                   <span class="truncate {action.ok ? 'text-textPrimary' : 'text-danger'}">{action.label || "—"}</span>
@@ -642,7 +654,8 @@
                 </div>
                 {#if action.verdict?.grant_id}
                   <div class="text-micro text-accent font-mono pl-14">
-                    Grant {action.verdict.grant_id} by {action.verdict.granted_by || "human"} · {action.verdict.reason || "waived"}
+                    Grant {action.verdict.grant_id} by {action.verdict.granted_by || "human"} · {action.verdict
+                      .reason || "waived"}
                   </div>
                 {:else if action.verdict?.demoted}
                   <div class="text-micro text-info/80 font-mono pl-14">
@@ -672,10 +685,7 @@
     data-testid="policy-grant-modal"
     use:trapFocus
   >
-    <form
-      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
-      onsubmit={submitCapabilityGrant}
-    >
+    <form class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float" onsubmit={submitCapabilityGrant}>
       <div class="flex items-center justify-between gap-2">
         <h3 class="text-sm font-semibold text-textPrimary flex items-center gap-1.5">
           <Shield size={14} class="text-accent" />
@@ -740,9 +750,7 @@
       {/if}
 
       <div class="flex items-center justify-end gap-2 pt-1">
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
-          Cancel
-        </button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}> Cancel </button>
         <button
           type="submit"
           class="gp-btn"

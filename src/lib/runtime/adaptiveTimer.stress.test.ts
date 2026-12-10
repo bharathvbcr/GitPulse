@@ -116,12 +116,16 @@ describe("createAdaptiveTimer", () => {
   it("re-arms after a tick that throws, so one bad poll does not kill the loop", () => {
     const env = fakeHost();
     let boom = true;
-    createAdaptiveTimer(() => {
-      if (boom) {
-        boom = false;
-        throw new Error("poll failed");
-      }
-    }, 500, env.host);
+    createAdaptiveTimer(
+      () => {
+        if (boom) {
+          boom = false;
+          throw new Error("poll failed");
+        }
+      },
+      500,
+      env.host,
+    );
     expect(() => env.fireNext()).toThrow(/poll failed/);
     expect(env.pending).toBe(1);
   });
@@ -183,14 +187,18 @@ describe("browser adaptive host", () => {
     vi.stubGlobal("window", frame);
     return {
       frame,
-      setFocused(value: boolean) { hasFocus = value; },
+      setFocused(value: boolean) {
+        hasFocus = value;
+      },
     };
   }
 
   it("drops the timer on window blur and catches up once on focus", () => {
     const env = installBrowser(true);
     let ticks = 0;
-    const dispose = createAdaptiveTimer(() => { ticks += 1; }, 1_000);
+    const dispose = createAdaptiveTimer(() => {
+      ticks += 1;
+    }, 1_000);
     expect(vi.getTimerCount()).toBe(1);
     expect(ticks).toBe(0);
     env.frame.dispatchEvent(new Event("blur"));

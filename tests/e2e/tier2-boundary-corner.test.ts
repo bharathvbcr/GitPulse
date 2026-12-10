@@ -196,8 +196,7 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
   // ---------------------------------------------------------------------------
   describe("Feature 4: Boundary & Corner Cases", () => {
     it("4.1-B: Simulated status probe taking 15,000ms does not delay live refresh response", async () => {
-      const mockStatusProbeHangs = () =>
-        new Promise((resolve) => setTimeout(() => resolve("status_done"), 15000));
+      const mockStatusProbeHangs = () => new Promise((resolve) => setTimeout(() => resolve("status_done"), 15000));
       const decoupledMaybeRefresh = () => {
         // Dispatches background probe and returns immediately
         mockStatusProbeHangs();
@@ -710,7 +709,10 @@ describe("Tier 2: Boundary & Corner Cases (Features 1–15)", () => {
     });
 
     it("13.4-B: Filter query with zero matching tasks returns empty array without error", () => {
-      const tasks = [{ id: "1", title: "Apple" }, { id: "2", title: "Banana" }];
+      const tasks = [
+        { id: "1", title: "Apple" },
+        { id: "2", title: "Banana" },
+      ];
       const res = tasks.filter((t) => t.title.includes("Zebra"));
       expect(res.length).toBe(0);
     });

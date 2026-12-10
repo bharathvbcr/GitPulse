@@ -85,10 +85,8 @@ export function resolveHtmlPreviewLayout(width: number): HtmlPreviewLayout {
       toolbar: "inline",
     };
   }
-  const splitDirection: HtmlSplitDirection =
-    width >= HTML_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: HtmlToolbarLayout =
-    width >= HTML_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
+  const splitDirection: HtmlSplitDirection = width >= HTML_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
+  const toolbar: HtmlToolbarLayout = width >= HTML_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
   return {
     mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
     splitDirection,
@@ -249,11 +247,7 @@ function rememberedModeKey(repo: string | null | undefined, path: string): strin
 }
 
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
-export function rememberHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: HtmlViewMode,
-): void {
+export function rememberHtmlViewMode(repo: string | null | undefined, path: string, mode: HtmlViewMode): void {
   if (!path) return;
   const key = rememberedModeKey(repo, path);
   if (rememberedModes.has(key)) rememberedModes.delete(key);
@@ -265,10 +259,7 @@ export function rememberHtmlViewMode(
 }
 
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
-export function recalledHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-): HtmlViewMode | null {
+export function recalledHtmlViewMode(repo: string | null | undefined, path: string): HtmlViewMode | null {
   if (!path) return null;
   return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
 }
@@ -343,11 +334,7 @@ function decodeBasicEntities(text: string): string {
 }
 
 function escapeAttrValue(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function sanitizeInlinedCss(css: string): string {
@@ -639,12 +626,7 @@ function scanHtmlTokens(html: string): HtmlToken[] {
       while (nameEnd < len && isTagNameChar(html.charCodeAt(nameEnd))) nameEnd++;
       const name = lower.slice(lt + 1, nameEnd);
       const afterName = html.charCodeAt(nameEnd);
-      if (
-        nameEnd < len &&
-        !isAsciiSpace(afterName) &&
-        afterName !== 62 &&
-        afterName !== 47
-      ) {
+      if (nameEnd < len && !isAsciiSpace(afterName) && afterName !== 62 && afterName !== 47) {
         i = nameEnd;
         continue;
       }
@@ -773,10 +755,7 @@ export function scanLocalCssUrlSpans(css: string): CssUrlSpan[] {
       }
       continue;
     }
-    if (
-      lower.startsWith("url(", i) &&
-      (i === 0 || !/[a-z0-9_-]/i.test(css[i - 1]))
-    ) {
+    if (lower.startsWith("url(", i) && (i === 0 || !/[a-z0-9_-]/i.test(css[i - 1]))) {
       let j = i + 4;
       while (j < len && isAsciiSpace(css.charCodeAt(j))) j++;
       if (j >= len) break;
@@ -897,9 +876,7 @@ export function analyzeHtmlDocument(html: string): HtmlDocumentStats {
     }
     if (tok.kind === "rcdata") {
       if (tok.name === "title" && title === null) {
-        const rawTitle = decodeBasicEntities(html.slice(tok.contentStart, tok.contentEnd))
-          .replace(/\s+/g, " ")
-          .trim();
+        const rawTitle = decodeBasicEntities(html.slice(tok.contentStart, tok.contentEnd)).replace(/\s+/g, " ").trim();
         if (rawTitle) title = rawTitle.slice(0, 512);
       }
       const inlineStyleAttr = getAttr(tok.attrs, "style")?.value;
@@ -976,10 +953,7 @@ function applyTextEdits(source: string, edits: readonly TextEdit[]): string {
  * containing external `<a href>` navigations, and injecting a strict CSP into
  * the real `<head>` (never inside an HTML comment).
  */
-export function prepareHtmlPreviewDocument(
-  rawHtml: string,
-  options: PrepareHtmlOptions = {},
-): PreparedHtmlDocument {
+export function prepareHtmlPreviewDocument(rawHtml: string, options: PrepareHtmlOptions = {}): PreparedHtmlDocument {
   const stats = analyzeHtmlDocument(rawHtml);
   if (stats.byteCount > MAX_HTML_PREVIEW_BYTES) {
     return {
@@ -1072,11 +1046,7 @@ export function prepareHtmlPreviewDocument(
         }
       } else if (tok.name === "img") {
         const srcAttr = getAttr(tok.attrs, "src");
-        if (
-          srcAttr &&
-          srcAttr.valueStart >= 0 &&
-          Object.prototype.hasOwnProperty.call(images, srcAttr.value)
-        ) {
+        if (srcAttr && srcAttr.valueStart >= 0 && Object.prototype.hasOwnProperty.call(images, srcAttr.value)) {
           const dataUri = images[srcAttr.value];
           inlinedImageCount += 1;
           edits.push({
@@ -1093,8 +1063,7 @@ export function prepareHtmlPreviewDocument(
         // blocks frame hijacking instead of navigating the preview iframe
         // away to an untrusted URL or blank `about:srcdoc` page.
         const hrefAttr =
-          getAttr(tok.attrs, "href") ??
-          (tok.name === "a" ? getAttr(tok.attrs, "xlink:href") : undefined);
+          getAttr(tok.attrs, "href") ?? (tok.name === "a" ? getAttr(tok.attrs, "xlink:href") : undefined);
         if (hrefAttr && !hrefAttr.value.startsWith("#")) {
           let appendAttrs = "";
 
@@ -1116,9 +1085,7 @@ export function prepareHtmlPreviewDocument(
           const relAttrs = tok.attrs.filter((attr) => attr.name === "rel");
           if (relAttrs.length > 0) {
             const [firstRel, ...extraRels] = relAttrs;
-            const existingTokens = firstRel.value
-              ? firstRel.value.split(/\s+/).filter(Boolean)
-              : [];
+            const existingTokens = firstRel.value ? firstRel.value.split(/\s+/).filter(Boolean) : [];
             const seenLower = new Set(existingTokens.map((token) => token.toLowerCase()));
             const mergedTokens = [...existingTokens];
             if (!seenLower.has("noopener")) mergedTokens.push("noopener");
@@ -1240,10 +1207,7 @@ async function readImageDataUri(
       if (blob.base64) {
         const approxBytes = Math.floor((blob.base64.length * 3) / 4);
         if (approxBytes > MAX_INLINED_IMAGE_BYTES) return { kind: "cap" };
-        const mime =
-          blob.mime && blob.mime.startsWith("image/")
-            ? blob.mime
-            : "application/octet-stream";
+        const mime = blob.mime && blob.mime.startsWith("image/") ? blob.mime : "application/octet-stream";
         if (!mime.startsWith("image/")) return { kind: "missing" };
         return { kind: "ok", dataUri: `data:${mime};base64,${blob.base64}` };
       }
@@ -1380,7 +1344,24 @@ export async function inlineLocalHtmlAssets(
 export type TerminalHtmlTarget = TerminalFileTarget;
 
 const TERMINAL_TOKEN_DELIMITERS = new Set([
-  '"', "'", "`", "<", ">", "|", "(", ")", "[", "]", "{", "}", ",", ";", "*", "?", "=", "&",
+  '"',
+  "'",
+  "`",
+  "<",
+  ">",
+  "|",
+  "(",
+  ")",
+  "[",
+  "]",
+  "{",
+  "}",
+  ",",
+  ";",
+  "*",
+  "?",
+  "=",
+  "&",
 ]);
 
 function isTerminalTokenChar(ch: string): boolean {
@@ -1394,10 +1375,7 @@ function isTerminalTokenChar(ch: string): boolean {
  * (e.g. `index.html` or `./docs/page.html:12` in `ls` or build output) so
  * right-clicking directly on an HTML filename works without drag-selecting first.
  */
-export function extractTerminalTokenAtColumn(
-  lineText: string | null | undefined,
-  colIndex: number,
-): string | null {
+export function extractTerminalTokenAtColumn(lineText: string | null | undefined, colIndex: number): string | null {
   if (!lineText || !Number.isInteger(colIndex) || colIndex < 0 || colIndex >= lineText.length) {
     return null;
   }
@@ -1443,11 +1421,7 @@ function isLikelyWideGlyph(glyph: string): boolean {
  * falls in blank space past the end of a shorter row rather than clamping to the
  * row's last character.
  */
-export function extractTerminalTokenAtCell(
-  buffer: LinkBuffer,
-  row1: number,
-  col1: number,
-): string | null {
+export function extractTerminalTokenAtCell(buffer: LinkBuffer, row1: number, col1: number): string | null {
   if (!Number.isInteger(row1) || row1 < 1 || !Number.isInteger(col1) || col1 < 1) {
     return null;
   }
@@ -1466,16 +1440,11 @@ export function extractTerminalTokenAtCell(
     }
     const start = i;
     const startRowLocal = rowLocalIndex;
-    while (
-      i < logical.cells.length &&
-      logical.cells[i].y === row1 &&
-      logical.cells[i].x === cell.x
-    ) {
+    while (i < logical.cells.length && logical.cells[i].y === row1 && logical.cells[i].x === cell.x) {
       i += 1;
       rowLocalIndex += 1;
     }
-    const nextSameRow =
-      i < logical.cells.length && logical.cells[i].y === row1 ? logical.cells[i] : null;
+    const nextSameRow = i < logical.cells.length && logical.cells[i].y === row1 ? logical.cells[i] : null;
     const explicitWidth = rowWidths?.[startRowLocal];
     let cellWidth: number;
     if (
@@ -1508,7 +1477,13 @@ export function extractTerminalTokenAtCell(
  * elsewhere (such as blank space after buffer scroll).
  */
 export function isCellInTerminalRange(
-  range: { readonly start: { readonly x: number; readonly y: number }; readonly end: { readonly x: number; readonly y: number } } | null | undefined,
+  range:
+    | {
+        readonly start: { readonly x: number; readonly y: number };
+        readonly end: { readonly x: number; readonly y: number };
+      }
+    | null
+    | undefined,
   row1: number,
   col1: number,
 ): boolean {
@@ -1531,11 +1506,5 @@ export function resolveTerminalHtmlCandidate(
   workPath: string,
   activeCwdSubdir?: string | null,
 ): TerminalHtmlTarget | null {
-  return resolveTerminalFileCandidate(
-    rawText,
-    workPath,
-    isHtmlFile,
-    MAX_HTML_MODE_PATH,
-    activeCwdSubdir,
-  );
+  return resolveTerminalFileCandidate(rawText, workPath, isHtmlFile, MAX_HTML_MODE_PATH, activeCwdSubdir);
 }

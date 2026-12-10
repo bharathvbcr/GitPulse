@@ -3,11 +3,7 @@ import {
   registerApprovalNotificationPresentation,
   type ApprovalNotificationsModule,
 } from "../src/notifications/approvalPresentation";
-import {
-  ACTION_DENY_AND_INTERRUPT_ID,
-  ACTION_DENY_ID,
-  NOTIFICATION_CATEGORIES,
-} from "../plugins/with-nse";
+import { ACTION_DENY_AND_INTERRUPT_ID, ACTION_DENY_ID, NOTIFICATION_CATEGORIES } from "../plugins/with-nse";
 
 type Handler = Parameters<NonNullable<ApprovalNotificationsModule["setNotificationHandler"]>>[0];
 

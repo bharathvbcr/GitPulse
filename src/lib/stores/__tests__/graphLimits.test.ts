@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  DEFAULT_MAX_COMMITS,
-  LOAD_MORE_STEP,
-  MAX_LOAD_COMMITS,
-  nextLoadLimit,
-} from "../graphLimits";
+import { DEFAULT_MAX_COMMITS, LOAD_MORE_STEP, MAX_LOAD_COMMITS, nextLoadLimit } from "../graphLimits";
 
 describe("nextLoadLimit", () => {
   it("steps up from the default by one page", () => {

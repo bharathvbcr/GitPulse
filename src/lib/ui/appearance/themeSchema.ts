@@ -352,17 +352,7 @@ function readHexMap<K extends string>(
   return any ? out : undefined;
 }
 
-const TOP_LEVEL_KEYS = [
-  "schema",
-  "name",
-  "appearance",
-  "colors",
-  "field",
-  "shape",
-  "fonts",
-  "ansi",
-  "syntax",
-] as const;
+const TOP_LEVEL_KEYS = ["schema", "name", "appearance", "colors", "field", "shape", "fonts", "ansi", "syntax"] as const;
 
 /** Validates untrusted theme data. The returned theme is a fresh object. */
 export function validateTheme(input: unknown): ThemeValidation {

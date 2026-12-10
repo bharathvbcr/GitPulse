@@ -30,12 +30,14 @@
     {
       value: "balanced",
       label: "Balanced",
-      title: "Shed off-screen caches after 45 s unfocused, deep-shed after 30 s hidden, and hibernate after 10 minutes hidden (Default)",
+      title:
+        "Shed off-screen caches after 45 s unfocused, deep-shed after 30 s hidden, and hibernate after 10 minutes hidden (Default)",
     },
     {
       value: "aggressive",
       label: "Aggressive",
-      title: "Shed off-screen caches after 20 s unfocused, deep-shed after 5 s hidden, and hibernate after 3 minutes hidden or under critical pressure",
+      title:
+        "Shed off-screen caches after 20 s unfocused, deep-shed after 5 s hidden, and hibernate after 3 minutes hidden or under critical pressure",
     },
   ];
 
@@ -48,10 +50,7 @@
     busy = true;
     error = "";
     try {
-      const [_, liveStatus] = await Promise.all([
-        loadIdleMemoryMode(),
-        loadIdleMemoryStatus().catch(() => null),
-      ]);
+      const [_, liveStatus] = await Promise.all([loadIdleMemoryMode(), loadIdleMemoryStatus().catch(() => null)]);
       status = liveStatus;
       readOk = true;
     } catch (cause) {
@@ -95,24 +94,21 @@
     }}
   />
   <p class="text-textMuted text-micro leading-snug" data-testid="idle-memory-note">
-    Balanced (default) frees off-screen GPU contexts and repository caches when unfocused or hidden
-    (Stage 1), then hibernates the idle window after 10 minutes while keeping shells and agent
-    sessions alive in <code>gitpulse-ptyd</code> (Stage 2). Off keeps the window resident;
-    Aggressive sheds faster and hibernates under critical memory pressure.
+    Balanced (default) frees off-screen GPU contexts and repository caches when unfocused or hidden (Stage 1), then
+    hibernates the idle window after 10 minutes while keeping shells and agent sessions alive in <code>
+      gitpulse-ptyd
+    </code> (Stage 2). Off keeps the window resident; Aggressive sheds faster and hibernates under critical memory pressure.
   </p>
   {#if status && (status.hibernate_count ?? 0) > 0}
     <p class="text-textMuted text-micro leading-snug" data-testid="idle-memory-status">
-      Hibernated {status.hibernate_count} {status.hibernate_count === 1 ? "time" : "times"} this run{#if typeof status.last_wake_ms === "number"} · last wake {status.last_wake_ms} ms{/if}.
+      Hibernated {status.hibernate_count}
+      {status.hibernate_count === 1 ? "time" : "times"} this run{#if typeof status.last_wake_ms === "number"}
+        · last wake {status.last_wake_ms} ms{/if}.
     </p>
   {/if}
   {#if error}
     <p class="text-warn text-micro" data-testid="idle-memory-error">{error}</p>
-    <button
-      type="button"
-      class="gp-btn text-meta px-2 py-0.5"
-      disabled={busy}
-      onclick={() => loader.retry()}
-    >
+    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>
       Try again
     </button>
   {/if}

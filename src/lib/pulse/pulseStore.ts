@@ -3,13 +3,7 @@ import { get, writable, type Readable } from "svelte/store";
 import { createAsyncGuard, type AsyncGuard } from "../async/guard";
 import { createRepoPanelCache, type RepoPanelCache } from "../panels/repoPanelCache";
 import { reportPanelError } from "../diagnostics/report";
-import type {
-  DoraReport,
-  KnowledgeReport,
-  PulseReport,
-  PulseSnapshotEntry,
-  PulseSnapshotInput,
-} from "./types";
+import type { DoraReport, KnowledgeReport, PulseReport, PulseSnapshotEntry, PulseSnapshotInput } from "./types";
 
 export const DEFAULT_PULSE_WINDOW = 5_000;
 
@@ -70,10 +64,7 @@ export function defaultFetchReport(repoPath: string, maxCommits?: number): Promi
   });
 }
 
-export function defaultFetchKnowledge(
-  repoPath: string,
-  maxFiles?: number,
-): Promise<KnowledgeReport> {
+export function defaultFetchKnowledge(repoPath: string, maxFiles?: number): Promise<KnowledgeReport> {
   return invoke<KnowledgeReport>("cmd_get_knowledge_report", {
     repoPath,
     maxFiles: maxFiles ?? 128,
@@ -87,20 +78,14 @@ export function defaultFetchDora(repoPath: string, windowDays?: number): Promise
   });
 }
 
-export function defaultFetchSnapshots(
-  repoPath: string,
-  limit?: number,
-): Promise<PulseSnapshotEntry[]> {
+export function defaultFetchSnapshots(repoPath: string, limit?: number): Promise<PulseSnapshotEntry[]> {
   return invoke<PulseSnapshotEntry[]>("cmd_get_pulse_snapshots", {
     repoPath,
     limit: limit ?? 30,
   });
 }
 
-export function defaultSaveSnapshot(
-  repoPath: string,
-  snapshot: PulseSnapshotInput,
-): Promise<void> {
+export function defaultSaveSnapshot(repoPath: string, snapshot: PulseSnapshotInput): Promise<void> {
   return invoke<void>("cmd_record_pulse_snapshot", {
     repoPath,
     snapshot,
@@ -215,10 +200,10 @@ export function createPulseStore(deps?: PulseStoreDeps): PulseStore {
    * Tier-2/3 panels share one loading/staleness/error protocol: a response for
    * a repository that is no longer active is dropped, never rendered.
    */
-  async function loadSecondary<
-    S extends "knowledge" | "dora",
-    R extends NonNullable<PulseState[S]>,
-  >(slot: S, fetch: (path: string) => Promise<R>): Promise<void> {
+  async function loadSecondary<S extends "knowledge" | "dora", R extends NonNullable<PulseState[S]>>(
+    slot: S,
+    fetch: (path: string) => Promise<R>,
+  ): Promise<void> {
     if (!activePath) return;
     const path = activePath;
     const loadingKey = `${slot}Loading` as const;
@@ -245,8 +230,7 @@ export function createPulseStore(deps?: PulseStoreDeps): PulseStore {
   const loadKnowledge = (maxFiles = 128): Promise<void> =>
     loadSecondary("knowledge", (path) => knowledgeFetcher(path, maxFiles));
 
-  const loadDora = (windowDays = 90): Promise<void> =>
-    loadSecondary("dora", (path) => doraFetcher(path, windowDays));
+  const loadDora = (windowDays = 90): Promise<void> => loadSecondary("dora", (path) => doraFetcher(path, windowDays));
 
   async function loadSnapshots(): Promise<void> {
     if (!activePath) return;
@@ -326,4 +310,3 @@ export function createPulseStore(deps?: PulseStoreDeps): PulseStore {
 }
 
 export const pulseStore = createPulseStore();
-

@@ -66,9 +66,12 @@ describe("FileViewer", () => {
 
   it("claims its open tabs in the store on every change and on hydration, shown or not", () => {
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
-    expect(persist).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
-    const hydrate = source.slice(source.indexOf("let cached = tabCache.get(repo)"), source.indexOf("const storeSelection"));
-    expect(hydrate).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
+    expect(persist).toMatch(/claimDocuments\(\s*repo,\s*HOLDER,\s*tabState\.tabs\.map\(\(tab\) => tab\.path\),?\s*\)/);
+    const hydrate = source.slice(
+      source.indexOf("let cached = tabCache.get(repo)"),
+      source.indexOf("const storeSelection"),
+    );
+    expect(hydrate).toMatch(/claimDocuments\(\s*repo,\s*HOLDER,\s*tabState\.tabs\.map\(\(tab\) => tab\.path\),?\s*\)/);
   });
 
   it("leaves the app-close registry to the store, the one owner of editor drafts", () => {
@@ -105,7 +108,9 @@ describe("FileViewer", () => {
     );
     expect(closer).toContain("closeEditorTabs(tabState, paths)");
     // Drafts go only after the user said so, and only the ones this close removes.
-    expect(closer.indexOf("confirmDiscardDrafts(paths, true)")).toBeLessThan(closer.indexOf("discardDraft(repo, path)"));
+    expect(closer.indexOf("confirmDiscardDrafts(paths, true)")).toBeLessThan(
+      closer.indexOf("discardDraft(repo, path)"),
+    );
 
     const closeOthers = source.slice(
       source.indexOf("async function closeOtherTabs"),
@@ -177,7 +182,11 @@ describe("FileViewer", () => {
   });
 
   it("does not apply a pending discard decision after the repository changes", () => {
-    for (const fn of ["async function confirmDiscardDrafts", "async function closeTabsAfterConfirm", "async function requestDiscardDraft"]) {
+    for (const fn of [
+      "async function confirmDiscardDrafts",
+      "async function closeTabsAfterConfirm",
+      "async function requestDiscardDraft",
+    ]) {
       const start = source.indexOf(fn);
       const body = source.slice(start, source.indexOf("\n  }\n", start));
       expect(body, fn).toContain("!isCurrentViewer(repo)");
@@ -232,7 +241,10 @@ describe("FileViewer", () => {
   });
 
   it("ignores its pane shortcuts while covered (inert) or already handled", () => {
-    const body = source.slice(source.indexOf("function handleWindowKeydown"), source.indexOf("$effect(", source.indexOf("function handleWindowKeydown")));
+    const body = source.slice(
+      source.indexOf("function handleWindowKeydown"),
+      source.indexOf("$effect(", source.indexOf("function handleWindowKeydown")),
+    );
     const guard = body.indexOf('closest("[inert]")');
     expect(guard).toBeGreaterThan(-1);
     expect(body).toContain("e.defaultPrevented");
@@ -244,12 +256,18 @@ describe("FileViewer", () => {
   it("keeps Live pulse's visibility in one remembered preference, not per repository", () => {
     expect(source).toContain("const dashboardOpen = $derived($livePulsePref.visible)");
     expect(source).not.toMatch(/dashboardOpen\s*=\s*(true|false|cached)/);
-    const cacheType = source.slice(source.indexOf("createRepoPanelCache<{"), source.indexOf("}>(", source.indexOf("createRepoPanelCache<{")));
+    const cacheType = source.slice(
+      source.indexOf("createRepoPanelCache<{"),
+      source.indexOf("}>(", source.indexOf("createRepoPanelCache<{")),
+    );
     expect(cacheType).not.toContain("dashboardOpen");
     // The card's Hide is an explicit choice: remembered even on a compact
     // layout, where the toolbar toggle only ends a transient peek.
     expect(source).toContain("onHide={hideLivePulse}");
-    const hide = source.slice(source.indexOf("function hideLivePulse"), source.indexOf("}", source.indexOf("function hideLivePulse")));
+    const hide = source.slice(
+      source.indexOf("function hideLivePulse"),
+      source.indexOf("}", source.indexOf("function hideLivePulse")),
+    );
     expect(hide).toContain("livePulsePref.setVisible(false)");
     expect(hide).toContain("livePulseToggle?.focus()");
   });
@@ -264,10 +282,16 @@ describe("FileViewer", () => {
   });
 
   it("draws the Code page's bar on the page's ground, with no band fill or edge line", () => {
-    const bar = source.slice(source.lastIndexOf("<div", source.indexOf("data-file-view-bar")), source.indexOf(">", source.indexOf("data-file-view-bar")));
+    const bar = source.slice(
+      source.lastIndexOf("<div", source.indexOf("data-file-view-bar")),
+      source.indexOf(">", source.indexOf("data-file-view-bar")),
+    );
     expect(bar).not.toMatch(/bg-surface|gp-section-edge/);
     const pulse = readFileSync(join(here, "LivePulseDashboard.svelte"), "utf8");
-    const head = pulse.slice(pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5'), pulse.indexOf(">", pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5')));
+    const head = pulse.slice(
+      pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5'),
+      pulse.indexOf(">", pulse.indexOf('<div class="flex items-center justify-between px-3 py-2.5')),
+    );
     expect(head).not.toMatch(/bg-surface|gp-section-edge/);
   });
 
@@ -280,13 +304,19 @@ describe("FileViewer", () => {
   });
 
   it("draws the Live pulse column as a floating card that stretches with its row", () => {
-    const host = source.slice(source.indexOf("{#if paneLayout.dashboardVisible}"), source.indexOf("<LivePulseDashboard"));
+    const host = source.slice(
+      source.indexOf("{#if paneLayout.dashboardVisible}"),
+      source.indexOf("<LivePulseDashboard"),
+    );
     expect(host).toContain("gp-float-card");
     expect(host).toContain("data-live-pulse-card");
     // The card's margin plus `h-full` would overflow the row; it stretches instead.
     expect(host).not.toContain("h-full");
     const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
-    const card = css.slice(css.indexOf("@utility gp-float-card {"), css.indexOf("}", css.indexOf("@utility gp-float-card {")));
+    const card = css.slice(
+      css.indexOf("@utility gp-float-card {"),
+      css.indexOf("}", css.indexOf("@utility gp-float-card {")),
+    );
     expect(card).toContain("margin: var(--gp-pane-gutter, 6px);");
     expect(card).toContain("border-radius: var(--gp-r-pane);");
     expect(card).toContain("box-shadow: var(--shadow-card);");
@@ -296,8 +326,8 @@ describe("FileViewer", () => {
   it("keeps the preferred side pane repository-scoped across view remounts", () => {
     expect(source).toContain("preferredSidePane: FileSidePane;");
     expect(source).toContain("preferredSidePane,\n    });");
-    expect(source).toContain("preferredSidePane = cached.preferredSidePane ?? \"explorer\";");
-    expect(source).toContain("preferredSidePane = \"explorer\";");
+    expect(source).toContain('preferredSidePane = cached.preferredSidePane ?? "explorer";');
+    expect(source).toContain('preferredSidePane = "explorer";');
   });
 
   it("writes file content via the store's cmd_write_file_content and opens through the shell gate", () => {
@@ -319,7 +349,7 @@ describe("FileViewer", () => {
     expect(storeSource).toContain("disk_base: savedBase");
     // The first dirtying keystroke is what records the base.
     expect(source).toContain("editDocument(repo, path, newContent, sourceContent)");
-    expect(storeSource).toContain("base: existing ? existing.base : doc.blob?.disk_base ?? null");
+    expect(storeSource).toMatch(/base: existing \? existing\.base : \(?doc\.blob\?\.disk_base \?\? null\)?/);
   });
 
   it("answers a changed_on_disk refusal with a kept draft and Reload / Overwrite / Compare", () => {
@@ -332,7 +362,10 @@ describe("FileViewer", () => {
     expect(save).toContain("void loadDocument(repo, target, { force: true })");
     // The error is rethrown so the editor stays in edit mode and the draft stays dirty.
     expect(save).toContain("throw err;");
-    const page = source.slice(source.indexOf("async function overwriteDraft"), source.indexOf("async function requestDiscardDraft"));
+    const page = source.slice(
+      source.indexOf("async function overwriteDraft"),
+      source.indexOf("async function requestDiscardDraft"),
+    );
     expect(page).toContain("saveDraft(path, draft.content, conflict.actual, true)");
     expect(page).toContain("requestDiscardDraft(path)");
     expect(page.indexOf("requestDiscardDraft(path)")).toBeLessThan(
@@ -410,7 +443,7 @@ describe("FileViewer", () => {
     expect(source).toContain('throw new Error("Browsed folders are read-only")');
     expect(source).toContain("onOpenRepo={openOtherRepo}");
     expect(source).toContain("supportsBrowseFolder={true}");
-    expect(source).toContain('isBrowseFolder ? "clean" : classifyFileChange');
+    expect(source).toMatch(/isBrowseFolder\s*\?\s*"clean"\s*:\s*classifyFileChange/);
     expect(source).toContain("if (browsingNow && prevRepo !== null)");
     // Browsed folders must not persist into repository localStorage editor tabs.
     const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));

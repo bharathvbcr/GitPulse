@@ -46,10 +46,7 @@ export interface DefaultCapabilityOptions {
  * Returns conservative runtime capability defaults when a local plane row has not
  * yet received an explicit host `CapabilitySet`.
  */
-export function defaultCapabilitiesForHarness(
-  harness: string,
-  opts: DefaultCapabilityOptions = {},
-): CapabilitySet {
+export function defaultCapabilitiesForHarness(harness: string, opts: DefaultCapabilityOptions = {}): CapabilitySet {
   const normalized = harness.trim().toLowerCase();
   const ptyInput = Boolean(opts.ptyInputEnabled);
 
@@ -163,8 +160,7 @@ export function describeControlCapabilities(
 
   const queuedCount = ctx.queuedSteeringCount ?? 0;
   const isQueuedNextTurn =
-    queuedCount > 0 ||
-    (Boolean(ctx.fullyIdle) && caps.supports_active_steering && !caps.supports_idle_wake);
+    queuedCount > 0 || (Boolean(ctx.fullyIdle) && caps.supports_active_steering && !caps.supports_idle_wake);
   if (isQueuedNextTurn) {
     badges.push("Queued");
   }
@@ -194,9 +190,7 @@ export function describeControlCapabilities(
       ? "Queued (next turn)"
       : "Active steering";
 
-  const idleWakeLabel = caps.supports_idle_wake
-    ? "Supported"
-    : "Queued (next turn)";
+  const idleWakeLabel = caps.supports_idle_wake ? "Supported" : "Queued (next turn)";
 
   return {
     channel: caps.approval_channel,

@@ -34,28 +34,119 @@ interface Entry {
 
 /** Matches that do not classify a backend error. */
 const NOT_A_CLASSIFIER: readonly Entry[] = [
-  { file: "lib/branches/reflogFilter.ts", line: "return terms.every((term) => haystack.includes(term));", why: "matches the commit filter's text against a reflog entry's message, which is git data being shown, not an error" },
-  { file: "lib/components/CommitRow.svelte", line: "const match = msg.match(/^([a-zA-Z]+)(\\([^\\)]+\\))?(!)?:\\s/);", why: "parses a commit subject's conventional-commit prefix, which is data the user wrote" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "return /effect_update_depth_exceeded/i.test(message) || /svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message);", count: 2, why: "recognises the webview's own console noise, not a backend error" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "if (message.includes(\"read and wrote the same state\")) return message;", why: "recognises the webview's own console noise, not a backend error" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "if (text.startsWith(\"[TAURI] Couldn't find callback id \")) return true;", why: "recognises the Tauri runtime's console noise" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "if (text.includes(\"IPC custom protocol failed, Tauri will now use the postMessage interface instead\")) {", why: "recognises the Tauri runtime's console noise (the IPC custom protocol fallback)" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "if (text.startsWith(\"[hmr] Failed to reload \")) return true;", why: "recognises the dev server's console noise" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\\.?$/.test(text);", why: "recognises the browser's own console noise" },
-  { file: "lib/diagnostics/diagnostics.ts", line: "return entry.severity === \"error\" && entry.source === \"console\" && entry.message.trim() === \"xterm.js: null\";", why: "drops a restored console entry that @xterm/addon-webgl logged on a lost WebGL context in older builds; webview console noise from a third-party renderer, not a backend error" },
-  { file: "lib/diff/unifiedPatch.ts", line: "if (rawLine.startsWith(\"new file mode \")) {", why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error" },
-  { file: "lib/diff/unifiedPatch.ts", line: "if (rawLine.startsWith(\"deleted file mode \")) {", why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error" },
-  { file: "lib/diff/wordDiff.ts", line: "if (line.startsWith(\"Binary files \") || line.startsWith(\"GIT binary patch\")) return \"binary\";", why: "reads the header lines of a diff, which is the content being shown" },
-  { file: "lib/firebase/rolloutState.ts", line: "sublabel: displayText((rollout.commit?.message ?? \"\").split(\"\\n\")[0]),", why: "takes the first line of a commit message to show" },
-  { file: "lib/platform.ts", line: "return /Mac/.test(platform) || /Macintosh|Mac OS X/.test(ua);", why: "reads the browser's user agent, not an error" },
-  { file: "lib/pulse/metrics.ts", line: "const newline = message.indexOf(\"\\n\");", why: "finds the end of a commit subject line" },
-  { file: "lib/repos/gitPreflight.ts", line: "const at = e.lastIndexOf(\"@\");", why: "validates an email address the user typed (`e` is the email)" },
-  { file: "lib/repos/gitPreflight.ts", line: "if (e.length > 320 || /[\\s<>\\u0000-\\u001f\\u007f]/.test(e) || at <= 0 || at === e.length - 1) {", why: "validates an email address the user typed (`e` is the email)" },
-  { file: "lib/repos/paths.ts", line: "if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {", why: "reads the browser's platform and user agent, not an error" },
-  { file: "lib/stores/mutationScan.ts", line: "if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {", why: "tests a syntax-tree node's type name in a source scan" },
-  { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", count: 2, why: "takes the first line of the commit message the user typed, for the activity label" },
-  { file: "lib/stores/sourceScan.ts", line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);", why: "searches source text for the next function, in a source scan" },
-  { file: "lib/terminal/xtermLogger.ts", line: "return trimmed === \"\" || trimmed === \"null\" || trimmed === \"undefined\";", count: 2, why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error" },
+  {
+    file: "lib/branches/reflogFilter.ts",
+    line: "return terms.every((term) => haystack.includes(term));",
+    why: "matches the commit filter's text against a reflog entry's message, which is git data being shown, not an error",
+  },
+  {
+    file: "lib/components/CommitRow.svelte",
+    line: "const match = msg.match(/^([a-zA-Z]+)(\\([^\\)]+\\))?(!)?:\\s/);",
+    why: "parses a commit subject's conventional-commit prefix, which is data the user wrote",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: "return /effect_update_depth_exceeded/i.test(message) || /svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message);",
+    count: 2,
+    why: "recognises the webview's own console noise, not a backend error",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: 'if (message.includes("read and wrote the same state")) return message;',
+    why: "recognises the webview's own console noise, not a backend error",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: 'if (text.startsWith("[TAURI] Couldn\'t find callback id ")) return true;',
+    why: "recognises the Tauri runtime's console noise",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: 'if (text.includes("IPC custom protocol failed, Tauri will now use the postMessage interface instead")) {',
+    why: "recognises the Tauri runtime's console noise (the IPC custom protocol fallback)",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: 'if (text.startsWith("[hmr] Failed to reload ")) return true;',
+    why: "recognises the dev server's console noise",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: "return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\\.?$/.test(text);",
+    why: "recognises the browser's own console noise",
+  },
+  {
+    file: "lib/diagnostics/diagnostics.ts",
+    line: 'return entry.severity === "error" && entry.source === "console" && entry.message.trim() === "xterm.js: null";',
+    why: "drops a restored console entry that @xterm/addon-webgl logged on a lost WebGL context in older builds; webview console noise from a third-party renderer, not a backend error",
+  },
+  {
+    file: "lib/diff/unifiedPatch.ts",
+    line: 'if (rawLine.startsWith("new file mode ")) {',
+    why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error",
+  },
+  {
+    file: "lib/diff/unifiedPatch.ts",
+    line: 'if (rawLine.startsWith("deleted file mode ")) {',
+    why: "reads an extended header line of git's unified diff format, which is the content being parsed, not an error",
+  },
+  {
+    file: "lib/diff/wordDiff.ts",
+    line: 'if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) return "binary";',
+    why: "reads the header lines of a diff, which is the content being shown",
+  },
+  {
+    file: "lib/firebase/rolloutState.ts",
+    line: 'sublabel: displayText((rollout.commit?.message ?? "").split("\\n")[0]),',
+    why: "takes the first line of a commit message to show",
+  },
+  {
+    file: "lib/platform.ts",
+    line: "return /Mac/.test(platform) || /Macintosh|Mac OS X/.test(ua);",
+    why: "reads the browser's user agent, not an error",
+  },
+  {
+    file: "lib/pulse/metrics.ts",
+    line: 'const newline = message.indexOf("\\n");',
+    why: "finds the end of a commit subject line",
+  },
+  {
+    file: "lib/repos/gitPreflight.ts",
+    line: 'const at = e.lastIndexOf("@");',
+    why: "validates an email address the user typed (`e` is the email)",
+  },
+  {
+    file: "lib/repos/gitPreflight.ts",
+    line: "if (e.length > 320 || /[\\s<>\\u0000-\\u001f\\u007f]/.test(e) || at <= 0 || at === e.length - 1) {",
+    why: "validates an email address the user typed (`e` is the email)",
+  },
+  {
+    file: "lib/repos/paths.ts",
+    line: "if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {",
+    why: "reads the browser's platform and user agent, not an error",
+  },
+  {
+    file: "lib/stores/mutationScan.ts",
+    line: "if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {",
+    why: "tests a syntax-tree node's type name in a source scan",
+  },
+  {
+    file: "lib/stores/repoStore.ts",
+    line: 'runMutating("commit", message.split("\\n")[0].slice(0, 80), (path) =>',
+    count: 2,
+    why: "takes the first line of the commit message the user typed, for the activity label",
+  },
+  {
+    file: "lib/stores/sourceScan.ts",
+    line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);",
+    why: "searches source text for the next function, in a source scan",
+  },
+  {
+    file: "lib/terminal/xtermLogger.ts",
+    line: 'return trimmed === "" || trimmed === "null" || trimmed === "undefined";',
+    count: 2,
+    why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error",
+  },
 ];
 
 /**
@@ -64,43 +155,190 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
  * follow-up, named here so it is not forgotten and cannot grow.
  */
 const REMAINING_TEXT_READERS: readonly Entry[] = [
-  { file: "lib/mavi/changes.ts", line: "const header = /^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@/.exec(line);", why: "parses the hunk header of git's unified diff format (a patch the Mavi host read with `git diff`), not an error message; the format is git's documented output, not text that a kind could replace" },
-  { file: "lib/mavi/changes.ts", line: "if (/^Binary files /.test(line)) binary = true;", why: "git's unified diff format marks a binary file with this line; part of the same patch parse as the entry above, not an error message" },
-  { file: "lib/async/deferral.ts", line: "return message.includes(DEFERRED_UNDER_LOAD_MARKER);", why: "text helper for already-flattened strings (toast severity, diagnostics severity, autoInit reports, githubAlerts report fields) that carry no kind; pinned to the Rust marker by deferral.test.ts. The command-error retry in invoke.ts does not use it" },
-  { file: "lib/async/deferral.ts", line: "return message.includes(RUN_TIMEOUT_MARKER) && !message.includes(SLOT_WAIT_SUFFIX);", count: 2, why: "outcomeUnknown reads the `create issue` outcome struct's error text (workbench/taskIssue.ts); that struct has no kind field yet" },
-  { file: "lib/branches/deleteEscalation.ts", line: "if (text.includes(WORKTREE_GUARD) || text.includes(GIT_WORKTREE_REFUSAL)) {", count: 2, why: "reads git's own refusal wording for `branch -d` plus a Rust guard; typing it means the backend classifying git's stderr into branch-delete kinds, which no card has asked for yet" },
-  { file: "lib/branches/deleteEscalation.ts", line: "if (text.includes(DEFAULT_BRANCH_GUARD)) {", why: "a Rust guard's wording on a branch delete refusal; see the entry above" },
-  { file: "lib/branches/deleteEscalation.ts", line: "if (text.includes(UNMERGED_MARKER)) {", why: "git's own wording for an unmerged branch; see the entry above" },
-  { file: "lib/coverage/report.ts", line: "/No such file or directory \\(os error 2\\)/i.test(output) ||", why: "classifies the output of a coverage command the user's tooling ran; third-party text with no typed channel" },
-  { file: "lib/coverage/report.ts", line: "/Failed to spawn \\S+: no such program:/i.test(output)", why: "classifies a coverage command's output for the runner's spawn refusal; the Rust runner has no kind for it (SpawnNotFound was dropped as unconsumed)" },
-  { file: "lib/coverage/report.ts", line: "if (/outside the purpose-specific command allowlist/i.test(output)) {", why: "classifies a coverage command's output for the allowlist refusal; third-party-shaped text with no typed channel" },
-  { file: "lib/coverage/report.ts", line: "/npx canceled due to missing packages/i.test(output) ||", why: "classifies npx's own output" },
+  {
+    file: "lib/mavi/changes.ts",
+    line: "const header = /^@@ -(\\d+)(?:,(\\d+))? \\+(\\d+)(?:,(\\d+))? @@/.exec(line);",
+    why: "parses the hunk header of git's unified diff format (a patch the Mavi host read with `git diff`), not an error message; the format is git's documented output, not text that a kind could replace",
+  },
+  {
+    file: "lib/mavi/changes.ts",
+    line: "if (/^Binary files /.test(line)) binary = true;",
+    why: "git's unified diff format marks a binary file with this line; part of the same patch parse as the entry above, not an error message",
+  },
+  {
+    file: "lib/async/deferral.ts",
+    line: "return message.includes(DEFERRED_UNDER_LOAD_MARKER);",
+    why: "text helper for already-flattened strings (toast severity, diagnostics severity, autoInit reports, githubAlerts report fields) that carry no kind; pinned to the Rust marker by deferral.test.ts. The command-error retry in invoke.ts does not use it",
+  },
+  {
+    file: "lib/async/deferral.ts",
+    line: "return message.includes(RUN_TIMEOUT_MARKER) && !message.includes(SLOT_WAIT_SUFFIX);",
+    count: 2,
+    why: "outcomeUnknown reads the `create issue` outcome struct's error text (workbench/taskIssue.ts); that struct has no kind field yet",
+  },
+  {
+    file: "lib/branches/deleteEscalation.ts",
+    line: "if (text.includes(WORKTREE_GUARD) || text.includes(GIT_WORKTREE_REFUSAL)) {",
+    count: 2,
+    why: "reads git's own refusal wording for `branch -d` plus a Rust guard; typing it means the backend classifying git's stderr into branch-delete kinds, which no card has asked for yet",
+  },
+  {
+    file: "lib/branches/deleteEscalation.ts",
+    line: "if (text.includes(DEFAULT_BRANCH_GUARD)) {",
+    why: "a Rust guard's wording on a branch delete refusal; see the entry above",
+  },
+  {
+    file: "lib/branches/deleteEscalation.ts",
+    line: "if (text.includes(UNMERGED_MARKER)) {",
+    why: "git's own wording for an unmerged branch; see the entry above",
+  },
+  {
+    file: "lib/coverage/report.ts",
+    line: "/No such file or directory \\(os error 2\\)/i.test(output) ||",
+    why: "classifies the output of a coverage command the user's tooling ran; third-party text with no typed channel",
+  },
+  {
+    file: "lib/coverage/report.ts",
+    line: "/Failed to spawn \\S+: no such program:/i.test(output)",
+    why: "classifies a coverage command's output for the runner's spawn refusal; the Rust runner has no kind for it (SpawnNotFound was dropped as unconsumed)",
+  },
+  {
+    file: "lib/coverage/report.ts",
+    line: "if (/outside the purpose-specific command allowlist/i.test(output)) {",
+    why: "classifies a coverage command's output for the allowlist refusal; third-party-shaped text with no typed channel",
+  },
+  {
+    file: "lib/coverage/report.ts",
+    line: "/npx canceled due to missing packages/i.test(output) ||",
+    why: "classifies npx's own output",
+  },
   { file: "lib/coverage/report.ts", line: "/no YES option/i.test(output)", why: "classifies npx's own output" },
-  { file: "lib/coverage/report.ts", line: "/Cannot find dependency '@vitest\\/coverage-v8'/i.test(output) ||", why: "classifies vitest's own output" },
-  { file: "lib/coverage/report.ts", line: "if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {", why: "classifies the command gate's refusal text for a coverage run; no typed channel" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"code scanning is not enabled\") ||", why: "reads `gh api`'s own wording to tell a disabled product from a failure; `unavailable_reason` on the report is the typed channel and this is its fallback" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"code scanning is disabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"advanced security must be enabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"dependabot alerts are disabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"dependabot alerts are not enabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"dependabot is not enabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"dependabot is not currently enabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/health/githubAlerts.ts", line: "text.includes(\"no analysis found\")", why: "`gh api` wording; see the first githubAlerts entry" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|Module not found/i.test(output)) {", why: "classifies the Console output of a command the user ran (node, npm, bundlers) to propose an install; third-party text, not a Waylode backend error, and with no typed channel" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/ModuleNotFoundError|No module named|ImportError/i.test(output)) {", why: "classifies the Console output of a user-run python command to propose an install; third-party text, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/missing go\\.sum entry|no required module provides package/i.test(output)) {", why: "classifies the Console output of a user-run go command to propose `go mod tidy`; third-party text, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/no matching package named|failed to select a version/i.test(output) && context?.stacks?.includes(\"rust\")) {", why: "classifies the Console output of a user-run cargo command to propose an update; third-party text, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/nothing to commit,\\s*working tree clean/i.test(trimmed)) return false;", why: "reads git's own status wording in a Console command's output to decide whether the tree is dirty; git's output, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/command not found|not recognized|ENOENT|No such file or directory/i.test(summary)) {", why: "classifies the shell's own failure summary for a Console command; shell text, not a Waylode error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/CONFLICT \\(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(cleanOutput)) {", why: "reads git's merge conflict wording in a Console command's output to offer the resolver; git's output, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(", why: "reads git's dirty-tree refusal wording in a Console command's output to offer a stash; git's output, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "if (/no tracking information|no upstream branch|has no upstream branch/i.test(cleanOutput)) {", why: "reads git's missing-upstream wording in a Console command's output to offer setting one; git's output, not a backend error" },
-  { file: "lib/terminal/consoleDiagnostics.ts", line: "/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(", why: "classifies the shell's and runtimes' own missing-executable wording in a Console command's output; third-party text, not a backend error" },
-  { file: "lib/terminal/consoleSuggestions.ts", line: "return /shell syntax|without a shell/i.test(errorMessage);", why: "reads the Console runner's refusal of shell syntax in a command the user typed; the runner rejects with plain text and has no kind for it yet" },
-  { file: "lib/terminal/inputQueue.ts", line: "return SESSION_GONE.test(String(error));", why: "recognises the terminal host's \"no such session\" rejection of a write; those commands reject with plain strings and need a kind of their own" },
-  { file: "lib/ui/formatError.ts", line: "return /\\bfile not found:/i.test(reason);", why: "reads the `File not found:` phrase of get_file_blob/get_file_content from a coverage reason string the caller already flattened; needs a kind on that command's error" },
-  { file: "lib/workbench/repositoryRelink.ts", line: "if (NOT_A_REPOSITORY.test(message))", why: "reads the not-a-repository refusal of a workbench command; those commands reject with plain strings and need a kind of their own" },
-  { file: "lib/workbench/taskModel.ts", line: "if (lower.includes(\"not served\") || lower.includes(\"errnotserved\") || lower.includes(\"capability is unavailable\")) {", count: 1, why: "classifies a Manvi worker's failure text for the task UI; the worker is a separate process with its own wording and no typed channel" },
+  {
+    file: "lib/coverage/report.ts",
+    line: "/Cannot find dependency '@vitest\\/coverage-v8'/i.test(output) ||",
+    why: "classifies vitest's own output",
+  },
+  {
+    file: "lib/coverage/report.ts",
+    line: "if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {",
+    why: "classifies the command gate's refusal text for a coverage run; no typed channel",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("code scanning is not enabled") ||',
+    why: "reads `gh api`'s own wording to tell a disabled product from a failure; `unavailable_reason` on the report is the typed channel and this is its fallback",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("code scanning is disabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("advanced security must be enabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("dependabot alerts are disabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("dependabot alerts are not enabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("dependabot is not enabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("dependabot is not currently enabled") ||',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/health/githubAlerts.ts",
+    line: 'text.includes("no analysis found")',
+    why: "`gh api` wording; see the first githubAlerts entry",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/Cannot find (?:module|package)|ERR_MODULE_NOT_FOUND|Module not found/i.test(output)) {",
+    why: "classifies the Console output of a command the user ran (node, npm, bundlers) to propose an install; third-party text, not a Waylode backend error, and with no typed channel",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/ModuleNotFoundError|No module named|ImportError/i.test(output)) {",
+    why: "classifies the Console output of a user-run python command to propose an install; third-party text, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/missing go\\.sum entry|no required module provides package/i.test(output)) {",
+    why: "classifies the Console output of a user-run go command to propose `go mod tidy`; third-party text, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: 'if (/no matching package named|failed to select a version/i.test(output) && context?.stacks?.includes("rust")) {',
+    why: "classifies the Console output of a user-run cargo command to propose an update; third-party text, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/nothing to commit,\\s*working tree clean/i.test(trimmed)) return false;",
+    why: "reads git's own status wording in a Console command's output to decide whether the tree is dirty; git's output, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/command not found|not recognized|ENOENT|No such file or directory/i.test(summary)) {",
+    why: "classifies the shell's own failure summary for a Console command; shell text, not a Waylode error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/CONFLICT \\(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(cleanOutput)) {",
+    why: "reads git's merge conflict wording in a Console command's output to offer the resolver; git's output, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(",
+    why: "reads git's dirty-tree refusal wording in a Console command's output to offer a stash; git's output, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "if (/no tracking information|no upstream branch|has no upstream branch/i.test(cleanOutput)) {",
+    why: "reads git's missing-upstream wording in a Console command's output to offer setting one; git's output, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleDiagnostics.ts",
+    line: "/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(",
+    why: "classifies the shell's and runtimes' own missing-executable wording in a Console command's output; third-party text, not a backend error",
+  },
+  {
+    file: "lib/terminal/consoleSuggestions.ts",
+    line: "return /shell syntax|without a shell/i.test(errorMessage);",
+    why: "reads the Console runner's refusal of shell syntax in a command the user typed; the runner rejects with plain text and has no kind for it yet",
+  },
+  {
+    file: "lib/terminal/inputQueue.ts",
+    line: "return SESSION_GONE.test(String(error));",
+    why: 'recognises the terminal host\'s "no such session" rejection of a write; those commands reject with plain strings and need a kind of their own',
+  },
+  {
+    file: "lib/ui/formatError.ts",
+    line: "return /\\bfile not found:/i.test(reason);",
+    why: "reads the `File not found:` phrase of get_file_blob/get_file_content from a coverage reason string the caller already flattened; needs a kind on that command's error",
+  },
+  {
+    file: "lib/workbench/repositoryRelink.ts",
+    line: "if (NOT_A_REPOSITORY.test(message))",
+    why: "reads the not-a-repository refusal of a workbench command; those commands reject with plain strings and need a kind of their own",
+  },
+  {
+    file: "lib/workbench/taskModel.ts",
+    line: 'if (lower.includes("not served") || lower.includes("errnotserved") || lower.includes("capability is unavailable")) {',
+    count: 1,
+    why: "classifies a Manvi worker's failure text for the task UI; the worker is a separate process with its own wording and no typed channel",
+  },
 ];
 
 function walk(dir: string): string[] {
@@ -108,7 +346,11 @@ function walk(dir: string): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) out.push(...walk(full));
-    else if (/\.(ts|svelte)$/.test(entry.name) && !/\.(test|spec)\./.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+    else if (
+      /\.(ts|svelte)$/.test(entry.name) &&
+      !/\.(test|spec)\./.test(entry.name) &&
+      !entry.name.endsWith(".d.ts")
+    ) {
       out.push(full);
     }
   }
@@ -120,7 +362,8 @@ const key = (file: string, line: string) => JSON.stringify([file, line]);
 /** The matches (`file, line`) that exceed what the list allows for that exact line. */
 function unlistedMatches(found: Map<string, number>, allowed: readonly Entry[]): string[] {
   const listed = new Map(allowed.map((entry) => [key(entry.file, entry.line), entry.count ?? 1]));
-  return [...found].filter(([k, count]) => (listed.get(k) ?? 0) < count)
+  return [...found]
+    .filter(([k, count]) => (listed.get(k) ?? 0) < count)
     .map(([k, count]) => `${k} (${count} found, ${listed.get(k) ?? 0} listed)`);
 }
 
@@ -132,7 +375,10 @@ describe("the list pins exact lines", () => {
   });
 
   it("fails a new search in a file that has a listed one", () => {
-    const found = new Map([[key("lib/a.ts", entry.line), 1], [key("lib/a.ts", "if (text.includes(NEW)) {"), 1]]);
+    const found = new Map([
+      [key("lib/a.ts", entry.line), 1],
+      [key("lib/a.ts", "if (text.includes(NEW)) {"), 1],
+    ]);
     expect(unlistedMatches(found, [entry])).toHaveLength(1);
   });
 
@@ -158,7 +404,10 @@ describe("no error is classified by its text", () => {
 
   it("lists nothing that no longer matches, and nothing twice", () => {
     const keys = allowed.map((entry) => key(entry.file, entry.line));
-    expect(keys.filter((k, i) => keys.indexOf(k) !== i), "duplicate entries").toEqual([]);
+    expect(
+      keys.filter((k, i) => keys.indexOf(k) !== i),
+      "duplicate entries",
+    ).toEqual([]);
     const stale = allowed.filter((entry) => (found.get(key(entry.file, entry.line)) ?? 0) !== (entry.count ?? 1));
     expect(stale.map((entry) => `${entry.file}: ${entry.line}`)).toEqual([]);
   });

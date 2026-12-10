@@ -31,24 +31,15 @@ export function tuneGpu2dContext(ctx: CanvasRenderingContext2D): void {
   }
 }
 
-export function acquireGpu2dContext(
-  canvas: HTMLCanvasElement,
-  opaque = true,
-): CanvasRenderingContext2D | null {
+export function acquireGpu2dContext(canvas: HTMLCanvasElement, opaque = true): CanvasRenderingContext2D | null {
   const preferred = gpu2dAttributes(opaque);
-  const ctx =
-    canvas.getContext("2d", preferred) ??
-    canvas.getContext("2d", { ...preferred, desynchronized: false });
+  const ctx = canvas.getContext("2d", preferred) ?? canvas.getContext("2d", { ...preferred, desynchronized: false });
   if (!ctx) return null;
   tuneGpu2dContext(ctx);
   return ctx;
 }
 
-export function backingStoreSize(
-  cssWidth: number,
-  cssHeight: number,
-  dpr: number,
-): { width: number; height: number } {
+export function backingStoreSize(cssWidth: number, cssHeight: number, dpr: number): { width: number; height: number } {
   const scale = dpr > 0 ? dpr : 1;
   return {
     width: Math.max(1, Math.round(cssWidth * scale)),

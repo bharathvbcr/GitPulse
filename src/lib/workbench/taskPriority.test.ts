@@ -24,7 +24,24 @@ describe("numericPriority", () => {
     expect([0, 1, 2, 3, "0", "1", "2", "3"].map(numericPriority)).toEqual([0, 1, 2, 3, 0, 1, 2, 3]);
   });
   it("refuses everything else", () => {
-    for (const bad of [true, false, 1.5, -1, 4, "4", "", " 1", "01", "high", "p1", Number.NaN, null, undefined, [], [1]]) {
+    for (const bad of [
+      true,
+      false,
+      1.5,
+      -1,
+      4,
+      "4",
+      "",
+      " 1",
+      "01",
+      "high",
+      "p1",
+      Number.NaN,
+      null,
+      undefined,
+      [],
+      [1],
+    ]) {
       expect(numericPriority(bad)).toBeNull();
     }
   });

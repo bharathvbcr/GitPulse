@@ -7,9 +7,7 @@ export const STATUS_BAR_MODES = ["full", "minimal", "hidden"] as const;
 export type StatusBarMode = (typeof STATUS_BAR_MODES)[number];
 
 export function isStatusBarMode(value: unknown): value is StatusBarMode {
-  return (
-    typeof value === "string" && (STATUS_BAR_MODES as readonly string[]).includes(value)
-  );
+  return typeof value === "string" && (STATUS_BAR_MODES as readonly string[]).includes(value);
 }
 
 export interface StatusBarSignals {
@@ -42,10 +40,7 @@ export interface ResolvedStatusBar {
  * "minimal" needs no override — it keeps those alert signals and drops only
  * the ambient readouts.
  */
-export function resolveStatusBarMode(
-  preference: StatusBarMode,
-  signals: StatusBarSignals,
-): ResolvedStatusBar {
+export function resolveStatusBarMode(preference: StatusBarMode, signals: StatusBarSignals): ResolvedStatusBar {
   if (preference !== "hidden") return { mode: preference, forced: false };
   const alarming =
     signals.operationParked ||

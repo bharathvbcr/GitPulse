@@ -12,7 +12,11 @@ import type { LedgerEvent } from "./types";
 
 let nextId = 1;
 
-function row(action: string, detail: Record<string, unknown> | null, overrides: Partial<LedgerEvent> = {}): LedgerEvent {
+function row(
+  action: string,
+  detail: Record<string, unknown> | null,
+  overrides: Partial<LedgerEvent> = {},
+): LedgerEvent {
   const id = nextId++;
   return {
     id,
@@ -45,7 +49,12 @@ function state(event: string, seconds: number) {
   return row("session.state", { event, occurred_at: at(seconds) });
 }
 
-function command(object: string, seconds: number, extra: Partial<LedgerEvent> = {}, detail: Record<string, unknown> = {}) {
+function command(
+  object: string,
+  seconds: number,
+  extra: Partial<LedgerEvent> = {},
+  detail: Record<string, unknown> = {},
+) {
   return row("session.command", { occurred_at: at(seconds), ...detail }, { object, ...extra });
 }
 
@@ -67,7 +76,15 @@ describe("stateFor", () => {
 
 describe("isTestCommand", () => {
   it("recognises the suites this repository runs, and not a lookalike", () => {
-    for (const cmd of ["cargo test --lib", "npm run test", "npx vitest run", "pytest -q", "go test ./...", "cargo nextest run", "npm --prefix x run test:browser"]) {
+    for (const cmd of [
+      "cargo test --lib",
+      "npm run test",
+      "npx vitest run",
+      "pytest -q",
+      "go test ./...",
+      "cargo nextest run",
+      "npm --prefix x run test:browser",
+    ]) {
       expect(isTestCommand(cmd), cmd).toBe(true);
     }
     for (const cmd of ["cargo build", "git log --grep test", "echo testing", "ls tests"]) {
@@ -80,7 +97,12 @@ describe("items", () => {
   it("marks a command by what its result said, and a missing result as unobserved", () => {
     const rows = [
       command("cargo build", 1, { duration_ms: 4200 }, { result: "ok" }),
-      command("cargo test --lib", 10, { outcome: "failed", duration_ms: 90_000 }, { result: "error", subagent_id: "a1b2" }),
+      command(
+        "cargo test --lib",
+        10,
+        { outcome: "failed", duration_ms: 90_000 },
+        { result: "error", subagent_id: "a1b2" },
+      ),
       // A row from before results were paired: no detail.result, column says ok.
       command("ls", 20),
       // The writer forces `ok` into the column for a call whose result was never read.
@@ -103,7 +125,11 @@ describe("items", () => {
   });
 
   it("places an edit at the time the transcript recorded, not the append time", () => {
-    const edit = row("session.edit", { occurred_at: at(5), result: "ok" }, { object: "/repo/a.rs", ts_utc: "2026-09-09T00:00:00.000Z" });
+    const edit = row(
+      "session.edit",
+      { occurred_at: at(5), result: "ok" },
+      { object: "/repo/a.rs", ts_utc: "2026-09-09T00:00:00.000Z" },
+    );
     const [item] = projectRunTimeline([edit], GONE, NOW, 100).items;
     expect(item.kind).toBe("edit");
     expect(item.atMs).toBe(T(5));
@@ -156,7 +182,12 @@ describe("segments", () => {
   it("does not stretch the last span of a run that is gone and did not end in a row", () => {
     const timeline = projectRunTimeline([state("prompt_submitted", 0)], GONE, NOW, 100);
     expect(timeline.segments).toHaveLength(1);
-    expect(timeline.segments[0]).toMatchObject({ state: "unknown", durationMs: null, bound: "unknown", cause: "prompt_submitted" });
+    expect(timeline.segments[0]).toMatchObject({
+      state: "unknown",
+      durationMs: null,
+      bound: "unknown",
+      cause: "prompt_submitted",
+    });
     expect(timeline.spentMs).toEqual({});
   });
 
@@ -228,11 +259,21 @@ describe("segments", () => {
 
 describe("tokens", () => {
   const usage = (input: number, output: number, cacheRead: number, cacheCreation: number, seconds = 1) =>
-    row("session.usage", { occurred_at: at(seconds), usage: { input, output, cache_read: cacheRead, cache_creation: cacheCreation } });
+    row("session.usage", {
+      occurred_at: at(seconds),
+      usage: { input, output, cache_read: cacheRead, cache_creation: cacheCreation },
+    });
 
   it("sums each response once and reports how many", () => {
     const timeline = projectRunTimeline([usage(3, 400, 1000, 70), usage(2, 100, 2000, 0, 9)], GONE, NOW, 100);
-    expect(timeline.tokens).toEqual({ input: 5, output: 500, cacheRead: 3000, cacheCreation: 70, total: 3575, responses: 2 });
+    expect(timeline.tokens).toEqual({
+      input: 5,
+      output: 500,
+      cacheRead: 3000,
+      cacheCreation: 70,
+      total: 3575,
+      responses: 2,
+    });
     expect(timeline.lastActivityMs).toBe(T(9));
   });
 
@@ -260,7 +301,11 @@ describe("bounds", () => {
   });
 
   it("reports the latest time any row carries", () => {
-    const rows = [command("a", 5, {}, { result: "ok" }), state("turn_finished", 50), command("b", 7, {}, { result: "ok" })];
+    const rows = [
+      command("a", 5, {}, { result: "ok" }),
+      state("turn_finished", 50),
+      command("b", 7, {}, { result: "ok" }),
+    ];
     expect(projectRunTimeline(rows, GONE, NOW, 100).lastActivityMs).toBe(T(50));
     expect(projectRunTimeline([], GONE, NOW, 100).lastActivityMs).toBeNull();
   });

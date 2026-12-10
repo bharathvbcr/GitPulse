@@ -18,9 +18,23 @@ import {
 
 function card(over: Partial<TaskCard> = {}): TaskCard {
   return {
-    id: "t1", revision: 1, updated_at: 1, title: "A", kind: "bug", status: "backlog",
-    priority: 2, severity: null, owner: null, due_at: null, labels: [],
-    repository_ids: ["r"], primary_repository_id: "r", home_workspace_id: null, position: 1, archived: false, completed_at: null,
+    id: "t1",
+    revision: 1,
+    updated_at: 1,
+    title: "A",
+    kind: "bug",
+    status: "backlog",
+    priority: 2,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["r"],
+    primary_repository_id: "r",
+    home_workspace_id: null,
+    position: 1,
+    archived: false,
+    completed_at: null,
     ...over,
   };
 }
@@ -36,7 +50,10 @@ describe("context menu input", () => {
 
   it("uses pointer coordinates when finite and positive, otherwise the row rect", () => {
     expect(contextMenuAnchor({ clientX: 40, clientY: 80 }, null)).toEqual({ x: 40, y: 80 });
-    expect(contextMenuAnchor({ clientX: 0, clientY: 0 }, { left: 10, top: 20, width: 100, height: 16 })).toEqual({ x: 42, y: 36 });
+    expect(contextMenuAnchor({ clientX: 0, clientY: 0 }, { left: 10, top: 20, width: 100, height: 16 })).toEqual({
+      x: 42,
+      y: 36,
+    });
     expect(contextMenuAnchor({ clientX: Number.NaN, clientY: Number.POSITIVE_INFINITY }, null)).toEqual({ x: 8, y: 8 });
   });
 });
@@ -123,17 +140,24 @@ describe("taskMenuItems", () => {
       const two = row(taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b" })] }));
       expect(two).toMatchObject({ label: "Create 2 GitHub issues…", action: { kind: "githubIssue" }, disabled: false });
       expect(two?.hint).toBeUndefined();
-      const partial = row(taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b", labels: ["issue-9"] }), card({ id: "c" })] }));
+      const partial = row(
+        taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b", labels: ["issue-9"] }), card({ id: "c" })] }),
+      );
       expect(partial).toMatchObject({ label: "Create 2 GitHub issues…", hint: "1 linked", disabled: false });
       const one = row(taskMenuItems({ cards: [card({ id: "a" }), card({ id: "b", title: "[#3] Imported" })] }));
       expect(one).toMatchObject({ label: "Create GitHub issue…", hint: "1 linked", disabled: false });
     });
 
     it("refuses a selection with nothing left to file, or past the batch cap, instead of trimming it", () => {
-      const linked = row(taskMenuItems({ cards: [card({ id: "a", labels: ["issue-1"] }), card({ id: "b", labels: ["issue-2"] })] }));
+      const linked = row(
+        taskMenuItems({ cards: [card({ id: "a", labels: ["issue-1"] }), card({ id: "b", labels: ["issue-2"] })] }),
+      );
       expect(linked).toMatchObject({ hint: "All linked", disabled: true });
       const many = Array.from({ length: MAX_TASK_ISSUE_BATCH + 1 }, (_, i) => card({ id: `t${i}` }));
-      expect(row(taskMenuItems({ cards: many }))).toMatchObject({ hint: `At most ${MAX_TASK_ISSUE_BATCH}`, disabled: true });
+      expect(row(taskMenuItems({ cards: many }))).toMatchObject({
+        hint: `At most ${MAX_TASK_ISSUE_BATCH}`,
+        disabled: true,
+      });
       const atCap = many.slice(0, MAX_TASK_ISSUE_BATCH);
       expect(row(taskMenuItems({ cards: atCap }))?.disabled).toBe(false);
     });
@@ -172,8 +196,7 @@ describe("taskMenuItems", () => {
     });
 
     it("refuses the write that would store the flag already there", () => {
-      const archived = taskMenuItems({ cards: [card({ archived: true })] })
-        .find((item) => item.id === "archive");
+      const archived = taskMenuItems({ cards: [card({ archived: true })] }).find((item) => item.id === "archive");
       expect(archived?.disabled).toBe(true);
       expect(archived?.hint).toBe("Already archived");
       // Disabled, not hidden — the same rule the Move and Priority rows
@@ -194,15 +217,20 @@ describe("taskMenuItems", () => {
     // The status no longer decides: a Done card that is not archived is
     // offered, and an archived Ready card is not.
     it("reads the archived flag, not the Done status", () => {
-      const done = taskMenuItems({ cards: [card({ status: "done", archived: false })] }).find((item) => item.id === "archive");
+      const done = taskMenuItems({ cards: [card({ status: "done", archived: false })] }).find(
+        (item) => item.id === "archive",
+      );
       expect(done?.disabled).toBe(false);
-      const ready = taskMenuItems({ cards: [card({ status: "ready", archived: true })] }).find((item) => item.id === "archive");
+      const ready = taskMenuItems({ cards: [card({ status: "ready", archived: true })] }).find(
+        (item) => item.id === "archive",
+      );
       expect(ready?.disabled).toBe(true);
     });
 
     it("goes away while a write is in flight, like every other action", () => {
-      const busy = taskMenuItems({ cards: [card({ status: "ready" })], busy: true })
-        .find((item) => item.id === "archive");
+      const busy = taskMenuItems({ cards: [card({ status: "ready" })], busy: true }).find(
+        (item) => item.id === "archive",
+      );
       expect(busy?.disabled).toBe(true);
     });
 
@@ -257,7 +285,10 @@ describe("value submenus", () => {
   it("offers relative due dates and marks a selection that already has none", () => {
     const none = taskMenuItems({ cards: [card()] });
     expect(menuPageItems(none, "due").map((item) => item.id)).toEqual([
-      "due-today", "due-tomorrow", "due-next_week", "due-clear",
+      "due-today",
+      "due-tomorrow",
+      "due-next_week",
+      "due-clear",
     ]);
     expect(none.find((item) => item.id === "due-clear")?.checked).toBe(true);
     const dated = taskMenuItems({ cards: [card({ due_at: 1_800_000_000 })] });
@@ -284,9 +315,18 @@ describe("value submenus", () => {
       vocabulary: { labels: ["ui", "ux", "docs"] },
     });
     const labels = menuPageItems(items, "label");
-    expect(labels.find((item) => item.label === "ui")).toMatchObject({ checked: true, action: { kind: "label", label: "ui", add: false } });
-    expect(labels.find((item) => item.label === "ux")).toMatchObject({ checked: "mixed", action: { kind: "label", label: "ux", add: true } });
-    expect(labels.find((item) => item.label === "docs")).toMatchObject({ checked: false, action: { kind: "label", label: "docs", add: true } });
+    expect(labels.find((item) => item.label === "ui")).toMatchObject({
+      checked: true,
+      action: { kind: "label", label: "ui", add: false },
+    });
+    expect(labels.find((item) => item.label === "ux")).toMatchObject({
+      checked: "mixed",
+      action: { kind: "label", label: "ux", add: true },
+    });
+    expect(labels.find((item) => item.label === "docs")).toMatchObject({
+      checked: false,
+      action: { kind: "label", label: "docs", add: true },
+    });
   });
 
   it("omits the labels page entirely when the board has loaded no labels", () => {
@@ -346,7 +386,13 @@ describe("agent handoff entry", () => {
 });
 
 describe("typeAheadIndex", () => {
-  const items = [{ label: "Backlog" }, { label: "In progress" }, { label: "Ready" }, { label: "Review" }, { label: "Done" }];
+  const items = [
+    { label: "Backlog" },
+    { label: "In progress" },
+    { label: "Ready" },
+    { label: "Review" },
+    { label: "Done" },
+  ];
 
   it("jumps to the next item starting with the typed letter", () => {
     expect(typeAheadIndex(items, "b", -1)).toBe(0);

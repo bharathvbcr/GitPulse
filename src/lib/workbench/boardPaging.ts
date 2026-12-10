@@ -24,15 +24,31 @@ export const MAX_COLUMN_PAGES = 100;
  * revision alone does not decide it: a row carries derived fields (a
  * workspace's `repository_count`) that change without its revision moving.
  */
-export function sameRecords(a: readonly { id: string; revision: number }[], b: readonly { id: string; revision: number }[]): boolean {
-  return a.length === b.length
-    && a.every((row, i) => row.id === b[i].id && row.revision === b[i].revision && JSON.stringify(row) === JSON.stringify(b[i]));
+export function sameRecords(
+  a: readonly { id: string; revision: number }[],
+  b: readonly { id: string; revision: number }[],
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every(
+      (row, i) => row.id === b[i].id && row.revision === b[i].revision && JSON.stringify(row) === JSON.stringify(b[i]),
+    )
+  );
 }
 
 /** `sameRecords` for a page, with its totals and cursor. */
-export function samePage<T extends { id: string; revision: number }>(a: Page<T> | undefined, b: Page<T> | undefined): boolean {
+export function samePage<T extends { id: string; revision: number }>(
+  a: Page<T> | undefined,
+  b: Page<T> | undefined,
+): boolean {
   if (!a || !b) return a === b;
-  return a.total === b.total && a.next_cursor === b.next_cursor && a.has_more === b.has_more && a.shown === b.shown && sameRecords(a.items, b.items);
+  return (
+    a.total === b.total &&
+    a.next_cursor === b.next_cursor &&
+    a.has_more === b.has_more &&
+    a.shown === b.shown &&
+    sameRecords(a.items, b.items)
+  );
 }
 
 /** How many pages of `size` hold `count` loaded rows: at least one, at most `MAX_RELOAD_PAGES`. */
@@ -44,9 +60,19 @@ export function pagesLoaded(count: number, size: number): number {
 type Read<T> = (cursor: string | undefined) => Promise<Page<T>>;
 
 /** The pages on screen read again, as one page: `loaded` rows decide how many. */
-export async function reloadPaged<T extends { id: string }>(read: Read<T>, loaded: number, size: number): Promise<Page<T>> {
+export async function reloadPaged<T extends { id: string }>(
+  read: Read<T>,
+  loaded: number,
+  size: number,
+): Promise<Page<T>> {
   const fresh = await refreshPages(pagesLoaded(loaded, size), read);
-  return { items: fresh.items, total: fresh.total, shown: fresh.items.length, has_more: fresh.next_cursor !== null, next_cursor: fresh.next_cursor };
+  return {
+    items: fresh.items,
+    total: fresh.total,
+    shown: fresh.items.length,
+    has_more: fresh.next_cursor !== null,
+    next_cursor: fresh.next_cursor,
+  };
 }
 
 /**
@@ -60,7 +86,10 @@ export function reloadSize(loaded: number, size: number, largest: number, past =
   return loaded > past ? largest : size;
 }
 
-export interface ReadOn<T> { page: Page<T>; ended: boolean }
+export interface ReadOn<T> {
+  page: Page<T>;
+  ended: boolean;
+}
 
 /**
  * `current` with the pages after it folded in, one request at a time (each
@@ -75,7 +104,8 @@ export async function readOn<T extends { id: string }>(
   { maxRows = Number.POSITIVE_INFINITY, onPage }: { maxRows?: number; onPage?: (page: Page<T>) => boolean } = {},
 ): Promise<ReadOn<T>> {
   const items = new Map(current.items.map((item) => [item.id, item]));
-  let cursor = current.next_cursor, last = current;
+  let cursor = current.next_cursor,
+    last = current;
   const folded = (): Page<T> => {
     const all = [...items.values()];
     return { ...last, items: all, shown: all.length, has_more: cursor !== null, next_cursor: cursor };
@@ -126,7 +156,9 @@ export interface FillColumns<K extends string, T> {
  * or was deleted. The fill stops there instead; the caller starts again from
  * the fresh column.
  */
-export async function fillColumns<K extends string, T extends { id: string }>(options: FillColumns<K, T>): Promise<FillOutcome> {
+export async function fillColumns<K extends string, T extends { id: string }>(
+  options: FillColumns<K, T>,
+): Promise<FillOutcome> {
   const { keys, budget, maxPages = MAX_COLUMN_PAGES } = options;
   const finished = new Set<K>();
   const loaded = () => keys.reduce((sum, key) => sum + (options.current(key)?.items.length ?? 0), 0);
@@ -136,7 +168,10 @@ export async function fillColumns<K extends string, T extends { id: string }>(op
     for (const key of keys) {
       if (finished.has(key)) continue;
       const cursor = options.current(key)?.next_cursor ?? null;
-      if (cursor === null) { finished.add(key); continue; }
+      if (cursor === null) {
+        finished.add(key);
+        continue;
+      }
       if (!options.live() || pages >= maxPages) return "stopped";
       if (loaded() >= budget) return "budget";
       pages++;
@@ -146,8 +181,12 @@ export async function fillColumns<K extends string, T extends { id: string }>(op
       if (!shown || shown.next_cursor !== cursor) return "stopped";
       const items = [...new Map([...shown.items, ...page.items].map((item) => [item.id, item])).values()];
       // A store that hands back the cursor it was given would be read forever.
-      if (page.next_cursor === cursor) { stuck = true; finished.add(key); }
-      if (!options.apply(key, { ...page, items, shown: items.length, has_more: page.next_cursor !== null })) return "stopped";
+      if (page.next_cursor === cursor) {
+        stuck = true;
+        finished.add(key);
+      }
+      if (!options.apply(key, { ...page, items, shown: items.length, has_more: page.next_cursor !== null }))
+        return "stopped";
     }
   }
   return stuck ? "stopped" : "complete";

@@ -264,9 +264,7 @@ export function fleetHeadline(rows: readonly FleetRow[]): FleetHeadline {
       unknown,
       attentionClause,
       sentence:
-        scope.length === 1
-          ? "One repository open, and it is clean."
-          : `${scope.length} repositories open, all clean.`,
+        scope.length === 1 ? "One repository open, and it is clean." : `${scope.length} repositories open, all clean.`,
     };
   }
   const worst = byUrgency(scope)[0];

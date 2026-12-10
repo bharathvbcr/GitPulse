@@ -121,9 +121,12 @@ describe("the frontend mirror matches MenuState::validate", () => {
     const lines = state.slice(state.indexOf("self.tray_summary.id.as_str(),")).split("\n").slice(1);
     const end = lines.findIndex((line) => line.trim() === ")");
     expect(end, "the tray-summary matches! no longer closes on its own line").toBeGreaterThan(0);
-    const listed = [...lines.slice(0, end).join("\n").matchAll(/"([^"]*)"|actions::([A-Z_]+)/g)].map(
-      (match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)),
-    );
+    const listed = [
+      ...lines
+        .slice(0, end)
+        .join("\n")
+        .matchAll(/"([^"]*)"|actions::([A-Z_]+)/g),
+    ].map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
     expect(listed).toHaveLength(TRAY_SUMMARY_IDS.length);
     expect([...TRAY_SUMMARY_IDS].sort()).toEqual(listed.sort());
   });
@@ -154,13 +157,15 @@ describe("the frontend mirror matches MenuState::validate", () => {
 
   it("agrees on which ids carry a checkmark", () => {
     const body = state.slice(state.indexOf("pub fn checkable(id: &str) -> bool"));
-    const prefixes = [...body.slice(0, body.indexOf("matches!")).matchAll(/starts_with\((?:"([^"]*)"|actions::([A-Z_]+))\)/g)]
-      .map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
+    const prefixes = [
+      ...body.slice(0, body.indexOf("matches!")).matchAll(/starts_with\((?:"([^"]*)"|actions::([A-Z_]+))\)/g),
+    ].map((match) => (match[1] !== undefined ? match[1] : constant(match[2] as string)));
     expect(prefixes).toEqual(["tab-", "section:", REPOSITORY_PREFIX]);
     for (const prefix of prefixes) expect(isCheckable(`${prefix}anything`)).toBe(true);
 
-    const listed = [...body.slice(body.indexOf("matches!"), body.indexOf("}\n")).matchAll(/actions::([A-Z_]+)/g)]
-      .map((match) => constant(match[1] as string));
+    const listed = [...body.slice(body.indexOf("matches!"), body.indexOf("}\n")).matchAll(/actions::([A-Z_]+)/g)].map(
+      (match) => constant(match[1] as string),
+    );
     expect(listed).toEqual(["theme-system", "theme-light", "theme-dark", "fleet", "agents", "terminal-dock"]);
     for (const id of listed) expect(isCheckable(id)).toBe(true);
     for (const id of ["fetch", "push", "open", "refresh", "check-updates"]) {
@@ -169,8 +174,9 @@ describe("the frontend mirror matches MenuState::validate", () => {
   });
 
   it("returns the same refusal messages Rust does", () => {
-    const rust = [...state.slice(state.indexOf("pub fn validate")).matchAll(/return Err\("([^"]+)"\.into\(\)\)/g)]
-      .map((match) => match[1] as string);
+    const rust = [...state.slice(state.indexOf("pub fn validate")).matchAll(/return Err\("([^"]+)"\.into\(\)\)/g)].map(
+      (match) => match[1] as string,
+    );
     const typescript = [...mirror.matchAll(/^\s*return "([^"]+)";$/gm)].map((match) => match[1] as string);
     expect(rust.length).toBeGreaterThanOrEqual(6);
     expect(new Set(typescript)).toEqual(new Set(rust));
@@ -199,11 +205,24 @@ describe("the frontend mirror matches MenuState::validate", () => {
       agentsRunning: 0,
       agentsInformational: 0,
       status: {
-        repository: "Waylode", branch: "", changed: null, staged: null, conflicts: null,
-        ahead: null, behind: null, upstream: null, headline: "Your work, at a glance",
-        tone: "neutral", primaryLabel: "Open repository", watchStatus: "unknown",
-        reduceMotion: false, stashes: null, operation: null, activity: null,
-        elsewhere: 0, fetchedAt: null,
+        repository: "Waylode",
+        branch: "",
+        changed: null,
+        staged: null,
+        conflicts: null,
+        ahead: null,
+        behind: null,
+        upstream: null,
+        headline: "Your work, at a glance",
+        tone: "neutral",
+        primaryLabel: "Open repository",
+        watchStatus: "unknown",
+        reduceMotion: false,
+        stashes: null,
+        operation: null,
+        activity: null,
+        elsewhere: 0,
+        fetchedAt: null,
       },
     };
     expect(menuStateProblem(structuredClone(valid))).toBeNull();
@@ -225,28 +244,19 @@ describe("the frontend mirror matches MenuState::validate", () => {
         draft.activePath = "/r/missing";
       }),
     ).toBe("Native menu active repository is missing from the switcher");
-    expect(broken((draft) => draft.repositories.push({ ...draft.repositories[0], active: false })))
-      .toBe("Native menu state contains an invalid repository");
+    expect(broken((draft) => draft.repositories.push({ ...draft.repositories[0], active: false }))).toBe(
+      "Native menu state contains an invalid repository",
+    );
     expect(broken((draft) => (draft.repositories[0].changed = MENU_LIMITS.count + 1))).toBe(
       "Native menu repository counts exceed their limit",
     );
     // A hidden count under a switcher with room left is a dropped list
     // posing as a summary; Rust refuses it, and so does the mirror.
-    expect(broken((draft) => (draft.repositoriesHidden = 3))).toBe(
-      "Native menu state exceeds its entry limit",
-    );
-    expect(broken((draft) => (draft.repositoriesHidden = -1))).toBe(
-      "Native menu state exceeds its entry limit",
-    );
-    expect(broken((draft) => draft.enabled.push("not-an-action"))).toBe(
-      "Native menu state contains an unknown action",
-    );
-    expect(broken((draft) => draft.checked.push("fetch"))).toBe(
-      "Native menu state contains an unknown action",
-    );
-    expect(broken((draft) => (draft.traySummary.id = "fetch"))).toBe(
-      "Native menu state contains an unknown action",
-    );
+    expect(broken((draft) => (draft.repositoriesHidden = 3))).toBe("Native menu state exceeds its entry limit");
+    expect(broken((draft) => (draft.repositoriesHidden = -1))).toBe("Native menu state exceeds its entry limit");
+    expect(broken((draft) => draft.enabled.push("not-an-action"))).toBe("Native menu state contains an unknown action");
+    expect(broken((draft) => draft.checked.push("fetch"))).toBe("Native menu state contains an unknown action");
+    expect(broken((draft) => (draft.traySummary.id = "fetch"))).toBe("Native menu state contains an unknown action");
     expect(broken((draft) => draft.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" }))).toBe(
       "Native menu state contains an invalid label",
     );
@@ -259,9 +269,7 @@ describe("the frontend mirror matches MenuState::validate", () => {
     expect(broken((draft) => (draft.agentsInformational = MENU_LIMITS.agentsWaiting + 1))).toBe(
       "Native menu agent count exceeds its limit",
     );
-    expect(broken((draft) => (draft.agentRequestsHidden = 1))).toBe(
-      "Native menu state exceeds its entry limit",
-    );
+    expect(broken((draft) => (draft.agentRequestsHidden = 1))).toBe("Native menu state exceeds its entry limit");
     const req = {
       id: "term:1",
       source: "terminal" as const,

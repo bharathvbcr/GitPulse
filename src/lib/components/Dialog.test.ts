@@ -30,7 +30,7 @@ describe("Dialog markup", () => {
   });
 
   it("renders nothing while closed", () => {
-    expect(dialog({ open: false })).not.toContain("role=\"dialog\"");
+    expect(dialog({ open: false })).not.toContain('role="dialog"');
   });
 
   it("is a modal dialog named by its title", () => {
@@ -218,7 +218,10 @@ describe("Dialog enter and exit", () => {
       const enter = sheetSlide(node, { edge: "right", media: media(false) });
       const exit = sheetSlide(node, { edge: "right", outro: true, media: media(false) });
       for (const css of [enter.css?.(0.5, 0.5) ?? "", exit.css?.(0.5, 0.5) ?? ""]) {
-        for (const property of css.split(";").map((part) => part.split(":")[0].trim()).filter(Boolean)) {
+        for (const property of css
+          .split(";")
+          .map((part) => part.split(":")[0].trim())
+          .filter(Boolean)) {
           expect(["transform", "opacity"], property).toContain(property);
         }
       }
@@ -267,7 +270,9 @@ describe("Dialog focus", () => {
 
   it("is wired into the focus trap, with initialFocus taking precedence", () => {
     expect(source).toContain("use:trapped");
-    expect(source).toMatch(/return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/);
+    expect(source).toMatch(
+      /return trapFocus\(card, \{\s*initial: \(\) => \{\s*const requested = initialFocus \? initialFocus\(\) : null;\s*if \(requested\) return requested;/,
+    );
     expect(source).toContain("preferredFocus(card)");
   });
 });
@@ -284,7 +289,10 @@ describe("Dialog trap behavior through trapFocus", () => {
     listeners = new Map<string, (e: unknown) => void>();
     children: Fake[] = [];
     isConnected = true;
-    constructor(readonly name: string, attrs: Record<string, string> = {}) {
+    constructor(
+      readonly name: string,
+      attrs: Record<string, string> = {},
+    ) {
       for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
     }
     getAttribute(n: string) {

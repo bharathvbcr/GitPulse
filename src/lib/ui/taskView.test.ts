@@ -10,7 +10,9 @@ import {
   sanitizeCardFields,
   sanitizeHiddenStatuses,
   toggleHiddenStatus,
-  visibleBoardStatuses, canHideStatus} from "./taskView";
+  visibleBoardStatuses,
+  canHideStatus,
+} from "./taskView";
 
 describe("preference guards", () => {
   it("accepts only the layouts and densities the board can render", () => {
@@ -79,7 +81,12 @@ describe("sanitizeHiddenStatuses", () => {
     expect(sanitizeHiddenStatuses(["inbox", "done"])).toEqual(["done"]);
     expect(sanitizeHiddenStatuses(["inbox", "backlog"])).toEqual(["backlog"]);
     expect(sanitizeHiddenStatuses(["backlog", "inbox", "done"])).toEqual(["backlog", "done"]);
-    expect(sanitizeHiddenStatuses(["inbox", "ready", "in_progress", "review", "done"])).toEqual(["ready", "in_progress", "review", "done"]);
+    expect(sanitizeHiddenStatuses(["inbox", "ready", "in_progress", "review", "done"])).toEqual([
+      "ready",
+      "in_progress",
+      "review",
+      "done",
+    ]);
   });
 
   it("refuses a stored value that would leave the board with no columns", () => {
@@ -147,9 +154,7 @@ describe("visibleBoardStatuses", () => {
   it("never draws a hidden column, not even as a drop target mid-drag", () => {
     const counts = { ready: 2, done: 1 };
     expect(visibleBoardStatuses(["done"], counts, false)).toEqual(["ready"]);
-    expect(visibleBoardStatuses(["done"], counts, true)).toEqual(
-      STATUSES.filter((status) => status !== "done"),
-    );
+    expect(visibleBoardStatuses(["done"], counts, true)).toEqual(STATUSES.filter((status) => status !== "done"));
   });
 
   it("shows the remaining columns when hiding leaves only empty ones", () => {
@@ -187,8 +192,9 @@ describe("hiddenColumnReport", () => {
   });
 
   it("lists three or more hidden columns as a readable sentence", () => {
-    expect(hiddenColumnReport(["backlog", "review", "done"], { backlog: 1, review: 1, done: 1 })?.summary)
-      .toBe("3 tasks in Backlog, Review and Done");
+    expect(hiddenColumnReport(["backlog", "review", "done"], { backlog: 1, review: 1, done: 1 })?.summary).toBe(
+      "3 tasks in Backlog, Review and Done",
+    );
   });
 
   it("treats a negative or sub-task count as no work rather than inventing some", () => {

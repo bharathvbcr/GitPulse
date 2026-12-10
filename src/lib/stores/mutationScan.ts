@@ -153,7 +153,10 @@ export function mutationNames(storeSource: string): Set<string> {
     if (!member.name || !(ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) continue;
     let fn: ts.FunctionLikeDeclaration | null = null;
     if (ts.isMethodDeclaration(member)) fn = member;
-    else if (ts.isPropertyAssignment(member) && (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))) {
+    else if (
+      ts.isPropertyAssignment(member) &&
+      (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))
+    ) {
       fn = member.initializer;
     }
     if (!fn) continue;
@@ -192,7 +195,9 @@ function mutationOf(callee: ts.Expression, aliases: Aliases, names: ReadonlySet<
   if (ts.isIdentifier(target)) return aliases.methods.get(target.text) ?? null;
   if (ts.isPropertyAccessExpression(target)) {
     const owner = unwrap(target.expression);
-    return ts.isIdentifier(owner) && aliases.stores.has(owner.text) && names.has(target.name.text) ? target.name.text : null;
+    return ts.isIdentifier(owner) && aliases.stores.has(owner.text) && names.has(target.name.text)
+      ? target.name.text
+      : null;
   }
   if (ts.isElementAccessExpression(target)) {
     const owner = unwrap(target.expression);
@@ -210,14 +215,14 @@ function mutationOf(callee: ts.Expression, aliases: Aliases, names: ReadonlySet<
   return null;
 }
 
-function collectAliases(
-  sf: ts.SourceFile,
-  names: ReadonlySet<string>,
-  aliases: Aliases = newAliases(),
-): Aliases {
+function collectAliases(sf: ts.SourceFile, names: ReadonlySet<string>, aliases: Aliases = newAliases()): Aliases {
   let grew = true;
   const visit = (node: ts.Node) => {
-    if (ts.isImportSpecifier(node) && PROMPTS.has((node.propertyName ?? node.name).text) && !aliases.prompts.has(node.name.text)) {
+    if (
+      ts.isImportSpecifier(node) &&
+      PROMPTS.has((node.propertyName ?? node.name).text) &&
+      !aliases.prompts.has(node.name.text)
+    ) {
       aliases.prompts.add(node.name.text);
       grew = true;
     }
@@ -326,7 +331,11 @@ function isDiscarded(call: ts.CallExpression, handler = false): boolean {
       node = parent;
       continue;
     }
-    if (ts.isCallExpression(parent) && parent.arguments.some((argument) => argument === node) && isPromiseCombinator(parent)) {
+    if (
+      ts.isCallExpression(parent) &&
+      parent.arguments.some((argument) => argument === node) &&
+      isPromiseCombinator(parent)
+    ) {
       node = parent;
       continue;
     }
@@ -362,7 +371,11 @@ function discardedIn(
 ): number[] {
   const lines: number[] = [];
   const visit = (node: ts.Node) => {
-    if (ts.isCallExpression(node) && mutationOf(node.expression, aliases, names) !== null && isDiscarded(node, handler)) {
+    if (
+      ts.isCallExpression(node) &&
+      mutationOf(node.expression, aliases, names) !== null &&
+      isDiscarded(node, handler)
+    ) {
       lines.push(lineOf(sf, node));
     }
     ts.forEachChild(node, visit);
@@ -385,7 +398,12 @@ function followsPrompt(call: ts.CallExpression, aliases: Aliases): boolean {
       if (prompted) return;
       if (ts.isAwaitExpression(child) && child.end <= call.getStart()) {
         const asked = unwrap(child.expression);
-        if (ts.isCallExpression(asked) && ts.isIdentifier(asked.expression) && aliases.prompts.has(asked.expression.text)) prompted = true;
+        if (
+          ts.isCallExpression(asked) &&
+          ts.isIdentifier(asked.expression) &&
+          aliases.prompts.has(asked.expression.text)
+        )
+          prompted = true;
       }
       ts.forEachChild(child, visit);
     };
@@ -456,7 +474,8 @@ export function mutatingCommands(storeSource: string): Set<string> {
     ts.forEachChild(node, collect);
   };
   for (const member of literal.properties) {
-    if (member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) && names.has(member.name.text)) collect(member);
+    if (member.name && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name)) && names.has(member.name.text))
+      collect(member);
   }
   return commands;
 }
@@ -489,9 +508,14 @@ function collectBridge(sfs: readonly ts.SourceFile[]): BridgeScope {
   const scope: BridgeScope = { consts: new Map(), bindings: new Set() };
   let grew = true;
   const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+    if (
+      ts.isImportDeclaration(node) &&
+      ts.isStringLiteral(node.moduleSpecifier) &&
+      node.importClause?.namedBindings &&
+      ts.isNamedImports(node.importClause.namedBindings)
+    ) {
       for (const element of node.importClause.namedBindings.elements) {
-        if (BRIDGE_NAME.test((element.propertyName ?? element.name).text) &&!scope.bindings.has(element.name.text)) {
+        if (BRIDGE_NAME.test((element.propertyName ?? element.name).text) && !scope.bindings.has(element.name.text)) {
           scope.bindings.add(element.name.text);
           grew = true;
         }
@@ -510,7 +534,12 @@ function collectBridge(sfs: readonly ts.SourceFile[]): BridgeScope {
         // `const { invoke: go } = await import("@tauri-apps/api/core")` and `= window.__TAURI__.core`.
         for (const element of node.name.elements) {
           const source = element.propertyName ?? element.name;
-          if (ts.isIdentifier(element.name) && ts.isIdentifier(source) && BRIDGE_NAME.test(source.text) && !scope.bindings.has(element.name.text)) {
+          if (
+            ts.isIdentifier(element.name) &&
+            ts.isIdentifier(source) &&
+            BRIDGE_NAME.test(source.text) &&
+            !scope.bindings.has(element.name.text)
+          ) {
             scope.bindings.add(element.name.text);
             grew = true;
           }
@@ -548,7 +577,11 @@ function commandOf(node: ts.Node | undefined, scope: BridgeScope): { text?: stri
   return {};
 }
 
-function directInvokesIn(sf: ts.SourceFile, commands: ReadonlySet<string>, scope: BridgeScope = collectBridge([sf])): number[] {
+function directInvokesIn(
+  sf: ts.SourceFile,
+  commands: ReadonlySet<string>,
+  scope: BridgeScope = collectBridge([sf]),
+): number[] {
   const lines: number[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node)) {
@@ -556,7 +589,8 @@ function directInvokesIn(sf: ts.SourceFile, commands: ReadonlySet<string>, scope
       const flagged = node.arguments.some((argument, index) => {
         const { text, prefix } = commandOf(argument, scope);
         if (text !== undefined) return commands.has(text);
-        if (prefix !== undefined && prefix.startsWith("cmd_")) return [...commands].some((command) => command.startsWith(prefix));
+        if (prefix !== undefined && prefix.startsWith("cmd_"))
+          return [...commands].some((command) => command.startsWith(prefix));
         // The bridge called with a command that cannot be read: it may be any.
         return bridge && index === 0 && !ts.isStringLiteralLike(unwrap(argument));
       });
@@ -592,7 +626,9 @@ export function directMutatingInvokes(code: string, commands: ReadonlySet<string
 export function directMutatingInvokesSvelte(source: string, commands: ReadonlySet<string>): number[] {
   if (!/cmd_|invoke/i.test(source)) return [];
   const { scripts, expressions } = svelteRanges(source);
-  const scriptFiles = scripts.map((range) => parseSource("component.ts", padding(source.slice(0, range.start)) + source.slice(range.start, range.end)));
+  const scriptFiles = scripts.map((range) =>
+    parseSource("component.ts", padding(source.slice(0, range.start)) + source.slice(range.start, range.end)),
+  );
   // The markup sees what the scripts bound and held.
   const scope = collectBridge(scriptFiles);
   const mentions = ["cmd_", "invoke", ...scope.bindings, ...scope.consts.keys()];
@@ -616,8 +652,10 @@ interface HandlerRange extends Range {
 }
 
 const isRange = (value: unknown): value is Range =>
-  typeof value === "object" && value !== null &&
-  typeof (value as Range).start === "number" && typeof (value as Range).end === "number";
+  typeof value === "object" &&
+  value !== null &&
+  typeof (value as Range).start === "number" &&
+  typeof (value as Range).end === "number";
 
 /** The source ranges of a component's scripts and of every expression in its markup. */
 function svelteRanges(source: string): { scripts: Range[]; expressions: HandlerRange[] } {
@@ -625,13 +663,15 @@ function svelteRanges(source: string): { scripts: Range[]; expressions: HandlerR
   const scripts: Range[] = [];
   for (const key of ["instance", "module"]) {
     const script = root[key] as { content?: Range } | null | undefined;
-    if (script?.content && isRange(script.content)) scripts.push({ start: script.content.start, end: script.content.end });
+    if (script?.content && isRange(script.content))
+      scripts.push({ start: script.content.start, end: script.content.end });
   }
   const expressions = new Map<number, HandlerRange>();
   const seen = new Set<unknown>();
   // Template nodes are walked; the estree expressions hanging off them are
   // taken whole and never entered, so `void f()` is read as a unit.
-  const templateType = /^(Fragment|Text|Comment|ExpressionTag|HtmlTag|ConstTag|DebugTag|RenderTag|AttachTag|Attribute|SpreadAttribute|\w+Directive|\w+Block|\w+Element|Component|Svelte\w+)$/;
+  const templateType =
+    /^(Fragment|Text|Comment|ExpressionTag|HtmlTag|ConstTag|DebugTag|RenderTag|AttachTag|Attribute|SpreadAttribute|\w+Directive|\w+Block|\w+Element|Component|Svelte\w+)$/;
   const walk = (value: unknown) => {
     if (typeof value !== "object" || value === null || seen.has(value)) return;
     seen.add(value);
@@ -649,7 +689,11 @@ function svelteRanges(source: string): { scripts: Range[]; expressions: HandlerR
     for (const key of ["expression", "test"]) {
       const inner = record[key];
       if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {
-        expressions.set(inner.start, { start: inner.start, end: inner.end, handler: expressions.get(inner.start)?.handler === true || record.type === "OnDirective" });
+        expressions.set(inner.start, {
+          start: inner.start,
+          end: inner.end,
+          handler: expressions.get(inner.start)?.handler === true || record.type === "OnDirective",
+        });
       }
     }
     if (handler && record.type === "Attribute") {
@@ -694,11 +738,17 @@ export function scanSvelte(source: string, names: ReadonlySet<string>): { discar
     discarded.push(...discardedIn(sf, names, aliases, handler));
     untargeted.push(...untargetedIn(sf, names, aliases));
   }
-  return { discarded: [...new Set(discarded)].sort((a, b) => a - b), untargeted: [...new Set(untargeted)].sort((a, b) => a - b) };
+  return {
+    discarded: [...new Set(discarded)].sort((a, b) => a - b),
+    untargeted: [...new Set(untargeted)].sort((a, b) => a - b),
+  };
 }
 
 /** The same scan for a plain TypeScript module. */
-export function scanTypeScript(source: string, names: ReadonlySet<string>): { discarded: number[]; untargeted: number[] } {
+export function scanTypeScript(
+  source: string,
+  names: ReadonlySet<string>,
+): { discarded: number[]; untargeted: number[] } {
   const sf = parseSource("module.ts", source);
   const aliases = collectAliases(sf, names);
   return { discarded: discardedIn(sf, names, aliases), untargeted: untargetedIn(sf, names, aliases) };

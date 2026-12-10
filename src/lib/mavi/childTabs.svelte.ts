@@ -128,7 +128,8 @@ class ChildTabs {
     const out = applyChild(this.byThread[key] ?? [], payload, this.#now());
     if (out.cards.length) this.byThread[key] = out.cards;
     else delete this.byThread[key];
-    if (out.card) for (const listener of this.#listeners) listener({ threadKey: key, card: out.card, announce: out.announce });
+    if (out.card)
+      for (const listener of this.#listeners) listener({ threadKey: key, card: out.card, announce: out.announce });
   }
 
   dismiss(key: string, sessionId: string): void {

@@ -1,10 +1,6 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
-import type {
-  SessionSnapshot,
-  SteeringConfirmResp,
-  SteeringPreviewResp,
-} from "../protocol/types";
+import type { SessionSnapshot, SteeringConfirmResp, SteeringPreviewResp } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
 
@@ -50,11 +46,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
     setBusy(true);
     setError(null);
     try {
-      const { sheet, receipt: confirmReceipt } = await launchNativeSteeringConfirmSheet(
-        session,
-        preview,
-        draft.trim(),
-      );
+      const { sheet, receipt: confirmReceipt } = await launchNativeSteeringConfirmSheet(session, preview, draft.trim());
       if (sheet.status !== "signed") {
         if (sheet.status !== "cancelled") {
           setError(sheet.error_message ?? `Native signing failed (${sheet.status}).`);
@@ -96,9 +88,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           onPress={handlePreview}
           disabled={!draft.trim() || busy}
         >
-          <Text style={styles.btnText}>
-            {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
-          </Text>
+          <Text style={styles.btnText}>{busy ? "Checking route..." : "Step 1: Preview Delivery Route"}</Text>
         </Pressable>
       ) : (
         <View style={styles.previewCard}>
@@ -107,9 +97,8 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           </Text>
           {preview.delivery_mode === "queued_next_turn" && (
             <Text style={styles.warning}>
-              Queued (next turn) — no native idle wake. TTL:{" "}
-              {Math.round((preview.queued_ttl_sec ?? 7200) / 60)} min. You will be alerted if
-              it expires.
+              Queued (next turn) — no native idle wake. TTL: {Math.round((preview.queued_ttl_sec ?? 7200) / 60)} min.
+              You will be alerted if it expires.
             </Text>
           )}
           {preview.warning && <Text style={styles.warning}>{preview.warning}</Text>}
@@ -120,9 +109,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
             <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
-              <Text style={styles.btnText}>
-                {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
-              </Text>
+              <Text style={styles.btnText}>{busy ? "Signing..." : "Step 2: Biometric Sign & Send"}</Text>
             </Pressable>
           </View>
         </View>

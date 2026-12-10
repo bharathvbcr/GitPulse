@@ -107,7 +107,8 @@ describe("the gui feature owns every GUI-only crate", () => {
       for (const file of readdirSync(base).filter((name) => name.endsWith(".rs"))) {
         if (!guiOnly.test(readFileSync(path.join(base, file), "utf8"))) continue;
         const name = file.replace(/\.rs$/, "");
-        const block = new RegExp(`\\[\\[${kind}\\]\\]\\s*name = "${name}"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1] ?? "";
+        const block =
+          new RegExp(`\\[\\[${kind}\\]\\]\\s*name = "${name}"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1] ?? "";
         if (!/required-features\s*=\s*\["gui"\]/.test(block)) missing.push(`${dir}/${file}`);
       }
     }
@@ -116,7 +117,9 @@ describe("the gui feature owns every GUI-only crate", () => {
 
   it("leaves the four headless binaries free of required-features", () => {
     for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
-      const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
+      const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(
+        cargo,
+      )?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");
     }
@@ -131,9 +134,11 @@ describe("the gui feature owns every GUI-only crate", () => {
 describe("headless stand-ins keep the names their callers use", () => {
   const src = path.join(REPO_ROOT, "src-tauri", "src");
   const itemNames = (text: string): string[] =>
-    [...text.matchAll(/^\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm)].map(
-      (match) => match[1],
-    );
+    [
+      ...text.matchAll(
+        /^\s*(?:pub(?:\([a-z]+\))?\s+)?(?:async\s+)?(?:fn|struct|enum|const|static|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm,
+      ),
+    ].map((match) => match[1]);
   const pairs: [string, string][] = [
     ["workbench/notifications_headless.rs", "workbench/notifications.rs"],
     ["workbench/external_changes_headless.rs", "workbench/external_changes.rs"],
@@ -224,7 +229,9 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
       }
     }
     commands.push(...ci.split("\n").filter((line) => /cargo test/.test(line)));
-    const runs = commands.some((line) => line.includes("--no-default-features") && /--test\s+trust_cli_process/.test(line));
+    const runs = commands.some(
+      (line) => line.includes("--no-default-features") && /--test\s+trust_cli_process/.test(line),
+    );
     expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
   });
 
@@ -232,6 +239,8 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
-    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+    expect(ci).toMatch(
+      /name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/,
+    );
   });
 });

@@ -15,19 +15,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
-  BYPASS_MODE,
-  PERMISSION_LABELS,
-  PERMISSION_LAUNCHERS,
-  PERMISSION_MODES,
-} from "./agentDefaults";
+import { BYPASS_MODE, PERMISSION_LABELS, PERMISSION_LAUNCHERS, PERMISSION_MODES } from "./agentDefaults";
 import { LAUNCHERS } from "./tabs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const rust = readFileSync(
-  join(repoRoot, "src-tauri", "src", "workbench", "terminal_command.rs"),
-  "utf8",
-);
+const rust = readFileSync(join(repoRoot, "src-tauri", "src", "workbench", "terminal_command.rs"), "utf8");
 
 /** Every `("provider", "mode")` arm of the policy table. */
 const arms = (() => {

@@ -65,7 +65,8 @@ const repo = resolve(flag("--repo", process.cwd()));
 const rounds = Number.parseInt(flag("--rounds", "15"), 10);
 const dcgrep = flag("--dcgrep", process.env.GITPULSE_DCGREP_BIN || join(homedir(), ".local", "bin", "dcgrep"));
 const jsonOut = flag("--json", "");
-if (!Number.isInteger(rounds) || rounds < 1) throw new Error(`--rounds must be a positive integer, got ${flag("--rounds", "")}`);
+if (!Number.isInteger(rounds) || rounds < 1)
+  throw new Error(`--rounds must be a positive integer, got ${flag("--rounds", "")}`);
 
 const LIMIT = 500; // content_search::DEFAULT_MAX_MATCHES
 const MAX_BUFFER = 256 * 1024 * 1024;
@@ -117,8 +118,19 @@ function dcSearch(c, max) {
 
 /** @param {Case} c @returns {string[]} */
 function grepArgv(c) {
-  return ["-c", "core.quotepath=off", "grep", "-n", "--column", "-z", "-I", "--no-color", "--full-name",
-    c.fixed ? "-F" : "-E", ...(c.icase ? ["-i"] : [])];
+  return [
+    "-c",
+    "core.quotepath=off",
+    "grep",
+    "-n",
+    "--column",
+    "-z",
+    "-I",
+    "--no-color",
+    "--full-name",
+    c.fixed ? "-F" : "-E",
+    ...(c.icase ? ["-i"] : []),
+  ];
 }
 
 /**
@@ -134,8 +146,10 @@ function gitSearch(c, limit) {
     return Number.parseInt(out.stdout.toString().trim(), 10) || 0;
   };
   let lines = head([...grepArgv(c), "--untracked", "-e", c.pattern, "--", ...EXCLUDED]);
-  const ignored = run("git", ["ls-files", "-c", "-i", "--exclude-standard", "-z"]).stdout
-    .toString("utf8").split("\0").filter(Boolean);
+  const ignored = run("git", ["ls-files", "-c", "-i", "--exclude-standard", "-z"])
+    .stdout.toString("utf8")
+    .split("\0")
+    .filter(Boolean);
   if (ignored.length > 0) lines += head([...grepArgv(c), "-e", c.pattern, "--", ...ignored]);
   return lines;
 }
@@ -143,9 +157,20 @@ function gitSearch(c, limit) {
 /** Unlimited git match count, for parity. @param {Case} c */
 function gitCount(c) {
   const dropped = new Set(["-n", "--column", "-z", "--full-name"]);
-  const out = run("git", [...grepArgv(c).filter((a) => !dropped.has(a)), "--untracked", "-c", "-e", c.pattern, "--", ...EXCLUDED]);
+  const out = run("git", [
+    ...grepArgv(c).filter((a) => !dropped.has(a)),
+    "--untracked",
+    "-c",
+    "-e",
+    c.pattern,
+    "--",
+    ...EXCLUDED,
+  ]);
   if (out.status === null || out.status > 1) throw new Error(`git grep exited ${out.status}: ${out.stderr}`);
-  return out.stdout.toString("utf8").split("\n").filter(Boolean)
+  return out.stdout
+    .toString("utf8")
+    .split("\n")
+    .filter(Boolean)
     .reduce((sum, line) => sum + Number.parseInt(line.slice(line.lastIndexOf(":") + 1), 10), 0);
 }
 
@@ -171,8 +196,10 @@ function dcFiles() {
 
 /** @returns {string[]} */
 function gitFiles() {
-  return run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout
-    .toString("utf8").split("\0").filter(Boolean);
+  return run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    .stdout.toString("utf8")
+    .split("\0")
+    .filter(Boolean);
 }
 
 /** @param {() => unknown} fn */
@@ -185,7 +212,12 @@ function time(fn) {
 /** @param {number[]} samples @returns {Summary} */
 function summary(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
-  return { n: sorted.length, min: sorted[0], p50: sorted[Math.floor((sorted.length - 1) / 2)], max: sorted[sorted.length - 1] };
+  return {
+    n: sorted.length,
+    min: sorted[0],
+    p50: sorted[Math.floor((sorted.length - 1) / 2)],
+    max: sorted[sorted.length - 1],
+  };
 }
 
 /**
@@ -193,13 +225,19 @@ function summary(samples) {
  * @param {() => unknown} a dcgrep @param {() => unknown} b git @returns {Arms}
  */
 function measure(a, b) {
-  a(); b();
+  a();
+  b();
   /** @type {number[]} */ const dc = [];
   /** @type {number[]} */ const git = [];
   /** @type {number[]} */ const nul = [];
   for (let i = 0; i < rounds; i++) {
-    if (i % 2 === 0) { dc.push(time(a)); git.push(time(b)); }
-    else { git.push(time(b)); dc.push(time(a)); }
+    if (i % 2 === 0) {
+      dc.push(time(a));
+      git.push(time(b));
+    } else {
+      git.push(time(b));
+      dc.push(time(a));
+    }
   }
   for (let i = 0; i < rounds; i++) nul.push(time(a));
   return { dcgrep: summary(dc), git: summary(git), null: summary(nul) };
@@ -224,9 +262,19 @@ for (const c of CASES) {
   // Both at or past dcgrep's ceiling is parity too: the limit, not the engine, decides the count.
   const equal = dc === git || (dc >= 5000 && git >= 5000);
   const parity = { dcgrep_matches: dc, git_matches: git, equal };
-  report.cases.push(equal
-    ? { ...c, parity, timed: true, ms: measure(() => dcSearch(c, LIMIT), () => gitSearch(c, LIMIT)) }
-    : { ...c, parity, timed: false });
+  report.cases.push(
+    equal
+      ? {
+          ...c,
+          parity,
+          timed: true,
+          ms: measure(
+            () => dcSearch(c, LIMIT),
+            () => gitSearch(c, LIMIT),
+          ),
+        }
+      : { ...c, parity, timed: false },
+  );
 }
 
 {
@@ -246,15 +294,20 @@ report.load_end = loadavg()[0];
 /** @param {Summary} s */
 const fmt = (s) => `${s.min.toFixed(1)} / ${s.p50.toFixed(1)}`;
 /** @param {string} head @param {Arms | undefined} ms */
-const line = (head, ms) => ms
-  ? `${head}  dcgrep ${fmt(ms.dcgrep)}  git ${fmt(ms.git)}  null ${fmt(ms.null)}  ×${(ms.git.min / ms.dcgrep.min).toFixed(1)}`
-  : `${head}  MISMATCH, not timed`;
+const line = (head, ms) =>
+  ms
+    ? `${head}  dcgrep ${fmt(ms.dcgrep)}  git ${fmt(ms.git)}  null ${fmt(ms.null)}  ×${(ms.git.min / ms.dcgrep.min).toFixed(1)}`
+    : `${head}  MISMATCH, not timed`;
 console.log(`dcgrep ${report.dcgrep.version} · ${report.git} · ${repo}`);
-console.log(`rounds ${rounds} · load ${report.load_start.toFixed(1)} → ${report.load_end.toFixed(1)} · ms as min / p50`);
+console.log(
+  `rounds ${rounds} · load ${report.load_start.toFixed(1)} → ${report.load_end.toFixed(1)} · ms as min / p50`,
+);
 for (const c of report.cases) {
   console.log(line(`${c.name.padEnd(26)} parity ${c.parity.dcgrep_matches}/${c.parity.git_matches}`, c.ms));
 }
 const listing = report.listing;
-console.log(line(`${"listing".padEnd(26)} parity ${listing.parity.dcgrep_plus_index}/${listing.parity.git}`, listing.ms));
+console.log(
+  line(`${"listing".padEnd(26)} parity ${listing.parity.dcgrep_plus_index}/${listing.parity.git}`, listing.ms),
+);
 if (jsonOut) writeFileSync(jsonOut, `${JSON.stringify(report, null, 2)}\n`);
 process.exit(report.cases.some((c) => !c.timed) || !listing.timed ? 1 : 0);

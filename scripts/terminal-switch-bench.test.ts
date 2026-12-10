@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import { summarize } from "./terminal-switch-bench.mjs";
 
 const trial = (index: number, arm: "held" | "fresh", firstDrawMs: number) => ({
-  kind: "trial", arm, index, syncMs: arm === "fresh" ? 5 : 0, firstDrawMs, frameMs: 50, hiddenState: arm === "held" ? "webgl" : "dom", sameCanvas: arm === "held",
+  kind: "trial",
+  arm,
+  index,
+  syncMs: arm === "fresh" ? 5 : 0,
+  firstDrawMs,
+  frameMs: 50,
+  hiddenState: arm === "held" ? "webgl" : "dom",
+  sameCanvas: arm === "held",
 });
 
 describe("terminal switch bench summary", () => {
@@ -23,7 +30,22 @@ describe("terminal switch bench summary", () => {
   });
 
   it("prints the footprint of one held context", () => {
-    const [line] = summarize([{ kind: "memory", dpr: 2, cols: 120, rows: 40, drawingBufferBytes: 11 * 1048576, atlasPages: 1, atlasPageSizes: "512x512", atlasBytes: 1048576, maxTextureSize: 16384, maxAtlasPages: 16 }]);
-    expect(line).toBe("footprint    dpr=2 120x40 drawingBuffer=11.0 MiB atlas=1 page(s) 512x512 = 1.0 MiB maxTexture=16384 maxPages=16");
+    const [line] = summarize([
+      {
+        kind: "memory",
+        dpr: 2,
+        cols: 120,
+        rows: 40,
+        drawingBufferBytes: 11 * 1048576,
+        atlasPages: 1,
+        atlasPageSizes: "512x512",
+        atlasBytes: 1048576,
+        maxTextureSize: 16384,
+        maxAtlasPages: 16,
+      },
+    ]);
+    expect(line).toBe(
+      "footprint    dpr=2 120x40 drawingBuffer=11.0 MiB atlas=1 page(s) 512x512 = 1.0 MiB maxTexture=16384 maxPages=16",
+    );
   });
 });

@@ -6,14 +6,7 @@
 import { copyText } from "../desktop/clipboard";
 import { openExternal } from "../desktop/openExternal";
 import { invoke } from "../ipc/invoke";
-import type {
-  CrashBundle,
-  CrashDeps,
-  CrashReportView,
-  PostOutcome,
-  Preflight,
-  SafeModeStatus,
-} from "./crashReport";
+import type { CrashBundle, CrashDeps, CrashReportView, PostOutcome, Preflight, SafeModeStatus } from "./crashReport";
 
 export const CRASH_PENDING_COMMAND = "cmd_crash_report_pending";
 export const CRASH_RESOLVE_COMMAND = "cmd_crash_report_resolve";

@@ -16,5 +16,7 @@ export function pollHostLoad(
 ): () => void {
   const read = () => void refresh().catch(() => undefined);
   read();
-  return host === undefined ? createAdaptiveTimer(read, HOST_LOAD_POLL_MS) : createAdaptiveTimer(read, HOST_LOAD_POLL_MS, host);
+  return host === undefined
+    ? createAdaptiveTimer(read, HOST_LOAD_POLL_MS)
+    : createAdaptiveTimer(read, HOST_LOAD_POLL_MS, host);
 }

@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  MAX_THEME_FILE_BYTES,
-  exportCurrentTheme,
-  importThemeText,
-  themeFileName,
-  themeToPatch,
-} from "./themeFile";
+import { MAX_THEME_FILE_BYTES, exportCurrentTheme, importThemeText, themeFileName, themeToPatch } from "./themeFile";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { validateTheme } from "./themeSchema";
 
@@ -16,7 +10,14 @@ function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
 describe("export then import", () => {
   it("round-trips the window as it is", () => {
     const exported = exportCurrentTheme(
-      prefs({ radiusScale: 1.25, fontUi: "Inter", fontMono: "JetBrains Mono", fieldHue: 40, fieldLevel: "subtle", customAccent: "#3b5bdb" }),
+      prefs({
+        radiusScale: 1.25,
+        fontUi: "Inter",
+        fontMono: "JetBrains Mono",
+        fieldHue: 40,
+        fieldLevel: "subtle",
+        customAccent: "#3b5bdb",
+      }),
       "dark",
       "Round and blue",
     );

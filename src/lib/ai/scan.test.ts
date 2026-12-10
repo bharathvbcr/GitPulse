@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  contextWindowLabel,
-  sweepSummary,
-  toolSupportLabel,
-  type ScanModel,
-  type ScanResult,
-} from "./scan";
+import { contextWindowLabel, sweepSummary, toolSupportLabel, type ScanModel, type ScanResult } from "./scan";
 
 function model(overrides: Partial<ScanModel> = {}): ScanModel {
   return {
@@ -29,12 +23,8 @@ describe("toolSupportLabel", () => {
     // feature that will fail and look like the user's configuration.
     expect(toolSupportLabel(model({ supports_tools: true }))).toBe("tools");
     expect(toolSupportLabel(model({ supports_tools: false }))).toBe("no tools");
-    expect(toolSupportLabel(model({ capabilities_known: false, supports_tools: false }))).toBe(
-      "tool support unknown",
-    );
-    expect(toolSupportLabel(model({ capabilities_known: false, supports_tools: true }))).toBe(
-      "tool support unknown",
-    );
+    expect(toolSupportLabel(model({ capabilities_known: false, supports_tools: false }))).toBe("tool support unknown");
+    expect(toolSupportLabel(model({ capabilities_known: false, supports_tools: true }))).toBe("tool support unknown");
   });
 });
 
@@ -67,9 +57,7 @@ describe("sweepSummary", () => {
 
   it("counts servers and models", () => {
     const result: ScanResult = {
-      servers: [
-        { base_url: "u", runtime: "ollama", version: "", models: [model(), model({ id: "n" })] },
-      ],
+      servers: [{ base_url: "u", runtime: "ollama", version: "", models: [model(), model({ id: "n" })] }],
       scanned: 5,
       capabilities: true,
     };

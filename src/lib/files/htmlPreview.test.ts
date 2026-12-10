@@ -174,15 +174,9 @@ describe("resolveHtmlPreviewLayout", () => {
 
 describe("resolveRelativeRepoAsset", () => {
   it("resolves repo-contained relative and root-relative paths", () => {
-    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "./style.css?v=2#top")).toBe(
-      "docs/sub/style.css",
-    );
-    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "../img/logo.png")).toBe(
-      "docs/img/logo.png",
-    );
-    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "/assets/main.css")).toBe(
-      "assets/main.css",
-    );
+    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "./style.css?v=2#top")).toBe("docs/sub/style.css");
+    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "../img/logo.png")).toBe("docs/img/logo.png");
+    expect(resolveRelativeRepoAsset("/repo", "docs/sub/page.html", "/assets/main.css")).toBe("assets/main.css");
   });
 
   it("rejects traversal escapes, external schemes, and malformed paths", () => {
@@ -261,10 +255,7 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     expect(prepared.inlinedStylesheetCount).toBe(1);
     expect(prepared.inlinedImageCount).toBe(1);
     expect(prepared.srcdoc).toContain(HTML_PREVIEW_SANDBOX_CSP);
-    const withoutInlinedStyle = prepared.srcdoc.replace(
-      /<style data-gitpulse-inlined="[^"]*">[\s\S]*?<\/style>/g,
-      "",
-    );
+    const withoutInlinedStyle = prepared.srcdoc.replace(/<style data-gitpulse-inlined="[^"]*">[\s\S]*?<\/style>/g, "");
     expect(withoutInlinedStyle).not.toMatch(/<script\b/i);
     expect(prepared.srcdoc).not.toMatch(/http-equiv="refresh"/i);
     expect(prepared.srcdoc).not.toMatch(/<base\b/i);
@@ -364,9 +355,7 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     expect(prepared.srcdoc).toContain(
       '<a href="https://example.com/docs" target="_blank" rel="noopener noreferrer">External</a>',
     );
-    expect(prepared.srcdoc).toContain(
-      '<a href="./other.html" target="_blank" rel="noopener noreferrer">Relative</a>',
-    );
+    expect(prepared.srcdoc).toContain('<a href="./other.html" target="_blank" rel="noopener noreferrer">Relative</a>');
     expect(prepared.srcdoc).toContain(
       '<a href="./bool.html" target="_blank" rel="noopener noreferrer">Boolean target</a>',
     );
@@ -426,9 +415,7 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     expect(prepared.srcdoc).toContain(
       '<a xlink:href="https://example.com/svg" target="_blank" rel="noopener noreferrer">',
     );
-    expect(prepared.srcdoc).toContain(
-      '<a href="" target="_blank" rel="noopener noreferrer">EmptyHref</a>',
-    );
+    expect(prepared.srcdoc).toContain('<a href="" target="_blank" rel="noopener noreferrer">EmptyHref</a>');
   });
 
   it("inlines local CSS url(...) images inside inline <style> blocks and external stylesheets", async () => {
@@ -465,9 +452,7 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
         invalid_utf8_bytes: 0,
       },
     };
-    expect(scanLocalCssUrlSpans(blobs["docs/css/site.css"].text!).map((s) => s.rawRef)).toEqual([
-      "../img/tile.png",
-    ]);
+    expect(scanLocalCssUrlSpans(blobs["docs/css/site.css"].text!).map((s) => s.rawRef)).toEqual(["../img/tile.png"]);
 
     const assets = await inlineLocalHtmlAssets(
       html,
@@ -485,7 +470,9 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     });
     expect(assets.images["./img/banner.svg"]?.startsWith("data:image/svg+xml;base64,")).toBe(true);
     const decodedBanner = new TextDecoder("utf-8").decode(
-      Uint8Array.from(atob(assets.images["./img/banner.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) => c.charCodeAt(0)),
+      Uint8Array.from(atob(assets.images["./img/banner.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) =>
+        c.charCodeAt(0),
+      ),
     );
     expect(decodedBanner).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(decodedBanner).toContain('viewBox="0 0 300 150"');
@@ -517,8 +504,18 @@ describe("inlineLocalHtmlAssets", () => {
     `;
     const blobs: Record<string, FileBlob> = {
       "docs/a.css": makeBlob({ path: "docs/a.css", mime: "text/css", text: "h1 { color: green; }" }),
-      "docs/huge.css": makeBlob({ path: "docs/huge.css", mime: "text/css", text: "x".repeat(MAX_INLINED_CSS_BYTES + 10) }),
-      "docs/logo.png": makeBlob({ path: "docs/logo.png", is_binary: true, is_image: true, mime: "image/png", base64: "iVBORw==" }),
+      "docs/huge.css": makeBlob({
+        path: "docs/huge.css",
+        mime: "text/css",
+        text: "x".repeat(MAX_INLINED_CSS_BYTES + 10),
+      }),
+      "docs/logo.png": makeBlob({
+        path: "docs/logo.png",
+        is_binary: true,
+        is_image: true,
+        mime: "image/png",
+        base64: "iVBORw==",
+      }),
       "docs/icon.svg": makeBlob({
         path: "docs/icon.svg",
         is_image: true,
@@ -546,7 +543,9 @@ describe("inlineLocalHtmlAssets", () => {
     expect(result.images["./logo.png"]).toBe("data:image/png;base64,iVBORw==");
     expect(result.images["./icon.svg"]?.startsWith("data:image/svg+xml;base64,")).toBe(true);
     const decodedIcon = new TextDecoder("utf-8").decode(
-      Uint8Array.from(atob(result.images["./icon.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) => c.charCodeAt(0)),
+      Uint8Array.from(atob(result.images["./icon.svg"]!.slice("data:image/svg+xml;base64,".length)), (c) =>
+        c.charCodeAt(0),
+      ),
     );
     expect(decodedIcon).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(decodedIcon).toContain('viewBox="0 0 16 16"');
@@ -562,10 +561,7 @@ describe("inlineLocalHtmlAssets", () => {
       { length: MAX_INLINED_STYLESHEETS + 3 },
       (_, i) => `<link rel="stylesheet" href="./s${i}.css">`,
     ).join("");
-    const imgTags = Array.from(
-      { length: MAX_INLINED_IMAGES + 2 },
-      (_, i) => `<img src="./i${i}.svg">`,
-    ).join("");
+    const imgTags = Array.from({ length: MAX_INLINED_IMAGES + 2 }, (_, i) => `<img src="./i${i}.svg">`).join("");
     const result = await inlineLocalHtmlAssets(
       cssLinks + imgTags,
       { repoPath: "/repo", filePath: "index.html" },

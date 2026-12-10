@@ -219,10 +219,7 @@ function splitTopLevelAlternatives(body: string): string[] {
  * branch (which makes the whole group nullable), a nested group, a wildcard,
  * or an anchor. Every `wide` overlaps everything, so it fails closed.
  */
-type FirstAtom =
-  | { kind: "char"; value: string }
-  | { kind: "class" }
-  | { kind: "wide" };
+type FirstAtom = { kind: "char"; value: string } | { kind: "class" } | { kind: "wide" };
 
 function firstAtom(branch: string): FirstAtom {
   if (branch.length === 0) return { kind: "wide" };
@@ -381,8 +378,7 @@ export function findMatches(
     };
   }
   const cap = Math.max(0, options.maxMatches ?? DEFAULT_MAX_MATCHES);
-  const deadline =
-    Date.now() + Math.max(1, options.maxMillis ?? DEFAULT_MAX_MILLIS);
+  const deadline = Date.now() + Math.max(1, options.maxMillis ?? DEFAULT_MAX_MILLIS);
   const total = lines.length;
   const read =
     typeof (lines as { at?: unknown }).at === "function" && !Array.isArray(lines)
@@ -416,7 +412,7 @@ export function firstMatchFrom(matches: readonly LineMatch[], lineIndex: number)
 /** Wraps an index into `[0, count)`; -1 when there is nothing to step to. */
 export function stepMatch(current: number, count: number, delta: number): number {
   if (count <= 0) return -1;
-  return ((current + delta) % count + count) % count;
+  return (((current + delta) % count) + count) % count;
 }
 
 /** `3 of 128`, `3 of 128+` when capped, or `no matches (partial)` on a truncated zero-hit scan. */
@@ -459,7 +455,7 @@ export function buildMatchTicks(
       if (isActive) existing.active = true;
     } else {
       buckets.set(slot, {
-        topPercent: Number(((slot + 0.5) / maxTicks * 100).toFixed(2)),
+        topPercent: Number((((slot + 0.5) / maxTicks) * 100).toFixed(2)),
         active: isActive,
       });
     }

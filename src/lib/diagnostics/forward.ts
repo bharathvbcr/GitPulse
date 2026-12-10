@@ -12,17 +12,8 @@
  *    diagnostic would be forwarded, fail, and be recorded again.
  */
 import { isTauri } from "../platform";
-import {
-  redactDiagnosticText,
-  type DiagnosticsStore,
-  type RecordedOccurrence,
-} from "./diagnostics";
-import {
-  forwardFrontendLogs,
-  MAX_FORWARD_BATCH,
-  type ForwardOutcome,
-  type FrontendLogEntry,
-} from "./logFiles";
+import { redactDiagnosticText, type DiagnosticsStore, type RecordedOccurrence } from "./diagnostics";
+import { forwardFrontendLogs, MAX_FORWARD_BATCH, type ForwardOutcome, type FrontendLogEntry } from "./logFiles";
 import { flushOnPageHide } from "../async/deferredWrite";
 
 /** A partial batch waits at most this long. */

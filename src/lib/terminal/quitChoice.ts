@@ -47,7 +47,8 @@ export interface TerminalBackendStatus {
 export function parseManagedHosting(raw: unknown): ManagedHosting | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const row = raw as Record<string, unknown>;
-  if (typeof row.requested !== "boolean" || typeof row.hosted !== "boolean" || typeof row.detail !== "string") return null;
+  if (typeof row.requested !== "boolean" || typeof row.hosted !== "boolean" || typeof row.detail !== "string")
+    return null;
   return { requested: row.requested, hosted: row.hosted, detail: row.detail.slice(0, 600) };
 }
 
@@ -107,9 +108,11 @@ export function quitQuestion(
     .join("\n");
   const omitted = count !== null && count > LISTED ? `\n…and ${count - LISTED} more` : "";
   const what =
-    count === null ? "Terminal sessions may still be running (Waylode couldn't list them)."
-      : count === 1 ? "A terminal session is still running:"
-      : `${count} terminal sessions are still running:`;
+    count === null
+      ? "Terminal sessions may still be running (Waylode couldn't list them)."
+      : count === 1
+        ? "A terminal session is still running:"
+        : `${count} terminal sessions are still running:`;
   return {
     title: count === 1 ? "Leave the Terminal Running?" : "Leave the Terminals Running?",
     message: `${what}${listed ? `\n${listed}${omitted}` : ""}\nLeft running, they keep working while Waylode is closed, and the next launch shows them again with what they printed. Stopped, they end now, with whatever they are in the middle of.`,
@@ -200,9 +203,10 @@ export function quitManagedQuestion(
     what = "Managed agent runs may still be working (Waylode couldn't list them).";
     title = "Quit While Managed Runs May Be Working?";
   } else if (!complete) {
-    what = count === 0
-      ? "The list of managed agent runs couldn't be read in full, so some may still be working."
-      : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} will be stopped:`;
+    what =
+      count === 0
+        ? "The list of managed agent runs couldn't be read in full, so some may still be working."
+        : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} will be stopped:`;
     title = "Quit While Managed Runs May Be Working?";
   } else {
     what = `${count} ${noun(count)} will be stopped:`;
@@ -250,9 +254,10 @@ export function quitManagedHostedQuestion(
   let what: string;
   if (count === null) what = "Managed agent runs may still be working (Waylode couldn't list them).";
   else if (!complete) {
-    what = count === 0
-      ? "The list of managed agent runs couldn't be read in full, so some may still be working."
-      : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} still working:`;
+    what =
+      count === 0
+        ? "The list of managed agent runs couldn't be read in full, so some may still be working."
+        : `The list of managed agent runs couldn't be read in full, so at least ${count} ${noun(count)} still working:`;
   } else what = `${count} ${noun(count)} still working:`;
   const plural = count !== 1;
   return {

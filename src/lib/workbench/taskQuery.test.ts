@@ -22,9 +22,23 @@ import { sanitizeSnapshot } from "../ui/taskBoardViews";
 
 function card(over: Partial<TaskCard> = {}): TaskCard {
   return {
-    id: "t1", revision: 1, updated_at: 1, title: "Crash on save", kind: "bug", status: "ready",
-    priority: 1, severity: "High", owner: "Pat", due_at: 100, labels: ["ui", "Needs Review"],
-    repository_ids: ["r1", "r2"], primary_repository_id: "r1", home_workspace_id: null, position: 1, archived: false, completed_at: null,
+    id: "t1",
+    revision: 1,
+    updated_at: 1,
+    title: "Crash on save",
+    kind: "bug",
+    status: "ready",
+    priority: 1,
+    severity: "High",
+    owner: "Pat",
+    due_at: 100,
+    labels: ["ui", "Needs Review"],
+    repository_ids: ["r1", "r2"],
+    primary_repository_id: "r1",
+    home_workspace_id: null,
+    position: 1,
+    archived: false,
+    completed_at: null,
     ...over,
   };
 }
@@ -34,7 +48,8 @@ const REPOS: Record<string, { name: string; identity_key: string }> = {
   r2: { name: "Manvi", identity_key: "github.com/acme/manvi" },
 };
 const ctx: QueryContext = { repository: (id) => REPOS[id], nowSec: 50 };
-const matches = (query: string, over: Partial<TaskCard> = {}, context = ctx) => cardMatchesQuery(card(over), parseTaskQuery(query), context);
+const matches = (query: string, over: Partial<TaskCard> = {}, context = ctx) =>
+  cardMatchesQuery(card(over), parseTaskQuery(query), context);
 
 describe("parseTaskQuery", () => {
   it("keeps filters out of the text the store searches", () => {
@@ -42,12 +57,16 @@ describe("parseTaskQuery", () => {
     // split `is:bug` into the words "is" and "bug" and matched neither type.
     const parsed = parseTaskQuery("is:bug crash priority:high");
     expect(parsed.text).toBe("crash");
-    expect(parsed.terms.map((term) => [term.key, term.value])).toEqual([["kind", "bug"], ["priority", "1"]]);
+    expect(parsed.terms.map((term) => [term.key, term.value])).toEqual([
+      ["kind", "bug"],
+      ["priority", "1"],
+    ]);
     expect(parsed.problems).toEqual([]);
   });
 
   it("reads every alias of a key, case-insensitively", () => {
-    for (const key of ["is", "type", "kind", "IS", "Type"]) expect(parseTaskQuery(`${key}:Bug`).terms[0]).toMatchObject({ key: "kind", value: "bug" });
+    for (const key of ["is", "type", "kind", "IS", "Type"])
+      expect(parseTaskQuery(`${key}:Bug`).terms[0]).toMatchObject({ key: "kind", value: "bug" });
     expect(parseTaskQuery("p:p0").terms[0]).toMatchObject({ key: "priority", value: "0" });
     expect(parseTaskQuery("prio:3").terms[0]).toMatchObject({ key: "priority", value: "3" });
     expect(parseTaskQuery("assignee:pat").terms[0].key).toBe("owner");
@@ -129,7 +148,8 @@ describe("parseTaskQuery", () => {
   });
 
   it("reads hostile input as an empty search", () => {
-    for (const input of [null, undefined, 7, {}, [], Symbol("x")]) expect(parseTaskQuery(input)).toEqual({ text: "", terms: [], problems: [] });
+    for (const input of [null, undefined, 7, {}, [], Symbol("x")])
+      expect(parseTaskQuery(input)).toEqual({ text: "", terms: [], problems: [] });
   });
 });
 
@@ -201,10 +221,16 @@ describe("cardMatchesQuery", () => {
   it("does not match every repository through the path parts they all share", () => {
     // Every local identity ends in `/.git` and most sit under /Users/<name>:
     // a substring match on the path made `repo:git` and `repo:users` match all.
-    const local: QueryContext = { nowSec: 50, repository: (id) => ({
-      r1: { name: "GitPulse", identity_key: "local:/Users/me/Code/GitPulse/.git" },
-      r2: { name: "Manvi", identity_key: "local:/Users/me/Code/Manvi/.git" },
-    } as Record<string, { name: string; identity_key: string }>)[id] };
+    const local: QueryContext = {
+      nowSec: 50,
+      repository: (id) =>
+        (
+          ({
+            r1: { name: "GitPulse", identity_key: "local:/Users/me/Code/GitPulse/.git" },
+            r2: { name: "Manvi", identity_key: "local:/Users/me/Code/Manvi/.git" },
+          }) as Record<string, { name: string; identity_key: string }>
+        )[id],
+    };
     expect(matches("repo:git", { repository_ids: ["r2"] }, local)).toBe(false);
     expect(matches("repo:git", { repository_ids: ["r1"] }, local)).toBe(true);
     expect(matches("repo:co", { repository_ids: ["r2"] }, local)).toBe(false);
@@ -320,7 +346,7 @@ describe("words, phrases, OR and comma lists", () => {
   it("reads quoted phrases for ranking and still sends their words to the store", () => {
     const parsed = parseTaskQuery('the "Sign In" crash');
     expect(parsed.words).toEqual({ clauses: [["crash"]], phrases: ["sign in"] });
-    expect(parsed.text).toBe('the Sign In crash');
+    expect(parsed.text).toBe("the Sign In crash");
   });
 
   it("searches stopwords only when they are all there is", () => {
@@ -331,8 +357,10 @@ describe("words, phrases, OR and comma lists", () => {
   it("reads a comma list as any of its values, one term per value sharing the token's span", () => {
     const parsed = parseTaskQuery("label:ui,ci,ui priority:urgent,p1");
     expect(parsed.terms.map((term) => [term.key, term.value, term.raw])).toEqual([
-      ["label", "ui", "label:ui,ci,ui"], ["label", "ci", "label:ui,ci,ui"],
-      ["priority", "0", "priority:urgent,p1"], ["priority", "1", "priority:urgent,p1"],
+      ["label", "ui", "label:ui,ci,ui"],
+      ["label", "ci", "label:ui,ci,ui"],
+      ["priority", "0", "priority:urgent,p1"],
+      ["priority", "1", "priority:urgent,p1"],
     ]);
     expect(parseTaskQuery('owner:"Smith, Jo"').terms.map((term) => term.value)).toEqual(["smith, jo"]);
     expect(matches("label:ci,ui")).toBe(true);
@@ -353,13 +381,27 @@ describe("words, phrases, OR and comma lists", () => {
   });
 
   it("is empty only with nothing to search or filter by", () => {
-    for (const query of ["", "   ", "!!! ...", "is:", "OR"]) expect(isEmptyQuery(parseTaskQuery(query)), query).toBe(true);
+    for (const query of ["", "   ", "!!! ...", "is:", "OR"])
+      expect(isEmptyQuery(parseTaskQuery(query)), query).toBe(true);
     expect(isEmptyQuery(parseTaskQuery("is:bug"))).toBe(false);
     expect(isEmptyQuery(parseTaskQuery('"x"'))).toBe(false);
   });
 
   it("never throws on odd input", () => {
-    for (const text of ['"', '-"', "-", ":", "-:", "a:", '"unterminated phrase', "\u0000\u{1F600}", "OR OR OR", "label:,,,", 'label:"', "|"]) {
+    for (const text of [
+      '"',
+      '-"',
+      "-",
+      ":",
+      "-:",
+      "a:",
+      '"unterminated phrase',
+      "\u0000\u{1F600}",
+      "OR OR OR",
+      "label:,,,",
+      'label:"',
+      "|",
+    ]) {
       expect(() => parseTaskQuery(text), text).not.toThrow();
     }
   });
@@ -392,8 +434,17 @@ describe("completions", () => {
   });
 
   it("completes values, prefix matches first, after the last comma, quoting as needed", () => {
-    expect(suggest("label:", sources).map((s) => s.insert)).toEqual(["label:ui", "label:a11y", 'label:"needs design"', "label:none"]);
-    expect(suggest("tag:ne", sources)[0]).toEqual({ label: "tag:needs design", detail: "", insert: 'tag:"needs design"' });
+    expect(suggest("label:", sources).map((s) => s.insert)).toEqual([
+      "label:ui",
+      "label:a11y",
+      'label:"needs design"',
+      "label:none",
+    ]);
+    expect(suggest("tag:ne", sources)[0]).toEqual({
+      label: "tag:needs design",
+      detail: "",
+      insert: 'tag:"needs design"',
+    });
     expect(suggest("label:ui,a", sources).map((s) => s.insert)).toEqual(["label:ui,a11y"]);
     expect(suggest("label:ui,d", sources).map((s) => s.insert)).toEqual(['label:ui,"needs design"']);
     expect(suggest("label:ui", sources)).toEqual([]);
@@ -401,14 +452,32 @@ describe("completions", () => {
 
   it("offers fixed vocabularies and the board's own is: words without loaded tasks", () => {
     expect(suggest("status:in", {}).map((s) => s.insert)).toEqual(["status:in_progress"]);
-    expect(suggest("is:", sources).map((s) => s.insert)).toEqual(["is:open", "is:closed", "is:done", "is:unassigned", "is:overdue", "is:improvement"]);
+    expect(suggest("is:", sources).map((s) => s.insert)).toEqual([
+      "is:open",
+      "is:closed",
+      "is:done",
+      "is:unassigned",
+      "is:overdue",
+      "is:improvement",
+    ]);
     expect(suggest("priority:", {}).length).toBe(4);
-    expect(suggest("due:", {}).map((s) => s.insert)).toEqual(["due:overdue", "due:soon", "due:later", "due:none", "due:any"]);
+    expect(suggest("due:", {}).map((s) => s.insert)).toEqual([
+      "due:overdue",
+      "due:soon",
+      "due:later",
+      "due:none",
+      "due:any",
+    ]);
     expect(suggest("nope:x", {})).toEqual([]);
   });
 
   it("every completion parses as the filter it names", () => {
-    for (const option of [...suggest("label:", sources), ...suggest("is:", sources), ...suggest("status:", {}), ...suggest("due:", {})]) {
+    for (const option of [
+      ...suggest("label:", sources),
+      ...suggest("is:", sources),
+      ...suggest("status:", {}),
+      ...suggest("due:", {}),
+    ]) {
       const parsed = parseTaskQuery(option.insert);
       expect(parsed.problems, option.insert).toEqual([]);
       expect(parsed.terms.length, option.insert).toBeGreaterThan(0);
@@ -428,7 +497,8 @@ describe("completions", () => {
 describe("due date ranges", () => {
   // Local midnight, as the board's own day boundaries are, so the expectations
   // hold in whatever zone the suite runs in.
-  const at = (y: number, m: number, d: number, h = 0, min = 0) => Math.floor(new Date(y, m - 1, d, h, min).getTime() / 1000);
+  const at = (y: number, m: number, d: number, h = 0, min = 0) =>
+    Math.floor(new Date(y, m - 1, d, h, min).getTime() / 1000);
   const due = (dueAt: number | null) => ({ due_at: dueAt });
 
   it("matches a due time inside the range, both end days included", () => {
@@ -461,7 +531,14 @@ describe("due date ranges", () => {
   });
 
   it("reports a malformed range, applies nothing and keeps the words", () => {
-    for (const bad of ["due:2026-11-30..2026-11-01", "due:2026-02-30..2026-03-01", "due:..", "due:2026-11-01...2026-11-30", "due:2026-11..2026-12", "due:2026-11-01..soon"]) {
+    for (const bad of [
+      "due:2026-11-30..2026-11-01",
+      "due:2026-02-30..2026-03-01",
+      "due:..",
+      "due:2026-11-01...2026-11-30",
+      "due:2026-11..2026-12",
+      "due:2026-11-01..soon",
+    ]) {
       const parsed = parseTaskQuery(`crash ${bad}`);
       expect(parsed.terms, bad).toEqual([]);
       expect(parsed.text, bad).toBe("crash");
@@ -498,7 +575,9 @@ describe("the Filters bar's controls over the search", () => {
     expect(setQueryControl("crash is:bug", "status", "status:review")).toBe("crash is:bug status:review");
     expect(setQueryControl("crash status:ready is:bug", "status", "status:review")).toBe("crash is:bug status:review");
     expect(setQueryControl("crash status:ready,review", "status", "")).toBe("crash");
-    expect(setQueryControl("crash due:overdue due:2026-11-01..", "due-range", "due:2026-11-01..2026-11-30")).toBe("crash due:overdue due:2026-11-01..2026-11-30");
+    expect(setQueryControl("crash due:overdue due:2026-11-01..", "due-range", "due:2026-11-01..2026-11-30")).toBe(
+      "crash due:overdue due:2026-11-01..2026-11-30",
+    );
     expect(setQueryControl("due:2026-11-01..2026-11-30", "due-range", "")).toBe("");
   });
 
@@ -513,7 +592,9 @@ describe("the Filters bar's controls over the search", () => {
     expect(value("due:2026-11-01..2026-11-30,overdue", "due-range")).toBeNull();
     expect(value("is:bug,open", "status")).toBeNull();
     // Even if the control is written to, the list's other values stay.
-    expect(setQueryControl("due:overdue,2026-11-01..", "due-range", "due:2026-12-01..")).toBe("due:overdue due:2026-12-01..");
+    expect(setQueryControl("due:overdue,2026-11-01..", "due-range", "due:2026-12-01..")).toBe(
+      "due:overdue due:2026-12-01..",
+    );
     expect(setQueryControl("due:overdue,2026-11-01..", "due-range", "")).toBe("due:overdue");
     expect(setQueryControl("crash is:bug,open", "status", "status:review")).toBe("crash is:bug status:review");
   });

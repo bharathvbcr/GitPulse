@@ -45,7 +45,9 @@ describe("RepoTabBar", () => {
     expect(tasks).toBeGreaterThan(agents);
     // Below 1100px the label gives way to icon plus badge, so the count must
     // live in the name: the badge is aria-hidden.
-    expect(source).toContain("aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? \"\"}`.trim() : spec.label}");
+    expect(source).toContain(
+      'aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}',
+    );
   });
 
   it("opens the recent-repositories menu aligned to the trigger's end edge", () => {
@@ -140,7 +142,7 @@ describe("RepoTabBar", () => {
     expect(tab).toContain("closeCard();");
     expect(source).toContain("const CARD_INTENT_MS = 500;");
     expect(source).toContain("use:popover={cardPlacement}");
-    expect(source).toContain("use:portal={\"body\"}");
+    expect(source).toContain('use:portal={"body"}');
   });
 
   it("jumps to a repository with Cmd/Ctrl+1-9 through the store, which makes 9 the last", () => {
@@ -199,14 +201,13 @@ describe("RepoTabBar", () => {
 
     // One snippet draws all three surfaces, so Fleet's wiring is read at its
     // call site and the close control's behaviour at the snippet.
-    const fleet = source.slice(
-      source.indexOf('id: "fleet"'),
-      source.indexOf('id: "agents"'),
-    );
+    const fleet = source.slice(source.indexOf('id: "fleet"'), source.indexOf('id: "agents"'));
     expect(fleet).toContain("onselect: () => interfaceStore.toggleFleet()");
     expect(fleet).toContain("onclose: () => interfaceStore.setFleetOpen(false)");
     const snippet = source.slice(source.indexOf("{#snippet surfaceTab"), source.indexOf("{#snippet groupHead"));
-    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(snippet.indexOf('data-testid="{spec.id}-tab-close"'));
+    expect(snippet.indexOf("onclick={spec.onselect}")).toBeLessThan(
+      snippet.indexOf('data-testid="{spec.id}-tab-close"'),
+    );
     expect(snippet).toContain("{#if spec.open}");
     expect(snippet).toContain("event.stopPropagation()");
     expect(snippet).toContain("spec.onclose()");
@@ -254,7 +255,11 @@ describe("RepoTabBar", () => {
       // when a new one is refused.
       await repoStore.openRepo("/repo/shelled", { allowBroken: true, activate: true });
       const first = terminalSessions.reserve({
-        key: "badge-1", repoPath: "/repo/shelled", label: "Shell", status: "running", close: async () => {},
+        key: "badge-1",
+        repoPath: "/repo/shelled",
+        label: "Shell",
+        status: "running",
+        close: async () => {},
       });
       try {
         let body = render(RepoTabBar).body;
@@ -263,7 +268,11 @@ describe("RepoTabBar", () => {
         expect(body).not.toContain("2 terminal sessions running in");
 
         const second = terminalSessions.reserve({
-          key: "badge-2", repoPath: "/repo/shelled", label: "Claude", status: "running", close: async () => {},
+          key: "badge-2",
+          repoPath: "/repo/shelled",
+          label: "Claude",
+          status: "running",
+          close: async () => {},
         });
         try {
           body = render(RepoTabBar).body;
@@ -285,7 +294,11 @@ describe("RepoTabBar", () => {
     it("does not mark a repository whose sessions belong to another one", async () => {
       await repoStore.openRepo("/repo/quiet", { allowBroken: true, activate: true });
       const elsewhere = terminalSessions.reserve({
-        key: "badge-3", repoPath: "/repo/somewhere-else", label: "Shell", status: "running", close: async () => {},
+        key: "badge-3",
+        repoPath: "/repo/somewhere-else",
+        label: "Shell",
+        status: "running",
+        close: async () => {},
       });
       try {
         expect(render(RepoTabBar).body).not.toContain("terminal session running in");
@@ -374,10 +387,7 @@ describe("RepoTabBar", () => {
       repoStore.setGroupCollapsed("infra", true);
 
       const { body } = render(RepoTabBar);
-      const tablist = body.slice(
-        body.indexOf('role="tablist"'),
-        body.indexOf('data-testid="open-repo-tab"'),
-      );
+      const tablist = body.slice(body.indexOf('role="tablist"'), body.indexOf('data-testid="open-repo-tab"'));
       // All 3 group heads are visible in tablist with counts of 5
       expect(tablist).toContain('data-group-head="srv"');
       expect(tablist).toContain('data-group-head="ui"');
@@ -587,18 +597,38 @@ describe("RepoTabBar", () => {
       const stripMenu = source.slice(source.indexOf("{#if stripMenu}"));
 
       // The tab menu acts on one tab only.
-      for (const label of ["Pin", "Move to start", "Move to end", "Add to group", "Change group (", "Remove from group",
-        "Copy path", "Revoke repository trust…", "Close others", "Close tabs to the right"]) {
+      for (const label of [
+        "Pin",
+        "Move to start",
+        "Move to end",
+        "Add to group",
+        "Change group (",
+        "Remove from group",
+        "Copy path",
+        "Revoke repository trust…",
+        "Close others",
+        "Close tabs to the right",
+      ]) {
         expect(tabMenu).toContain(label);
       }
       // Joining a group is a submenu row (with its arrow) that swaps in the
       // group picker page, not a prompt; its own rows live in RepoGroupPicker.
-      expect(tabMenu.match(/data-group-submenu aria-haspopup="menu"/g)?.length).toBe(2);
+      expect(tabMenu.match(/data-group-submenu\s+aria-haspopup="menu"/g)?.length).toBe(2);
       expect(tabMenu).toContain("<RepoGroupPicker");
       expect(tabMenu).not.toContain("Add to group…");
       expect(tabMenu).not.toContain("Change group…");
-      for (const label of ["Move left", "Move right", "Move to group", "Collapse", "Expand", "Ungroup",
-        "Group all by parent folder", "active shells", "Close group", "Open repository…"]) {
+      for (const label of [
+        "Move left",
+        "Move right",
+        "Move to group",
+        "Collapse",
+        "Expand",
+        "Ungroup",
+        "Group all by parent folder",
+        "active shells",
+        "Close group",
+        "Open repository…",
+      ]) {
         expect(tabMenu).not.toContain(label);
       }
       expect(tabMenu.match(/role="menuitem"/g)?.length ?? 0).toBeLessThanOrEqual(12);

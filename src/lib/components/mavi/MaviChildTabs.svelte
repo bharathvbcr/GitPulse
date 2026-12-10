@@ -64,7 +64,12 @@
           <span class="font-medium text-textPrimary truncate">{card.title}</span>
           <span class="text-meta text-textMuted">{label(card)}</span>
           {#if card.state !== "needs_input"}
-            <button class="gp-btn ml-auto" data-variant="ghost" aria-label="Dismiss" onclick={() => childTabs.dismiss(threadKey, card.sessionId)}>
+            <button
+              class="gp-btn ml-auto"
+              data-variant="ghost"
+              aria-label="Dismiss"
+              onclick={() => childTabs.dismiss(threadKey, card.sessionId)}
+            >
               <X size={12} aria-hidden="true" />
             </button>
           {/if}
@@ -73,11 +78,17 @@
           <pre class="mavi-child-detail font-mono text-meta select-text">{card.detail}</pre>
         {/if}
         <footer class="flex items-center gap-2 mt-2">
-          <button class="gp-btn" data-variant={card.state === "needs_input" ? "primary" : undefined} onclick={() => open(card)}>
+          <button
+            class="gp-btn"
+            data-variant={card.state === "needs_input" ? "primary" : undefined}
+            onclick={() => open(card)}
+          >
             <SquareTerminal size={12} aria-hidden="true" /> Open tab
           </button>
           <button class="gp-btn" onclick={() => ask(card)}>Ask Mavi to read it</button>
-          {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">{notes[card.sessionId]}</span>{/if}
+          {#if notes[card.sessionId]}<span class="text-meta text-danger" role="alert">
+              {notes[card.sessionId]}
+            </span>{/if}
         </footer>
       </section>
     {/each}

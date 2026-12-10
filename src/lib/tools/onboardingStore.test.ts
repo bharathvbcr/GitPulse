@@ -65,7 +65,8 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
     setWizardTool("devmap");
     await flush();
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "cmd_tool_ladder") return { tool: "devmap", selected: null, rungs: [], ok: true, requirements: [], estimate: "s" };
+      if (cmd === "cmd_tool_ladder")
+        return { tool: "devmap", selected: null, rungs: [], ok: true, requirements: [], estimate: "s" };
       if (cmd === "cmd_tool_preflight") return { tool: "devmap", ok: true, requirements: [], estimate: "s" };
       return {};
     });
@@ -323,8 +324,7 @@ describe("ensureToolsStatus", () => {
     resetEnsureToolsStatus();
   });
 
-  const statusCalls = () =>
-    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tools_status").length;
+  const statusCalls = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tools_status").length;
 
   it("reads once for every concurrent caller", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
@@ -430,10 +430,50 @@ describe("bestInstallRung & stack install", () => {
         return {
           suite: {
             components: [
-              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcstore", label: "dcstore", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcverify", label: "dcverify", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
-              { id: "dcgrep", label: "dcgrep", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              {
+                id: "devmap",
+                label: "DevMap",
+                need: "required",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcstore",
+                label: "dcstore",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcverify",
+                label: "dcverify",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
+              {
+                id: "dcgrep",
+                label: "dcgrep",
+                need: "host_resolved",
+                purpose: "",
+                installed: hasDev,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
             ],
             presets: [],
             complete: hasDev && installedTools.includes("manvi"),
@@ -494,7 +534,17 @@ describe("bestInstallRung & stack install", () => {
         return {
           suite: {
             components: [
-              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: false, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              {
+                id: "devmap",
+                label: "DevMap",
+                need: "required",
+                purpose: "",
+                installed: false,
+                path: null,
+                version: { kind: "unavailable", detail: "" },
+                reason: null,
+                presets: ["analysis"],
+              },
             ],
             presets: [],
             complete: false,

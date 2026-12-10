@@ -2,23 +2,59 @@ import { describe, expect, it } from "vitest";
 import type { Page, TaskCard } from "./client";
 import { parseTaskQuery } from "./taskQuery";
 import { emptyFacet } from "./taskOrganize";
-import { bucketByStatus, canLoadMore, candidatesComplete, describeSearch, MAX_CANDIDATES, mergeCandidates, planSearch, readAllCandidates, reloadCandidates, serverWord } from "./taskSearchPlan";
+import {
+  bucketByStatus,
+  canLoadMore,
+  candidatesComplete,
+  describeSearch,
+  MAX_CANDIDATES,
+  mergeCandidates,
+  planSearch,
+  readAllCandidates,
+  reloadCandidates,
+  serverWord,
+} from "./taskSearchPlan";
 
 const repos = [
   { id: "r1", name: "GitPulse", identity_key: "local:/Users/me/code/GitPulse/.git" },
   { id: "r2", name: "Manvi", identity_key: "github.com/acme/manvi" },
   { id: "r3", name: "manvi-docs", identity_key: "github.com/acme/manvi-docs" },
 ];
-const plan = (text: string, scope: Parameters<typeof planSearch>[0] = { kind: "global" }, facet = emptyFacet(), complete = true) =>
-  planSearch(scope, parseTaskQuery(text), facet, repos, complete);
+const plan = (
+  text: string,
+  scope: Parameters<typeof planSearch>[0] = { kind: "global" },
+  facet = emptyFacet(),
+  complete = true,
+) => planSearch(scope, parseTaskQuery(text), facet, repos, complete);
 function card(id: string, over: Partial<TaskCard> = {}): TaskCard {
   return {
-    id, revision: 1, updated_at: 1, title: id, kind: "task", status: "backlog", priority: 2, severity: null, owner: null,
-    due_at: null, labels: [], repository_ids: ["r1"], primary_repository_id: "r1", home_workspace_id: null, position: 1,
-    archived: false, completed_at: null, ...over,
+    id,
+    revision: 1,
+    updated_at: 1,
+    title: id,
+    kind: "task",
+    status: "backlog",
+    priority: 2,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["r1"],
+    primary_repository_id: "r1",
+    home_workspace_id: null,
+    position: 1,
+    archived: false,
+    completed_at: null,
+    ...over,
   };
 }
-const page = (items: TaskCard[], total: number, cursor: string | null = null): Page<TaskCard> => ({ items, total, shown: items.length, has_more: cursor !== null, next_cursor: cursor });
+const page = (items: TaskCard[], total: number, cursor: string | null = null): Page<TaskCard> => ({
+  items,
+  total,
+  shown: items.length,
+  has_more: cursor !== null,
+  next_cursor: cursor,
+});
 
 describe("serverWord", () => {
   it("sends the longest required word, trimmed to the prefix its forms share", () => {
@@ -65,14 +101,24 @@ describe("planSearch", () => {
   });
 
   it("narrows to the Filters bar's repository, which every shown card must link", () => {
-    expect(plan("", { kind: "global" }, { ...emptyFacet(), repository: "r2" }).scope).toEqual({ kind: "repository", id: "r2" });
-    expect(plan("", { kind: "repository", id: "r1" }, { ...emptyFacet(), repository: "r2" }).scope).toEqual({ kind: "repository", id: "r1" });
+    expect(plan("", { kind: "global" }, { ...emptyFacet(), repository: "r2" }).scope).toEqual({
+      kind: "repository",
+      id: "r2",
+    });
+    expect(plan("", { kind: "repository", id: "r1" }, { ...emptyFacet(), repository: "r2" }).scope).toEqual({
+      kind: "repository",
+      id: "r1",
+    });
   });
 });
 
 describe("candidates", () => {
   it("merges pages in board order without duplicates and records description hits", () => {
-    const first = mergeCandidates(null, page([card("b", { position: 2 }), card("a", { position: 1 })], 5, "c1"), page([card("z", { position: 9 })], 1));
+    const first = mergeCandidates(
+      null,
+      page([card("b", { position: 2 }), card("a", { position: 1 })], 5, "c1"),
+      page([card("z", { position: 9 })], 1),
+    );
     expect(first.cards.map((c) => c.id)).toEqual(["a", "b", "z"]);
     expect([...first.textHits]).toEqual(["z"]);
     expect(candidatesComplete(first)).toBe(false);
@@ -93,7 +139,13 @@ describe("candidates", () => {
   it("buckets candidates into every column", () => {
     const columns = bucketByStatus([card("a", { status: "done" }), card("b", { status: "backlog" })]);
     expect(Object.keys(columns)).toEqual(["backlog", "ready", "in_progress", "review", "done"]);
-    expect(columns.done).toEqual({ items: [expect.objectContaining({ id: "a" })], total: 1, shown: 1, has_more: false, next_cursor: null });
+    expect(columns.done).toEqual({
+      items: [expect.objectContaining({ id: "a" })],
+      total: 1,
+      shown: 1,
+      has_more: false,
+      next_cursor: null,
+    });
   });
 });
 
@@ -104,7 +156,8 @@ describe("candidates", () => {
  */
 function store(tasks: TaskCard[], cap = 200) {
   const calls: { query: string; cursor: string | undefined }[] = [];
-  const running = new Map<string, number>(), inFlight = new Map<string, number>();
+  const running = new Map<string, number>(),
+    inFlight = new Map<string, number>();
   const read = async (query: string, cursor: string | undefined): Promise<Page<TaskCard>> => {
     calls.push({ query, cursor });
     running.set(query, (running.get(query) ?? 0) + 1);
@@ -112,12 +165,17 @@ function store(tasks: TaskCard[], cap = 200) {
     await Promise.resolve();
     running.set(query, (running.get(query) ?? 1) - 1);
     const matching = tasks.filter((task) => !query || task.title.includes(query));
-    const start = Number(cursor ?? 0), items = matching.slice(start, start + cap), end = start + items.length;
+    const start = Number(cursor ?? 0),
+      items = matching.slice(start, start + cap),
+      end = start + items.length;
     return page(items, matching.length, end < matching.length ? String(end) : null);
   };
   return { read, calls, inFlight };
 }
-const tasks = (n: number) => Array.from({ length: n }, (_, i) => card(`t${String(i).padStart(4, "0")}`, { position: i, title: i % 7 ? `task ${i}` : `login ${i}` }));
+const tasks = (n: number) =>
+  Array.from({ length: n }, (_, i) =>
+    card(`t${String(i).padStart(4, "0")}`, { position: i, title: i % 7 ? `task ${i}` : `login ${i}` }),
+  );
 
 describe("loading every candidate", () => {
   it("reads every page in order, one request per source at a time, and shows each as it lands", async () => {
@@ -125,7 +183,10 @@ describe("loading every candidate", () => {
     const first = await reloadCandidates(fake.read, "login", null);
     expect(first.broad).toEqual({ total: 450, loaded: 200, cursor: "200" });
     const seen: number[] = [];
-    const all = await readAllCandidates(first, "login", fake.read, (next) => { seen.push(next.broad.loaded); return true; });
+    const all = await readAllCandidates(first, "login", fake.read, (next) => {
+      seen.push(next.broad.loaded);
+      return true;
+    });
     expect(seen).toEqual([400, 450]);
     expect(candidatesComplete(all)).toBe(true);
     expect(all.cards).toHaveLength(450);
@@ -148,13 +209,21 @@ describe("loading every candidate", () => {
     expect(canLoadMore(capped)).toBe(false);
     expect(candidatesComplete(capped)).toBe(false);
     let pages = 0;
-    const stopped = await readAllCandidates(await reloadCandidates(fake.read, null, null), null, fake.read, () => ++pages < 2);
+    const stopped = await readAllCandidates(
+      await reloadCandidates(fake.read, null, null),
+      null,
+      fake.read,
+      () => ++pages < 2,
+    );
     expect(stopped.broad.loaded).toBe(600);
   });
 
   it("ends when a store's cursor stops advancing", async () => {
     let reads = 0;
-    const stuck = async (): Promise<Page<TaskCard>> => { reads++; return page([card(`s${reads}`)], 10_000, "same"); };
+    const stuck = async (): Promise<Page<TaskCard>> => {
+      reads++;
+      return page([card(`s${reads}`)], 10_000, "same");
+    };
     const set = mergeCandidates(null, page([card("a")], 10_000, "same"), null);
     await readAllCandidates(set, null, stuck, () => true);
     expect(reads).toBe(1);
@@ -162,7 +231,12 @@ describe("loading every candidate", () => {
 
   it("re-reads on refresh as far as was loaded, not one page", async () => {
     const fake = store(tasks(450));
-    const all = await readAllCandidates(await reloadCandidates(fake.read, "login", null), "login", fake.read, () => true);
+    const all = await readAllCandidates(
+      await reloadCandidates(fake.read, "login", null),
+      "login",
+      fake.read,
+      () => true,
+    );
     const again = await reloadCandidates(fake.read, "login", all);
     expect(again.broad).toEqual({ total: 450, loaded: 450, cursor: null });
     expect(again.cards).toHaveLength(450);
@@ -188,6 +262,8 @@ describe("describeSearch", () => {
   });
 
   it("says when results only match some of the words", () => {
-    expect(describeSearch({ matched: 2, set: complete, word: null, relaxed: true, ranked: true })).toContain("no task has every word");
+    expect(describeSearch({ matched: 2, set: complete, word: null, relaxed: true, ranked: true })).toContain(
+      "no task has every word",
+    );
   });
 });

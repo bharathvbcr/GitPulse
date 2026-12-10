@@ -157,8 +157,12 @@ describe("Part 1: Mathematical Cross-Verification of TASK_REVIEW.md vs Live SQLi
     const taskFiles = readdirSync(tasksDir).filter((f) => f.endsWith(".json"));
     expect(taskFiles.length).toBe(255); // Exactly 255 interchange files
 
-    let p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-    let archived = 0, active = 0;
+    let p0 = 0,
+      p1 = 0,
+      p2 = 0,
+      p3 = 0;
+    let archived = 0,
+      active = 0;
 
     for (const file of taskFiles) {
       const content = JSON.parse(readFileSync(path.join(tasksDir, file), "utf8"));
@@ -274,12 +278,16 @@ describe("Part 1: Mathematical Cross-Verification of TASK_REVIEW.md vs Live SQLi
     // Check each priority in Table 2 text matches DB exactly
     for (const row of dbRows) {
       const share = ((row.total / 255) * 100).toFixed(2) + "%";
-      const regex = new RegExp(`\\|\\s*\\*\\*P${row.priority}\\*\\*\\s*\\|\\s*${row.priority}\\s*\\|[^|]+\\|\\s*${row.active}\\s*\\|\\s*${row.archived}\\s*\\|\\s*${row.total}\\s*\\|\\s*${share}\\s*\\|`);
+      const regex = new RegExp(
+        `\\|\\s*\\*\\*P${row.priority}\\*\\*\\s*\\|\\s*${row.priority}\\s*\\|[^|]+\\|\\s*${row.active}\\s*\\|\\s*${row.archived}\\s*\\|\\s*${row.total}\\s*\\|\\s*${share}\\s*\\|`,
+      );
       expect(tableText).toMatch(regex);
     }
 
     // Verify Total row in Table 2 text matches total active (238), archived (17), total (255), share (100.0%)
-    expect(tableText).toMatch(/\|\s*\*\*Total\*\*\s*\|\s*—\s*\|\s*—\s*\|\s*\*\*238\*\*\s*\|\s*\*\*17\*\*\s*\|\s*\*\*255\*\*\s*\|\s*\*\*100\.0%\*\*\s*\|/);
+    expect(tableText).toMatch(
+      /\|\s*\*\*Total\*\*\s*\|\s*—\s*\|\s*—\s*\|\s*\*\*238\*\*\s*\|\s*\*\*17\*\*\s*\|\s*\*\*255\*\*\s*\|\s*\*\*100\.0%\*\*\s*\|/,
+    );
 
     // Verify mathematical identities across all rows
     const totalActive = dbRows.reduce((acc, r) => acc + r.active, 0);

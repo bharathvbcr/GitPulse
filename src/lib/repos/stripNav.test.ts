@@ -55,7 +55,12 @@ describe("moving units in drawn order", () => {
     // Drawn: A, {GitPulse:3}, B, C. Moving A right once lands after the stack.
     const layout = layoutOf(strip());
     expect(moveUnit(layout, { kind: "tab", id: "/code/A" }, 1)).toEqual([
-      ROOT, wt("one"), wt("two"), "/code/A", "/code/B", "/code/C",
+      ROOT,
+      wt("one"),
+      wt("two"),
+      "/code/A",
+      "/code/B",
+      "/code/C",
     ]);
   });
 
@@ -78,7 +83,14 @@ describe("moving units in drawn order", () => {
     const last = { kind: "tab" as const, id: wt("two") };
     expect(canMoveUnit(layout, last, 1)).toBe(false);
     expect(moveUnit(layout, last, 1)).toBeNull();
-    expect(moveUnitToEdge(layout, last, "start")).toEqual(["/code/A", wt("two"), ROOT, wt("one"), "/code/B", "/code/C"]);
+    expect(moveUnitToEdge(layout, last, "start")).toEqual([
+      "/code/A",
+      wt("two"),
+      ROOT,
+      wt("one"),
+      "/code/B",
+      "/code/C",
+    ]);
   });
 
   it("refuses non-integer, zero and out-of-range steps", () => {
@@ -93,11 +105,7 @@ describe("moving units in drawn order", () => {
   });
 
   it("moves a group member only within its group", () => {
-    const tabs = [
-      repoTab("/g/a", { group: "g" }),
-      repoTab("/x"),
-      repoTab("/g/b", { group: "g" }),
-    ];
+    const tabs = [repoTab("/g/a", { group: "g" }), repoTab("/x"), repoTab("/g/b", { group: "g" })];
     const layout = layoutOf(tabs);
     // Drawn: [g] a b, x. b is last in its group, so it cannot move right.
     expect(canMoveUnit(layout, { kind: "tab", id: "/g/b" }, 1)).toBe(false);
@@ -162,7 +170,14 @@ describe("activation stops", () => {
     const tabs = [...strip(), repoTab("/g/a", { group: "g" }), repoTab("/g/b", { group: "g" })];
     const layout = layoutOf(tabs, { enabled: true, expanded: [STACK] }, ["g"]);
     expect(activationStops(layout)).toEqual([
-      "/code/A", ROOT, wt("one"), wt("two"), "/code/B", "/code/C", "/g/a", "/g/b",
+      "/code/A",
+      ROOT,
+      wt("one"),
+      wt("two"),
+      "/code/B",
+      "/code/C",
+      "/g/a",
+      "/g/b",
     ]);
   });
 
@@ -230,7 +245,10 @@ describe("pinned tabs beside a collapsed group's hidden members", () => {
   it("steps a move over hidden siblings, so the strip changes with every move", () => {
     const layout = layoutOf(tabs(), { enabled: false }, ["kit"]);
     expect(moveUnit(layout, anchor, 1)).toEqual([
-      "/code/kit/drifter", "/code/kit/keeper", "/code/kit/anchor", "/code/Solo",
+      "/code/kit/drifter",
+      "/code/kit/keeper",
+      "/code/kit/anchor",
+      "/code/Solo",
     ]);
     expect(canMoveUnit(layout, anchor, 1)).toBe(true);
     expect(canMoveUnit(layout, anchor, -1)).toBe(false);

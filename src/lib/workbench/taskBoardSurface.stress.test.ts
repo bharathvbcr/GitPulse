@@ -51,17 +51,37 @@ const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf
 const INVISIBLE = ["\u202e", "\u200b", "\u00a0", "\u0000", "\u001b", "\u007f"];
 
 const HOSTILE = [
-  "", " ", "\t\n", ...INVISIBLE,
-  "!".repeat(500), "#".repeat(500), "@".repeat(500), "~".repeat(500), "^".repeat(500),
-  "due:".repeat(200), "::".repeat(300), "a".repeat(MAX_QUICK_ADD_LENGTH + 50),
+  "",
+  " ",
+  "\t\n",
+  ...INVISIBLE,
+  "!".repeat(500),
+  "#".repeat(500),
+  "@".repeat(500),
+  "~".repeat(500),
+  "^".repeat(500),
+  "due:".repeat(200),
+  "::".repeat(300),
+  "a".repeat(MAX_QUICK_ADD_LENGTH + 50),
   "!!!! ### @@@ ~~~ ^^^ due:due:due: :::: title",
-  "Fix  the retry loop", "Fix the loop \r\n\r\n :: notes",
-  ...POLLUTION.flatMap((name) => [`t !${name}`, `t #${name}`, `t @${name}`, `t ~${name}`, `t ^${name}`, `t due:${name}`]),
+  "Fix  the retry loop",
+  "Fix the loop \r\n\r\n :: notes",
+  ...POLLUTION.flatMap((name) => [
+    `t !${name}`,
+    `t #${name}`,
+    `t @${name}`,
+    `t ~${name}`,
+    `t ^${name}`,
+    `t due:${name}`,
+  ]),
 ];
 
 describe("quick add under hostile input", () => {
   it("never yields a non-string, a prototype member, or an unparsed marker", () => {
-    const repositories = [{ id: "r1", name: "GitPulse" }, { id: "r2", name: "Manvi" }];
+    const repositories = [
+      { id: "r1", name: "GitPulse" },
+      { id: "r2", name: "Manvi" },
+    ];
     for (const input of HOSTILE) {
       const parsed = parseQuickAdd(input, { repositories, now: 1_760_000_000_000 });
       expect(typeof parsed.title, JSON.stringify(input)).toBe("string");
@@ -121,7 +141,19 @@ describe("quick add under hostile input", () => {
 
   it("refuses every due value it cannot place on the calendar", () => {
     const now = Date.UTC(2026, 8, 12, 10, 0, 0);
-    for (const value of ["", " ", "never", "friday13", "2026-13-45", "+0d", "+9999999d", "-3d", "due:", ...INVISIBLE, ...POLLUTION]) {
+    for (const value of [
+      "",
+      " ",
+      "never",
+      "friday13",
+      "2026-13-45",
+      "+0d",
+      "+9999999d",
+      "-3d",
+      "due:",
+      ...INVISIBLE,
+      ...POLLUTION,
+    ]) {
       const parsed = parseQuickAddDue(value, now);
       expect(parsed === null || Number.isSafeInteger(parsed), JSON.stringify(value)).toBe(true);
       if (parsed !== null) expect(parsed, JSON.stringify(value)).toBeGreaterThan(0);
@@ -130,7 +162,21 @@ describe("quick add under hostile input", () => {
 });
 
 describe("saved board preferences under a corrupted store", () => {
-  const GARBAGE = [null, undefined, 0, "", "inbox", {}, NaN, [], [null], [{}], ["nonsense"], [...POLLUTION], Object.create(null)];
+  const GARBAGE = [
+    null,
+    undefined,
+    0,
+    "",
+    "inbox",
+    {},
+    NaN,
+    [],
+    [null],
+    [{}],
+    ["nonsense"],
+    [...POLLUTION],
+    Object.create(null),
+  ];
 
   it("never hides every column, whatever was stored", () => {
     for (const value of [...GARBAGE, [...STATUSES], [...STATUSES, ...STATUSES]]) {
@@ -165,7 +211,10 @@ describe("saved board preferences under a corrupted store", () => {
   });
 
   it("never reports hidden work it cannot count", () => {
-    const counts = Object.fromEntries(STATUSES.map((status, index) => [status, index * 7])) as Record<TaskStatus, number>;
+    const counts = Object.fromEntries(STATUSES.map((status, index) => [status, index * 7])) as Record<
+      TaskStatus,
+      number
+    >;
     for (const value of GARBAGE) {
       const report = hiddenColumnReport(sanitizeHiddenStatuses(value), counts);
       if (!report) continue;
@@ -180,11 +229,21 @@ describe("saved board preferences under a corrupted store", () => {
 });
 
 describe("the context menu under hostile selections", () => {
-  const card = (over: Record<string, unknown> = {}) => ({
-    id: "c1", revision: 1, title: "Card", status: "ready" as TaskStatus, priority: 2,
-    kind: "bug", owner: null, due_at: null, labels: [] as string[],
-    repository_ids: ["r"], primary_repository_id: "r", ...over,
-  }) as never;
+  const card = (over: Record<string, unknown> = {}) =>
+    ({
+      id: "c1",
+      revision: 1,
+      title: "Card",
+      status: "ready" as TaskStatus,
+      priority: 2,
+      kind: "bug",
+      owner: null,
+      due_at: null,
+      labels: [] as string[],
+      repository_ids: ["r"],
+      primary_repository_id: "r",
+      ...over,
+    }) as never;
 
   it("always offers a usable row, and never a checked-and-enabled current value", () => {
     const selections = [
@@ -239,7 +298,12 @@ describe("the context menu under hostile selections", () => {
 describe("the handoff gate under hostile settings", () => {
   it("restores something launchable from any stored value, and never bypass", () => {
     const stored = [
-      null, undefined, 0, "", [], {},
+      null,
+      undefined,
+      0,
+      "",
+      [],
+      {},
       { provider: "claude", kind: "managed", permission: "bypass" },
       { provider: "nonsense", kind: "nonsense", permission: "nonsense" },
       Object.fromEntries(POLLUTION.map((name) => [name, name])),
@@ -271,10 +335,12 @@ describe("the handoff gate under hostile settings", () => {
       expect(gate.reason.trim().length, JSON.stringify(checkout)).toBeGreaterThan(0);
     }
     // One reason at a time, in the order the reader should act on them.
-    expect(handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: true }).reason)
-      .toBe("A launch is already in progress.");
-    expect(handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: false }).reason)
-      .toContain("Save your task edits");
+    expect(handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: true }).reason).toBe(
+      "A launch is already in progress.",
+    );
+    expect(
+      handoffGate({ checkout: "", settings, acknowledgedBypass: false, dirty: true, busy: false }).reason,
+    ).toContain("Save your task edits");
   });
 
   it("never offers the same checkout twice, however the fixture spells it", () => {
@@ -313,8 +379,21 @@ describe("the handoff gate under hostile settings", () => {
 describe("the archive seam under hostile selections", () => {
   const task = (archived: unknown, id = "t") => ({ id, archived }) as { id: string; archived: boolean };
   const NOT_TRUE: unknown[] = [
-    undefined, null, "", "true", "TRUE", " true ", 0, 1, false, {}, [], "archived", "done",
-    ...POLLUTION, ...INVISIBLE.map((mark) => `true${mark}`),
+    undefined,
+    null,
+    "",
+    "true",
+    "TRUE",
+    " true ",
+    0,
+    1,
+    false,
+    {},
+    [],
+    "archived",
+    "done",
+    ...POLLUTION,
+    ...INVISIBLE.map((mark) => `true${mark}`),
   ];
 
   it("treats exactly one value as archived, whatever the wire sent", () => {
@@ -362,11 +441,22 @@ describe("the archive seam under hostile selections", () => {
   });
 
   it("offers the menu's Archive row exactly when the batch would write something", () => {
-    const menuCard = (archived: boolean, id: string, status: TaskStatus) => ({
-      id, revision: 1, title: "Card", status, priority: 2, kind: "bug",
-      owner: null, due_at: null, labels: [] as string[],
-      repository_ids: ["r"], primary_repository_id: "r", archived, completed_at: null,
-    }) as never;
+    const menuCard = (archived: boolean, id: string, status: TaskStatus) =>
+      ({
+        id,
+        revision: 1,
+        title: "Card",
+        status,
+        priority: 2,
+        kind: "bug",
+        owner: null,
+        due_at: null,
+        labels: [] as string[],
+        repository_ids: ["r"],
+        primary_repository_id: "r",
+        archived,
+        completed_at: null,
+      }) as never;
     const selections: boolean[][] = [
       [false],
       [true],
@@ -387,6 +477,8 @@ describe("the archive seam under hostile selections", () => {
     }
     // Busy closes it regardless of what the write would have done.
     const cards = [menuCard(false, "c0", "ready")];
-    expect(taskMenuItems({ cards, column: null, busy: true }).find((item) => item.id === "archive")?.disabled).toBe(true);
+    expect(taskMenuItems({ cards, column: null, busy: true }).find((item) => item.id === "archive")?.disabled).toBe(
+      true,
+    );
   });
 });

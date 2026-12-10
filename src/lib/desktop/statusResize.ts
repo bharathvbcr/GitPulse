@@ -1,8 +1,5 @@
 import { createMenuSync } from "./menuSync";
-import {
-  observeResize,
-  type ObserveResizeOptions,
-} from "../dom/observeResize";
+import { observeResize, type ObserveResizeOptions } from "../dom/observeResize";
 
 export interface StatusResizeHost {
   getBoundingClientRect(): { height: number };
@@ -23,10 +20,7 @@ export function statusPanelHeight(raw: number): number {
  * Wire the status panel host through a coalesced ResizeObserver into the
  * native resize command. The returned dispose cancels any pending frame.
  */
-export function mountStatusResize(
-  host: StatusResizeHost & Element,
-  options: StatusResizeOptions,
-): () => void {
+export function mountStatusResize(host: StatusResizeHost & Element, options: StatusResizeOptions): () => void {
   const resize = createMenuSync(options.send, options.failed);
   const stopObserve = observeResize(
     host,

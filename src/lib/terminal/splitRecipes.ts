@@ -1,11 +1,5 @@
 import { writable } from "svelte/store";
-import {
-  clampSplitRatio,
-  leaf,
-  MAX_SPLIT_PANES,
-  type SplitDirection,
-  type SplitNode,
-} from "./splitTree";
+import { clampSplitRatio, leaf, MAX_SPLIT_PANES, type SplitDirection, type SplitNode } from "./splitTree";
 import type { TabKind, TerminalTab } from "./tabs";
 
 export type RecipeTreeTemplate =
@@ -124,7 +118,8 @@ export function captureSplitRecipe(
       const tab = tabById.get(node.paneId);
       const slot = panes.length;
       if (slot >= MAX_SPLIT_PANES) return null;
-      const launcher: TabKind = tab?.launcher === "file" || tab?.launcher === "browser" ? "shell" : (tab?.launcher ?? "shell");
+      const launcher: TabKind =
+        tab?.launcher === "file" || tab?.launcher === "browser" ? "shell" : (tab?.launcher ?? "shell");
       const label = (tab?.title || tab?.launchName || launcher).trim().slice(0, 64) || launcher;
       panes.push({
         slot,

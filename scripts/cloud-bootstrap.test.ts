@@ -1,5 +1,17 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -57,7 +69,9 @@ function sandbox() {
   return { dir, home, stubs, stub, run, installDevmap };
 }
 
-const PIN = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1] ?? "";
+const PIN =
+  /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1] ??
+  "";
 
 /** The additional context, whether emitted as hook JSON or as plain stdout. */
 function context(stdout: string): string {
@@ -124,7 +138,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
       writeFileSync(path.join(bin, "devmap"), '#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; fi\n');
       chmodSync(path.join(bin, "devmap"), 0o755);
       writeFileSync(path.join(state, "stamp"), `source ${PIN}\n`);
-      const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" }).stdout);
+      const text = context(
+        s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" }).stdout,
+      );
       expect(text).toMatch(/at the repo's pin/);
     }
   });
@@ -161,7 +177,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
   it("is registered as the SessionStart hook and keeps the attribution block", () => {
     const settings = JSON.parse(readFileSync(path.join(root, ".claude/settings.json"), "utf8"));
     expect(settings.attribution).toEqual({ commit: "", pr: "", sessionUrl: false });
-    const commands = settings.hooks.SessionStart.flatMap((g: { hooks: { command: string }[] }) => g.hooks.map((h) => h.command));
+    const commands = settings.hooks.SessionStart.flatMap((g: { hooks: { command: string }[] }) =>
+      g.hooks.map((h) => h.command),
+    );
     expect(commands.join("\n")).toContain("scripts/cloud/session-start.sh");
     const group = settings.hooks.SessionStart[0];
     expect(group.matcher).toBe("startup|resume");
@@ -240,7 +258,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   // a second, and an overrun for a second more: on a macOS runner the probe
   // tests outlived vitest's 5 s limit (CI run 46726506536).
   it("without timeout(1), a probe that answers at once does not hold the hook for a second", () => {
-    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
+    expect(
+      spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status,
+    ).not.toBe(0);
     const { text, elapsedMs } = withMcp("waylode-mcp", `echo '{"ok":true}'`, {}, { noTimeout: true });
     expect(text).toMatch(/answered a read-only probe/);
     // The probe and the devmap build are each bounded: the old whole-second
@@ -264,7 +284,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   };
 
   it("without timeout(1), a probe that overruns is cut off by the hook's own bound", () => {
-    expect(spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status).not.toBe(0);
+    expect(
+      spawnSync("/bin/bash", ["-c", "command -v timeout gtimeout"], { env: { PATH: withoutTimeout() } }).status,
+    ).not.toBe(0);
     const marks = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-probe-"));
     tmps.push(marks);
     const body = [
@@ -272,7 +294,12 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
       `sleep 20 & echo $! > "${marks}/sleep.pid"`,
       "wait",
     ].join("\n");
-    const { r, text, elapsedMs } = withMcp("waylode-mcp", body, { WAYLODE_MCP_PROBE_TIMEOUT: "1" }, { noTimeout: true });
+    const { r, text, elapsedMs } = withMcp(
+      "waylode-mcp",
+      body,
+      { WAYLODE_MCP_PROBE_TIMEOUT: "1" },
+      { noTimeout: true },
+    );
     // The hook ended by itself (not spawnSync's 60 s timeout) and reported the
     // probe through its bound's exit status (124 or 137), the only path that
     // prints this sentence.
@@ -319,7 +346,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   it("never runs trust, in any form, and never names the flag that skips the prompt", () => {
     for (const body of [`echo '{"ok":true}'`, `echo "REPOSITORY_TRUST_REQUIRED: x"; exit 1`]) {
       const { text, calls } = withMcp("waylode-mcp", body);
-      expect(calls.some((call) => /(^|\s)trust(\s|$)/.test(call)), calls.join("|")).toBe(false);
+      expect(
+        calls.some((call) => /(^|\s)trust(\s|$)/.test(call)),
+        calls.join("|"),
+      ).toBe(false);
       expect(text).not.toMatch(/--yes/);
     }
   });
@@ -382,7 +412,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   });
 
   it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
-    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
+    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(
+      true,
+    );
     for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
       const text = readFileSync(path.join(root, file), "utf8");
       expect(text, file).toMatch(/waylode-mcp trust/);
@@ -407,7 +439,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
 });
 
 describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
-  const pin = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1];
+  const pin = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(
+    readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"),
+  )?.[1];
 
   it("finds the pin in ci.yml", () => expect(pin).toBeDefined());
 
@@ -418,7 +452,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
+    expect(r.stdout).toMatch(
+      /waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/,
+    );
     expect(r.stdout).not.toMatch(/desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
@@ -442,7 +478,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     );
     const first = s.run(setup, []);
     expect(first.status).toBe(0);
-    expect(first.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/);
+    expect(first.stdout.trim().split("\n").at(-1)).toMatch(
+      /^devmap: AVAILABLE devmap 9\.9\.9 .*built from source at pinned rev/,
+    );
     const calls = readFileSync(log, "utf8");
     expect(calls).toContain(`--rev ${pin}`);
     expect(calls).toContain("--locked");
@@ -486,7 +524,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("bounds the stderr tail it reports to 5 lines and 600 characters", () => {
     const s = sandbox();
     s.stub("cargo", `for i in 1 2 3 4 5 6 7 8; do echo "line$i ${"x".repeat(200)}" >&2; done\nexit 1`);
-    const last = (s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "");
+    const last = s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "";
     const tail = last.split("last output: ")[1] ?? "";
     expect(tail.length).toBeLessThanOrEqual(600);
     expect(last).not.toContain("line1 ");
@@ -495,7 +533,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("names a network error only when the output shows one", () => {
     const s = sandbox();
-    s.stub("cargo", "echo 'fatal: unable to access https://github.com/x: Could not resolve host: github.com' >&2\nexit 101");
+    s.stub(
+      "cargo",
+      "echo 'fatal: unable to access https://github.com/x: Could not resolve host: github.com' >&2\nexit 101",
+    );
     expect(s.run(setup, []).stdout).toMatch(/output shows a network error/);
   });
 
@@ -504,13 +545,18 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     s.stub("cargo", "exec sleep 30");
     const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(r.status).toBe(0);
-    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/);
+    expect(r.stdout.trim().split("\n").at(-1)).toMatch(
+      /^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/,
+    );
   });
 
   it("rebuilds when the pin changes", () => {
     const s = sandbox();
     const log = path.join(s.dir, "cargo.log");
-    s.stub("cargo", `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`);
+    s.stub(
+      "cargo",
+      `echo "$*" >> "${log}"\nroot=""\nwhile [ $# -gt 0 ]; do [ "$1" = --root ] && root="$2"; shift; done\nmkdir -p "$root/bin"\nprintf '#!/bin/bash\\necho "devmap 9.9.9"\\n' > "$root/bin/devmap"\nchmod +x "$root/bin/devmap"`,
+    );
     s.run(setup, [], { DEVMAP_REV: "a".repeat(40) });
     s.run(setup, [], { DEVMAP_REV: "b".repeat(40) });
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(2);
@@ -547,7 +593,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   it("as root installs a real 0755 copy and a world-readable stamp in waylode-devmap, not a symlink into root's home", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
-    s.stub("id", 'echo 0');
+    s.stub("id", "echo 0");
     const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
     expect(r.status).toBe(0);
     const bin = path.join(s.dir, "sysroot/usr/local/bin/devmap");
@@ -566,7 +612,9 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(lastLine(s.run(setup, []).stdout)).toContain(`pin ${PIN.slice(0, 12)} from repo ci.yml`);
     const s2 = sandbox();
     s2.stub("cargo", cargoOk);
-    expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain("pin eeeeeeeeeeee from env DEVMAP_REV");
+    expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain(
+      "pin eeeeeeeeeeee from env DEVMAP_REV",
+    );
   });
 
   it("labels a pin fetched from GitHub main when the repo is not present (WAYLODE_RAW_BASE and legacy GITPULSE_RAW_BASE)", () => {
@@ -642,7 +690,8 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     const vulnerable = (version: string) => {
       const [major, minor, patch] = parse(version);
       const pre = version.includes("-");
-      if (major === 5) return major === 5 && minor === 0 && patch === 0 && /^5\.0\.0-(beta|alpha|rc\.[01]$)/.test(version) && pre;
+      if (major === 5)
+        return major === 5 && minor === 0 && patch === 0 && /^5\.0\.0-(beta|alpha|rc\.[01]$)/.test(version) && pre;
       if (major === 4) return minor < 1 || (minor === 1 && patch < 11);
       return major >= 2;
     };

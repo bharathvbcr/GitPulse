@@ -135,7 +135,9 @@ function none(generation: number): EraseDecision {
  * `isImeComposition` treats 229 as composition. The proxy reports keyCode 0
  * so Ctrl+Shift+T / Ctrl+Tab still match, while preventDefault hits the real event.
  */
-export function webkit229ChordEvent<T extends { type?: string; key?: string; keyCode?: number; isComposing?: boolean }>(event: T): T | null {
+export function webkit229ChordEvent<T extends { type?: string; key?: string; keyCode?: number; isComposing?: boolean }>(
+  event: T,
+): T | null {
   if (event.type !== "keydown" || event.keyCode !== 229 || event.isComposing === true) return null;
   if (!event.key || event.key === "Unidentified" || event.key === "Process") return null;
   return new Proxy(event, {
@@ -223,10 +225,14 @@ function direct229Bytes(event: TerminalInputEvent): string | null {
   const arrow = (letter: string): string =>
     modified ? `${ESC}[1;${mask + 1}${letter}` : app ? `${ESC}O${letter}` : `${ESC}[${letter}`;
   switch (event.key) {
-    case "ArrowLeft": return arrow("D");
-    case "ArrowRight": return arrow("C");
-    case "ArrowUp": return arrow("A");
-    case "ArrowDown": return arrow("B");
+    case "ArrowLeft":
+      return arrow("D");
+    case "ArrowRight":
+      return arrow("C");
+    case "ArrowUp":
+      return arrow("A");
+    case "ArrowDown":
+      return arrow("B");
     case "Home":
       return modified ? `${ESC}[1;${mask + 1}H` : app ? `${ESC}OH` : `${ESC}[H`;
     case "End":
@@ -427,18 +433,21 @@ export function createEraseGuard() {
     if (deliver) owed.push({ deliver, key: event.key ?? "", generation });
     // A keydown the guard stopped never reaches xterm, so there is nothing
     // to observe. Any other one xterm may write, cancel, or leave to keypress.
-    observable = suppressKeydown ? null : {
-      generation,
-      key: event.key ?? "",
-      // Only a key that can still produce a character: not a Command chord,
-      // not a plain Ctrl chord. Ctrl+Alt is AltGr on Windows and is one.
-      candidate: !event.metaKey && (!event.ctrlKey || event.altKey === true),
-    };
-    const detail = trace === "echo" && send
-      ? `echo units=${dataLength(send)} gen=${generation}`
-      : trace === "suppress"
-        ? `block keyCode=229 gen=${generation}`
-        : "";
+    observable = suppressKeydown
+      ? null
+      : {
+          generation,
+          key: event.key ?? "",
+          // Only a key that can still produce a character: not a Command chord,
+          // not a plain Ctrl chord. Ctrl+Alt is AltGr on Windows and is one.
+          candidate: !event.metaKey && (!event.ctrlKey || event.altKey === true),
+        };
+    const detail =
+      trace === "echo" && send
+        ? `echo units=${dataLength(send)} gen=${generation}`
+        : trace === "suppress"
+          ? `block keyCode=229 gen=${generation}`
+          : "";
     return {
       suppress: suppressKeydown,
       cancelDefault: suppressKeydown && cancelDefault,
@@ -569,8 +578,13 @@ export function createEraseGuard() {
         // A keyless multi-character insert is dictation, the emoji picker, or
         // an accessibility tool, and xterm's `_inputEvent` writes it. One that
         // trails a key closely is the WebKit textarea tail instead.
-        if (!armed && (type === "beforeinput" || type === "input") && event.inputType === "insertText"
-          && !isSingleGrapheme(event.data) && trailsAKey(event)) {
+        if (
+          !armed &&
+          (type === "beforeinput" || type === "input") &&
+          event.inputType === "insertText" &&
+          !isSingleGrapheme(event.data) &&
+          trailsAKey(event)
+        ) {
           return suppress(event);
         }
         return none(generation);

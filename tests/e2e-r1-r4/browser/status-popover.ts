@@ -165,34 +165,31 @@ try {
   dataSummary.renderedRequestButtons = focusRequestButtons.length;
 
   if (scenario === "none") {
-    check("when no agents are waiting, no waiting-for-action request buttons render", () =>
-      focusRequestButtons.length === 0,
+    check(
+      "when no agents are waiting, no waiting-for-action request buttons render",
+      () => focusRequestButtons.length === 0,
     );
   } else {
-    check("waiting-for-action agent request items are rendered in StatusPopover", () =>
-      focusRequestButtons.length === snapshot.agentRequests.length && focusRequestButtons.length > 0,
+    check(
+      "waiting-for-action agent request items are rendered in StatusPopover",
+      () => focusRequestButtons.length === snapshot.agentRequests.length && focusRequestButtons.length > 0,
     );
 
     const firstReq = snapshot.agentRequests[0];
     const firstBtn = focusRequestButtons[0];
-    check(
-      "agent request row renders canonical provider icon, agentLabel, reason, detail, and atMs",
-      () => {
-        if (!firstReq || !firstBtn) return false;
-        const text = firstBtn.textContent ?? "";
-        const hasProviderIcon = Boolean(
-          firstBtn.querySelector(`[data-launcher-icon="${firstReq.provider}"]`),
-        );
-        const hasTime = Boolean(firstBtn.querySelector("time.request-age[datetime]"));
-        return (
-          hasProviderIcon &&
-          hasTime &&
-          text.includes(firstReq.agentLabel) &&
-          text.includes(firstReq.reason) &&
-          (firstReq.detail === null || text.includes(firstReq.detail))
-        );
-      },
-    );
+    check("agent request row renders canonical provider icon, agentLabel, reason, detail, and atMs", () => {
+      if (!firstReq || !firstBtn) return false;
+      const text = firstBtn.textContent ?? "";
+      const hasProviderIcon = Boolean(firstBtn.querySelector(`[data-launcher-icon="${firstReq.provider}"]`));
+      const hasTime = Boolean(firstBtn.querySelector("time.request-age[datetime]"));
+      return (
+        hasProviderIcon &&
+        hasTime &&
+        text.includes(firstReq.agentLabel) &&
+        text.includes(firstReq.reason) &&
+        (firstReq.detail === null || text.includes(firstReq.detail))
+      );
+    });
 
     if (firstBtn) {
       firstBtn.click();
@@ -200,10 +197,7 @@ try {
     }
 
     check("clicking an agent request dispatches cmd_status_action with focus-agent:<id>", () =>
-      Boolean(
-        firstReq &&
-          dispatchedActions.some((entry) => entry.id === `focus-agent:${firstReq.id}`),
-      ),
+      Boolean(firstReq && dispatchedActions.some((entry) => entry.id === `focus-agent:${firstReq.id}`)),
     );
 
     if (scenario === "overflow") {
@@ -228,9 +222,7 @@ try {
   // Exercise keyboard shortcuts: R -> refresh, 3 -> section:work:overview (when conflicts > 0), Escape -> dismiss
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, cancelable: true }));
   await settle(25);
-  check("pressing R dispatches refresh action", () =>
-    dispatchedActions.some((entry) => entry.id === "refresh"),
-  );
+  check("pressing R dispatches refresh action", () => dispatchedActions.some((entry) => entry.id === "refresh"));
 
   if (scenario === "conflict-jump") {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "3", bubbles: true, cancelable: true }));
@@ -242,9 +234,7 @@ try {
 
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await settle(25);
-  check("pressing Escape dispatches dismiss action", () =>
-    dispatchedActions.some((entry) => entry.id === "dismiss"),
-  );
+  check("pressing Escape dispatches dismiss action", () => dispatchedActions.some((entry) => entry.id === "dismiss"));
 
   dataSummary.dispatchedActions = dispatchedActions;
   dataSummary.actionError = actionError;
@@ -275,8 +265,9 @@ const payload = {
   diagnostics: JSON.stringify(dataSummary),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
 document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {

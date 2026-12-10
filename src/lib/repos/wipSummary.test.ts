@@ -74,13 +74,7 @@ describe("repoWip", () => {
       }),
     );
     expect(wip.severity).toBe("conflicts");
-    expect(wip.reasons.map((r) => r.kind)).toEqual([
-      "conflicts",
-      "operation",
-      "uncommitted",
-      "unpushed",
-      "stash",
-    ]);
+    expect(wip.reasons.map((r) => r.kind)).toEqual(["conflicts", "operation", "uncommitted", "unpushed", "stash"]);
   });
 
   it("treats a repository that could not be read as at risk, never as clean", () => {
@@ -169,23 +163,14 @@ describe("summarizeWorkspace", () => {
   });
 
   it("uses the singular sentence for a lone clean repository", () => {
-    expect(describeWorkspace(summarizeWorkspace([input()]))).toBe(
-      "No uncommitted work — the repository is clean.",
-    );
+    expect(describeWorkspace(summarizeWorkspace([input()]))).toBe("No uncommitted work — the repository is clean.");
   });
 });
 
 describe("shouldWarnBeforeClosing", () => {
   it("warns on uncommitted work, conflicts, and parked operations", () => {
-    for (const extra of [
-      { changedFiles: 1 },
-      { conflictedFiles: 1 },
-      { operation: parked() },
-    ]) {
-      expect(
-        shouldWarnBeforeClosing(summarizeWorkspace([input(extra)])),
-        JSON.stringify(extra),
-      ).toBe(true);
+    for (const extra of [{ changedFiles: 1 }, { conflictedFiles: 1 }, { operation: parked() }]) {
+      expect(shouldWarnBeforeClosing(summarizeWorkspace([input(extra)])), JSON.stringify(extra)).toBe(true);
     }
   });
 
@@ -198,9 +183,7 @@ describe("shouldWarnBeforeClosing", () => {
   it("does not warn for work that is already durably committed", () => {
     // Unpushed commits and stashes survive closing the app; nagging about
     // them trains the user to dismiss the warning that matters.
-    expect(
-      shouldWarnBeforeClosing(summarizeWorkspace([input({ unpushedCommits: 5, stashEntries: 2 })])),
-    ).toBe(false);
+    expect(shouldWarnBeforeClosing(summarizeWorkspace([input({ unpushedCommits: 5, stashEntries: 2 })]))).toBe(false);
   });
 
   it("does not warn on a clean workspace", () => {
@@ -224,9 +207,7 @@ describe("bulkSkipReason", () => {
 
   it("skips a repository parked mid-operation, naming the merge", () => {
     expect(bulkSkipReason(input({ operation: parked() }))).toContain("merge is in progress");
-    expect(bulkSkipReason(input({ operation: parked("Rebase") }))).toContain(
-      "git operation is in progress",
-    );
+    expect(bulkSkipReason(input({ operation: parked("Rebase") }))).toContain("git operation is in progress");
   });
 
   it("skips a repository with outstanding conflicts", () => {
@@ -245,7 +226,6 @@ describe("bulkSkipReason", () => {
     expect(bulkSkipReason(input({ changedFiles: 12 }))).toBeNull();
   });
 });
-
 
 describe("wipDestination", () => {
   it("sends a conflicted or parked repository to the resolver", () => {

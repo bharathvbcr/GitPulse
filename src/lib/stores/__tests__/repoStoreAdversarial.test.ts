@@ -86,7 +86,9 @@ afterEach(() => {
 describe("attack 1: target identity", () => {
   it("PINNED: a tab closed and reopened at the same path shares its tabId, so the old target runs against the new session — the same path is the same repository", async () => {
     const calls: string[] = [];
-    const store = makeStore(makeInvoke({ cmd_discard_changes: async (_c, a) => void calls.push(String(a?.repoPath)) as never }));
+    const store = makeStore(
+      makeInvoke({ cmd_discard_changes: async (_c, a) => void calls.push(String(a?.repoPath)) as never }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     await store.openRepo("/r/b");
@@ -110,7 +112,9 @@ describe("attack 1: target identity", () => {
 
   it("HOLDS: repo-gone is refused, and the same target works again once the checkout is back", async () => {
     const calls: string[] = [];
-    const store = makeStore(makeInvoke({ cmd_delete_branch: async (_c, a) => void calls.push(String(a?.repoPath)) as never }));
+    const store = makeStore(
+      makeInvoke({ cmd_delete_branch: async (_c, a) => void calls.push(String(a?.repoPath)) as never }),
+    );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
     store.markRepoGone("/r/a");
@@ -122,7 +126,9 @@ describe("attack 1: target identity", () => {
 
   it("HOLDS: an explicit undefined target falls back to the active tab (a caller that passes a possibly-undefined capture is not protected)", async () => {
     const calls: string[] = [];
-    const store = makeStore(makeInvoke({ cmd_delete_branch: async (_c, a) => void calls.push(String(a?.repoPath)) as never }));
+    const store = makeStore(
+      makeInvoke({ cmd_delete_branch: async (_c, a) => void calls.push(String(a?.repoPath)) as never }),
+    );
     await store.openRepo("/r/a");
     await store.openRepo("/r/b");
     await store.deleteBranch("x", false, undefined);
@@ -298,7 +304,11 @@ describe("attack 7: surfaced", () => {
     );
     await store.openRepo("/r/a");
     const a = store.captureTarget()!;
-    const outcomes = await Promise.all([store.createBranch("x", "s", a), store.createBranch("y", "s", a), store.createBranch("z", "s", a)]);
+    const outcomes = await Promise.all([
+      store.createBranch("x", "s", a),
+      store.createBranch("y", "s", a),
+      store.createBranch("z", "s", a),
+    ]);
     // One error banner is shown for the active tab; every outcome that matches it is "surfaced".
     expect(outcomes.filter((o) => !o.ok && !o.surfaced)).toEqual([]);
   });

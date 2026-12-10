@@ -314,13 +314,7 @@ export function findSibling(name, from = REPO) {
   // `/Code/devtools/<name>`. This also works when the worktree lives under an
   // agent-owned `.codex/worktrees/` directory at an unrelated depth.
   try {
-    const commonDir = runGit([
-      "-C",
-      from,
-      "rev-parse",
-      "--path-format=absolute",
-      "--git-common-dir",
-    ]).trim();
+    const commonDir = runGit(["-C", from, "rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
     const gitDir = path.resolve(from, commonDir);
     const canonical = path.dirname(gitDir);
     const candidate = path.join(path.dirname(canonical), name);
@@ -449,9 +443,22 @@ function isBalanced(value) {
 
 /** Keys `[package]` may inherit. */
 const PACKAGE_KEYS = [
-  "version", "edition", "license", "authors", "description", "repository",
-  "homepage", "documentation", "readme", "keywords", "categories",
-  "rust-version", "publish", "license-file", "exclude", "include",
+  "version",
+  "edition",
+  "license",
+  "authors",
+  "description",
+  "repository",
+  "homepage",
+  "documentation",
+  "readme",
+  "keywords",
+  "categories",
+  "rust-version",
+  "publish",
+  "license-file",
+  "exclude",
+  "include",
 ];
 
 /**
@@ -845,9 +852,7 @@ function prepareCrate(source, name, to, workspace, commit) {
       commit,
       // Present and true only when it applies, so an entry without it reads as
       // "reproducible from `commit`" rather than as "nobody looked".
-      ...(gitSubtreeDirty(source.root, source.crateDir(name))
-        ? { commit_is_not_the_source: true }
-        : {}),
+      ...(gitSubtreeDirty(source.root, source.crateDir(name)) ? { commit_is_not_the_source: true } : {}),
     },
     omitted: ["tests/", "[dev-dependencies]"],
     rewrites,
@@ -943,9 +948,7 @@ export function vendor(env = process.env, onlyCrate = null) {
       }
     }
 
-    crates.sort(
-      (/** @type {{ name: string }} */ a, /** @type {{ name: string }} */ b) => a.name.localeCompare(b.name),
-    );
+    crates.sort((/** @type {{ name: string }} */ a, /** @type {{ name: string }} */ b) => a.name.localeCompare(b.name));
     // A scoped refresh takes no contracts and keeps what was recorded.
     const contractSource = configured.find((source) => source.contracts);
     const contracts =
@@ -1003,7 +1006,9 @@ export function vendorContracts(env = process.env) {
   try {
     const contracts = prepareContracts(source);
     if (!contracts) {
-      throw new Error(`${source.id}: ${path.join(source.root, source.contracts)} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`);
+      throw new Error(
+        `${source.id}: ${path.join(source.root, source.contracts)} is not present; set GITPULSE_${source.id.toUpperCase()}_ROOT`,
+      );
     }
     const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
     manifest.contracts = contracts;
@@ -1192,7 +1197,8 @@ export function main(argv = process.argv.slice(2)) {
     return 0;
   }
   const unknown = argv.find(
-    (a) => a !== "--check" && a !== "--json" && a !== "--allow-drift" && a !== "--contracts" && !a.startsWith("--crate="),
+    (a) =>
+      a !== "--check" && a !== "--json" && a !== "--allow-drift" && a !== "--contracts" && !a.startsWith("--crate="),
   );
   if (unknown) {
     console.error(`FAIL: unknown option ${JSON.stringify(unknown)}\n`);
@@ -1219,7 +1225,9 @@ export function main(argv = process.argv.slice(2)) {
       if (asJson) console.log(JSON.stringify(manifest, null, 2));
       else {
         const c = manifest.contracts;
-        console.log(`  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`);
+        console.log(
+          `  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`,
+        );
         console.log("\nOK: vendored the shared contracts into contracts/");
       }
       return 0;
@@ -1230,13 +1238,19 @@ export function main(argv = process.argv.slice(2)) {
       if (asJson) console.log(JSON.stringify(manifest, null, 2));
       else {
         for (const crate of manifest.crates) {
-          console.log(`  ${crate.name.padEnd(16)} ${Object.keys(crate.files).length} files  ${crate.origin.repo}@${String(crate.origin.commit).slice(0, 8)}`);
+          console.log(
+            `  ${crate.name.padEnd(16)} ${Object.keys(crate.files).length} files  ${crate.origin.repo}@${String(crate.origin.commit).slice(0, 8)}`,
+          );
         }
         if (manifest.contracts) {
           const c = manifest.contracts;
-          console.log(`  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`);
+          console.log(
+            `  contracts        ${Object.keys(c.files).length} files  ${c.origin.repo}@${String(c.origin.commit).slice(0, 8)}`,
+          );
         }
-        console.log(`\nOK: vendored ${manifest.crates.length} crates into src-tauri/vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`);
+        console.log(
+          `\nOK: vendored ${manifest.crates.length} crates into src-tauri/vendored${manifest.contracts ? " and the shared contracts into contracts/" : ""}`,
+        );
       }
       return 0;
     }
@@ -1249,7 +1263,9 @@ export function main(argv = process.argv.slice(2)) {
     }
     for (const crate of result.crates) {
       const upstream = crate.upstream === "unavailable" ? `not compared — ${crate.reason}` : crate.upstream;
-      console.log(`  ${crate.name.padEnd(16)} local: ${crate.edited.length === 0 ? "clean" : `${crate.edited.length} edited`}   upstream: ${upstream}`);
+      console.log(
+        `  ${crate.name.padEnd(16)} local: ${crate.edited.length === 0 ? "clean" : `${crate.edited.length} edited`}   upstream: ${upstream}`,
+      );
       for (const file of crate.edited) console.log(`      edited here: ${file}`);
       for (const file of crate.drifted) console.log(`      differs from upstream: ${file}`);
       if (crate.upstream !== "unavailable" && crate.reason) console.log(`      note: ${crate.reason}`);

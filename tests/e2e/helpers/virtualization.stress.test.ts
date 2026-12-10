@@ -14,11 +14,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { compile } from "svelte/compiler";
 import { computeVirtualWindow, type VirtualWindow } from "./test-utils";
-import {
-  clampScrollTop,
-  computeWindow,
-  ensureNonEmptyWindow,
-} from "@/lib/dom/virtualWindow";
+import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "@/lib/dom/virtualWindow";
 
 const SRC_COMPONENTS = join(__dirname, "..", "..", "..", "src", "lib", "components");
 
@@ -30,7 +26,7 @@ function virtualListRuntimePipeline(
   rowHeight: number,
   viewportHeight: number,
   scrollTop: number,
-  overscan = 8
+  overscan = 8,
 ): VirtualWindow {
   const effectiveScroll = clampScrollTop(scrollTop, total, rowHeight, viewportHeight);
   const rawWin = computeWindow(effectiveScroll, viewportHeight, total, rowHeight, overscan);
@@ -438,8 +434,12 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("LIST_ROW_HEIGHT_SPACIOUS = 40");
       expect(source).toContain("BOARD_CARD_HEIGHT_COMPACT = 58");
       expect(source).toContain("BOARD_CARD_HEIGHT_SPACIOUS = 72");
-      expect(source).toContain("listRowHeight = $derived(compact ? LIST_ROW_HEIGHT_COMPACT : LIST_ROW_HEIGHT_SPACIOUS)");
-      expect(source).toContain("boardCardHeight = $derived(compact ? BOARD_CARD_HEIGHT_COMPACT : BOARD_CARD_HEIGHT_SPACIOUS)");
+      expect(source).toContain(
+        "listRowHeight = $derived(compact ? LIST_ROW_HEIGHT_COMPACT : LIST_ROW_HEIGHT_SPACIOUS)",
+      );
+      expect(source).toContain(
+        "boardCardHeight = $derived(compact ? BOARD_CARD_HEIGHT_COMPACT : BOARD_CARD_HEIGHT_SPACIOUS)",
+      );
 
       // Verify threshold > 35 in list mode and board mode
       expect(source).toContain("listCards.length > 35");
@@ -460,7 +460,9 @@ describe("Feature 10 Adversarial Stress: TaskBoard & FleetView Virtualization", 
       expect(source).toContain("fleetRowHeight");
       expect(source).toContain("FLEET_ROW_COMPACT = 36");
       expect(source).toContain("FLEET_ROW_SPACIOUS = 44");
-      expect(source).toContain("fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS)");
+      expect(source).toContain(
+        "fleetRowHeight = $derived($interfaceStore.fleetCompact ? FLEET_ROW_COMPACT : FLEET_ROW_SPACIOUS)",
+      );
 
       // Verify threshold > 30 in flat list mode
       expect(source).toContain("visibleRows.length > 30");

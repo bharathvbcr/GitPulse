@@ -23,13 +23,9 @@ describe("normalizeDiagnosticMessage", () => {
       normalizeDiagnosticMessage("bad object abcdef0123 at 2026-11-12T23:59:59Z"),
     );
     expect(normalizeDiagnosticMessage("exit code 128")).not.toBe(normalizeDiagnosticMessage("exit code 129"));
-    expect(normalizeDiagnosticMessage("no such file /a/b")).not.toBe(
-      normalizeDiagnosticMessage("no such file /a/c"),
-    );
+    expect(normalizeDiagnosticMessage("no such file /a/b")).not.toBe(normalizeDiagnosticMessage("no such file /a/c"));
     // A long number or an ordinary word is not an object id.
-    expect(normalizeDiagnosticMessage("took 1234567 bytes")).not.toBe(
-      normalizeDiagnosticMessage("took 7654321 bytes"),
-    );
+    expect(normalizeDiagnosticMessage("took 1234567 bytes")).not.toBe(normalizeDiagnosticMessage("took 7654321 bytes"));
     expect(normalizeDiagnosticMessage("defaced")).toBe("defaced");
   });
 });

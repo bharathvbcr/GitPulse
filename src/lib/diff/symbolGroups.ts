@@ -27,10 +27,7 @@ function inclusiveRange(start: number, count: number): { start: number; end: num
   return { start, end: start + count - 1 };
 }
 
-function overlaps(
-  a: { start: number; end: number },
-  symbol: SymbolSpan,
-): boolean {
+function overlaps(a: { start: number; end: number }, symbol: SymbolSpan): boolean {
   if (symbol.span_start_line <= 0 || symbol.span_end_line <= 0) return false;
   return a.start <= symbol.span_end_line && symbol.span_start_line <= a.end;
 }
@@ -39,18 +36,13 @@ function overlaps(
  * Pick the tightest (smallest) symbol whose span overlaps the hunk's old or
  * new line range. Nested symbols prefer the inner one.
  */
-export function symbolForHunk(
-  hunk: HunkLineRange,
-  symbols: readonly SymbolSpan[],
-): string {
+export function symbolForHunk(hunk: HunkLineRange, symbols: readonly SymbolSpan[]): string {
   const oldRange = inclusiveRange(hunk.old_start, hunk.old_lines);
   const newRange = inclusiveRange(hunk.new_start, hunk.new_lines);
   let best: SymbolSpan | null = null;
   let bestSize = Number.POSITIVE_INFINITY;
   for (const symbol of symbols) {
-    const hit =
-      (oldRange !== null && overlaps(oldRange, symbol)) ||
-      (newRange !== null && overlaps(newRange, symbol));
+    const hit = (oldRange !== null && overlaps(oldRange, symbol)) || (newRange !== null && overlaps(newRange, symbol));
     if (!hit) continue;
     const size = symbol.span_end_line - symbol.span_start_line;
     if (size < bestSize) {
@@ -65,10 +57,7 @@ export function symbolForHunk(
  * Map from hunk key → symbol label to show beside the hunk chrome.
  * Empty string means "no symbol group for this hunk".
  */
-export function hunkSymbolLabels(
-  hunks: readonly HunkLineRange[],
-  symbols: readonly SymbolSpan[],
-): Map<string, string> {
+export function hunkSymbolLabels(hunks: readonly HunkLineRange[], symbols: readonly SymbolSpan[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const hunk of hunks) {
     out.set(hunk.key, symbolForHunk(hunk, symbols));

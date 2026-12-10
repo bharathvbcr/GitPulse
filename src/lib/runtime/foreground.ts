@@ -143,11 +143,7 @@ export function removeForegroundListener(type: string, listener: () => void): vo
  * Listen for hide, show, focus, and blur. The disposer removes all three.
  * Focus and blur update the override before `onChange` reads it.
  */
-export function bindForegroundChanges(
-  doc: EventTarget,
-  frame: EventTarget | null,
-  onChange: () => void,
-): () => void {
+export function bindForegroundChanges(doc: EventTarget, frame: EventTarget | null, onChange: () => void): () => void {
   addForegroundListener(doc, frame, "visibilitychange", onChange);
   addForegroundListener(doc, frame, "focus", onChange);
   addForegroundListener(doc, frame, "blur", onChange);

@@ -11,10 +11,12 @@ const ok = { base_url: "http://127.0.0.1:11434/v1", model: "qwen3.8:27b-mlx" };
 
 describe("effectiveSelection", () => {
   it("prefers preferred over ai.selected", () => {
-    expect(effectiveSelection({
-      preferred: ok,
-      ai: { selected: { base_url: "http://127.0.0.1:1234/v1", model: "other" } },
-    })).toEqual(ok);
+    expect(
+      effectiveSelection({
+        preferred: ok,
+        ai: { selected: { base_url: "http://127.0.0.1:1234/v1", model: "other" } },
+      }),
+    ).toEqual(ok);
   });
 
   it("falls back to ai.selected when preferred is null", () => {
@@ -63,11 +65,15 @@ describe("Claude selections", () => {
   it("is Manvi's own choice when Manvi answered, whatever was saved locally", () => {
     const ready = { state: "ready", selection: claude };
     expect(effectiveSelection({ preferred: ok, ai: { selected: ok, manvi: ready } })).toEqual(claude);
-    expect(effectiveSelection({ preferred: null, ai: { selected: null, manvi: { state: "ready", selection: ok } } })).toEqual(ok);
+    expect(
+      effectiveSelection({ preferred: null, ai: { selected: null, manvi: { state: "ready", selection: ok } } }),
+    ).toEqual(ok);
   });
 
   it("is none, never a local model nobody picked, when Manvi answered with a mode GitPulse cannot use", () => {
-    expect(effectiveSelection({ preferred: ok, ai: { selected: ok, manvi: { state: "ready", selection: null } } })).toBeNull();
+    expect(
+      effectiveSelection({ preferred: ok, ai: { selected: ok, manvi: { state: "ready", selection: null } } }),
+    ).toBeNull();
     expect(
       effectiveSelection({
         preferred: ok,
@@ -78,7 +84,9 @@ describe("Claude selections", () => {
 
   it("falls back to the saved selection, then the scan, only when Manvi could not be read or has no chosen mode", () => {
     for (const state of ["not_installed", "needs_update", "failed", "not_chosen"]) {
-      expect(effectiveSelection({ preferred: ok, ai: { selected: null, manvi: { state, selection: null } } })).toEqual(ok);
+      expect(effectiveSelection({ preferred: ok, ai: { selected: null, manvi: { state, selection: null } } })).toEqual(
+        ok,
+      );
     }
     expect(effectiveSelection({ preferred: null, ai: { selected: ok } })).toEqual(ok);
     expect(effectiveSelection({ preferred: null, ai: null })).toBeNull();
@@ -89,7 +97,7 @@ describe("Claude selections", () => {
     expect(selectionWire({ provider: "anthropic", model: " claude-opus-5-5 " })).toEqual({
       model: { provider: "anthropic", model: "claude-opus-5-5" },
     });
-    for (const model of ["", "gpt-5", "claude-x\ny","claude- spaced", `claude-${"a".repeat(130)}`]) {
+    for (const model of ["", "gpt-5", "claude-x\ny", "claude- spaced", `claude-${"a".repeat(130)}`]) {
       expect(selectionWire({ provider: "anthropic", model })).toEqual({});
     }
   });

@@ -78,8 +78,12 @@ export async function mainCheckoutOf(cwd: string): Promise<string> {
     }
     root = familyFromCommonDir(resolved.common_dir, opts)?.root ?? null;
   }
-  if (!root) throw new Error(`Waylode couldn't tell which repository ${cwd} belongs to, so it will not merge or remove it.`);
-  if (identityKey(root, opts) === key) throw new Error("This run worked in the repository's main worktree, so there is no separate worktree to merge or discard.");
+  if (!root)
+    throw new Error(`Waylode couldn't tell which repository ${cwd} belongs to, so it will not merge or remove it.`);
+  if (identityKey(root, opts) === key)
+    throw new Error(
+      "This run worked in the repository's main worktree, so there is no separate worktree to merge or discard.",
+    );
   return root;
 }
 
@@ -90,7 +94,7 @@ export function mergeTargetLabel(cwd: string): string | null {
   const tabs = get(repoStore).openTabs;
   const root = key ? tabs.find((tab) => identityKey(tab.path, opts) === key)?.familyRoot : null;
   const rootKey = root ? identityKey(root, opts) : "";
-  return rootKey ? tabs.find((tab) => identityKey(tab.path, opts) === rootKey)?.currentBranch ?? null : null;
+  return rootKey ? (tabs.find((tab) => identityKey(tab.path, opts) === rootKey)?.currentBranch ?? null) : null;
 }
 
 /** The main checkout's entry and the attempt's own, from one listing. */
@@ -178,7 +182,11 @@ type Ancestry = { kind: "ancestor" } | { kind: "diverged" } | { kind: "unknown";
  */
 async function baseAncestry(cwd: string, base: string, head: string): Promise<Ancestry> {
   try {
-    const row = await invoke<ProvenanceFreshness>("cmd_provenance_freshness", { repoPath: cwd, commitSha: base, baseBranch: head });
+    const row = await invoke<ProvenanceFreshness>("cmd_provenance_freshness", {
+      repoPath: cwd,
+      commitSha: base,
+      baseBranch: head,
+    });
     if (row.landed_on_base === true) return { kind: "ancestor" };
     if (row.landed_on_base === false) return { kind: "diverged" };
     return { kind: "unknown", reason: row.base_relation_reason || "the host gave no reason" };
@@ -196,12 +204,21 @@ async function baseAncestry(cwd: string, base: string, head: string): Promise<An
 async function selectRangeInCheckout(cwd: string, from: string, to: string): Promise<boolean> {
   const opts = options();
   const here = get(repoStore);
-  if (here.currentPath && identityKey(here.currentPath, opts) === identityKey(cwd, opts) && !here.isLoading && !here.error) {
+  if (
+    here.currentPath &&
+    identityKey(here.currentPath, opts) === identityKey(cwd, opts) &&
+    !here.isLoading &&
+    !here.error
+  ) {
     await repoStore.selectRangeDiff(from, to);
     return true;
   }
   let selecting: Promise<void> | undefined;
-  await repoStore.openRepo(cwd, { onReady: () => { selecting = repoStore.selectRangeDiff(from, to); } });
+  await repoStore.openRepo(cwd, {
+    onReady: () => {
+      selecting = repoStore.selectRangeDiff(from, to);
+    },
+  });
   if (!selecting) return false;
   await selecting;
   return true;
@@ -227,13 +244,21 @@ export async function openAttemptDiff(
   let truncated = false;
   let shown: AttemptDiffOpening["shown"] = "none";
   if (!ready) {
-    notices.push(`The run's worktree did not finish opening, so its changes are not shown. Open it from the task and try again.`);
+    notices.push(
+      `The run's worktree did not finish opening, so its changes are not shown. Open it from the task and try again.`,
+    );
   } else {
     const opts = options();
     const view = get(repoStore);
-    const here = view.currentPath !== null && identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) && view.selectionKind === "range" && view.selectedFilePath === `${from}...${to}`;
+    const here =
+      view.currentPath !== null &&
+      identityKey(view.currentPath, opts) === identityKey(run.cwd, opts) &&
+      view.selectionKind === "range" &&
+      view.selectedFilePath === `${from}...${to}`;
     if (!here) {
-      notices.push("The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.");
+      notices.push(
+        "The repository view moved on before this run's changes were selected, so it may not be showing them. Use View diff again.",
+      );
     } else if (view.selectedDiffError) {
       notices.push(`The diff couldn't be read: ${view.selectedDiffError}`);
     } else {
@@ -241,15 +266,21 @@ export async function openAttemptDiff(
       if (view.selectedDiffTruncated) {
         truncated = true;
         const why = view.selectedDiffTruncationReason ? ` (${view.selectedDiffTruncationReason})` : "";
-        notices.push(`Only part of this diff is shown${why}. The review covers all ${plural(review.files_changed, "file")} in ${short(from)}..${short(to)}, not just what is on screen.`);
+        notices.push(
+          `Only part of this diff is shown${why}. The review covers all ${plural(review.files_changed, "file")} in ${short(from)}..${short(to)}, not just what is on screen.`,
+        );
       }
     }
     // Asked only once the checkout is open: the host refuses an untrusted one.
     const ancestry = await baseAncestry(run.cwd, from, to);
     if (ancestry.kind === "diverged") {
-      notices.push(`${short(from)} is not an ancestor of ${short(to)}, so this diff (${short(from)}...${short(to)}, from their merge base) is not the range the review covers (${short(from)}..${short(to)}). Check that range itself before approving.`);
+      notices.push(
+        `${short(from)} is not an ancestor of ${short(to)}, so this diff (${short(from)}...${short(to)}, from their merge base) is not the range the review covers (${short(from)}..${short(to)}). Check that range itself before approving.`,
+      );
     } else if (ancestry.kind === "unknown") {
-      notices.push(`Whether ${short(from)} is an ancestor of ${short(to)} couldn't be told (${ancestry.reason}), so this diff may not be the range the review covers.`);
+      notices.push(
+        `Whether ${short(from)} is an ancestor of ${short(to)} couldn't be told (${ancestry.reason}), so this diff may not be the range the review covers.`,
+      );
     }
   }
   for (const notice of notices) toastStore.add({ kind: "warning", message: notice, duration: NOTICE_MS });
@@ -268,7 +299,11 @@ export async function reviewAttemptChanges(run: Pick<TaskRun, "id" | "cwd">): Pr
   try {
     review = await readAttemptReview(run.id);
   } catch (cause) {
-    toastStore.add({ kind: "warning", message: `This run's commits couldn't be read (${formatError(cause)}), so only its uncommitted files are shown.`, duration: NOTICE_MS });
+    toastStore.add({
+      kind: "warning",
+      message: `This run's commits couldn't be read (${formatError(cause)}), so only its uncommitted files are shown.`,
+      duration: NOTICE_MS,
+    });
     return reviewAttemptUncommitted(run);
   }
   if (review.head_oid === review.base_oid) return reviewAttemptUncommitted(run);
@@ -286,7 +321,12 @@ const SQUASH_MODE = MERGE_MODES.find((mode) => mode.mode === "squash");
  * answer is the primary button. Resolves whether to squash, or null when the
  * reader declined.
  */
-async function askHowToMerge(question: { branch: string; target: string; detail: string; destructive: boolean }): Promise<boolean | null> {
+async function askHowToMerge(question: {
+  branch: string;
+  target: string;
+  detail: string;
+  destructive: boolean;
+}): Promise<boolean | null> {
   if (!SQUASH_MODE) throw new Error("The squash merge mode is missing from the merge options.");
   const defaultSquash = squashesByDefault(question.branch);
   const plain = `Merge into ${question.target}`;
@@ -311,13 +351,18 @@ async function askHowToMerge(question: { branch: string; target: string; detail:
  * merge to it again once it has its lock. Without it the tip the listing
  * showed is what the host holds the merge to.
  */
-export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedTip?: string } = {}): Promise<WorktreeActionResult> {
+export async function mergeAttemptWorktree(
+  run: AttemptRef,
+  options: { expectedTip?: string } = {},
+): Promise<WorktreeActionResult> {
   const root = await mainCheckoutOf(run.cwd);
   const known = await repoStore.targetForPath(root, { open: false });
   const { main, own } = await listingFor(root, run.cwd);
   if (!own.branch) throw new Error("This worktree is not on a branch, so there is nothing to merge.");
   if (options.expectedTip !== undefined && own.head !== options.expectedTip) {
-    throw new Error(`The worktree moved to ${own.head.slice(0, 8)} after ${options.expectedTip.slice(0, 12)} was approved, so it is not landed. Review the new commits.`);
+    throw new Error(
+      `The worktree moved to ${own.head.slice(0, 8)} after ${options.expectedTip.slice(0, 12)} was approved, so it is not landed. Review the new commits.`,
+    );
   }
   const target = main?.branch ?? null;
   if (!target) throw new Error("The main worktree is not on a branch, so there is nothing to merge into.");
@@ -333,9 +378,11 @@ export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedT
   const merged = await mergeAndTeardown(mutationTarget, run.cwd, target, options.expectedTip ?? own.head, squash);
   if (merged.worktree_removed) await closeStranded(run.cwd);
   const parts = [mergedSentence(merged, squash)];
-  if (merged.worktree_removed && !merged.branch_deleted) parts.push(`The branch ${merged.merged_branch} was kept: ${merged.branch_error ?? "no reason was given"}`);
+  if (merged.worktree_removed && !merged.branch_deleted)
+    parts.push(`The branch ${merged.merged_branch} was kept: ${merged.branch_error ?? "no reason was given"}`);
   if (merged.cleanup_error) parts.push(merged.cleanup_error);
-  if (merged.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${merged.sweep_problems.join("; ")}`);
+  if (merged.sweep_problems?.length)
+    parts.push(`Leftovers of earlier removals were not cleared: ${merged.sweep_problems.join("; ")}`);
   if (merged.hook_error) parts.push(`The post-merge hook failed: ${merged.hook_error}`);
   return { message: parts.join(" "), worktreeRemoved: merged.worktree_removed === true };
 }
@@ -349,15 +396,27 @@ export async function mergeAttemptWorktree(run: AttemptRef, options: { expectedT
  * can tell a conflict from a refusal; any other rejection passes through, and
  * so does the store's refusal when the repository changed while it waited.
  */
-async function mergeAndTeardown(mutationTarget: MutationTarget, cwd: string, target: string, expectedTip: string, squash: boolean, requireWriteTree = false, taskId?: string): Promise<MergeTeardownResult> {
-  const outcome = await repoStore.worktreeMergeTeardown({
-    worktreePath: cwd,
-    targetBranch: target,
-    squash,
-    expectedTip,
-    ...(requireWriteTree ? { requireWriteTree: true } : {}),
-    ...(taskId ? { taskId } : {}),
-  }, mutationTarget, true);
+async function mergeAndTeardown(
+  mutationTarget: MutationTarget,
+  cwd: string,
+  target: string,
+  expectedTip: string,
+  squash: boolean,
+  requireWriteTree = false,
+  taskId?: string,
+): Promise<MergeTeardownResult> {
+  const outcome = await repoStore.worktreeMergeTeardown(
+    {
+      worktreePath: cwd,
+      targetBranch: target,
+      squash,
+      expectedTip,
+      ...(requireWriteTree ? { requireWriteTree: true } : {}),
+      ...(taskId ? { taskId } : {}),
+    },
+    mutationTarget,
+    true,
+  );
   if (outcome.ok && outcome.output) return outcome.output;
   const cause = failureOf(outcome);
   const failure = readMergeTeardownError(cause);
@@ -370,12 +429,18 @@ function mergedSentence(merged: MergeTeardownResult, squash: boolean): string {
     ? `Squashed ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch} as one commit`
     : `Merged ${plural(merged.commits_merged, "commit")} from ${merged.merged_branch} into ${merged.target_branch}`;
   const note = merged.checkout_note ? ` ${merged.checkout_note}` : "";
-  if (!merged.worktree_removed) return `${landed}; cleanup pending: ${merged.removal_error ?? "the worktree was not removed"}.${note}`;
+  if (!merged.worktree_removed)
+    return `${landed}; cleanup pending: ${merged.removal_error ?? "the worktree was not removed"}.${note}`;
   return `${landed}. The worktree was removed.${note}`;
 }
 
 /** What an unattended merge did: the commit it merged and the line the board shows. */
-export interface VerifiedMerge { head: string; message: string; beforeOid: string; afterOid: string | null }
+export interface VerifiedMerge {
+  head: string;
+  message: string;
+  beforeOid: string;
+  afterOid: string | null;
+}
 
 export interface WorktreeMergeBatchLane {
   worktree_path: string | null;
@@ -420,9 +485,7 @@ export interface WorktreeMergeBatchResult {
 }
 
 export type VerifiedBatchLaneInput = { run: AttemptRef; expectedHead: string; taskId?: string };
-export type VerifiedBatchLaneResult =
-  | { ok: true; merged: VerifiedMerge }
-  | { ok: false; cause: unknown };
+export type VerifiedBatchLaneResult = { ok: true; merged: VerifiedMerge } | { ok: false; cause: unknown };
 
 function batchOutcomeFailure(outcome: WorktreeMergeBatchOutcome): unknown {
   const message = outcome.error || `Batch merge failed for ${outcome.branch}.`;
@@ -509,8 +572,10 @@ export async function mergeVerifiedAttemptBatch(
   if (!first.expectedHead) throw new Error("No verified head was named, so nothing is merged.");
   const root = await mainCheckoutOf(first.run.cwd);
   const live = await listAllLiveRuns();
-  if (!live.complete) throw new Error("Live runs couldn't all be read, so the main worktree cannot be shown free of other sessions.");
-  if (liveRunIn(root, live.runs)) throw new Error(`Another run is working in the main worktree ${root}, so nothing is merged into it.`);
+  if (!live.complete)
+    throw new Error("Live runs couldn't all be read, so the main worktree cannot be shown free of other sessions.");
+  if (liveRunIn(root, live.runs))
+    throw new Error(`Another run is working in the main worktree ${root}, so nothing is merged into it.`);
   if (!(await repoStore.trustRepo(root))) throw new Error("The repository is not trusted, so it is not merged.");
 
   const opts = optionsForListing();
@@ -519,7 +584,9 @@ export async function mergeVerifiedAttemptBatch(
   const target = main?.branch ?? null;
   if (!main || !target) throw new Error("The main worktree is not on a branch, so there is nothing to merge into.");
   if (main.dirty_files === null || !Number.isInteger(main.dirty_files) || main.dirty_files < 0) {
-    throw new Error(`The main worktree ${root} couldn't be checked for uncommitted work, so nothing is merged into it.`);
+    throw new Error(
+      `The main worktree ${root} couldn't be checked for uncommitted work, so nothing is merged into it.`,
+    );
   }
 
   const preflightErrors = new Map<number, unknown>();
@@ -536,15 +603,22 @@ export async function mergeVerifiedAttemptBatch(
       }
       const key = identityKey(item.run.cwd, opts);
       const own = list.find((entry) => identityKey(entry.path, opts) === key);
-      if (!own) throw new Error(`${item.run.cwd} is no longer a worktree of ${root}. It may already have been merged or removed.`);
+      if (!own)
+        throw new Error(
+          `${item.run.cwd} is no longer a worktree of ${root}. It may already have been merged or removed.`,
+        );
       if (!own.branch) throw new Error("This worktree is not on a branch, so there is nothing to merge.");
       if (own.head !== item.expectedHead) {
-        throw new Error(`The worktree moved to ${own.head.slice(0, 8)} after ${item.expectedHead.slice(0, 8)} was verified, so it is not merged.`);
+        throw new Error(
+          `The worktree moved to ${own.head.slice(0, 8)} after ${item.expectedHead.slice(0, 8)} was verified, so it is not merged.`,
+        );
       }
       if (own.dirty_files !== 0) {
-        throw new Error(own.dirty_files === null
-          ? "The worktree's uncommitted changes couldn't be counted, so it is not merged."
-          : `The worktree has ${plural(own.dirty_files, "uncommitted file")} no verdict covered, so it is not merged.`);
+        throw new Error(
+          own.dirty_files === null
+            ? "The worktree's uncommitted changes couldn't be counted, so it is not merged."
+            : `The worktree has ${plural(own.dirty_files, "uncommitted file")} no verdict covered, so it is not merged.`,
+        );
       }
       if (!(await repoStore.trustRepo(item.run.cwd))) {
         throw new Error("The repository is not trusted, so it is not merged.");
@@ -615,22 +689,38 @@ function optionsForListing() {
  * when the main checkout is unreadable, or when a live attempt is working in the main checkout.
  * It never pushes: the host command it calls only merges and tears down.
  */
-export async function mergeVerifiedAttempt(run: AttemptRef, expectedHead: string, taskId?: string): Promise<VerifiedMerge> {
+export async function mergeVerifiedAttempt(
+  run: AttemptRef,
+  expectedHead: string,
+  taskId?: string,
+): Promise<VerifiedMerge> {
   if (!expectedHead) throw new Error("No verified head was named, so nothing is merged.");
   const root = await mainCheckoutOf(run.cwd);
   const known = await repoStore.targetForPath(root, { open: false });
   const { main, own } = await listingFor(root, run.cwd);
   if (!own.branch) throw new Error("This worktree is not on a branch, so there is nothing to merge.");
-  if (own.head !== expectedHead) throw new Error(`The worktree moved to ${own.head.slice(0, 8)} after ${expectedHead.slice(0, 8)} was verified, so it is not merged.`);
-  if (own.dirty_files !== 0) throw new Error(own.dirty_files === null ? "The worktree's uncommitted changes couldn't be counted, so it is not merged." : `The worktree has ${plural(own.dirty_files, "uncommitted file")} no verdict covered, so it is not merged.`);
+  if (own.head !== expectedHead)
+    throw new Error(
+      `The worktree moved to ${own.head.slice(0, 8)} after ${expectedHead.slice(0, 8)} was verified, so it is not merged.`,
+    );
+  if (own.dirty_files !== 0)
+    throw new Error(
+      own.dirty_files === null
+        ? "The worktree's uncommitted changes couldn't be counted, so it is not merged."
+        : `The worktree has ${plural(own.dirty_files, "uncommitted file")} no verdict covered, so it is not merged.`,
+    );
   const target = main?.branch ?? null;
   if (!main || !target) throw new Error("The main worktree is not on a branch, so there is nothing to merge into.");
   if (main.dirty_files === null || !Number.isInteger(main.dirty_files) || main.dirty_files < 0) {
-    throw new Error(`The main worktree ${root} couldn't be checked for uncommitted work, so nothing is merged into it.`);
+    throw new Error(
+      `The main worktree ${root} couldn't be checked for uncommitted work, so nothing is merged into it.`,
+    );
   }
   const live = await listAllLiveRuns();
-  if (!live.complete) throw new Error("Live runs couldn't all be read, so the main worktree cannot be shown free of other sessions.");
-  if (liveRunIn(root, live.runs)) throw new Error(`Another run is working in the main worktree ${root}, so nothing is merged into it.`);
+  if (!live.complete)
+    throw new Error("Live runs couldn't all be read, so the main worktree cannot be shown free of other sessions.");
+  if (liveRunIn(root, live.runs))
+    throw new Error(`Another run is working in the main worktree ${root}, so nothing is merged into it.`);
   if (!(await repoStore.trustRepo(run.cwd))) throw new Error("The repository is not trusted, so it is not merged.");
   // The head the verdict was reached for is the tip the host holds the merge to.
   const mutationTarget = await mainCheckoutTarget(root, known);
@@ -639,9 +729,11 @@ export async function mergeVerifiedAttempt(run: AttemptRef, expectedHead: string
   const merged = await mergeAndTeardown(mutationTarget, run.cwd, target, expectedHead, false, true, taskId);
   if (merged.worktree_removed) await closeStranded(run.cwd);
   const parts = [mergedSentence(merged, false)];
-  if (merged.worktree_removed && !merged.branch_deleted) parts.push(`The branch ${merged.merged_branch} was kept: ${merged.branch_error ?? "no reason was given"}`);
+  if (merged.worktree_removed && !merged.branch_deleted)
+    parts.push(`The branch ${merged.merged_branch} was kept: ${merged.branch_error ?? "no reason was given"}`);
   if (merged.cleanup_error) parts.push(merged.cleanup_error);
-  if (merged.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${merged.sweep_problems.join("; ")}`);
+  if (merged.sweep_problems?.length)
+    parts.push(`Leftovers of earlier removals were not cleared: ${merged.sweep_problems.join("; ")}`);
   if (merged.hook_error) parts.push(`The post-merge hook failed: ${merged.hook_error}`);
   // Where the target stood before and after: what a re-verify of the merged checkout is judged over.
   return { head: expectedHead, message: parts.join(" "), beforeOid: merged.before_oid, afterOid: merged.after_oid };
@@ -673,10 +765,15 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   await closeStranded(run.cwd);
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
-  if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
+  if (removed.output?.sweep_problems?.length)
+    parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
   if (own.branch?.startsWith(ATTEMPT_BRANCH_PREFIX)) {
     const deleted = await repoStore.deleteBranch(own.branch, false, mutationTarget, true);
-    parts.push(deleted.ok ? `Its branch ${own.branch} was deleted.` : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`);
+    parts.push(
+      deleted.ok
+        ? `Its branch ${own.branch} was deleted.`
+        : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`,
+    );
   } else if (own.branch) {
     parts.push(`Its branch ${own.branch} was kept.`);
   }

@@ -414,10 +414,13 @@ describe("sync frame writer: credit", () => {
     const clock = fakeClock();
     const term = fakeTerm(autoComplete);
     const sent: number[] = [];
-    const acks = createAckCoalescer((_, bytes) => sent.push(bytes), (flush) => {
-      void flush;
-      return () => {};
-    });
+    const acks = createAckCoalescer(
+      (_, bytes) => sent.push(bytes),
+      (flush) => {
+        void flush;
+        return () => {};
+      },
+    );
     const credit = createOutputCredit();
     const errors: unknown[] = [];
     const writer = createSyncFrameWriter({
@@ -564,7 +567,7 @@ describe("sync frame writer: session events", () => {
   });
 
   it("an adoption replay that starts in the middle of a block holds nothing it cannot finish", () => {
-    const { writer, term, } = setup();
+    const { writer, term } = setup();
     // The ring's tail begins inside a frame: bytes of a block whose opener was
     // trimmed away. No open was seen, so nothing is held.
     writer.push(enc(`tail of a frame${ESC}[?2026l`), noop);

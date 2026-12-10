@@ -48,7 +48,12 @@ function makeStore() {
       loadGraph: async () => {},
       evict: (path) => void graphCached.delete(path),
     },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, graphCached };
@@ -78,10 +83,34 @@ describe("closing repositories leaves nothing behind", () => {
   afterEach(() => vi.useRealTimers());
 
   const routes: Array<[string, (store: Store) => Promise<void>]> = [
-    ["closeTab", async (store) => { for (const id of ids(store)) await store.closeTab(id); }],
-    ["closeOtherTabs + closeTab", async (store) => { const [keep] = ids(store); await store.closeOtherTabs(keep); await store.closeTab(keep); }],
-    ["closeTabsToTheRight + closeTab", async (store) => { const [keep] = ids(store); await store.closeTabsToTheRight(keep); await store.closeTab(keep); }],
-    ["closeGroup", async (store) => { await store.closeGroup("batch"); }],
+    [
+      "closeTab",
+      async (store) => {
+        for (const id of ids(store)) await store.closeTab(id);
+      },
+    ],
+    [
+      "closeOtherTabs + closeTab",
+      async (store) => {
+        const [keep] = ids(store);
+        await store.closeOtherTabs(keep);
+        await store.closeTab(keep);
+      },
+    ],
+    [
+      "closeTabsToTheRight + closeTab",
+      async (store) => {
+        const [keep] = ids(store);
+        await store.closeTabsToTheRight(keep);
+        await store.closeTab(keep);
+      },
+    ],
+    [
+      "closeGroup",
+      async (store) => {
+        await store.closeGroup("batch");
+      },
+    ],
   ];
 
   for (const [name, close] of routes) {
@@ -113,7 +142,9 @@ describe("closing repositories leaves nothing behind", () => {
     for (let cycle = 0; cycle < 5; cycle += 1) {
       await openAndExercise(store, `cycle${cycle}-`, 8);
       for (const id of ids(store)) await store.closeTab(id);
-      expect({ records: store.retainedSessionRecords(), journals: harnessStore.cachedRepositories() }).toEqual(baseline);
+      expect({ records: store.retainedSessionRecords(), journals: harnessStore.cachedRepositories() }).toEqual(
+        baseline,
+      );
     }
     await vi.runOnlyPendingTimersAsync();
     expect(vi.getTimerCount()).toBe(0);

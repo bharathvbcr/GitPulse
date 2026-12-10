@@ -90,10 +90,7 @@ function rank(severity: FleetSeverity): number {
  * everywhere else: a check that could not run must not report what a check
  * that ran and passed would.
  */
-function sweepFailure(
-  facet: FleetRepoFacet | undefined,
-  snapshotError: string | null,
-): string | null {
+function sweepFailure(facet: FleetRepoFacet | undefined, snapshotError: string | null): string | null {
   if (snapshotError) return snapshotError;
   if (!facet) return null;
   if (!facet.ok) return facet.error || "the repository couldn't be read";
@@ -134,11 +131,7 @@ function scanFailure(reason: string, lastGoodAt: number | null, now: number): Ce
   return failedCell(`${reason} — last successful scan ${formatAge(lastGoodAt, now)}`);
 }
 
-function locCell(
-  metrics: FleetMetrics | null,
-  failure: string | undefined,
-  now: number,
-): FleetRow["loc"] {
+function locCell(metrics: FleetMetrics | null, failure: string | undefined, now: number): FleetRow["loc"] {
   const at = parseStamp(metrics?.loc_at);
   if (failure) return scanFailure(failure, at, now);
   if (!metrics || metrics.loc === null || at === null) return UNSCANNED;
@@ -159,11 +152,7 @@ function locCell(
   );
 }
 
-function storageCell(
-  metrics: FleetMetrics | null,
-  failure: string | undefined,
-  now: number,
-): FleetRow["storage"] {
+function storageCell(metrics: FleetMetrics | null, failure: string | undefined, now: number): FleetRow["storage"] {
   const at = parseStamp(metrics?.storage_at);
   if (failure) return scanFailure(failure, at, now);
   if (!metrics || metrics.storage_bytes === null || at === null) return UNSCANNED;
@@ -181,11 +170,7 @@ function storageCell(
   );
 }
 
-function healthCell(
-  metrics: FleetMetrics | null,
-  failure: string | undefined,
-  now: number,
-): FleetRow["health"] {
+function healthCell(metrics: FleetMetrics | null, failure: string | undefined, now: number): FleetRow["health"] {
   const at = parseStamp(metrics?.health_at);
   if (failure) return scanFailure(failure, at, now);
   if (!metrics || metrics.vulns_total === null || at === null) return UNSCANNED;
@@ -207,11 +192,7 @@ function healthCell(
   );
 }
 
-function coverageCell(
-  metrics: FleetMetrics | null,
-  failure: string | undefined,
-  now: number,
-): FleetRow["coverage"] {
+function coverageCell(metrics: FleetMetrics | null, failure: string | undefined, now: number): FleetRow["coverage"] {
   const at = parseStamp(metrics?.coverage_at);
   if (failure) return scanFailure(failure, at, now);
   if (!metrics || metrics.coverage_pct === null || at === null) return UNSCANNED;
@@ -310,9 +291,7 @@ function watchWarningFor(facts: RepoFacts): string | null {
   if (facts.watch.status === "parked") {
     return "Live updates paused: more repositories are open than Waylode watches at once. Open it to resume.";
   }
-  return facts.watch.reason
-    ? `Not receiving live updates: ${facts.watch.reason}`
-    : "Not receiving live updates.";
+  return facts.watch.reason ? `Not receiving live updates: ${facts.watch.reason}` : "Not receiving live updates.";
 }
 
 /**
@@ -328,11 +307,7 @@ function ledgerFailure(facet: FleetRepoFacet | undefined): string | undefined {
   return facet.metrics_error || "this repository's scan history couldn't be read";
 }
 
-function openRow(
-  facts: RepoFacts,
-  facet: FleetRepoFacet | undefined,
-  inputs: FleetRowInputs,
-): FleetRow {
+function openRow(facts: RepoFacts, facet: FleetRepoFacet | undefined, inputs: FleetRowInputs): FleetRow {
   const wip = repoWip(toWipInput(facts));
   const sessionFailures = inputs.scanFailures[facts.path] ?? {};
   const ledger = ledgerFailure(facet);

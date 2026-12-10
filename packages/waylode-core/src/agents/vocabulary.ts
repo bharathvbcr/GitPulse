@@ -94,10 +94,7 @@ export const ATTENTION_EVENTS = {
   prompt_submitted: { kind: "clear", urgency: "clear", label: "Working again" },
   tool_finished: { kind: "clear", urgency: "clear", label: "Working again" },
   session_ended: { kind: "clear", urgency: "clear", label: "Session ended" },
-} as const satisfies Record<
-  string,
-  { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }
->;
+} as const satisfies Record<string, { kind: AttentionKind | "clear"; urgency: AttentionUrgency; label: string }>;
 
 export interface SessionAttention {
   kind: AttentionKind;

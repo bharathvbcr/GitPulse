@@ -266,11 +266,9 @@ function idleWakeups(pids, seconds) {
   if (pids.length === 0) return null;
   let total = 0;
   for (const pid of pids) {
-    const result = spawnSync(
-      "top",
-      ["-l", "2", "-s", String(seconds), "-pid", String(pid), "-stats", "pid,idlew"],
-      { encoding: "utf8" },
-    );
+    const result = spawnSync("top", ["-l", "2", "-s", String(seconds), "-pid", String(pid), "-stats", "pid,idlew"], {
+      encoding: "utf8",
+    });
     const lines = (result.stdout ?? "").split("\n").filter((line) => new RegExp(`^${pid}\\s`).test(line.trim()));
     const last = lines[lines.length - 1];
     if (!last) return null;
@@ -315,7 +313,12 @@ function makeSyntheticRepo(dir, files) {
     GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
     GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
   });
-  for (const args of [["init", "--quiet"], ["config", "--local", "commit.gpgsign", "false"], ["config", "--local", "gc.auto", "0"], ["config", "--local", "maintenance.auto", "false"]]) {
+  for (const args of [
+    ["init", "--quiet"],
+    ["config", "--local", "commit.gpgsign", "false"],
+    ["config", "--local", "gc.auto", "0"],
+    ["config", "--local", "maintenance.auto", "false"],
+  ]) {
     if (git(dir, args, env).status !== 0) throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
   }
   const perDir = 200;
@@ -326,7 +329,10 @@ function makeSyntheticRepo(dir, files) {
       writeFileSync(join(sub, `file${i}.rs`), `pub fn f${group}_${i}() -> u32 { ${group * 1000 + i} }\n`);
     }
   }
-  for (const args of [["add", "-A"], ["commit", "--quiet", "-m", "synthetic"]]) {
+  for (const args of [
+    ["add", "-A"],
+    ["commit", "--quiet", "-m", "synthetic"],
+  ]) {
     if (git(dir, args, env).status !== 0) throw new Error(`git ${args.join(" ")} failed in the synthetic source`);
   }
 }
@@ -418,7 +424,9 @@ async function main() {
       }
       // Is the untracked cache really in effect? Its index extension is `UNTR`.
       for (const { variant, dir } of variantClones) {
-        row.variants[variant.name].index_has_untracked_cache = readFileSync(join(dir, ".git", "index")).includes("UNTR");
+        row.variants[variant.name].index_has_untracked_cache = readFileSync(join(dir, ".git", "index")).includes(
+          "UNTR",
+        );
       }
       // Give a freshly started daemon a moment to finish its initial scan.
       await new Promise((done) => setTimeout(done, 1500));
@@ -489,15 +497,18 @@ function printReport(report) {
       `${report.host.cpus} cpus, load average ${report.host.loadavg_start[0].toFixed(1)} at start`,
   );
   for (const row of report.repos) {
-    console.log(`\n${row.repo} (${row.tracked_files} tracked files). ms, min / p50 of warm rounds; cold = first status`);
-    console.log("variant         cold   gitpulse(min/p50)   plain(min/p50)   (* = UNTR extension present in the index)");
+    console.log(
+      `\n${row.repo} (${row.tracked_files} tracked files). ms, min / p50 of warm rounds; cold = first status`,
+    );
+    console.log(
+      "variant         cold   gitpulse(min/p50)   plain(min/p50)   (* = UNTR extension present in the index)",
+    );
     const base = row.variants.default;
     for (const [name, result] of Object.entries(row.variants)) {
       const warm = /** @type {{ gitpulse: Summary, plain: Summary }} */ (result);
       const baseWarm = /** @type {{ gitpulse: Summary, plain: Summary }} */ (base);
       /** @param {Mode} mode */
-      const speed = (mode) =>
-        baseWarm[mode].min > 0 ? ` ${(warm[mode].min / baseWarm[mode].min).toFixed(2)}x` : "";
+      const speed = (mode) => (baseWarm[mode].min > 0 ? ` ${(warm[mode].min / baseWarm[mode].min).toFixed(2)}x` : "");
       console.log(
         `${name.padEnd(15)}${result.index_has_untracked_cache ? "*" : " "}${fmt(result.cold_ms).padStart(6)}   ${fmt(warm.gitpulse.min).padStart(7)} / ${fmt(warm.gitpulse.p50).padEnd(7)}${speed("gitpulse").padEnd(7)} ${fmt(warm.plain.min).padStart(7)} / ${fmt(warm.plain.p50).padEnd(7)}${speed("plain")}`,
       );

@@ -55,12 +55,8 @@ describe("parseSuspectsPayload", () => {
   });
 
   it("refuses a corrupt scope rather than reading zeroes off it", () => {
-    expect(() => parseSuspectsPayload({ response: envelope(), scope: "nope" })).toThrow(
-      /corrupt scope/,
-    );
-    expect(() => parseSuspectsPayload({ response: envelope(), scope: [] })).toThrow(
-      /corrupt scope/,
-    );
+    expect(() => parseSuspectsPayload({ response: envelope(), scope: "nope" })).toThrow(/corrupt scope/);
+    expect(() => parseSuspectsPayload({ response: envelope(), scope: [] })).toThrow(/corrupt scope/);
   });
 
   it("carries the refusals through, because they are why the list is a lower bound", () => {

@@ -25,7 +25,7 @@ describe("HygienePanel failure reporting", () => {
   });
 
   it("formats the ignore-rule copy failure through the shared formatter", () => {
-    expect(source).toMatch(/catch \(e\) \{ error = formatError\(e\); \}/);
+    expect(source).toMatch(/catch \(e\) \{\s*error = formatError\(e\);\s*\}/);
   });
 });
 

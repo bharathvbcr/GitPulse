@@ -1,12 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import {
-  DEFAULT_MONO_STACK,
-  DEFAULT_UI_STACK,
-  fontStack,
-  isFamilyInstalled,
-  normalizeFamily,
-} from "./fonts";
+import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, isFamilyInstalled, normalizeFamily } from "./fonts";
 import { densityFromLegacy, isDensity, rowDensity } from "./density";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");

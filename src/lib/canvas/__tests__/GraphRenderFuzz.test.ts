@@ -21,7 +21,7 @@ function lcg(seed: number): () => number {
 }
 
 function hostileRow(id: string, rnd: () => number): VisualCommitRow {
-  const pick = <T,>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
+  const pick = <T>(arr: T[]): T => arr[Math.floor(rnd() * arr.length)];
   return {
     id,
     parent_ids: [],

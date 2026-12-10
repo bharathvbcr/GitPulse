@@ -53,10 +53,7 @@ export function sanitizeViewOrder(value: unknown): ViewTab[] {
 }
 
 /** Orders `items` according to `order`, appending unmentioned items in input order. */
-export function orderedViewNav(
-  order?: readonly ViewTab[],
-  items: readonly ViewNavItem[] = VIEW_NAV,
-): ViewNavItem[] {
+export function orderedViewNav(order?: readonly ViewTab[], items: readonly ViewNavItem[] = VIEW_NAV): ViewNavItem[] {
   if (!order || order.length === 0) return [...items];
   const byId = new Map(items.map((item) => [item.id, item]));
   const result: ViewNavItem[] = [];
@@ -85,10 +82,7 @@ export function viewNavCoversAllTabs(items: readonly ViewNavItem[] = VIEW_NAV): 
   return VIEW_TABS.every((tab) => unique.has(tab));
 }
 
-export function viewNavItemFor(
-  tab: ViewTab,
-  items: readonly ViewNavItem[] = VIEW_NAV,
-): ViewNavItem | undefined {
+export function viewNavItemFor(tab: ViewTab, items: readonly ViewNavItem[] = VIEW_NAV): ViewNavItem | undefined {
   return items.find((item) => item.id === tab);
 }
 

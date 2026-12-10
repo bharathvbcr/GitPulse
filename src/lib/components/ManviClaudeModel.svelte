@@ -113,7 +113,10 @@
         name="manvi-model"
         checked={Boolean(choice)}
         disabled={working || !canChoose}
-        onchange={() => void run(async () => { await harnessStore.useManvi("cloud"); })}
+        onchange={() =>
+          void run(async () => {
+            await harnessStore.useManvi("cloud");
+          })}
       />
       Claude API
     </label>
@@ -125,7 +128,8 @@
   {/if}
   {#if manvi && manviReadable && manvi.shadowed_by.length > 0}
     <p class="text-meta text-textMuted" data-testid="manvi-use-shadowed">
-      {manvi.shadowed_by.join(", ")} {manvi.shadowed_by.length === 1 ? "is" : "are"} set in this app's environment and win over the saved choice.
+      {manvi.shadowed_by.join(", ")}
+      {manvi.shadowed_by.length === 1 ? "is" : "are"} set in this app's environment and win over the saved choice.
     </p>
   {/if}
 
@@ -145,11 +149,10 @@
       </select>
     </label>
     <p class="text-meta text-textMuted">
-      Task suggestions and Manvi's own model calls are billed to {account ? "this account" : "this key"}.
-      Waylode's own AI features (commit messages, commit explanations, branch names, health and
-      coverage plans) use this model too, so their diffs are sent to the Claude API through Manvi.
-      Claude Code agents Manvi launches keep their own login. Manvi keeps the key from every program it
-      starts.
+      Task suggestions and Manvi's own model calls are billed to {account ? "this account" : "this key"}. Waylode's own
+      AI features (commit messages, commit explanations, branch names, health and coverage plans) use this model too, so
+      their diffs are sent to the Claude API through Manvi. Claude Code agents Manvi launches keep their own login.
+      Manvi keeps the key from every program it starts.
     </p>
   {/if}
 
@@ -160,7 +163,9 @@
       <div class="space-y-0.5" data-testid="manvi-claude-account">
         <div>
           Using Anthropic account <span class="font-mono">{account.name}</span>
-          from <span class="font-mono">~/.anthropic-accounts</span>{account.source === "default" ? " (its default)" : ` (${account.source})`}.
+          from <span class="font-mono">~/.anthropic-accounts</span>{account.source === "default"
+            ? " (its default)"
+            : ` (${account.source})`}.
         </div>
         <div class="text-textMuted">
           {#if account.workspace}
@@ -169,7 +174,9 @@
             No workspace id is recorded for this account; requests use the organisation's default workspace.
           {/if}
         </div>
-        <div class="text-textMuted">Change it with <span class="font-mono">anthropic-account</span>; Waylode never reads the key.</div>
+        <div class="text-textMuted">
+          Change it with <span class="font-mono">anthropic-account</span>; Waylode never reads the key.
+        </div>
         {#if keySaved}
           <div class="flex items-center gap-2 text-textMuted" data-testid="manvi-claude-unused-key">
             <span>A key is also saved in Waylode's Keychain entry; it is not used while this account is.</span>
@@ -204,30 +211,30 @@
       </span>
     {/if}
     {#if status && !registryInUse}
-    <form
-      class="flex items-center gap-2"
-      onsubmit={(event) => {
-        event.preventDefault();
-        saveKey();
-      }}
-    >
-      <input
-        type="password"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
-        class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
-        bind:value={draft}
-        disabled={working}
-      />
-      <button
-        type="submit"
-        class="px-2 py-0.5 rounded border border-border hover:border-accent disabled:opacity-50"
-        disabled={working || !draft.trim()}
+      <form
+        class="flex items-center gap-2"
+        onsubmit={(event) => {
+          event.preventDefault();
+          saveKey();
+        }}
       >
-        {working ? "Saving…" : "Save key"}
-      </button>
-    </form>
+        <input
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder={keySaved ? "Replace with a new key (sk-ant-…)" : "Anthropic API key (sk-ant-…)"}
+          class="flex-1 min-w-0 bg-background border border-border rounded px-1.5 py-0.5"
+          bind:value={draft}
+          disabled={working}
+        />
+        <button
+          type="submit"
+          class="px-2 py-0.5 rounded border border-border hover:border-accent disabled:opacity-50"
+          disabled={working || !draft.trim()}
+        >
+          {working ? "Saving…" : "Save key"}
+        </button>
+      </form>
     {/if}
     {#if error}
       <p class="text-danger">{error}</p>

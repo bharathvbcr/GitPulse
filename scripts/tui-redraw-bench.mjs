@@ -190,7 +190,10 @@ function dsrProbe(stdin, stdout) {
     }
   };
   stdin.on("data", onData);
-  const send = () => { pending.push(performance.now()); stdout.write(DSR); };
+  const send = () => {
+    pending.push(performance.now());
+    stdout.write(DSR);
+  };
   const timer = setInterval(send, DSR_EVERY_MS);
   return {
     samples,
@@ -237,10 +240,13 @@ function frameProbe(stdin, stdout) {
       const before = replies.length;
       stdout.write(`\u001b]${FRAME_OSC};frames-stop\u0007`);
       const deadline = performance.now() + FRAME_REPLY_MS;
-      while (replies.length === before && performance.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+      while (replies.length === before && performance.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 5));
       return replies.length > before ? replies[replies.length - 1] : null;
     },
-    close() { stdin.off("data", onData); },
+    close() {
+      stdin.off("data", onData);
+    },
   };
 }
 
@@ -279,13 +285,18 @@ async function runRedraw(args, stdin, stdout, periodMs) {
   let skipped = 0;
   let bytes = 0;
   let blocked = false;
-  stdout.on("drain", () => { blocked = false; });
+  stdout.on("drain", () => {
+    blocked = false;
+  });
   for (let index = 0; ; index += 1) {
     const due = start + index * period;
     if (due - start >= seconds * 1000) break;
     const wait = due - performance.now();
     if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-    if (blocked) { skipped += 1; continue; }
+    if (blocked) {
+      skipped += 1;
+      continue;
+    }
     const text = frame(index, cols, rows);
     bytes += Buffer.byteLength(text);
     written += 1;
@@ -297,7 +308,17 @@ async function runRedraw(args, stdin, stdout, periodMs) {
   frames?.close();
   stdout.write("\u001b[?25h\u001b[?1049l");
   /** @type {ModeResult} */
-  const result = { wall_s: wall, cols, rows, hz, frames_written: written, frames_skipped: skipped, bytes, dsr: probe.samples, dsr_lost: lost };
+  const result = {
+    wall_s: wall,
+    cols,
+    rows,
+    hz,
+    frames_written: written,
+    frames_skipped: skipped,
+    bytes,
+    dsr: probe.samples,
+    dsr_lost: lost,
+  };
   if (paced && paced.n > 0) {
     Object.assign(result, {
       dropped_frame_fraction: paced.fraction,
@@ -346,8 +367,10 @@ async function runIdle(args, stdout) {
 async function measure(args) {
   if (process.platform !== "darwin") throw new Error("ps -M per-thread times are read on macOS only");
   if (!MODES.includes(args.mode)) throw new Error(`--mode must be one of ${MODES.join(", ")}`);
-  if (!ARMS.includes(args.arm)) throw new Error(`--arm must be one of ${ARMS.join(", ")} (Settings > GPU terminal rendering)`);
-  if (!["true", "false"].includes(args.transparency)) throw new Error("--transparency must be true or false (the build's allowTransparency)");
+  if (!ARMS.includes(args.arm))
+    throw new Error(`--arm must be one of ${ARMS.join(", ")} (Settings > GPU terminal rendering)`);
+  if (!["true", "false"].includes(args.transparency))
+    throw new Error("--transparency must be true or false (the build's allowTransparency)");
   const pid = Number(args.webcontentPid);
   if (!Number.isInteger(pid) || pid <= 1) throw new Error("--webcontent-pid is the test app's WebContent process id");
   if (!args.out) throw new Error("--out <file.jsonl> is required; stdout is the screen under test");
@@ -362,9 +385,12 @@ async function measure(args) {
   /** @type {ModeResult} */
   let result;
   try {
-    result = args.mode === "redraw" ? await runRedraw(args, stdin, stdout, periodMs)
-      : args.mode === "flood" ? await runFlood(args, stdin, stdout)
-        : await runIdle(args, stdout);
+    result =
+      args.mode === "redraw"
+        ? await runRedraw(args, stdin, stdout, periodMs)
+        : args.mode === "flood"
+          ? await runFlood(args, stdin, stdout)
+          : await runIdle(args, stdout);
   } finally {
     stdin.setRawMode(false);
     stdin.pause();
@@ -387,7 +413,9 @@ async function measure(args) {
     host: { load_start: load, load_end: loadavg()[0], cpus: cpus().length },
   };
   appendFileSync(args.out, `${JSON.stringify(record)}\n`);
-  stdout.write(`\r\n${args.mode}/${args.arm}: main thread ${record.main_thread_cpu_s.toFixed(2)} CPU-s over ${result.wall_s.toFixed(1)} s — appended to ${args.out}\r\n`);
+  stdout.write(
+    `\r\n${args.mode}/${args.arm}: main thread ${record.main_thread_cpu_s.toFixed(2)} CPU-s over ${result.wall_s.toFixed(1)} s — appended to ${args.out}\r\n`,
+  );
 }
 
 /**
@@ -423,7 +451,8 @@ export function verdict(records) {
   /** @type {string[]} */
   const missing = [];
   const valid = records.filter((record) => !record.dsr_lost && (record.mode === "idle" || (record.dsr_n ?? 0) > 0));
-  if (valid.length !== records.length) missing.push(`${records.length - valid.length} run(s) lost a DSR reply and were dropped`);
+  if (valid.length !== records.length)
+    missing.push(`${records.length - valid.length} run(s) lost a DSR reply and were dropped`);
   /** @param {string} mode @param {string} arm */
   const pick = (mode, arm) => valid.filter((record) => record.mode === mode && record.arm === arm);
   for (const mode of MODES) {
@@ -431,16 +460,26 @@ export function verdict(records) {
       const n = pick(mode, arm).length;
       if (n < MIN_RUNS) missing.push(`${mode}/${arm}: ${n} run(s), need ${MIN_RUNS}`);
     }
-    const order = valid.filter((record) => record.mode === mode).sort((a, b) => a.at.localeCompare(b.at)).map((record) => record.arm);
+    const order = valid
+      .filter((record) => record.mode === mode)
+      .sort((a, b) => a.at.localeCompare(b.at))
+      .map((record) => record.arm);
     let streak = 0;
     for (let i = 0; i < order.length; i += 1) {
       streak = i > 0 && order[i] === order[i - 1] ? streak + 1 : 1;
-      if (streak > 2) { missing.push(`${mode}: not interleaved (${streak} ${order[i]} runs in a row)`); break; }
+      if (streak > 2) {
+        missing.push(`${mode}: not interleaved (${streak} ${order[i]} runs in a row)`);
+        break;
+      }
     }
   }
-  if (new Set(valid.map((record) => record.transparency)).size > 1) missing.push("the arms ran with different allowTransparency settings");
+  if (new Set(valid.map((record) => record.transparency)).size > 1)
+    missing.push("the arms ran with different allowTransparency settings");
   /** @param {string} mode @param {(record: BenchRecord) => unknown} read @param {(values: unknown[]) => number | null} best @returns {Pair} */
-  const pair = (mode, read, best) => ({ dom: best(pick(mode, "dom").map(read)), webgl: best(pick(mode, "webgl").map(read)) });
+  const pair = (mode, read, best) => ({
+    dom: best(pick(mode, "dom").map(read)),
+    webgl: best(pick(mode, "webgl").map(read)),
+  });
   const figures = {
     redraw_main_cpu_s: pair("redraw", (record) => record.main_thread_cpu_s, minOf),
     redraw_dsr_p95_ms_proxy_for_echo: pair("redraw", (record) => record.dsr_p95_ms, minOf),
@@ -450,9 +489,11 @@ export function verdict(records) {
   };
   for (const [name, { dom, webgl }] of Object.entries(figures)) {
     if (dom !== null && webgl !== null) continue;
-    missing.push(name === "dropped_frame_fraction"
-      ? "dropped-frame fraction not measured (the terminal did not answer the OSC 7700 frame probe)"
-      : `${name}: no figure for ${dom === null ? "dom" : "webgl"}`);
+    missing.push(
+      name === "dropped_frame_fraction"
+        ? "dropped-frame fraction not measured (the terminal did not answer the OSC 7700 frame probe)"
+        : `${name}: no figure for ${dom === null ? "dom" : "webgl"}`,
+    );
   }
   if (missing.length) return { decided: false, ships: null, reasons: missing, figures };
   /** @param {Pair} figure @returns {{ dom: number, webgl: number }} */
@@ -464,7 +505,8 @@ export function verdict(records) {
   const idle = both(figures.idle_main_cpu_pct_of_core);
   /** @type {string[]} */
   const reasons = [];
-  if (!(cpu.webgl * 2 <= cpu.dom)) reasons.push(`main-thread CPU ${cpu.webgl.toFixed(2)} s vs DOM ${cpu.dom.toFixed(2)} s is not 2x lower`);
+  if (!(cpu.webgl * 2 <= cpu.dom))
+    reasons.push(`main-thread CPU ${cpu.webgl.toFixed(2)} s vs DOM ${cpu.dom.toFixed(2)} s is not 2x lower`);
   if (echo.webgl > echo.dom) reasons.push("echo p95 (DSR proxy) is worse");
   if (dropped.webgl > dropped.dom) reasons.push("dropped-frame fraction is worse");
   if (flood.webgl < flood.dom) reasons.push("flood throughput is worse");
@@ -476,7 +518,10 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.summarize) {
     /** @type {BenchRecord[]} */
-    const records = readFileSync(args.summarize, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const records = readFileSync(args.summarize, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
     const result = verdict(records);
     console.log(JSON.stringify(result, null, 2));
     process.exitCode = result.decided ? (result.ships ? 0 : 1) : 2;

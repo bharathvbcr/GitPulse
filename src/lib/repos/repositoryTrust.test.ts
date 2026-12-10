@@ -91,14 +91,14 @@ describe("repository trust approval", () => {
     const { calls, invokeFn } = invoker(worktree);
     vi.mocked(askConfirm).mockResolvedValue(true);
     await expect(requestRepositoryTrust("/alias", "Trust and Open", invokeFn)).resolves.toBe(worktree.path);
-    expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
+    expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
     expect(calls[1].args).toEqual({ repoPath: worktree.path, expectedIdentity: worktree.identity });
   });
 
   it("asks nothing and grants nothing for a checkout already covered", async () => {
     const { calls, invokeFn } = invoker({ ...worktree, scope: "repository" });
     await expect(requestRepositoryTrust(worktree.path, "Trust and Open", invokeFn)).resolves.toBe(worktree.path);
-    expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+    expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
     expect(askConfirm).not.toHaveBeenCalled();
   });
 
@@ -106,7 +106,7 @@ describe("repository trust approval", () => {
     const { calls, invokeFn } = invoker(main);
     vi.mocked(askConfirm).mockResolvedValue(false);
     await expect(requestRepositoryTrust(main.path, "Trust and Open", invokeFn)).resolves.toBeNull();
-    expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+    expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
   });
 
   describe("an inert repository", () => {
@@ -127,7 +127,7 @@ describe("repository trust approval", () => {
       vi.mocked(askConfirm).mockResolvedValue(true);
       await expect(requestRepositoryTrust(inert.path, "Trust Repository", invokeFn)).resolves.toBe(inert.path);
       expect(askConfirm).toHaveBeenCalledTimes(1);
-      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
     });
 
     it("says what already works, in the words the app uses for it", async () => {
@@ -147,7 +147,7 @@ describe("repository trust approval", () => {
       const { calls, invokeFn } = invoker({ ...main, scope: "folder" });
       await expect(requestRepositoryTrust(main.path, "Trust and Open", invokeFn)).resolves.toBe(main.path);
       expect(askConfirm).not.toHaveBeenCalled();
-      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
     });
   });
 
@@ -166,7 +166,7 @@ describe("repository trust approval", () => {
       const { calls, invokeFn } = invoker({ ...legacy, worktrees: 1 });
       await expect(requestRepositoryTrust(legacy.path, "Trust and Open", invokeFn)).resolves.toBe(legacy.path);
       expect(askConfirm).not.toHaveBeenCalled();
-      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
     });
 
     it("offers an extension that names what is currently unreadable", async () => {
@@ -191,7 +191,7 @@ describe("repository trust approval", () => {
       const { calls, invokeFn } = invoker(legacy);
       vi.mocked(askConfirm).mockResolvedValue(true);
       await expect(requestRepositoryTrust(legacy.path, "Trust and Open", invokeFn)).resolves.toBe(legacy.path);
-      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
       expect(calls[1].args).toEqual({ repoPath: legacy.path, expectedIdentity: legacy.identity });
     });
 
@@ -202,7 +202,7 @@ describe("repository trust approval", () => {
       const { calls, invokeFn } = invoker(legacy);
       vi.mocked(askConfirm).mockResolvedValue(false);
       await expect(requestRepositoryTrust(legacy.path, "Trust and Open", invokeFn)).resolves.toBe(legacy.path);
-      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
     });
   });
   // The reason a repository is not allowed automatically is computed by the
@@ -223,7 +223,7 @@ describe("repository trust approval", () => {
     it("shows the reason as bounded plain text, without control characters", async () => {
       const hostile = `core.hooksPath \u001b[31m\u0007\u202eevil\n${"x".repeat(500)}`;
       const message = await messageFor({ ...main, not_inert: hostile });
-      const line = message.split("\n").find(row => row.startsWith("Not allowed automatically:")) ?? "";
+      const line = message.split("\n").find((row) => row.startsWith("Not allowed automatically:")) ?? "";
       expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
       expect(Array.from(line).length).toBeLessThan(160);
       expect(plainReason(hostile).endsWith("\u2026")).toBe(true);
@@ -245,19 +245,49 @@ describe("repository trust approval", () => {
 
     it("takes the parent from the common Git directory, not from a linked worktree", () => {
       expect(parentOf(main)).toBeNull();
-      expect(parentOf({ ...main, path: "/code/repo", common_dir: "/code/repo/.git", git_dir: "/code/repo/.git" })).toBe("/code");
-      expect(parentOf({ ...main, path: "/code/repo/wt", common_dir: "/code/repo/.git", git_dir: "/code/repo/.git/worktrees/wt" })).toBe("/code");
+      expect(parentOf({ ...main, path: "/code/repo", common_dir: "/code/repo/.git", git_dir: "/code/repo/.git" })).toBe(
+        "/code",
+      );
+      expect(
+        parentOf({
+          ...main,
+          path: "/code/repo/wt",
+          common_dir: "/code/repo/.git",
+          git_dir: "/code/repo/.git/worktrees/wt",
+        }),
+      ).toBe("/code");
       expect(parentOf({ ...main, common_dir: "/srv/git/project.git" })).toBe("/srv/git");
     });
 
     it("offers nothing for a bare drive or a folder inside a Git directory", () => {
-      expect(parentOf({ ...main, path: "C:\\repo", common_dir: "C:\\repo\\.git", git_dir: "C:\\repo\\.git" })).toBeNull();
-      expect(parentOf({ ...main, path: "D:\\code\\repo", common_dir: "D:\\code\\repo\\.git", git_dir: "D:\\code\\repo\\.git" })).toBe("D:\\code");
+      expect(
+        parentOf({ ...main, path: "C:\\repo", common_dir: "C:\\repo\\.git", git_dir: "C:\\repo\\.git" }),
+      ).toBeNull();
+      expect(
+        parentOf({
+          ...main,
+          path: "D:\\code\\repo",
+          common_dir: "D:\\code\\repo\\.git",
+          git_dir: "D:\\code\\repo\\.git",
+        }),
+      ).toBe("D:\\code");
       // A submodule's Git directory lives inside its superproject's.
-      expect(parentOf({ ...main, path: "/code/super/sub", common_dir: "/code/super/.git/modules/sub", git_dir: "/code/super/.git/modules/sub" })).toBeNull();
+      expect(
+        parentOf({
+          ...main,
+          path: "/code/super/sub",
+          common_dir: "/code/super/.git/modules/sub",
+          git_dir: "/code/super/.git/modules/sub",
+        }),
+      ).toBeNull();
     });
 
-    const nested: TrustPreview = { ...main, path: "/code/repo", git_dir: "/code/repo/.git", common_dir: "/code/repo/.git" };
+    const nested: TrustPreview = {
+      ...main,
+      path: "/code/repo",
+      git_dir: "/code/repo/.git",
+      common_dir: "/code/repo/.git",
+    };
 
     it("offers it only when the backend allows that folder, and grants it through the native confirm", async () => {
       const { calls, invokeFn } = invoker(nested, {
@@ -276,9 +306,12 @@ describe("repository trust approval", () => {
       const asked = vi.mocked(askChoice).mock.calls[0][0];
       expect(asked.alternateLabel).toBe("Trust code");
       expect(asked.message).toContain("/code");
-      expect(calls.map(call => call.command)).toContain("cmd_grant_trusted_folder");
-      expect(calls.map(call => call.command)).not.toContain("cmd_grant_repository_trust");
-      expect(calls.find(call => call.command === "cmd_grant_trusted_folder")?.args).toEqual({ path: "/code", expectedIdentity: "folder-identity" });
+      expect(calls.map((call) => call.command)).toContain("cmd_grant_trusted_folder");
+      expect(calls.map((call) => call.command)).not.toContain("cmd_grant_repository_trust");
+      expect(calls.find((call) => call.command === "cmd_grant_trusted_folder")?.args).toEqual({
+        path: "/code",
+        expectedIdentity: "folder-identity",
+      });
     });
 
     it("returns null when the folder approval is declined in the native dialog", async () => {
@@ -291,7 +324,10 @@ describe("repository trust approval", () => {
     });
 
     it.each([
-      ["the backend refuses the folder", { ...folderPreview, path: "/code", refused: "the home folder cannot be a trusted folder" }],
+      [
+        "the backend refuses the folder",
+        { ...folderPreview, path: "/code", refused: "the home folder cannot be a trusted folder" },
+      ],
       ["the folder is already trusted", { ...folderPreview, path: "/code", trusted: true }],
       ["the inspection returned nothing", undefined],
     ])("does not offer it when %s", async (_why, inspected) => {
@@ -300,71 +336,81 @@ describe("repository trust approval", () => {
       await requestRepositoryTrust(nested.path, "Trust Repository", invokeFn);
       expect(askChoice).not.toHaveBeenCalled();
       expect(askConfirm).toHaveBeenCalledTimes(1);
-      expect(calls.map(call => call.command)).toContain("cmd_inspect_trusted_folder");
+      expect(calls.map((call) => call.command)).toContain("cmd_inspect_trusted_folder");
     });
 
     it("does not offer it for a revoked repository, which a folder cannot admit", async () => {
-      const { calls, invokeFn } = invoker({ ...nested, always_ask: true }, { cmd_inspect_trusted_folder: { ...folderPreview, path: "/code" } });
+      const { calls, invokeFn } = invoker(
+        { ...nested, always_ask: true },
+        { cmd_inspect_trusted_folder: { ...folderPreview, path: "/code" } },
+      );
       vi.mocked(askConfirm).mockResolvedValue(false);
       await requestRepositoryTrust(nested.path, "Trust Repository", invokeFn);
       expect(askChoice).not.toHaveBeenCalled();
-      expect(calls.map(call => call.command)).not.toContain("cmd_inspect_trusted_folder");
+      expect(calls.map((call) => call.command)).not.toContain("cmd_inspect_trusted_folder");
     });
 
     it("does not offer it when extending an older approval", async () => {
-      const { calls, invokeFn } = invoker({ ...nested, scope: "checkout", worktrees: 2 }, { cmd_inspect_trusted_folder: { ...folderPreview, path: "/code" } });
+      const { calls, invokeFn } = invoker(
+        { ...nested, scope: "checkout", worktrees: 2 },
+        { cmd_inspect_trusted_folder: { ...folderPreview, path: "/code" } },
+      );
       vi.mocked(askConfirm).mockResolvedValue(false);
       await requestRepositoryTrust(nested.path, "Trust Repository", invokeFn);
       expect(askChoice).not.toHaveBeenCalled();
-      expect(calls.map(call => call.command)).not.toContain("cmd_inspect_trusted_folder");
+      expect(calls.map((call) => call.command)).not.toContain("cmd_inspect_trusted_folder");
     });
 
     it("still grants the repository when the person picks the primary answer", async () => {
       const { calls, invokeFn } = invoker(nested, { cmd_inspect_trusted_folder: { ...folderPreview, path: "/code" } });
       vi.mocked(askChoice).mockResolvedValue("confirm");
       await expect(requestRepositoryTrust(nested.path, "Trust Repository", invokeFn)).resolves.toBe(nested.path);
-      expect(calls.map(call => call.command)).toContain("cmd_grant_repository_trust");
+      expect(calls.map((call) => call.command)).toContain("cmd_grant_repository_trust");
     });
   });
-describe("announcing a grant", () => {
-  beforeEach(() => {
-    vi.mocked(askConfirm).mockReset();
-    vi.mocked(askChoice).mockReset();
+  describe("announcing a grant", () => {
+    beforeEach(() => {
+      vi.mocked(askConfirm).mockReset();
+      vi.mocked(askChoice).mockReset();
+    });
+
+    it("is announced for every approval recorded, so the sidebar notice can re-read, and not for a decline or an early pass", async () => {
+      const { trustGranted } = await import("./trustExtension");
+      const { get } = await import("svelte/store");
+      const before = get(trustGranted)?.count ?? 0;
+      vi.mocked(askConfirm).mockResolvedValue(true);
+      await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
+      expect(get(trustGranted)).toEqual({ path: inert.path, count: before + 1 });
+      vi.mocked(askConfirm).mockResolvedValue(false);
+      await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
+      await requestRepositoryTrust(main.path, "Trust Repository", invoker({ ...main, scope: "repository" }).invokeFn);
+      expect(get(trustGranted)?.count).toBe(before + 1);
+    });
   });
 
-  it("is announced for every approval recorded, so the sidebar notice can re-read, and not for a decline or an early pass", async () => {
-    const { trustGranted } = await import("./trustExtension");
-    const { get } = await import("svelte/store");
-    const before = get(trustGranted)?.count ?? 0;
-    vi.mocked(askConfirm).mockResolvedValue(true);
-    await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
-    expect(get(trustGranted)).toEqual({ path: inert.path, count: before + 1 });
-    vi.mocked(askConfirm).mockResolvedValue(false);
-    await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
-    await requestRepositoryTrust(main.path, "Trust Repository", invoker({ ...main, scope: "repository" }).invokeFn);
-    expect(get(trustGranted)?.count).toBe(before + 1);
-  });
-});
+  describe("a launch that only starts a session", () => {
+    beforeEach(() => {
+      vi.mocked(askConfirm).mockReset();
+      vi.mocked(askChoice).mockReset();
+    });
 
-describe("a launch that only starts a session", () => {
-  beforeEach(() => {
-    vi.mocked(askConfirm).mockReset();
-    vi.mocked(askChoice).mockReset();
-  });
+    it("passes on an older approval without offering the worktree extension", async () => {
+      const { calls, invokeFn } = invoker(legacy);
+      await expect(
+        requestRepositoryTrust(legacy.path, "Trust Repository", invokeFn, { offerExtension: false }),
+      ).resolves.toBe(legacy.path);
+      expect(askConfirm).not.toHaveBeenCalled();
+      expect(askChoice).not.toHaveBeenCalled();
+      expect(calls.map((call) => call.command)).toEqual(["cmd_repository_trust"]);
+    });
 
-  it("passes on an older approval without offering the worktree extension", async () => {
-    const { calls, invokeFn } = invoker(legacy);
-    await expect(requestRepositoryTrust(legacy.path, "Trust Repository", invokeFn, { offerExtension: false })).resolves.toBe(legacy.path);
-    expect(askConfirm).not.toHaveBeenCalled();
-    expect(askChoice).not.toHaveBeenCalled();
-    expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+    it("still asks for an inert repository, which has no approval", async () => {
+      vi.mocked(askConfirm).mockResolvedValue(false);
+      const { invokeFn } = invoker(inert);
+      await expect(
+        requestRepositoryTrust(inert.path, "Trust Repository", invokeFn, { offerExtension: false }),
+      ).resolves.toBeNull();
+      expect(askConfirm).toHaveBeenCalledTimes(1);
+    });
   });
-
-  it("still asks for an inert repository, which has no approval", async () => {
-    vi.mocked(askConfirm).mockResolvedValue(false);
-    const { invokeFn } = invoker(inert);
-    await expect(requestRepositoryTrust(inert.path, "Trust Repository", invokeFn, { offerExtension: false })).resolves.toBeNull();
-    expect(askConfirm).toHaveBeenCalledTimes(1);
-  });
-});
 });

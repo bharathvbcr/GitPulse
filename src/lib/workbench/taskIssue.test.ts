@@ -22,10 +22,27 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 function task(over: Partial<Task> = {}): Task {
   return {
-    id: "t1", revision: 3, updated_at: 1, title: "Fix the flaky watcher", kind: "bug", status: "ready",
-    priority: 2, severity: null, owner: "sam", due_at: null, labels: ["p1", "inbox"],
-    repository_ids: ["r"], primary_repository_id: "r", home_workspace_id: null, position: 1, archived: false, completed_at: null, checklist: [], links: [],
-    description: "The watcher drops events.", acceptance_criteria: ["No dropped events", "A regression test"],
+    id: "t1",
+    revision: 3,
+    updated_at: 1,
+    title: "Fix the flaky watcher",
+    kind: "bug",
+    status: "ready",
+    priority: 2,
+    severity: null,
+    owner: "sam",
+    due_at: null,
+    labels: ["p1", "inbox"],
+    repository_ids: ["r"],
+    primary_repository_id: "r",
+    home_workspace_id: null,
+    position: 1,
+    archived: false,
+    completed_at: null,
+    checklist: [],
+    links: [],
+    description: "The watcher drops events.",
+    acceptance_criteria: ["No dropped events", "A regression test"],
     ...over,
   };
 }
@@ -45,7 +62,8 @@ function backendRefusal(title: string, body: string): string | null {
   if (Array.from(t).some((c) => isControl(c.codePointAt(0)!))) return "title control";
   if (Array.from(t).some((c) => BIDI.includes(c.codePointAt(0)!))) return "title bidi";
   if (new TextEncoder().encode(body).length > 64 * 1024) return "body too long";
-  if (Array.from(body).some((c) => c !== "\n" && c !== "\r" && c !== "\t" && isControl(c.codePointAt(0)!))) return "body control";
+  if (Array.from(body).some((c) => c !== "\n" && c !== "\r" && c !== "\t" && isControl(c.codePointAt(0)!)))
+    return "body control";
   return null;
 }
 
@@ -101,10 +119,15 @@ describe("taskIssueDraft", () => {
     const nasty = [
       ...Array.from({ length: 0xa0 }, (_, c) => String.fromCodePoint(c)),
       ...BIDI.map((c) => String.fromCodePoint(c)),
-      "😀", "\r\n", "x",
+      "😀",
+      "\r\n",
+      "x",
     ];
     let seed = 7;
-    const pick = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return nasty[seed % nasty.length]; };
+    const pick = () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return nasty[seed % nasty.length];
+    };
     for (let round = 0; round < 300; round += 1) {
       const len = [0, 1, 255, 256, 257, 900][round % 6];
       const title = Array.from({ length: len }, pick).join("");
@@ -126,9 +149,16 @@ describe("issue number and URL from gh's reply", () => {
 
   it("refuses anything that is not an issue URL on the last line", () => {
     for (const out of [
-      "", null, undefined, 42, "issue 12 created", "https://github.com/o/r/pull/12",
-      "https://github.com/o/r/issues/12\nwarning: something", "https://github.com/o/r/issues/0",
-      "javascript:alert(1)//x/y/issues/3", "https://github.com/o/r/issues/12abc",
+      "",
+      null,
+      undefined,
+      42,
+      "issue 12 created",
+      "https://github.com/o/r/pull/12",
+      "https://github.com/o/r/issues/12\nwarning: something",
+      "https://github.com/o/r/issues/0",
+      "javascript:alert(1)//x/y/issues/3",
+      "https://github.com/o/r/issues/12abc",
     ]) {
       expect(issueNumberFromOutput(out)).toBeNull();
       expect(issueUrlFromOutput(out)).toBeNull();
@@ -165,7 +195,9 @@ describe("the link between a filed task and its issue", () => {
 
 describe("linkTaskToIssue", () => {
   it("writes against the read revision and reports success off the saved record", async () => {
-    const put = vi.fn(async (input: Record<string, unknown>) => task({ revision: 4, labels: input.labels as string[] }));
+    const put = vi.fn(async (input: Record<string, unknown>) =>
+      task({ revision: 4, labels: input.labels as string[] }),
+    );
     const result = await linkTaskToIssue(task(), 12, { put });
     expect(result.ok).toBe(true);
     const sent = put.mock.calls[0][0];
@@ -180,7 +212,9 @@ describe("linkTaskToIssue", () => {
   });
 
   it("returns the store's refusal, e.g. a task edited while the confirmation was open", async () => {
-    const put = vi.fn(async () => { throw new Error("revision conflict"); });
+    const put = vi.fn(async () => {
+      throw new Error("revision conflict");
+    });
     const result = await linkTaskToIssue(task(), 12, { put });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toContain("revision conflict");
@@ -210,13 +244,24 @@ describe("taskIssueConfirmation", () => {
 describe("filing several tasks", () => {
   const gp: TaskIssueTarget = { repositoryName: "GitPulse", checkout: "/w/gp", derived: false };
   const manvi: TaskIssueTarget = { repositoryName: "Manvi", checkout: "/w/manvi", derived: true };
-  const asCard = (t: Task): TaskCard => { const { description: _d, acceptance_criteria: _a, ...card } = t; return card; };
-  const fixtures = [task({ id: "a", title: "Alpha" }), task({ id: "b", title: "Beta", primary_repository_id: "m" }), task({ id: "c", title: "Gamma" })];
+  const asCard = (t: Task): TaskCard => {
+    const { description: _d, acceptance_criteria: _a, ...card } = t;
+    return card;
+  };
+  const fixtures = [
+    task({ id: "a", title: "Alpha" }),
+    task({ id: "b", title: "Beta", primary_repository_id: "m" }),
+    task({ id: "c", title: "Gamma" }),
+  ];
   const read = async (id: string) => structuredClone(fixtures.find((t) => t.id === id)!);
   const resolve = (card: TaskCard) => (card.primary_repository_id === "m" ? manvi : gp);
-  const prepared = (ids: string[]) => prepareTaskIssues(fixtures.filter((t) => ids.includes(t.id)).map(asCard), { resolve, read });
+  const prepared = (ids: string[]) =>
+    prepareTaskIssues(fixtures.filter((t) => ids.includes(t.id)).map(asCard), { resolve, read });
   const reply = (n: number) => ({ ok: true, output: `https://github.com/o/r/issues/${n}\n` });
-  const linkOk: typeof linkTaskToIssue = async (t, n) => ({ ok: true, task: { ...t, labels: [...t.labels, issueLinkLabel(n)] } });
+  const linkOk: typeof linkTaskToIssue = async (t, n) => ({
+    ok: true,
+    task: { ...t, labels: [...t.labels, issueLinkLabel(n)] },
+  });
 
   it("skips linked, unresolvable and unreadable tasks with a reason, and drafts the rest in order", async () => {
     const cards = [
@@ -228,7 +273,10 @@ describe("filing several tasks", () => {
     ];
     const { ready, skipped } = await prepareTaskIssues(cards, {
       resolve: (card) => (card.primary_repository_id === "gone" ? "its repository is not loaded" : resolve(card)),
-      read: async (id) => { if (id === "z") throw new Error("not found"); return read(id); },
+      read: async (id) => {
+        if (id === "z") throw new Error("not found");
+        return read(id);
+      },
     });
     expect(ready.map((r) => r.task.id)).toEqual(["a", "b", "c"]);
     expect(skipped).toEqual([
@@ -240,7 +288,8 @@ describe("filing several tasks", () => {
 
   it("re-checks the link on the fresh read, so a task linked since the board loaded is skipped", async () => {
     const { ready, skipped } = await prepareTaskIssues([asCard(fixtures[0])], {
-      resolve, read: async () => ({ ...fixtures[0], labels: ["issue-12"] }),
+      resolve,
+      read: async () => ({ ...fixtures[0], labels: ["issue-12"] }),
     });
     expect(ready).toHaveLength(0);
     expect(skipped[0].reason).toBe("already linked to #12");
@@ -261,7 +310,9 @@ describe("filing several tasks", () => {
   it("skips a task whose issue an earlier run created but could not link", async () => {
     const read = vi.fn(async (id: string) => structuredClone(fixtures.find((t) => t.id === id)!));
     const { ready, skipped } = await prepareTaskIssues(fixtures.slice(0, 2).map(asCard), {
-      resolve, read, unlinked: (id) => (id === "a" ? 40 : null),
+      resolve,
+      read,
+      unlinked: (id) => (id === "a" ? 40 : null),
     });
     expect(ready.map((r) => r.task.id)).toEqual(["b"]);
     expect(skipped).toEqual([{ title: "Alpha", reason: "issue #40 already exists for it; link it instead" }]);
@@ -284,17 +335,25 @@ describe("filing several tasks", () => {
     const { ready } = await prepared(["a", "b", "c"]);
     const created: string[] = [];
     const results = await runTaskIssues(ready, {
-      create: async (entry) => { created.push(`${entry.target.checkout}:${entry.draft.title}`); return reply(10 + created.length); },
+      create: async (entry) => {
+        created.push(`${entry.target.checkout}:${entry.draft.title}`);
+        return reply(10 + created.length);
+      },
       link: linkOk,
     });
     expect(created).toEqual(["/w/gp:Alpha", "/w/manvi:Beta", "/w/gp:Gamma"]);
     expect(results.map((r) => r.state === "linked" && r.number)).toEqual([11, 12, 13]);
-    expect(summarizeTaskIssues(results, [], false)).toEqual({ ok: true, message: "Created and linked 3 issues (#11, #12, #13)." });
+    expect(summarizeTaskIssues(results, [], false)).toEqual({
+      ok: true,
+      message: "Created and linked 3 issues (#11, #12, #13).",
+    });
   });
 
   it("stops at a refusal and files nothing after it", async () => {
     const { ready } = await prepared(["a", "b", "c"]);
-    const create = vi.fn(async () => (create.mock.calls.length === 2 ? { ok: false, error: "gh: auth required" } : reply(5)));
+    const create = vi.fn(async () =>
+      create.mock.calls.length === 2 ? { ok: false, error: "gh: auth required" } : reply(5),
+    );
     const results = await runTaskIssues(ready, { create, link: linkOk });
     expect(create).toHaveBeenCalledTimes(2);
     expect(results.map((r) => r.state)).toEqual(["linked", "refused", "not_attempted"]);
@@ -308,7 +367,10 @@ describe("filing several tasks", () => {
   // "not created" invites the re-run that files a duplicate.
   it("never calls a creation that hit its deadline 'not created', and names the title to look for", async () => {
     const { ready } = await prepared(["a", "b"]);
-    const results = await runTaskIssues(ready, { create: async () => ({ ok: false, error: "gh timed out after 90s" }), link: linkOk });
+    const results = await runTaskIssues(ready, {
+      create: async () => ({ ok: false, error: "gh timed out after 90s" }),
+      link: linkOk,
+    });
     expect(results.map((r) => r.state)).toEqual(["unknown", "not_attempted"]);
     const { message } = summarizeTaskIssues(results, [], false);
     expect(message).not.toContain("Not created");
@@ -318,7 +380,12 @@ describe("filing several tasks", () => {
 
   it("treats a thrown creation like a reported one, classified the same way", async () => {
     const { ready } = await prepared(["a"]);
-    const results = await runTaskIssues(ready, { create: async () => { throw new Error("gh timed out after 90s"); }, link: linkOk });
+    const results = await runTaskIssues(ready, {
+      create: async () => {
+        throw new Error("gh timed out after 90s");
+      },
+      link: linkOk,
+    });
     expect(results[0].state).toBe("unknown");
   });
 
@@ -328,9 +395,16 @@ describe("filing several tasks", () => {
       create: async () => reply(40),
       link: async () => ({ ok: false, reason: "Task changed" }),
     });
-    expect(results[0]).toMatchObject({ state: "unlinked", taskId: "a", number: 40, url: "https://github.com/o/r/issues/40" });
+    expect(results[0]).toMatchObject({
+      state: "unlinked",
+      taskId: "a",
+      number: 40,
+      url: "https://github.com/o/r/issues/40",
+    });
     expect(results[1].state).toBe("not_attempted");
-    expect(summarizeTaskIssues(results, [], false).message).toContain("Created issue #40 for “Alpha”, but the task is not linked: Task changed.");
+    expect(summarizeTaskIssues(results, [], false).message).toContain(
+      "Created issue #40 for “Alpha”, but the task is not linked: Task changed.",
+    );
   });
 
   it("stops when gh's reply names no issue, without guessing a link", async () => {
@@ -347,7 +421,10 @@ describe("filing several tasks", () => {
     let stop = false;
     const progress: number[] = [];
     const results = await runTaskIssues(ready, {
-      create: async () => { stop = true; return reply(1); },
+      create: async () => {
+        stop = true;
+        return reply(1);
+      },
       link: linkOk,
       stopped: () => stop,
       progress: (index) => progress.push(index),
@@ -358,8 +435,10 @@ describe("filing several tasks", () => {
   });
 
   it("reports skipped tasks alongside a clean run, and an all-skipped run as nothing filed", () => {
-    expect(summarizeTaskIssues([], [{ title: "Linked", reason: "already linked to #4" }], false))
-      .toEqual({ ok: false, message: "Skipped 1 task: “Linked” (already linked to #4)." });
+    expect(summarizeTaskIssues([], [{ title: "Linked", reason: "already linked to #4" }], false)).toEqual({
+      ok: false,
+      message: "Skipped 1 task: “Linked” (already linked to #4).",
+    });
     expect(summarizeTaskIssues([], [], false)).toEqual({ ok: false, message: "No task was filed." });
   });
 });

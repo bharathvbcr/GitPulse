@@ -155,7 +155,12 @@ export function plainReason(text: string): string {
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
     const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
-    const bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f || code === 0x061c;
+    const bidi =
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      code === 0x200e ||
+      code === 0x200f ||
+      code === 0x061c;
     // Zero-width characters draw nothing, so they can hide a difference in a path or reason.
     const invisible = code >= 0x200b && code <= 0x200d;
     out += control || bidi || invisible ? " " : ch;
@@ -266,7 +271,10 @@ export async function requestRepositoryTrust(
     const choice = await askChoice({ ...options, alternateLabel: `Trust ${basename(folder.path) || "folder"}` });
     if (choice === null) return null;
     if (choice === "alternate") {
-      const granted = await invokeFn<boolean>("cmd_grant_trusted_folder", { path: folder.path, expectedIdentity: folder.identity });
+      const granted = await invokeFn<boolean>("cmd_grant_trusted_folder", {
+        path: folder.path,
+        expectedIdentity: folder.identity,
+      });
       if (granted === false) return null;
       // The folder is a different decision from the repository's, so it is read
       // back rather than assumed: only an approval that now covers this checkout

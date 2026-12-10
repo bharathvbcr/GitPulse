@@ -232,7 +232,11 @@ describe("terminal hosting under churn", () => {
           if (!world.openTabs.includes(target) && world.openTabs.length < CHURN_WORLD) world.openTabs.push(target);
         } else if (roll < 0.4) {
           // The panel consumed a request (only a hosted panel can).
-          for (const id of waiting) if (hosted.has(id)) { waiting.delete(id); break; }
+          for (const id of waiting)
+            if (hosted.has(id)) {
+              waiting.delete(id);
+              break;
+            }
         } else if (roll < 0.6) {
           world.activeTabId = world.openTabs[Math.floor(random() * world.openTabs.length)] ?? null;
         } else if (roll < 0.7 && world.activeTabId) {
@@ -244,7 +248,8 @@ describe("terminal hosting under churn", () => {
           if (world.activeTabId === victim) world.activeTabId = world.openTabs[0] ?? null;
         } else {
           const candidate = pick();
-          if (!world.openTabs.includes(candidate) && world.openTabs.length < CHURN_WORLD) world.openTabs.push(candidate);
+          if (!world.openTabs.includes(candidate) && world.openTabs.length < CHURN_WORLD)
+            world.openTabs.push(candidate);
         }
         if (world.activeTabId && world.docks.has(world.activeTabId)) asked.add(world.activeTabId);
         for (const id of waiting) if (world.openTabs.includes(id)) asked.add(id);
@@ -257,10 +262,12 @@ describe("terminal hosting under churn", () => {
           waiting,
         );
         for (const id of waiting) {
-          if (world.openTabs.includes(id) && !hosted.has(id)) violations.push(`seed ${seed} step ${i}: ${id} waits but is not hosted`);
+          if (world.openTabs.includes(id) && !hosted.has(id))
+            violations.push(`seed ${seed} step ${i}: ${id} waits but is not hosted`);
         }
         for (const id of hosted) {
-          if (!world.openTabs.includes(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted after its tab closed`);
+          if (!world.openTabs.includes(id))
+            violations.push(`seed ${seed} step ${i}: ${id} hosted after its tab closed`);
           if (!asked.has(id)) violations.push(`seed ${seed} step ${i}: ${id} hosted unasked`);
         }
       }

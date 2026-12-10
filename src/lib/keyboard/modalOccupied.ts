@@ -10,10 +10,7 @@
  * with the same selector, and `App.svelte` opens the shortcuts sheet on `?`
  * without asking. Both should delegate here in the cross-cutting pass.
  */
-export function isModalOccupied(
-  doc: Pick<Document, "querySelector"> = document,
-  except?: string,
-): boolean {
+export function isModalOccupied(doc: Pick<Document, "querySelector"> = document, except?: string): boolean {
   const selector = except ? `[aria-modal="true"]:not([${except}])` : '[aria-modal="true"]';
   return doc.querySelector(selector) !== null;
 }

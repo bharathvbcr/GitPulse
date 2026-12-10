@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  buildRunnablePlanSteps,
-  extractPlanSteps,
-  tokenizeCommand,
-} from "./tokenize";
+import { buildRunnablePlanSteps, extractPlanSteps, tokenizeCommand } from "./tokenize";
 
 describe("tokenizeCommand", () => {
   it("splits plain words", () => {
@@ -46,7 +42,7 @@ describe("tokenizeCommand", () => {
 
   it("inside double quotes escapes only the sh-legal set", () => {
     expect(tokenizeCommand('echo "a\\"b"')).toEqual({ ok: true, argv: ["echo", 'a"b'] });
-    expect(tokenizeCommand("echo \"a\\nb\"")).toEqual({ ok: true, argv: ["echo", "a\\nb"] });
+    expect(tokenizeCommand('echo "a\\nb"')).toEqual({ ok: true, argv: ["echo", "a\\nb"] });
   });
 
   it("refuses pipes, chaining, and redirection instead of mis-running them", () => {
@@ -107,13 +103,7 @@ describe("extractPlanSteps", () => {
   });
 
   it("reads fenced blocks as step lines too", () => {
-    const plan = [
-      "1. Apply the fix:",
-      "",
-      "```bash",
-      "npm audit fix --package lodash",
-      "```",
-    ].join("\n");
+    const plan = ["1. Apply the fix:", "", "```bash", "npm audit fix --package lodash", "```"].join("\n");
     const steps = extractPlanSteps(plan);
     expect(steps).toHaveLength(1);
     expect(steps[0].commands).toEqual(["npm audit fix --package lodash"]);
@@ -156,9 +146,7 @@ describe("extractPlanSteps", () => {
 
 describe("buildRunnablePlanSteps", () => {
   it("expands every command instead of silently dropping all but the first", () => {
-    const steps = buildRunnablePlanSteps(
-      "1. Repair with `npm audit fix`, then verify with `npm test`.",
-    );
+    const steps = buildRunnablePlanSteps("1. Repair with `npm audit fix`, then verify with `npm test`.");
 
     expect(steps).toHaveLength(2);
     expect(steps.map((step) => step.argv)).toEqual([
@@ -170,10 +158,7 @@ describe("buildRunnablePlanSteps", () => {
 
   it("keeps prose-only and rejected commands visible with honest errors", () => {
     const steps = buildRunnablePlanSteps(
-      [
-        "1. Review the major bump manually.",
-        "2. Do not chain commands: `npm test && npm audit`.",
-      ].join("\n"),
+      ["1. Review the major bump manually.", "2. Do not chain commands: `npm test && npm audit`."].join("\n"),
     );
 
     expect(steps).toHaveLength(2);
@@ -185,12 +170,7 @@ describe("buildRunnablePlanSteps", () => {
 
   it("keeps ids unique when a model repeats or omits step numbers", () => {
     const steps = buildRunnablePlanSteps(
-      [
-        "1. Run `npm test`.",
-        "1. Run `npm audit`.",
-        "- Run `cargo test`.",
-        "- Run `go test ./...`.",
-      ].join("\n"),
+      ["1. Run `npm test`.", "1. Run `npm audit`.", "- Run `cargo test`.", "- Run `go test ./...`."].join("\n"),
     );
     expect(new Set(steps.map((step) => step.id)).size).toBe(steps.length);
   });

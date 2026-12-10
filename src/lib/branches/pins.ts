@@ -101,11 +101,7 @@ function savePinnedIndex(storage: StorageLike | null, paths: readonly string[]):
  * accumulation this module exists to bound. Returns whether the blob was
  * persisted; quota/private-mode failures fail closed like every writer here.
  */
-export function saveRepoPins(
-  storage: StorageLike | null,
-  repoPath: string,
-  serializedPins: string,
-): boolean {
+export function saveRepoPins(storage: StorageLike | null, repoPath: string, serializedPins: string): boolean {
   if (!storage || !repoPath) return false;
   try {
     storage.setItem(pinnedKey(repoPath), serializedPins);

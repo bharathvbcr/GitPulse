@@ -14,16 +14,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const tauri = vi.fn(() => true);
 vi.mock("../platform", () => ({ isTauri: () => tauri() }));
 
-const {
-  agentDefaults,
-  loadAgentDefaults,
-  saveAgentDefaults,
-  resetAgentDefaultsForTests,
-  DEFAULT_AGENT_DEFAULTS_VIEW,
-} = await import("./agentDefaultsStore");
-const { PERMISSION_MODES, PERMISSION_LAUNCHERS, BYPASS_MODE } = await import(
-  "../terminal/agentDefaults"
-);
+const { agentDefaults, loadAgentDefaults, saveAgentDefaults, resetAgentDefaultsForTests, DEFAULT_AGENT_DEFAULTS_VIEW } =
+  await import("./agentDefaultsStore");
+const { PERMISSION_MODES, PERMISSION_LAUNCHERS, BYPASS_MODE } = await import("../terminal/agentDefaults");
 
 beforeEach(() => {
   invoke.mockReset();
@@ -156,9 +149,7 @@ describe("saveAgentDefaults", () => {
 
   it("propagates a refusal rather than reporting a save that did not happen", async () => {
     invoke.mockRejectedValue(new Error("Too many agent permission defaults"));
-    await expect(saveAgentDefaults({ permission: {} })).rejects.toThrow(
-      "Too many agent permission defaults",
-    );
+    await expect(saveAgentDefaults({ permission: {} })).rejects.toThrow("Too many agent permission defaults");
   });
 
   it("updates in-memory only outside Tauri", async () => {

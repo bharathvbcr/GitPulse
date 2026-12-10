@@ -24,7 +24,7 @@ describe("ScrollCue", () => {
     expect(source).toContain("scrollOverflowBy");
     expect(source).toContain('tabindex="-1"');
     expect(source).toContain("prefersReducedMotion");
-    expect(source).toContain('aria-label={label}');
+    expect(source).toContain("aria-label={label}");
   });
 
   it("lets clicks through the overlay and only captures the chevron", () => {
@@ -108,7 +108,9 @@ describe("ScrollCue diffuse mode", () => {
       /html\[data-float-blur="off"\] \.gp-scroll-diffuse,\s*html\[data-transparency~="reduced"\] \.gp-scroll-diffuse \{\s*display: none;/,
     );
     // At the end of app.css, outside the block above, by design.
-    expect(css).toMatch(/@media \(prefers-contrast: more\), \(forced-colors: active\), \(prefers-reduced-transparency: reduce\) \{\s*\.gp-scroll-diffuse \{\s*display: none;/);
+    expect(css).toMatch(
+      /@media \(prefers-contrast: more\), \(forced-colors: active\), \(prefers-reduced-transparency: reduce\) \{\s*\.gp-scroll-diffuse \{\s*display: none;/,
+    );
   });
 
   it("hover-only chevron fade is in both reduced-motion lists", () => {
@@ -137,13 +139,10 @@ describe("ScrollCue fades the scroller, never paints over it", () => {
     expect(source).toContain("setOverflowFade");
   });
 
-  it.each(["x-start", "x-end", "x-both", "y-start", "y-end", "y-both"])(
-    "app.css masks a %s scroller",
-    (token) => {
-      const at = css.indexOf(`[data-gp-fade="${token}"]`);
-      expect(at, token).toBeGreaterThanOrEqual(0);
-    },
-  );
+  it.each(["x-start", "x-end", "x-both", "y-start", "y-end", "y-both"])("app.css masks a %s scroller", (token) => {
+    const at = css.indexOf(`[data-gp-fade="${token}"]`);
+    expect(at, token).toBeGreaterThanOrEqual(0);
+  });
 
   it("applies the mask with and without the WebKit prefix", () => {
     const rule = css.slice(css.indexOf("[data-gp-fade] {"));
@@ -151,12 +150,16 @@ describe("ScrollCue fades the scroller, never paints over it", () => {
     expect(rule).toMatch(/^\[data-gp-fade\] \{[^}]*\n\s*mask-image: var\(--gp-fade-mask\)/);
   });
 
-  it.each(["gp-scroll-cue", "gp-scroll-cue-y", "gp-scroll-cue-start", "gp-scroll-cue-end", "gp-scroll-cue-top", "gp-scroll-cue-bottom"])(
-    "the %s overlay paints no background",
-    (name) => {
-      expect(utility(name)).not.toMatch(/background|bg-/);
-    },
-  );
+  it.each([
+    "gp-scroll-cue",
+    "gp-scroll-cue-y",
+    "gp-scroll-cue-start",
+    "gp-scroll-cue-end",
+    "gp-scroll-cue-top",
+    "gp-scroll-cue-bottom",
+  ])("the %s overlay paints no background", (name) => {
+    expect(utility(name)).not.toMatch(/background|bg-/);
+  });
 
   it("leaves no painted edge fade or per-platform shade behind", () => {
     expect(css).not.toContain("gp-edge-fade");
@@ -169,8 +172,12 @@ describe("ScrollCue fades the scroller, never paints over it", () => {
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) walk(path);
-        else if (/\.(svelte|ts|html)$/.test(entry.name) && !/\.test\.ts$/.test(entry.name)
-          && readFileSync(path, "utf8").includes("gp-edge-fade")) offenders.push(path);
+        else if (
+          /\.(svelte|ts|html)$/.test(entry.name) &&
+          !/\.test\.ts$/.test(entry.name) &&
+          readFileSync(path, "utf8").includes("gp-edge-fade")
+        )
+          offenders.push(path);
       }
     };
     walk(join(here, "../.."));

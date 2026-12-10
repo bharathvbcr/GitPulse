@@ -9,13 +9,23 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { prewarmTabLimit } from "../resourceBudgets";
-  import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+  import {
+    closeWithConfirmation,
+    sessionByNativeId,
+    terminalSessions,
+    type TerminalSessionRecord,
+  } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import type { ResizeCause } from "../terminal/resizeLog";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
-  import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
+  import {
+    claimedFileOpen,
+    claimedReference,
+    isPromptLauncher,
+    terminalLaunchRequests,
+  } from "../terminal/launchRequests";
   import {
     forgetRecipients,
     pickRecipient,
@@ -26,7 +36,13 @@
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
-  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import {
+    createSplitPublisher,
+    livePeerIdsByTerminal,
+    messageSplitAgent,
+    reachableAgentsByGroup,
+    splitPublishPayload,
+  } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
@@ -41,7 +57,18 @@
     type SidebarFileOpenTarget,
   } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
-  import { taskTerminalRequests, taskTerminalHolds, consumeTaskTerminalRequest, heldElsewhere, holdTaskTerminal, launchFor, releaseTaskTerminal, requestFor, type HostCandidate, type TaskTerminalRequest } from "../terminal/taskLaunches";
+  import {
+    taskTerminalRequests,
+    taskTerminalHolds,
+    consumeTaskTerminalRequest,
+    heldElsewhere,
+    holdTaskTerminal,
+    launchFor,
+    releaseTaskTerminal,
+    requestFor,
+    type HostCandidate,
+    type TaskTerminalRequest,
+  } from "../terminal/taskLaunches";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { consoleLaunchRequests, consumeConsoleLaunch } from "../terminal/consoleLaunches";
   import { boundedCommand, retainCommand, retainExecutions } from "../terminal/consoleHistory";
@@ -108,7 +135,10 @@
     TERMINAL_EXPLORER_WIDTH_DEFAULT,
     TERMINAL_EXPLORER_WIDTH_MAX,
     TERMINAL_EXPLORER_WIDTH_MIN,
-    terminalExplorerSidebar, keepsRailPin, resolveDockRail } from "../terminal/explorerSidebar";
+    terminalExplorerSidebar,
+    keepsRailPin,
+    resolveDockRail,
+  } from "../terminal/explorerSidebar";
   import {
     NO_FOLLOW_TARGET,
     adoptFollowPane,
@@ -121,23 +151,50 @@
   import { stopChildrenQuestion } from "../terminal/stopChildren";
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
-  import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
+  import {
+    noteProtection,
+    partitionByProtection,
+    protectedSessions,
+    setSessionProtected,
+    sparedNotice,
+  } from "../terminal/protection";
   import { askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { openTaskForRun } from "../workbench/taskOpen";
-  import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
-  import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
+  import {
+    groupSessionsByRepository,
+    sessionRow,
+    summarizeCheckout,
+    type CheckoutTab,
+  } from "../terminal/checkoutLabel";
+  import {
+    sessionCountLabel,
+    sessionIsLive,
+    sessionListCommand,
+    sessionListNotice,
+    sessionStatusLabel,
+  } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
-  import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
-  import { hasRenderedBox } from "../terminal/viewControls";
   import {
-    nextSplitChildGrids,
-    SplitSeqBook,
-  } from "../terminal/splitChildGrid";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
+    createPrewarmLedger,
+    pageWarmCount,
+    whenIdle,
+    PREWARM_GAP_MS,
+    PREWARM_SETTLE_MAX_MS,
+    PREWARM_START_DELAY_MS,
+  } from "../terminal/prewarm";
+  import { hasRenderedBox } from "../terminal/viewControls";
+  import { nextSplitChildGrids, SplitSeqBook } from "../terminal/splitChildGrid";
+  import {
+    detachedAdoptionFailed,
+    detachedAdoptionSettled,
+    isAdoptedSession,
+    parseListing,
+    reclaimAdoptedSession,
+  } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
@@ -427,10 +484,7 @@
 
   /** Records the pane follow just pointed (or opened) as its own, with the file now in it. */
   function adoptFollowPaneById(paneId: string | undefined) {
-    followTarget = adoptFollowPane(
-      paneId ? tabState.tabs.find((tab) => tab.id === paneId) : undefined,
-      followPaneFile,
-    );
+    followTarget = adoptFollowPane(paneId ? tabState.tabs.find((tab) => tab.id === paneId) : undefined, followPaneFile);
   }
 
   // Closing follow's pane ends follow at once, so the toggle never reads
@@ -538,13 +592,15 @@
    * and a dock that saved it before the toggle existed opens in Shell with the
    * Explorer showing.
    */
-  let section = $state<DockSection>(untrack(() => {
-    const saved = get(dockSection);
-    if (saved !== "files") return saved;
-    terminalExplorerSidebar.setOpen(true);
-    dockSection.set("shell");
-    return "shell";
-  }));
+  let section = $state<DockSection>(
+    untrack(() => {
+      const saved = get(dockSection);
+      if (saved !== "files") return saved;
+      terminalExplorerSidebar.setOpen(true);
+      dockSection.set("shell");
+      return "shell";
+    }),
+  );
   /**
    * "shell" while the pane canvas is on screen (the Shell section),
    * "console" while it is not (Console, and the Agents lens, which treats the
@@ -635,10 +691,20 @@
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
   const recipesDismissal = $derived({
-    anchor: { kind: "element" as const, element: recipesAnchorEl, gap: 4, place: "below" as const, align: "end" as const },
+    anchor: {
+      kind: "element" as const,
+      element: recipesAnchorEl,
+      gap: 4,
+      place: "below" as const,
+      align: "end" as const,
+    },
     estimate: { width: 272, height: 220 },
     inset: 8,
-    dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
+    dismiss: {
+      inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]",
+      pointer: "pointerdown" as const,
+      escape: "capture" as const,
+    },
     onDismiss: () => (recipesMenuOpen = false),
   });
   let draggedTabId = $state<string | null>(null);
@@ -761,7 +827,8 @@
     const open = explorerSidebarOpen;
     untrack(() => {
       if (open && !dockTreeWasOpen) {
-        for (const tab of tabState.tabs) if (tab.launcher === "file" && outerTreeShows(tab.checkout)) filePanes[tab.id]?.yieldExplorer();
+        for (const tab of tabState.tabs)
+          if (tab.launcher === "file" && outerTreeShows(tab.checkout)) filePanes[tab.id]?.yieldExplorer();
       }
       dockTreeWasOpen = open;
     });
@@ -769,7 +836,12 @@
   /** The app-wide open target, one setting for this explorer and the sidebar's (`resolveFileOpen`). */
   const explorerOpenTarget = $derived<SidebarFileOpenTarget>($sidebarNavStore.openTarget);
   const DOCK_OPEN_TARGETS = ["auto", "tab", "split"] as const satisfies readonly SidebarFileOpenTarget[];
-  const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"] as const satisfies readonly SidebarFileOpenTarget[];
+  const DOCK_OPEN_TARGETS_WITH_CODE = [
+    "auto",
+    "tab",
+    "split",
+    "code",
+  ] as const satisfies readonly SidebarFileOpenTarget[];
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
   let explorerResizing = $state(false);
   let explorerAsideEl = $state<HTMLElement | null>(null);
@@ -844,9 +916,7 @@
   const pinnedTabIds = $derived(new Set(tabState.tabs.filter((tab) => tab.pinned).map((tab) => tab.id)));
   const groupedTabIds = $derived(allGroupedPaneIds(splitGroups));
   const activeGroup = $derived(findGroupForPane(splitGroups, activeId));
-  const activeGroupIndex = $derived(
-    activeGroup ? splitGroups.findIndex((group) => group.id === activeGroup.id) : -1,
-  );
+  const activeGroupIndex = $derived(activeGroup ? splitGroups.findIndex((group) => group.id === activeGroup.id) : -1);
   const activeGroupLabel = $derived(
     activeGroup && activeGroupIndex >= 0
       ? splitGroupDisplayLabel(activeGroup, activeGroupIndex, splitGroups.length)
@@ -906,12 +976,14 @@
     if (!splitRoot) return;
     const rawName =
       recipeNameDraft.trim() ||
-      (await askText({
-        title: "Save split layout recipe",
-        message: "Name this split-pane layout and its pane launchers so you can replay it in one click.",
-        placeholder: "e.g. Claude + Tests + Shell",
-        confirmLabel: "Save recipe",
-      }))?.trim();
+      (
+        await askText({
+          title: "Save split layout recipe",
+          message: "Name this split-pane layout and its pane launchers so you can replay it in one click.",
+          placeholder: "e.g. Claude + Tests + Shell",
+          confirmLabel: "Save recipe",
+        })
+      )?.trim();
     if (!rawName) return;
     const recipe = captureSplitRecipe(rawName, splitRoot, tabState.tabs);
     if (!recipe) {
@@ -939,11 +1011,7 @@
       createdPaneIds.push(createdId);
     }
     if (createdPaneIds.length < 2) return;
-    const materialized = materializeRecipeTree(
-      recipe.tree,
-      createdPaneIds,
-      () => `recipe-${++recipeBranchSeq}`,
-    );
+    const materialized = materializeRecipeTree(recipe.tree, createdPaneIds, () => `recipe-${++recipeBranchSeq}`);
     if (materialized && materialized.kind === "branch") {
       zoomedPaneId = null;
       applyGroupsAndCoLocate(
@@ -992,15 +1060,13 @@
   });
   const tabStripSegments = $derived(buildTabStripSegments(tabState.tabs, splitGroups));
   const orderedStripTabs = $derived(coLocateTabsForGroups(tabState.tabs, splitGroups));
-  const activeSplitSlot = $derived(activeId ? splitSlotByTabId[activeId] ?? null : null);
+  const activeSplitSlot = $derived(activeId ? (splitSlotByTabId[activeId] ?? null) : null);
   /** The pane canvas's least height; below it the pane area scrolls (`minimumSplitHeight`). */
   const paneCanvasMinHeight = $derived(minimumSplitHeight(splitRoot, activeId, zoomedPaneId));
   const visibleFileTab = $derived(
     tabState.tabs.find(
       (tab) =>
-        tab.launcher === "file" &&
-        !tab.snippet &&
-        (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
+        tab.launcher === "file" && !tab.snippet && (splitRoot ? visibleIds.includes(tab.id) : tab.id === activeId),
     ) ?? null,
   );
   const hasVisibleFilePane = $derived(
@@ -1020,24 +1086,14 @@
   let sashDragging = $state(false);
   const layoutDragging = $derived(dockDragging || sashDragging || explorerResizing);
 
-  function applyGroupsAndCoLocate(
-    nextGroups: readonly SplitGroup[],
-    nextTabState: TabState = tabState,
-  ) {
+  function applyGroupsAndCoLocate(nextGroups: readonly SplitGroup[], nextTabState: TabState = tabState) {
     const validIds = new Set(nextTabState.tabs.map((tab) => tab.id));
     const normalized = normalizeSplitGroups(nextGroups, validIds);
     const coLocated = coLocateTabsForGroups(nextTabState.tabs, normalized);
-    const orderedGroups = recordGroupActivePane(
-      orderGroupsByTabOrder(normalized, coLocated),
-      nextTabState.activeId,
-    );
-    const tabsChanged =
-      coLocated !== nextTabState.tabs || nextTabState.activeId !== tabState.activeId;
+    const orderedGroups = recordGroupActivePane(orderGroupsByTabOrder(normalized, coLocated), nextTabState.activeId);
+    const tabsChanged = coLocated !== nextTabState.tabs || nextTabState.activeId !== tabState.activeId;
     if (tabsChanged || nextTabState !== tabState) {
-      tabState =
-        coLocated === nextTabState.tabs
-          ? nextTabState
-          : { tabs: coLocated, activeId: nextTabState.activeId };
+      tabState = coLocated === nextTabState.tabs ? nextTabState : { tabs: coLocated, activeId: nextTabState.activeId };
     }
     splitGroups = orderedGroups;
   }
@@ -1065,9 +1121,7 @@
     const owner = findGroupForPane(splitGroups, anchorPaneId);
     const targetActive = preferredActivePaneId ?? nextTabState.activeId;
     const stateWithFocus =
-      targetActive && nextTabState.activeId !== targetActive
-        ? activateTab(nextTabState, targetActive)
-        : nextTabState;
+      targetActive && nextTabState.activeId !== targetActive ? activateTab(nextTabState, targetActive) : nextTabState;
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, nextTree, {
         groupId: owner?.id,
@@ -1128,11 +1182,7 @@
     return path ? `gitpulse.terminal.splitLayout:${path}` : null;
   }
 
-  function applyPersistedLeafMeta(
-    state: TabState,
-    tabId: string,
-    meta: PersistedSplitLeafMeta | undefined,
-  ): TabState {
+  function applyPersistedLeafMeta(state: TabState, tabId: string, meta: PersistedSplitLeafMeta | undefined): TabState {
     if (!meta) return state;
     let next = state;
     const current = next.tabs.find((tab) => tab.id === tabId);
@@ -1314,13 +1364,14 @@
     });
     if (next === null) return;
     return whenIdle(
-      () => untrack(() => {
-        if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl)) return;
-        prewarm.begin(next, performance.now(), (id) => {
-          warming = new Set(prewarm.settlingIds());
-          takeOverDeferred([id]);
-        });
-      }),
+      () =>
+        untrack(() => {
+          if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl)) return;
+          prewarm.begin(next, performance.now(), (id) => {
+            warming = new Set(prewarm.settlingIds());
+            takeOverDeferred([id]);
+          });
+        }),
       prewarm.warmedCount() === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
     );
   });
@@ -1333,7 +1384,10 @@
         (id) => tabStatuses[id],
         (id) => tabState.tabs.some((tab) => tab.id === id),
       );
-      if (released.length > 0) untrack(() => { warming = new Set(prewarm.settlingIds()); });
+      if (released.length > 0)
+        untrack(() => {
+          warming = new Set(prewarm.settlingIds());
+        });
     };
     // Tracked: a status or a tab list that changes re-runs this and releases what has settled.
     release();
@@ -1454,11 +1508,9 @@
         const restoredGroups = remapSplitGroups(parsed.groups, paneIdMap);
         if (restoredGroups.length > 0) {
           const targetGroup =
-            (parsed.activeGroupId
-              ? restoredGroups.find((group) => group.id === parsed.activeGroupId)
-              : null) ?? restoredGroups[0];
-          const preferredPane =
-            targetGroup.activePaneId ?? leafPaneIds(targetGroup.tree)[0];
+            (parsed.activeGroupId ? restoredGroups.find((group) => group.id === parsed.activeGroupId) : null) ??
+            restoredGroups[0];
+          const preferredPane = targetGroup.activePaneId ?? leafPaneIds(targetGroup.tree)[0];
           if (preferredPane && parsed.activeGroupId !== null) {
             nextState = activateTab(nextState, preferredPane);
           }
@@ -1482,11 +1534,7 @@
   } | null = null;
   let splitPersistTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function writeSplitStorage(
-    key: string,
-    serialized: string | null,
-    structuralJson: string | null,
-  ) {
+  function writeSplitStorage(key: string, serialized: string | null, structuralJson: string | null) {
     lastPersistedSplitKey = key;
     lastPersistedSplitJson = serialized;
     lastPersistedStructuralJson = structuralJson;
@@ -1568,15 +1616,10 @@
           strip,
         );
     const latestKey = pendingSplitWrite ? pendingSplitWrite.key : lastPersistedSplitKey;
-    const latestSerialized = pendingSplitWrite
-      ? pendingSplitWrite.serialized
-      : lastPersistedSplitJson;
+    const latestSerialized = pendingSplitWrite ? pendingSplitWrite.serialized : lastPersistedSplitJson;
     if (latestKey === key && latestSerialized === serialized) return;
 
-    if (
-      !draggingSash &&
-      (lastPersistedSplitKey !== key || structuralJson !== lastPersistedStructuralJson)
-    ) {
+    if (!draggingSash && (lastPersistedSplitKey !== key || structuralJson !== lastPersistedStructuralJson)) {
       if (splitPersistTimer !== null) {
         clearTimeout(splitPersistTimer);
         splitPersistTimer = null;
@@ -1629,7 +1672,7 @@
     ),
   );
   const splitPartnerTab = $derived(
-    splitPartner ? tabState.tabs.find((tab) => tab.id === splitPartner) ?? null : null,
+    splitPartner ? (tabState.tabs.find((tab) => tab.id === splitPartner) ?? null) : null,
   );
   /** What a plain Split will put in the new pane, for its tooltip and menu. */
   const splitWithLabel = $derived(
@@ -1638,7 +1681,9 @@
       : `new ${nextLauncher === "file" ? "Files tab" : launcherLabel(nextLauncher)}`,
   );
   const canPlainSplit = $derived(
-    Boolean(activeId) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES && (Boolean(splitPartner) || canCreateKind(nextLauncher)),
+    Boolean(activeId) &&
+      leafPaneIds(splitRoot).length < MAX_SPLIT_PANES &&
+      (Boolean(splitPartner) || canCreateKind(nextLauncher)),
   );
   let tabAgentStatuses = $state<Record<string, AgentOscStatus | null>>({});
   let tabBrowserStates = $state<Record<string, BrowserPageState>>({});
@@ -1701,21 +1746,12 @@
   const groupAttentions = $derived.by(() => {
     const map: Record<string, ReturnType<typeof summarizeSplitGroupAttention>> = {};
     for (const group of splitGroups) {
-      map[group.id] = summarizeSplitGroupAttention(
-        group,
-        activeGroup?.id === group.id,
-        unread,
-        effectiveAgentStatuses,
-      );
+      map[group.id] = summarizeSplitGroupAttention(group, activeGroup?.id === group.id, unread, effectiveAgentStatuses);
     }
     return map;
   });
-  const activeBackendSessionId = $derived(
-    activeTab ? (backendSessionIdByTabId[activeTab.id] ?? null) : null,
-  );
-  const activeChildTabs = $derived(
-    childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
-  );
+  const activeBackendSessionId = $derived(activeTab ? (backendSessionIdByTabId[activeTab.id] ?? null) : null);
+  const activeChildTabs = $derived(childTabsForParent(tabState, activeBackendSessionId, tabStatuses));
   // Split peers: the backend learns which panes share a split, so the agents in them can find and
   // message each other (`split:mine`); the group chip shows how many agents a split links.
   const splitPublish = $derived(splitPublishPayload(splitGroups, backendSessionIdByTabId));
@@ -1790,8 +1826,10 @@
     if (kind === "unverified") return collisionSummary?.error || "Cross-worktree collision check unavailable";
     if (kind === "collision") {
       return (
-        collisionSummary?.items.slice(0, 6).map((item) => item.path).join(", ") ||
-        "Concurrent dirty files across worktrees or live sessions"
+        collisionSummary?.items
+          .slice(0, 6)
+          .map((item) => item.path)
+          .join(", ") || "Concurrent dirty files across worktrees or live sessions"
       );
     }
     return null;
@@ -1818,27 +1856,17 @@
         const attention =
           tabStatus === "error"
             ? "Failed"
-            : (backendId ? activityAttentionLabel(act) : null) ?? oscAttentionLabel(agentStatus);
+            : ((backendId ? activityAttentionLabel(act) : null) ?? oscAttentionLabel(agentStatus));
         const done =
-          !attention &&
-          tabStatus !== "exited" &&
-          (agentStatus?.state === "done" || actStatus?.state === "done");
+          !attention && tabStatus !== "exited" && (agentStatus?.state === "done" || actStatus?.state === "done");
         const fullyIdle = Boolean(act?.fullyIdle && !act?.dirtyPrompt) || agentStatus?.state === "idle";
-        const running =
-          (tabStatus === "running" || tabStatus === "starting") &&
-          !attention &&
-          !done &&
-          !fullyIdle;
+        const running = (tabStatus === "running" || tabStatus === "starting") && !attention && !done && !fullyIdle;
         const oscBadge = oscStatusBadge(agentStatus);
         const status =
           tabStatus === "exited"
             ? { label: "Ended", cls: "text-textMuted" }
-            : oscBadge ??
-              (done
-                ? { label: "Done", cls: "text-ok" }
-                : running
-                  ? { label: "Running", cls: "text-accent" }
-                  : null);
+            : (oscBadge ??
+              (done ? { label: "Done", cls: "text-ok" } : running ? { label: "Running", cls: "text-accent" } : null));
         return {
           id: tab.id,
           launcher: tab.launcher,
@@ -1875,7 +1903,11 @@
       const live = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
       const liveStatus = activityToAgentStatus(live);
       const cleaned = (raw: string | null | undefined) =>
-        raw ? stripTitleSpinner(raw).replace(/^[✳✦★•]+\s+/u, "").trim() : "";
+        raw
+          ? stripTitleSpinner(raw)
+              .replace(/^[✳✦★•]+\s+/u, "")
+              .trim()
+          : "";
       const launcher = session.launcher ?? "claude";
       const own = cleaned(session.title);
       const liveTitle = cleaned(live?.title);
@@ -1942,8 +1974,7 @@
       agentRowsElsewhere.filter((row) => row.attention).length,
   );
   const agentsRunning = $derived(
-    agentRowsHere.filter((row) => row.running).length +
-      agentRowsElsewhere.filter((row) => row.running).length,
+    agentRowsHere.filter((row) => row.running).length + agentRowsElsewhere.filter((row) => row.running).length,
   );
   /** The active tab is an agent, so the Agents list already highlights it. */
   const activeSessionListed = $derived(agentRowsHere.some((row) => row.active));
@@ -1994,9 +2025,13 @@
   // repositories) and this strip's tabs, ended ones included (`MAX_STRIP_TABS`).
   const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS));
   const canCreate = $derived(!stripFull && $terminalSessions.length < $terminalSessionLimit);
-  const capacityTitle = $derived(canCreate ? "New terminal session" : stripFull
-    ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
-    : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`);
+  const capacityTitle = $derived(
+    canCreate
+      ? "New terminal session"
+      : stripFull
+        ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
+        : `All ${$terminalSessionLimit} terminal sessions are open — close one under ⋯ → All sessions, or raise the limit in Settings → Agents`,
+  );
   /**
    * A browser session holds a tab but no process slot, so only the strip
    * bounds it here; the backend caps open pages (`browser::MAX_PANES`) and
@@ -2161,11 +2196,7 @@
     };
   }
 
-  function openTabContextMenu(
-    tabId: string,
-    event: MouseEvent | KeyboardEvent,
-    anchorEl?: HTMLElement | null,
-  ) {
+  function openTabContextMenu(tabId: string, event: MouseEvent | KeyboardEvent, anchorEl?: HTMLElement | null) {
     event.preventDefault();
     event.stopPropagation();
     const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
@@ -2194,11 +2225,7 @@
     };
   }
 
-  function openGroupContextMenu(
-    groupId: string,
-    event: MouseEvent | KeyboardEvent,
-    anchorEl?: HTMLElement | null,
-  ) {
+  function openGroupContextMenu(groupId: string, event: MouseEvent | KeyboardEvent, anchorEl?: HTMLElement | null) {
     event.preventDefault();
     event.stopPropagation();
     const opener = anchorEl ?? (event.currentTarget instanceof HTMLElement ? event.currentTarget : null);
@@ -2209,12 +2236,7 @@
   }
 
   function handleContextMenuKeydown(event: KeyboardEvent) {
-    if (
-      event.key !== "ArrowDown" &&
-      event.key !== "ArrowUp" &&
-      event.key !== "Home" &&
-      event.key !== "End"
-    ) {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") {
       return;
     }
     const items = Array.from(
@@ -2235,9 +2257,7 @@
     }
     const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
     const nextIdx =
-      event.key === "ArrowDown"
-        ? (currentIdx + 1) % items.length
-        : (currentIdx - 1 + items.length) % items.length;
+      event.key === "ArrowDown" ? (currentIdx + 1) % items.length : (currentIdx - 1 + items.length) % items.length;
     items[nextIdx]?.focus();
   }
 
@@ -2313,7 +2333,10 @@
 
   function openLauncherMenu() {
     launcherQuery = "";
-    launcherHighlight = Math.max(0, dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher));
+    launcherHighlight = Math.max(
+      0,
+      dockTabTypes.findIndex((launcher) => launcher.kind === nextLauncher),
+    );
     closeChrome();
     launcherMenuOpen = true;
     void tick().then(() => launcherSearchInput?.focus());
@@ -2334,10 +2357,7 @@
   function openShellPairPreset() {
     launcherMenuOpen = false;
     if (!repoPath) return;
-    if (
-      tabState.tabs.length + 2 > MAX_STRIP_TABS ||
-      $terminalSessions.length + 2 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit) {
       sessionError = capacityTitleFor("shell");
       return;
     }
@@ -2348,9 +2368,7 @@
     const afterSecond = openTab(afterFirst, "shell");
     const secondId = afterSecond.activeId;
     if (!firstId || !secondId || firstId === secondId) return;
-    const nextState = dir
-      ? setTabStartDir(setTabStartDir(afterSecond, firstId, dir), secondId, dir)
-      : afterSecond;
+    const nextState = dir ? setTabStartDir(setTabStartDir(afterSecond, firstId, dir), secondId, dir) : afterSecond;
     focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
@@ -2364,10 +2382,7 @@
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
-    if (
-      tabState.tabs.length + 2 > MAX_STRIP_TABS ||
-      $terminalSessions.length + 2 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit) {
       sessionError = capacityTitleFor(agentKind);
       return;
     }
@@ -2392,10 +2407,7 @@
     launcherMenuOpen = false;
     if (!repoPath) return;
     const agentKind = preferredPresetAgent();
-    if (
-      tabState.tabs.length + 2 > MAX_STRIP_TABS ||
-      $terminalSessions.length + 1 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit) {
       sessionError = capacityTitleFor(agentKind);
       return;
     }
@@ -2419,10 +2431,7 @@
   function openPairSplit() {
     launcherMenuOpen = false;
     if (!repoPath) return;
-    if (
-      tabState.tabs.length + 2 > MAX_STRIP_TABS ||
-      $terminalSessions.length + 2 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit) {
       sessionError = capacityTitleFor("claude");
       return;
     }
@@ -2447,10 +2456,7 @@
     const agentKind = preferredPresetAgent();
     const withBrowser = $hostPlatform.browser_sessions;
     const neededTabs = withBrowser ? 3 : 2;
-    if (
-      tabState.tabs.length + neededTabs > MAX_STRIP_TABS ||
-      $terminalSessions.length + 2 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + neededTabs > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit) {
       sessionError = capacityTitleFor(agentKind);
       return;
     }
@@ -2507,10 +2513,7 @@
     const baseRepo = repoPath;
     if (!baseRepo || !onCreateAgentWorktree || creatingWorktreePreset) return;
     const agentKind = preferredPresetAgent();
-    if (
-      tabState.tabs.length + 2 > MAX_STRIP_TABS ||
-      $terminalSessions.length + 1 > $terminalSessionLimit
-    ) {
+    if (tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit) {
       sessionError = capacityTitleFor(agentKind);
       return;
     }
@@ -2625,7 +2628,11 @@
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      launcherHighlight = stepSearchIndex(filteredLaunchers.length, launcherHighlight, event.key === "ArrowDown" ? 1 : -1);
+      launcherHighlight = stepSearchIndex(
+        filteredLaunchers.length,
+        launcherHighlight,
+        event.key === "ArrowDown" ? 1 : -1,
+      );
       return;
     }
     if (event.key === "Enter") {
@@ -2740,7 +2747,9 @@
     const here = repoPath;
     const held = $taskTerminalHolds;
     const hosted = here
-      ? $taskTerminalRequests.filter((request) => !heldElsewhere(request, holder, held) && requestFor([request], here, pathOpts, checkouts))
+      ? $taskTerminalRequests.filter(
+          (request) => !heldElsewhere(request, holder, held) && requestFor([request], here, pathOpts, checkouts),
+        )
       : [];
     const limit = $terminalSessionLimit;
     const used = $terminalSessions.length;
@@ -2792,7 +2801,10 @@
     // Still marked until it is gone, or an opener run in between would take
     // the refused tab for a running one and consume its request. The request
     // stays queued for the next free slot.
-    queueMicrotask(() => { dropTab(id, true); refusals += 1; });
+    queueMicrotask(() => {
+      dropTab(id, true);
+      refusals += 1;
+    });
     return true;
   }
 
@@ -2841,9 +2853,10 @@
     }
     const outcome = await onGoToSession(session);
     if (!outcome.ok) {
-      sessionError = outcome.reason === "unavailable"
-        ? "That session couldn't be shown. It may have just exited; the Sessions list refreshes when it does."
-        : "That session is no longer running.";
+      sessionError =
+        outcome.reason === "unavailable"
+          ? "That session couldn't be shown. It may have just exited; the Sessions list refreshes when it does."
+          : "That session is no longer running.";
     }
   }
 
@@ -2949,7 +2962,10 @@
     return get(terminalSessions).find((record) => isAdoptedSession(record) && record.sessionId === attach) ?? null;
   }
 
-  async function requestClose(id: string, origin: KillOrigin = "tab_close"): Promise<"closed" | "declined" | "spared" | "failed"> {
+  async function requestClose(
+    id: string,
+    origin: KillOrigin = "tab_close",
+  ): Promise<"closed" | "declined" | "spared" | "failed"> {
     if (closing.has(id)) return "declined";
     closing.add(id);
     try {
@@ -2991,13 +3007,16 @@
     if (tab.launcher === "browser") return true;
     if (tab.launcher === "file") return (await filePanes[id]?.confirmClose()) ?? true;
     const status = tabStatuses[id];
-    const agent = tab.launcher === "shell" ? null : {
-      name: launcherLabel(tab.launcher),
-      // A restored tab not yet shown has no mounted session to report a status,
-      // but its process is running by definition: ask as for a running agent.
-      running: status === "starting" || status === "running" || deferredTabs.has(id),
-      taskAttempt: Boolean(tab.taskRunId),
-    };
+    const agent =
+      tab.launcher === "shell"
+        ? null
+        : {
+            name: launcherLabel(tab.launcher),
+            // A restored tab not yet shown has no mounted session to report a status,
+            // but its process is running by definition: ask as for a running agent.
+            running: status === "starting" || status === "running" || deferredTabs.has(id),
+            taskAttempt: Boolean(tab.taskRunId),
+          };
     // A tab with no mounted session to ask is unknown, not idle.
     const question = closeQuestion((await sessions[id]?.readContext()) ?? CONTEXT_UNKNOWN, tabLabel(tab), agent);
     return !question || (await askConfirm({ ...question, confirmLabel: "Close", destructive: true }));
@@ -3016,7 +3035,11 @@
       // Text for a session, not a session to open: branch before anything that opens a tab.
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
-        claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
+        claimed.complete(
+          reference
+            ? sendReferenceToAgent(reference.text, reference.checkout || undefined)
+            : "There is nothing to send.",
+        );
         return;
       }
       if (claimed.launcher === "browser") {
@@ -3033,11 +3056,18 @@
         // `ClaimedFileOpen.checkout`), not whichever tab happens to be active.
         if (plan.mode === "tab") {
           claimed.complete(
-            openFileTabFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout, keep: plan.keep }),
+            openFileTabFor(plan.filePath, plan.line, plan.column, {
+              focus: plan.focus,
+              checkout: plan.checkout,
+              keep: plan.keep,
+            }),
           );
           return;
         }
-        const err = openFileSplitFor(plan.filePath, plan.line, plan.column, { focus: plan.focus, checkout: plan.checkout });
+        const err = openFileSplitFor(plan.filePath, plan.line, plan.column, {
+          focus: plan.focus,
+          checkout: plan.checkout,
+        });
         if (!err && plan.keep) keepFileShown(plan.filePath, plan.checkout);
         claimed.complete(err);
         return;
@@ -3055,14 +3085,18 @@
       // started from the palette must not appear in the agent list that
       // Coverage's "View agent session" reads.
       const agent = isPromptLauncher(claimed.launcher) ? claimed.launcher : null;
-      if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined)) terminalLaunchRequests.remember({
-        id: createdId, repoPath: claimed.repoPath, launcher: agent, status: "starting",
-        reveal() {
-          showShell();
-          selectTab(createdId);
-          void tick().then(() => revealTab(createdId));
-        },
-      });
+      if (createdId && agent && (claimed.prompt !== undefined || claimed.resume !== undefined))
+        terminalLaunchRequests.remember({
+          id: createdId,
+          repoPath: claimed.repoPath,
+          launcher: agent,
+          status: "starting",
+          reveal() {
+            showShell();
+            selectTab(createdId);
+            void tick().then(() => revealTab(createdId));
+          },
+        });
       claimed.complete(createdId ? undefined : capacityTitleFor(claimed.launcher));
     });
   });
@@ -3113,14 +3147,10 @@
     releaseTaskTerminal(holder);
   });
 
-  function openTabInSplit(
-    id: string,
-    direction: SplitDirection = "row",
-    position: "before" | "after" = "after",
-  ) {
+  function openTabInSplit(id: string, direction: SplitDirection = "row", position: "before" | "after" = "after") {
     if (!tabState.tabs.some((tab) => tab.id === id)) return;
     focusTabStrip = false;
-    const anchor = activeId && activeId !== id ? activeId : tabState.tabs.find((t) => t.id !== id)?.id ?? null;
+    const anchor = activeId && activeId !== id ? activeId : (tabState.tabs.find((t) => t.id !== id)?.id ?? null);
     const anchorGroup = anchor ? findGroupForPane(splitGroups, anchor) : null;
     if (zoomedPaneId) zoomedPaneId = null;
 
@@ -3134,9 +3164,7 @@
         return;
       }
       if (leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
-        const target = hasPane(baseTree, anchor)
-          ? anchor
-          : leafPaneIds(baseTree).at(-1) ?? anchor;
+        const target = hasPane(baseTree, anchor) ? anchor : (leafPaneIds(baseTree).at(-1) ?? anchor);
         const nextTree = splitPane(baseTree, target, id, direction, position, 0.5);
         applyGroupsAndCoLocate(
           upsertSplitGroup(baseGroups, nextTree, {
@@ -3220,9 +3248,7 @@
       inlineRenameSurface = null;
     }
     const ownerGroup = findGroupForPane(splitGroups, id);
-    const remainingSplitLeaves = ownerGroup
-      ? leafPaneIds(ownerGroup.tree).filter((other) => other !== id)
-      : [];
+    const remainingSplitLeaves = ownerGroup ? leafPaneIds(ownerGroup.tree).filter((other) => other !== id) : [];
     const partner = remainingSplitLeaves[0] ?? null;
     if (ownerGroup && remainingSplitLeaves.length < 2 && inlineRenameGroupId === ownerGroup.id) {
       inlineRenameGroupId = null;
@@ -3231,9 +3257,7 @@
     if (ownerGroup) {
       const rebalanced = removePaneAndReequalize(ownerGroup.tree, id);
       if (rebalanced && rebalanced.kind === "branch") {
-        splitGroups = splitGroups.map((group) =>
-          group.id === ownerGroup.id ? { ...group, tree: rebalanced } : group,
-        );
+        splitGroups = splitGroups.map((group) => (group.id === ownerGroup.id ? { ...group, tree: rebalanced } : group));
       }
     }
     tabState = closeTab(tabState, id, partner);
@@ -3277,9 +3301,7 @@
     const baseTree = anchorGroup?.tree ?? null;
     if (prevActive && opened.id !== prevActive && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
       zoomedPaneId = null;
-      const target = baseTree
-        ? (hasPane(baseTree, prevActive) ? prevActive : leafPaneIds(baseTree)[0])
-        : prevActive;
+      const target = baseTree ? (hasPane(baseTree, prevActive) ? prevActive : leafPaneIds(baseTree)[0]) : prevActive;
       const nextTree = target ? splitPane(baseTree, target, opened.id, "row", "after", 0.5) : null;
       upsertGroupForAnchor(prevActive, nextTree, opened.state, opened.id);
     } else if (baseTree && prevActive && !hasPane(baseTree, opened.id)) {
@@ -3288,11 +3310,10 @@
         const nextTree = replacePane(baseTree, choice.targetPaneId, opened.id);
         upsertGroupForAnchor(prevActive, nextTree, opened.state, opened.id);
       } else if (choice?.mode === "blocked") {
-        const preserved = hasPane(baseTree, prevActive)
-          ? activateTab(opened.state, prevActive)
-          : opened.state;
+        const preserved = hasPane(baseTree, prevActive) ? activateTab(opened.state, prevActive) : opened.state;
         tabState = preserved;
-        sessionError = "Opened browser tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+        sessionError =
+          "Opened browser tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
       } else {
         tabState = opened.state;
       }
@@ -3355,20 +3376,15 @@
       : undefined;
     const anyFileTab = groupFileTab ?? ungroupedFileTab;
     const reuseCandidate =
-      options?.reuseSameFileOnly && anyFileTab?.filePath !== normalizePaneFilePath(filePath)
-        ? undefined
-        : anyFileTab;
+      options?.reuseSameFileOnly && anyFileTab?.filePath !== normalizePaneFilePath(filePath) ? undefined : anyFileTab;
     if (!reuseCandidate && !canCreateKind("file")) return capacityTitleFor("file");
     const result = reuseCandidate
       ? (() => {
-          const updated = setTabFile(
-            tabState,
-            reuseCandidate.id,
-            filePath ?? reuseCandidate.filePath,
-            line,
-            column,
-            { checkout: cleanCheckout, fallbackPath: options?.fallbackPath, folderMode },
-          );
+          const updated = setTabFile(tabState, reuseCandidate.id, filePath ?? reuseCandidate.filePath, line, column, {
+            checkout: cleanCheckout,
+            fallbackPath: options?.fallbackPath,
+            folderMode,
+          });
           return {
             state: shouldFocus ? activateTab(updated, reuseCandidate.id) : updated,
             id: reuseCandidate.id,
@@ -3389,9 +3405,7 @@
     const baseTree = anchorGroup?.tree ?? null;
     const targetActive = shouldFocus ? result.id : prevActive;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
-      const splitTarget = baseTree
-        ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0])
-        : anchorId;
+      const splitTarget = baseTree ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0]) : anchorId;
       if (splitTarget && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
         if (zoomedPaneId && zoomedPaneId !== result.id) zoomedPaneId = null;
         const nextTree = splitPane(baseTree, splitTarget, result.id, direction, position, 0.5);
@@ -3407,7 +3421,8 @@
             shouldFocus && prevActive && hasPane(baseTree, prevActive)
               ? activateTab(result.state, prevActive)
               : result.state;
-          sessionError = "Opened file tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+          sessionError =
+            "Opened file tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
         } else {
           tabState = result.state;
         }
@@ -3416,13 +3431,7 @@
       }
     } else {
       if (zoomedPaneId && zoomedPaneId !== result.id) zoomedPaneId = null;
-      if (
-        options?.direction &&
-        anchorId &&
-        result.id !== anchorId &&
-        baseTree &&
-        hasPane(baseTree, result.id)
-      ) {
+      if (options?.direction && anchorId && result.id !== anchorId && baseTree && hasPane(baseTree, result.id)) {
         const nextTree = movePaneToSplit(baseTree, result.id, anchorId, direction, position);
         upsertGroupForAnchor(anchorId, nextTree, result.state, targetActive);
       } else {
@@ -3593,20 +3602,19 @@
         if (reportedSplitGrids.get(backendId) === key) reportedSplitGrids.delete(backendId);
       };
       try {
-        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq, seenSeqs })).then(
-          (known) => {
-            if (known !== false) {
-              retriedSplitGrids.delete(backendId);
-              return;
-            }
-            // The registry does not know the session (yet): the same key is not sent again by the next layout
-            // event, only by one timed retry, a child event, or a layout that changes the key.
-            if (reportedSplitGrids.get(backendId) === key) refusedSplitGrids.set(backendId, key);
-            undelivered();
-            retrySplitGridReport(backendId);
-          },
-          undelivered,
-        );
+        void Promise.resolve(
+          invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq, seenSeqs }),
+        ).then((known) => {
+          if (known !== false) {
+            retriedSplitGrids.delete(backendId);
+            return;
+          }
+          // The registry does not know the session (yet): the same key is not sent again by the next layout
+          // event, only by one timed retry, a child event, or a layout that changes the key.
+          if (reportedSplitGrids.get(backendId) === key) refusedSplitGrids.set(backendId, key);
+          undelivered();
+          retrySplitGridReport(backendId);
+        }, undelivered);
       } catch {
         undelivered();
       }
@@ -3668,12 +3676,24 @@
   }
 
   async function stopActiveChildren() {
-    const { closable: targets, spared } = partitionByProtection([...activeChildTabs], (child) => isTabProtected(child.id));
-    protectionNotice = sparedNotice(spared.map((child) => tabLabel(child)), "Stop children");
+    const { closable: targets, spared } = partitionByProtection([...activeChildTabs], (child) =>
+      isTabProtected(child.id),
+    );
+    protectionNotice = sparedNotice(
+      spared.map((child) => tabLabel(child)),
+      "Stop children",
+    );
     if (targets.length === 0) return;
     // Stopping ends whatever each child is doing and cannot be undone, so it
     // is asked first, naming what will stop (as closing a running agent's tab does).
-    if (!(await askConfirm({ ...stopChildrenQuestion(targets.map((child) => tabLabel(child))), confirmLabel: "Stop", destructive: true }))) return;
+    if (
+      !(await askConfirm({
+        ...stopChildrenQuestion(targets.map((child) => tabLabel(child))),
+        confirmLabel: "Stop",
+        destructive: true,
+      }))
+    )
+      return;
     for (const child of targets) {
       try {
         await sessions[child.id]?.close("stop_children");
@@ -3806,12 +3826,7 @@
     if (pane) adoptFollowPaneById(pane);
   }
 
-  function handleFileDropOnPane(
-    paneId: string,
-    paths: string[],
-    region: DropRegion,
-    filesOnly = true,
-  ): boolean {
+  function handleFileDropOnPane(paneId: string, paths: string[], region: DropRegion, filesOnly = true): boolean {
     if (!repoPath || paths.length === 0) return false;
     const tab = tabState.tabs.find((candidate) => candidate.id === paneId);
     const paneRepo = tab?.checkout ?? repoPath;
@@ -3877,12 +3892,7 @@
       return terminalDropZones.register({
         id,
         getRect: () => node.getBoundingClientRect(),
-        isVisible: () =>
-          Boolean(
-            visible &&
-              mode === "shell" &&
-              (splitIds ? splitIds.includes(id) : activeId === id),
-          ),
+        isVisible: () => Boolean(visible && mode === "shell" && (splitIds ? splitIds.includes(id) : activeId === id)),
         canSplitEdges: (paths) => canEdgeSplitDrop(paths, id),
         onHover: (region) => {
           if (region) {
@@ -4148,7 +4158,10 @@
       return;
     }
     const baseGroups = removePaneFromGroups(splitGroups, id);
-    const refreshed = findGroupForPane(baseGroups, activeGroup.id === findGroupForPane(baseGroups, activeId)?.id ? activeId : leafPaneIds(activeGroup.tree)[0]);
+    const refreshed = findGroupForPane(
+      baseGroups,
+      activeGroup.id === findGroupForPane(baseGroups, activeId)?.id ? activeId : leafPaneIds(activeGroup.tree)[0],
+    );
     const targetTree = refreshed?.tree ?? splitRoot;
     const nextTree =
       choice.mode === "replace"
@@ -4264,11 +4277,7 @@
       else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
         if (splitRoot) {
           if (zoomedPaneId) zoomedPaneId = null;
-          const nextPane = cycleVisibleSplitPane(
-            splitRoot,
-            activeId,
-            splitAction === "focus-next-pane" ? 1 : -1,
-          );
+          const nextPane = cycleVisibleSplitPane(splitRoot, activeId, splitAction === "focus-next-pane" ? 1 : -1);
           if (nextPane) selectTab(nextPane);
         }
       } else if (splitAction === "focus-next-group" || splitAction === "focus-prev-group") {
@@ -4322,11 +4331,19 @@
     if (
       event.key === "Escape" &&
       !isImeComposition(event) &&
-      (dockMenuOpen || tabOptions || sessionListOpen || sessionSearchOpen || launcherMenuOpen || tabContextMenu || splitContextMenu || groupContextMenu)
+      (dockMenuOpen ||
+        tabOptions ||
+        sessionListOpen ||
+        sessionSearchOpen ||
+        launcherMenuOpen ||
+        tabContextMenu ||
+        splitContextMenu ||
+        groupContextMenu)
     ) {
       const sessionsWereOpen = sessionListOpen;
       closeChrome();
-      event.preventDefault(); event.stopPropagation();
+      event.preventDefault();
+      event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
       else if (activeId) revealTab(activeId);
       return;
@@ -4342,8 +4359,7 @@
     if (isImeComposition(event)) return;
     if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
       const opener = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
-      const targetTabId =
-        opener?.closest("[data-terminal-tab]")?.getAttribute("data-terminal-tab") ?? activeId;
+      const targetTabId = opener?.closest("[data-terminal-tab]")?.getAttribute("data-terminal-tab") ?? activeId;
       if (targetTabId) {
         openTabContextMenu(targetTabId, event, opener);
       }
@@ -4460,10 +4476,7 @@
     });
   });
 
-  async function splitActive(
-    direction: SplitDirection = "row",
-    position: "before" | "after" = "after",
-  ) {
+  async function splitActive(direction: SplitDirection = "row", position: "before" | "after" = "after") {
     const first = activeId;
     if (!first) return;
     zoomedPaneId = null;
@@ -4505,9 +4518,7 @@
     if (leafPaneIds(initialOwner?.tree ?? null).length >= MAX_SPLIT_PANES) return;
 
     const read =
-      kind === "shell" && options?.startDir === undefined
-        ? await sessions[anchorPaneId]?.readContext()
-        : undefined;
+      kind === "shell" && options?.startDir === undefined ? await sessions[anchorPaneId]?.readContext() : undefined;
     if (!repoPath || !tabState.tabs.some((tab) => tab.id === anchorPaneId)) return;
     if (!canCreateKind(kind)) {
       sessionError = capacityTitleFor(kind);
@@ -4518,10 +4529,7 @@
     if (leafPaneIds(baseTree).length >= MAX_SPLIT_PANES) return;
 
     const anchorTab = tabState.tabs.find((tab) => tab.id === anchorPaneId);
-    const dir =
-      kind === "shell"
-        ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN))
-        : null;
+    const dir = kind === "shell" ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN)) : null;
     focusTabStrip = false;
     zoomedPaneId = null;
 
@@ -4648,10 +4656,7 @@
   function swapPaneInGroup(groupId: string, paneId?: string | null) {
     const group = splitGroups.find((candidate) => candidate.id === groupId);
     if (!group) return;
-    const anchor =
-      paneId && hasPane(group.tree, paneId)
-        ? paneId
-        : (group.activePaneId ?? leafPaneIds(group.tree)[0]);
+    const anchor = paneId && hasPane(group.tree, paneId) ? paneId : (group.activePaneId ?? leafPaneIds(group.tree)[0]);
     if (!anchor) return;
     const nextTree = swapWithAdjacentSplitPane(group.tree, anchor);
     if (!nextTree || nextTree === group.tree || nextTree.kind !== "branch") return;
@@ -4724,9 +4729,7 @@
   }
 
   async function closeOtherTabs(keepId: string) {
-    const ids = orderedStripTabs
-      .filter((tab) => tab.id !== keepId && !tab.pinned)
-      .map((tab) => tab.id);
+    const ids = orderedStripTabs.filter((tab) => tab.id !== keepId && !tab.pinned).map((tab) => tab.id);
     await closeTabsBatch(ids);
   }
 
@@ -4741,9 +4744,7 @@
   }
 
   async function closeEndedTabs() {
-    const ids = orderedStripTabs
-      .filter((tab) => tabStatuses[tab.id] === "exited")
-      .map((tab) => tab.id);
+    const ids = orderedStripTabs.filter((tab) => tabStatuses[tab.id] === "exited").map((tab) => tab.id);
     await closeTabsBatch(ids);
   }
 
@@ -4765,9 +4766,7 @@
     const attention = groupAttentions[group.id];
     const targetId =
       attention?.urgentPaneId ??
-      (group.activePaneId && hasPane(group.tree, group.activePaneId)
-        ? group.activePaneId
-        : leafPaneIds(group.tree)[0]);
+      (group.activePaneId && hasPane(group.tree, group.activePaneId) ? group.activePaneId : leafPaneIds(group.tree)[0]);
     if (!targetId) return;
     showShell();
     zoomedPaneId = null;
@@ -4958,11 +4957,15 @@
     if (sash.direction === "row" && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
       event.preventDefault();
       event.stopPropagation();
-      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowRight" ? step : -step)));
+      setActiveSplitTree(
+        resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowRight" ? step : -step)),
+      );
     } else if (sash.direction === "col" && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
       event.stopPropagation();
-      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowDown" ? step : -step)));
+      setActiveSplitTree(
+        resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowDown" ? step : -step)),
+      );
     } else if (event.key === "Enter" || event.key === "Home") {
       event.preventDefault();
       event.stopPropagation();
@@ -5002,14 +5005,10 @@
     const anchorGroup = anchorId ? findGroupForPane(splitGroups, anchorId) : null;
     const cleanTitle = title.trim() || "Command output";
     const groupSnippet = anchorGroup
-      ? tabState.tabs.find(
-          (tab) => tab.launcher === "file" && !tab.filePath && hasPane(anchorGroup.tree, tab.id),
-        )
+      ? tabState.tabs.find((tab) => tab.launcher === "file" && !tab.filePath && hasPane(anchorGroup.tree, tab.id))
       : undefined;
     const ungroupedSnippet = !groupSnippet
-      ? tabState.tabs.find(
-          (tab) => tab.launcher === "file" && !tab.filePath && !groupedTabIds.has(tab.id),
-        )
+      ? tabState.tabs.find((tab) => tab.launcher === "file" && !tab.filePath && !groupedTabIds.has(tab.id))
       : undefined;
     const reuseCandidate = groupSnippet ?? ungroupedSnippet;
     if (!reuseCandidate && !canCreateKind("file")) return capacityTitleFor("file");
@@ -5038,9 +5037,7 @@
     focusTabStrip = false;
     const baseTree = anchorGroup?.tree ?? null;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
-      const splitTarget = baseTree
-        ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0])
-        : anchorId;
+      const splitTarget = baseTree ? (hasPane(baseTree, anchorId) ? anchorId : leafPaneIds(baseTree)[0]) : anchorId;
       if (splitTarget && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
         if (zoomedPaneId && zoomedPaneId !== result.id) zoomedPaneId = null;
         const nextTree = splitPane(baseTree, splitTarget, result.id, "row", "after", 0.5);
@@ -5054,7 +5051,8 @@
         } else {
           tabState = result.state;
           if (choice?.mode === "blocked") {
-            sessionError = "Opened snippet tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
+            sessionError =
+              "Opened snippet tab in the background because all 8 split panes are pinned — unpin or remove a pane to show it.";
           }
         }
       } else {
@@ -5069,7 +5067,8 @@
 
   function outputAction(event: Event) {
     if (!(event.currentTarget instanceof HTMLSelectElement) || !activeId) return;
-    const session = sessions[activeId], action = event.currentTarget.value;
+    const session = sessions[activeId],
+      action = event.currentTarget.value;
     event.currentTarget.value = "";
     if (action === "selection") void session?.copySelection();
     else if (action === "copy-md") {
@@ -5152,9 +5151,7 @@
         timeoutSecs,
       });
 
-      executions = executions.map((e) =>
-        e.id === entryId ? { ...e, running: false, result: response } : e,
-      );
+      executions = executions.map((e) => (e.id === entryId ? { ...e, running: false, result: response } : e));
 
       harnessStore.recordAction({
         repoPath,
@@ -5165,9 +5162,7 @@
       });
     } catch (err) {
       const errMessage = describeError(err, "terminal");
-      executions = executions.map((e) =>
-        e.id === entryId ? { ...e, running: false, error: errMessage } : e,
-      );
+      executions = executions.map((e) => (e.id === entryId ? { ...e, running: false, error: errMessage } : e));
 
       harnessStore.recordAction({
         repoPath,
@@ -5235,7 +5230,12 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- Justified: keyboard events bubble from the region's interactive controls; the region itself is not a focus stop. -->
-<div class="relative flex-1 flex flex-col bg-background h-full min-w-0 text-xs font-sans overflow-hidden" role="region" aria-label="Dock" onkeydown={handlePanelKey}>
+<div
+  class="relative flex-1 flex flex-col bg-background h-full min-w-0 text-xs font-sans overflow-hidden"
+  role="region"
+  aria-label="Dock"
+  onkeydown={handlePanelKey}
+>
   <DockHeader
     {section}
     onSection={setSection}
@@ -5277,7 +5277,7 @@
     {sessionListOpen}
     onToggleSessionList={toggleSessionList}
     {dockMode}
-    onToggleDockMode={onToggleDockMode}
+    {onToggleDockMode}
     canTabOptions={Boolean(activeId) && section === "shell"}
     tabOptionsOpen={tabOptions}
     onTabOptions={showTabOptions}
@@ -5295,52 +5295,69 @@
        which makes a full-screen program repaint everything. The anchor has no height of its own. -->
   <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="header">
     <div class="absolute inset-x-0 top-0 max-h-[70vh] overflow-y-auto shadow-lg">
-    {#if sessionListOpen}
-      <div
-        bind:this={sessionListEl}
-        id="terminal-session-list"
-        class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
-        role="listbox"
-        aria-label="Sessions across repositories"
-        aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
-        tabindex="0"
-        onkeydown={onSessionListKey}
-      >
-        <input
-          type="search"
-          aria-label="Search terminal sessions"
-          placeholder="Search sessions"
-          bind:value={sessionListQuery}
-          maxlength="128"
-          oninput={() => (sessionListHighlight = null)}
-          class="gp-field w-full mb-1.5"
-        />
-        {#if sessionListMessage}
-          <p class="mb-1 text-textMuted" data-testid="session-list-notice">{sessionListMessage}</p>
-        {/if}
-        <!-- One header per repository, drawn on that group's first session so
+      {#if sessionListOpen}
+        <div
+          bind:this={sessionListEl}
+          id="terminal-session-list"
+          class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
+          role="listbox"
+          aria-label="Sessions across repositories"
+          aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
+          tabindex="0"
+          onkeydown={onSessionListKey}
+        >
+          <input
+            type="search"
+            aria-label="Search terminal sessions"
+            placeholder="Search sessions"
+            bind:value={sessionListQuery}
+            maxlength="128"
+            oninput={() => (sessionListHighlight = null)}
+            class="gp-field w-full mb-1.5"
+          />
+          {#if sessionListMessage}
+            <p class="mb-1 text-textMuted" data-testid="session-list-notice">{sessionListMessage}</p>
+          {/if}
+          <!-- One header per repository, drawn on that group's first session so
              every session stays a direct child of this list. A wrapper around
              the group would make the group's first Go to the one a reader
              activates. A flat row repeated the repository on every line, and
              the checkout path only appeared as a tooltip over the empty middle.
              Named by the same rule as the tab strip (`terminal/checkoutLabel.ts`);
              two repositories that share a name stay separate groups. -->
-        {#each sessionGroups as group (group.key)}
-          {#each group.sessions as session, indexInGroup (session.key)}
+          {#each sessionGroups as group (group.key)}
+            {#each group.sessions as session, indexInGroup (session.key)}
               {@const sessionInfo = sessionRow(session, repoPath, checkouts, pathOpts)}
               {@const where = session.checkout ?? session.repoPath}
               {@const index = sessionListFlat.findIndex((candidate) => candidate.key === session.key)}
               {@const focused = session.key === activeId && sessionInfo.here}
               {@const rowLiveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined}
-              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
+              {@const rowAttention =
+                session.attention ??
+                (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
               {@const rowLauncher = session.launcher ?? "shell"}
-              {@const cleanedSessionTitle = session.title ? stripTitleSpinner(session.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
-              {@const cleanedLiveTitle = rowLiveAct?.title ? stripTitleSpinner(rowLiveAct.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
-              {@const rawRowTitle = (cleanedSessionTitle && !isGenericLauncherTitle(cleanedSessionTitle, rowLauncher)) ? cleanedSessionTitle : (cleanedLiveTitle && !isGenericLauncherTitle(cleanedLiveTitle, rowLauncher)) ? cleanedLiveTitle : ""}
+              {@const cleanedSessionTitle = session.title
+                ? stripTitleSpinner(session.title)
+                    .replace(/^[✳✦★•]+\s+/u, "")
+                    .trim()
+                : ""}
+              {@const cleanedLiveTitle = rowLiveAct?.title
+                ? stripTitleSpinner(rowLiveAct.title)
+                    .replace(/^[✳✦★•]+\s+/u, "")
+                    .trim()
+                : ""}
+              {@const rawRowTitle =
+                cleanedSessionTitle && !isGenericLauncherTitle(cleanedSessionTitle, rowLauncher)
+                  ? cleanedSessionTitle
+                  : cleanedLiveTitle && !isGenericLauncherTitle(cleanedLiveTitle, rowLauncher)
+                    ? cleanedLiveTitle
+                    : ""}
               {@const rowMainTitle = rawRowTitle || session.label.trim() || "Shell"}
               <div
                 id="terminal-session-option-{index}"
-                class="session-row {focused ? 'bg-accent/10 rounded-lg' : ''} {index === sessionListIndex ? 'ring-1 ring-inset ring-accent/40 rounded-lg' : ''}"
+                class="session-row {focused ? 'bg-accent/10 rounded-lg' : ''} {index === sessionListIndex
+                  ? 'ring-1 ring-inset ring-accent/40 rounded-lg'
+                  : ''}"
                 role="option"
                 data-testid="session-row"
                 data-focused={focused ? "true" : "false"}
@@ -5363,42 +5380,89 @@
                   <div class="session-group-head flex items-center gap-2 pt-1.5 pb-0.5" data-testid="session-group">
                     <RepoLogo path={session.repoPath} name={group.repository} size={16} />
                     <span class="font-medium" data-testid="session-repository">{group.repository}</span>
-                    <span class="text-textMuted">{group.sessions.length} {group.sessions.length === 1 ? "session" : "sessions"}</span>
+                    <span class="text-textMuted">
+                      {group.sessions.length}
+                      {group.sessions.length === 1 ? "session" : "sessions"}
+                    </span>
                     {#if group.here}<span class="text-textMuted">This repository</span>{/if}
                   </div>
                 {/if}
                 <span class="min-w-0 flex items-center gap-1.5">
                   <LauncherIcon kind={rowLauncher} size={13} />
-                  {#if session.splitSlot}<span class="gp-chip shrink-0 tabular-nums" data-tone="neutral" data-testid="session-split-slot" title={`Visible in split pane #${session.splitSlot}`}>#{session.splitSlot}</span>{/if}
-                  {#if session.isActive}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-active-badge">Active</span>{/if}
-                  {#if rowAttention}<span class="gp-chip shrink-0" data-tone={rowAttention === "Failed" ? "danger" : "warn"} data-testid="session-attention-badge">{rowAttention}</span>{/if}
-                  {#if sessionInfo.agent && rawRowTitle && rawRowTitle.toLowerCase() !== sessionInfo.agent.toLowerCase()}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-agent" title={`Agent: ${sessionInfo.agent}`}><span class="sr-only">Agent: </span>{sessionInfo.agent}</span>{/if}
+                  {#if session.splitSlot}<span
+                      class="gp-chip shrink-0 tabular-nums"
+                      data-tone="neutral"
+                      data-testid="session-split-slot"
+                      title={`Visible in split pane #${session.splitSlot}`}
+                    >
+                      #{session.splitSlot}
+                    </span>{/if}
+                  {#if session.isActive}<span
+                      class="gp-chip shrink-0"
+                      data-tone="accent"
+                      data-testid="session-active-badge"
+                    >
+                      Active
+                    </span>{/if}
+                  {#if rowAttention}<span
+                      class="gp-chip shrink-0"
+                      data-tone={rowAttention === "Failed" ? "danger" : "warn"}
+                      data-testid="session-attention-badge"
+                    >
+                      {rowAttention}
+                    </span>{/if}
+                  {#if sessionInfo.agent && rawRowTitle && rawRowTitle.toLowerCase() !== sessionInfo.agent.toLowerCase()}<span
+                      class="gp-chip shrink-0"
+                      data-tone="accent"
+                      data-testid="session-agent"
+                      title={`Agent: ${sessionInfo.agent}`}
+                    >
+                      <span class="sr-only">Agent: </span>{sessionInfo.agent}
+                    </span>{/if}
                   <span class="min-w-0 truncate">
                     <span class="font-medium text-textPrimary">{rowMainTitle}</span>
-                    {#if sessionInfo.checkout}<span class="text-textMuted" aria-hidden="true"> · </span><span class="sr-only">, checkout </span><span data-testid="session-checkout">{sessionInfo.checkout}</span>{/if}
-                    <span class="text-textMuted"> · <span data-testid="session-status">{sessionStatusLabel(session.status)}</span></span>
+                    {#if sessionInfo.checkout}<span class="text-textMuted" aria-hidden="true"> · </span><span
+                        class="sr-only"
+                      >
+                        , checkout
+                      </span><span data-testid="session-checkout">{sessionInfo.checkout}</span>{/if}
+                    <span class="text-textMuted">
+                      · <span data-testid="session-status">{sessionStatusLabel(session.status)}</span>
+                    </span>
                     <span class="sr-only">{session.status}</span>
-                    {#if session.taskRunId}<span class="text-textMuted"> · task run</span>{:else if session.continuesRunId}<span class="text-textMuted"> · resumed conversation</span>{/if}
+                    {#if session.taskRunId}<span class="text-textMuted">
+                        · task run
+                      </span>{:else if session.continuesRunId}<span class="text-textMuted">
+                        · resumed conversation
+                      </span>{/if}
                   </span>
                 </span>
-                <span class="session-path truncate font-mono text-textMuted" data-testid="session-path" title={where}>{where}</span>
+                <span class="session-path truncate font-mono text-textMuted" data-testid="session-path" title={where}>
+                  {where}
+                </span>
                 <span class="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    class="gp-btn" data-size="sm"
+                    class="gp-btn"
+                    data-size="sm"
                     disabled={!session.reveal}
                     title={session.reveal
-                      ? (sessionInfo.here ? "Show this session" : `Switch to ${session.repoPath} and show this session`)
+                      ? sessionInfo.here
+                        ? "Show this session"
+                        : `Switch to ${session.repoPath} and show this session`
                       : "This session's panel is not mounted, so it cannot be shown"}
                     onclick={(event) => {
                       event.stopPropagation();
                       void goToSession(session);
                     }}
-                  >Go to</button>
+                  >
+                    Go to
+                  </button>
                   {#if sessionInfo.taskRunId}
                     <button
                       type="button"
-                      class="gp-btn" data-size="sm"
+                      class="gp-btn"
+                      data-size="sm"
                       data-session-aux
                       data-testid="session-open-task"
                       title={`Open the task ${session.title ? `“${session.title}” ` : ""}this session is working on`}
@@ -5406,128 +5470,147 @@
                         event.stopPropagation();
                         void openListedTask(sessionInfo.taskRunId);
                       }}
-                    >Task</button>
+                    >
+                      Task
+                    </button>
                   {/if}
                   <button
                     type="button"
-                    class="gp-btn ml-3" data-variant="ghost" data-size="sm"
+                    class="gp-btn ml-3"
+                    data-variant="ghost"
+                    data-size="sm"
                     data-session-aux
                     onclick={(event) => {
                       event.stopPropagation();
                       void closeListed(session);
                     }}
-                  >Close session</button>
+                  >
+                    Close session
+                  </button>
                 </span>
               </div>
+            {/each}
           {/each}
-        {/each}
-        <LegacySessions open={sessionListOpen} />
-      </div>
-    {/if}
+          <LegacySessions open={sessionListOpen} />
+        </div>
+      {/if}
     </div>
   </div>
 
   <!-- Tab strip + sessions. Rendered in BOTH modes and merely hidden in
        Console, because unmounting a session kills the shell — the same
        hide-don't-kill rule TerminalDock applies to the whole dock. -->
-    <div
-      class="terminal-strip-row shrink-0 flex items-stretch gap-1 px-2 h-9 min-w-0"
-      class:hidden={mode !== "shell"}
-      data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
-    >
-      <div class="flex items-center shrink-0">
-        <button
-          type="button"
-          class="gp-icon-btn {explorerShown ? 'text-accent bg-accent/15' : ''}"
-          data-testid="terminal-explorer-sidebar-toggle"
-          aria-label={sidebarOwnsTree ? "Go to the Explorer in the sidebar" : explorerSidebarOpen ? "Hide file explorer sidebar" : "Show file explorer sidebar"}
-          aria-pressed={explorerShown}
-          disabled={!repoPath}
-          title={sidebarOwnsTree ? "The Explorer is open in the sidebar — go to it" : explorerSidebarOpen ? "Hide the Explorer" : "Show the Explorer beside your sessions"}
-          onclick={toggleExplorerSidebar}
-        >
-          {#if explorerSidebarOpen}
-            <PanelLeftClose size={13} />
-          {:else}
-            <PanelLeft size={13} />
-          {/if}
-        </button>
-      </div>
-      {#if activeTab && activeDisplay}
-        <!-- Pair switcher and split indicator: tab context, so they sit with the
+  <div
+    class="terminal-strip-row shrink-0 flex items-stretch gap-1 px-2 h-9 min-w-0"
+    class:hidden={mode !== "shell"}
+    data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
+  >
+    <div class="flex items-center shrink-0">
+      <button
+        type="button"
+        class="gp-icon-btn {explorerShown ? 'text-accent bg-accent/15' : ''}"
+        data-testid="terminal-explorer-sidebar-toggle"
+        aria-label={sidebarOwnsTree
+          ? "Go to the Explorer in the sidebar"
+          : explorerSidebarOpen
+            ? "Hide file explorer sidebar"
+            : "Show file explorer sidebar"}
+        aria-pressed={explorerShown}
+        disabled={!repoPath}
+        title={sidebarOwnsTree
+          ? "The Explorer is open in the sidebar — go to it"
+          : explorerSidebarOpen
+            ? "Hide the Explorer"
+            : "Show the Explorer beside your sessions"}
+        onclick={toggleExplorerSidebar}
+      >
+        {#if explorerSidebarOpen}
+          <PanelLeftClose size={13} />
+        {:else}
+          <PanelLeft size={13} />
+        {/if}
+      </button>
+    </div>
+    {#if activeTab && activeDisplay}
+      <!-- Pair switcher and split indicator: tab context, so they sit with the
              tabs rather than in the dock header. -->
-        <div class="flex items-center gap-1 shrink-0 self-center">
-          {#if mode === "shell" && splitRoot && allSplitLeafIds.length > 1}
-            <span
-              class="gp-chip shrink-0 tabular-nums"
-              data-tone="accent"
-              data-testid="terminal-header-split-indicator"
-              title={zoomedPaneId ? "Split pane zoomed — other split panes stay warm" : `${allSplitLeafIds.length} split panes visible`}
+      <div class="flex items-center gap-1 shrink-0 self-center">
+        {#if mode === "shell" && splitRoot && allSplitLeafIds.length > 1}
+          <span
+            class="gp-chip shrink-0 tabular-nums"
+            data-tone="accent"
+            data-testid="terminal-header-split-indicator"
+            title={zoomedPaneId
+              ? "Split pane zoomed — other split panes stay warm"
+              : `${allSplitLeafIds.length} split panes visible`}
+          >
+            {#if activeGroup && (splitGroups.length > 1 || activeGroup.name)}
+              {activeGroupLabel} ·
+            {/if}
+            {#if activeSplitSlot}
+              Pane {activeSplitSlot} of {allSplitLeafIds.length}{#if zoomedPaneId}
+                · Zoomed{/if}
+            {:else}
+              {allSplitLeafIds.length} split panes
+            {/if}
+          </span>
+          {#if hiddenSplitSummary.badgeLabel}
+            <button
+              type="button"
+              class="gp-chip shrink-0 cursor-pointer"
+              data-tone={hiddenSplitSummary.tone ?? "accent"}
+              data-testid="terminal-hidden-split-alert"
+              title="Hidden split pane activity while zoomed — click to restore split panes and show"
+              onclick={revealHiddenSplitUrgent}
             >
-              {#if activeGroup && (splitGroups.length > 1 || activeGroup.name)}
-                {activeGroupLabel} · 
-              {/if}
-              {#if activeSplitSlot}
-                Pane {activeSplitSlot} of {allSplitLeafIds.length}{#if zoomedPaneId} · Zoomed{/if}
-              {:else}
-                {allSplitLeafIds.length} split panes
-              {/if}
-            </span>
-            {#if hiddenSplitSummary.badgeLabel}
+              Hidden: {hiddenSplitSummary.badgeLabel}
+            </button>
+          {/if}
+        {/if}
+        {#if mode === "shell" && splitGroups.length > 0 && (splitGroups.length > 1 || !activeGroup)}
+          <div
+            class="inline-flex items-center gap-1 shrink-0"
+            role="group"
+            aria-label="Terminal pairs"
+            data-testid="terminal-pair-switcher"
+          >
+            {#each splitGroups as grp, grpIdx (grp.id)}
+              {@const isGrpActive = activeGroup?.id === grp.id}
+              {@const grpLabel = splitGroupDisplayLabel(grp, grpIdx, splitGroups.length)}
+              {@const att = groupAttentions[grp.id]}
               <button
                 type="button"
-                class="gp-chip shrink-0 cursor-pointer"
-                data-tone={hiddenSplitSummary.tone ?? "accent"}
-                data-testid="terminal-hidden-split-alert"
-                title="Hidden split pane activity while zoomed — click to restore split panes and show"
-                onclick={revealHiddenSplitUrgent}
-              >
-                Hidden: {hiddenSplitSummary.badgeLabel}
-              </button>
-            {/if}
-          {/if}
-          {#if mode === "shell" && splitGroups.length > 0 && (splitGroups.length > 1 || !activeGroup)}
-            <div
-              class="inline-flex items-center gap-1 shrink-0"
-              role="group"
-              aria-label="Terminal pairs"
-              data-testid="terminal-pair-switcher"
-            >
-              {#each splitGroups as grp, grpIdx (grp.id)}
-                {@const isGrpActive = activeGroup?.id === grp.id}
-                {@const grpLabel = splitGroupDisplayLabel(grp, grpIdx, splitGroups.length)}
-                {@const att = groupAttentions[grp.id]}
-                <button
-                  type="button"
-                  class="gp-chip shrink-0 cursor-pointer tabular-nums"
-                  data-tone={isGrpActive ? "accent" : (att?.tone ?? "neutral")}
-                  data-testid="terminal-pair-switcher-btn"
-                  data-group-id={grp.id}
-                  data-group-attention={att?.tone ?? "none"}
-                  aria-pressed={isGrpActive}
-                  title={!isGrpActive && att?.badgeLabel ? `${grpLabel} — ${att.badgeLabel} · Right-click for pair options` : `Switch to ${grpLabel} · Right-click for pair options`}
-                  onclick={() => activateSplitGroup(grp.id)}
-                  oncontextmenu={(event) => {
+                class="gp-chip shrink-0 cursor-pointer tabular-nums"
+                data-tone={isGrpActive ? "accent" : (att?.tone ?? "neutral")}
+                data-testid="terminal-pair-switcher-btn"
+                data-group-id={grp.id}
+                data-group-attention={att?.tone ?? "none"}
+                aria-pressed={isGrpActive}
+                title={!isGrpActive && att?.badgeLabel
+                  ? `${grpLabel} — ${att.badgeLabel} · Right-click for pair options`
+                  : `Switch to ${grpLabel} · Right-click for pair options`}
+                onclick={() => activateSplitGroup(grp.id)}
+                oncontextmenu={(event) => {
+                  openGroupContextMenu(grp.id, event, event.currentTarget as HTMLElement);
+                }}
+                onkeydown={(event) => {
+                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
                     openGroupContextMenu(grp.id, event, event.currentTarget as HTMLElement);
-                  }}
-                  onkeydown={(event) => {
-                    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                      openGroupContextMenu(grp.id, event, event.currentTarget as HTMLElement);
-                    }
-                  }}
-                >
-                  <Columns2 size={10} class="shrink-0" aria-hidden="true" />
-                  {grpLabel}{#if !isGrpActive && att?.badgeLabel}<span class="ml-0.5">●</span>{/if}
-                </button>
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {/if}
-      <!-- Only the tabs scroll. The launcher group sat inside the scroller
+                  }
+                }}
+              >
+                <Columns2 size={10} class="shrink-0" aria-hidden="true" />
+                {grpLabel}{#if !isGrpActive && att?.badgeLabel}<span class="ml-0.5">●</span>{/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+    <!-- Only the tabs scroll. The launcher group sat inside the scroller
            behind an `ml-auto`, so past a handful of tabs the way to open one
            more scrolled off the right edge. -->
-      <div class="relative flex-1 min-w-0 self-stretch">
+    <div class="relative flex-1 min-w-0 self-stretch">
       {#snippet tabItem(tab: (typeof tabState.tabs)[number])}
         {@const isActiveTab = tab.id === tabState.activeId}
         {@const inVisibleSplit = Boolean(splitRoot && visibleIds.includes(tab.id))}
@@ -5536,7 +5619,10 @@
         {@const splitSlot = groupMeta?.slot ?? splitSlotByTabId[tab.id]}
         {@const display = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
         {@const isRenamingThisTab = inlineRenameTabId === tab.id && inlineRenameSurface === "tab"}
-        {@const canOpenInSplit = tabState.tabs.length >= 2 && (splitRoot ? !inActiveSplitGroup : !isActiveTab) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
+        {@const canOpenInSplit =
+          tabState.tabs.length >= 2 &&
+          (splitRoot ? !inActiveSplitGroup : !isActiveTab) &&
+          leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
         {@const stripHint = tabStripDropHint?.tabId === tab.id ? tabStripDropHint.mode : null}
         <!-- Justified: this wrapper only receives pointer gestures (context menu,
              drag-and-drop reorder); the focusable controls are the buttons inside
@@ -5597,9 +5683,10 @@
             }
             const moving = draggedTabId;
             const rect = event.currentTarget.getBoundingClientRect();
-            const fallbackMode = rect.width > 0
-              ? classifyTabStripDropZone((event.clientX - rect.left) / rect.width, event.altKey)
-              : "after";
+            const fallbackMode =
+              rect.width > 0
+                ? classifyTabStripDropZone((event.clientX - rect.left) / rect.width, event.altKey)
+                : "after";
             const hint = tabStripDropHint?.tabId === tab.id ? tabStripDropHint.mode : fallbackMode;
             draggedTabId = null;
             draggedGroupId = null;
@@ -5628,7 +5715,10 @@
             tabState = nextState;
             splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
           }}
-          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint === 'pair' ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isActiveTab
+          class="group relative flex items-center gap-1 pl-2 pr-1 my-1 rounded-lg border text-meta shrink-0 transition-colors {stripHint ===
+          'pair'
+            ? 'ring-1 ring-inset ring-accent bg-accent/15'
+            : ''} {isActiveTab
             ? 'bg-surface border-accent/65 text-textPrimary font-medium'
             : inVisibleSplit
               ? 'bg-surface/60 border-border/65 text-textPrimary'
@@ -5712,7 +5802,62 @@
             onkeydown={handleTabKey}
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span
+                aria-hidden="true"
+                data-testid="terminal-tab-split-slot"
+                class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab
+                  ? 'bg-accent/15 text-accent border border-accent/65 font-semibold'
+                  : 'bg-surfaceHover text-textMuted border border-border/65'}"
+              >
+                {splitSlot}
+              </span>{/if}{#if tab.pinned}<span
+                aria-hidden="true"
+                data-testid="terminal-tab-pinned-icon"
+                class="inline-flex mr-1 align-[-1px] text-accent"
+              >
+                <Pin size={10} />
+              </span>{/if}{#if isTabProtected(tab.id)}<span
+                data-testid="terminal-tab-protected-icon"
+                class="inline-flex mr-1 align-[-1px] text-textMuted"
+                role="img"
+                aria-label="Protected from batch close"
+                title="Protected from batch close"
+              >
+                <Lock size={10} />
+              </span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">
+                ●
+              </span>{/if}{#if tab.parentSessionId}<span
+                class="text-accent mr-0.5"
+                data-testid="terminal-tab-child-badge"
+                title={parentTitleForTab(tab)
+                  ? `Child of ${parentTitleForTab(tab)}`
+                  : "Child session spawned by parent agent"}
+              >
+                ↳
+              </span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(
+                tab.launcher,
+              )}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}>
+                  · {gate.label}
+                </span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced =
+                isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span
+                  class="text-warn"
+                  data-testid="terminal-tab-isolation-reduced"
+                  title={reduced.title}
+                >
+                  · {reduced.label}
+                </span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted">
+                · Ended
+              </span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger">
+                · Error
+              </span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(
+                effectiveAgentStatuses[tab.id],
+              )}{#if badge}<span
+                  class={badge.cls}
+                  data-testid="terminal-tab-osc-status"
+                  title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}
+                >
+                  · {badge.label}
+                </span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button
@@ -5782,1379 +5927,998 @@
           if (!moving) return;
           event.preventDefault();
           const detached = detachTabToStripEnd(tabState.tabs, splitGroups, moving);
-          if (zoomedPaneId && (zoomedPaneId === moving || !detached.groups.some((g) => hasPane(g.tree, zoomedPaneId ?? "")))) {
+          if (
+            zoomedPaneId &&
+            (zoomedPaneId === moving || !detached.groups.some((g) => hasPane(g.tree, zoomedPaneId ?? "")))
+          ) {
             zoomedPaneId = null;
           }
           tabState = { ...tabState, tabs: detached.tabs };
           splitGroups = recordGroupActivePane(detached.groups, tabState.activeId);
         }}
       >
-      {#each tabStripSegments as segment (segment.kind === "group" ? segment.group.id : segment.tab.id)}
-        {#if segment.kind === "group"}
-          {@const isGroupActive = activeGroup?.id === segment.group.id}
-          {@const segLabel = splitGroupDisplayLabel(segment.group, segment.groupIndex - 1, splitGroups.length)}
-          {@const groupAtt = groupAttentions[segment.group.id]}
-          {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
-          <div
-            data-testid="terminal-tab-group"
-            data-group-id={segment.group.id}
-            data-group-active={isGroupActive ? "true" : "false"}
-            class="relative flex items-center gap-0.5 px-1 my-0.5 rounded-lg border shrink-0 transition-colors {groupDropHint === 'pair' ? 'ring-1 ring-inset ring-accent bg-accent/15' : ''} {isGroupActive ? 'bg-accent/10 border-accent/65' : 'bg-surface/40 border-border/65 hover:border-border/90'}"
-          >
-            {#if groupDropHint === "before"}
-              <span
-                aria-hidden="true"
-                class="pointer-events-none absolute -left-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
-                style:z-index={LAYERS.STICKY}
-              ></span>
-            {:else if groupDropHint === "after"}
-              <span
-                aria-hidden="true"
-                class="pointer-events-none absolute -right-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
-                style:z-index={LAYERS.STICKY}
-              ></span>
-            {/if}
-            {#if (splitReach[segment.group.id] ?? 0) >= 2}
-              {@const linked = splitReach[segment.group.id]}
-              <span
-                data-testid="terminal-group-agent-link"
-                class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
-                title={`${linked} panes in this split run agents that can message each other`}
-                aria-label={`${linked} panes in this split run agents that can message each other`}
-              >⇄{linked}</span>
-            {/if}
-            {#if inlineRenameGroupId === segment.group.id}
-              <input
-                bind:this={inlineRenameGroupInput}
-                bind:value={inlineRenameGroupDraft}
-                data-inline-rename
-                data-testid="terminal-group-rename-input"
-                aria-label="Rename terminal pair"
-                maxlength="48"
-                class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
-                onpointerdown={(event) => event.stopPropagation()}
-                onclick={(event) => event.stopPropagation()}
-                onkeydown={(event) => {
-                  if (isImeComposition(event)) return;
-                  event.stopPropagation();
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    commitGroupInlineRename(segment.group.id, true);
-                  } else if (event.key === "Escape") {
-                    event.preventDefault();
-                    cancelGroupInlineRename(true);
-                  }
-                }}
-                onblur={() => commitGroupInlineRename(segment.group.id)}
-              />
-            {:else}
-              <button
-                type="button"
-                id={`terminal-pair-badge-${segment.group.id}`}
-                data-testid="terminal-tab-group-badge"
-                data-group-attention={groupAtt?.tone ?? "none"}
-                draggable={inlineRenameGroupId !== segment.group.id}
-                ondragstart={(event) => {
-                  draggedTabId = null;
-                  draggedGroupId = segment.group.id;
-                  event.dataTransfer?.setData("application/x-waylode-terminal-group", segment.group.id);
-                  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-                }}
-                ondragend={() => {
-                  draggedGroupId = null;
-                  draggedTabId = null;
-                  tabDropHint = null;
-                  tabStripDropHint = null;
-                }}
-                ondragover={(event) => {
-                  if (draggedGroupId && draggedGroupId !== segment.group.id) {
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    const rx = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
-                    event.preventDefault();
+        {#each tabStripSegments as segment (segment.kind === "group" ? segment.group.id : segment.tab.id)}
+          {#if segment.kind === "group"}
+            {@const isGroupActive = activeGroup?.id === segment.group.id}
+            {@const segLabel = splitGroupDisplayLabel(segment.group, segment.groupIndex - 1, splitGroups.length)}
+            {@const groupAtt = groupAttentions[segment.group.id]}
+            {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
+            <div
+              data-testid="terminal-tab-group"
+              data-group-id={segment.group.id}
+              data-group-active={isGroupActive ? "true" : "false"}
+              class="relative flex items-center gap-0.5 px-1 my-0.5 rounded-lg border shrink-0 transition-colors {groupDropHint ===
+              'pair'
+                ? 'ring-1 ring-inset ring-accent bg-accent/15'
+                : ''} {isGroupActive
+                ? 'bg-accent/10 border-accent/65'
+                : 'bg-surface/40 border-border/65 hover:border-border/90'}"
+            >
+              {#if groupDropHint === "before"}
+                <span
+                  aria-hidden="true"
+                  class="pointer-events-none absolute -left-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
+                  style:z-index={LAYERS.STICKY}
+                ></span>
+              {:else if groupDropHint === "after"}
+                <span
+                  aria-hidden="true"
+                  class="pointer-events-none absolute -right-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
+                  style:z-index={LAYERS.STICKY}
+                ></span>
+              {/if}
+              {#if (splitReach[segment.group.id] ?? 0) >= 2}
+                {@const linked = splitReach[segment.group.id]}
+                <span
+                  data-testid="terminal-group-agent-link"
+                  class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
+                  title={`${linked} panes in this split run agents that can message each other`}
+                  aria-label={`${linked} panes in this split run agents that can message each other`}
+                >
+                  ⇄{linked}
+                </span>
+              {/if}
+              {#if inlineRenameGroupId === segment.group.id}
+                <input
+                  bind:this={inlineRenameGroupInput}
+                  bind:value={inlineRenameGroupDraft}
+                  data-inline-rename
+                  data-testid="terminal-group-rename-input"
+                  aria-label="Rename terminal pair"
+                  maxlength="48"
+                  class="gp-field h-6 px-1.5 py-0 min-w-16 w-28 text-micro"
+                  onpointerdown={(event) => event.stopPropagation()}
+                  onclick={(event) => event.stopPropagation()}
+                  onkeydown={(event) => {
+                    if (isImeComposition(event)) return;
                     event.stopPropagation();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-                    tabStripDropHint = { groupId: segment.group.id, mode: rx < 0.5 ? "before" : "after" };
-                    return;
-                  }
-                  if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-                    tabStripDropHint = { groupId: segment.group.id, mode: "pair" };
-                  }
-                }}
-                ondragleave={(event) => {
-                  if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-                  if (tabStripDropHint?.groupId === segment.group.id) tabStripDropHint = null;
-                }}
-                ondrop={(event) => {
-                  if (draggedGroupId && draggedGroupId !== segment.group.id) {
-                    const movingGroup = draggedGroupId;
-                    const pos = tabStripDropHint?.groupId === segment.group.id && tabStripDropHint.mode === "after" ? "after" : "before";
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitGroupInlineRename(segment.group.id, true);
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      cancelGroupInlineRename(true);
+                    }
+                  }}
+                  onblur={() => commitGroupInlineRename(segment.group.id)}
+                />
+              {:else}
+                <button
+                  type="button"
+                  id={`terminal-pair-badge-${segment.group.id}`}
+                  data-testid="terminal-tab-group-badge"
+                  data-group-attention={groupAtt?.tone ?? "none"}
+                  draggable={inlineRenameGroupId !== segment.group.id}
+                  ondragstart={(event) => {
+                    draggedTabId = null;
+                    draggedGroupId = segment.group.id;
+                    event.dataTransfer?.setData("application/x-waylode-terminal-group", segment.group.id);
+                    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                  }}
+                  ondragend={() => {
                     draggedGroupId = null;
                     draggedTabId = null;
+                    tabDropHint = null;
                     tabStripDropHint = null;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    const reordered = reorderSplitGroupInStrip(tabState.tabs, splitGroups, movingGroup, segment.group.id, pos);
-                    tabState = { ...tabState, tabs: reordered.tabs };
-                    splitGroups = reordered.groups;
-                    return;
-                  }
-                  if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
-                    const moving = draggedTabId;
-                    const anchorId = segment.group.activePaneId ?? segment.tabs[0]?.id;
-                    draggedTabId = null;
-                    draggedGroupId = null;
-                    tabStripDropHint = null;
-                    if (!anchorId) return;
-                    event.preventDefault();
-                    event.stopPropagation();
-                    zoomedPaneId = null;
-                    const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
-                      movingTabId: moving,
-                      targetTabId: anchorId,
-                      mode: "pair",
-                      pinnedIds: pinnedTabIds,
-                    });
-                    if (outcome.refusedReason) {
-                      sessionError = outcome.refusedReason;
+                  }}
+                  ondragover={(event) => {
+                    if (draggedGroupId && draggedGroupId !== segment.group.id) {
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      const rx = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                      tabStripDropHint = { groupId: segment.group.id, mode: rx < 0.5 ? "before" : "after" };
                       return;
                     }
-                    const nextState = outcome.activeTabId
-                      ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
-                      : { ...tabState, tabs: outcome.tabs };
-                    tabState = nextState;
-                    splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
-                  }
-                }}
-                class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro font-medium cursor-grab active:cursor-grabbing transition-colors {isGroupActive ? 'text-accent hover:bg-accent/15' : 'text-textMuted hover:text-textPrimary hover:bg-surfaceHover'}"
-                onclick={() => activateSplitGroup(segment.group.id)}
-                ondblclick={(event) => {
-                  event.stopPropagation();
-                  startGroupInlineRename(segment.group.id);
-                }}
-                oncontextmenu={(event) => {
-                  openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
-                }}
-                onkeydown={(event) => {
-                  if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                    if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                      tabStripDropHint = { groupId: segment.group.id, mode: "pair" };
+                    }
+                  }}
+                  ondragleave={(event) => {
+                    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))
+                      return;
+                    if (tabStripDropHint?.groupId === segment.group.id) tabStripDropHint = null;
+                  }}
+                  ondrop={(event) => {
+                    if (draggedGroupId && draggedGroupId !== segment.group.id) {
+                      const movingGroup = draggedGroupId;
+                      const pos =
+                        tabStripDropHint?.groupId === segment.group.id && tabStripDropHint.mode === "after"
+                          ? "after"
+                          : "before";
+                      draggedGroupId = null;
+                      draggedTabId = null;
+                      tabStripDropHint = null;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      const reordered = reorderSplitGroupInStrip(
+                        tabState.tabs,
+                        splitGroups,
+                        movingGroup,
+                        segment.group.id,
+                        pos,
+                      );
+                      tabState = { ...tabState, tabs: reordered.tabs };
+                      splitGroups = reordered.groups;
+                      return;
+                    }
+                    if (draggedTabId && !segment.tabs.some((t) => t.id === draggedTabId)) {
+                      const moving = draggedTabId;
+                      const anchorId = segment.group.activePaneId ?? segment.tabs[0]?.id;
+                      draggedTabId = null;
+                      draggedGroupId = null;
+                      tabStripDropHint = null;
+                      if (!anchorId) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      zoomedPaneId = null;
+                      const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
+                        movingTabId: moving,
+                        targetTabId: anchorId,
+                        mode: "pair",
+                        pinnedIds: pinnedTabIds,
+                      });
+                      if (outcome.refusedReason) {
+                        sessionError = outcome.refusedReason;
+                        return;
+                      }
+                      const nextState = outcome.activeTabId
+                        ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
+                        : { ...tabState, tabs: outcome.tabs };
+                      tabState = nextState;
+                      splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
+                    }
+                  }}
+                  class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro font-medium cursor-grab active:cursor-grabbing transition-colors {isGroupActive
+                    ? 'text-accent hover:bg-accent/15'
+                    : 'text-textMuted hover:text-textPrimary hover:bg-surfaceHover'}"
+                  onclick={() => activateSplitGroup(segment.group.id)}
+                  ondblclick={(event) => {
+                    event.stopPropagation();
+                    startGroupInlineRename(segment.group.id);
+                  }}
+                  oncontextmenu={(event) => {
                     openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
-                  }
+                  }}
+                  onkeydown={(event) => {
+                    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+                      openGroupContextMenu(segment.group.id, event, event.currentTarget as HTMLElement);
+                    }
+                  }}
+                  title={`Switch to ${segLabel} (${segment.tabs.length} panes) — drag badge to reorder pair, drop a tab here to join pair, double-click to rename, right-click for pair options`}
+                >
+                  <Columns2 size={10} class="shrink-0" />
+                  <span>{segLabel}</span>
+                  {#if !isGroupActive && groupAtt?.badgeLabel}
+                    <span
+                      data-testid="terminal-tab-group-attention"
+                      aria-label={`${segLabel}: ${groupAtt.badgeLabel}`}
+                      class={groupAtt.tone === "danger"
+                        ? "text-danger"
+                        : groupAtt.tone === "warn"
+                          ? "text-warn"
+                          : "text-accent"}
+                    >
+                      ●
+                    </span>
+                  {/if}
+                </button>
+              {/if}
+              {#each segment.tabs as tab (tab.id)}
+                {@render tabItem(tab)}
+              {/each}
+              <button
+                type="button"
+                class="gp-icon-btn opacity-60 hover:opacity-100 hover:text-textPrimary"
+                data-size="sm"
+                data-testid="terminal-tab-group-unsplit"
+                onclick={(event) => {
+                  event.stopPropagation();
+                  ungroupPair(segment.group.id);
                 }}
-                title={`Switch to ${segLabel} (${segment.tabs.length} panes) — drag badge to reorder pair, drop a tab here to join pair, double-click to rename, right-click for pair options`}
+                aria-label={`Ungroup ${segLabel}`}
+                title={`Ungroup ${segLabel} (keeps sessions open)`}
               >
-                <Columns2 size={10} class="shrink-0" />
-                <span>{segLabel}</span>
-                {#if !isGroupActive && groupAtt?.badgeLabel}
-                  <span
-                    data-testid="terminal-tab-group-attention"
-                    aria-label={`${segLabel}: ${groupAtt.badgeLabel}`}
-                    class={groupAtt.tone === "danger" ? "text-danger" : groupAtt.tone === "warn" ? "text-warn" : "text-accent"}
-                  >●</span>
-                {/if}
+                1×
               </button>
-            {/if}
-            {#each segment.tabs as tab (tab.id)}
-              {@render tabItem(tab)}
-            {/each}
-            <button
-              type="button"
-              class="gp-icon-btn opacity-60 hover:opacity-100 hover:text-textPrimary"
-              data-size="sm"
-              data-testid="terminal-tab-group-unsplit"
-              onclick={(event) => {
-                event.stopPropagation();
-                ungroupPair(segment.group.id);
-              }}
-              aria-label={`Ungroup ${segLabel}`}
-              title={`Ungroup ${segLabel} (keeps sessions open)`}
-            >
-              1×
-            </button>
-          </div>
-        {:else}
-          {@render tabItem(segment.tab)}
-        {/if}
-      {/each}
-      {#if stripPairDropTargetId}
-        <!-- Justified: a transient drop target that exists only while a tab is being
+            </div>
+          {:else}
+            {@render tabItem(segment.tab)}
+          {/if}
+        {/each}
+        {#if stripPairDropTargetId}
+          <!-- Justified: a transient drop target that exists only while a tab is being
              dragged. It has no pointer-free use; the same pairing is available from
              the tab context menu (Open in Split). -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          data-testid="terminal-tab-split-dropzone"
-          ondragover={(event) => {
-            if (!draggedTabId || !stripPairDropTargetId) return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-            tabStripDropHint = { splitDropzone: true, mode: "pair" };
-          }}
-          ondragleave={() => {
-            if (tabStripDropHint?.splitDropzone) tabStripDropHint = null;
-          }}
-          ondrop={(event) => {
-            const moving = draggedTabId;
-            const targetId = stripPairDropTargetId;
-            draggedTabId = null;
-            draggedGroupId = null;
-            tabDropHint = null;
-            tabStripDropHint = null;
-            if (!moving || !targetId || moving === targetId) return;
-            event.preventDefault();
-            event.stopPropagation();
-            zoomedPaneId = null;
-            const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
-              movingTabId: moving,
-              targetTabId: targetId,
-              mode: "pair",
-              pinnedIds: pinnedTabIds,
-            });
-            if (outcome.refusedReason) {
-              sessionError = outcome.refusedReason;
-              return;
-            }
-            const nextState = outcome.activeTabId
-              ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
-              : { ...tabState, tabs: outcome.tabs };
-            tabState = nextState;
-            splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
-          }}
-          class="inline-flex items-center gap-1 px-2 my-1 rounded-lg border border-dashed text-micro shrink-0 transition-colors {tabStripDropHint?.splitDropzone ? 'border-accent/90 bg-accent/15 text-accent' : 'border-border/65 text-textMuted'}"
-        >
-          <Columns2 size={11} class="shrink-0" />
-          <span>{activeGroup ? `Join ${activeGroupLabel ?? "Pair"}` : "Split"}</span>
-        </div>
-      {/if}
-      {#if draggedTabId && groupedTabIds.has(draggedTabId)}
-        <!-- Justified: a transient drop target that exists only while a grouped tab is
-             being dragged. It has no pointer-free use and takes no focus. -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div
-          data-testid="terminal-tab-detach-dropzone"
-          ondragover={(event) => {
-            if (!draggedTabId) return;
-            event.preventDefault();
-            event.stopPropagation();
-            if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-            tabStripDropHint = { detach: true, mode: "after" };
-          }}
-          ondragleave={() => {
-            if (tabStripDropHint?.detach) tabStripDropHint = null;
-          }}
-          ondrop={(event) => {
-            const moving = draggedTabId;
-            draggedTabId = null;
-            draggedGroupId = null;
-            tabDropHint = null;
-            tabStripDropHint = null;
-            if (!moving) return;
-            event.preventDefault();
-            event.stopPropagation();
-            const detached = detachTabToStripEnd(tabState.tabs, splitGroups, moving);
-            if (zoomedPaneId && (zoomedPaneId === moving || !detached.groups.some((g) => hasPane(g.tree, zoomedPaneId ?? "")))) {
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            data-testid="terminal-tab-split-dropzone"
+            ondragover={(event) => {
+              if (!draggedTabId || !stripPairDropTargetId) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+              tabStripDropHint = { splitDropzone: true, mode: "pair" };
+            }}
+            ondragleave={() => {
+              if (tabStripDropHint?.splitDropzone) tabStripDropHint = null;
+            }}
+            ondrop={(event) => {
+              const moving = draggedTabId;
+              const targetId = stripPairDropTargetId;
+              draggedTabId = null;
+              draggedGroupId = null;
+              tabDropHint = null;
+              tabStripDropHint = null;
+              if (!moving || !targetId || moving === targetId) return;
+              event.preventDefault();
+              event.stopPropagation();
               zoomedPaneId = null;
-            }
-            tabState = { ...tabState, tabs: detached.tabs };
-            splitGroups = recordGroupActivePane(detached.groups, tabState.activeId);
-          }}
-          class="inline-flex items-center gap-1 px-2 my-1 rounded-lg border border-dashed text-micro shrink-0 transition-colors {tabStripDropHint?.detach ? 'border-accent/90 bg-accent/15 text-accent' : 'border-border/65 text-textMuted'}"
-        >
-          <Minimize2 size={11} class="shrink-0" />
-          <span>Detach</span>
-        </div>
-      {/if}
-      </div>
-      <ScrollCue target={tabScroller} axis="x" />
-      </div>
-
-      <div class="flex items-center gap-1 shrink-0 pl-1.5">
-        {#if activeChildTabs.length > 0}
-          <div class="relative inline-flex items-center gap-1">
-            <button
-              type="button"
-              class="gp-btn py-0! px-1.5! text-micro!"
-              data-testid="terminal-children-popover-btn"
-              aria-expanded={childrenPopoverOpen}
-              title="Inspect child sessions spawned by this agent"
-              onclick={() => (childrenPopoverOpen = !childrenPopoverOpen)}
-            >
-              <span>Children ({activeChildTabs.length})</span>
-              <ChevronDown size={10} />
-            </button>
-            <button
-              type="button"
-              class="gp-btn py-0! px-1.5! text-micro! text-danger border-danger/35"
-              data-testid="terminal-stop-children-btn"
-              title="Terminate and close child sessions spawned by this agent"
-              onclick={() => void stopActiveChildren()}
-            >Stop children ({activeChildTabs.length})</button>
-            {#if childrenPopoverOpen}
-              <div
-                class="absolute right-0 top-full mt-1 min-w-52 max-w-72 rounded-lg border border-border bg-surface p-1 shadow-lg flex flex-col gap-0.5"
-                style:z-index={LAYERS.MENU}
-                data-testid="terminal-children-popover"
-              >
-                {#each activeChildTabs as child (child.id)}
-                  <div class="flex items-center justify-between gap-2 px-1.5 py-1 rounded hover:bg-surfaceHover text-micro">
-                    <button
-                      type="button"
-                      class="flex-1 min-w-0 text-left truncate text-textPrimary hover:text-accent"
-                      onclick={() => {
-                        childrenPopoverOpen = false;
-                        showShell();
-                        selectTab(child.id);
-                      }}
-                    >
-                      ↳ {tabLabel(child)}{#if child.childAlias && child.childAlias !== tabLabel(child)} ({child.childAlias}){/if}
-                    </button>
-                    <button
-                      type="button"
-                      class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-                      data-size="sm"
-                      aria-label={`Close ${tabLabel(child)}`}
-                      onclick={() => {
-                        childrenPopoverOpen = false;
-                        void requestClose(child.id);
-                      }}
-                    >
-                      <X size={10} />
-                    </button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
+              const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
+                movingTabId: moving,
+                targetTabId: targetId,
+                mode: "pair",
+                pinnedIds: pinnedTabIds,
+              });
+              if (outcome.refusedReason) {
+                sessionError = outcome.refusedReason;
+                return;
+              }
+              const nextState = outcome.activeTabId
+                ? activateTab({ ...tabState, tabs: outcome.tabs }, outcome.activeTabId)
+                : { ...tabState, tabs: outcome.tabs };
+              tabState = nextState;
+              splitGroups = recordGroupActivePane(outcome.groups, nextState.activeId);
+            }}
+            class="inline-flex items-center gap-1 px-2 my-1 rounded-lg border border-dashed text-micro shrink-0 transition-colors {tabStripDropHint?.splitDropzone
+              ? 'border-accent/90 bg-accent/15 text-accent'
+              : 'border-border/65 text-textMuted'}"
+          >
+            <Columns2 size={11} class="shrink-0" />
+            <span>{activeGroup ? `Join ${activeGroupLabel ?? "Pair"}` : "Split"}</span>
           </div>
         {/if}
+        {#if draggedTabId && groupedTabIds.has(draggedTabId)}
+          <!-- Justified: a transient drop target that exists only while a grouped tab is
+             being dragged. It has no pointer-free use and takes no focus. -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            data-testid="terminal-tab-detach-dropzone"
+            ondragover={(event) => {
+              if (!draggedTabId) return;
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+              tabStripDropHint = { detach: true, mode: "after" };
+            }}
+            ondragleave={() => {
+              if (tabStripDropHint?.detach) tabStripDropHint = null;
+            }}
+            ondrop={(event) => {
+              const moving = draggedTabId;
+              draggedTabId = null;
+              draggedGroupId = null;
+              tabDropHint = null;
+              tabStripDropHint = null;
+              if (!moving) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const detached = detachTabToStripEnd(tabState.tabs, splitGroups, moving);
+              if (
+                zoomedPaneId &&
+                (zoomedPaneId === moving || !detached.groups.some((g) => hasPane(g.tree, zoomedPaneId ?? "")))
+              ) {
+                zoomedPaneId = null;
+              }
+              tabState = { ...tabState, tabs: detached.tabs };
+              splitGroups = recordGroupActivePane(detached.groups, tabState.activeId);
+            }}
+            class="inline-flex items-center gap-1 px-2 my-1 rounded-lg border border-dashed text-micro shrink-0 transition-colors {tabStripDropHint?.detach
+              ? 'border-accent/90 bg-accent/15 text-accent'
+              : 'border-border/65 text-textMuted'}"
+          >
+            <Minimize2 size={11} class="shrink-0" />
+            <span>Detach</span>
+          </div>
+        {/if}
+      </div>
+      <ScrollCue target={tabScroller} axis="x" />
+    </div>
+
+    <div class="flex items-center gap-1 shrink-0 pl-1.5">
+      {#if activeChildTabs.length > 0}
+        <div class="relative inline-flex items-center gap-1">
+          <button
+            type="button"
+            class="gp-btn py-0! px-1.5! text-micro!"
+            data-testid="terminal-children-popover-btn"
+            aria-expanded={childrenPopoverOpen}
+            title="Inspect child sessions spawned by this agent"
+            onclick={() => (childrenPopoverOpen = !childrenPopoverOpen)}
+          >
+            <span>Children ({activeChildTabs.length})</span>
+            <ChevronDown size={10} />
+          </button>
+          <button
+            type="button"
+            class="gp-btn py-0! px-1.5! text-micro! text-danger border-danger/35"
+            data-testid="terminal-stop-children-btn"
+            title="Terminate and close child sessions spawned by this agent"
+            onclick={() => void stopActiveChildren()}
+          >
+            Stop children ({activeChildTabs.length})
+          </button>
+          {#if childrenPopoverOpen}
+            <div
+              class="absolute right-0 top-full mt-1 min-w-52 max-w-72 rounded-lg border border-border bg-surface p-1 shadow-lg flex flex-col gap-0.5"
+              style:z-index={LAYERS.MENU}
+              data-testid="terminal-children-popover"
+            >
+              {#each activeChildTabs as child (child.id)}
+                <div
+                  class="flex items-center justify-between gap-2 px-1.5 py-1 rounded hover:bg-surfaceHover text-micro"
+                >
+                  <button
+                    type="button"
+                    class="flex-1 min-w-0 text-left truncate text-textPrimary hover:text-accent"
+                    onclick={() => {
+                      childrenPopoverOpen = false;
+                      showShell();
+                      selectTab(child.id);
+                    }}
+                  >
+                    ↳ {tabLabel(child)}{#if child.childAlias && child.childAlias !== tabLabel(child)}
+                      ({child.childAlias}){/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                    data-size="sm"
+                    aria-label={`Close ${tabLabel(child)}`}
+                    onclick={() => {
+                      childrenPopoverOpen = false;
+                      void requestClose(child.id);
+                    }}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+      <button
+        type="button"
+        class="terminal-follow-agent gp-icon-btn {followAgent ? 'text-accent bg-accent/15' : ''}"
+        aria-label={followAgent ? "Stop following agent edits" : "Follow agent file edits in split"}
+        aria-pressed={followAgent}
+        disabled={!repoPath}
+        data-testid="terminal-follow-agent-toggle"
+        title={followAgent
+          ? "Following agent edits in one split — closing that split stops following"
+          : "Follow agent — show modified files & plans in one split pane"}
+        onclick={() => {
+          if (followAgent) stopFollowing();
+          else startFollowing();
+        }}
+      >
+        <Eye size={13} />
+      </button>
+      <!-- Justified: captures right-click split menu even when the inner button's default launcher is disabled. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <span
+        class="inline-flex shrink-0"
+        oncontextmenu={(event) => {
+          if (!repoPath || !activeId) return;
+          openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
+        }}
+      >
         <button
           type="button"
-          class="terminal-follow-agent gp-icon-btn {followAgent ? 'text-accent bg-accent/15' : ''}"
-          aria-label={followAgent ? "Stop following agent edits" : "Follow agent file edits in split"}
-          aria-pressed={followAgent}
-          disabled={!repoPath}
-          data-testid="terminal-follow-agent-toggle"
-          title={followAgent ? "Following agent edits in one split — closing that split stops following" : "Follow agent — show modified files & plans in one split pane"}
-          onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
-        ><Eye size={13} /></button>
-        <!-- Justified: captures right-click split menu even when the inner button's default launcher is disabled. -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <span
-          class="inline-flex shrink-0"
+          class="gp-icon-btn"
+          aria-label="Split terminal right"
+          disabled={!canPlainSplit}
+          title={`Split right with ${splitWithLabel} (${platformChord("⌘D", "Ctrl+Shift+D", $hostPlatform.os)}) · Right-click to choose what opens`}
+          onclick={() => void splitActive("row")}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
             openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
           }}
-        >
-          <button
-            type="button"
-            class="gp-icon-btn"
-            aria-label="Split terminal right"
-            disabled={!canPlainSplit}
-            title={`Split right with ${splitWithLabel} (${platformChord("⌘D", "Ctrl+Shift+D", $hostPlatform.os)}) · Right-click to choose what opens`}
-            onclick={() => void splitActive("row")}
-            oncontextmenu={(event) => {
-              if (!repoPath || !activeId) return;
+          onkeydown={(event) => {
+            if (!repoPath || !activeId) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
               openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
-            }}
-            onkeydown={(event) => {
-              if (!repoPath || !activeId) return;
-              if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
-              }
-            }}
-          ><Columns2 size={13} /></button>
-        </span>
-        <!-- Justified: captures right-click split menu even when the inner button's default launcher is disabled. -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <span
-          class="inline-flex shrink-0"
+            }
+          }}
+        >
+          <Columns2 size={13} />
+        </button>
+      </span>
+      <!-- Justified: captures right-click split menu even when the inner button's default launcher is disabled. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <span
+        class="inline-flex shrink-0"
+        oncontextmenu={(event) => {
+          if (!repoPath || !activeId) return;
+          openSplitContextMenu("col", event, event.currentTarget as HTMLElement);
+        }}
+      >
+        <button
+          type="button"
+          class="gp-icon-btn"
+          aria-label="Split terminal down"
+          disabled={!canPlainSplit}
+          title={`Split down with ${splitWithLabel} (${platformChord("⌘⇧D", "Ctrl+Shift+Alt+D", $hostPlatform.os)}) · Right-click to choose what opens`}
+          onclick={() => void splitActive("col")}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
             openSplitContextMenu("col", event, event.currentTarget as HTMLElement);
           }}
-        >
-          <button
-            type="button"
-            class="gp-icon-btn"
-            aria-label="Split terminal down"
-            disabled={!canPlainSplit}
-            title={`Split down with ${splitWithLabel} (${platformChord("⌘⇧D", "Ctrl+Shift+Alt+D", $hostPlatform.os)}) · Right-click to choose what opens`}
-            onclick={() => void splitActive("col")}
-            oncontextmenu={(event) => {
-              if (!repoPath || !activeId) return;
+          onkeydown={(event) => {
+            if (!repoPath || !activeId) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
               openSplitContextMenu("col", event, event.currentTarget as HTMLElement);
-            }}
-            onkeydown={(event) => {
-              if (!repoPath || !activeId) return;
-              if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                openSplitContextMenu("col", event, event.currentTarget as HTMLElement);
-              }
-            }}
-          ><Rows2 size={13} /></button>
-        </span>
-        {#if splitRoot}
-          <button
-            type="button"
-            class="gp-icon-btn px-1.5! text-micro!"
-            aria-label={zoomedPaneId ? "Restore split panes" : "Zoom active pane"}
-            aria-pressed={Boolean(zoomedPaneId)}
-            title={zoomedPaneId ? `Restore split panes (${platformChord("⌘⇧Enter", "Ctrl+Shift+Enter", $hostPlatform.os)}) · Right-click for split options` : `Zoom active pane (${platformChord("⌘⇧Enter", "Ctrl+Shift+Enter", $hostPlatform.os)}) · Right-click for split options`}
-            onclick={toggleZoomPane}
-            oncontextmenu={(event) => {
-              if (!repoPath || !activeId) return;
-              openSplitContextMenu(splitRoot?.kind === "branch" ? splitRoot.direction : "row", event, event.currentTarget as HTMLElement);
-            }}
-            onkeydown={(event) => {
-              if (!repoPath || !activeId) return;
-              if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                openSplitContextMenu(splitRoot?.kind === "branch" ? splitRoot.direction : "row", event, event.currentTarget as HTMLElement);
-              }
-            }}
-          >{zoomedPaneId ? (hiddenSplitSummary.badgeLabel ? `Unzoom · ${hiddenSplitSummary.badgeLabel}` : "Unzoom") : "Zoom"}</button>
-          <button
-            type="button"
-            class="gp-icon-btn px-1.5! text-micro!"
-            aria-label="Close split view"
-            title="Unsplit all panes (keeps tabs open) · Right-click for split options"
-            onclick={toggleSplit}
-            oncontextmenu={(event) => {
-              if (!repoPath || !activeId) return;
-              openSplitContextMenu(splitRoot?.kind === "branch" ? splitRoot.direction : "row", event, event.currentTarget as HTMLElement);
-            }}
-            onkeydown={(event) => {
-              if (!repoPath || !activeId) return;
-              if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-                openSplitContextMenu(splitRoot?.kind === "branch" ? splitRoot.direction : "row", event, event.currentTarget as HTMLElement);
-              }
-            }}
-          >1×</button>
-        {/if}
-        <LiveSpendHud variant="terminal" {repoPath} />
-        <button
-          type="button"
-          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput ? 'bg-danger/15 border-danger/65 text-danger font-semibold' : 'text-textMuted'}"
-          data-size="sm"
-          data-testid="terminal-broadcast-toggle"
-          aria-pressed={broadcastInput}
-          disabled={!splitRoot}
-          title={broadcastInput
-            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
-            : splitRoot
-              ? "Broadcast typed keystrokes to all panes in the active split group"
-              : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+            }
+          }}
         >
-          <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
-          <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
+          <Rows2 size={13} />
         </button>
-        <button
-          bind:this={recipesAnchorEl}
-          type="button"
-          class="gp-icon-btn"
-          data-terminal-recipes-btn
-          data-testid="terminal-recipes-btn"
-          aria-haspopup="menu"
-          aria-expanded={recipesMenuOpen}
-          disabled={!repoPath}
-          title="Saved split-pane layout recipes"
-          onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
-        >
-          <Bookmark size={13} />
-        </button>
-        <div class="relative shrink-0" data-terminal-launcher>
-          <button
-            bind:this={launcherTriggerEl}
-            type="button"
-            class="gp-btn max-w-32 truncate" data-size="sm"
-            aria-label="New session type"
-            aria-haspopup="listbox"
-            aria-expanded={launcherMenuOpen}
-            aria-controls="terminal-launcher-menu"
-            title="Choose what the next session or tab opens"
-            onclick={() => launcherMenuOpen ? closeChrome() : openLauncherMenu()}
-          >
-            <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
-            <span class="terminal-launcher-label truncate">{nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}</span>
-            <ChevronDown size={11} class="shrink-0" />
-          </button>
-        </div>
+      </span>
+      {#if splitRoot}
         <button
           type="button"
-          class="gp-icon-btn"
-          data-terminal-new
-          disabled={!repoPath || !canCreateKind(nextLauncher)}
-          onclick={() => void openBeside(nextLauncher)}
+          class="gp-icon-btn px-1.5! text-micro!"
+          aria-label={zoomedPaneId ? "Restore split panes" : "Zoom active pane"}
+          aria-pressed={Boolean(zoomedPaneId)}
+          title={zoomedPaneId
+            ? `Restore split panes (${platformChord("⌘⇧Enter", "Ctrl+Shift+Enter", $hostPlatform.os)}) · Right-click for split options`
+            : `Zoom active pane (${platformChord("⌘⇧Enter", "Ctrl+Shift+Enter", $hostPlatform.os)}) · Right-click for split options`}
+          onclick={toggleZoomPane}
           oncontextmenu={(event) => {
             if (!repoPath || !activeId) return;
-            openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
+            openSplitContextMenu(
+              splitRoot?.kind === "branch" ? splitRoot.direction : "row",
+              event,
+              event.currentTarget as HTMLElement,
+            );
           }}
-          aria-label={nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
-          title={capacityTitleFor(nextLauncher)}
-        ><Plus size={14} /></button>
+          onkeydown={(event) => {
+            if (!repoPath || !activeId) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+              openSplitContextMenu(
+                splitRoot?.kind === "branch" ? splitRoot.direction : "row",
+                event,
+                event.currentTarget as HTMLElement,
+              );
+            }
+          }}
+        >
+          {zoomedPaneId
+            ? hiddenSplitSummary.badgeLabel
+              ? `Unzoom · ${hiddenSplitSummary.badgeLabel}`
+              : "Unzoom"
+            : "Zoom"}
+        </button>
+        <button
+          type="button"
+          class="gp-icon-btn px-1.5! text-micro!"
+          aria-label="Close split view"
+          title="Unsplit all panes (keeps tabs open) · Right-click for split options"
+          onclick={toggleSplit}
+          oncontextmenu={(event) => {
+            if (!repoPath || !activeId) return;
+            openSplitContextMenu(
+              splitRoot?.kind === "branch" ? splitRoot.direction : "row",
+              event,
+              event.currentTarget as HTMLElement,
+            );
+          }}
+          onkeydown={(event) => {
+            if (!repoPath || !activeId) return;
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+              openSplitContextMenu(
+                splitRoot?.kind === "branch" ? splitRoot.direction : "row",
+                event,
+                event.currentTarget as HTMLElement,
+              );
+            }
+          }}
+        >
+          1×
+        </button>
+      {/if}
+      <LiveSpendHud variant="terminal" {repoPath} />
+      <button
+        type="button"
+        class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput
+          ? 'bg-danger/15 border-danger/65 text-danger font-semibold'
+          : 'text-textMuted'}"
+        data-size="sm"
+        data-testid="terminal-broadcast-toggle"
+        aria-pressed={broadcastInput}
+        disabled={!splitRoot}
+        title={broadcastInput
+          ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
+          : splitRoot
+            ? "Broadcast typed keystrokes to all panes in the active split group"
+            : "Open a split group (2+ panes) to broadcast input"}
+        onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+      >
+        <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
+        <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
+      </button>
+      <button
+        bind:this={recipesAnchorEl}
+        type="button"
+        class="gp-icon-btn"
+        data-terminal-recipes-btn
+        data-testid="terminal-recipes-btn"
+        aria-haspopup="menu"
+        aria-expanded={recipesMenuOpen}
+        disabled={!repoPath}
+        title="Saved split-pane layout recipes"
+        onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
+      >
+        <Bookmark size={13} />
+      </button>
+      <div class="relative shrink-0" data-terminal-launcher>
+        <button
+          bind:this={launcherTriggerEl}
+          type="button"
+          class="gp-btn max-w-32 truncate"
+          data-size="sm"
+          aria-label="New session type"
+          aria-haspopup="listbox"
+          aria-expanded={launcherMenuOpen}
+          aria-controls="terminal-launcher-menu"
+          title="Choose what the next session or tab opens"
+          onclick={() => (launcherMenuOpen ? closeChrome() : openLauncherMenu())}
+        >
+          <LauncherIcon kind={nextLauncher} size={12} class="shrink-0" />
+          <span class="terminal-launcher-label truncate">
+            {nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher)}
+          </span>
+          <ChevronDown size={11} class="shrink-0" />
+        </button>
+      </div>
+      <button
+        type="button"
+        class="gp-icon-btn"
+        data-terminal-new
+        disabled={!repoPath || !canCreateKind(nextLauncher)}
+        onclick={() => void openBeside(nextLauncher)}
+        oncontextmenu={(event) => {
+          if (!repoPath || !activeId) return;
+          openSplitContextMenu("row", event, event.currentTarget as HTMLElement);
+        }}
+        aria-label={nextLauncher === "file" ? "New Files tab" : `New ${launcherLabel(nextLauncher)} session`}
+        title={capacityTitleFor(nextLauncher)}
+      >
+        <Plus size={14} />
+      </button>
+    </div>
+  </div>
+
+  {#if launcherMenuOpen && mode === "shell"}
+    {@const presetAgentKind = preferredPresetAgent()}
+    <div
+      id="terminal-launcher-menu"
+      use:portal={"body"}
+      use:popover={launcherMenuDismissal}
+      out:popoverExit
+      data-terminal-launcher-popup
+      class="fixed w-60 max-w-[calc(100vw-16px)] max-h-[min(23rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1.5 text-meta text-textPrimary"
+      style="z-index: {LAYERS.MENU}"
+      role="dialog"
+      aria-label="New session type menu"
+      tabindex="-1"
+      onkeydown={handleLauncherSearchKey}
+    >
+      <input
+        bind:this={launcherSearchInput}
+        type="search"
+        aria-label="Search session types"
+        placeholder="Search session types"
+        bind:value={launcherQuery}
+        maxlength="128"
+        class="gp-field w-full mb-1"
+      />
+      <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
+        {#each filteredLaunchers as launcher, index (launcher.kind)}
+          <button
+            type="button"
+            role="option"
+            aria-selected={launcher.kind === nextLauncher}
+            class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
+            onclick={() => chooseLauncher(launcher.kind)}
+          >
+            <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
+            <span class="truncate">{launcher.label}</span>
+            {#if launcher.kind === nextLauncher}
+              <Check size={12} class="ml-auto text-accent shrink-0" />
+            {/if}
+          </button>
+        {:else}
+          <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
+        {/each}
+      </div>
+      <div class="gp-menu-sep my-1"></div>
+      <!-- Mavi is a view, not a session kind: this starts no process here. -->
+      <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-launcher-new-mavi"
+          disabled={!repoPath}
+          title="Start a conversation with an agent in Mavi, the chat view for agents"
+          onclick={() => {
+            launcherMenuOpen = false;
+            composeMaviThread();
+          }}
+        >
+          <MessagesSquare size={13} class="text-accent shrink-0" />
+          <span class="truncate">New Mavi Thread</span>
+        </button>
+      </div>
+      <div class="gp-menu-sep my-1"></div>
+      <div class="flex flex-col gap-0.5" role="group" aria-label="Sidebar and file explorer">
+        <span class="gp-label px-2.5 py-0.5">Sidebar &amp; Explorer</span>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-launcher-toggle-explorer"
+          disabled={!repoPath}
+          title="Dock or hide the dedicated Explorer sidebar beside terminal panes (never forces a 3rd split pane)"
+          onclick={() => {
+            launcherMenuOpen = false;
+            toggleExplorerSidebar();
+          }}
+        >
+          <FolderTree size={13} class="text-accent shrink-0" />
+          <span class="truncate">{explorerSidebarOpen ? "Hide Explorer" : "Show Explorer"}</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-launcher-split-file"
+          disabled={!repoPath || (!hasVisibleFilePane && !canCreateKind("file"))}
+          title="Open a Files pane (code, Markdown, images) in a side-by-side split"
+          onclick={() => {
+            launcherMenuOpen = false;
+            const err = openFileSplitFor(undefined, null, null, { focus: true });
+            if (err) sessionError = err;
+          }}
+        >
+          <Columns2 size={13} class="text-textMuted shrink-0" />
+          <span class="truncate">Open Files in Split</span>
+        </button>
+      </div>
+      <div class="gp-menu-sep my-1"></div>
+      <div class="flex flex-col gap-0.5" role="group" aria-label="Workspace split presets">
+        <span class="gp-label px-2.5 py-0.5">Split presets</span>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-preset-shell-pair"
+          disabled={!repoPath ||
+            tabState.tabs.length + 2 > MAX_STRIP_TABS ||
+            $terminalSessions.length + 2 > $terminalSessionLimit}
+          title="Open a paired group of two interactive shells side-by-side"
+          onclick={openShellPairPreset}
+        >
+          <LauncherIcon kind="shell" size={13} class="shrink-0" />
+          <span class="truncate">New Shell Pair</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-preset-agent-shell-pair"
+          disabled={!repoPath ||
+            tabState.tabs.length + 2 > MAX_STRIP_TABS ||
+            $terminalSessions.length + 2 > $terminalSessionLimit}
+          title="Open a paired coding agent beside an interactive shell"
+          onclick={openAgentShellPairPreset}
+        >
+          <LauncherIcon kind={presetAgentKind} size={13} class="shrink-0" />
+          <span class="truncate">Agent + Shell Pair</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-preset-agent-diff"
+          disabled={!repoPath ||
+            tabState.tabs.length + 2 > MAX_STRIP_TABS ||
+            $terminalSessions.length + 1 > $terminalSessionLimit}
+          title="Open coding agent beside a live Follow-Agent file/diff split"
+          onclick={openAgentDiffPreset}
+        >
+          <LauncherIcon kind="file" size={13} class="shrink-0" />
+          <span class="truncate">Agent + Live Diff</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-pair-split-preset"
+          disabled={!repoPath ||
+            tabState.tabs.length + 2 > MAX_STRIP_TABS ||
+            $terminalSessions.length + 2 > $terminalSessionLimit}
+          title="Open Claude Code and Antigravity side-by-side in a 50/50 split"
+          onclick={openPairSplit}
+        >
+          <Columns2 size={13} class="shrink-0 text-accent" />
+          <span class="truncate">Pair split: Claude + Antigravity</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-preset-fullstack"
+          disabled={!repoPath ||
+            tabState.tabs.length + ($hostPlatform.browser_sessions ? 3 : 2) > MAX_STRIP_TABS ||
+            $terminalSessions.length + 2 > $terminalSessionLimit}
+          title="Open coding agent left with Shell + Browser stacked on the right"
+          onclick={openFullStackPreset}
+        >
+          <LauncherIcon kind="browser" size={13} class="shrink-0" />
+          <span class="truncate">Full-Stack: Agent + Shell + Browser</span>
+        </button>
+        <button
+          type="button"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-preset-worktree-agent"
+          disabled={!repoPath ||
+            !onCreateAgentWorktree ||
+            creatingWorktreePreset ||
+            tabState.tabs.length + 2 > MAX_STRIP_TABS ||
+            $terminalSessions.length + 1 > $terminalSessionLimit}
+          title="Provision a fresh sibling Git worktree (CoW caches + the code map) and open an agent + live diff split inside it"
+          onclick={() => void openWorktreeAgentPreset()}
+        >
+          <GitBranch size={13} class="shrink-0 text-accent" />
+          <span class="truncate">Isolated Worktree Agent Split…</span>
+        </button>
       </div>
     </div>
+  {/if}
 
-
-    {#if launcherMenuOpen && mode === "shell"}
-      {@const presetAgentKind = preferredPresetAgent()}
-      <div
-        id="terminal-launcher-menu"
-        use:portal={"body"}
-        use:popover={launcherMenuDismissal} out:popoverExit
-        data-terminal-launcher-popup
-        class="fixed w-60 max-w-[calc(100vw-16px)] max-h-[min(23rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1.5 text-meta text-textPrimary"
-        style="z-index: {LAYERS.MENU}"
-        role="dialog"
-        aria-label="New session type menu"
-        tabindex="-1"
-        onkeydown={handleLauncherSearchKey}
-      >
-        <input
-          bind:this={launcherSearchInput}
-          type="search"
-          aria-label="Search session types"
-          placeholder="Search session types"
-          bind:value={launcherQuery}
-          maxlength="128"
-          class="gp-field w-full mb-1"
-        />
-        <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
-          {#each filteredLaunchers as launcher, index (launcher.kind)}
-            <button
-              type="button"
-              role="option"
-              aria-selected={launcher.kind === nextLauncher}
-              class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
-              onclick={() => chooseLauncher(launcher.kind)}
-            >
-              <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
-              <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
-                <Check size={12} class="ml-auto text-accent shrink-0" />
-              {/if}
-            </button>
-          {:else}
-            <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
-          {/each}
-        </div>
-        <div class="gp-menu-sep my-1"></div>
-        <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-launcher-new-mavi"
-            disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
-            onclick={() => {
-              launcherMenuOpen = false;
-              composeMaviThread();
-            }}
-          >
-            <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
-          </button>
-        </div>
-        <div class="gp-menu-sep my-1"></div>
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Sidebar and file explorer">
-          <span class="gp-label px-2.5 py-0.5">Sidebar &amp; Explorer</span>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-launcher-toggle-explorer"
-            disabled={!repoPath}
-            title="Dock or hide the dedicated Explorer sidebar beside terminal panes (never forces a 3rd split pane)"
-            onclick={() => {
-              launcherMenuOpen = false;
-              toggleExplorerSidebar();
-            }}
-          >
-            <FolderTree size={13} class="text-accent shrink-0" />
-            <span class="truncate">{explorerSidebarOpen ? "Hide Explorer" : "Show Explorer"}</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-launcher-split-file"
-            disabled={!repoPath || (!hasVisibleFilePane && !canCreateKind("file"))}
-            title="Open a Files pane (code, Markdown, images) in a side-by-side split"
-            onclick={() => {
-              launcherMenuOpen = false;
-              const err = openFileSplitFor(undefined, null, null, { focus: true });
-              if (err) sessionError = err;
-            }}
-          >
-            <Columns2 size={13} class="text-textMuted shrink-0" />
-            <span class="truncate">Open Files in Split</span>
-          </button>
-        </div>
-        <div class="gp-menu-sep my-1"></div>
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Workspace split presets">
-          <span class="gp-label px-2.5 py-0.5">Split presets</span>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-shell-pair"
-            disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
-            title="Open a paired group of two interactive shells side-by-side"
-            onclick={openShellPairPreset}
-          >
-            <LauncherIcon kind="shell" size={13} class="shrink-0" />
-            <span class="truncate">New Shell Pair</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-agent-shell-pair"
-            disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
-            title="Open a paired coding agent beside an interactive shell"
-            onclick={openAgentShellPairPreset}
-          >
-            <LauncherIcon kind={presetAgentKind} size={13} class="shrink-0" />
-            <span class="truncate">Agent + Shell Pair</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-agent-diff"
-            disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit}
-            title="Open coding agent beside a live Follow-Agent file/diff split"
-            onclick={openAgentDiffPreset}
-          >
-            <LauncherIcon kind="file" size={13} class="shrink-0" />
-            <span class="truncate">Agent + Live Diff</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-pair-split-preset"
-            disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
-            title="Open Claude Code and Antigravity side-by-side in a 50/50 split"
-            onclick={openPairSplit}
-          >
-            <Columns2 size={13} class="shrink-0 text-accent" />
-            <span class="truncate">Pair split: Claude + Antigravity</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-fullstack"
-            disabled={!repoPath || tabState.tabs.length + ($hostPlatform.browser_sessions ? 3 : 2) > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
-            title="Open coding agent left with Shell + Browser stacked on the right"
-            onclick={openFullStackPreset}
-          >
-            <LauncherIcon kind="browser" size={13} class="shrink-0" />
-            <span class="truncate">Full-Stack: Agent + Shell + Browser</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-worktree-agent"
-            disabled={!repoPath || !onCreateAgentWorktree || creatingWorktreePreset || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit}
-            title="Provision a fresh sibling Git worktree (CoW caches + the code map) and open an agent + live diff split inside it"
-            onclick={() => void openWorktreeAgentPreset()}
-          >
-            <GitBranch size={13} class="shrink-0 text-accent" />
-            <span class="truncate">Isolated Worktree Agent Split…</span>
-          </button>
-        </div>
-      </div>
-    {/if}
-
-    {#if tabContextMenu && mode === "shell"}
-      {@const ctxTab = tabState.tabs.find((candidate) => candidate.id === tabContextMenu?.tabId)}
-      {#if ctxTab}
-        {@const ctxInActiveSplitGroup = Boolean(splitRoot && hasPane(splitRoot, ctxTab.id))}
-        {@const ctxGroup = findGroupForPane(splitGroups, ctxTab.id)}
-        {@const ctxGroupMeta = groupMetaByTabId[ctxTab.id]}
-        {@const ctxCanPairWithActive = tabState.tabs.length >= 2 && (splitRoot ? !ctxInActiveSplitGroup : ctxTab.id !== activeId) && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
-        {@const ctxCanReplaceActive = Boolean(splitRoot && !ctxInActiveSplitGroup)}
-        {@const ctxJoinTargets = pairJoinTargets(splitGroups, ctxTab.id).filter((target) => !(ctxCanPairWithActive && target.groupId === activeGroup?.id))}
-        {@const canSplitPaneWithNew = Boolean(repoPath && leafPaneIds(ctxGroup?.tree ?? null).length < MAX_SPLIT_PANES && canCreateKind(ctxTab.launcher))}
-        {@const ctxKindLabel = ctxTab.launcher === "file" ? "Files" : launcherLabel(ctxTab.launcher)}
-        {@const ctxStripIdx = orderedStripTabs.findIndex((candidate) => candidate.id === ctxTab.id)}
-        {@const closableOtherIds = orderedStripTabs.filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned).map((candidate) => candidate.id)}
-        {@const closableRightIds = ctxStripIdx >= 0 ? orderedStripTabs.slice(ctxStripIdx + 1).filter((candidate) => !candidate.pinned).map((candidate) => candidate.id) : []}
-        {@const endedTabIds = orderedStripTabs.filter((candidate) => tabStatuses[candidate.id] === "exited").map((candidate) => candidate.id)}
-        {@const ctxPeerId = ctxGroup ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
-        <div
-          {@attach focusFirstContextMenuItem}
-          use:portal={"body"}
-          use:popover={tabContextMenuPopover} out:popoverExit
-          data-terminal-tab-context-menu
-          data-testid="terminal-tab-context-menu"
-          class="fixed w-56 max-w-[calc(100vw-16px)] max-h-[min(28rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1 text-meta text-textPrimary"
-          style="z-index: {LAYERS.MENU}"
-          role="menu"
-          aria-label={`Tab actions for ${tabLabel(ctxTab)}`}
-          tabindex="-1"
-          onkeydown={handleContextMenuKeydown}
-        >
-          <div class="px-2.5 py-1 flex items-center gap-1.5 text-micro text-textMuted truncate">
-            <LauncherIcon kind={ctxTab.launcher} size={11} class="shrink-0" />
-            <span class="font-medium text-textPrimary truncate flex-1">{tabLabel(ctxTab)}</span>
-            {#if ctxGroupMeta}
-              <span class="gp-chip shrink-0 tabular-nums" data-tone={ctxGroup?.id === activeGroup?.id ? "accent" : "neutral"}>
-                {ctxGroupMeta.label} #{ctxGroupMeta.slot}
-              </span>
-            {/if}
-          </div>
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          {#if ctxPeerId && repoPath}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-message-agent"
-              title={`Send a message to ${ctxPeerId} over the agent bus; it arrives through the agent's hooks`}
-              onclick={() => {
-                const peerId = ctxPeerId;
-                const path = repoPath;
-                const name = tabLabel(ctxTab);
-                closeChrome();
-                void messagePaneAgent(path, peerId, name);
-              }}
-            >
-              <Send size={13} class="shrink-0" />
-              <span>Message Agent…</span>
-            </button>
-            <div class="gp-menu-sep my-0.5" role="separator"></div>
-          {/if}
-          {#if ctxCanPairWithActive}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-right"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                openTabInSplit(targetId, "row", "after");
-              }}
-            >
-              <Columns2 size={13} class="shrink-0" />
-              <span>Open in Split Right</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-left"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                openTabInSplit(targetId, "row", "before");
-              }}
-            >
-              <Columns2 size={13} class="shrink-0" />
-              <span>Open in Split Left</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-down"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                openTabInSplit(targetId, "col", "after");
-              }}
-            >
-              <Rows2 size={13} class="shrink-0" />
-              <span>Open in Split Down</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-up"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                openTabInSplit(targetId, "col", "before");
-              }}
-            >
-              <Rows2 size={13} class="shrink-0" />
-              <span>Open in Split Up</span>
-            </button>
-          {:else}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-new-right"
-              disabled={!canSplitPaneWithNew}
-              onclick={() => {
-                const targetId = ctxTab.id;
-                const launcher = ctxTab.launcher;
-                closeChrome();
-                void splitPaneWithNewKind(targetId, launcher, "row", "after");
-              }}
-            >
-              <Columns2 size={13} class="shrink-0" />
-              <span class="truncate">Split Right with New {ctxKindLabel}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-split-new-down"
-              disabled={!canSplitPaneWithNew}
-              onclick={() => {
-                const targetId = ctxTab.id;
-                const launcher = ctxTab.launcher;
-                closeChrome();
-                void splitPaneWithNewKind(targetId, launcher, "col", "after");
-              }}
-            >
-              <Rows2 size={13} class="shrink-0" />
-              <span class="truncate">Split Down with New {ctxKindLabel}</span>
-            </button>
-          {/if}
-          {#if ctxCanReplaceActive}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                replaceActiveSplitPaneWith(targetId);
-              }}
-            >
-              <SquareTerminal size={13} class="shrink-0" />
-              <span>Replace Active Split Pane</span>
-            </button>
-          {/if}
-          {#each ctxJoinTargets as target (target.groupId)}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-join-pair"
-              data-group-id={target.groupId}
-              onclick={() => {
-                const tabId = ctxTab.id;
-                closeChrome();
-                joinPair(tabId, target);
-              }}
-            >
-              <Columns2 size={13} class="shrink-0" />
-              <span class="truncate">{ctxGroup ? "Move to" : "Add to"} {target.label}</span>
-            </button>
-          {/each}
-          {#if ctxGroup}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-flip-orientation"
-              onclick={() => {
-                const gId = ctxGroup.id;
-                const targetId = ctxTab.id;
-                closeChrome();
-                flipGroupOrientation(gId, targetId);
-              }}
-            >
-              <RotateCw size={13} class="shrink-0" />
-              <span>Flip Split Orientation</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-swap-panes"
-              onclick={() => {
-                const gId = ctxGroup.id;
-                const targetId = ctxTab.id;
-                closeChrome();
-                swapPaneInGroup(gId, targetId);
-              }}
-            >
-              <Columns2 size={13} class="shrink-0" />
-              <span>Swap Split Panes</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-equalize"
-              onclick={() => {
-                const gId = ctxGroup.id;
-                closeChrome();
-                equalizeGroupSplits(gId);
-              }}
-            >
-              <Rows2 size={13} class="shrink-0" />
-              <span>Equalize Split Sizes</span>
-            </button>
-            {#if ctxGroup.id === activeGroup?.id}
-              <button
-                type="button"
-                role="menuitem"
-                class="gp-menu-item text-textMuted"
-                data-testid="terminal-tab-ctx-zoom"
-                onclick={() => {
-                  const targetId = ctxTab.id;
-                  closeChrome();
-                  zoomSplitPane(targetId);
-                }}
-              >
-                {#if zoomedPaneId === ctxTab.id}
-                  <Minimize2 size={13} class="shrink-0" />
-                  <span>Restore Split Panes</span>
-                {:else}
-                  <Maximize2 size={13} class="shrink-0" />
-                  <span>Zoom Pane</span>
-                {/if}
-              </button>
-            {/if}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                removePaneFromSplit(targetId);
-              }}
-            >
-              <Minimize2 size={13} class="shrink-0" />
-              <span>Remove from Split</span>
-            </button>
-          {/if}
-          {#if ctxTab.launcher === "file" && !explorerSidebarOpen}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-dock-explorer-sidebar"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                dockFileTabToSidebar(targetId);
-              }}
-            >
-              <FolderTree size={13} class="shrink-0 text-accent" />
-              <span>Show in Explorer</span>
-            </button>
-          {/if}
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-tab-ctx-duplicate-kind"
-            disabled={!repoPath || !canCreateKind(ctxTab.launcher)}
-            onclick={() => {
-              const launcher = ctxTab.launcher;
-              closeChrome();
-              void openBeside(launcher);
-            }}
-          >
-            <Plus size={13} class="shrink-0" />
-            <span class="truncate">New {ctxKindLabel} Tab</span>
-          </button>
-          {#if ctxTab.launcher === "claude"}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-continue-in-mavi"
-              title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                void moveTabToMavi(targetId);
-              }}
-            >
-              <MessagesSquare size={13} class="shrink-0" />
-              <span class="truncate">Continue in Mavi</span>
-            </button>
-          {/if}
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              tabState = toggleTabPinned(tabState, targetId);
-            }}
-          >
-            {#if ctxTab.pinned}
-              <PinOff size={13} class="shrink-0" />
-              <span>Unpin Tab</span>
-            {:else}
-              <Pin size={13} class="shrink-0" />
-              <span>Pin Tab</span>
-            {/if}
-          </button>
-          {#if ctxTab.launcher !== "browser" && ctxTab.launcher !== "file" && backendSessionIdByTabId[ctxTab.id]}
-            {@const ctxProtected = isTabProtected(ctxTab.id)}
-            <button
-              type="button"
-              role="menuitemcheckbox"
-              aria-checked={ctxProtected}
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-protect"
-              title="A protected session is skipped by Close Other Tabs, Close Tabs to the Right, Close Ended Tabs, Stop children and agent closes. Closing its tab directly still stops it."
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                void toggleTabProtection(targetId);
-              }}
-            >
-              {#if ctxProtected}
-                <LockOpen size={13} class="shrink-0" />
-                <span>Remove Protection</span>
-              {:else}
-                <Lock size={13} class="shrink-0" />
-                <span>Protect from Batch Close</span>
-              {/if}
-            </button>
-            {#if !ctxTab.parentSessionId && tabStatuses[ctxTab.id] !== "exited"}
-              {@const eligibleParents = tabState.tabs.filter(
-                (candidate) =>
-                  candidate.id !== ctxTab.id &&
-                  isHandoffCapableLauncher(candidate.launcher) &&
-                  tabStatuses[candidate.id] !== "exited" &&
-                  Boolean(backendSessionIdByTabId[candidate.id]),
-              )}
-              {#each eligibleParents as parentTab (parentTab.id)}
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="gp-menu-item text-textMuted"
-                  data-testid="terminal-tab-ctx-grant-parent"
-                  onclick={() => {
-                    const childId = ctxTab.id;
-                    const parentId = parentTab.id;
-                    closeChrome();
-                    void grantTabToParent(childId, parentId);
-                  }}
-                >
-                  <span class="shrink-0 text-accent">↳</span>
-                  <span class="truncate">Grant to {tabLabel(parentTab)}</span>
-                </button>
-              {/each}
-            {/if}
-          {/if}
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              startInlineRename(targetId, "tab");
-            }}
-          >
-            <Pencil size={13} class="shrink-0" />
-            <span>Rename Tab</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            disabled={orderedStripTabs[0]?.id === ctxTab.id}
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              moveTabInStrip(targetId, -1);
-            }}
-          >
-            <ChevronLeft size={13} class="shrink-0" />
-            <span>Move Tab Left</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            disabled={orderedStripTabs.at(-1)?.id === ctxTab.id}
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              moveTabInStrip(targetId, 1);
-            }}
-          >
-            <ChevronRight size={13} class="shrink-0" />
-            <span>Move Tab Right</span>
-          </button>
-          {#if ctxTab.launcher !== "browser" && ctxTab.launcher !== "file" && sessions[ctxTab.id]}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                selectTab(targetId);
-                void tick().then(() => sessions[targetId]?.openFind());
-              }}
-            >
-              <Search size={13} class="shrink-0" />
-              <span>Find in Terminal</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              onclick={() => {
-                const targetId = ctxTab.id;
-                closeChrome();
-                sessions[targetId]?.clearScrollback();
-              }}
-            >
-              <Trash2 size={13} class="shrink-0" />
-              <span>Clear Scrollback</span>
-            </button>
-          {/if}
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-danger"
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              void requestClose(targetId);
-            }}
-          >
-            <X size={13} class="shrink-0" />
-            <span>Close Tab</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-tab-ctx-close-others"
-            disabled={closableOtherIds.length === 0}
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              void closeOtherTabs(targetId);
-            }}
-          >
-            <X size={13} class="shrink-0" />
-            <span>Close Other Tabs</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-tab-ctx-close-right"
-            disabled={closableRightIds.length === 0}
-            onclick={() => {
-              const targetId = ctxTab.id;
-              closeChrome();
-              void closeTabsToRight(targetId);
-            }}
-          >
-            <ChevronRight size={13} class="shrink-0" />
-            <span>Close Tabs to the Right</span>
-          </button>
-          {#if endedTabIds.length > 0}
-            <button
-              type="button"
-              role="menuitem"
-              class="gp-menu-item text-textMuted"
-              data-testid="terminal-tab-ctx-close-ended"
-              onclick={() => {
-                closeChrome();
-                void closeEndedTabs();
-              }}
-            >
-              <Trash2 size={13} class="shrink-0" />
-              <span>Close Ended Tabs ({endedTabIds.length})</span>
-            </button>
-          {/if}
-        </div>
-      {/if}
-    {/if}
-
-    {#if splitContextMenu && mode === "shell"}
-      {@const splitMenuDir = splitContextMenu.direction}
-      {@const splitMenuPos = splitContextMenu.position}
-      {@const canSplitHere = canPlainSplit}
-      {@const canSplitCustomHere = Boolean(repoPath && activeId && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES)}
-      {@const pairableTabs = orderedStripTabs.filter((candidate) => candidate.id !== activeId && !hasPane(splitRoot, candidate.id)).slice(0, 8)}
+  {#if tabContextMenu && mode === "shell"}
+    {@const ctxTab = tabState.tabs.find((candidate) => candidate.id === tabContextMenu?.tabId)}
+    {#if ctxTab}
+      {@const ctxInActiveSplitGroup = Boolean(splitRoot && hasPane(splitRoot, ctxTab.id))}
+      {@const ctxGroup = findGroupForPane(splitGroups, ctxTab.id)}
+      {@const ctxGroupMeta = groupMetaByTabId[ctxTab.id]}
+      {@const ctxCanPairWithActive =
+        tabState.tabs.length >= 2 &&
+        (splitRoot ? !ctxInActiveSplitGroup : ctxTab.id !== activeId) &&
+        leafPaneIds(splitRoot).length < MAX_SPLIT_PANES}
+      {@const ctxCanReplaceActive = Boolean(splitRoot && !ctxInActiveSplitGroup)}
+      {@const ctxJoinTargets = pairJoinTargets(splitGroups, ctxTab.id).filter(
+        (target) => !(ctxCanPairWithActive && target.groupId === activeGroup?.id),
+      )}
+      {@const canSplitPaneWithNew = Boolean(
+        repoPath && leafPaneIds(ctxGroup?.tree ?? null).length < MAX_SPLIT_PANES && canCreateKind(ctxTab.launcher),
+      )}
+      {@const ctxKindLabel = ctxTab.launcher === "file" ? "Files" : launcherLabel(ctxTab.launcher)}
+      {@const ctxStripIdx = orderedStripTabs.findIndex((candidate) => candidate.id === ctxTab.id)}
+      {@const closableOtherIds = orderedStripTabs
+        .filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned)
+        .map((candidate) => candidate.id)}
+      {@const closableRightIds =
+        ctxStripIdx >= 0
+          ? orderedStripTabs
+              .slice(ctxStripIdx + 1)
+              .filter((candidate) => !candidate.pinned)
+              .map((candidate) => candidate.id)
+          : []}
+      {@const endedTabIds = orderedStripTabs
+        .filter((candidate) => tabStatuses[candidate.id] === "exited")
+        .map((candidate) => candidate.id)}
+      {@const ctxPeerId = ctxGroup ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
       <div
         {@attach focusFirstContextMenuItem}
         use:portal={"body"}
-        use:popover={splitContextMenuPopover} out:popoverExit
-        data-terminal-split-context-menu
-        data-testid="terminal-split-context-menu"
-        class="fixed w-60 max-w-[calc(100vw-16px)] max-h-[min(28rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1 text-meta text-textPrimary"
+        use:popover={tabContextMenuPopover}
+        out:popoverExit
+        data-terminal-tab-context-menu
+        data-testid="terminal-tab-context-menu"
+        class="fixed w-56 max-w-[calc(100vw-16px)] max-h-[min(28rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1 text-meta text-textPrimary"
         style="z-index: {LAYERS.MENU}"
         role="menu"
-        aria-label="Split terminal options"
+        aria-label={`Tab actions for ${tabLabel(ctxTab)}`}
         tabindex="-1"
         onkeydown={handleContextMenuKeydown}
       >
-        <div class="px-1.5 py-1 flex flex-col gap-1">
-          <span class="gp-label px-1">Placement</span>
-          <div
-            class="inline-flex w-full items-center gap-0.5 p-0.5 rounded-lg bg-background/70 border border-border/65"
-            role="group"
-            aria-label="Split placement direction"
-          >
-            <button
-              type="button"
-              class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'row' && splitMenuPos === 'after' ? 'bg-accent/15 text-accent font-medium' : 'text-textMuted hover:text-textPrimary'}"
-              aria-pressed={splitMenuDir === "row" && splitMenuPos === "after"}
-              data-testid="terminal-split-ctx-place-right"
-              onclick={() => {
-                if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "row", position: "after" };
-              }}
-            >Right</button>
-            <button
-              type="button"
-              class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'row' && splitMenuPos === 'before' ? 'bg-accent/15 text-accent font-medium' : 'text-textMuted hover:text-textPrimary'}"
-              aria-pressed={splitMenuDir === "row" && splitMenuPos === "before"}
-              data-testid="terminal-split-ctx-place-left"
-              onclick={() => {
-                if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "row", position: "before" };
-              }}
-            >Left</button>
-            <button
-              type="button"
-              class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'col' && splitMenuPos === 'after' ? 'bg-accent/15 text-accent font-medium' : 'text-textMuted hover:text-textPrimary'}"
-              aria-pressed={splitMenuDir === "col" && splitMenuPos === "after"}
-              data-testid="terminal-split-ctx-place-down"
-              onclick={() => {
-                if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "col", position: "after" };
-              }}
-            >Down</button>
-            <button
-              type="button"
-              class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'col' && splitMenuPos === 'before' ? 'bg-accent/15 text-accent font-medium' : 'text-textMuted hover:text-textPrimary'}"
-              aria-pressed={splitMenuDir === "col" && splitMenuPos === "before"}
-              data-testid="terminal-split-ctx-place-up"
-              onclick={() => {
-                if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "col", position: "before" };
-              }}
-            >Up</button>
-          </div>
+        <div class="px-2.5 py-1 flex items-center gap-1.5 text-micro text-textMuted truncate">
+          <LauncherIcon kind={ctxTab.launcher} size={11} class="shrink-0" />
+          <span class="font-medium text-textPrimary truncate flex-1">{tabLabel(ctxTab)}</span>
+          {#if ctxGroupMeta}
+            <span
+              class="gp-chip shrink-0 tabular-nums"
+              data-tone={ctxGroup?.id === activeGroup?.id ? "accent" : "neutral"}
+            >
+              {ctxGroupMeta.label} #{ctxGroupMeta.slot}
+            </span>
+          {/if}
         </div>
         <div class="gp-menu-sep my-0.5" role="separator"></div>
-        <button
-          type="button"
-          role="menuitem"
-          class="gp-menu-item text-textMuted"
-          data-testid="terminal-split-ctx-right"
-          disabled={!canSplitHere}
-          onclick={() => {
-            closeChrome();
-            void splitActive("row", "after");
-          }}
-        >
-          <Columns2 size={13} class="shrink-0" />
-          <span class="truncate">Split Right · {splitWithLabel}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          class="gp-menu-item text-textMuted"
-          data-testid="terminal-split-ctx-left"
-          disabled={!canSplitHere}
-          onclick={() => {
-            closeChrome();
-            void splitActive("row", "before");
-          }}
-        >
-          <Columns2 size={13} class="shrink-0" />
-          <span class="truncate">Split Left · {splitWithLabel}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          class="gp-menu-item text-textMuted"
-          data-testid="terminal-split-ctx-down"
-          disabled={!canSplitHere}
-          onclick={() => {
-            closeChrome();
-            void splitActive("col", "after");
-          }}
-        >
-          <Rows2 size={13} class="shrink-0" />
-          <span class="truncate">Split Down · {splitWithLabel}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          class="gp-menu-item text-textMuted"
-          data-testid="terminal-split-ctx-up"
-          disabled={!canSplitHere}
-          onclick={() => {
-            closeChrome();
-            void splitActive("col", "before");
-          }}
-        >
-          <Rows2 size={13} class="shrink-0" />
-          <span class="truncate">Split Up · {splitWithLabel}</span>
-        </button>
-        <div class="gp-menu-sep my-0.5" role="separator"></div>
-        <span class="gp-label block px-2.5 py-0.5">New Split With…</span>
-        {#each dockTabTypes as item (item.kind)}
+        {#if ctxPeerId && repoPath}
           <button
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid={`terminal-split-ctx-new-${item.kind}`}
-            disabled={!canSplitCustomHere || !canCreateKind(item.kind)}
+            data-testid="terminal-tab-ctx-message-agent"
+            title={`Send a message to ${ctxPeerId} over the agent bus; it arrives through the agent's hooks`}
             onclick={() => {
-              const targetId = activeId;
-              const kind = item.kind;
-              const dir = splitMenuDir;
-              const pos = splitMenuPos;
+              const peerId = ctxPeerId;
+              const path = repoPath;
+              const name = tabLabel(ctxTab);
               closeChrome();
-              if (targetId) void splitPaneWithNewKind(targetId, kind, dir, pos);
+              void messagePaneAgent(path, peerId, name);
             }}
           >
-            <LauncherIcon kind={item.kind} size={13} class="shrink-0" />
-            <span class="truncate">New {item.kind === "file" ? "Files pane" : item.label}</span>
+            <Send size={13} class="shrink-0" />
+            <span>Message Agent…</span>
           </button>
-        {/each}
-        {#if pairableTabs.length > 0}
           <div class="gp-menu-sep my-0.5" role="separator"></div>
-          <span class="gp-label block px-2.5 py-0.5">Pair With Open Tab…</span>
-          <div class="max-h-36 overflow-y-auto">
-            {#each pairableTabs as candidate (candidate.id)}
-              <button
-                type="button"
-                role="menuitem"
-                class="gp-menu-item text-textMuted"
-                data-testid="terminal-split-ctx-pair-tab"
-                disabled={leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES}
-                onclick={() => {
-                  const targetId = candidate.id;
-                  const dir = splitMenuDir;
-                  const pos = splitMenuPos;
-                  closeChrome();
-                  openTabInSplit(targetId, dir, pos);
-                }}
-              >
-                <LauncherIcon kind={candidate.launcher} size={12} class="shrink-0" />
-                <span class="truncate">{tabLabel(candidate)}</span>
-              </button>
-            {/each}
-          </div>
         {/if}
-        {#if activeGroup && splitRoot}
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          <span class="gp-label block px-2.5 py-0.5">Active Split Layout</span>
+        {#if ctxCanPairWithActive}
           <button
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid="terminal-split-ctx-flip"
+            data-testid="terminal-tab-ctx-split-right"
             onclick={() => {
-              const gId = activeGroup.id;
-              const paneTarget = activeId;
+              const targetId = ctxTab.id;
               closeChrome();
-              flipGroupOrientation(gId, paneTarget);
+              openTabInSplit(targetId, "row", "after");
+            }}
+          >
+            <Columns2 size={13} class="shrink-0" />
+            <span>Open in Split Right</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-split-left"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              openTabInSplit(targetId, "row", "before");
+            }}
+          >
+            <Columns2 size={13} class="shrink-0" />
+            <span>Open in Split Left</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-split-down"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              openTabInSplit(targetId, "col", "after");
+            }}
+          >
+            <Rows2 size={13} class="shrink-0" />
+            <span>Open in Split Down</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-split-up"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              openTabInSplit(targetId, "col", "before");
+            }}
+          >
+            <Rows2 size={13} class="shrink-0" />
+            <span>Open in Split Up</span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-split-new-right"
+            disabled={!canSplitPaneWithNew}
+            onclick={() => {
+              const targetId = ctxTab.id;
+              const launcher = ctxTab.launcher;
+              closeChrome();
+              void splitPaneWithNewKind(targetId, launcher, "row", "after");
+            }}
+          >
+            <Columns2 size={13} class="shrink-0" />
+            <span class="truncate">Split Right with New {ctxKindLabel}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-split-new-down"
+            disabled={!canSplitPaneWithNew}
+            onclick={() => {
+              const targetId = ctxTab.id;
+              const launcher = ctxTab.launcher;
+              closeChrome();
+              void splitPaneWithNewKind(targetId, launcher, "col", "after");
+            }}
+          >
+            <Rows2 size={13} class="shrink-0" />
+            <span class="truncate">Split Down with New {ctxKindLabel}</span>
+          </button>
+        {/if}
+        {#if ctxCanReplaceActive}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              replaceActiveSplitPaneWith(targetId);
+            }}
+          >
+            <SquareTerminal size={13} class="shrink-0" />
+            <span>Replace Active Split Pane</span>
+          </button>
+        {/if}
+        {#each ctxJoinTargets as target (target.groupId)}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-join-pair"
+            data-group-id={target.groupId}
+            onclick={() => {
+              const tabId = ctxTab.id;
+              closeChrome();
+              joinPair(tabId, target);
+            }}
+          >
+            <Columns2 size={13} class="shrink-0" />
+            <span class="truncate">{ctxGroup ? "Move to" : "Add to"} {target.label}</span>
+          </button>
+        {/each}
+        {#if ctxGroup}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-flip-orientation"
+            onclick={() => {
+              const gId = ctxGroup.id;
+              const targetId = ctxTab.id;
+              closeChrome();
+              flipGroupOrientation(gId, targetId);
             }}
           >
             <RotateCw size={13} class="shrink-0" />
@@ -7164,12 +6928,12 @@
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid="terminal-split-ctx-swap"
+            data-testid="terminal-tab-ctx-swap-panes"
             onclick={() => {
-              const gId = activeGroup.id;
-              const paneTarget = activeId;
+              const gId = ctxGroup.id;
+              const targetId = ctxTab.id;
               closeChrome();
-              swapPaneInGroup(gId, paneTarget);
+              swapPaneInGroup(gId, targetId);
             }}
           >
             <Columns2 size={13} class="shrink-0" />
@@ -7179,9 +6943,9 @@
             type="button"
             role="menuitem"
             class="gp-menu-item text-textMuted"
-            data-testid="terminal-split-ctx-equalize"
+            data-testid="terminal-tab-ctx-equalize"
             onclick={() => {
-              const gId = activeGroup.id;
+              const gId = ctxGroup.id;
               closeChrome();
               equalizeGroupSplits(gId);
             }}
@@ -7189,241 +6953,768 @@
             <Rows2 size={13} class="shrink-0" />
             <span>Equalize Split Sizes</span>
           </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-split-ctx-zoom"
-            onclick={() => {
-              closeChrome();
-              toggleZoomPane();
-            }}
-          >
-            {#if zoomedPaneId}
-              <Minimize2 size={13} class="shrink-0" />
-              <span>Restore Split Panes</span>
-            {:else}
-              <Maximize2 size={13} class="shrink-0" />
-              <span>Zoom Active Pane</span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-split-ctx-unsplit"
-            onclick={() => {
-              closeChrome();
-              closeSplit();
-            }}
-          >
-            <Minimize2 size={13} class="shrink-0" />
-            <span>Ungroup Split (Keep Tabs)</span>
-          </button>
-          {#if splitGroups.length > 1}
+          {#if ctxGroup.id === activeGroup?.id}
             <button
               type="button"
               role="menuitem"
               class="gp-menu-item text-textMuted"
-              data-testid="terminal-split-ctx-unsplit-all"
+              data-testid="terminal-tab-ctx-zoom"
               onclick={() => {
+                const targetId = ctxTab.id;
                 closeChrome();
-                ungroupAllPairs();
+                zoomSplitPane(targetId);
               }}
             >
-              <X size={13} class="shrink-0" />
-              <span>Ungroup All Pairs ({splitGroups.length})</span>
+              {#if zoomedPaneId === ctxTab.id}
+                <Minimize2 size={13} class="shrink-0" />
+                <span>Restore Split Panes</span>
+              {:else}
+                <Maximize2 size={13} class="shrink-0" />
+                <span>Zoom Pane</span>
+              {/if}
             </button>
           {/if}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              removePaneFromSplit(targetId);
+            }}
+          >
+            <Minimize2 size={13} class="shrink-0" />
+            <span>Remove from Split</span>
+          </button>
+        {/if}
+        {#if ctxTab.launcher === "file" && !explorerSidebarOpen}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-dock-explorer-sidebar"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              dockFileTabToSidebar(targetId);
+            }}
+          >
+            <FolderTree size={13} class="shrink-0 text-accent" />
+            <span>Show in Explorer</span>
+          </button>
+        {/if}
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-tab-ctx-duplicate-kind"
+          disabled={!repoPath || !canCreateKind(ctxTab.launcher)}
+          onclick={() => {
+            const launcher = ctxTab.launcher;
+            closeChrome();
+            void openBeside(launcher);
+          }}
+        >
+          <Plus size={13} class="shrink-0" />
+          <span class="truncate">New {ctxKindLabel} Tab</span>
+        </button>
+        {#if ctxTab.launcher === "claude"}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-continue-in-mavi"
+            title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              void moveTabToMavi(targetId);
+            }}
+          >
+            <MessagesSquare size={13} class="shrink-0" />
+            <span class="truncate">Continue in Mavi</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            tabState = toggleTabPinned(tabState, targetId);
+          }}
+        >
+          {#if ctxTab.pinned}
+            <PinOff size={13} class="shrink-0" />
+            <span>Unpin Tab</span>
+          {:else}
+            <Pin size={13} class="shrink-0" />
+            <span>Pin Tab</span>
+          {/if}
+        </button>
+        {#if ctxTab.launcher !== "browser" && ctxTab.launcher !== "file" && backendSessionIdByTabId[ctxTab.id]}
+          {@const ctxProtected = isTabProtected(ctxTab.id)}
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={ctxProtected}
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-protect"
+            title="A protected session is skipped by Close Other Tabs, Close Tabs to the Right, Close Ended Tabs, Stop children and agent closes. Closing its tab directly still stops it."
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              void toggleTabProtection(targetId);
+            }}
+          >
+            {#if ctxProtected}
+              <LockOpen size={13} class="shrink-0" />
+              <span>Remove Protection</span>
+            {:else}
+              <Lock size={13} class="shrink-0" />
+              <span>Protect from Batch Close</span>
+            {/if}
+          </button>
+          {#if !ctxTab.parentSessionId && tabStatuses[ctxTab.id] !== "exited"}
+            {@const eligibleParents = tabState.tabs.filter(
+              (candidate) =>
+                candidate.id !== ctxTab.id &&
+                isHandoffCapableLauncher(candidate.launcher) &&
+                tabStatuses[candidate.id] !== "exited" &&
+                Boolean(backendSessionIdByTabId[candidate.id]),
+            )}
+            {#each eligibleParents as parentTab (parentTab.id)}
+              <button
+                type="button"
+                role="menuitem"
+                class="gp-menu-item text-textMuted"
+                data-testid="terminal-tab-ctx-grant-parent"
+                onclick={() => {
+                  const childId = ctxTab.id;
+                  const parentId = parentTab.id;
+                  closeChrome();
+                  void grantTabToParent(childId, parentId);
+                }}
+              >
+                <span class="shrink-0 text-accent">↳</span>
+                <span class="truncate">Grant to {tabLabel(parentTab)}</span>
+              </button>
+            {/each}
+          {/if}
+        {/if}
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            startInlineRename(targetId, "tab");
+          }}
+        >
+          <Pencil size={13} class="shrink-0" />
+          <span>Rename Tab</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          disabled={orderedStripTabs[0]?.id === ctxTab.id}
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            moveTabInStrip(targetId, -1);
+          }}
+        >
+          <ChevronLeft size={13} class="shrink-0" />
+          <span>Move Tab Left</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          disabled={orderedStripTabs.at(-1)?.id === ctxTab.id}
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            moveTabInStrip(targetId, 1);
+          }}
+        >
+          <ChevronRight size={13} class="shrink-0" />
+          <span>Move Tab Right</span>
+        </button>
+        {#if ctxTab.launcher !== "browser" && ctxTab.launcher !== "file" && sessions[ctxTab.id]}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              selectTab(targetId);
+              void tick().then(() => sessions[targetId]?.openFind());
+            }}
+          >
+            <Search size={13} class="shrink-0" />
+            <span>Find in Terminal</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            onclick={() => {
+              const targetId = ctxTab.id;
+              closeChrome();
+              sessions[targetId]?.clearScrollback();
+            }}
+          >
+            <Trash2 size={13} class="shrink-0" />
+            <span>Clear Scrollback</span>
+          </button>
+        {/if}
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-danger"
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            void requestClose(targetId);
+          }}
+        >
+          <X size={13} class="shrink-0" />
+          <span>Close Tab</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-tab-ctx-close-others"
+          disabled={closableOtherIds.length === 0}
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            void closeOtherTabs(targetId);
+          }}
+        >
+          <X size={13} class="shrink-0" />
+          <span>Close Other Tabs</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-tab-ctx-close-right"
+          disabled={closableRightIds.length === 0}
+          onclick={() => {
+            const targetId = ctxTab.id;
+            closeChrome();
+            void closeTabsToRight(targetId);
+          }}
+        >
+          <ChevronRight size={13} class="shrink-0" />
+          <span>Close Tabs to the Right</span>
+        </button>
+        {#if endedTabIds.length > 0}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-tab-ctx-close-ended"
+            onclick={() => {
+              closeChrome();
+              void closeEndedTabs();
+            }}
+          >
+            <Trash2 size={13} class="shrink-0" />
+            <span>Close Ended Tabs ({endedTabIds.length})</span>
+          </button>
         {/if}
       </div>
     {/if}
+  {/if}
 
-    {#if groupContextMenu && mode === "shell"}
-      {@const targetGroup = splitGroups.find((candidate) => candidate.id === groupContextMenu?.groupId)}
-      {#if targetGroup}
-        {@const targetIdx = splitGroups.indexOf(targetGroup)}
-        {@const targetLabel = splitGroupDisplayLabel(targetGroup, targetIdx, splitGroups.length)}
-        {@const groupLeaves = leafPaneIds(targetGroup.tree)}
-        {@const allGroupPinned = groupLeaves.length > 0 && groupLeaves.every((leafId) => pinnedTabIds.has(leafId))}
-        {@const groupSegIdx = tabStripSegments.findIndex((seg) => seg.kind === "group" && seg.group.id === targetGroup.id)}
+  {#if splitContextMenu && mode === "shell"}
+    {@const splitMenuDir = splitContextMenu.direction}
+    {@const splitMenuPos = splitContextMenu.position}
+    {@const canSplitHere = canPlainSplit}
+    {@const canSplitCustomHere = Boolean(repoPath && activeId && leafPaneIds(splitRoot).length < MAX_SPLIT_PANES)}
+    {@const pairableTabs = orderedStripTabs
+      .filter((candidate) => candidate.id !== activeId && !hasPane(splitRoot, candidate.id))
+      .slice(0, 8)}
+    <div
+      {@attach focusFirstContextMenuItem}
+      use:portal={"body"}
+      use:popover={splitContextMenuPopover}
+      out:popoverExit
+      data-terminal-split-context-menu
+      data-testid="terminal-split-context-menu"
+      class="fixed w-60 max-w-[calc(100vw-16px)] max-h-[min(28rem,calc(100vh-24px))] overflow-y-auto gp-menu gp-pop p-1 text-meta text-textPrimary"
+      style="z-index: {LAYERS.MENU}"
+      role="menu"
+      aria-label="Split terminal options"
+      tabindex="-1"
+      onkeydown={handleContextMenuKeydown}
+    >
+      <div class="px-1.5 py-1 flex flex-col gap-1">
+        <span class="gp-label px-1">Placement</span>
         <div
-          {@attach focusFirstContextMenuItem}
-          use:portal={"body"}
-          use:popover={groupContextMenuPopover} out:popoverExit
-          data-terminal-group-context-menu
-          data-testid="terminal-group-context-menu"
-          class="fixed w-56 max-w-[calc(100vw-16px)] gp-menu gp-pop p-1 text-meta text-textPrimary"
-          style="z-index: {LAYERS.MENU}"
-          role="menu"
-          aria-label={`Pair actions for ${targetLabel}`}
-          tabindex="-1"
-          onkeydown={handleContextMenuKeydown}
+          class="inline-flex w-full items-center gap-0.5 p-0.5 rounded-lg bg-background/70 border border-border/65"
+          role="group"
+          aria-label="Split placement direction"
         >
-          <div class="px-2.5 py-1 flex items-center gap-1.5 text-micro text-textMuted truncate">
-            <Columns2 size={11} class="shrink-0 text-accent" />
-            <span class="font-medium text-textPrimary truncate">{targetLabel}</span>
-            <span class="ml-auto text-textMuted shrink-0">{groupLeaves.length} panes</span>
-          </div>
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          {#if activeGroup?.id !== targetGroup.id}
+          <button
+            type="button"
+            class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'row' &&
+            splitMenuPos === 'after'
+              ? 'bg-accent/15 text-accent font-medium'
+              : 'text-textMuted hover:text-textPrimary'}"
+            aria-pressed={splitMenuDir === "row" && splitMenuPos === "after"}
+            data-testid="terminal-split-ctx-place-right"
+            onclick={() => {
+              if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "row", position: "after" };
+            }}
+          >
+            Right
+          </button>
+          <button
+            type="button"
+            class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'row' &&
+            splitMenuPos === 'before'
+              ? 'bg-accent/15 text-accent font-medium'
+              : 'text-textMuted hover:text-textPrimary'}"
+            aria-pressed={splitMenuDir === "row" && splitMenuPos === "before"}
+            data-testid="terminal-split-ctx-place-left"
+            onclick={() => {
+              if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "row", position: "before" };
+            }}
+          >
+            Left
+          </button>
+          <button
+            type="button"
+            class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'col' &&
+            splitMenuPos === 'after'
+              ? 'bg-accent/15 text-accent font-medium'
+              : 'text-textMuted hover:text-textPrimary'}"
+            aria-pressed={splitMenuDir === "col" && splitMenuPos === "after"}
+            data-testid="terminal-split-ctx-place-down"
+            onclick={() => {
+              if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "col", position: "after" };
+            }}
+          >
+            Down
+          </button>
+          <button
+            type="button"
+            class="flex-1 px-1.5 py-0.5 rounded text-micro transition-colors {splitMenuDir === 'col' &&
+            splitMenuPos === 'before'
+              ? 'bg-accent/15 text-accent font-medium'
+              : 'text-textMuted hover:text-textPrimary'}"
+            aria-pressed={splitMenuDir === "col" && splitMenuPos === "before"}
+            data-testid="terminal-split-ctx-place-up"
+            onclick={() => {
+              if (splitContextMenu) splitContextMenu = { ...splitContextMenu, direction: "col", position: "before" };
+            }}
+          >
+            Up
+          </button>
+        </div>
+      </div>
+      <div class="gp-menu-sep my-0.5" role="separator"></div>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item text-textMuted"
+        data-testid="terminal-split-ctx-right"
+        disabled={!canSplitHere}
+        onclick={() => {
+          closeChrome();
+          void splitActive("row", "after");
+        }}
+      >
+        <Columns2 size={13} class="shrink-0" />
+        <span class="truncate">Split Right · {splitWithLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item text-textMuted"
+        data-testid="terminal-split-ctx-left"
+        disabled={!canSplitHere}
+        onclick={() => {
+          closeChrome();
+          void splitActive("row", "before");
+        }}
+      >
+        <Columns2 size={13} class="shrink-0" />
+        <span class="truncate">Split Left · {splitWithLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item text-textMuted"
+        data-testid="terminal-split-ctx-down"
+        disabled={!canSplitHere}
+        onclick={() => {
+          closeChrome();
+          void splitActive("col", "after");
+        }}
+      >
+        <Rows2 size={13} class="shrink-0" />
+        <span class="truncate">Split Down · {splitWithLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item text-textMuted"
+        data-testid="terminal-split-ctx-up"
+        disabled={!canSplitHere}
+        onclick={() => {
+          closeChrome();
+          void splitActive("col", "before");
+        }}
+      >
+        <Rows2 size={13} class="shrink-0" />
+        <span class="truncate">Split Up · {splitWithLabel}</span>
+      </button>
+      <div class="gp-menu-sep my-0.5" role="separator"></div>
+      <span class="gp-label block px-2.5 py-0.5">New Split With…</span>
+      {#each dockTabTypes as item (item.kind)}
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid={`terminal-split-ctx-new-${item.kind}`}
+          disabled={!canSplitCustomHere || !canCreateKind(item.kind)}
+          onclick={() => {
+            const targetId = activeId;
+            const kind = item.kind;
+            const dir = splitMenuDir;
+            const pos = splitMenuPos;
+            closeChrome();
+            if (targetId) void splitPaneWithNewKind(targetId, kind, dir, pos);
+          }}
+        >
+          <LauncherIcon kind={item.kind} size={13} class="shrink-0" />
+          <span class="truncate">New {item.kind === "file" ? "Files pane" : item.label}</span>
+        </button>
+      {/each}
+      {#if pairableTabs.length > 0}
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        <span class="gp-label block px-2.5 py-0.5">Pair With Open Tab…</span>
+        <div class="max-h-36 overflow-y-auto">
+          {#each pairableTabs as candidate (candidate.id)}
             <button
               type="button"
               role="menuitem"
               class="gp-menu-item text-textMuted"
+              data-testid="terminal-split-ctx-pair-tab"
+              disabled={leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES}
               onclick={() => {
-                const gId = targetGroup.id;
+                const targetId = candidate.id;
+                const dir = splitMenuDir;
+                const pos = splitMenuPos;
                 closeChrome();
-                activateSplitGroup(gId);
+                openTabInSplit(targetId, dir, pos);
               }}
             >
-              <Eye size={13} class="shrink-0 text-accent" />
-              <span class="truncate">Switch to {targetLabel}</span>
+              <LauncherIcon kind={candidate.launcher} size={12} class="shrink-0" />
+              <span class="truncate">{tabLabel(candidate)}</span>
             </button>
-          {/if}
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-rename"
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              startGroupInlineRename(gId);
-            }}
-          >
-            <Pencil size={13} class="shrink-0" />
-            <span>Rename Pair…</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-flip"
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              flipGroupOrientation(gId);
-            }}
-          >
-            <RotateCw size={13} class="shrink-0" />
-            <span>Flip Split Orientation</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-swap"
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              swapPaneInGroup(gId);
-            }}
-          >
-            <Columns2 size={13} class="shrink-0" />
-            <span>Swap Panes in Pair</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-equalize"
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              equalizeGroupSplits(gId);
-            }}
-          >
-            <Rows2 size={13} class="shrink-0" />
-            <span>Equalize Split Sizes</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-pin-all"
-            onclick={() => {
-              const gId = targetGroup.id;
-              const nextPinned = !allGroupPinned;
-              closeChrome();
-              setGroupPinned(gId, nextPinned);
-            }}
-          >
-            {#if allGroupPinned}
-              <PinOff size={13} class="shrink-0" />
-              <span>Unpin All Panes in Pair</span>
-            {:else}
-              <Pin size={13} class="shrink-0" />
-              <span>Pin All Panes in Pair</span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            disabled={groupSegIdx <= 0}
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              moveGroupInStrip(gId, -1);
-            }}
-          >
-            <ChevronLeft size={13} class="shrink-0" />
-            <span>Move Pair Left</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            disabled={groupSegIdx < 0 || groupSegIdx >= tabStripSegments.length - 1}
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              moveGroupInStrip(gId, 1);
-            }}
-          >
-            <ChevronRight size={13} class="shrink-0" />
-            <span>Move Pair Right</span>
-          </button>
-          <div class="gp-menu-sep my-0.5" role="separator"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-group-ctx-ungroup"
-            onclick={() => {
-              const gId = targetGroup.id;
-              closeChrome();
-              ungroupPair(gId);
-            }}
-          >
+          {/each}
+        </div>
+      {/if}
+      {#if activeGroup && splitRoot}
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        <span class="gp-label block px-2.5 py-0.5">Active Split Layout</span>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-split-ctx-flip"
+          onclick={() => {
+            const gId = activeGroup.id;
+            const paneTarget = activeId;
+            closeChrome();
+            flipGroupOrientation(gId, paneTarget);
+          }}
+        >
+          <RotateCw size={13} class="shrink-0" />
+          <span>Flip Split Orientation</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-split-ctx-swap"
+          onclick={() => {
+            const gId = activeGroup.id;
+            const paneTarget = activeId;
+            closeChrome();
+            swapPaneInGroup(gId, paneTarget);
+          }}
+        >
+          <Columns2 size={13} class="shrink-0" />
+          <span>Swap Split Panes</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-split-ctx-equalize"
+          onclick={() => {
+            const gId = activeGroup.id;
+            closeChrome();
+            equalizeGroupSplits(gId);
+          }}
+        >
+          <Rows2 size={13} class="shrink-0" />
+          <span>Equalize Split Sizes</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-split-ctx-zoom"
+          onclick={() => {
+            closeChrome();
+            toggleZoomPane();
+          }}
+        >
+          {#if zoomedPaneId}
             <Minimize2 size={13} class="shrink-0" />
-            <span>Ungroup Pair (Keep Tabs)</span>
-          </button>
+            <span>Restore Split Panes</span>
+          {:else}
+            <Maximize2 size={13} class="shrink-0" />
+            <span>Zoom Active Pane</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-split-ctx-unsplit"
+          onclick={() => {
+            closeChrome();
+            closeSplit();
+          }}
+        >
+          <Minimize2 size={13} class="shrink-0" />
+          <span>Ungroup Split (Keep Tabs)</span>
+        </button>
+        {#if splitGroups.length > 1}
           <button
             type="button"
             role="menuitem"
-            class="gp-menu-item text-danger"
-            data-testid="terminal-group-ctx-close-all"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-split-ctx-unsplit-all"
             onclick={() => {
-              const gId = targetGroup.id;
               closeChrome();
-              void closePairTabs(gId);
+              ungroupAllPairs();
             }}
           >
             <X size={13} class="shrink-0" />
-            <span>Close All Tabs in Pair</span>
+            <span>Ungroup All Pairs ({splitGroups.length})</span>
           </button>
-        </div>
+        {/if}
       {/if}
+    </div>
+  {/if}
+
+  {#if groupContextMenu && mode === "shell"}
+    {@const targetGroup = splitGroups.find((candidate) => candidate.id === groupContextMenu?.groupId)}
+    {#if targetGroup}
+      {@const targetIdx = splitGroups.indexOf(targetGroup)}
+      {@const targetLabel = splitGroupDisplayLabel(targetGroup, targetIdx, splitGroups.length)}
+      {@const groupLeaves = leafPaneIds(targetGroup.tree)}
+      {@const allGroupPinned = groupLeaves.length > 0 && groupLeaves.every((leafId) => pinnedTabIds.has(leafId))}
+      {@const groupSegIdx = tabStripSegments.findIndex(
+        (seg) => seg.kind === "group" && seg.group.id === targetGroup.id,
+      )}
+      <div
+        {@attach focusFirstContextMenuItem}
+        use:portal={"body"}
+        use:popover={groupContextMenuPopover}
+        out:popoverExit
+        data-terminal-group-context-menu
+        data-testid="terminal-group-context-menu"
+        class="fixed w-56 max-w-[calc(100vw-16px)] gp-menu gp-pop p-1 text-meta text-textPrimary"
+        style="z-index: {LAYERS.MENU}"
+        role="menu"
+        aria-label={`Pair actions for ${targetLabel}`}
+        tabindex="-1"
+        onkeydown={handleContextMenuKeydown}
+      >
+        <div class="px-2.5 py-1 flex items-center gap-1.5 text-micro text-textMuted truncate">
+          <Columns2 size={11} class="shrink-0 text-accent" />
+          <span class="font-medium text-textPrimary truncate">{targetLabel}</span>
+          <span class="ml-auto text-textMuted shrink-0">{groupLeaves.length} panes</span>
+        </div>
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        {#if activeGroup?.id !== targetGroup.id}
+          <button
+            type="button"
+            role="menuitem"
+            class="gp-menu-item text-textMuted"
+            onclick={() => {
+              const gId = targetGroup.id;
+              closeChrome();
+              activateSplitGroup(gId);
+            }}
+          >
+            <Eye size={13} class="shrink-0 text-accent" />
+            <span class="truncate">Switch to {targetLabel}</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-rename"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            startGroupInlineRename(gId);
+          }}
+        >
+          <Pencil size={13} class="shrink-0" />
+          <span>Rename Pair…</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-flip"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            flipGroupOrientation(gId);
+          }}
+        >
+          <RotateCw size={13} class="shrink-0" />
+          <span>Flip Split Orientation</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-swap"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            swapPaneInGroup(gId);
+          }}
+        >
+          <Columns2 size={13} class="shrink-0" />
+          <span>Swap Panes in Pair</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-equalize"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            equalizeGroupSplits(gId);
+          }}
+        >
+          <Rows2 size={13} class="shrink-0" />
+          <span>Equalize Split Sizes</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-pin-all"
+          onclick={() => {
+            const gId = targetGroup.id;
+            const nextPinned = !allGroupPinned;
+            closeChrome();
+            setGroupPinned(gId, nextPinned);
+          }}
+        >
+          {#if allGroupPinned}
+            <PinOff size={13} class="shrink-0" />
+            <span>Unpin All Panes in Pair</span>
+          {:else}
+            <Pin size={13} class="shrink-0" />
+            <span>Pin All Panes in Pair</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          disabled={groupSegIdx <= 0}
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            moveGroupInStrip(gId, -1);
+          }}
+        >
+          <ChevronLeft size={13} class="shrink-0" />
+          <span>Move Pair Left</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          disabled={groupSegIdx < 0 || groupSegIdx >= tabStripSegments.length - 1}
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            moveGroupInStrip(gId, 1);
+          }}
+        >
+          <ChevronRight size={13} class="shrink-0" />
+          <span>Move Pair Right</span>
+        </button>
+        <div class="gp-menu-sep my-0.5" role="separator"></div>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-textMuted"
+          data-testid="terminal-group-ctx-ungroup"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            ungroupPair(gId);
+          }}
+        >
+          <Minimize2 size={13} class="shrink-0" />
+          <span>Ungroup Pair (Keep Tabs)</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item text-danger"
+          data-testid="terminal-group-ctx-close-all"
+          onclick={() => {
+            const gId = targetGroup.id;
+            closeChrome();
+            void closePairTabs(gId);
+          }}
+        >
+          <X size={13} class="shrink-0" />
+          <span>Close All Tabs in Pair</span>
+        </button>
+      </div>
     {/if}
+  {/if}
 
-
-    <!-- Notices, the context tray and the strip's popovers: an overlay at the top edge of the
+  <!-- Notices, the context tray and the strip's popovers: an overlay at the top edge of the
          panes, never a row of the column. Toggling any of them leaves every pane's box, and so
          every grid and PTY size, alone. The wrapper takes no pointer events; its children do. -->
-    <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
-      <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
+  <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
+    <div
+      class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto"
+    >
       {#if broadcastInput && splitRoot && mode === "shell"}
         <div
           class="gp-notice text-micro flex items-center justify-between gap-2"
@@ -7456,36 +7747,92 @@
             title="File ranges set aside in this repository. Kept in memory only: they are gone after a restart."
           >
             <ListPlus size={10} class="shrink-0" />
-            {trayEntries.length} {trayEntries.length === 1 ? "reference" : "references"} · {trayBytes(trayEntries)} B
-            <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-insert" onclick={insertContextTray}>Insert all</button>
-            <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-clear" onclick={() => repoPath && clearTray(repoPath)}>Clear</button>
+            {trayEntries.length}
+            {trayEntries.length === 1 ? "reference" : "references"} · {trayBytes(trayEntries)} B
+            <button
+              type="button"
+              class="underline cursor-pointer"
+              data-testid="terminal-context-tray-insert"
+              onclick={insertContextTray}
+            >
+              Insert all
+            </button>
+            <button
+              type="button"
+              class="underline cursor-pointer"
+              data-testid="terminal-context-tray-clear"
+              onclick={() => repoPath && clearTray(repoPath)}
+            >
+              Clear
+            </button>
           </span>
         </div>
       {/if}
       {#if waitingForCapacity && mode === "shell" && capacityDismissedFor !== waitingForCapacity.title}
-        <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-waiting-for-capacity">
+        <div
+          class="gp-notice flex items-start gap-1.5"
+          data-tone="warn"
+          role="status"
+          data-testid="terminal-waiting-for-capacity"
+        >
           <span class="flex-1">
-          {#if stripFull}
-            {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
-          {:else}
-            {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal sessions are in use. Close one in Sessions, or raise the limit in Settings → Agents, and it opens.
-          {/if}
+            {#if stripFull}
+              {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS}
+              tabs. Close ended ones and it opens.
+            {:else}
+              {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal sessions are in use.
+              Close one in Sessions, or raise the limit in Settings → Agents, and it opens.
+            {/if}
           </span>
-          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (capacityDismissedFor = waitingForCapacity?.title ?? null)}>✕</button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Dismiss"
+            onclick={() => (capacityDismissedFor = waitingForCapacity?.title ?? null)}
+          >
+            ✕
+          </button>
         </div>
       {/if}
       {#if protectionNotice}
-        <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-protection-notice">
+        <div
+          class="gp-notice flex items-start gap-1.5"
+          data-tone="warn"
+          role="status"
+          data-testid="terminal-protection-notice"
+        >
           <Lock size={13} class="shrink-0 mt-0.5" />
           <span class="flex-1" style="overflow-wrap:anywhere">{protectionNotice}</span>
-          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (protectionNotice = null)}>✕</button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Dismiss"
+            onclick={() => (protectionNotice = null)}
+          >
+            ✕
+          </button>
         </div>
       {/if}
       {#if sessionError}
-        <div class="gp-notice flex items-start gap-1.5" data-tone="danger" role="alert" data-testid="terminal-session-error">
+        <div
+          class="gp-notice flex items-start gap-1.5"
+          data-tone="danger"
+          role="alert"
+          data-testid="terminal-session-error"
+        >
           <AlertCircle size={13} class="shrink-0 mt-0.5" />
           <span class="flex-1" style="overflow-wrap:anywhere">{sessionError}</span>
-          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (sessionError = null)}>✕</button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Dismiss"
+            onclick={() => (sessionError = null)}
+          >
+            ✕
+          </button>
         </div>
       {/if}
       {#if repoLedgerOffers.length > 0}
@@ -7509,14 +7856,24 @@
                 disabled={reopeningAllLedger}
                 onclick={() => void handleReopenAllLedgerRows()}
               >
-                <RotateCw size={12} /> {reopenBannerHeading(repoReopenableOffers.length)}
+                <RotateCw size={12} />
+                {reopenBannerHeading(repoReopenableOffers.length)}
               </button>
             {/if}
           </div>
           <ul class="space-y-1 max-h-40 overflow-y-auto">
             {#each offerRows(repoLedgerOffers) as { offer, child } (offer.row_id)}
-              {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
-              {@const ledgerTitle = offer.title ? stripTitleSpinner(offer.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
+              {@const rowErr =
+                ledgerRowErrors[offer.row_id] ??
+                offer.last_error ??
+                (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable
+                  ? offer.reason
+                  : null)}
+              {@const ledgerTitle = offer.title
+                ? stripTitleSpinner(offer.title)
+                    .replace(/^[✳✦★•]+\s+/u, "")
+                    .trim()
+                : ""}
               <li
                 class="flex items-start justify-between gap-2 rounded-lg border border-border/65 bg-surface/60 px-2 py-1 text-micro"
                 class:ml-4={child}
@@ -7530,10 +7887,16 @@
                       <LauncherIcon kind={offer.launcher as LauncherKind} size={12} class="shrink-0" />
                     {/if}
                     <span class="font-medium text-textPrimary">
-                      {offer.end_state === "unreadable" ? "Corrupt ledger entry" : launcherLabel(offer.launcher as LauncherKind)}
+                      {offer.end_state === "unreadable"
+                        ? "Corrupt ledger entry"
+                        : launcherLabel(offer.launcher as LauncherKind)}
                     </span>
                     {#if ledgerTitle && !isGenericLauncherTitle(ledgerTitle, offer.launcher as TabKind)}
-                      <span class="text-textPrimary truncate max-w-64" data-testid="terminal-ledger-row-title" title={ledgerTitle}>
+                      <span
+                        class="text-textPrimary truncate max-w-64"
+                        data-testid="terminal-ledger-row-title"
+                        title={ledgerTitle}
+                      >
                         “{ledgerTitle}”
                       </span>
                     {/if}
@@ -7553,7 +7916,12 @@
                     <div class="font-mono text-textMuted truncate" title={offer.cwd}>{offer.cwd}</div>
                   {/if}
                   {#if rowErr}
-                    <div class="text-danger" role="alert" data-testid="terminal-ledger-row-error" style="overflow-wrap:anywhere">
+                    <div
+                      class="text-danger"
+                      role="alert"
+                      data-testid="terminal-ledger-row-error"
+                      style="overflow-wrap:anywhere"
+                    >
                       {rowErr}
                     </div>
                   {/if}
@@ -7579,867 +7947,1024 @@
                     aria-label="Dismiss session offer"
                     title="Dismiss"
                     onclick={() => void handleDismissLedgerRow(offer.row_id)}
-                  >✕</button>
+                  >
+                    ✕
+                  </button>
                 </div>
               </li>
             {/each}
           </ul>
         </div>
       {/if}
-        {#if sessionSearchOpen && mode === "shell"}
-          <div class="terminal-popover px-3 py-2 bg-surface" aria-label="Find terminal session">
-            <input
-              bind:this={sessionSearchInput}
-              type="search"
-              aria-label="Search this repository's terminals"
-              placeholder="Search this repository's terminals"
-              bind:value={sessionQuery}
-              maxlength="128"
-              onkeydown={handleSessionSearchKey}
-              class="gp-field w-full mb-1.5"
-            />
-            <div class="max-h-40 overflow-auto" role="listbox" aria-label="Matching terminals">
-              {#each filteredTabs as tab, index (tab.id)}
-                {@const display = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
-                {@const splitSlot = splitSlotByTabId[tab.id]}
-                {@const groupMeta = groupMetaByTabId[tab.id]}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={index === sessionHighlight}
-                  class="flex w-full items-center gap-2 py-0.5 px-1 rounded text-left {index === sessionHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted hover:bg-surfaceHover'}"
-                  onclick={() => chooseSearchedTab(tab.id)}
-                >
-                  <LauncherIcon kind={tab.launcher} size={12} />
-                  <span class="flex-1 min-w-0 truncate">
-                    {display.primary}{#if display.secondary}<span class="text-textMuted"> · {display.secondary}</span>{/if}
-                  </span>
-                  <span class="shrink-0 text-micro">{launcherLabel(tab.launcher)}{#if tab.id === tabState.activeId} · Active{/if}{#if groupMeta} · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot} · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"} · Ended{:else if tabStatuses[tab.id] === "error"} · Error{/if}{#if unread.has(tab.id)} · Unread{/if}</span>
-                </button>
-              {:else}
-                <span class="text-textMuted">No terminals match.</span>
-              {/each}
-            </div>
+      {#if sessionSearchOpen && mode === "shell"}
+        <div class="terminal-popover px-3 py-2 bg-surface" aria-label="Find terminal session">
+          <input
+            bind:this={sessionSearchInput}
+            type="search"
+            aria-label="Search this repository's terminals"
+            placeholder="Search this repository's terminals"
+            bind:value={sessionQuery}
+            maxlength="128"
+            onkeydown={handleSessionSearchKey}
+            class="gp-field w-full mb-1.5"
+          />
+          <div class="max-h-40 overflow-auto" role="listbox" aria-label="Matching terminals">
+            {#each filteredTabs as tab, index (tab.id)}
+              {@const display = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
+              {@const splitSlot = splitSlotByTabId[tab.id]}
+              {@const groupMeta = groupMetaByTabId[tab.id]}
+              <button
+                type="button"
+                role="option"
+                aria-selected={index === sessionHighlight}
+                class="flex w-full items-center gap-2 py-0.5 px-1 rounded text-left {index === sessionHighlight
+                  ? 'bg-accent/15 text-textPrimary'
+                  : 'text-textMuted hover:bg-surfaceHover'}"
+                onclick={() => chooseSearchedTab(tab.id)}
+              >
+                <LauncherIcon kind={tab.launcher} size={12} />
+                <span class="flex-1 min-w-0 truncate">
+                  {display.primary}{#if display.secondary}<span class="text-textMuted">
+                      · {display.secondary}
+                    </span>{/if}
+                </span>
+                <span class="shrink-0 text-micro">
+                  {launcherLabel(tab.launcher)}{#if tab.id === tabState.activeId}
+                    · Active{/if}{#if groupMeta}
+                    · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot}
+                    · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"}
+                    · Ended{:else if tabStatuses[tab.id] === "error"}
+                    · Error{/if}{#if unread.has(tab.id)}
+                    · Unread{/if}
+                </span>
+              </button>
+            {:else}
+              <span class="text-textMuted">No terminals match.</span>
+            {/each}
           </div>
-        {/if}
-        {#if tabOptions && mode === "shell" && activeId}
-          <form class="terminal-popover px-3 py-1.5 flex flex-wrap items-center gap-2 bg-surface" onsubmit={saveTabName}>
-            <input aria-label="Terminal tab name" bind:value={renameValue} maxlength="64" placeholder="Use automatic title" class="gp-field min-w-0 w-36" />
-            <button type="submit" class="gp-btn" data-size="sm">Rename</button>
-            {#if activeTab}
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                data-testid="terminal-tab-pin-toggle"
-                aria-pressed={Boolean(activeTab.pinned)}
-                title={activeTab.pinned ? "Unpin tab so background tab clicks can replace its split slot" : "Pin tab in split so selecting background tabs will not evict it"}
-                onclick={() => {
-                  if (activeId) tabState = toggleTabPinned(tabState, activeId);
-                }}
-              >
-                {#if activeTab.pinned}<PinOff size={11} /> Unpin{:else}<Pin size={11} /> Pin{/if}
-              </button>
-            {/if}
-            {#if activeGroup}
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                data-testid="terminal-options-ungroup-btn"
-                onclick={() => {
-                  ungroupPair(activeGroup.id);
-                  tabOptions = false;
-                }}
-              >
-                Ungroup pair
-              </button>
-            {/if}
-            <button type="button" class="gp-icon-btn" aria-label="Move terminal tab left" disabled={orderedStripTabs[0]?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, -1)}><ChevronLeft size={13} /></button>
-            <button type="button" class="gp-icon-btn" aria-label="Move terminal tab right" disabled={orderedStripTabs.at(-1)?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, 1)}><ChevronRight size={13} /></button>
-            {#if !activeIsNonTerminal}
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                data-testid="terminal-tab-opt-copy-on-select"
-                aria-pressed={$interfaceStore.terminalCopyOnSelect}
-                title="Copy selected terminal text to the clipboard as soon as selection finishes"
-                onclick={() => {
-                  interfaceStore.setTerminalCopyOnSelect(!$interfaceStore.terminalCopyOnSelect);
-                }}
-              >
-                Select-to-Copy: {$interfaceStore.terminalCopyOnSelect ? "On" : "Off"}
-              </button>
-              {#if activeLauncher && activeLauncher !== "shell"}
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-size="sm"
-                  data-testid="terminal-tab-opt-agent-composer"
-                  aria-pressed={$interfaceStore.terminalAgentComposer}
-                  title="Show a prompt box under agent terminals, where dictation and proofreading tools can edit a prompt before it is sent"
-                  onclick={() => {
-                    interfaceStore.setTerminalAgentComposer(!$interfaceStore.terminalAgentComposer);
-                  }}
-                >
-                  Prompt box: {$interfaceStore.terminalAgentComposer ? "On" : "Off"}
-                </button>
-              {/if}
-              <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
-                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
-              </select>
-            {/if}
-          </form>
-        {/if}
-      </div>
-    </div>
-
-    <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
-      {#if explorerSidebarOpen && repoPath}
-        <aside
-          bind:this={explorerAsideEl}
-          data-testid="terminal-explorer-sidebar"
-          aria-label="Terminal file explorer sidebar"
-          style:width={`${explorerSidebarWidth}px`}
-          class="gp-float-card shrink-0 flex flex-col min-h-0 max-w-[45%] overflow-hidden"
-          ondblclick={(event) => {
-            if (onOpenExplorerPage && opensExplorerPage(event)) onOpenExplorerPage();
-          }}
-          onpointerdowncapture={(event) => {
-            lastExplorerMod = { altKey: event.altKey, metaOrCtrlKey: event.metaKey || event.ctrlKey };
-          }}
-        >
-          <div class="flex-1 min-h-0 overflow-hidden">
-            <ExplorerRail
-              repoPath={dockTreeCheckout}
-              selectedFile={activeExplorerFile}
-              revealRequest={$treeRevealRequest}
-              onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
-              onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
-              onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
-              openTarget={{
-                testidPrefix: "terminal-explorer",
-                targets: onOpenInCodeView ? DOCK_OPEN_TARGETS_WITH_CODE : DOCK_OPEN_TARGETS,
-                titles: {
-                  auto: "Auto: files clicked here open beside the terminal; from the sidebar they follow the last surface you used. The setting is shared with the sidebar Explorer",
-                  tab: `Open clicked files in a Files tab (or update an already-visible file pane) without adding a 3rd split pane · Alt+Click splits · ${codeViewClick} opens in Code view`,
-                  split: `Open clicked files side-by-side in split view · ${codeViewClick} opens in Code view`,
-                  code: `Open clicked files in the full Code view · ${codeViewClick} opens a Files tab · Alt+Click splits`,
-                },
+        </div>
+      {/if}
+      {#if tabOptions && mode === "shell" && activeId}
+        <form class="terminal-popover px-3 py-1.5 flex flex-wrap items-center gap-2 bg-surface" onsubmit={saveTabName}>
+          <input
+            aria-label="Terminal tab name"
+            bind:value={renameValue}
+            maxlength="64"
+            placeholder="Use automatic title"
+            class="gp-field min-w-0 w-36"
+          />
+          <button type="submit" class="gp-btn" data-size="sm">Rename</button>
+          {#if activeTab}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="terminal-tab-pin-toggle"
+              aria-pressed={Boolean(activeTab.pinned)}
+              title={activeTab.pinned
+                ? "Unpin tab so background tab clicks can replace its split slot"
+                : "Pin tab in split so selecting background tabs will not evict it"}
+              onclick={() => {
+                if (activeId) tabState = toggleTabPinned(tabState, activeId);
               }}
             >
-              {#snippet headerActions()}
-                {#if activeExplorerFile}
-                  <button
-                    type="button"
-                    class="gp-icon-btn"
-                    data-size="sm"
-                    data-testid="terminal-explorer-send-file"
-                    aria-label={`Send @${activeExplorerFile} to session`}
-                    title={`Attach @${activeExplorerFile} to active agent or shell`}
-                    onclick={() => activeExplorerFile && sendReferenceToAgent(`@${activeExplorerFile} `)}
-                  >
-                    <Send size={12} />
-                  </button>
-                {/if}
-                {#if onOpenExplorerPage}
-                  <button
-                    type="button"
-                    class="gp-icon-btn"
-                    data-size="sm"
-                    data-testid="terminal-explorer-open-page"
-                    aria-label="Open the Explorer page"
-                    title="Open the Explorer page · or double-click empty space in this sidebar"
-                    onclick={onOpenExplorerPage}
-                  >
-                    <Maximize2 size={12} />
-                  </button>
-                {/if}
+              {#if activeTab.pinned}<PinOff size={11} /> Unpin{:else}<Pin size={11} /> Pin{/if}
+            </button>
+          {/if}
+          {#if activeGroup}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="terminal-options-ungroup-btn"
+              onclick={() => {
+                ungroupPair(activeGroup.id);
+                tabOptions = false;
+              }}
+            >
+              Ungroup pair
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Move terminal tab left"
+            disabled={orderedStripTabs[0]?.id === activeId}
+            onclick={() => activeId && moveTabInStrip(activeId, -1)}
+          >
+            <ChevronLeft size={13} />
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Move terminal tab right"
+            disabled={orderedStripTabs.at(-1)?.id === activeId}
+            onclick={() => activeId && moveTabInStrip(activeId, 1)}
+          >
+            <ChevronRight size={13} />
+          </button>
+          {#if !activeIsNonTerminal}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="terminal-tab-opt-copy-on-select"
+              aria-pressed={$interfaceStore.terminalCopyOnSelect}
+              title="Copy selected terminal text to the clipboard as soon as selection finishes"
+              onclick={() => {
+                interfaceStore.setTerminalCopyOnSelect(!$interfaceStore.terminalCopyOnSelect);
+              }}
+            >
+              Select-to-Copy: {$interfaceStore.terminalCopyOnSelect ? "On" : "Off"}
+            </button>
+            {#if activeLauncher && activeLauncher !== "shell"}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-tab-opt-agent-composer"
+                aria-pressed={$interfaceStore.terminalAgentComposer}
+                title="Show a prompt box under agent terminals, where dictation and proofreading tools can edit a prompt before it is sent"
+                onclick={() => {
+                  interfaceStore.setTerminalAgentComposer(!$interfaceStore.terminalAgentComposer);
+                }}
+              >
+                Prompt box: {$interfaceStore.terminalAgentComposer ? "On" : "Off"}
+              </button>
+            {/if}
+            <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
+              <option value="">Output actions</option><option value="selection">Copy selection</option><option
+                value="copy-md"
+              >
+                Copy as Markdown
+              </option><option value="last-copy">Copy last command output</option><option value="last-cmd">
+                Copy last command
+              </option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">
+                Open last output in split
+              </option><option value="copy">Copy retained output</option><option value="export">
+                Export retained output…
+              </option>
+            </select>
+          {/if}
+        </form>
+      {/if}
+    </div>
+  </div>
+
+  <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
+    {#if explorerSidebarOpen && repoPath}
+      <aside
+        bind:this={explorerAsideEl}
+        data-testid="terminal-explorer-sidebar"
+        aria-label="Terminal file explorer sidebar"
+        style:width={`${explorerSidebarWidth}px`}
+        class="gp-float-card shrink-0 flex flex-col min-h-0 max-w-[45%] overflow-hidden"
+        ondblclick={(event) => {
+          if (onOpenExplorerPage && opensExplorerPage(event)) onOpenExplorerPage();
+        }}
+        onpointerdowncapture={(event) => {
+          lastExplorerMod = { altKey: event.altKey, metaOrCtrlKey: event.metaKey || event.ctrlKey };
+        }}
+      >
+        <div class="flex-1 min-h-0 overflow-hidden">
+          <ExplorerRail
+            repoPath={dockTreeCheckout}
+            selectedFile={activeExplorerFile}
+            revealRequest={$treeRevealRequest}
+            onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
+            onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
+            onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
+            openTarget={{
+              testidPrefix: "terminal-explorer",
+              targets: onOpenInCodeView ? DOCK_OPEN_TARGETS_WITH_CODE : DOCK_OPEN_TARGETS,
+              titles: {
+                auto: "Auto: files clicked here open beside the terminal; from the sidebar they follow the last surface you used. The setting is shared with the sidebar Explorer",
+                tab: `Open clicked files in a Files tab (or update an already-visible file pane) without adding a 3rd split pane · Alt+Click splits · ${codeViewClick} opens in Code view`,
+                split: `Open clicked files side-by-side in split view · ${codeViewClick} opens in Code view`,
+                code: `Open clicked files in the full Code view · ${codeViewClick} opens a Files tab · Alt+Click splits`,
+              },
+            }}
+          >
+            {#snippet headerActions()}
+              {#if activeExplorerFile}
                 <button
                   type="button"
                   class="gp-icon-btn"
                   data-size="sm"
-                  aria-label="Close file explorer sidebar"
-                  title="Hide the Explorer beside your sessions"
-                  onclick={toggleExplorerSidebar}
+                  data-testid="terminal-explorer-send-file"
+                  aria-label={`Send @${activeExplorerFile} to session`}
+                  title={`Attach @${activeExplorerFile} to active agent or shell`}
+                  onclick={() => activeExplorerFile && sendReferenceToAgent(`@${activeExplorerFile} `)}
                 >
-                  <PanelLeftClose size={12} />
+                  <Send size={12} />
                 </button>
-              {/snippet}
-            </ExplorerRail>
-          </div>
-        </aside>
-        <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          role="separator"
-          tabindex="0"
-          aria-orientation="vertical"
-          aria-label="Resize file explorer sidebar (double-click to reset)"
-          aria-valuenow={explorerSidebarWidth}
-          aria-valuemin={TERMINAL_EXPLORER_WIDTH_MIN}
-          aria-valuemax={TERMINAL_EXPLORER_WIDTH_MAX}
-          data-testid="terminal-explorer-sidebar-sash"
-          class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
-          onpointerdown={startExplorerResize}
-          ondblclick={() => {
-            terminalExplorerSidebar.setWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT);
-          }}
-          onkeydown={handleExplorerSashKeydown}
-        >
-          <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
+              {/if}
+              {#if onOpenExplorerPage}
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  data-testid="terminal-explorer-open-page"
+                  aria-label="Open the Explorer page"
+                  title="Open the Explorer page · or double-click empty space in this sidebar"
+                  onclick={onOpenExplorerPage}
+                >
+                  <Maximize2 size={12} />
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                aria-label="Close file explorer sidebar"
+                title="Hide the Explorer beside your sessions"
+                onclick={toggleExplorerSidebar}
+              >
+                <PanelLeftClose size={12} />
+              </button>
+            {/snippet}
+          </ExplorerRail>
         </div>
-      {/if}
+      </aside>
+      <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        aria-label="Resize file explorer sidebar (double-click to reset)"
+        aria-valuenow={explorerSidebarWidth}
+        aria-valuemin={TERMINAL_EXPLORER_WIDTH_MIN}
+        aria-valuemax={TERMINAL_EXPLORER_WIDTH_MAX}
+        data-testid="terminal-explorer-sidebar-sash"
+        class="w-1.5 shrink-0 flex items-center justify-center cursor-col-resize select-none group"
+        onpointerdown={startExplorerResize}
+        ondblclick={() => {
+          terminalExplorerSidebar.setWidth(TERMINAL_EXPLORER_WIDTH_DEFAULT);
+        }}
+        onkeydown={handleExplorerSashKeydown}
+      >
+        <span
+          class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"
+        ></span>
+      </div>
+    {/if}
     <div class="terminal-panes flex-1 min-h-0 min-w-0 relative" data-split={splitRoot !== null ? "true" : "false"}>
       <!-- Pane boxes are fractions of this canvas, which is never shorter
            than every pane's minimum: a short dock scrolls its panes instead
            of squeezing a split to grids with no rows. Sash drags measure it. -->
-      <div bind:this={panesContainerEl} class="terminal-panes-canvas relative h-full" style:min-height={`${paneCanvasMinHeight}px`}>
-      {#if !repoPath}
-        <div class="h-full flex items-center justify-center text-textMuted text-xs">
-          Open a repository to start a shell.
-        </div>
-      {:else if tabState.tabs.length === 0}
-        <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
-          <span>No sessions open.</span>
-          <div class="flex flex-wrap items-center justify-center gap-2 px-4">
-            {#each sessionTypes as launcher (launcher.kind)}
+      <div
+        bind:this={panesContainerEl}
+        class="terminal-panes-canvas relative h-full"
+        style:min-height={`${paneCanvasMinHeight}px`}
+      >
+        {#if !repoPath}
+          <div class="h-full flex items-center justify-center text-textMuted text-xs">
+            Open a repository to start a shell.
+          </div>
+        {:else if tabState.tabs.length === 0}
+          <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
+            <span>No sessions open.</span>
+            <div class="flex flex-wrap items-center justify-center gap-2 px-4">
+              {#each sessionTypes as launcher (launcher.kind)}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid={`terminal-empty-launch-${launcher.kind}`}
+                  data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
+                  disabled={!canCreateKind(launcher.kind)}
+                  title={capacityTitleFor(launcher.kind)}
+                  onclick={() => newTab(launcher.kind)}
+                >
+                  <LauncherIcon kind={launcher.kind} size={12} />
+                  {launcher.label}
+                </button>
+              {/each}
               <button
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                data-testid={`terminal-empty-launch-${launcher.kind}`}
-                data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
-                disabled={!canCreateKind(launcher.kind)}
-                title={capacityTitleFor(launcher.kind)}
-                onclick={() => newTab(launcher.kind)}
+                data-testid="terminal-empty-launch-file"
+                disabled={!canCreateKind("file")}
+                title={capacityTitleFor("file")}
+                onclick={() => void openBeside("file")}
               >
-                <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+                <LauncherIcon kind="file" size={12} /> Explorer
               </button>
-            {/each}
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="terminal-empty-launch-file"
-              disabled={!canCreateKind("file")}
-              title={capacityTitleFor("file")}
-              onclick={() => void openBeside("file")}
-            >
-              <LauncherIcon kind="file" size={12} /> Explorer
-            </button>
+            </div>
           </div>
-        </div>
-      {:else}
-        {#each tabState.tabs as tab (tab.id)}
-          <!-- Absolute so hidden siblings keep their box: a session laid out
+        {:else}
+          {#each tabState.tabs as tab (tab.id)}
+            <!-- Absolute so hidden siblings keep their box: a session laid out
                at zero height would have its xterm reflow to a 1-row grid and
                tell the shell about it. -->
-          {@const isVisiblePane = splitIds ? splitIds.includes(tab.id) : tab.id === tabState.activeId}
-          {@const isFocusedPane = tab.id === tabState.activeId}
-          {@const paneSlot = splitSlotByTabId[tab.id]}
-          {@const paneDisplay = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
-          {@const paneOscBadge = oscStatusBadge(effectiveAgentStatuses[tab.id])}
-          {@const paneSubdirRaw = tab.startDir ? relativeToRepo(tab.startDir, tab.checkout ?? repoPath ?? "") : null}
-          {@const paneSubdir = paneSubdirRaw && paneSubdirRaw !== "." ? paneSubdirRaw : null}
-          {@const paneCheckout = tab.checkout ? (tab.checkout.split(/[\\/]/).filter(Boolean).pop() ?? tab.checkout) : null}
-          {@const paneLocation = paneCheckout ?? paneSubdir}
-          {@const isRenamingThisPane = inlineRenameTabId === tab.id && inlineRenameSurface === "pane"}
-          <div
-            use:paneDropZone={tab.id}
-            class="terminal-pane absolute overflow-hidden flex flex-col {splitRoot && !zoomedPaneId ? (isFocusedPane ? 'ring-1 ring-inset ring-accent/65' : 'ring-1 ring-inset ring-border/35') : ''}"
-            style={paneBoxStyle(tab.id)}
-            data-pane-id={tab.id}
-            data-split-active={splitRoot && isFocusedPane ? "true" : "false"}
-            class:hidden={!isVisiblePane && !warming.has(tab.id)}
-            class:invisible={!isVisiblePane && warming.has(tab.id)}
-            inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
-            onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
-            ondragover={(event) => {
-              if (draggedTabId) {
-                if (draggedTabId === tab.id) return;
-                const hint = resolveTabDropZone(event, tab.id);
-                if (!hint) return;
-                if (hint.mode !== "swap" && !hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES) return;
-                event.preventDefault();
-                if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-                tabDropHint = hint;
-                return;
-              }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const isFileDrag = Boolean(
-                inApp || event.dataTransfer?.types.includes("application/x-waylode-filepath"),
-              );
-              if (!isFileDrag) return;
-              event.preventDefault();
-              if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
-              const el = event.currentTarget;
-              if (!(el instanceof HTMLElement)) return;
-              const allowEdges = Boolean(inApp?.filesOnly && canEdgeSplitDrop(inApp.paths, tab.id));
-              const region = classifyDropRegion(
-                { x: event.clientX, y: event.clientY },
-                el.getBoundingClientRect(),
-                allowEdges,
-              );
-              fileDropHint = region ? { paneId: tab.id, region } : null;
-            }}
-            ondragleave={(event) => {
-              if (event.currentTarget instanceof HTMLElement && event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                return;
-              }
-              if (tabDropHint?.paneId === tab.id) tabDropHint = null;
-              if (fileDropHint?.paneId === tab.id) fileDropHint = null;
-            }}
-            ondrop={(event) => {
-              if (draggedTabId) {
-                if (draggedTabId === tab.id) return;
-                const hint = resolveTabDropZone(event, tab.id);
-                if (!hint || (hint.mode !== "swap" && !hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES)) {
-                  draggedTabId = null;
-                  tabDropHint = null;
+            {@const isVisiblePane = splitIds ? splitIds.includes(tab.id) : tab.id === tabState.activeId}
+            {@const isFocusedPane = tab.id === tabState.activeId}
+            {@const paneSlot = splitSlotByTabId[tab.id]}
+            {@const paneDisplay = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
+            {@const paneOscBadge = oscStatusBadge(effectiveAgentStatuses[tab.id])}
+            {@const paneSubdirRaw = tab.startDir ? relativeToRepo(tab.startDir, tab.checkout ?? repoPath ?? "") : null}
+            {@const paneSubdir = paneSubdirRaw && paneSubdirRaw !== "." ? paneSubdirRaw : null}
+            {@const paneCheckout = tab.checkout
+              ? (tab.checkout.split(/[\\/]/).filter(Boolean).pop() ?? tab.checkout)
+              : null}
+            {@const paneLocation = paneCheckout ?? paneSubdir}
+            {@const isRenamingThisPane = inlineRenameTabId === tab.id && inlineRenameSurface === "pane"}
+            <div
+              use:paneDropZone={tab.id}
+              class="terminal-pane absolute overflow-hidden flex flex-col {splitRoot && !zoomedPaneId
+                ? isFocusedPane
+                  ? 'ring-1 ring-inset ring-accent/65'
+                  : 'ring-1 ring-inset ring-border/35'
+                : ''}"
+              style={paneBoxStyle(tab.id)}
+              data-pane-id={tab.id}
+              data-split-active={splitRoot && isFocusedPane ? "true" : "false"}
+              class:hidden={!isVisiblePane && !warming.has(tab.id)}
+              class:invisible={!isVisiblePane && warming.has(tab.id)}
+              inert={!isVisiblePane && warming.has(tab.id)}
+              onfocusin={() => {
+                if (activeId !== tab.id) selectTab(tab.id);
+              }}
+              onpointerdown={() => {
+                if (splitRoot && activeId !== tab.id) selectTab(tab.id);
+              }}
+              ondragover={(event) => {
+                if (draggedTabId) {
+                  if (draggedTabId === tab.id) return;
+                  const hint = resolveTabDropZone(event, tab.id);
+                  if (!hint) return;
+                  if (
+                    hint.mode !== "swap" &&
+                    !hasPane(splitRoot, draggedTabId) &&
+                    leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES
+                  )
+                    return;
+                  event.preventDefault();
+                  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+                  tabDropHint = hint;
                   return;
                 }
+                const inApp = terminalDropZones.currentInAppDrag();
+                const isFileDrag = Boolean(
+                  inApp || event.dataTransfer?.types.includes("application/x-waylode-filepath"),
+                );
+                if (!isFileDrag) return;
                 event.preventDefault();
-                const moving = draggedTabId;
-                draggedTabId = null;
-                tabDropHint = null;
-                tabStripDropHint = null;
-                zoomedPaneId = null;
-                if (hint.mode === "swap") {
-                  if (!splitRoot) {
-                    selectTab(moving);
-                  } else if (hasPane(splitRoot, moving) && hasPane(splitRoot, tab.id)) {
-                    const swapped = swapPanes(splitRoot, moving, tab.id);
-                    applyGroupsAndCoLocate(
-                      upsertSplitGroup(splitGroups, swapped, {
-                        groupId: activeGroup?.id,
-                        name: activeGroup?.name,
-                        activePaneId: moving,
-                      }),
-                      activateTab(tabState, moving),
-                    );
-                  } else if (hasPane(splitRoot, tab.id)) {
+                if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+                const el = event.currentTarget;
+                if (!(el instanceof HTMLElement)) return;
+                const allowEdges = Boolean(inApp?.filesOnly && canEdgeSplitDrop(inApp.paths, tab.id));
+                const region = classifyDropRegion(
+                  { x: event.clientX, y: event.clientY },
+                  el.getBoundingClientRect(),
+                  allowEdges,
+                );
+                fileDropHint = region ? { paneId: tab.id, region } : null;
+              }}
+              ondragleave={(event) => {
+                if (
+                  event.currentTarget instanceof HTMLElement &&
+                  event.currentTarget.contains(event.relatedTarget as Node | null)
+                ) {
+                  return;
+                }
+                if (tabDropHint?.paneId === tab.id) tabDropHint = null;
+                if (fileDropHint?.paneId === tab.id) fileDropHint = null;
+              }}
+              ondrop={(event) => {
+                if (draggedTabId) {
+                  if (draggedTabId === tab.id) return;
+                  const hint = resolveTabDropZone(event, tab.id);
+                  if (
+                    !hint ||
+                    (hint.mode !== "swap" &&
+                      !hasPane(splitRoot, draggedTabId) &&
+                      leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES)
+                  ) {
+                    draggedTabId = null;
+                    tabDropHint = null;
+                    return;
+                  }
+                  event.preventDefault();
+                  const moving = draggedTabId;
+                  draggedTabId = null;
+                  tabDropHint = null;
+                  tabStripDropHint = null;
+                  zoomedPaneId = null;
+                  if (hint.mode === "swap") {
+                    if (!splitRoot) {
+                      selectTab(moving);
+                    } else if (hasPane(splitRoot, moving) && hasPane(splitRoot, tab.id)) {
+                      const swapped = swapPanes(splitRoot, moving, tab.id);
+                      applyGroupsAndCoLocate(
+                        upsertSplitGroup(splitGroups, swapped, {
+                          groupId: activeGroup?.id,
+                          name: activeGroup?.name,
+                          activePaneId: moving,
+                        }),
+                        activateTab(tabState, moving),
+                      );
+                    } else if (hasPane(splitRoot, tab.id)) {
+                      const baseGroups = removePaneFromGroups(splitGroups, moving);
+                      const refreshedTarget = findGroupForPane(baseGroups, tab.id);
+                      const baseTree = refreshedTarget?.tree ?? splitRoot;
+                      let nextTree: SplitNode | null = baseTree;
+                      if (pinnedTabIds.has(tab.id)) {
+                        const choice = chooseSplitReplacementSlot(baseTree, tab.id, pinnedTabIds);
+                        if (choice?.mode === "replace") nextTree = replacePane(baseTree, choice.targetPaneId, moving);
+                        else if (choice?.mode === "split")
+                          nextTree = splitPane(baseTree, choice.anchorPaneId, moving, "row", "after", 0.5);
+                        else {
+                          sessionError =
+                            "That split pane is pinned and all 8 split slots are full — unpin or remove a pane first.";
+                          return;
+                        }
+                      } else {
+                        nextTree = replacePane(baseTree, tab.id, moving);
+                      }
+                      applyGroupsAndCoLocate(
+                        upsertSplitGroup(baseGroups, nextTree, {
+                          groupId: refreshedTarget?.id ?? activeGroup?.id,
+                          name: refreshedTarget?.name ?? activeGroup?.name,
+                          activePaneId: moving,
+                        }),
+                        activateTab(tabState, moving),
+                      );
+                    }
+                  } else {
                     const baseGroups = removePaneFromGroups(splitGroups, moving);
                     const refreshedTarget = findGroupForPane(baseGroups, tab.id);
-                    const baseTree = refreshedTarget?.tree ?? splitRoot;
-                    let nextTree: SplitNode | null = baseTree;
-                    if (pinnedTabIds.has(tab.id)) {
-                      const choice = chooseSplitReplacementSlot(baseTree, tab.id, pinnedTabIds);
-                      if (choice?.mode === "replace") nextTree = replacePane(baseTree, choice.targetPaneId, moving);
-                      else if (choice?.mode === "split") nextTree = splitPane(baseTree, choice.anchorPaneId, moving, "row", "after", 0.5);
-                      else {
-                        sessionError = "That split pane is pinned and all 8 split slots are full — unpin or remove a pane first.";
-                        return;
-                      }
-                    } else {
-                      nextTree = replacePane(baseTree, tab.id, moving);
-                    }
+                    const nextTree = movePaneToSplit(
+                      refreshedTarget?.tree ?? null,
+                      moving,
+                      tab.id,
+                      hint.direction,
+                      hint.position,
+                    );
                     applyGroupsAndCoLocate(
                       upsertSplitGroup(baseGroups, nextTree, {
-                        groupId: refreshedTarget?.id ?? activeGroup?.id,
-                        name: refreshedTarget?.name ?? activeGroup?.name,
+                        groupId: refreshedTarget?.id,
+                        name: refreshedTarget?.name,
                         activePaneId: moving,
                       }),
                       activateTab(tabState, moving),
                     );
                   }
-                } else {
-                  const baseGroups = removePaneFromGroups(splitGroups, moving);
-                  const refreshedTarget = findGroupForPane(baseGroups, tab.id);
-                  const nextTree = movePaneToSplit(
-                    refreshedTarget?.tree ?? null,
-                    moving,
-                    tab.id,
-                    hint.direction,
-                    hint.position,
-                  );
-                  applyGroupsAndCoLocate(
-                    upsertSplitGroup(baseGroups, nextTree, {
-                      groupId: refreshedTarget?.id,
-                      name: refreshedTarget?.name,
-                      activePaneId: moving,
-                    }),
-                    activateTab(tabState, moving),
-                  );
+                  return;
                 }
-                return;
-              }
-              const inApp = terminalDropZones.currentInAppDrag();
-              const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
-              const paths = inApp?.paths ?? (transferred ? [transferred] : []);
-              if (paths.length === 0) return;
-              event.preventDefault();
-              const el = event.currentTarget;
-              const filesOnly = inApp?.filesOnly ?? true;
-              const allowEdges = Boolean(filesOnly && canEdgeSplitDrop(paths, tab.id));
-              const region =
-                el instanceof HTMLElement
-                  ? classifyDropRegion(
-                      { x: event.clientX, y: event.clientY },
-                      el.getBoundingClientRect(),
-                      allowEdges,
-                    )
-                  : "center";
-              fileDropHint = null;
-              terminalDropZones.endInAppDrag();
-              handleFileDropOnPane(tab.id, paths, region ?? "center", filesOnly);
-            }}
-            role="tabpanel"
-            tabindex="-1"
-            id={`terminal-pane-${tab.id}`}
-            aria-labelledby={`terminal-tab-${tab.id}`}
-            aria-label={tabLabel(tab)}
-          >
-            {#if splitRoot}
-              <!-- Justified: a drag handle and context-menu surface for the pane. The
+                const inApp = terminalDropZones.currentInAppDrag();
+                const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
+                const paths = inApp?.paths ?? (transferred ? [transferred] : []);
+                if (paths.length === 0) return;
+                event.preventDefault();
+                const el = event.currentTarget;
+                const filesOnly = inApp?.filesOnly ?? true;
+                const allowEdges = Boolean(filesOnly && canEdgeSplitDrop(paths, tab.id));
+                const region =
+                  el instanceof HTMLElement
+                    ? classifyDropRegion({ x: event.clientX, y: event.clientY }, el.getBoundingClientRect(), allowEdges)
+                    : "center";
+                fileDropHint = null;
+                terminalDropZones.endInAppDrag();
+                handleFileDropOnPane(tab.id, paths, region ?? "center", filesOnly);
+              }}
+              role="tabpanel"
+              tabindex="-1"
+              id={`terminal-pane-${tab.id}`}
+              aria-labelledby={`terminal-tab-${tab.id}`}
+              aria-label={tabLabel(tab)}
+            >
+              {#if splitRoot}
+                <!-- Justified: a drag handle and context-menu surface for the pane. The
                    focusable controls (rename input, buttons) sit inside it, and dragstart
                    declines when the event comes from one of them. -->
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <div
-                class="h-7 shrink-0 px-2 flex items-center gap-1.5 min-w-0 select-none text-micro transition-colors {isRenamingThisPane ? '' : 'cursor-grab active:cursor-grabbing'} {isFocusedPane ? 'bg-accent/10 text-textPrimary' : 'bg-surface/80 text-textMuted'}"
-                data-testid="terminal-split-pane-header"
-                data-pane-focused={isFocusedPane ? "true" : "false"}
-                data-pane-pinned={tab.pinned ? "true" : "false"}
-                draggable={!isRenamingThisPane}
-                ondragstart={(event) => {
-                  if (event.target instanceof HTMLElement && event.target.closest("button, input")) {
-                    event.preventDefault();
-                    return;
-                  }
-                  draggedGroupId = null;
-                  draggedTabId = tab.id;
-                  event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
-                  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
-                }}
-                ondragend={() => {
-                  draggedTabId = null;
-                  draggedGroupId = null;
-                  tabDropHint = null;
-                }}
-                ondblclick={(event) => {
-                  if (event.target instanceof HTMLElement && event.target.closest("button, input, [data-testid='terminal-split-pane-title']")) {
-                    return;
-                  }
-                  zoomSplitPane(tab.id);
-                }}
-                oncontextmenu={(event) => {
-                  if (isRenamingThisPane) return;
-                  if (event.target instanceof HTMLElement && event.target.closest("input")) return;
-                  openTabContextMenu(tab.id, event, event.currentTarget as HTMLElement);
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  class="w-1.5 h-1.5 rounded-full shrink-0 {isFocusedPane ? 'bg-accent' : 'bg-border'}"
-                ></span>
-                {#if paneSlot}
-                  <span class="font-mono tabular-nums shrink-0 {isFocusedPane ? 'text-accent font-semibold' : 'text-textMuted'}">
-                    #{paneSlot}
-                  </span>
-                {/if}
-                <LauncherIcon kind={tab.launcher} size={11} class="shrink-0" />
-                {#if tab.parentSessionId}
-                  <span class="text-accent shrink-0" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>
-                {/if}
-                {#if isRenamingThisPane}
-                  <input
-                    bind:this={inlineRenameInput}
-                    bind:value={inlineRenameDraft}
-                    data-inline-rename
-                    data-testid="terminal-inline-rename-input"
-                    aria-label="Rename split pane"
-                    maxlength="64"
-                    class="gp-field h-5 px-1.5 py-0 min-w-16 w-36 text-micro"
-                    onpointerdown={(event) => event.stopPropagation()}
-                    onclick={(event) => event.stopPropagation()}
-                    onkeydown={(event) => {
-                      if (isImeComposition(event)) return;
-                      event.stopPropagation();
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        commitInlineRename(tab.id, true);
-                      } else if (event.key === "Escape") {
-                        event.preventDefault();
-                        cancelInlineRename(true);
-                      }
-                    }}
-                    onblur={() => commitInlineRename(tab.id)}
-                  />
-                {:else}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="h-7 shrink-0 px-2 flex items-center gap-1.5 min-w-0 select-none text-micro transition-colors {isRenamingThisPane
+                    ? ''
+                    : 'cursor-grab active:cursor-grabbing'} {isFocusedPane
+                    ? 'bg-accent/10 text-textPrimary'
+                    : 'bg-surface/80 text-textMuted'}"
+                  data-testid="terminal-split-pane-header"
+                  data-pane-focused={isFocusedPane ? "true" : "false"}
+                  data-pane-pinned={tab.pinned ? "true" : "false"}
+                  draggable={!isRenamingThisPane}
+                  ondragstart={(event) => {
+                    if (event.target instanceof HTMLElement && event.target.closest("button, input")) {
+                      event.preventDefault();
+                      return;
+                    }
+                    draggedGroupId = null;
+                    draggedTabId = tab.id;
+                    event.dataTransfer?.setData("application/x-waylode-terminal-tab", tab.id);
+                    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+                  }}
+                  ondragend={() => {
+                    draggedTabId = null;
+                    draggedGroupId = null;
+                    tabDropHint = null;
+                  }}
+                  ondblclick={(event) => {
+                    if (
+                      event.target instanceof HTMLElement &&
+                      event.target.closest("button, input, [data-testid='terminal-split-pane-title']")
+                    ) {
+                      return;
+                    }
+                    zoomSplitPane(tab.id);
+                  }}
+                  oncontextmenu={(event) => {
+                    if (isRenamingThisPane) return;
+                    if (event.target instanceof HTMLElement && event.target.closest("input")) return;
+                    openTabContextMenu(tab.id, event, event.currentTarget as HTMLElement);
+                  }}
+                >
                   <span
-                    data-testid="terminal-split-pane-title"
-                    class="split-pane-primary truncate min-w-8 {isFocusedPane ? 'font-semibold text-textPrimary' : 'font-medium text-textMuted'}"
-                    title={`${launcherLabel(tab.launcher)} — ${paneDisplay.fullTitle} (double-click to rename)`}
-                    ondblclick={(event) => {
-                      event.stopPropagation();
-                      startInlineRename(tab.id, "pane");
-                    }}
-                  >
-                    {paneDisplay.primary}
-                  </span>
-                {/if}
-                {#if paneDisplay.secondary}
-                  <span class="split-pane-secondary truncate max-w-36 text-textMuted">· {paneDisplay.secondary}</span>
-                {/if}
-                {#if paneLocation}
-                  <span
-                    class="split-pane-location px-1 rounded border border-border/65 bg-surface font-mono text-textMuted truncate max-w-28 shrink-0"
-                    title={tab.checkout ?? paneSubdir ?? undefined}
-                  >
-                    {paneLocation}
-                  </span>
-                {/if}
-                {#if tabStatuses[tab.id] === "exited"}
-                  <span class="text-textMuted shrink-0">· Ended</span>
-                {:else if tabStatuses[tab.id] === "error"}
-                  <span class="text-danger shrink-0">· Error</span>
-                {:else if paneOscBadge}
-                  <span class="shrink-0 {paneOscBadge.cls}" title={effectiveAgentStatuses[tab.id]?.detail ?? paneOscBadge.label}>
-                    · {paneOscBadge.label}
-                  </span>
-                {/if}
-                <span class="flex-1"></span>
-                {#if zoomedPaneId === tab.id && hiddenSplitSummary.badgeLabel}
+                    aria-hidden="true"
+                    class="w-1.5 h-1.5 rounded-full shrink-0 {isFocusedPane ? 'bg-accent' : 'bg-border'}"
+                  ></span>
+                  {#if paneSlot}
+                    <span
+                      class="font-mono tabular-nums shrink-0 {isFocusedPane
+                        ? 'text-accent font-semibold'
+                        : 'text-textMuted'}"
+                    >
+                      #{paneSlot}
+                    </span>
+                  {/if}
+                  <LauncherIcon kind={tab.launcher} size={11} class="shrink-0" />
+                  {#if tab.parentSessionId}
+                    <span
+                      class="text-accent shrink-0"
+                      title={parentTitleForTab(tab)
+                        ? `Child of ${parentTitleForTab(tab)}`
+                        : "Child session spawned by parent agent"}
+                    >
+                      ↳
+                    </span>
+                  {/if}
+                  {#if isRenamingThisPane}
+                    <input
+                      bind:this={inlineRenameInput}
+                      bind:value={inlineRenameDraft}
+                      data-inline-rename
+                      data-testid="terminal-inline-rename-input"
+                      aria-label="Rename split pane"
+                      maxlength="64"
+                      class="gp-field h-5 px-1.5 py-0 min-w-16 w-36 text-micro"
+                      onpointerdown={(event) => event.stopPropagation()}
+                      onclick={(event) => event.stopPropagation()}
+                      onkeydown={(event) => {
+                        if (isImeComposition(event)) return;
+                        event.stopPropagation();
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          commitInlineRename(tab.id, true);
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          cancelInlineRename(true);
+                        }
+                      }}
+                      onblur={() => commitInlineRename(tab.id)}
+                    />
+                  {:else}
+                    <span
+                      data-testid="terminal-split-pane-title"
+                      class="split-pane-primary truncate min-w-8 {isFocusedPane
+                        ? 'font-semibold text-textPrimary'
+                        : 'font-medium text-textMuted'}"
+                      title={`${launcherLabel(tab.launcher)} — ${paneDisplay.fullTitle} (double-click to rename)`}
+                      ondblclick={(event) => {
+                        event.stopPropagation();
+                        startInlineRename(tab.id, "pane");
+                      }}
+                    >
+                      {paneDisplay.primary}
+                    </span>
+                  {/if}
+                  {#if paneDisplay.secondary}
+                    <span class="split-pane-secondary truncate max-w-36 text-textMuted">· {paneDisplay.secondary}</span>
+                  {/if}
+                  {#if paneLocation}
+                    <span
+                      class="split-pane-location px-1 rounded border border-border/65 bg-surface font-mono text-textMuted truncate max-w-28 shrink-0"
+                      title={tab.checkout ?? paneSubdir ?? undefined}
+                    >
+                      {paneLocation}
+                    </span>
+                  {/if}
+                  {#if tabStatuses[tab.id] === "exited"}
+                    <span class="text-textMuted shrink-0">· Ended</span>
+                  {:else if tabStatuses[tab.id] === "error"}
+                    <span class="text-danger shrink-0">· Error</span>
+                  {:else if paneOscBadge}
+                    <span
+                      class="shrink-0 {paneOscBadge.cls}"
+                      title={effectiveAgentStatuses[tab.id]?.detail ?? paneOscBadge.label}
+                    >
+                      · {paneOscBadge.label}
+                    </span>
+                  {/if}
+                  <span class="flex-1"></span>
+                  {#if zoomedPaneId === tab.id && hiddenSplitSummary.badgeLabel}
+                    <button
+                      type="button"
+                      class="gp-chip shrink-0 cursor-pointer"
+                      data-tone={hiddenSplitSummary.tone ?? "accent"}
+                      data-testid="terminal-zoomed-hidden-alert"
+                      onpointerdown={(event) => event.stopPropagation()}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        revealHiddenSplitUrgent();
+                      }}
+                      title="Hidden split sibling activity — click to restore split panes and show"
+                    >
+                      {hiddenSplitSummary.badgeLabel}
+                    </button>
+                  {/if}
+                  {#if isFocusedPane}
+                    <span
+                      class="split-pane-active-marker gp-chip shrink-0"
+                      data-tone="accent"
+                      data-testid="terminal-split-active-badge"
+                    >
+                      Active
+                    </span>
+                  {/if}
                   <button
                     type="button"
-                    class="gp-chip shrink-0 cursor-pointer"
-                    data-tone={hiddenSplitSummary.tone ?? "accent"}
-                    data-testid="terminal-zoomed-hidden-alert"
+                    class="gp-icon-btn shrink-0 {tab.pinned ? 'text-accent bg-accent/15' : ''}"
+                    data-size="sm"
+                    data-testid="terminal-split-pin-btn"
+                    aria-pressed={Boolean(tab.pinned)}
                     onpointerdown={(event) => event.stopPropagation()}
                     onclick={(event) => {
                       event.stopPropagation();
-                      revealHiddenSplitUrgent();
+                      tabState = toggleTabPinned(tabState, tab.id);
                     }}
-                    title="Hidden split sibling activity — click to restore split panes and show"
+                    aria-label={tab.pinned ? `Unpin ${tabLabel(tab)} pane` : `Pin ${tabLabel(tab)} pane`}
+                    title={tab.pinned
+                      ? "Pinned in split — background tab selection will not evict this pane"
+                      : "Pin pane so selecting background tabs will not evict it"}
                   >
-                    {hiddenSplitSummary.badgeLabel}
+                    {#if tab.pinned}
+                      <PinOff size={11} />
+                    {:else}
+                      <Pin size={11} />
+                    {/if}
                   </button>
-                {/if}
-                {#if isFocusedPane}
-                  <span class="split-pane-active-marker gp-chip shrink-0" data-tone="accent" data-testid="terminal-split-active-badge">
-                    Active
-                  </span>
-                {/if}
-                <button
-                  type="button"
-                  class="gp-icon-btn shrink-0 {tab.pinned ? 'text-accent bg-accent/15' : ''}"
-                  data-size="sm"
-                  data-testid="terminal-split-pin-btn"
-                  aria-pressed={Boolean(tab.pinned)}
-                  onpointerdown={(event) => event.stopPropagation()}
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    tabState = toggleTabPinned(tabState, tab.id);
-                  }}
-                  aria-label={tab.pinned ? `Unpin ${tabLabel(tab)} pane` : `Pin ${tabLabel(tab)} pane`}
-                  title={tab.pinned ? "Pinned in split — background tab selection will not evict this pane" : "Pin pane so selecting background tabs will not evict it"}
-                >
-                  {#if tab.pinned}
-                    <PinOff size={11} />
-                  {:else}
-                    <Pin size={11} />
-                  {/if}
-                </button>
-                <button
-                  type="button"
-                  class="gp-icon-btn shrink-0"
-                  data-size="sm"
-                  onpointerdown={(event) => event.stopPropagation()}
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    zoomSplitPane(tab.id);
-                  }}
-                  aria-label={zoomedPaneId === tab.id ? `Restore ${tabLabel(tab)} split size` : `Zoom ${tabLabel(tab)} pane`}
-                  title={zoomedPaneId === tab.id ? "Restore split panes (or double-click header)" : "Zoom this pane (or double-click header)"}
-                >
-                  {#if zoomedPaneId === tab.id}
-                    <Minimize2 size={11} />
-                  {:else}
-                    <Maximize2 size={11} />
-                  {/if}
-                </button>
-                <button
-                  type="button"
-                  class="gp-icon-btn shrink-0"
-                  data-size="sm"
-                  onpointerdown={(event) => event.stopPropagation()}
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    removePaneFromSplit(tab.id);
-                  }}
-                  aria-label={`Remove ${tabLabel(tab)} from split`}
-                  title="Keep session running in background tab and remove from split view"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            {/if}
-            <div class="relative flex-1 min-h-0 min-w-0">
-            {#if tab.launcher === "browser"}
-            <BrowserSession
-              bind:this={browsers[tab.id]}
-              tabId={tab.id}
-              onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
-              onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
-              initialUrl={tab.url}
-              onUrl={(url) => (tabState = setTabUrl(tabState, tab.id, url))}
-              onPageState={(pageState) => {
-                const prev = tabBrowserStates[tab.id];
-                if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
-                tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
-              }}
-              onSendToAgent={sendReferenceToAgent}
-            />
-            {:else if tab.launcher === "file"}
-            <TerminalFilePane
-              bind:this={filePanes[tab.id]}
-              repoPath={tab.checkout ?? repoPath}
-              tabId={tab.id}
-              filePath={tab.filePath}
-              fallbackPath={tab.fallbackPath}
-              snippet={tab.snippet ?? null}
-              revealLine={tab.revealLine ?? null}
-              revealColumn={tab.revealColumn ?? null}
-              revealSeq={tab.revealSeq ?? 0}
-              folderMode={Boolean(tab.folderMode)}
-              defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}
-              onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
-              onSelectFile={(fp, line, col) => selectInFilePane(tab, fp, line ?? null, col ?? null)}
-              onKeepFile={(fp) => keepFileShown(fp, tab.checkout, tab.id)}
-              onResolvedPath={(fp) => (tabState = setTabFile(tabState, tab.id, fp, null, null, { preserveReveal: true, folderMode: tab.folderMode }))}
-              onOpenInCodeView={
-                tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
-                  ? (onOpenExternalInCodeView
-                      ? (fp, line) => void onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))
-                      : undefined)
-                  : onOpenInCodeView
-              }
-              onOpenExplorerPage={onOpenExplorerPage}
-              onDockToSidebar={outerTreeShows(tab.checkout) ? undefined : () => dockFileTabToSidebar(tab.id)}
-              onSendToAgent={sendReferenceToAgent}
-              agentRepoPath={repoPath}
-            />
-            {:else if !deferredTabs.has(tab.id)}
-            <TerminalSession
-              taskRunId={tab.taskRunId}
-              resume={tab.resume}
-              attachSessionId={tab.attachSessionId}
-              bind:this={sessions[tab.id]}
-              warming={warming.has(tab.id)}
-              repoPath={repoPath}
-              checkout={tab.checkout}
-              onAdmitted={() => admitTab(tab.id)}
-              onRefused={() => refuseTab(tab.id)}
-              tabId={tab.id}
-              launcher={tab.launcher}
-              initialPrompt={tab.initialPrompt}
-              initialCommand={tab.initialCommand}
-              initialAutoWake={tab.autoWake ?? false}
-              purpose={tab.purpose}
-              startDir={tab.startDir}
-              active={visible && tab.id === tabState.activeId && mode === "shell"}
-              onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
-              onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
-              onChord={handleChord}
-              onOpenFileSplit={(path, line, column, fallbackPath, extra) =>
-                Boolean(
-                  openFileSplitFor(path, line, column, {
-                    focus: false,
-                    anchorId: tab.id,
-                    checkout: extra?.checkout ?? tab.checkout,
-                    folderMode: extra?.folderMode ?? false,
-                    fallbackPath,
-                  }) === undefined,
-                )}
-              onRevealDirectory={(dirPath) => {
-                if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);
-                if (dirPath) requestTreeReveal(dirPath);
-              }}
-              onOpenSnippetSplit={(title, content) => openSnippetSplitFor(title, content) === undefined}
-              onSendToAgent={sendReferenceToAgent}
-              onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
-              onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
-              onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
-              revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
-              confirmCloseSelf={() => confirmClose(tab.id)}
-              title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
-              userNamed={Boolean(tab.userNamed)}
-              isActive={tab.id === tabState.activeId}
-              splitSlot={paneSlot ?? null}
-              initialPermissionMode={tab.permissionMode ?? null}
-              parentSessionId={tab.parentSessionId ?? null}
-              childAlias={tab.childAlias ?? null}
-              onGridChange={scheduleSplitGridReport}
-              attentionLabel={oscAttentionLabel(effectiveAgentStatuses[tab.id])}
-              onStatus={(status) => { tabStatuses = { ...tabStatuses, [tab.id]: status }; terminalLaunchRequests.update(tab.id, status); }}
-              onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}
-              onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}
-            />
-            {/if}
-            </div>
-            {#if tabDropHint?.paneId === tab.id}
-              {#if tabDropHint.mode === "swap"}
-                <div
-                  data-testid="terminal-tab-drop-swap"
-                  class="pointer-events-none absolute flex items-center justify-center bg-accent/15 border-2 border-dashed border-accent/65 rounded-lg transition-opacity"
-                  style:z-index={LAYERS.SCROLL_CUE}
-                  style="left:8px;top:8px;right:8px;bottom:8px;"
-                >
-                  <span class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm">
-                    {!splitRoot
-                      ? "Switch to tab"
-                      : draggedTabId && hasPane(splitRoot, draggedTabId)
-                        ? "Swap split panes"
-                        : "Place in split pane"}
-                  </span>
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    onpointerdown={(event) => event.stopPropagation()}
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      zoomSplitPane(tab.id);
+                    }}
+                    aria-label={zoomedPaneId === tab.id
+                      ? `Restore ${tabLabel(tab)} split size`
+                      : `Zoom ${tabLabel(tab)} pane`}
+                    title={zoomedPaneId === tab.id
+                      ? "Restore split panes (or double-click header)"
+                      : "Zoom this pane (or double-click header)"}
+                  >
+                    {#if zoomedPaneId === tab.id}
+                      <Minimize2 size={11} />
+                    {:else}
+                      <Maximize2 size={11} />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    onpointerdown={(event) => event.stopPropagation()}
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      removePaneFromSplit(tab.id);
+                    }}
+                    aria-label={`Remove ${tabLabel(tab)} from split`}
+                    title="Keep session running in background tab and remove from split view"
+                  >
+                    <X size={11} />
+                  </button>
                 </div>
-              {:else}
+              {/if}
+              <div class="relative flex-1 min-h-0 min-w-0">
+                {#if tab.launcher === "browser"}
+                  <BrowserSession
+                    bind:this={browsers[tab.id]}
+                    tabId={tab.id}
+                    onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
+                    onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
+                    initialUrl={tab.url}
+                    onUrl={(url) => (tabState = setTabUrl(tabState, tab.id, url))}
+                    onPageState={(pageState) => {
+                      const prev = tabBrowserStates[tab.id];
+                      if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
+                      tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
+                    }}
+                    onSendToAgent={sendReferenceToAgent}
+                  />
+                {:else if tab.launcher === "file"}
+                  <TerminalFilePane
+                    bind:this={filePanes[tab.id]}
+                    repoPath={tab.checkout ?? repoPath}
+                    tabId={tab.id}
+                    filePath={tab.filePath}
+                    fallbackPath={tab.fallbackPath}
+                    snippet={tab.snippet ?? null}
+                    revealLine={tab.revealLine ?? null}
+                    revealColumn={tab.revealColumn ?? null}
+                    revealSeq={tab.revealSeq ?? 0}
+                    folderMode={Boolean(tab.folderMode)}
+                    defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}
+                    onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
+                    onSelectFile={(fp, line, col) => selectInFilePane(tab, fp, line ?? null, col ?? null)}
+                    onKeepFile={(fp) => keepFileShown(fp, tab.checkout, tab.id)}
+                    onResolvedPath={(fp) =>
+                      (tabState = setTabFile(tabState, tab.id, fp, null, null, {
+                        preserveReveal: true,
+                        folderMode: tab.folderMode,
+                      }))}
+                    onOpenInCodeView={tab.folderMode ||
+                    (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
+                      ? onOpenExternalInCodeView
+                        ? (fp, line) =>
+                            void onOpenExternalInCodeView(
+                              tab.checkout ?? repoPath ?? "",
+                              fp,
+                              line,
+                              Boolean(tab.folderMode),
+                            )
+                        : undefined
+                      : onOpenInCodeView}
+                    {onOpenExplorerPage}
+                    onDockToSidebar={outerTreeShows(tab.checkout) ? undefined : () => dockFileTabToSidebar(tab.id)}
+                    onSendToAgent={sendReferenceToAgent}
+                    agentRepoPath={repoPath}
+                  />
+                {:else if !deferredTabs.has(tab.id)}
+                  <TerminalSession
+                    taskRunId={tab.taskRunId}
+                    resume={tab.resume}
+                    attachSessionId={tab.attachSessionId}
+                    bind:this={sessions[tab.id]}
+                    warming={warming.has(tab.id)}
+                    {repoPath}
+                    checkout={tab.checkout}
+                    onAdmitted={() => admitTab(tab.id)}
+                    onRefused={() => refuseTab(tab.id)}
+                    tabId={tab.id}
+                    launcher={tab.launcher}
+                    initialPrompt={tab.initialPrompt}
+                    initialCommand={tab.initialCommand}
+                    initialAutoWake={tab.autoWake ?? false}
+                    purpose={tab.purpose}
+                    startDir={tab.startDir}
+                    active={visible && tab.id === tabState.activeId && mode === "shell"}
+                    onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
+                    onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
+                    onChord={handleChord}
+                    onOpenFileSplit={(path, line, column, fallbackPath, extra) =>
+                      Boolean(
+                        openFileSplitFor(path, line, column, {
+                          focus: false,
+                          anchorId: tab.id,
+                          checkout: extra?.checkout ?? tab.checkout,
+                          folderMode: extra?.folderMode ?? false,
+                          fallbackPath,
+                        }) === undefined,
+                      )}
+                    onRevealDirectory={(dirPath) => {
+                      if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);
+                      if (dirPath) requestTreeReveal(dirPath);
+                    }}
+                    onOpenSnippetSplit={(title, content) => openSnippetSplitFor(title, content) === undefined}
+                    onSendToAgent={sendReferenceToAgent}
+                    onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
+                    onAgentStatus={(st) => {
+                      tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st };
+                    }}
+                    onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+                    revealSelf={() => {
+                      showShell();
+                      selectTab(tab.id);
+                      void tick().then(() => revealTab(tab.id));
+                    }}
+                    confirmCloseSelf={() => confirmClose(tab.id)}
+                    title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
+                    userNamed={Boolean(tab.userNamed)}
+                    isActive={tab.id === tabState.activeId}
+                    splitSlot={paneSlot ?? null}
+                    initialPermissionMode={tab.permissionMode ?? null}
+                    parentSessionId={tab.parentSessionId ?? null}
+                    childAlias={tab.childAlias ?? null}
+                    onGridChange={scheduleSplitGridReport}
+                    attentionLabel={oscAttentionLabel(effectiveAgentStatuses[tab.id])}
+                    onStatus={(status) => {
+                      tabStatuses = { ...tabStatuses, [tab.id]: status };
+                      terminalLaunchRequests.update(tab.id, status);
+                    }}
+                    onIsolation={(isolation) => {
+                      tabIsolation = { ...tabIsolation, [tab.id]: isolation };
+                    }}
+                    onActivity={() => {
+                      if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return;
+                      if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]);
+                    }}
+                  />
+                {/if}
+              </div>
+              {#if tabDropHint?.paneId === tab.id}
+                {#if tabDropHint.mode === "swap"}
+                  <div
+                    data-testid="terminal-tab-drop-swap"
+                    class="pointer-events-none absolute flex items-center justify-center bg-accent/15 border-2 border-dashed border-accent/65 rounded-lg transition-opacity"
+                    style:z-index={LAYERS.SCROLL_CUE}
+                    style="left:8px;top:8px;right:8px;bottom:8px;"
+                  >
+                    <span
+                      class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm"
+                    >
+                      {!splitRoot
+                        ? "Switch to tab"
+                        : draggedTabId && hasPane(splitRoot, draggedTabId)
+                          ? "Swap split panes"
+                          : "Place in split pane"}
+                    </span>
+                  </div>
+                {:else}
+                  <div
+                    data-testid="terminal-tab-drop-split"
+                    class="pointer-events-none absolute flex items-center justify-center bg-accent/20 border-2 border-accent/65 transition-opacity"
+                    style:z-index={LAYERS.SCROLL_CUE}
+                    style={tabDropHint.direction === "row"
+                      ? tabDropHint.position === "before"
+                        ? "left:0;top:0;width:50%;height:100%;"
+                        : "left:50%;top:0;width:50%;height:100%;"
+                      : tabDropHint.position === "before"
+                        ? "left:0;top:0;width:100%;height:50%;"
+                        : "left:0;top:50%;width:100%;height:50%;"}
+                  >
+                    <span
+                      class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm"
+                    >
+                      {tabDropHint.direction === "row"
+                        ? tabDropHint.position === "before"
+                          ? "Split left"
+                          : "Split right"
+                        : tabDropHint.position === "before"
+                          ? "Split top"
+                          : "Split bottom"}
+                    </span>
+                  </div>
+                {/if}
+              {/if}
+              {#if fileDropHint?.paneId === tab.id}
                 <div
-                  data-testid="terminal-tab-drop-split"
-                  class="pointer-events-none absolute flex items-center justify-center bg-accent/20 border-2 border-accent/65 transition-opacity"
+                  data-testid={`terminal-file-drop-${fileDropHint.region}`}
+                  class="pointer-events-none absolute flex items-center justify-center bg-accent/15 border-2 border-dashed border-accent/65 transition-opacity"
                   style:z-index={LAYERS.SCROLL_CUE}
-                  style={tabDropHint.direction === "row"
-                    ? (tabDropHint.position === "before" ? "left:0;top:0;width:50%;height:100%;" : "left:50%;top:0;width:50%;height:100%;")
-                    : (tabDropHint.position === "before" ? "left:0;top:0;width:100%;height:50%;" : "left:0;top:50%;width:100%;height:50%;")}
+                  style={fileDropHint.region === "center"
+                    ? "left:6px;top:6px;right:6px;bottom:6px;border-radius:8px;"
+                    : fileDropHint.region === "left"
+                      ? "left:0;top:0;width:50%;height:100%;"
+                      : fileDropHint.region === "right"
+                        ? "left:50%;top:0;width:50%;height:100%;"
+                        : fileDropHint.region === "top"
+                          ? "left:0;top:0;width:100%;height:50%;"
+                          : "left:0;top:50%;width:100%;height:50%;"}
                 >
-                  <span class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm">
-                    {tabDropHint.direction === "row"
-                      ? (tabDropHint.position === "before" ? "Split left" : "Split right")
-                      : (tabDropHint.position === "before" ? "Split top" : "Split bottom")}
+                  <span
+                    class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm"
+                  >
+                    {fileDropHint.region !== "center"
+                      ? "Split & open file"
+                      : isPromptLauncher(tab.launcher)
+                        ? `Attach @path to ${launcherLabel(tab.launcher)}`
+                        : tab.launcher === "file" && (terminalDropZones.currentInAppDrag()?.filesOnly ?? true)
+                          ? "Open file in pane"
+                          : "Insert path into shell"}
                   </span>
                 </div>
               {/if}
-            {/if}
-            {#if fileDropHint?.paneId === tab.id}
-              <div
-                data-testid={`terminal-file-drop-${fileDropHint.region}`}
-                class="pointer-events-none absolute flex items-center justify-center bg-accent/15 border-2 border-dashed border-accent/65 transition-opacity"
-                style:z-index={LAYERS.SCROLL_CUE}
-                style={fileDropHint.region === "center"
-                  ? "left:6px;top:6px;right:6px;bottom:6px;border-radius:8px;"
-                  : fileDropHint.region === "left"
-                    ? "left:0;top:0;width:50%;height:100%;"
-                    : fileDropHint.region === "right"
-                       ? "left:50%;top:0;width:50%;height:100%;"
-                       : fileDropHint.region === "top"
-                         ? "left:0;top:0;width:100%;height:50%;"
-                         : "left:0;top:50%;width:100%;height:50%;"}
-              >
-                <span class="px-2.5 py-1 rounded-md bg-surface/95 border border-accent/65 text-meta font-medium text-textPrimary shadow-sm">
-                  {fileDropHint.region !== "center"
-                    ? "Split & open file"
-                    : isPromptLauncher(tab.launcher)
-                      ? `Attach @path to ${launcherLabel(tab.launcher)}`
-                      : tab.launcher === "file" && (terminalDropZones.currentInAppDrag()?.filesOnly ?? true)
-                        ? "Open file in pane"
-                        : "Insert path into shell"}
-                </span>
-              </div>
-            {/if}
-          </div>
-        {/each}
-        {#each splitLayout.sashes as sash (sash.branchId)}
-          <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
-          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            role="separator"
-            tabindex="0"
-            aria-orientation={sash.direction === "row" ? "vertical" : "horizontal"}
-            aria-label={sash.direction === "row" ? "Resize split columns (double-click to equalize)" : "Resize split rows (double-click to equalize)"}
-            aria-valuenow={Math.round(sash.ratio * 100)}
-            aria-valuemin={15}
-            aria-valuemax={85}
-            data-split-sash={sash.branchId}
-            class="terminal-split-sash absolute flex items-center justify-center select-none group {sash.direction === 'row' ? '-ml-[3px] w-1.5 cursor-col-resize' : '-mt-[3px] h-1.5 cursor-row-resize'}"
-            style:z-index={LAYERS.STICKY}
-            style={sash.direction === "row"
-              ? `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; height: ${(sash.box.height * 100).toFixed(4)}%;`
-              : `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; width: ${(sash.box.width * 100).toFixed(4)}%;`}
-            onpointerdown={(event) => startSashDrag(event, sash)}
-            ondblclick={() => { if (splitRoot) setActiveSplitTree(equalizeSplits(splitRoot, sash.branchId)); }}
-            onkeydown={(event) => handleSashKeydown(event, sash)}
-          >
-            <span
-              class="pointer-events-none transition-colors bg-border group-hover:bg-accent/70 group-focus-visible:bg-accent {sash.direction === 'row' ? 'w-px h-full group-hover:w-0.5' : 'h-px w-full group-hover:h-0.5'}"
-            ></span>
-          </div>
-        {/each}
-      {/if}
-      </div>
-    </div>
-    </div>
-
-    {#if recipesMenuOpen && mode === "shell"}
-      <div
-        use:portal={"body"}
-        use:popover={recipesDismissal} out:popoverExit
-        data-terminal-recipes-menu
-        data-testid="terminal-recipes-menu"
-        class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-pop p-2 text-meta text-textPrimary space-y-2"
-        style="z-index: {LAYERS.MENU}"
-        role="dialog"
-        aria-label="Split-pane recipes"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <span class="gp-label">Split-pane recipes</span>
-          {#if splitRoot}
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="terminal-recipe-save-btn"
-              onclick={() => void saveActiveSplitRecipe()}
+            </div>
+          {/each}
+          {#each splitLayout.sashes as sash (sash.branchId)}
+            <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
+            <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div
+              role="separator"
+              tabindex="0"
+              aria-orientation={sash.direction === "row" ? "vertical" : "horizontal"}
+              aria-label={sash.direction === "row"
+                ? "Resize split columns (double-click to equalize)"
+                : "Resize split rows (double-click to equalize)"}
+              aria-valuenow={Math.round(sash.ratio * 100)}
+              aria-valuemin={15}
+              aria-valuemax={85}
+              data-split-sash={sash.branchId}
+              class="terminal-split-sash absolute flex items-center justify-center select-none group {sash.direction ===
+              'row'
+                ? '-ml-[3px] w-1.5 cursor-col-resize'
+                : '-mt-[3px] h-1.5 cursor-row-resize'}"
+              style:z-index={LAYERS.STICKY}
+              style={sash.direction === "row"
+                ? `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; height: ${(sash.box.height * 100).toFixed(4)}%;`
+                : `left: ${(sash.box.left * 100).toFixed(4)}%; top: ${(sash.box.top * 100).toFixed(4)}%; width: ${(sash.box.width * 100).toFixed(4)}%;`}
+              onpointerdown={(event) => startSashDrag(event, sash)}
+              ondblclick={() => {
+                if (splitRoot) setActiveSplitTree(equalizeSplits(splitRoot, sash.branchId));
+              }}
+              onkeydown={(event) => handleSashKeydown(event, sash)}
             >
-              <BookmarkPlus size={11} />
-              <span>Save current</span>
-            </button>
-          {/if}
-        </div>
-        {#if splitRoot}
-          <input
-            type="text"
-            class="gp-field w-full text-xs"
-            placeholder="Recipe name (optional)…"
-            bind:value={recipeNameDraft}
-            data-testid="terminal-recipe-name-input"
-          />
+              <span
+                class="pointer-events-none transition-colors bg-border group-hover:bg-accent/70 group-focus-visible:bg-accent {sash.direction ===
+                'row'
+                  ? 'w-px h-full group-hover:w-0.5'
+                  : 'h-px w-full group-hover:h-0.5'}"
+              ></span>
+            </div>
+          {/each}
         {/if}
-        <div class="max-h-48 overflow-y-auto space-y-1">
-          {#if $splitRecipesStore.length === 0}
-            <p class="text-micro text-textMuted px-1 py-1.5">
-              No saved split recipes yet. Open a split layout and save it for 1-click replay.
-            </p>
-          {:else}
-            {#each $splitRecipesStore as recipe (recipe.id)}
-              <div class="flex items-center gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
-                <button
-                  type="button"
-                  class="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
-                  data-testid="terminal-recipe-replay-{recipe.id}"
-                  onclick={() => replaySplitRecipe(recipe)}
-                >
-                  <span class="truncate font-medium text-textPrimary">{recipe.name}</span>
-                  <span class="text-micro font-mono text-textMuted shrink-0">{recipe.panes.length} panes</span>
-                </button>
-                <button
-                  type="button"
-                  class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-                  data-size="sm"
-                  aria-label="Delete recipe {recipe.name}"
-                  onclick={() => splitRecipesStore.remove(recipe.id)}
-                >
-                  <Trash2 size={11} />
-                </button>
-              </div>
-            {/each}
-          {/if}
-        </div>
       </div>
-    {/if}
+    </div>
+  </div>
+
+  {#if recipesMenuOpen && mode === "shell"}
+    <div
+      use:portal={"body"}
+      use:popover={recipesDismissal}
+      out:popoverExit
+      data-terminal-recipes-menu
+      data-testid="terminal-recipes-menu"
+      class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-pop p-2 text-meta text-textPrimary space-y-2"
+      style="z-index: {LAYERS.MENU}"
+      role="dialog"
+      aria-label="Split-pane recipes"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="gp-label">Split-pane recipes</span>
+        {#if splitRoot}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="terminal-recipe-save-btn"
+            onclick={() => void saveActiveSplitRecipe()}
+          >
+            <BookmarkPlus size={11} />
+            <span>Save current</span>
+          </button>
+        {/if}
+      </div>
+      {#if splitRoot}
+        <input
+          type="text"
+          class="gp-field w-full text-xs"
+          placeholder="Recipe name (optional)…"
+          bind:value={recipeNameDraft}
+          data-testid="terminal-recipe-name-input"
+        />
+      {/if}
+      <div class="max-h-48 overflow-y-auto space-y-1">
+        {#if $splitRecipesStore.length === 0}
+          <p class="text-micro text-textMuted px-1 py-1.5">
+            No saved split recipes yet. Open a split layout and save it for 1-click replay.
+          </p>
+        {:else}
+          {#each $splitRecipesStore as recipe (recipe.id)}
+            <div class="flex items-center gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
+              <button
+                type="button"
+                class="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
+                data-testid="terminal-recipe-replay-{recipe.id}"
+                onclick={() => replaySplitRecipe(recipe)}
+              >
+                <span class="truncate font-medium text-textPrimary">{recipe.name}</span>
+                <span class="text-micro font-mono text-textMuted shrink-0">{recipe.panes.length} panes</span>
+              </button>
+              <button
+                type="button"
+                class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                data-size="sm"
+                aria-label="Delete recipe {recipe.name}"
+                onclick={() => splitRecipesStore.remove(recipe.id)}
+              >
+                <Trash2 size={11} />
+              </button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+  {/if}
 
   {#if section === "agents"}
     <div class="flex-1 min-h-0 min-w-0 overflow-hidden" data-testid="dock-agents-lens">
@@ -8455,23 +8980,39 @@
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}
-        onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
+        onToggleFollow={() => {
+          if (followAgent) stopFollowing();
+          else startFollowing();
+        }}
       />
     </div>
   {/if}
 
   {#if section === "console"}
-  <div class="px-3 py-1 min-h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted" data-testid="console-caption"><Shield size={11} class="shrink-0" /><span class="min-w-0">One command per run · output capped · git commands policy-checked by Manvi · not a terminal</span></div>
-  <!-- Where a reader first meets the Console (no runs yet), say what it is
+    <div
+      class="px-3 py-1 min-h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted"
+      data-testid="console-caption"
+    >
+      <Shield size={11} class="shrink-0" /><span class="min-w-0">
+        One command per run · output capped · git commands policy-checked by Manvi · not a terminal
+      </span>
+    </div>
+    <!-- Where a reader first meets the Console (no runs yet), say what it is
        not: the lens over DockConsoleSection's empty state. -->
-  {#if executions.length === 0}
-    <p class="px-3 pb-1 shrink-0 text-xs text-textMuted" data-testid="console-vs-shell">
-      Console is not a terminal: nothing interactive runs here and each run keeps its verdict.
-      For an interactive session — a REPL, a pager, an agent — use
-      <button type="button" class="text-accent hover:underline focus-visible:underline" data-testid="console-open-shell" onclick={() => setSection("shell")}>Shell</button>,
-      which runs outside the gate.
-    </p>
-  {/if}
+    {#if executions.length === 0}
+      <p class="px-3 pb-1 shrink-0 text-xs text-textMuted" data-testid="console-vs-shell">
+        Console is not a terminal: nothing interactive runs here and each run keeps its verdict. For an interactive
+        session — a REPL, a pager, an agent — use
+        <button
+          type="button"
+          class="text-accent hover:underline focus-visible:underline"
+          data-testid="console-open-shell"
+          onclick={() => setSection("shell")}
+        >
+          Shell
+        </button>, which runs outside the gate.
+      </p>
+    {/if}
     <DockConsoleSection
       {repoPath}
       visible={visible && section === "console"}
@@ -8502,13 +9043,21 @@
      takes a row; shortcuts, sessions, find, and tab options do the same.
      The session-type picker is the exception: a compact `gp-menu` overlay
      (with the float blur) so opening it cannot shove the PTY down. */
-  .terminal-popover { flex-shrink: 0; max-height: 40%; overflow: auto; }
+  .terminal-popover {
+    flex-shrink: 0;
+    max-height: 40%;
+    overflow: auto;
+  }
   /* A long session list scrolls inside the dock. 18rem is the hard cap so an
      expanded dock cannot grow the list over the window. */
-  .terminal-session-list { max-height: min(18rem, 40%); }
+  .terminal-session-list {
+    max-height: min(18rem, 40%);
+  }
   /* Repository, then the checkout path, then the actions. The path fills the
      space a tooltip used to float over. */
-  .session-group-head { grid-column: 1 / -1; }
+  .session-group-head {
+    grid-column: 1 / -1;
+  }
   .session-row {
     display: grid;
     grid-template-columns: minmax(8rem, 16rem) minmax(6rem, 1fr) auto;
@@ -8516,7 +9065,9 @@
     align-items: center;
     padding: 0.125rem 0;
   }
-  .session-path { min-width: 0; }
+  .session-path {
+    min-width: 0;
+  }
   .terminal-strip-row {
     container-type: inline-size;
     container-name: terminal-strip;
@@ -8525,8 +9076,12 @@
     overscroll-behavior-x: contain;
     scrollbar-width: thin;
   }
-  .terminal-tab-label { max-width: 14rem; }
-  [data-crowded="true"] .terminal-tab-label { max-width: 7rem; }
+  .terminal-tab-label {
+    max-width: 14rem;
+  }
+  [data-crowded="true"] .terminal-tab-label {
+    max-width: 7rem;
+  }
   @container terminal-strip (max-width: 520px) {
     /* Broadcast keeps its icon and title; its word returns while it is on. */
     .terminal-launcher-label,
@@ -8549,7 +9104,9 @@
        do the same. The Follow toggle is the Agents section's Follow edits.
        Both split buttons stay: a narrow dock stacks panes with Split down,
        and still splits right on purpose. */
-    .terminal-tab-label { max-width: 7rem; }
+    .terminal-tab-label {
+      max-width: 7rem;
+    }
     .terminal-tab-open-split,
     .terminal-follow-agent:not([aria-pressed="true"]) {
       display: none;
@@ -8560,8 +9117,14 @@
       display: none;
     }
   }
-  .terminal-panes { container-type: inline-size; overflow: auto; }
-  .terminal-pane { container-type: inline-size; container-name: split-pane; }
+  .terminal-panes {
+    container-type: inline-size;
+    overflow: auto;
+  }
+  .terminal-pane {
+    container-type: inline-size;
+    container-name: split-pane;
+  }
   @container split-pane (max-width: 380px) {
     .split-pane-location,
     .split-pane-active-marker {

@@ -3,7 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 const answer = (value: unknown) => invoke.mockResolvedValue(JSON.stringify(value));
-const sent = () => invoke.mock.calls.filter(([, args]) => args !== undefined).map(([, args]) => JSON.parse((args as { input: string }).input));
+const sent = () =>
+  invoke.mock.calls
+    .filter(([, args]) => args !== undefined)
+    .map(([, args]) => JSON.parse((args as { input: string }).input));
 
 import type { TaskCard } from "./client";
 import { taskDraft } from "./client";
@@ -20,8 +23,14 @@ import {
 
 beforeEach(() => invoke.mockReset());
 
-const entry = (parent: string | null, total: number, done: number): CardLineage => ({ parent_item_id: parent, children: { total, done } });
-const wire = (parent: string | null, total: number, done: number) => ({ parent_item_id: parent, children: { total, done } });
+const entry = (parent: string | null, total: number, done: number): CardLineage => ({
+  parent_item_id: parent,
+  children: { total, done },
+});
+const wire = (parent: string | null, total: number, done: number) => ({
+  parent_item_id: parent,
+  children: { total, done },
+});
 
 describe("getLineage", () => {
   it("reads every card in one request, deduplicated", async () => {
@@ -30,7 +39,10 @@ describe("getLineage", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke.mock.calls[0][1]).toMatchObject({ method: "items.lineage" });
     expect(sent()).toEqual([{ ids: ["a", "b", "c"] }]);
-    expect([...out]).toEqual([["a", entry(null, 3, 1)], ["b", entry("a", 0, 0)]]);
+    expect([...out]).toEqual([
+      ["a", entry(null, 3, 1)],
+      ["b", entry("a", 0, 0)],
+    ]);
     expect(out.has("c")).toBe(false);
   });
 
@@ -41,7 +53,10 @@ describe("getLineage", () => {
 
   it("fails loudly when the read fails, rather than answering no subtasks", async () => {
     invoke.mockRejectedValueOnce({ code: "store_error", message: "store unavailable" });
-    const outcome = await getLineage(["a"]).then(() => "resolved", (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`);
+    const outcome = await getLineage(["a"]).then(
+      () => "resolved",
+      (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+    );
     expect(outcome).toContain("rejected");
     expect(outcome).toContain("store unavailable");
   });
@@ -105,9 +120,24 @@ describe("getBoardLineage", () => {
 
 describe("what a card shows", () => {
   const card = (over: Partial<TaskCard> = {}): TaskCard => ({
-    id: "a", revision: 1, updated_at: 1, title: "A", kind: "", status: "ready", priority: 0, severity: null, owner: null,
-    due_at: null, labels: [], repository_ids: ["r"], primary_repository_id: "r", home_workspace_id: null, position: 0,
-    archived: false, completed_at: null, ...over,
+    id: "a",
+    revision: 1,
+    updated_at: 1,
+    title: "A",
+    kind: "",
+    status: "ready",
+    priority: 0,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["r"],
+    primary_repository_id: "r",
+    home_workspace_id: null,
+    position: 0,
+    archived: false,
+    completed_at: null,
+    ...over,
   });
 
   it("fills the lineage of a card the read named and leaves any other card unknown", () => {
@@ -126,17 +156,47 @@ describe("what a card shows", () => {
   });
 
   it("compares reads by what they say about every card", () => {
-    const shown = new Map([["a", entry(null, 2, 1)], ["b", entry("a", 0, 0)]]);
-    expect(sameLineage(shown, new Map([["b", entry("a", 0, 0)], ["a", entry(null, 2, 1)]]))).toBe(true);
-    expect(sameLineage(shown, new Map([["a", entry(null, 2, 2)], ["b", entry("a", 0, 0)]]))).toBe(false);
-    expect(sameLineage(shown, new Map([["a", entry(null, 2, 1)], ["b", entry(null, 0, 0)]]))).toBe(false);
+    const shown = new Map([
+      ["a", entry(null, 2, 1)],
+      ["b", entry("a", 0, 0)],
+    ]);
+    expect(
+      sameLineage(
+        shown,
+        new Map([
+          ["b", entry("a", 0, 0)],
+          ["a", entry(null, 2, 1)],
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      sameLineage(
+        shown,
+        new Map([
+          ["a", entry(null, 2, 2)],
+          ["b", entry("a", 0, 0)],
+        ]),
+      ),
+    ).toBe(false);
+    expect(
+      sameLineage(
+        shown,
+        new Map([
+          ["a", entry(null, 2, 1)],
+          ["b", entry(null, 0, 0)],
+        ]),
+      ),
+    ).toBe(false);
     expect(sameLineage(shown, new Map([["a", entry(null, 2, 1)]]))).toBe(false);
   });
 
   it("is never sent back with a task write", () => {
     const full = {
       ...card({ parent_item_id: "p", children: { total: 1, done: 0 } }),
-      description: "", acceptance_criteria: [], checklist: [], links: [],
+      description: "",
+      acceptance_criteria: [],
+      checklist: [],
+      links: [],
     };
     const draft = taskDraft(full) as unknown as Record<string, unknown>;
     expect("parent_item_id" in draft).toBe(false);

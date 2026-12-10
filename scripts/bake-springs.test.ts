@@ -159,7 +159,9 @@ describe("baked curves", () => {
       const reference = integrate(baked.damping, baked.stiffness, seconds);
       for (let i = 0; i < 200; i += 1) {
         const progress = i / 199;
-        expect(Math.abs(evaluatePolyline(stops, progress) - reference(progress * seconds))).toBeLessThanOrEqual(MAX_ERROR);
+        expect(Math.abs(evaluatePolyline(stops, progress) - reference(progress * seconds))).toBeLessThanOrEqual(
+          MAX_ERROR,
+        );
       }
     });
 

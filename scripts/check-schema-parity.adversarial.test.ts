@@ -12,7 +12,8 @@ import { findSibling } from "./vendor-crates.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 /** The DevCouncil checkout the parity script itself would read. */
-const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
+const DEVCOUNCIL =
+  process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
 const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
 
@@ -38,7 +39,9 @@ describe("rustConstant, extraction constant lookalikes", () => {
   });
 
   it("treats a cfg-gated pair with different values as unreadable, not as the first one", () => {
-    expect(rustConstant(`#[cfg(a)]\npub const ${C}: &str = "4";\n#[cfg(not(a))]\npub const ${C}: &str = "5";`, C)).toBeNull();
+    expect(
+      rustConstant(`#[cfg(a)]\npub const ${C}: &str = "4";\n#[cfg(not(a))]\npub const ${C}: &str = "5";`, C),
+    ).toBeNull();
   });
 
   it("is loud, not wrong, for pub(crate)", () => {
@@ -79,13 +82,17 @@ describe("rustConstant against the real trees", () => {
 
 describe("judge and summarize", () => {
   it("a reader that lists extract but reports none is never a match", () => {
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27 } }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27 } }).verdict).toBe(
+      "unverifiable",
+    );
     expect(judge(owner, { reader: "r", keys: ["extract"], schemas: {} }).verdict).toBe("unverifiable");
   });
 
   it("absent still wins, and a known mismatch outranks an unreported key", () => {
     expect(judge(owner, { reader: "r", keys: ["store", "extract"], absent: "not on PATH" }).verdict).toBe("absent");
-    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27, extract: 87 } }).verdict).toBe("stale");
+    expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 27, extract: 87 } }).verdict).toBe(
+      "stale",
+    );
     expect(judge(owner, { reader: "r", keys: ["store", "extract"], schemas: { store: 26 } }).verdict).toBe("stale");
   });
 
@@ -98,7 +105,9 @@ describe("judge and summarize", () => {
   // ("NaN, DevCouncil writes 94") instead of unverifiable. Every shipped
   // reader validates upstream, so this is unreachable today.
   it("a NaN reading is unverifiable, not stale", () => {
-    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: { extract: Number.NaN } }).verdict).toBe("unverifiable");
+    expect(judge(owner, { reader: "r", keys: ["extract"], schemas: { extract: Number.NaN } }).verdict).toBe(
+      "unverifiable",
+    );
   });
 });
 
@@ -117,12 +126,18 @@ describe("schemasAt on a commit that predates the constant", () => {
 
 describe("devmap (PATH) extract reading", () => {
   it("a devmap whose --version omits extract is unverifiable, never a match", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: null, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(
+      owner,
+      devmapReading({ available: true, expected: 27, extract: null, lease: null, versionLine: "x", source: "doctor" }),
+    );
     expect(row.verdict).toBe("unverifiable");
   });
 
   it("a devmap that prints extract 87 is stale", () => {
-    const row = judge(owner, devmapReading({ available: true, expected: 27, extract: 87, lease: null, versionLine: "x", source: "doctor" }));
+    const row = judge(
+      owner,
+      devmapReading({ available: true, expected: 27, extract: 87, lease: null, versionLine: "x", source: "doctor" }),
+    );
     expect(row.verdict).toBe("stale");
   });
 });
@@ -139,10 +154,13 @@ describe.skipIf(process.platform === "win32")("readCliSchema with a misbehaving 
     const dir = await mkdtemp(path.join(tmpdir(), "adv-devmap-"));
     dirs.push(dir);
     const bin = path.join(dir, "devmap");
-    await writeFile(bin, `#!/bin/sh
+    await writeFile(
+      bin,
+      `#!/bin/sh
 if [ "$1" = "doctor" ]; then echo '{"expected_schema_version":27,"code_graph_schema_version":2,"version":"0.2.4"}'; exit 0; fi
 if [ "$1" = "--version" ]; then ${versionBody}; fi
-`);
+`,
+    );
     await chmod(bin, 0o755);
     process.env.PATH = `${dir}:${realPath}`;
   }

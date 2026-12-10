@@ -27,16 +27,14 @@
     label?: string;
   } = $props();
 
-  const widths = $derived(
-    stats.map((stat) => (Number.isFinite(stat.percentage) ? Math.max(0, stat.percentage) : 0)),
-  );
+  const widths = $derived(stats.map((stat) => (Number.isFinite(stat.percentage) ? Math.max(0, stat.percentage) : 0)));
   const accounted = $derived(widths.reduce((sum, width) => sum + width, 0));
   const description = $derived(
     stats.length === 0
       ? `${label}: not recorded`
       : `${label}: ` +
-        stats.map((stat, i) => `${stat.language} ${widths[i].toFixed(1)}%`).join(", ") +
-        (accounted < 99.5 ? ` — ${(100 - accounted).toFixed(1)}% unaccounted for` : ""),
+          stats.map((stat, i) => `${stat.language} ${widths[i].toFixed(1)}%`).join(", ") +
+          (accounted < 99.5 ? ` — ${(100 - accounted).toFixed(1)}% unaccounted for` : ""),
   );
 </script>
 

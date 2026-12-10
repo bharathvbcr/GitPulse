@@ -51,9 +51,7 @@ describe("glance identity", () => {
         }),
       ),
     ).toBe("CI");
-    expect(
-      glanceName(makeRow({ label: "rollout-7f3", sublabel: "fix the thing on main" })),
-    ).toBe("rollout-7f3");
+    expect(glanceName(makeRow({ label: "rollout-7f3", sublabel: "fix the thing on main" }))).toBe("rollout-7f3");
   });
 
   it("caps a leftover long identity without splitting a code point", () => {
@@ -245,11 +243,7 @@ describe("median settled duration", () => {
 
   it("excludes in-flight rows, whose duration is still growing", () => {
     // Including them makes the median drift every time the poll fires.
-    const rows = [
-      settled("1", 10_000),
-      makeRow({ id: "2", phase: "in_flight", endedAt: "" }),
-      settled("3", 30_000),
-    ];
+    const rows = [settled("1", 10_000), makeRow({ id: "2", phase: "in_flight", endedAt: "" }), settled("3", 30_000)];
     const result = medianSettledDurationMs(rows, T0 + 10_000_000);
     expect(result).toEqual({ medianMs: 20_000, sample: 2 });
   });
@@ -261,12 +255,9 @@ describe("median settled duration", () => {
 
   it("takes the middle of an odd sample and the mean of the middle two", () => {
     expect(
-      medianSettledDurationMs([settled("1", 10_000), settled("2", 50_000), settled("3", 30_000)], T0)
-        .medianMs,
+      medianSettledDurationMs([settled("1", 10_000), settled("2", 50_000), settled("3", 30_000)], T0).medianMs,
     ).toBe(30_000);
-    expect(
-      medianSettledDurationMs([settled("1", 10_000), settled("2", 40_000)], T0).medianMs,
-    ).toBe(25_000);
+    expect(medianSettledDurationMs([settled("1", 10_000), settled("2", 40_000)], T0).medianMs).toBe(25_000);
   });
 
   it("does not mutate the caller's array", () => {
@@ -281,9 +272,7 @@ describe("median settled duration", () => {
   it("counts a failed run's duration too", () => {
     // How long a run takes to fail is exactly as interesting as how long it
     // takes to pass — often more.
-    expect(
-      medianSettledDurationMs([settled("1", 20_000, "settled_bad")], T0),
-    ).toEqual({ medianMs: 20_000, sample: 1 });
+    expect(medianSettledDurationMs([settled("1", 20_000, "settled_bad")], T0)).toEqual({ medianMs: 20_000, sample: 1 });
   });
 });
 

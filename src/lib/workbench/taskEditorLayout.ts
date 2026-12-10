@@ -178,11 +178,7 @@ export function assistFoldStatus(input: { state?: unknown; uncertain?: unknown }
  * task. A saved task with no logs folds it behind Show; a saved task that
  * already has logs keeps them open and is not collapsible.
  */
-export function logsDisclosure(input: {
-  saved?: unknown;
-  hasLogs?: unknown;
-  opened?: unknown;
-}): AssistDisclosure {
+export function logsDisclosure(input: { saved?: unknown; hasLogs?: unknown; opened?: unknown }): AssistDisclosure {
   if (input.saved !== true) return { collapsible: false, open: true };
   if (input.hasLogs === true) return { collapsible: false, open: true };
   return { collapsible: true, open: input.opened === true };

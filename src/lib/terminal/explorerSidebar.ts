@@ -28,10 +28,7 @@ export interface StorageLike {
 
 export function clampExplorerSidebarWidth(width: number): number {
   if (!Number.isFinite(width)) return TERMINAL_EXPLORER_WIDTH_DEFAULT;
-  return Math.min(
-    TERMINAL_EXPLORER_WIDTH_MAX,
-    Math.max(TERMINAL_EXPLORER_WIDTH_MIN, Math.round(width)),
-  );
+  return Math.min(TERMINAL_EXPLORER_WIDTH_MAX, Math.max(TERMINAL_EXPLORER_WIDTH_MIN, Math.round(width)));
 }
 
 export function readExplorerSidebarPrefs(
@@ -52,10 +49,7 @@ export function readExplorerSidebarPrefs(
     const rec = parsed as Record<string, unknown>;
     return {
       open: rec.open === true,
-      width:
-        typeof rec.width === "number"
-          ? clampExplorerSidebarWidth(rec.width)
-          : TERMINAL_EXPLORER_WIDTH_DEFAULT,
+      width: typeof rec.width === "number" ? clampExplorerSidebarWidth(rec.width) : TERMINAL_EXPLORER_WIDTH_DEFAULT,
     };
   } catch {
     return defaults;
@@ -103,10 +97,8 @@ export function createTerminalExplorerSidebarStore(
         return current.open === nextOpen ? current : commit({ ...current, open: nextOpen });
       }),
     toggle: () => update((current) => commit({ ...current, open: !current.open })),
-    setWidthLive: (width) =>
-      update((current) => ({ ...current, width: clampExplorerSidebarWidth(width) })),
-    setWidth: (width) =>
-      update((current) => commit({ ...current, width: clampExplorerSidebarWidth(width) })),
+    setWidthLive: (width) => update((current) => ({ ...current, width: clampExplorerSidebarWidth(width) })),
+    setWidth: (width) => update((current) => commit({ ...current, width: clampExplorerSidebarWidth(width) })),
   };
 }
 

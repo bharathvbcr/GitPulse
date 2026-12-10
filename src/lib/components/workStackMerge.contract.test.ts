@@ -6,14 +6,8 @@ import { render } from "svelte/server";
 
 import WorkView from "./WorkView.svelte";
 
-const workSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),
-  "utf8",
-);
-const stackSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"),
-  "utf8",
-);
+const workSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"), "utf8");
+const stackSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"), "utf8");
 
 /**
  * The Stack section became a collapsible Overview card. These are the seams
@@ -31,18 +25,12 @@ describe("Stack merged into Overview", () => {
     // The section was retired, not renamed: a lingering entry would draw a
     // segmented-control button that swaps to a pane WorkspaceView no longer
     // renders (the {#if} chain's else-branch would silently swallow it).
-    const registry = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../views/viewRegistry.ts"),
-      "utf8",
-    );
+    const registry = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../views/viewRegistry.ts"), "utf8");
     expect(registry).not.toMatch(/id: "stack"/);
   });
 
   it("retired restores land on Work Overview, which is where the card lives", () => {
-    const persist = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../repos/persist.ts"),
-      "utf8",
-    );
+    const persist = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../repos/persist.ts"), "utf8");
     expect(persist).toContain('stack: { tab: "work" }');
     // No section recorded: the retirement must not name a lens that no
     // longer exists, or a restored session would land on a pane that is gone.
@@ -73,20 +61,20 @@ describe("Stack merged into Overview", () => {
     const snippetBody = workSource.slice(snippetStart, snippetEnd);
     expect(snippetBody).toContain("aria-expanded={open}");
     expect(snippetBody).toContain("onclick={toggle}");
-    expect(workSource).toContain(
-      "{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), \"Branch chains and stacked diffs\")}",
-    );
+    const toggleRe =
+      /\{@render detailToggle\(\s*showStackDetail,\s*\(\) => \(showStackDetail = !showStackDetail\),\s*"Branch chains and stacked diffs",?\s*\)\}/;
+    expect(workSource).toMatch(toggleRe);
     expect(workSource).toContain("{#if showStackDetail}");
-    expect(
-      workSource.indexOf("{@render detailToggle(showStackDetail,"),
-    ).toBeLessThan(workSource.indexOf("{#if showStackDetail}"));
+    expect(workSource.search(/\{@render detailToggle\(\s*showStackDetail,/)).toBeLessThan(
+      workSource.indexOf("{#if showStackDetail}"),
+    );
   });
 
   it("mounts <LazyView load={loadStack}> strictly inside the {#if showStackDetail} block", () => {
-    const toggleCall =
-      '{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), "Branch chains and stacked diffs")}';
+    const toggleRe =
+      /\{@render detailToggle\(\s*showStackDetail,\s*\(\) => \(showStackDetail = !showStackDetail\),\s*"Branch chains and stacked diffs",?\s*\)\}/;
     const ifOpen = "{#if showStackDetail}";
-    const toggleIdx = workSource.indexOf(toggleCall);
+    const toggleIdx = workSource.search(toggleRe);
     const ifIdx = workSource.indexOf(ifOpen);
     expect(toggleIdx).toBeGreaterThan(-1);
     expect(ifIdx).toBeGreaterThan(toggleIdx);

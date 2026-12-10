@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
-import {
-  LIGHTNESS_CEILING,
-  LIGHTNESS_FLOOR,
-  NON_TEXT_MIN,
-  TEXT_MIN,
-  ensureContrast,
-} from "./guard";
+import { LIGHTNESS_CEILING, LIGHTNESS_FLOOR, NON_TEXT_MIN, TEXT_MIN, ensureContrast } from "./guard";
 import { contrastRatio, rgbToOklch, type Rgb } from "./oklch";
 
 const DARK_WORST: Rgb = [31, 39, 58];
@@ -77,7 +71,14 @@ describe("ensureContrast", () => {
   });
 
   it("never returns ok with a color below the minimum", () => {
-    const fgs: Rgb[] = [[0, 0, 0], [255, 255, 255], [128, 128, 128], [255, 0, 0], [0, 255, 0], [31, 39, 58]];
+    const fgs: Rgb[] = [
+      [0, 0, 0],
+      [255, 255, 255],
+      [128, 128, 128],
+      [255, 0, 0],
+      [0, 255, 0],
+      [31, 39, 58],
+    ];
     const bgs: Rgb[] = [DARK_WORST, LIGHT_WORST, [128, 128, 128], [0, 0, 0], [255, 255, 255]];
     for (const fg of fgs) {
       for (const bg of bgs) {

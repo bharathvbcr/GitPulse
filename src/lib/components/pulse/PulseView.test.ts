@@ -3,14 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PulseView.svelte"),
-  "utf8",
-);
-const heatmap = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PulseHeatmap.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PulseView.svelte"), "utf8");
+const heatmap = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PulseHeatmap.svelte"), "utf8");
 
 describe("PulseView honesty contracts", () => {
   it("does not present a failed language scan as zero LOC", () => {
@@ -31,9 +25,7 @@ describe("PulseView honesty contracts", () => {
   it("records a LOC history point only from a complete, current measurement", () => {
     // A truncated or stale reading appended to the trend would draw a dip the
     // repository never had.
-    expect(source).toContain(
-      "if (snap.value && snap.stale === null && snap.value.truncated !== true)",
-    );
+    expect(source).toContain("if (snap.value && snap.stale === null && snap.value.truncated !== true)");
   });
 
   it("shares one coverage measurement with CoverageViewer instead of scanning twice", () => {
@@ -71,7 +63,9 @@ describe("PulseView honesty contracts", () => {
     // untracked, so nothing it writes can re-run it — the job a hand-kept
     // `loadedPath` used to do.
     expect(source).not.toContain("loadedPath");
-    expect(source).toContain("$effect(() => {\n    const path = $currentRepoPath;\n    untrack(() => {\n      if (!path) {\n        pulseStore.reset();");
+    expect(source).toContain(
+      "$effect(() => {\n    const path = $currentRepoPath;\n    untrack(() => {\n      if (!path) {\n        pulseStore.reset();",
+    );
   });
 
   it("resets the author filter without tracking that write from the load effect", () => {

@@ -76,11 +76,7 @@ export function systemSettingsName(os: HostOS): string {
  * `available` is the backend's runtime probe (did the notification centre
  * actually install), never a guess from the OS name.
  */
-export function notificationUnavailableReason(
-  os: HostOS,
-  available: boolean,
-  error: string | null,
-): string | null {
+export function notificationUnavailableReason(os: HostOS, available: boolean, error: string | null): string | null {
   if (available) return null;
   if (os !== "macos") {
     return `Waylode does not deliver desktop notifications on ${osDisplayName(os)} yet. Activity still appears in the in-app inbox.`;

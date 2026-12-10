@@ -32,15 +32,9 @@ export const WINDOWS_TARGETS = Object.freeze({
   arm64: "aarch64-pc-windows-msvc",
 });
 
-export const HOMEBREW_LLVM_BIN_DIRS = Object.freeze([
-  "/opt/homebrew/opt/llvm/bin",
-  "/usr/local/opt/llvm/bin",
-]);
+export const HOMEBREW_LLVM_BIN_DIRS = Object.freeze(["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]);
 
-export const HOMEBREW_LLD_BIN_DIRS = Object.freeze([
-  "/opt/homebrew/opt/lld/bin",
-  "/usr/local/opt/lld/bin",
-]);
+export const HOMEBREW_LLD_BIN_DIRS = Object.freeze(["/opt/homebrew/opt/lld/bin", "/usr/local/opt/lld/bin"]);
 
 const LLVM_CORE_TOOLS = Object.freeze(["clang-cl", "llvm-lib", "llvm-rc"]);
 
@@ -64,11 +58,7 @@ const LLVM_CORE_TOOLS = Object.freeze(["clang-cl", "llvm-lib", "llvm-rc"]);
  *   addedBins: string[],
  * }}
  */
-export function resolveCrossEnv(
-  env = process.env,
-  platform = process.platform,
-  pathExists = existsSync,
-) {
+export function resolveCrossEnv(env = process.env, platform = process.platform, pathExists = existsSync) {
   if (platform !== "darwin") {
     return { env, addedLlvmBin: null, addedLldBin: null, addedBins: [] };
   }
@@ -167,7 +157,9 @@ export function parseArgs(argv, repoRoot = REPO_ROOT) {
     const arg = argv[i];
     if (arg === "--clippy" || arg === "--tests" || arg === "--check") {
       if (modeFlag !== null && modeFlag !== arg) {
-        throw new Error(`Conflicting mode flags: ${modeFlag} and ${arg} (use at most one of --check, --clippy, --tests)`);
+        throw new Error(
+          `Conflicting mode flags: ${modeFlag} and ${arg} (use at most one of --check, --clippy, --tests)`,
+        );
       }
       modeFlag = arg;
       opts.mode = arg === "--clippy" ? "clippy" : arg === "--tests" ? "tests" : "check";
@@ -206,13 +198,19 @@ export function usage() {
       { flag: "--check", description: "Run `cargo xwin check --all-targets` (default)" },
       { flag: "--clippy", description: "Run `cargo xwin clippy --all-targets -- -D warnings`" },
       { flag: "--tests", description: "Compile Rust test binaries for Windows (`cargo xwin test --no-run`)" },
-      { flag: "--target-dir <dir>", description: "Scratch Cargo target dir (default: .gitpulse/scratch/target-win-cross)" },
+      {
+        flag: "--target-dir <dir>",
+        description: "Scratch Cargo target dir (default: .gitpulse/scratch/target-win-cross)",
+      },
       { flag: "--xwin-cache-dir <dir>", description: "Cached Windows SDK / CRT directory" },
       { flag: "--help, -h", description: "Show this message" },
     ],
     environment: [
       { flag: "XWIN_CACHE_DIR", description: "Default directory for cached Microsoft CRT / Windows SDK files" },
-      { flag: "RC_<target> / RC", description: "Override Windows resource compiler used by tauri-winres (default: llvm-rc)" },
+      {
+        flag: "RC_<target> / RC",
+        description: "Override Windows resource compiler used by tauri-winres (default: llvm-rc)",
+      },
     ],
     exits: "0 Windows cross-check passed · 1 compile/clippy failed · 2 missing cargo-xwin/LLVM/target or bad args",
   });
@@ -302,7 +300,9 @@ export function checkPrerequisites(opts, probe = defaultProbe, env = process.env
   const target = WINDOWS_TARGETS[opts.arch];
   const targets = probe("rustup", ["target", "list", "--installed"]);
   if (targets.error || targets.status !== 0) {
-    reasons.push("`rustup` could not be queried; install rustup and add the target with `rustup target add " + target + "`");
+    reasons.push(
+      "`rustup` could not be queried; install rustup and add the target with `rustup target add " + target + "`",
+    );
   } else {
     const installed = targets.stdout.split(/\r?\n/).map((line) => line.trim());
     if (!installed.includes(target)) {
@@ -408,7 +408,9 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   if (result.signal) {
-    console.error(`FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) terminated by signal ${result.signal}`);
+    console.error(
+      `FAIL: Windows cross-${opts.mode} (${WINDOWS_TARGETS[opts.arch]}) terminated by signal ${result.signal}`,
+    );
     return 1;
   }
   if (result.status !== 0) {

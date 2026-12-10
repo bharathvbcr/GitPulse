@@ -122,7 +122,9 @@
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
         ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (record.conversationId
+          ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.`
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -189,7 +191,9 @@
           <MessagesSquare size={16} aria-hidden="true" />
         </span>
         <p class="text-xs font-medium text-textPrimary">No threads yet</p>
-        <p class="text-meta text-textMuted">A thread is one conversation with an agent in one repository or on one host.</p>
+        <p class="text-meta text-textMuted">
+          A thread is one conversation with an agent in one repository or on one host.
+        </p>
       </div>
     {:else if groups.length === 0}
       <div class="px-3 py-4 text-meta text-textMuted">
@@ -246,10 +250,20 @@
                 }}
                 ondblclick={() => void startRename(record)}
               >
-                <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+                <span
+                  class="mavi-dot mt-1.5"
+                  class:animate-pulse={tone === "accent"}
+                  data-tone={tone}
+                  aria-hidden="true"
+                ></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                  <span
+                    class="block text-micro"
+                    class:text-warn={tone === "warn"}
+                    class:text-danger={tone === "danger"}
+                    class:text-textMuted={tone !== "warn" && tone !== "danger"}
+                  >
                     {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>
                 </span>

@@ -93,9 +93,7 @@ export function normalizeHue(degrees: number): number {
 
 /** Whether the colour is displayable in sRGB (within `GAMUT_EPSILON`). */
 export function inSrgbGamut(lch: Oklch): boolean {
-  return oklabToLinear(oklchToOklab(lch)).every(
-    (channel) => channel >= -GAMUT_EPSILON && channel <= 1 + GAMUT_EPSILON,
-  );
+  return oklabToLinear(oklchToOklab(lch)).every((channel) => channel >= -GAMUT_EPSILON && channel <= 1 + GAMUT_EPSILON);
 }
 
 /**
@@ -136,11 +134,7 @@ export function parseHex(text: unknown): [number, number, number] | null {
     text.length === 4
       ? [text[1], text[2], text[3]].map((digit) => digit + digit)
       : [text.slice(1, 3), text.slice(3, 5), text.slice(5, 7)];
-  return [
-    Number.parseInt(digits[0], 16),
-    Number.parseInt(digits[1], 16),
-    Number.parseInt(digits[2], 16),
-  ];
+  return [Number.parseInt(digits[0], 16), Number.parseInt(digits[1], 16), Number.parseInt(digits[2], 16)];
 }
 
 /** Lowercase `#rrggbb`. Channels are rounded and clamped to 0..255. */
@@ -156,11 +150,7 @@ export function formatHex(rgb: Rgb): string {
 
 /** `R G B` triplet, the format of the `--c-*` custom properties. */
 export function formatTriplet(rgb: Rgb): string {
-  return rgb
-    .map((channel) =>
-      Math.min(255, Math.max(0, Math.round(Number.isFinite(channel) ? channel : 0))),
-    )
-    .join(" ");
+  return rgb.map((channel) => Math.min(255, Math.max(0, Math.round(Number.isFinite(channel) ? channel : 0)))).join(" ");
 }
 
 /** WCAG 2 relative luminance. Same formula as the contract tests. */

@@ -33,11 +33,7 @@ export interface SectionAttention {
   reason: string;
 }
 
-export function sectionAttention(
-  view: ViewTab,
-  section: string,
-  context: AttentionContext,
-): SectionAttention | null {
+export function sectionAttention(view: ViewTab, section: string, context: AttentionContext): SectionAttention | null {
   if (view !== "work" || section !== "overview") return null;
   // Overview holds the conflict editor (Resolve folded into it), and the
   // editor leads the page while files carry markers, so the count outranks a
@@ -68,7 +64,10 @@ export function maviAttention(context: AttentionContext): SectionAttention | nul
     return {
       tone: "amber",
       count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      reason:
+        waiting === 1
+          ? "1 Mavi thread is waiting for your answer"
+          : `${waiting} Mavi threads are waiting for your answer`,
     };
   }
   const failed = context.maviFailed ?? 0;

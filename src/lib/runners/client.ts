@@ -322,11 +322,7 @@ export function signinAccountNameError(raw: string): string | null {
  * with an approval whose Mac sign-in switch is on, since the backend refuses an
  * account picked anywhere else. Empty when there is nothing to pick.
  */
-export function startSigninChoices(
-  list: ApprovalList | null,
-  runnerId: string,
-  launcher: string,
-): string[] {
+export function startSigninChoices(list: ApprovalList | null, runnerId: string, launcher: string): string[] {
   if (launcher !== "claude" || !runnerId || !list?.signin_accounts?.length) return [];
   if (!list.approvals.some((a) => a.runner_id === runnerId && a.use_mac_signin)) return [];
   return list.signin_accounts.map((a) => a.name);
@@ -482,10 +478,7 @@ export function createProvisionedVm(req: ProvisionRequest): Promise<RunnerView> 
   return invoke<RunnerView>("cmd_provision_create", { req });
 }
 
-export function teardownProvisionedVm(
-  runnerId: string,
-  confirmed?: boolean | null,
-): Promise<TeardownOutcome> {
+export function teardownProvisionedVm(runnerId: string, confirmed?: boolean | null): Promise<TeardownOutcome> {
   return invoke<TeardownOutcome>("cmd_provision_teardown", {
     runnerId,
     confirmed: confirmed ?? null,

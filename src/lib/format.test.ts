@@ -91,7 +91,7 @@ describe("shortHash", () => {
 describe("signatureLabel", () => {
   const check = (
     signature: CommitSignatureCheck["signature"],
-    status: CommitSignatureCheck["status"]
+    status: CommitSignatureCheck["status"],
   ): CommitSignatureCheck => ({ signature, status, key: "", signer: "" });
 
   it("never calls a commit that carries a signature unsigned because the verifier could not run", () => {

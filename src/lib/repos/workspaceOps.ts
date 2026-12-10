@@ -65,9 +65,7 @@ export interface BulkRunReport {
  * task itself decides what disqualifies a repo (dirty tree, parked operation,
  * no remote), because only it knows what it is about to do.
  */
-export type RepoTask = (
-  target: RepoTarget,
-) => Promise<void | { skip: string }>;
+export type RepoTask = (target: RepoTarget) => Promise<void | { skip: string }>;
 
 export interface RunOptions {
   /**
@@ -107,9 +105,7 @@ export const MAX_BULK_TARGETS = 64;
 export const DEFAULT_BULK_CONCURRENCY = 4;
 
 function defaultNow(): number {
-  return typeof performance !== "undefined" && typeof performance.now === "function"
-    ? performance.now()
-    : Date.now();
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
 }
 
 function messageOf(err: unknown): string {

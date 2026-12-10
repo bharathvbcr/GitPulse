@@ -452,11 +452,7 @@ export function buildAgentModelOptions(catalogs: {
  * Filters agent/model options against `query`, matching `agent`, `agentLabel`,
  * `model`, `label`, and `detail` (plus `agent:model` id).
  */
-export function filterAgentModels(
-  options: readonly AgentModelOption[],
-  query: string,
-  limit = 14,
-): AgentModelOption[] {
+export function filterAgentModels(options: readonly AgentModelOption[], query: string, limit = 14): AgentModelOption[] {
   if (limit <= 0) return [];
   const needle = query.trim().toLowerCase();
   if (!needle) return options.slice(0, limit);
@@ -465,14 +461,9 @@ export function filterAgentModels(
   const substringHits: AgentModelOption[] = [];
 
   for (const opt of options) {
-    const fields = [
-      opt.agent,
-      opt.agentLabel,
-      opt.model ?? "",
-      opt.label,
-      opt.detail,
-      opt.id,
-    ].map((value) => value.toLowerCase());
+    const fields = [opt.agent, opt.agentLabel, opt.model ?? "", opt.label, opt.detail, opt.id].map((value) =>
+      value.toLowerCase(),
+    );
 
     if (!fields.some((value) => value.includes(needle))) continue;
 

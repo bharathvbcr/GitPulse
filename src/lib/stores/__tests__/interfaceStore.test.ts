@@ -1,10 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { get } from "svelte/store";
-import {
-  BELL_ASKS_FOR_READER_REV,
-  interfaceStore,
-  migrateBellAsksForReader,
-} from "../interfaceStore";
+import { BELL_ASKS_FOR_READER_REV, interfaceStore, migrateBellAsksForReader } from "../interfaceStore";
 import { memoryStorage } from "../../repos/persist";
 import { asksForReader } from "../../terminal/sessionActivity";
 
@@ -906,7 +902,11 @@ it("treats GPU terminal rendering as on by default, switchable, and falls back t
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalGpu: false }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore).terminalGpu).toBe(false);
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalGpu: "no" }));
@@ -930,7 +930,11 @@ it("treats smooth mouse-wheel scrolling as on by default, switchable, and falls 
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalSmoothWheel: false }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore).terminalSmoothWheel).toBe(false);
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalSmoothWheel: "no" }));
@@ -954,7 +958,11 @@ it("keeps the agent prompt box off by default, switchable, and off for a corrupt
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalAgentComposer: true }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore).terminalAgentComposer).toBe(true);
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalAgentComposer: "yes" }));
@@ -978,7 +986,11 @@ it("treats select to copy as on by default, switchable, and falls back to on for
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalCopyOnSelect: false }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore).terminalCopyOnSelect).toBe(false);
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalCopyOnSelect: "no" }));
@@ -1002,7 +1014,11 @@ it("treats Option as Meta as on by default, switchable, and falls back to on for
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalOptionAsMeta: false }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore).terminalOptionAsMeta).toBe(false);
     storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalOptionAsMeta: "no" }));
@@ -1021,11 +1037,18 @@ it("reads stored terminal scrollback clamped, and ignores a corrupt one", async 
     gitpulse_interface_prefs: JSON.stringify({ terminalScrollback: 2000, terminalAgentScrollback: 99_999_999 }),
   });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     const loaded = (await import("../interfaceStore")).interfaceStore;
     expect(get(loaded)).toMatchObject({ terminalScrollback: 2000, terminalAgentScrollback: 50_000 });
-    storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalScrollback: "lots", terminalAgentScrollback: null }));
+    storage.setItem(
+      "gitpulse_interface_prefs",
+      JSON.stringify({ terminalScrollback: "lots", terminalAgentScrollback: null }),
+    );
     vi.resetModules();
     expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({
       terminalScrollback: 10_000,
@@ -1042,7 +1065,11 @@ it("persists the commit pane height clamped on set, and validates it on read", a
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
   const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ commitPaneHeight: 99_999 }) });
   try {
-    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     const first = (await import("../interfaceStore")).interfaceStore;
     expect(get(first).commitPaneHeight).toBe(1600);
@@ -1066,20 +1093,36 @@ it("persists the commit pane height clamped on set, and validates it on read", a
 
 it("reloads terminal preferences and rejects corrupt stored values", async () => {
   const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalFontSize: 20, terminalLauncher: "manvi" }) });
+  const storage = memoryStorage({
+    gitpulse_interface_prefs: JSON.stringify({ terminalFontSize: 20, terminalLauncher: "manvi" }),
+  });
   try {
-    Object.defineProperty(globalThis, "window", { value: {localStorage:storage}, configurable:true, writable:true });
+    Object.defineProperty(globalThis, "window", {
+      value: { localStorage: storage },
+      configurable: true,
+      writable: true,
+    });
     vi.resetModules();
     const first = (await import("../interfaceStore")).interfaceStore;
-    expect(get(first)).toMatchObject({ terminalFontSize:20, terminalLauncher:"manvi" });
-    first.setTerminalFontSize(18); first.setTerminalLauncher("codex");
+    expect(get(first)).toMatchObject({ terminalFontSize: 20, terminalLauncher: "manvi" });
+    first.setTerminalFontSize(18);
+    first.setTerminalLauncher("codex");
     // Saves are deferred; leaving the page flushes them, as this does.
     first.flush();
     vi.resetModules();
-    expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({ terminalFontSize:18, terminalLauncher:"codex" });
-    storage.setItem("gitpulse_interface_prefs", JSON.stringify({terminalFontSize:"large", terminalLauncher:"unknown"}));
+    expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({
+      terminalFontSize: 18,
+      terminalLauncher: "codex",
+    });
+    storage.setItem(
+      "gitpulse_interface_prefs",
+      JSON.stringify({ terminalFontSize: "large", terminalLauncher: "unknown" }),
+    );
     vi.resetModules();
-    expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({terminalFontSize:12, terminalLauncher:"shell"});
+    expect(get((await import("../interfaceStore")).interfaceStore)).toMatchObject({
+      terminalFontSize: 12,
+      terminalLauncher: "shell",
+    });
   } finally {
     if (restore) Object.defineProperty(globalThis, "window", restore);
     else Reflect.deleteProperty(globalThis, "window");
@@ -1185,7 +1228,9 @@ describe("tasks board view preferences", () => {
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
     const load = async (stored: unknown) => {
       Object.defineProperty(globalThis, "window", {
-        value: { localStorage: memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ taskNavigatorCollapsed: stored }) }) },
+        value: {
+          localStorage: memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ taskNavigatorCollapsed: stored }) }),
+        },
         configurable: true,
         writable: true,
       });
@@ -1225,9 +1270,16 @@ describe("tasks board view preferences", () => {
       const storage = memoryStorage({
         gitpulse_interface_prefs: JSON.stringify({ taskHiddenRepositories: [" repo-0 ", 7, "", "repo-0", "repo-1"] }),
       });
-      Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
       vi.resetModules();
-      expect(get((await import("../interfaceStore")).interfaceStore).taskHiddenRepositories).toEqual(["repo-0", "repo-1"]);
+      expect(get((await import("../interfaceStore")).interfaceStore).taskHiddenRepositories).toEqual([
+        "repo-0",
+        "repo-1",
+      ]);
       storage.setItem("gitpulse_interface_prefs", JSON.stringify({ taskHiddenRepositories: "repo-0" }));
       vi.resetModules();
       expect(get((await import("../interfaceStore")).interfaceStore).taskHiddenRepositories).toEqual([]);
@@ -1256,7 +1308,9 @@ describe("tasks board view preferences", () => {
     const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
     const loadSort = async (stored: unknown) => {
       Object.defineProperty(globalThis, "window", {
-        value: { localStorage: memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ taskRepositorySort: stored }) }) },
+        value: {
+          localStorage: memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ taskRepositorySort: stored }) }),
+        },
         configurable: true,
         writable: true,
       });
@@ -1505,10 +1559,7 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
 
       // Unknown future keys and higher schemaVersion survive the save, while
       // retired keys are not carried back.
-      const saved = JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}") as Record<
-        string,
-        unknown
-      >;
+      const saved = JSON.parse(storage.getItem("gitpulse_interface_prefs") ?? "{}") as Record<string, unknown>;
       expect(saved.schemaVersion).toBe(2);
       expect(saved.futureSetting).toEqual({ enabled: true });
       expect(saved).not.toHaveProperty("showWalkthroughButton");

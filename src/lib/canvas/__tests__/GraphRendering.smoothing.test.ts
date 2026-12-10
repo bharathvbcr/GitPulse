@@ -13,7 +13,10 @@ import {
  */
 function recordingContext() {
   const calls: Array<{ op: string; args: number[] }> = [];
-  const record = (op: string) => (...args: number[]) => calls.push({ op, args });
+  const record =
+    (op: string) =>
+    (...args: number[]) =>
+      calls.push({ op, args });
   const ctx = {
     save: vi.fn(),
     restore: vi.fn(),
@@ -153,9 +156,7 @@ describe("graph smoothing", () => {
         id: "merge",
         lane: 2,
         is_merge: true,
-        connections: [
-          connection({ from_lane: 2, to_lane: 0, to_row_offset: 4, is_merge: true, color_index: 1 }),
-        ],
+        connections: [connection({ from_lane: 2, to_lane: 0, to_row_offset: 4, is_merge: true, color_index: 1 })],
       }),
       row({ id: "a", lane: 2 }),
       row({ id: "b", lane: 2 }),
@@ -261,10 +262,7 @@ describe("graph smoothing", () => {
   it("draws a fading stub for a parent outside the loaded window", () => {
     const renderer = new GraphRenderer();
     const { ctx, calls, raw } = recordingContext();
-    const rows = [
-      row({ id: "tip", connections: [connection({ is_dangling: true })] }),
-      row({ id: "unrelated" }),
-    ];
+    const rows = [row({ id: "tip", connections: [connection({ is_dangling: true })] }), row({ id: "unrelated" })];
 
     // Stubs live in the overlay pass (drawDanglingStubs), not in render():
     // baked into strip tiles they would clip mid-fade at strip seams.
@@ -286,10 +284,7 @@ describe("graph smoothing", () => {
   it("keeps render() itself free of stub ops so cached strips cannot pick them up", () => {
     const renderer = new GraphRenderer();
     const { ctx, alphasAtStroke } = strokeAlphaContext();
-    const rows = [
-      row({ id: "tip", connections: [connection({ is_dangling: true })] }),
-      row({ id: "unrelated" }),
-    ];
+    const rows = [row({ id: "tip", connections: [connection({ is_dangling: true })] }), row({ id: "unrelated" })];
 
     renderer.render(ctx, rows, 0, 2, 0);
 
@@ -409,9 +404,7 @@ describe("graph smoothing", () => {
   it("sizes the gutter to the deepest lane in the history", () => {
     const renderer = new GraphRenderer();
     const narrow = renderer.measureWidth([row({ id: "a" })]);
-    const wide = renderer.measureWidth([
-      row({ id: "a", active_lanes: [0, 7], active_lane_colors: [0, 7] }),
-    ]);
+    const wide = renderer.measureWidth([row({ id: "a", active_lanes: [0, 7], active_lane_colors: [0, 7] })]);
     expect(wide).toBeGreaterThan(narrow);
   });
 
@@ -430,9 +423,7 @@ describe("graph smoothing", () => {
     ]);
     expect(hostile).toBeGreaterThan(aligned);
     expect(hostile).toBe(
-      renderer.measureWidth([
-        row({ id: "b", lane: 5, active_lanes: [0, 5], active_lane_colors: [0, 5] }),
-      ]),
+      renderer.measureWidth([row({ id: "b", lane: 5, active_lanes: [0, 5], active_lane_colors: [0, 5] })]),
     );
   });
 
@@ -443,12 +434,8 @@ describe("graph smoothing", () => {
     // total width equals peak occupancy — the renderer must not "help" by
     // repacking, which is what made lanes jog.
     const renderer = new GraphRenderer();
-    const gapped = renderer.measureWidth([
-      row({ id: "a", lane: 8, active_lanes: [0, 8], active_lane_colors: [0, 8] }),
-    ]);
-    const dense = renderer.measureWidth([
-      row({ id: "b", lane: 1, active_lanes: [0, 1], active_lane_colors: [0, 1] }),
-    ]);
+    const gapped = renderer.measureWidth([row({ id: "a", lane: 8, active_lanes: [0, 8], active_lane_colors: [0, 8] })]);
+    const dense = renderer.measureWidth([row({ id: "b", lane: 1, active_lanes: [0, 1], active_lane_colors: [0, 1] })]);
     expect(gapped).toBeGreaterThan(dense);
     expect(gapped).toBe(
       renderer.measureWidth([
@@ -519,9 +506,7 @@ describe("graph smoothing", () => {
     const xFrom = renderer.getLaneX(0);
     const xTo = renderer.getLaneX(8);
     const parentY = renderer.getRowY(1, 0);
-    const started = calls.some(
-      (c) => c.op === "moveTo" && Math.abs(c.args[0] - xFrom) < 0.5,
-    );
+    const started = calls.some((c) => c.op === "moveTo" && Math.abs(c.args[0] - xFrom) < 0.5);
     const turned = calls.some(
       (c) =>
         c.op === "bezierCurveTo" &&
@@ -530,10 +515,7 @@ describe("graph smoothing", () => {
         c.args[4] < Math.max(xFrom, xTo),
     );
     const arrived = calls.some(
-      (c) =>
-        c.op === "lineTo" &&
-        Math.abs(c.args[0] - xTo) < 0.5 &&
-        Math.abs(c.args[1] - parentY) < 0.5,
+      (c) => c.op === "lineTo" && Math.abs(c.args[0] - xTo) < 0.5 && Math.abs(c.args[1] - parentY) < 0.5,
     );
     expect(started, "edge must leave from the child's column").toBe(true);
     expect(turned, "edge must turn onto the parent's row with a single corner").toBe(true);
@@ -559,9 +541,7 @@ describe("graph smoothing", () => {
       row({ id: "b", lane: 0, active_lanes: [0] }),
     ]);
     expect(hop).toBeGreaterThan(linear);
-    expect(hop).toBe(
-      renderer.measureWidth([row({ id: "c", lane: 8, active_lanes: [8] })]),
-    );
+    expect(hop).toBe(renderer.measureWidth([row({ id: "c", lane: 8, active_lanes: [8] })]));
   });
 
   it("peels a merged-in branch once and descends its own stable column", () => {
@@ -598,10 +578,7 @@ describe("graph smoothing", () => {
         c.args[5] <= mergeY + rowHeight,
     );
     const arrived = calls.some(
-      (c) =>
-        c.op === "lineTo" &&
-        Math.abs(c.args[0] - x8) < 0.5 &&
-        Math.abs(c.args[1] - parentY) < 0.5,
+      (c) => c.op === "lineTo" && Math.abs(c.args[0] - x8) < 0.5 && Math.abs(c.args[1] - parentY) < 0.5,
     );
     expect(peeled, "merge edge must bend onto its column just below the merge").toBe(true);
     expect(arrived, "merge edge must descend to the parent on one column").toBe(true);

@@ -27,7 +27,13 @@ export type PhaseName = "idle" | "transform" | "blur" | "width";
 export const PHASES: readonly PhaseName[] = ["idle", "transform", "blur", "width"];
 
 /** Why a phase's numbers cannot be trusted; "ok" is the only usable state. */
-export type PhaseStatus = "ok" | "hidden" | "stalled" | "too-few-frames" | "animation-did-not-run" | "float-blur-not-applied";
+export type PhaseStatus =
+  | "ok"
+  | "hidden"
+  | "stalled"
+  | "too-few-frames"
+  | "animation-did-not-run"
+  | "float-blur-not-applied";
 
 export type FocusState = "focused" | "unfocused" | "mixed";
 
@@ -75,7 +81,7 @@ export function summarize(intervals: number[]): FrameStats {
     maxMs: sorted.length ? sorted[sorted.length - 1] : Number.NaN,
     hz: 1000 / medianMs,
     meanHz: sorted.length ? 1000 / (sorted.reduce((sum, v) => sum + v, 0) / sorted.length) : Number.NaN,
-    longFrames: sorted.filter(v => v > medianMs * 1.5).length,
+    longFrames: sorted.filter((v) => v > medianMs * 1.5).length,
   };
 }
 
@@ -90,8 +96,13 @@ interface Sample {
  * ends a run whose frames stop arriving, so a page that is never painted
  * reports `stalled` instead of hanging until the runner's deadline. */
 function sampleFrames(durationMs: number): Promise<Sample> {
-  return new Promise(resolve => {
-    const sample: Sample = { stamps: [], hidden: document.hidden, focusSeen: new Set([document.hasFocus()]), stalled: false };
+  return new Promise((resolve) => {
+    const sample: Sample = {
+      stamps: [],
+      hidden: document.hidden,
+      focusSeen: new Set([document.hasFocus()]),
+      stalled: false,
+    };
     let finished = false;
     const finish = (stalled: boolean) => {
       if (finished) return;
@@ -102,7 +113,9 @@ function sampleFrames(durationMs: number): Promise<Sample> {
       sample.focusSeen.add(document.hasFocus());
       resolve(sample);
     };
-    const onVisibility = () => { if (document.hidden) sample.hidden = true; };
+    const onVisibility = () => {
+      if (document.hidden) sample.hidden = true;
+    };
     document.addEventListener("visibilitychange", onVisibility);
     const guard = setTimeout(() => finish(true), durationMs + 3000);
     const step = (stamp: number) => {
@@ -128,31 +141,70 @@ function focusState(seen: Set<boolean>): FocusState {
 
 const nanStats = (): FrameStats => summarize([]);
 
-async function measure(phase: PhaseName, durationMs: number, animation: Animation | null, preflight: string | null): Promise<PhaseResult> {
-  if (preflight) return { phase, ...nanStats(), status: "float-blur-not-applied", focus: focusState(new Set([document.hasFocus()])), note: preflight };
+async function measure(
+  phase: PhaseName,
+  durationMs: number,
+  animation: Animation | null,
+  preflight: string | null,
+): Promise<PhaseResult> {
+  if (preflight)
+    return {
+      phase,
+      ...nanStats(),
+      status: "float-blur-not-applied",
+      focus: focusState(new Set([document.hasFocus()])),
+      note: preflight,
+    };
   const sample = await sampleFrames(durationMs);
   const focus = focusState(sample.focusSeen);
   const base = { phase, focus };
-  if (sample.hidden) return { ...base, ...nanStats(), status: "hidden", note: "the document was hidden during the phase; the engine withholds animation frames from a hidden page" };
+  if (sample.hidden)
+    return {
+      ...base,
+      ...nanStats(),
+      status: "hidden",
+      note: "the document was hidden during the phase; the engine withholds animation frames from a hidden page",
+    };
   if (sample.stalled || sample.stamps.length === 0) {
-    return { ...base, ...nanStats(), status: "stalled", note: `requestAnimationFrame delivered ${sample.stamps.length} frame(s) in ${durationMs + 3000} ms` };
+    return {
+      ...base,
+      ...nanStats(),
+      status: "stalled",
+      note: `requestAnimationFrame delivered ${sample.stamps.length} frame(s) in ${durationMs + 3000} ms`,
+    };
   }
   const intervals: number[] = [];
   for (let i = 1; i < sample.stamps.length; i += 1) {
     if (sample.stamps[i] - sample.stamps[0] >= WARMUP_MS) intervals.push(sample.stamps[i] - sample.stamps[i - 1]);
   }
   const stats = summarize(intervals);
-  if (intervals.length < MIN_FRAMES) return { ...base, ...stats, status: "too-few-frames", note: `${intervals.length} intervals after warm-up; ${MIN_FRAMES} needed` };
+  if (intervals.length < MIN_FRAMES)
+    return {
+      ...base,
+      ...stats,
+      status: "too-few-frames",
+      note: `${intervals.length} intervals after warm-up; ${MIN_FRAMES} needed`,
+    };
   if (animation) {
     const time = Number(animation.currentTime ?? 0);
     if (animation.playState !== "running" || time < durationMs * 0.8) {
-      return { ...base, ...stats, status: "animation-did-not-run", note: `animation was ${animation.playState} at ${time.toFixed(0)} ms of ${durationMs} ms` };
+      return {
+        ...base,
+        ...stats,
+        status: "animation-did-not-run",
+        note: `animation was ${animation.playState} at ${time.toFixed(0)} ms of ${durationMs} ms`,
+      };
     }
   }
   return { ...base, ...stats, status: "ok", note: "" };
 }
 
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, css: string, className = "", text = ""): HTMLElementTagNameMap[K] => {
+const el = <K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  css: string,
+  className = "",
+  text = "",
+): HTMLElementTagNameMap[K] => {
   const node = document.createElement(tag);
   node.style.cssText = css;
   if (className) node.className = className;
@@ -160,18 +212,32 @@ const el = <K extends keyof HTMLElementTagNameMap>(tag: K, css: string, classNam
   return node;
 };
 
-const frames = (n: number) => new Promise<void>(resolve => {
-  const step = (left: number) => (left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1)));
-  step(n);
-});
+const frames = (n: number) =>
+  new Promise<void>((resolve) => {
+    const step = (left: number) => (left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1)));
+    step(n);
+  });
 
 /** A commit-list-like row: dot, short id, a truncated message, author, age. */
 function row(i: number): HTMLElement {
-  const node = el("div", "display:flex;align-items:center;gap:10px;height:28px;padding:0 12px;border-bottom:1px solid rgb(var(--c-border) / 0.5);font-size:12px;white-space:nowrap");
+  const node = el(
+    "div",
+    "display:flex;align-items:center;gap:10px;height:28px;padding:0 12px;border-bottom:1px solid rgb(var(--c-border) / 0.5);font-size:12px;white-space:nowrap",
+  );
   node.append(
     el("span", "flex:none;width:8px;height:8px;border-radius:9999px;background:rgb(var(--c-accent))"),
-    el("span", "flex:none;width:56px;font-family:ui-monospace,monospace;opacity:.7", "", (0x1a2b3c4d + i * 7919).toString(16).slice(0, 7)),
-    el("span", "flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis", "", `row ${i}: adjust the tab strip, keep the focus ring, and reflow the sidebar when the window narrows`),
+    el(
+      "span",
+      "flex:none;width:56px;font-family:ui-monospace,monospace;opacity:.7",
+      "",
+      (0x1a2b3c4d + i * 7919).toString(16).slice(0, 7),
+    ),
+    el(
+      "span",
+      "flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis",
+      "",
+      `row ${i}: adjust the tab strip, keep the focus ring, and reflow the sidebar when the window narrows`,
+    ),
     el("span", "flex:none;width:96px;opacity:.7", "", "Dana Whitfield"),
     el("span", "flex:none;width:48px;text-align:right;opacity:.7", "", `${(i % 59) + 1}m`),
   );
@@ -179,7 +245,11 @@ function row(i: number): HTMLElement {
 }
 
 function panelBody(): HTMLElement {
-  const body = el("div", "height:100%;padding:12px;box-sizing:border-box;overflow:hidden;font-size:12px;border-right:1px solid rgb(var(--c-border))", "bg-surface");
+  const body = el(
+    "div",
+    "height:100%;padding:12px;box-sizing:border-box;overflow:hidden;font-size:12px;border-right:1px solid rgb(var(--c-border))",
+    "bg-surface",
+  );
   for (let i = 0; i < 14; i += 1) body.append(el("div", "padding:6px 0;white-space:nowrap", "", `Panel item ${i + 1}`));
   return body;
 }
@@ -209,7 +279,10 @@ export async function runFrameRate(stage: HTMLElement, durationMs = 3000): Promi
     const dock = el("div", "flex:none;width:0;height:100%;overflow:hidden");
     const list = el("div", "flex:1 1 0;min-width:0;height:100%;overflow:hidden", "bg-background");
     for (let i = 0; i < 400; i += 1) list.append(row(i));
-    if (docked) { dock.append(panelBody()); stage.append(dock, list); } else stage.append(list);
+    if (docked) {
+      dock.append(panelBody());
+      stage.append(dock, list);
+    } else stage.append(list);
     return { dock, list };
   };
   const overlayPanel = () => {
@@ -218,11 +291,16 @@ export async function runFrameRate(stage: HTMLElement, durationMs = 3000): Promi
     stage.append(panel);
     return panel;
   };
-  const slide = (panel: HTMLElement) => panel.animate(
-    { transform: ["translateX(-280px)", "translateX(0)"], opacity: [0.2, 1] },
-    { duration: 700, iterations: Infinity, direction: "alternate", easing: "ease-in-out" },
-  );
-  const rest = async () => { await frames(4); await new Promise(resolve => setTimeout(resolve, 250)); await frames(2); };
+  const slide = (panel: HTMLElement) =>
+    panel.animate(
+      { transform: ["translateX(-280px)", "translateX(0)"], opacity: [0.2, 1] },
+      { duration: 700, iterations: Infinity, direction: "alternate", easing: "ease-in-out" },
+    );
+  const rest = async () => {
+    await frames(4);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await frames(2);
+  };
 
   // idle
   build(false);
@@ -239,19 +317,36 @@ export async function runFrameRate(stage: HTMLElement, durationMs = 3000): Promi
   // blur
   build(false);
   const panel = overlayPanel();
-  const float = el("div", "position:absolute;left:60px;top:120px;width:480px;height:320px;padding:16px;box-sizing:border-box;font-size:13px", "shadow-float", "Float surface: menu, popover or dialog card over live content.");
+  const float = el(
+    "div",
+    "position:absolute;left:60px;top:120px;width:480px;height:320px;padding:16px;box-sizing:border-box;font-size:13px",
+    "shadow-float",
+    "Float surface: menu, popover or dialog card over live content.",
+  );
   stage.append(float);
   const computed = getComputedStyle(float);
   floatBlur = computed.backdropFilter || computed.getPropertyValue("-webkit-backdrop-filter") || "none";
   const unblurred = !/blur\(/.test(floatBlur);
   animation = slide(panel);
   await rest();
-  results.push(await measure("blur", durationMs, animation, unblurred ? `the float surface computed backdrop-filter "${floatBlur}"; html.macos and the float blur rule did not apply, so this phase would measure no blur` : null));
+  results.push(
+    await measure(
+      "blur",
+      durationMs,
+      animation,
+      unblurred
+        ? `the float surface computed backdrop-filter "${floatBlur}"; html.macos and the float blur rule did not apply, so this phase would measure no blur`
+        : null,
+    ),
+  );
   animation.cancel();
 
   // width
   const { dock } = build(true);
-  animation = dock.animate({ width: ["0px", "280px"] }, { duration: 700, iterations: Infinity, direction: "alternate", easing: "ease-in-out" });
+  animation = dock.animate(
+    { width: ["0px", "280px"] },
+    { duration: 700, iterations: Infinity, direction: "alternate", easing: "ease-in-out" },
+  );
   await rest();
   results.push(await measure("width", durationMs, animation, null));
   animation.cancel();

@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  flushWorkspaceSyncForTests,
-  resetWorkspaceSyncForTests,
-  scheduleWorkspaceSync,
-} from "./workspaceSync";
+import { flushWorkspaceSyncForTests, resetWorkspaceSyncForTests, scheduleWorkspaceSync } from "./workspaceSync";
 import { syncWorkspaceTabs } from "./client";
 
 vi.mock("./client", () => ({

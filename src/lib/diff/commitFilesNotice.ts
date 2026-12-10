@@ -38,8 +38,7 @@ export function summarizeCommitFiles(details: Counted | null): CommitFilesSummar
     };
   }
   if (details?.files_list_truncated === true) {
-    const total =
-      typeof details.files_total_count === "number" ? details.files_total_count : listed;
+    const total = typeof details.files_total_count === "number" ? details.files_total_count : listed;
     return {
       count: total.toLocaleString(),
       partial: false,

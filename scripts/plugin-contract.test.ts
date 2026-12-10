@@ -140,12 +140,18 @@ describe("plugin hooks", () => {
       for (const group of groups) {
         for (const handler of group.hooks) {
           const launched = String(handler.command).startsWith(WORKTREE_LAUNCHER_PREFIX);
-          expect(launched, `${event}: ${handler.command}`).toBe(event === "WorktreeCreate" || event === "WorktreeRemove");
+          expect(launched, `${event}: ${handler.command}`).toBe(
+            event === "WorktreeCreate" || event === "WorktreeRemove",
+          );
         }
       }
     }
-    expect(bareHookCommand(String(hooks.hooks.WorktreeCreate[0].hooks[0].command))).toBe("waylode-hook worktree-create");
-    expect(bareHookCommand(String(hooks.hooks.WorktreeRemove[0].hooks[0].command))).toBe("waylode-hook worktree-remove");
+    expect(bareHookCommand(String(hooks.hooks.WorktreeCreate[0].hooks[0].command))).toBe(
+      "waylode-hook worktree-create",
+    );
+    expect(bareHookCommand(String(hooks.hooks.WorktreeRemove[0].hooks[0].command))).toBe(
+      "waylode-hook worktree-remove",
+    );
   });
 
   it("never makes the agent wait on a report it could have sent in the background", () => {
@@ -216,8 +222,7 @@ describe("plugin hooks", () => {
           // written down. Everything else is on the agent's path and stays
           // under a minute.
           const worktree = event === "WorktreeCreate" || event === "WorktreeRemove";
-          const permissionBridge =
-            bareHookCommand(String(handler.command)).split(/\s+/)[1] === "permission-bridge";
+          const permissionBridge = bareHookCommand(String(handler.command)).split(/\s+/)[1] === "permission-bridge";
           const ceiling = handler.asyncRewake === true || permissionBridge ? 1800 : worktree ? 600 : 60;
           expect(handler.timeout as number, `${event} ${handler.command}`).toBeLessThanOrEqual(ceiling);
         }
@@ -264,14 +269,9 @@ describe("plugin hooks", () => {
     }
     // Derived from the Rust source rather than listed here, so a subcommand
     // renamed on one side fails instead of silently going unhandled.
-    const source = readFileSync(
-      path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"),
-      "utf8",
-    );
+    const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"), "utf8");
     const known = source.match(/pub const SUBCOMMANDS: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
-    const implemented = new Set(
-      [...known.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]),
-    );
+    const implemented = new Set([...known.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]));
     expect(implemented.size).toBeGreaterThan(0);
     for (const subcommand of declared) {
       expect(implemented, `${subcommand} is declared but not implemented`).toContain(subcommand);
@@ -291,9 +291,7 @@ describe("plugin hooks", () => {
 describe("Agent Plugins 1.0 skills", () => {
   it("discovers only immediate child directories that contain SKILL.md", () => {
     const skillsDir = path.join(PLUGIN, "skills");
-    const names = readdirSync(skillsDir).filter((name) =>
-      statSync(path.join(skillsDir, name)).isDirectory(),
-    );
+    const names = readdirSync(skillsDir).filter((name) => statSync(path.join(skillsDir, name)).isDirectory());
     expect(names.length).toBeGreaterThan(0);
     for (const name of names) {
       const skill = readFileSync(path.join(skillsDir, name, "SKILL.md"), "utf8");
@@ -460,9 +458,9 @@ describe("the package's executables are installable", () => {
   function spawnedExecutables(): Set<string> {
     const found = new Set<string>();
 
-    const hooks = JSON.parse(
-      readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8"),
-    ) as { hooks: Record<string, Array<{ hooks: Array<{ command?: string }> }>> };
+    const hooks = JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, Array<{ hooks: Array<{ command?: string }> }>>;
+    };
     for (const groups of Object.values(hooks.hooks)) {
       for (const group of groups) {
         for (const handler of group.hooks) {
@@ -481,9 +479,10 @@ describe("the package's executables are installable", () => {
       }
     }
 
-    const agyHooks = JSON.parse(
-      readFileSync(path.join(PLUGIN, "hooks.json"), "utf8"),
-    ) as Record<string, Record<string, Array<{ command?: string; hooks?: Array<{ command?: string }> }>>>;
+    const agyHooks = JSON.parse(readFileSync(path.join(PLUGIN, "hooks.json"), "utf8")) as Record<
+      string,
+      Record<string, Array<{ command?: string; hooks?: Array<{ command?: string }> }>>
+    >;
     for (const namedHook of Object.values(agyHooks)) {
       for (const entries of Object.values(namedHook)) {
         for (const item of entries) {
@@ -577,20 +576,14 @@ describe("the package's executables are installable", () => {
  * languages in different files, so this is the only place the ordering can be
  * stated. Both sides are parsed rather than repeated.
  */
-const hookSource = readFileSync(
-  path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"),
-  "utf8",
-);
-const notifyInputSource = readFileSync(
-  path.join(ROOT, "src-tauri", "src", "hooks", "notify_input.rs"),
-  "utf8",
-);
+const hookSource = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "mod.rs"), "utf8");
+const notifyInputSource = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "notify_input.rs"), "utf8");
 
 /** A `const NAME: Duration = Duration::from_secs|millis(N)` in hooks/mod.rs, in seconds. */
 function hookDurationSeconds(constant: string): number {
-  const declared = new RegExp(
-    `const ${constant}: Duration = Duration::from_(secs|millis)\\((\\d+)\\)`,
-  ).exec(hookSource);
+  const declared = new RegExp(`const ${constant}: Duration = Duration::from_(secs|millis)\\((\\d+)\\)`).exec(
+    hookSource,
+  );
   expect(declared, `${constant} is not a plain Duration constant; update this contract`).toBeTruthy();
   const value = Number(declared![2]);
   return declared![1] === "secs" ? value : value / 1000;
@@ -629,15 +622,9 @@ function deliverWaitSeconds(): number {
 }
 
 function permissionBridgeWaitSeconds(): number {
-  const source = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"),
-    "utf8",
-  );
+  const source = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"), "utf8");
   const declared = /pub const PERMISSION_BRIDGE_WAIT: Duration = Duration::from_secs\((\d+)\)/.exec(source);
-  expect(
-    declared,
-    "PERMISSION_BRIDGE_WAIT is no longer a whole number of seconds; update this contract",
-  ).toBeTruthy();
+  expect(declared, "PERMISSION_BRIDGE_WAIT is no longer a whole number of seconds; update this contract").toBeTruthy();
   return Number(declared![1]);
 }
 
@@ -662,7 +649,10 @@ function notifyRunSeconds(event: string): number {
   const classes = /fn budgets_for\b[\s\S]*?"session_ended"\s*=>\s*([A-Z_]+),\s*_\s*=>\s*([A-Z_]+),/.exec(
     notifyInputSource,
   );
-  expect(classes, "budgets_for no longer maps session_ended and the rest to two constants; update this contract").toBeTruthy();
+  expect(
+    classes,
+    "budgets_for no longer maps session_ended and the rest to two constants; update this contract",
+  ).toBeTruthy();
   const each = hookDurationSeconds(event === "session_ended" ? classes![1] : classes![2]);
   return each * 2;
 }
@@ -704,8 +694,7 @@ function stopOrNotifySeconds(): number {
     sendCall,
     "run_stop_or_notify no longer passes a plain Duration to run_notify_within; update this contract",
   ).toBeTruthy();
-  const sendSeconds =
-    sendCall![1] === "secs" ? Number(sendCall![2]) : Number(sendCall![2]) / 1000;
+  const sendSeconds = sendCall![1] === "secs" ? Number(sendCall![2]) : Number(sendCall![2]) / 1000;
   return hookDurationSeconds(readArm![1]) + sendSeconds;
 }
 
@@ -726,9 +715,7 @@ function budgetSecondsFor(subcommand: string, argument = ""): number {
   if (subcommand === "worktree-create" || subcommand === "worktree-remove") return worktreeBudgetSeconds();
   if (subcommand === "stop-or-notify") return stopOrNotifySeconds();
   if (subcommand === "peer-inbox") return peerInboxSeconds();
-  const fnBlock = new RegExp(
-    `fn run_${subcommand.replaceAll("-", "_")}\\b[\\s\\S]*?\\n\\}`,
-  ).exec(hookSource)?.[0];
+  const fnBlock = new RegExp(`fn run_${subcommand.replaceAll("-", "_")}\\b[\\s\\S]*?\\n\\}`).exec(hookSource)?.[0];
   const handler = fnBlock ? /within_budget\(\s*([A-Z_]+)/.exec(fnBlock) : null;
   if (!handler) return hookBudgetSeconds();
   const constant = handler[1];
@@ -763,9 +750,9 @@ describe("hook budgets sit inside the host's timeouts", () => {
     command: string;
     timeout: number;
   }> {
-    const hooks = JSON.parse(
-      readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8"),
-    ) as { hooks: Record<string, Array<{ hooks: Array<{ command?: string; timeout?: number }> }>> };
+    const hooks = JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as {
+      hooks: Record<string, Array<{ hooks: Array<{ command?: string; timeout?: number }> }>>;
+    };
     const rows: Array<{
       manifest: "waylode" | "waylode-agy";
       event: string;
@@ -784,9 +771,7 @@ describe("hook budgets sit inside the host's timeouts", () => {
         }
       }
     }
-    const agyHooks = JSON.parse(
-      readFileSync(path.join(PLUGIN, "hooks.json"), "utf8"),
-    ) as Record<
+    const agyHooks = JSON.parse(readFileSync(path.join(PLUGIN, "hooks.json"), "utf8")) as Record<
       string,
       Record<
         string,
@@ -845,7 +830,9 @@ describe("hook budgets sit inside the host's timeouts", () => {
   it("does not register permission-bridge while the approval broker cannot prove who it is, and preserves the narrow allow invariant", () => {
     const manifest = JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as {
       hooks: {
-        PermissionRequest: Array<{ hooks: Array<{ command: string; timeout: number; async?: boolean; asyncRewake?: boolean }> }>;
+        PermissionRequest: Array<{
+          hooks: Array<{ command: string; timeout: number; async?: boolean; asyncRewake?: boolean }>;
+        }>;
       };
     };
     const handlers = manifest.hooks.PermissionRequest.flatMap((g) => g.hooks);
@@ -857,7 +844,9 @@ describe("hook budgets sit inside the host's timeouts", () => {
     // approval-broker.sock, and nothing in a release binds that socket, so any
     // process running as the same user could bind it and approve every prompt.
     // It stays unregistered until the broker authenticates itself to the hook.
-    const bridgeEntry = handlers.find((h) => bareHookCommand(String(h.command)).split(/\s+/)[1] === "permission-bridge");
+    const bridgeEntry = handlers.find(
+      (h) => bareHookCommand(String(h.command)).split(/\s+/)[1] === "permission-bridge",
+    );
     expect(bridgeEntry, "permission-bridge must not be registered until the broker is authenticated").toBeUndefined();
 
     // PreToolUse PermissionDecision enum in hooks/mod.rs must NEVER carry an Allow variant.
@@ -868,10 +857,7 @@ describe("hook budgets sit inside the host's timeouts", () => {
 
     // Narrow carve-out is documented in hooks/mod.rs and permission_bridge.rs never models updatedInput/updatedPermissions.
     expect(hookSource).toContain("permission_bridge");
-    const bridgeRust = readFileSync(
-      path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"),
-      "utf8",
-    );
+    const bridgeRust = readFileSync(path.join(ROOT, "src-tauri", "src", "hooks", "permission_bridge.rs"), "utf8");
     const decisionEnum = /enum ClaudePermissionDecision\s*\{([\s\S]*?)\n\}/.exec(bridgeRust)?.[1] ?? "";
     expect(decisionEnum).toContain("Allow");
     expect(decisionEnum).toContain("Deny");
@@ -921,7 +907,9 @@ describe("hook budgets sit inside the host's timeouts", () => {
     // `timeout`, Claude Code raises the budget to match, up to 60 seconds".
     // So a longer one holds every exit of the session open.
     const DEFAULT_SESSION_END_BUDGET_S = 1.5;
-    const declared = /pub const SESSION_END_HOST_TIMEOUT: Duration = Duration::from_secs\((\d+)\)/.exec(notifyInputSource);
+    const declared = /pub const SESSION_END_HOST_TIMEOUT: Duration = Duration::from_secs\((\d+)\)/.exec(
+      notifyInputSource,
+    );
     expect(declared, "SESSION_END_HOST_TIMEOUT is no longer whole seconds; update this contract").toBeTruthy();
     const hostTimeout = Number(declared![1]);
     expect(hostTimeout).toBeLessThanOrEqual(DEFAULT_SESSION_END_BUDGET_S);
@@ -933,7 +921,9 @@ describe("hook budgets sit inside the host's timeouts", () => {
     const rows = declaredTimeouts().filter((row) => row.event === "SessionEnd");
     expect(rows.length).toBeGreaterThan(0);
     for (const { command, timeout } of rows) {
-      expect(timeout, `SessionEnd "${command}" raises the exit budget`).toBeLessThanOrEqual(DEFAULT_SESSION_END_BUDGET_S);
+      expect(timeout, `SessionEnd "${command}" raises the exit budget`).toBeLessThanOrEqual(
+        DEFAULT_SESSION_END_BUDGET_S,
+      );
       expect(timeout, `SessionEnd "${command}" differs from the injected copy's timeout`).toBe(hostTimeout);
       const [, subcommand = "", argument = ""] = command.split(/\s+/);
       if (subcommand === "notify") {
@@ -959,9 +949,13 @@ describe("notify routes", () => {
   const fixture = JSON.parse(readFileSync(path.join(ROOT, "scripts", "fixtures", "notify-routes.json"), "utf8")) as {
     routes: Array<{ hook: string; matcher: string | null; event: string; injected: boolean }>;
   };
-  const shipped = (JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as { hooks: Hooks }).hooks;
+  const shipped = (JSON.parse(readFileSync(path.join(PLUGIN, "hooks", "hooks.json"), "utf8")) as { hooks: Hooks })
+    .hooks;
   const bridge = readFileSync(path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"), "utf8");
-  const table = bridge.slice(bridge.indexOf("pub const EVENTS"), bridge.indexOf("];", bridge.indexOf("pub const EVENTS")));
+  const table = bridge.slice(
+    bridge.indexOf("pub const EVENTS"),
+    bridge.indexOf("];", bridge.indexOf("pub const EVENTS")),
+  );
   const EVENTS = [...table.matchAll(/name: "([a-z_]+)"/g)].map((match) => match[1]);
 
   const key = (hook: string, matcher: string | null | undefined, event: string) => `${hook}|${matcher ?? ""}|${event}`;
@@ -1000,9 +994,11 @@ describe("notify routes", () => {
   function positions(hooks: Hooks): Array<[string, number, number]> {
     const at: Array<[string, number, number]> = [];
     for (const [hook, groups] of Object.entries(hooks)) {
-      groups.forEach((group, g) => group.hooks.forEach((handler, h) => {
-        if (String(handler.command).includes(" notify ")) at.push([hook, g, h]);
-      }));
+      groups.forEach((group, g) =>
+        group.hooks.forEach((handler, h) => {
+          if (String(handler.command).includes(" notify ")) at.push([hook, g, h]);
+        }),
+      );
     }
     return at;
   }
@@ -1051,25 +1047,12 @@ describe("notify routes", () => {
   });
 });
 
-
 describe("waylode:terminal plugin skill contract", () => {
-  const skillMd = readFileSync(
-    path.join(PLUGIN, "skills", "terminal", "SKILL.md"),
-    "utf8",
-  );
+  const skillMd = readFileSync(path.join(PLUGIN, "skills", "terminal", "SKILL.md"), "utf8");
   const mcpModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "mod.rs"), "utf8");
-  const alertsBridgeRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"),
-    "utf8",
-  );
-  const terminalModRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "terminal", "mod.rs"),
-    "utf8",
-  );
-  const orchestrateRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "terminal", "orchestrate.rs"),
-    "utf8",
-  );
+  const alertsBridgeRs = readFileSync(path.join(ROOT, "src-tauri", "src", "alerts", "bridge.rs"), "utf8");
+  const terminalModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "terminal", "mod.rs"), "utf8");
+  const orchestrateRs = readFileSync(path.join(ROOT, "src-tauri", "src", "terminal", "orchestrate.rs"), "utf8");
 
   it("documents exact session capability environment variable names without drift", () => {
     expect(skillMd).not.toContain("GITPULSE_TERMINAL_TOKEN");
@@ -1084,12 +1067,8 @@ describe("waylode:terminal plugin skill contract", () => {
   });
 
   it("stays in lockstep with every waylode_terminal_* MCP tool registered in Rust", () => {
-    const mcpTools = new Set(
-      Array.from(mcpModRs.matchAll(/"(waylode_terminal_[a-z_]+)"/g), (m) => m[1]),
-    );
-    const skillTools = new Set(
-      Array.from(skillMd.matchAll(/`(waylode_terminal_[a-z_]+)`/g), (m) => m[1]),
-    );
+    const mcpTools = new Set(Array.from(mcpModRs.matchAll(/"(waylode_terminal_[a-z_]+)"/g), (m) => m[1]));
+    const skillTools = new Set(Array.from(skillMd.matchAll(/`(waylode_terminal_[a-z_]+)`/g), (m) => m[1]));
     expect(mcpTools.size).toBeGreaterThanOrEqual(6);
     expect(Array.from(skillTools).sort()).toEqual(Array.from(mcpTools).sort());
   });
@@ -1124,10 +1103,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
     hooks?: AgyHandler[];
   };
 
-  const hooks = loadJsonAt(path.join(PLUGIN, "hooks.json")) as Record<
-    string,
-    Record<string, AgyEntry[]>
-  >;
+  const hooks = loadJsonAt(path.join(PLUGIN, "hooks.json")) as Record<string, Record<string, AgyEntry[]>>;
   const known = hookSource.match(/pub const SUBCOMMANDS: \[&str; \d+\] = \[([^\]]*)\]/)?.[1] ?? "";
   const implemented = new Set([...known.matchAll(/"([a-z-]+)"/g)].map((m) => m[1]));
 
@@ -1147,10 +1123,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
     // answered without `"decision":"allow"` (`{}` included), so the collision
     // guard and command gate blocked every edit and command. Answering `allow`
     // would override the user's own approval settings.
-    expect(
-      Object.keys(candidate.waylode),
-      "Antigravity must not get a PreToolUse hook",
-    ).not.toContain("PreToolUse");
+    expect(Object.keys(candidate.waylode), "Antigravity must not get a PreToolUse hook").not.toContain("PreToolUse");
     expect(Object.keys(candidate.waylode).sort()).toEqual([
       "PostInvocation",
       "PostToolUse",
@@ -1168,9 +1141,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
       expect(entries.length, `${event} has no entries`).toBeGreaterThan(0);
       for (const item of entries) {
         if (groupedEvents.has(event)) {
-          expect(Object.keys(item).sort(), `${event} group has extra or missing keys`).toEqual(
-            GROUP_KEYS,
-          );
+          expect(Object.keys(item).sort(), `${event} group has extra or missing keys`).toEqual(GROUP_KEYS);
           expect(Array.isArray(item.hooks), `${event} must use grouped hooks wrapper`).toBe(true);
           expect(typeof item.matcher, `${event} group must declare a matcher`).toBe("string");
           expect(String(item.matcher)).toBe("*");
@@ -1182,10 +1153,9 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
         const handlers = Array.isArray(item.hooks) ? item.hooks : [item];
         expect(handlers.length, `${event} group has no handlers`).toBeGreaterThan(0);
         for (const handler of handlers) {
-          expect(
-            Object.keys(handler).sort(),
-            `${event} handler has unsupported or missing fields`,
-          ).toEqual(HANDLER_KEYS);
+          expect(Object.keys(handler).sort(), `${event} handler has unsupported or missing fields`).toEqual(
+            HANDLER_KEYS,
+          );
           expect(handler.type, `${event}`).toBe("command");
           expect(typeof handler.command, `${event}`).toBe("string");
           const rawCommand = String(handler.command);
@@ -1194,10 +1164,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
             rawCommand.startsWith(WORKTREE_LAUNCHER_PREFIX),
             `${event}: Claude worktree launcher is invalid in agy`,
           ).toBe(false);
-          expect(
-            rawCommand.includes("$"),
-            `${event}: uninterpolated shell variable in ${rawCommand}`,
-          ).toBe(false);
+          expect(rawCommand.includes("$"), `${event}: uninterpolated shell variable in ${rawCommand}`).toBe(false);
 
           const [bin, hostFlag, ...rest] = rawCommand.split(/\s+/);
           expect(bin, `${event}`).toBe("waylode-hook");
@@ -1282,10 +1249,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
     for (const badNotifyTimeout of [3, 4]) {
       const belowNotifyBudget = structuredClone(hooks);
       belowNotifyBudget.waylode.PostToolUse[0].hooks![0].timeout = badNotifyTimeout;
-      expect(
-        () => validateAgyHooks(belowNotifyBudget),
-        `notify tool_finished timeout=${badNotifyTimeout}`,
-      ).toThrow();
+      expect(() => validateAgyHooks(belowNotifyBudget), `notify tool_finished timeout=${badNotifyTimeout}`).toThrow();
     }
 
     // `stop-or-notify` waits 2.0s read + 0.8s send + 2.0s host margin = 4.8s -> integer >= 5s.
@@ -1374,25 +1338,13 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
 describe("all Waylode skills stay in lockstep with Rust MCP tools and prompts", () => {
   const mcpModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "mod.rs"), "utf8");
   const promptsRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "prompts.rs"), "utf8");
-  const devmapParityRs = readFileSync(
-    path.join(ROOT, "src-tauri", "src", "mcp", "devmap_parity.rs"),
-    "utf8",
-  );
+  const devmapParityRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "devmap_parity.rs"), "utf8");
 
   const toolDefSection = mcpModRs.slice(0, mcpModRs.indexOf("pub const TOOL_PREFIX"));
-  const canonicalWaylodeTools = new Set(
-    Array.from(toolDefSection.matchAll(/"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
-  );
-  const canonicalPrompts = new Set(
-    Array.from(promptsRs.matchAll(/name:\s*"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
-  );
+  const canonicalWaylodeTools = new Set(Array.from(toolDefSection.matchAll(/"(waylode_[a-z0-9_]+)"/g), (m) => m[1]));
+  const canonicalPrompts = new Set(Array.from(promptsRs.matchAll(/name:\s*"(waylode_[a-z0-9_]+)"/g), (m) => m[1]));
   const canonicalDevmapTools = new Set(
-    Array.from(
-      devmapParityRs
-        .slice(0, devmapParityRs.indexOf("];"))
-        .matchAll(/"(devmap_[a-z0-9_]+)"/g),
-      (m) => m[1],
-    ),
+    Array.from(devmapParityRs.slice(0, devmapParityRs.indexOf("];")).matchAll(/"(devmap_[a-z0-9_]+)"/g), (m) => m[1]),
   );
 
   const skillsDir = path.join(PLUGIN, "skills");

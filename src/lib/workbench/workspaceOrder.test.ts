@@ -5,11 +5,25 @@ import { applyMove, moveWrites, navigatorOrder, WORKSPACE_SPACING, type MoveIO }
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const group = (id: string, position: number, pinned = false, revision = 1) => ({ id, position, pinned, revision });
-const full = (id: string, position: number, revision = 1): Workspace => ({ id, revision, updated_at: 1, name: id, description: "Keep me", icon: "", color: "", position, pinned: false, archived: false, repository_ids: ["r1"] });
+const full = (id: string, position: number, revision = 1): Workspace => ({
+  id,
+  revision,
+  updated_at: 1,
+  name: id,
+  description: "Keep me",
+  icon: "",
+  color: "",
+  position,
+  pinned: false,
+  archived: false,
+  repository_ids: ["r1"],
+});
 
 describe("navigatorOrder", () => {
   it("draws pinned workspaces first, then by position, with id breaking ties", () => {
-    expect(navigatorOrder([group("c", 1), group("a", 5, true), group("b", 1), group("d", 0)]).map((g) => g.id)).toEqual(["a", "d", "b", "c"]);
+    expect(navigatorOrder([group("c", 1), group("a", 5, true), group("b", 1), group("d", 0)]).map((g) => g.id)).toEqual(
+      ["a", "d", "b", "c"],
+    );
   });
 });
 
@@ -49,12 +63,22 @@ describe("moveWrites", () => {
     for (const id of ids) {
       for (const delta of [-1, 1] as const) {
         const writes = moveWrites(groups, id, delta);
-        const from = ids.indexOf(id), to = from + delta;
-        if (to < 0 || to >= ids.length) { expect(writes).toBeNull(); continue; }
+        const from = ids.indexOf(id),
+          to = from + delta;
+        if (to < 0 || to >= ids.length) {
+          expect(writes).toBeNull();
+          continue;
+        }
         const expected = ids.filter((x) => x !== id);
         expected.splice(to, 0, id);
-        const after = groups.map((g) => ({ ...g, position: writes?.find((w) => w.id === g.id)?.position ?? g.position }));
-        expect(navigatorOrder(after).map((g) => g.id), `${id} ${delta}`).toEqual(expected);
+        const after = groups.map((g) => ({
+          ...g,
+          position: writes?.find((w) => w.id === g.id)?.position ?? g.position,
+        }));
+        expect(
+          navigatorOrder(after).map((g) => g.id),
+          `${id} ${delta}`,
+        ).toEqual(expected);
       }
     }
   });
@@ -62,9 +86,20 @@ describe("moveWrites", () => {
 
 describe("applyMove", () => {
   it("writes only the position, against the revision the navigator showed", async () => {
-    const io: MoveIO = { get: vi.fn(async (id) => full(id, 100)), put: vi.fn(async (input) => ({ ...full(String(input.id), Number(input.position)), revision: 2 })) };
+    const io: MoveIO = {
+      get: vi.fn(async (id) => full(id, 100)),
+      put: vi.fn(async (input) => ({ ...full(String(input.id), Number(input.position)), revision: 2 })),
+    };
     expect(await applyMove([{ id: "a", revision: 1, position: 50 }], io)).toEqual({ written: ["a"], failed: [] });
-    expect(io.put).toHaveBeenCalledWith(expect.objectContaining({ id: "a", expected_revision: 1, position: 50, description: "Keep me", repository_ids: ["r1"] }));
+    expect(io.put).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "a",
+        expected_revision: 1,
+        position: 50,
+        description: "Keep me",
+        repository_ids: ["r1"],
+      }),
+    );
   });
 
   it("refuses a workspace edited since it was drawn, and reports it rather than calling the move done", async () => {
@@ -72,7 +107,13 @@ describe("applyMove", () => {
       get: vi.fn(async (id) => full(id, 100, id === "b" ? 2 : 1)),
       put: vi.fn(async (input) => full(String(input.id), Number(input.position), 2)),
     };
-    const result = await applyMove([{ id: "a", revision: 1, position: 1 }, { id: "b", revision: 1, position: 2 }], io);
+    const result = await applyMove(
+      [
+        { id: "a", revision: 1, position: 1 },
+        { id: "b", revision: 1, position: 2 },
+      ],
+      io,
+    );
     expect(result.written).toEqual(["a"]);
     expect(result.failed).toHaveLength(1);
     expect(result.failed[0]?.id).toBe("b");
@@ -80,15 +121,30 @@ describe("applyMove", () => {
   });
 
   it("does not accept a reply that names another position", async () => {
-    const io: MoveIO = { get: vi.fn(async (id) => full(id, 100)), put: vi.fn(async (input) => full(String(input.id), 7, 2)) };
+    const io: MoveIO = {
+      get: vi.fn(async (id) => full(id, 100)),
+      put: vi.fn(async (input) => full(String(input.id), 7, 2)),
+    };
     const result = await applyMove([{ id: "a", revision: 1, position: 50 }], io);
     expect(result.written).toEqual([]);
     expect(result.failed[0]?.error).toContain("does not match");
   });
 
   it("keeps going past a failed write so the report covers every workspace", async () => {
-    const io: MoveIO = { get: vi.fn(async (id) => { if (id === "a") throw new WorkbenchError("store_error", "busy"); return full(id, 1); }), put: vi.fn(async (input) => full(String(input.id), Number(input.position), 2)) };
-    const result = await applyMove([{ id: "a", revision: 1, position: 5 }, { id: "b", revision: 1, position: 6 }], io);
+    const io: MoveIO = {
+      get: vi.fn(async (id) => {
+        if (id === "a") throw new WorkbenchError("store_error", "busy");
+        return full(id, 1);
+      }),
+      put: vi.fn(async (input) => full(String(input.id), Number(input.position), 2)),
+    };
+    const result = await applyMove(
+      [
+        { id: "a", revision: 1, position: 5 },
+        { id: "b", revision: 1, position: 6 },
+      ],
+      io,
+    );
     expect(result).toMatchObject({ written: ["b"], failed: [{ id: "a" }] });
   });
 });

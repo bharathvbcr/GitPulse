@@ -75,51 +75,298 @@ export function detectLanguageFromPath(filePath: string): SupportedLanguage {
 }
 
 const JS_KEYWORDS = new Set([
-  "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
-  "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally",
-  "for", "from", "function", "get", "if", "implements", "import", "in", "instanceof",
-  "interface", "let", "new", "null", "of", "package", "private", "protected", "public",
-  "return", "set", "static", "super", "switch", "this", "throw", "true", "try", "typeof",
-  "undefined", "var", "void", "while", "with", "yield", "type", "as", "is", "declare",
-  "module", "namespace", "abstract", "readonly", "override", "satisfies"
+  "async",
+  "await",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "from",
+  "function",
+  "get",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "new",
+  "null",
+  "of",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "return",
+  "set",
+  "static",
+  "super",
+  "switch",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "undefined",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+  "type",
+  "as",
+  "is",
+  "declare",
+  "module",
+  "namespace",
+  "abstract",
+  "readonly",
+  "override",
+  "satisfies",
 ]);
 
 const RUST_KEYWORDS = new Set([
-  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-  "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
-  "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super",
-  "trait", "true", "type", "unsafe", "use", "where", "while"
+  "as",
+  "async",
+  "await",
+  "break",
+  "const",
+  "continue",
+  "crate",
+  "dyn",
+  "else",
+  "enum",
+  "extern",
+  "false",
+  "fn",
+  "for",
+  "if",
+  "impl",
+  "in",
+  "let",
+  "loop",
+  "match",
+  "mod",
+  "move",
+  "mut",
+  "pub",
+  "ref",
+  "return",
+  "self",
+  "Self",
+  "static",
+  "struct",
+  "super",
+  "trait",
+  "true",
+  "type",
+  "unsafe",
+  "use",
+  "where",
+  "while",
 ]);
 
 const PYTHON_KEYWORDS = new Set([
-  "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
-  "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import",
-  "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return",
-  "True", "try", "while", "with", "yield"
+  "and",
+  "as",
+  "assert",
+  "async",
+  "await",
+  "break",
+  "class",
+  "continue",
+  "def",
+  "del",
+  "elif",
+  "else",
+  "except",
+  "False",
+  "finally",
+  "for",
+  "from",
+  "global",
+  "if",
+  "import",
+  "in",
+  "is",
+  "lambda",
+  "None",
+  "nonlocal",
+  "not",
+  "or",
+  "pass",
+  "raise",
+  "return",
+  "True",
+  "try",
+  "while",
+  "with",
+  "yield",
 ]);
 
 const GO_KEYWORDS = new Set([
-  "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough",
-  "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range",
-  "return", "select", "struct", "switch", "type", "var", "true", "false", "nil"
+  "break",
+  "case",
+  "chan",
+  "const",
+  "continue",
+  "default",
+  "defer",
+  "else",
+  "fallthrough",
+  "for",
+  "func",
+  "go",
+  "goto",
+  "if",
+  "import",
+  "interface",
+  "map",
+  "package",
+  "range",
+  "return",
+  "select",
+  "struct",
+  "switch",
+  "type",
+  "var",
+  "true",
+  "false",
+  "nil",
 ]);
 
 const SQL_KEYWORDS = new Set([
-  "select", "from", "where", "insert", "into", "update", "delete", "create", "drop",
-  "table", "alter", "add", "join", "inner", "left", "right", "full", "outer", "on",
-  "group", "by", "order", "having", "limit", "offset", "union", "all", "distinct",
-  "as", "and", "or", "not", "in", "is", "null", "like", "exists", "between", "case",
-  "when", "then", "else", "end", "cast", "primary", "key", "foreign", "references"
+  "select",
+  "from",
+  "where",
+  "insert",
+  "into",
+  "update",
+  "delete",
+  "create",
+  "drop",
+  "table",
+  "alter",
+  "add",
+  "join",
+  "inner",
+  "left",
+  "right",
+  "full",
+  "outer",
+  "on",
+  "group",
+  "by",
+  "order",
+  "having",
+  "limit",
+  "offset",
+  "union",
+  "all",
+  "distinct",
+  "as",
+  "and",
+  "or",
+  "not",
+  "in",
+  "is",
+  "null",
+  "like",
+  "exists",
+  "between",
+  "case",
+  "when",
+  "then",
+  "else",
+  "end",
+  "cast",
+  "primary",
+  "key",
+  "foreign",
+  "references",
 ]);
 
 const COMMON_TYPES = new Set([
-  "string", "number", "boolean", "symbol", "bigint", "any", "unknown", "never", "void",
-  "object", "Array", "Record", "Promise", "Set", "Map", "Date", "RegExp", "Function",
-  "Error", "Uint8Array", "Int32Array", "Float64Array", "i8", "i16", "i32", "i64", "i128",
-  "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char",
-  "str", "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "Cell", "RefCell",
-  "int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64",
-  "uintptr", "float32", "float64", "complex64", "complex128", "byte", "rune", "error"
+  "string",
+  "number",
+  "boolean",
+  "symbol",
+  "bigint",
+  "any",
+  "unknown",
+  "never",
+  "void",
+  "object",
+  "Array",
+  "Record",
+  "Promise",
+  "Set",
+  "Map",
+  "Date",
+  "RegExp",
+  "Function",
+  "Error",
+  "Uint8Array",
+  "Int32Array",
+  "Float64Array",
+  "i8",
+  "i16",
+  "i32",
+  "i64",
+  "i128",
+  "isize",
+  "u8",
+  "u16",
+  "u32",
+  "u64",
+  "u128",
+  "usize",
+  "f32",
+  "f64",
+  "bool",
+  "char",
+  "str",
+  "String",
+  "Vec",
+  "Option",
+  "Result",
+  "Box",
+  "Rc",
+  "Arc",
+  "Cell",
+  "RefCell",
+  "int",
+  "int8",
+  "int16",
+  "int32",
+  "int64",
+  "uint",
+  "uint8",
+  "uint16",
+  "uint32",
+  "uint64",
+  "uintptr",
+  "float32",
+  "float64",
+  "complex64",
+  "complex128",
+  "byte",
+  "rune",
+  "error",
 ]);
 
 /**
@@ -140,9 +387,7 @@ const COMMON_TYPES = new Set([
  * inside it. The Rust line counter (`analyzer/loc_counter.rs`) carries the
  * same state for the same reason; this is the viewer's half of it.
  */
-export type LineCarry =
-  | null
-  | { kind: "block"; close: string; type: "comment" | "string" };
+export type LineCarry = null | { kind: "block"; close: string; type: "comment" | "string" };
 
 export interface TokenizedLine {
   tokens: SyntaxToken[];
@@ -407,10 +652,7 @@ export function tokenizeLineWithCarry(
       let type: TokenType = "text";
       const lower = word.toLowerCase();
 
-      if (
-        (language === "typescript" || language === "javascript" || language === "svelte") &&
-        JS_KEYWORDS.has(word)
-      ) {
+      if ((language === "typescript" || language === "javascript" || language === "svelte") && JS_KEYWORDS.has(word)) {
         type = "keyword";
       } else if (language === "rust" && RUST_KEYWORDS.has(word)) {
         type = "keyword";
@@ -498,10 +740,7 @@ export function tokenizeLine(line: string, language: SupportedLanguage): SyntaxT
  * to the bottom eventually costs one whole pass — once — and every scroll
  * inside already-visited territory costs nothing.
  */
-export function createCarryIndex(
-  lines: readonly string[],
-  language: SupportedLanguage,
-): (index: number) => LineCarry {
+export function createCarryIndex(lines: readonly string[], language: SupportedLanguage): (index: number) => LineCarry {
   // carries[n] is the state line n STARTS in; line 0 starts clean.
   const carries: LineCarry[] = [null];
   let computedTo = 0;
@@ -509,11 +748,7 @@ export function createCarryIndex(
     if (index <= 0) return null;
     const target = Math.min(index, lines.length);
     while (computedTo < target) {
-      const carry = tokenizeLineWithCarry(
-        lines[computedTo] ?? "",
-        language,
-        carries[computedTo] ?? null,
-      ).carry;
+      const carry = tokenizeLineWithCarry(lines[computedTo] ?? "", language, carries[computedTo] ?? null).carry;
       computedTo += 1;
       carries[computedTo] = carry;
     }
@@ -521,10 +756,7 @@ export function createCarryIndex(
   };
 }
 
-export function carryPrefix(
-  lines: readonly string[],
-  language: SupportedLanguage,
-): LineCarry[] {
+export function carryPrefix(lines: readonly string[], language: SupportedLanguage): LineCarry[] {
   const carries: LineCarry[] = new Array(lines.length);
   let carry: LineCarry = null;
   for (let index = 0; index < lines.length; index += 1) {

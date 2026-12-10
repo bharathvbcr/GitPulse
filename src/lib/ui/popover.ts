@@ -214,7 +214,10 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     if (!isNodeLike(active) || !node.contains(active)) return false;
     const field = active as { tagName?: string; type?: string; isContentEditable?: boolean };
     if (field.isContentEditable === true || field.tagName === "TEXTAREA") return true;
-    return field.tagName === "INPUT" && !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/i.test(field.type ?? "text");
+    return (
+      field.tagName === "INPUT" &&
+      !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/i.test(field.type ?? "text")
+    );
   };
 
   /**
@@ -279,8 +282,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       const gap = anchor.gap ?? 0;
       // A rect missing its right edge (a renderer-less test double) keeps the
       // start alignment rather than handing the clamp a NaN.
-      x =
-        anchor.align === "end" && Number.isFinite(rect.right) ? rect.right - width : rect.left;
+      x = anchor.align === "end" && Number.isFinite(rect.right) ? rect.right - width : rect.left;
       // "above" is expressed as a top, not a bottom, so one clamp covers both
       // placements. With a measured height the panel still grows upward as
       // its content grows — and, unlike a raw `bottom:`, it cannot grow off
@@ -297,14 +299,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
       y = useAbove ? above : below;
     }
 
-    const clamped = clampMenuPosition(
-      x,
-      y,
-      width,
-      height,
-      window.innerWidth - inset,
-      window.innerHeight - inset,
-    );
+    const clamped = clampMenuPosition(x, y, width, height, window.innerWidth - inset, window.innerHeight - inset);
     node.style.left = `${Math.max(inset, clamped.left)}px`;
     node.style.top = `${Math.max(inset, clamped.top)}px`;
   };
@@ -348,9 +343,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     for (const [kind, registration] of Object.entries(registrations)) {
       const [type, handler, capture] = registration;
       window.addEventListener(type, handler, capture);
-      active.set(kind as ListenerKind, () =>
-        window.removeEventListener(type, handler, capture),
-      );
+      active.set(kind as ListenerKind, () => window.removeEventListener(type, handler, capture));
     }
   };
 

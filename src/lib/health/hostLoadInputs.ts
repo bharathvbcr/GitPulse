@@ -38,7 +38,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Swap used",
     description:
       "How much of this computer's memory has spilled to swap on disk, as a multiple of its physical memory. A machine this far into swap slows to a crawl and can hang, even while the system still reports normal memory pressure.",
-    rule: { unit: "x memory", step: 0.05, max: 8, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "x memory",
+      step: 0.05,
+      max: 8,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -47,7 +54,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Memory compressor",
     description:
       "How full the memory compressor is, as a fraction of its segment limit. The 2026-10-07 panic happened with it full.",
-    rule: { unit: "of limit", step: 0.05, max: 1, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "of limit",
+      step: 0.05,
+      max: 1,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -56,7 +70,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "CPU load",
     description:
       "The 1-minute load average per logical CPU. A load of 1.0 per CPU keeps every core busy; far above that, work is queuing.",
-    rule: { unit: "per CPU", step: 0.5, max: 256, lowerIsWorse: false, elevatedLabel: "Slow background work at", severeLabel: "Refuse launches at" },
+    rule: {
+      unit: "per CPU",
+      step: 0.5,
+      max: 256,
+      lowerIsWorse: false,
+      elevatedLabel: "Slow background work at",
+      severeLabel: "Refuse launches at",
+    },
     canRefuse: true,
   },
   {
@@ -72,7 +93,8 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     id: "battery",
     settingId: "host-load-battery",
     label: "Battery power",
-    description: "Running on battery counts as elevated, so background work is slowed to save power. It never refuses a launch.",
+    description:
+      "Running on battery counts as elevated, so background work is slowed to save power. It never refuses a launch.",
     rule: null,
     canRefuse: false,
   },
@@ -82,7 +104,14 @@ export const INPUT_SPECS: readonly InputSpec[] = [
     label: "Free disk space",
     description:
       "Free space on the volume Waylode keeps its state on, which is what slows background work and refuses launches; the command gate checks the volume an agent's command runs in. Lower is worse: below the first number background work is slowed, below the second launches may be refused. Swap files share this space, so by default both numbers follow this computer's memory: half of it and a quarter of it, never under 20 and 10 GiB. A number you set is kept as you set it.",
-    rule: { unit: "GiB free", step: 1, max: 1_048_576, lowerIsWorse: true, elevatedLabel: "Slow background work below", severeLabel: "Refuse launches below" },
+    rule: {
+      unit: "GiB free",
+      step: 1,
+      max: 1_048_576,
+      lowerIsWorse: true,
+      elevatedLabel: "Slow background work below",
+      severeLabel: "Refuse launches below",
+    },
     canRefuse: true,
   },
 ];

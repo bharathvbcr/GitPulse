@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  STATUS_BAR_MODES,
-  isStatusBarMode,
-  resolveStatusBarMode,
-  type StatusBarSignals,
-} from "./statusBarMode";
+import { STATUS_BAR_MODES, isStatusBarMode, resolveStatusBarMode, type StatusBarSignals } from "./statusBarMode";
 
 const quiet: StatusBarSignals = {
   operationParked: false,
@@ -26,9 +21,7 @@ describe("resolveStatusBarMode", () => {
   it("honours full and compact untouched, quiet or not", () => {
     for (const mode of ["full", "minimal"] as const) {
       expect(resolveStatusBarMode(mode, quiet)).toEqual({ mode, forced: false });
-      expect(
-        resolveStatusBarMode(mode, { ...quiet, conflictedCount: 3 }),
-      ).toEqual({ mode, forced: false });
+      expect(resolveStatusBarMode(mode, { ...quiet, conflictedCount: 3 })).toEqual({ mode, forced: false });
     }
   });
 
@@ -50,6 +43,8 @@ describe("resolveStatusBarMode", () => {
   });
 
   it("does not force on a negative or absent count or non-refusing host load", () => {
-    expect(resolveStatusBarMode("hidden", { ...quiet, conflictedCount: 0, hostLoadRefusing: false }).forced).toBe(false);
+    expect(resolveStatusBarMode("hidden", { ...quiet, conflictedCount: 0, hostLoadRefusing: false }).forced).toBe(
+      false,
+    );
   });
 });

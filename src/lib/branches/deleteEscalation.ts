@@ -10,11 +10,7 @@ import type { BranchInfo } from "./types";
  * by retrying with `-D`, so only that case earns an escalation prompt —
  * everything else would just bounce off the same server-side guard.
  */
-export type DeleteFailureKind =
-  | "unmerged"
-  | "default-branch"
-  | "worktree-checked-out"
-  | "other";
+export type DeleteFailureKind = "unmerged" | "default-branch" | "worktree-checked-out" | "other";
 
 export interface DeleteFailureDecision {
   kind: DeleteFailureKind;
@@ -28,10 +24,7 @@ export interface DeleteFailureDecision {
   message: string | null;
 }
 
-type EscalationBranch = Pick<
-  BranchInfo,
-  "name" | "commits_ahead_of_base" | "is_gone" | "compared_to"
->;
+type EscalationBranch = Pick<BranchInfo, "name" | "commits_ahead_of_base" | "is_gone" | "compared_to">;
 
 /** Wording git emits when `branch -d` hits an unmerged branch (case drifted across versions). */
 const UNMERGED_MARKER = "not fully merged";
@@ -73,10 +66,7 @@ function unmergedMessage(branch: EscalationBranch): string {
   );
 }
 
-export function escalateDeleteDecision(
-  errorText: string,
-  branch: EscalationBranch,
-): DeleteFailureDecision {
+export function escalateDeleteDecision(errorText: string, branch: EscalationBranch): DeleteFailureDecision {
   const kind = classifyDeleteFailure(errorText);
   switch (kind) {
     case "unmerged":

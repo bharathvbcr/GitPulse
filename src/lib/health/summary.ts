@@ -31,11 +31,7 @@
 
 import { formatAuditCounts, formatAuditCoverage, normalizeSeverity } from "./format";
 import { coverageGap, inventoryOnlyTruncation, observedTotal } from "./report";
-import type {
-  CodeScanningReport,
-  DependabotReport,
-  DepsHealthReport,
-} from "./types";
+import type { CodeScanningReport, DependabotReport, DepsHealthReport } from "./types";
 import type { CodeintelStatus } from "../codeintel/types";
 import { verdict as secretsVerdict } from "../secrets/summary";
 import type { SecretsReport } from "../secrets/types";
@@ -179,8 +175,7 @@ function vulnerabilityFacet(report: DepsHealthReport): HealthFacet {
   }
 
   const found = auditFindingTone(report);
-  const counts =
-    report.audit.total === 0 ? "none found" : formatAuditCounts(report.audit);
+  const counts = report.audit.total === 0 ? "none found" : formatAuditCounts(report.audit);
 
   if (!complete) {
     return {
@@ -197,10 +192,7 @@ function vulnerabilityFacet(report: DepsHealthReport): HealthFacet {
     label,
     value: counts,
     tone: found,
-    caveat:
-      found === "clear"
-        ? undefined
-        : `${counts} reported by the completed local audit.`,
+    caveat: found === "clear" ? undefined : `${counts} reported by the completed local audit.`,
   };
 }
 
@@ -212,11 +204,7 @@ function vulnerabilityFacet(report: DepsHealthReport): HealthFacet {
  * and the panel previously derived them in two hand-written copies that had
  * already drifted once.
  */
-function githubFacet(
-  id: string,
-  label: string,
-  report: DependabotReport | CodeScanningReport | null,
-): HealthFacet {
+function githubFacet(id: string, label: string, report: DependabotReport | CodeScanningReport | null): HealthFacet {
   if (!report) {
     return {
       id,
@@ -227,8 +215,7 @@ function githubFacet(
     };
   }
   if (!report.available) {
-    const why =
-      report.error?.trim() || report.unavailable_reason || "reason not reported";
+    const why = report.error?.trim() || report.unavailable_reason || "reason not reported";
     return {
       id,
       label,
@@ -359,10 +346,7 @@ function outdatedFacet(report: DepsHealthReport): HealthFacet {
   };
 }
 
-function deadCodeFacet(
-  codegraph: CodeintelStatus | null,
-  deadCode: DeadCodeSummaryInput | null,
-): HealthFacet {
+function deadCodeFacet(codegraph: CodeintelStatus | null, deadCode: DeadCodeSummaryInput | null): HealthFacet {
   const id = "dead-code";
   const label = "Dead code";
   if (!codegraph || !codegraph.available) {
@@ -371,9 +355,7 @@ function deadCodeFacet(
       label,
       value: "no code map",
       tone: "unknown",
-      caveat: `Dead-code detection has no code map to read${
-        codegraph?.reason ? `: ${codegraph.reason}` : ""
-      }.`,
+      caveat: `Dead-code detection has no code map to read${codegraph?.reason ? `: ${codegraph.reason}` : ""}.`,
     };
   }
   if (!deadCode || !deadCode.available) {
@@ -402,8 +384,7 @@ function deadCodeFacet(
       label,
       value: `${deadCode.total}+ candidates`,
       tone: "unknown",
-      caveat:
-        "The dead-symbol query stopped at its token budget, so its result is a floor and not an all-clear.",
+      caveat: "The dead-symbol query stopped at its token budget, so its result is a floor and not an all-clear.",
     };
   }
   if (deadCode.total === 0) return { id, label, value: "none", tone: "clear" };
@@ -412,9 +393,7 @@ function deadCodeFacet(
     label,
     value: `${deadCode.total} candidates`,
     tone: "note",
-    caveat: `${deadCode.total} unreferenced ${
-      deadCode.total === 1 ? "symbol" : "symbols"
-    } in the indexed graph.`,
+    caveat: `${deadCode.total} unreferenced ${deadCode.total === 1 ? "symbol" : "symbols"} in the indexed graph.`,
   };
 }
 
@@ -448,9 +427,7 @@ export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
 
   const tone = worstTone(facets.map((facet) => facet.tone));
 
-  const caveats = facets
-    .filter((facet) => facet.tone !== "clear" && facet.caveat)
-    .map((facet) => facet.caveat!);
+  const caveats = facets.filter((facet) => facet.tone !== "clear" && facet.caveat).map((facet) => facet.caveat!);
 
   // Scan-wide truncation is not any one facet's: `cap_report` can drop rows
   // from several sections at once, and the notices name the resource.
@@ -471,14 +448,9 @@ export function summarizeHealth(input: HealthSummaryInput): HealthSummary {
   }
 
   const worstFacets = facets.filter((facet) => facet.tone === tone);
-  const list = worstFacets
-    .map((facet) => `${facet.label} ${facet.value}`)
-    .join(" · ");
+  const list = worstFacets.map((facet) => `${facet.label} ${facet.value}`).join(" · ");
 
-  const headline =
-    tone === "clear"
-      ? "Every scan completed with no findings."
-      : `${HEADLINE_PREFIX[tone]}: ${list}`;
+  const headline = tone === "clear" ? "Every scan completed with no findings." : `${HEADLINE_PREFIX[tone]}: ${list}`;
 
   return {
     tone,

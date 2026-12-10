@@ -44,9 +44,7 @@ describe("DiagnosticsModal", () => {
     expect(body).toContain("Clear frontend");
     // The frontend can be empty immediately after a backend crash. Copy must
     // remain available so the durable log can still be exported after relaunch.
-    expect(source).not.toContain(
-      'onclick={copyReport} disabled={$diagnostics.length === 0}',
-    );
+    expect(source).not.toContain("onclick={copyReport} disabled={$diagnostics.length === 0}");
     const copyLabel = body.indexOf("<span>Copy report</span>");
     const copyButton = body.lastIndexOf("<button", copyLabel);
     expect(copyLabel).toBeGreaterThan(copyButton);
@@ -161,11 +159,7 @@ describe("withBackendLogSection", () => {
 });
 
 describe("DiagnosticsModal backend log context", () => {
-  const persisted = (
-    path: string,
-    lines: string[] = [],
-    degraded: string | null = null,
-  ) => ({ path, lines, degraded });
+  const persisted = (path: string, lines: string[] = [], degraded: string | null = null) => ({ path, lines, degraded });
 
   it("loads both backend sources together while the modal is open", () => {
     const load = source.indexOf("async function loadBackendContext");
@@ -183,25 +177,17 @@ describe("DiagnosticsModal backend log context", () => {
   });
 
   it("classifies healthy, empty, degraded and wholly unavailable reads distinctly", () => {
-    expect(classifyBackendDiagnostics(null, ["current"], persisted("/logs/app.log"))).toBe(
-      "healthy",
-    );
+    expect(classifyBackendDiagnostics(null, ["current"], persisted("/logs/app.log"))).toBe("healthy");
     expect(classifyBackendDiagnostics(null, [], persisted("/logs/app.log"))).toBe("empty");
-    expect(
-      classifyBackendDiagnostics(null, [], persisted("/logs/app.log", [], "write failed")),
-    ).toBe("degraded");
-    expect(
-      classifyBackendDiagnostics("memory IPC failed", [], persisted("", [], "read failed")),
-    ).toBe("unavailable");
+    expect(classifyBackendDiagnostics(null, [], persisted("/logs/app.log", [], "write failed"))).toBe("degraded");
+    expect(classifyBackendDiagnostics("memory IPC failed", [], persisted("", [], "read failed"))).toBe("unavailable");
   });
 
   it("rejects a response from an earlier opening or a closed dialog", () => {
     expect(isCurrentBackendLoad(4, 4, true)).toBe(true);
     expect(isCurrentBackendLoad(3, 4, true)).toBe(false);
     expect(isCurrentBackendLoad(4, 4, false)).toBe(false);
-    expect(source).toContain(
-      "isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)",
-    );
+    expect(source).toContain("isCurrentBackendLoad(generation, backendLoadGeneration, isOpen)");
   });
 
   it("states every backend condition and keeps the durable section in copied reports", () => {
@@ -245,12 +231,8 @@ describe("DiagnosticsModal backend log context", () => {
 describe("DiagnosticsModal empty state under a severity filter", () => {
   it("says entries are hidden by the filter instead of claiming nothing was recorded", () => {
     // One warning in the ring, filter = errors: the list is empty but the ring is not.
-    expect(hiddenByFilterNotice("error", 1)).toBe(
-      "No errors recorded. 1 other entry hidden by this filter.",
-    );
-    expect(hiddenByFilterNotice("warning", 3)).toBe(
-      "No warnings recorded. 3 other entries hidden by this filter.",
-    );
+    expect(hiddenByFilterNotice("error", 1)).toBe("No errors recorded. 1 other entry hidden by this filter.");
+    expect(hiddenByFilterNotice("warning", 3)).toBe("No warnings recorded. 3 other entries hidden by this filter.");
   });
 
   it("keeps the plain empty text for a genuinely empty ring or no filter", () => {

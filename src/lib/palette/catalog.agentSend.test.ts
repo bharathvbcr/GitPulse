@@ -15,8 +15,13 @@ vi.mock("../terminal/sendFromPage", () => ({ sendToAgentFromPage }));
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
 const ready = (patch: Partial<RepoState> = {}) =>
   snapshot({
-    activeTabId: "tab-1", currentPath: "/repo", currentBranch: "main", isLoading: false, isBare: false,
-    operation: { operation: null, probeFailed: false }, ...patch,
+    activeTabId: "tab-1",
+    currentPath: "/repo",
+    currentBranch: "main",
+    isLoading: false,
+    isBare: false,
+    operation: { operation: null, probeFailed: false },
+    ...patch,
   } as Partial<RepoState>);
 const find = (state: RepoState, id: string) => {
   const command = buildCommands(state, () => {}).find((item) => item.id === id);
@@ -43,7 +48,14 @@ describe("palette: send code to an agent", () => {
     }
     const reference = vi.fn();
     const content = vi.fn();
-    setActiveSelection(owner, { path: "src/a.ts", startLine: 4, endLine: 9, sendReference: reference, sendContent: content, addToTray() {} });
+    setActiveSelection(owner, {
+      path: "src/a.ts",
+      startLine: 4,
+      endLine: 9,
+      sendReference: reference,
+      sendContent: content,
+      addToTray() {},
+    });
     const send = find(ready(), "agent-send-selection");
     expect(send.disabledReason).toBeUndefined();
     expect(send.description).toContain("src/a.ts L4–9");
@@ -78,10 +90,18 @@ describe("palette: the active file", () => {
   it("opens it in a terminal split by asking the panel first and then showing the dock", async () => {
     expect(find(ready(), "file-open-in-terminal-split").disabledReason).toBe("Open a file in Explorer first.");
     const calls: string[] = [];
-    const request = vi.spyOn(terminalLaunchRequests, "requestFile").mockImplementation(async () => void calls.push("request"));
-    vi.spyOn(repoStore, "setTerminalOpen").mockImplementation(() => { calls.push("dock"); return true; });
+    const request = vi
+      .spyOn(terminalLaunchRequests, "requestFile")
+      .mockImplementation(async () => void calls.push("request"));
+    vi.spyOn(repoStore, "setTerminalOpen").mockImplementation(() => {
+      calls.push("dock");
+      return true;
+    });
     const current = ready({ selectedFilePath: "src/a.ts" });
-    vi.spyOn(repoStore, "subscribe").mockImplementation((listener) => { listener(current); return () => {}; });
+    vi.spyOn(repoStore, "subscribe").mockImplementation((listener) => {
+      listener(current);
+      return () => {};
+    });
     await find(current, "file-open-in-terminal-split").action();
     expect(request).toHaveBeenCalledWith("/repo", "src/a.ts", null, null, undefined, { mode: "split", focus: true });
     expect(calls).toEqual(["request", "dock"]);

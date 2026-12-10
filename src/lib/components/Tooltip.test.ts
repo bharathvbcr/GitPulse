@@ -3,10 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "Tooltip.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Tooltip.svelte"), "utf8");
 
 describe("Tooltip canvas hover", () => {
   it("resolves anchors through tooltipAnchorFromTarget so a canvas does not inherit a gutter title", () => {
@@ -74,7 +71,9 @@ describe("Tooltip section shortcuts", () => {
     expect(source).toContain("destinationGuide(key, get(hostPlatform).os, guideContext())");
     // The card counts and maps sections the way the header and the key
     // handler do: turned-off features, hidden sections, the open view.
-    expect(source).toMatch(/function guideContext\(\)[\s\S]*activeView: repo\.activeTab[\s\S]*disabled: get\(featureStore\)\.disabled[\s\S]*hiddenSections: get\(interfaceStore\)\.hiddenSections/);
+    expect(source).toMatch(
+      /function guideContext\(\)[\s\S]*activeView: repo\.activeTab[\s\S]*disabled: get\(featureStore\)\.disabled[\s\S]*hiddenSections: get\(interfaceStore\)\.hiddenSections/,
+    );
   });
 });
 

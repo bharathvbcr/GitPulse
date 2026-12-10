@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  branchAgeInDays,
-  branchHealth,
-  DEFAULT_BRANCH_HEALTH_THRESHOLDS,
-  needsAttention,
-} from "./health";
+import { branchAgeInDays, branchHealth, DEFAULT_BRANCH_HEALTH_THRESHOLDS, needsAttention } from "./health";
 import type { BranchInfo } from "./types";
 
 const NOW = new Date(2026, 5, 1, 12, 0, 0, 0).getTime();
@@ -123,10 +118,7 @@ describe("branch health verdicts", () => {
   });
 
   it("reports a branch ahead and behind its base as diverged", () => {
-    const health = branchHealth(
-      branch({ commits_ahead_of_base: 3, commits_behind_base: 5 }),
-      NOW,
-    );
+    const health = branchHealth(branch({ commits_ahead_of_base: 3, commits_behind_base: 5 }), NOW);
     expect(health.code).toBe("diverged");
     expect(health.level).toBe("warn");
     expect(health.detail).toContain("3 commits ahead");
@@ -152,20 +144,14 @@ describe("branch health verdicts", () => {
   });
 
   it("reports a local branch with no upstream as unpublished, not broken", () => {
-    const health = branchHealth(
-      branch({ upstream: null, commits_ahead_of_base: 2, commits_behind_base: 0 }),
-      NOW,
-    );
+    const health = branchHealth(branch({ upstream: null, commits_ahead_of_base: 2, commits_behind_base: 0 }), NOW);
     expect(health.code).toBe("unpublished");
     expect(health.level).toBe("info");
     expect(needsAttention(health)).toBe(false);
   });
 
   it("never calls the default branch merged or behind", () => {
-    const health = branchHealth(
-      branch({ is_default: true, commits_ahead_of_base: 0, commits_behind_base: 9 }),
-      NOW,
-    );
+    const health = branchHealth(branch({ is_default: true, commits_ahead_of_base: 0, commits_behind_base: 9 }), NOW);
     // It is the base; measuring it against itself says nothing.
     expect(health.code).toBe("healthy");
     expect(needsAttention(health)).toBe(false);

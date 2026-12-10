@@ -116,10 +116,10 @@ export function createCommitGraphWriteFlow(options: {
       const plan = step.plan;
       move({ phase: "running", plan, cancelling: false });
       try {
-        const result = await options.invoke<Guarded<CommitGraphWriteOutcome>>(
-          "cmd_commit_graph_write",
-          { repoPath: target(), confirmedArgv: plan.argv },
-        );
+        const result = await options.invoke<Guarded<CommitGraphWriteOutcome>>("cmd_commit_graph_write", {
+          repoPath: target(),
+          confirmedArgv: plan.argv,
+        });
         move({ phase: "done", outcome: result.output });
         options.onWritten?.(result.output);
       } catch (error) {

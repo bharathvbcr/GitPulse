@@ -1,13 +1,7 @@
 import { formatAuditCounts, formatAuditCoverage } from "./format";
 import { cappedSuffix, observedTotal as observedScanTotal } from "../scan/limits";
 import { safeText } from "../terminal/agentPromptText";
-import type {
-  CodeScanningReport,
-  DeadCodeFinding,
-  DeadCodeReport,
-  DependabotReport,
-  DepsHealthReport,
-} from "./types";
+import type { CodeScanningReport, DeadCodeFinding, DeadCodeReport, DependabotReport, DepsHealthReport } from "./types";
 
 function line(items: (string | undefined | null)[]): string {
   return items.filter((item) => item !== undefined && item !== null && item !== "").join(" · ");
@@ -19,9 +13,7 @@ function deadCodeItems(deadCode: DeadCodeReport): DeadCodeFinding[] {
 
 function deadCodeObservedTotal(deadCode: DeadCodeReport, shown: number): number {
   const total =
-    typeof deadCode.total === "number" && Number.isFinite(deadCode.total)
-      ? Math.max(0, Math.trunc(deadCode.total))
-      : 0;
+    typeof deadCode.total === "number" && Number.isFinite(deadCode.total) ? Math.max(0, Math.trunc(deadCode.total)) : 0;
   return Math.max(total, shown);
 }
 
@@ -38,8 +30,7 @@ export function formatDeadCodeStatus(item: DeadCodeFinding): string {
 /** Fail closed for legacy or unspecified cap provenance. */
 export function inventoryOnlyTruncation(report: DepsHealthReport): boolean {
   const notices = report.limit_notices ?? [];
-  return report.truncated && notices.length > 0
-    && notices.every((notice) => notice.inventory_only === true);
+  return report.truncated && notices.length > 0 && notices.every((notice) => notice.inventory_only === true);
 }
 
 /**
@@ -50,11 +41,7 @@ export function inventoryOnlyTruncation(report: DepsHealthReport): boolean {
  * Thin adapter over the shared reader in `scan/limits`; the coverage report
  * asks the same question of its own notices.
  */
-export function observedTotal(
-  report: DepsHealthReport,
-  resource: string,
-  retained: number,
-): number {
+export function observedTotal(report: DepsHealthReport, resource: string, retained: number): number {
   return observedScanTotal(report, resource, retained);
 }
 
@@ -197,9 +184,7 @@ export function formatHealthReport(
     composer: "composer-audit",
     "bundler-audit": "bundler-audit",
   };
-  const localScanners = (report.scanners_ran ?? []).map(
-    (scanner) => scannerLabels[scanner] ?? safeText(scanner),
-  );
+  const localScanners = (report.scanners_ran ?? []).map((scanner) => scannerLabels[scanner] ?? safeText(scanner));
   const scanners = [
     ...localScanners,
     dependabot?.available ? "github-dependabot" : null,
@@ -222,9 +207,10 @@ export function formatHealthReport(
   const auditsRan = (report.scanners_ran ?? []).length > 0;
   const auditComplete = report.audit_complete === true;
   const outdatedTotal = observedTotal(report, "outdated npm packages", report.outdated.length);
-  const auditSummary = auditsRan || auditComplete
-    ? formatAuditCounts(report.audit, { complete: auditComplete, ran: auditsRan })
-    : `audit did not run${skipped.length > 0 ? ` (CLI missing: ${skipped.join(", ")})` : ""}`;
+  const auditSummary =
+    auditsRan || auditComplete
+      ? formatAuditCounts(report.audit, { complete: auditComplete, ran: auditsRan })
+      : `audit did not run${skipped.length > 0 ? ` (CLI missing: ${skipped.join(", ")})` : ""}`;
   out.push(`Audit summary: ${auditSummary}; ${outdatedTotal} outdated npm package(s).`);
   const coverageLine = formatAuditCoverage(report.audit_coverage);
   if (coverageLine) out.push(`Audit coverage: ${coverageLine}.`);
@@ -239,14 +225,10 @@ export function formatHealthReport(
   // failed" are different facts and a reader acts on them differently.
   const failed = failedAudits(report);
   if (failed.length > 0) {
-    out.push(
-      `NOTE: checks that ran and FAILED: ${failed.join(", ")}. The counts above are not complete coverage.`,
-    );
+    out.push(`NOTE: checks that ran and FAILED: ${failed.join(", ")}. The counts above are not complete coverage.`);
   }
   if (dependabot?.available) {
-    out.push(
-      `GitHub Dependabot: ${dependabot.truncated ? "at least " : ""}${dependabot.alerts.length} open alert(s).`,
-    );
+    out.push(`GitHub Dependabot: ${dependabot.truncated ? "at least " : ""}${dependabot.alerts.length} open alert(s).`);
   }
   if (codeScanning?.available) {
     out.push(
@@ -272,18 +254,16 @@ export function formatHealthReport(
       `Dead-code check couldn't run${deadCode.reason ? `: ${safeText(deadCode.reason)}` : ""}. That is not the same as finding no unreferenced symbols.`,
     );
   } else if (deadCode?.available && deadItems.length === 0 && deadCode.truncated) {
-    out.push(
-      "The dead-symbol query stopped at its token budget before returning anything; this is not an all-clear.",
-    );
+    out.push("The dead-symbol query stopped at its token budget before returning anything; this is not an all-clear.");
   } else if (deadCode?.available && deadItems.length === 0 && !incompleteWalk) {
     out.push("Dead-code candidates: 0 symbol(s).");
   } else if (deadCode?.available) {
-    out.push(
-      `Dead-code candidates: ${deadCode.truncated ? "at least " : ""}${deadTotal} symbol(s).`,
-    );
+    out.push(`Dead-code candidates: ${deadCode.truncated ? "at least " : ""}${deadTotal} symbol(s).`);
   }
   if (incompleteWalk) {
-    out.push(`NOTE: dead-code analysis is incomplete: ${safeText(incompleteWalk)}. Missing callers can produce false positives; this is not an all-clear.`);
+    out.push(
+      `NOTE: dead-code analysis is incomplete: ${safeText(incompleteWalk)}. Missing callers can produce false positives; this is not an all-clear.`,
+    );
   }
   if (inventoryOnlyTruncation(report)) {
     out.push("NOTE: Inventory display was capped; audit target coverage is reported separately above.");
@@ -306,7 +286,10 @@ export function formatHealthReport(
   }
 
   if (report.vulnerabilities.length > 0) {
-    out.push("", `## Vulnerabilities (${report.audit.total}${cappedSuffix(report.audit.total, report.vulnerabilities.length)})`);
+    out.push(
+      "",
+      `## Vulnerabilities (${report.audit.total}${cappedSuffix(report.audit.total, report.vulnerabilities.length)})`,
+    );
     for (const vuln of report.vulnerabilities) {
       out.push(
         `- [${safeText(vuln.severity)}] ${safeText(vuln.ecosystem)}/${safeText(vuln.name)}${vuln.range ? ` ${safeText(vuln.range)}` : ""} — ${safeText(vuln.title)}`,
@@ -330,9 +313,7 @@ export function formatHealthReport(
         line([
           ids ? `ids: ${ids}` : undefined,
           alert.manifest_path ? `manifest: ${safeText(alert.manifest_path)}` : undefined,
-          alert.first_patched
-            ? `fix available: ${safeText(alert.first_patched)}`
-            : "fix available: none reported",
+          alert.first_patched ? `fix available: ${safeText(alert.first_patched)}` : "fix available: none reported",
           alert.url ? `alert: ${safeText(alert.url)}` : undefined,
         ]),
       );
@@ -347,9 +328,7 @@ export function formatHealthReport(
     for (const alert of codeScanning.alerts) {
       const rule = safeText(alert.rule_id || alert.rule_name || "rule");
       const location =
-        alert.path && alert.start_line > 0
-          ? `${safeText(alert.path)}:${alert.start_line}`
-          : safeText(alert.path);
+        alert.path && alert.start_line > 0 ? `${safeText(alert.path)}:${alert.start_line}` : safeText(alert.path);
       const tool = alert.tool
         ? `${safeText(alert.tool)}${alert.tool_version ? ` ${safeText(alert.tool_version)}` : ""}`
         : undefined;
@@ -384,10 +363,7 @@ export function formatHealthReport(
         "NOTE: the dead-symbol query stopped at its token budget, so this list is a floor, not the complete set.",
       );
     }
-    out.push(
-      "",
-      `## Dead-code candidates (${deadTotal}${cappedSuffix(deadTotal, deadItems.length)})`,
-    );
+    out.push("", `## Dead-code candidates (${deadTotal}${cappedSuffix(deadTotal, deadItems.length)})`);
     for (const item of deadItems) {
       if (!item || typeof item !== "object") continue;
       const name = safeText(item.symbol_name || "(unnamed)");

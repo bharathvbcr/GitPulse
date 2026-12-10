@@ -59,9 +59,7 @@ describe("visibleViewNav", () => {
     // editor that fixes them.
     expect(shownTabs(["work"], "history", 0)).not.toContain("work");
     expect(shownTabs(["work"], "history", 2)).toContain("work");
-    expect(pinnedVisibleReason("work", { activeTab: "history", conflictedCount: 2 })).toBe(
-      "conflicts",
-    );
+    expect(pinnedVisibleReason("work", { activeTab: "history", conflictedCount: 2 })).toBe("conflicts");
   });
 
   it("pins nothing else on a conflict count", () => {
@@ -107,9 +105,7 @@ describe("sanitizeHiddenSections & visibleSectionsFor", () => {
   });
 
   it("removes disabled sections even if active", () => {
-    expect(
-      isSectionVisible("code", "map", [], { activeSection: "map" }, ["section:code:map"]),
-    ).toBe(false);
+    expect(isSectionVisible("code", "map", [], { activeSection: "map" }, ["section:code:map"])).toBe(false);
     // The same section is listed while it is on, and a disabled view takes its sections along.
     expect(isSectionVisible("code", "map", [], { activeSection: "map" }, [])).toBe(true);
     expect(isSectionVisible("insights", "health", [], {}, ["view:insights"])).toBe(false);

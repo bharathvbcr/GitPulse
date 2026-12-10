@@ -118,7 +118,7 @@ function ensureFolder(
   index: Map<string, BranchFolder>,
   roots: BranchFolder[],
   idPrefix: string,
-  parts: string[]
+  parts: string[],
 ): BranchFolder {
   let list = roots;
   let folder: BranchFolder | undefined;
@@ -140,7 +140,7 @@ function insertBranch(
   index: Map<string, BranchFolder>,
   section: BranchSection,
   displayName: string,
-  branch: BranchInfo
+  branch: BranchInfo,
 ) {
   const { folders } = splitPath(displayName);
   if (folders.length === 0) {
@@ -174,7 +174,7 @@ function sortSection(section: BranchSection) {
 export function groupBranches(
   branches: BranchInfo[],
   tags: TagInfo[] = [],
-  pinnedBranchNames: Set<string> = new Set()
+  pinnedBranchNames: Set<string> = new Set(),
 ): BranchSection[] {
   const local: BranchSection = {
     id: "local",
@@ -293,11 +293,7 @@ function branchMatches(branch: BranchInfo, q: string, tab: BranchFilterTab, nowS
 
   if (!q) return true;
   const folded = getFoldedBranch(branch);
-  return (
-    matchFolded(q, folded.name) ||
-    matchFolded(q, folded.summary) ||
-    matchFolded(q, folded.author)
-  );
+  return matchFolded(q, folded.name) || matchFolded(q, folded.summary) || matchFolded(q, folded.author);
 }
 
 function filterFolder(folder: BranchFolder, q: string, tab: BranchFilterTab, nowSec: number): BranchFolder | null {
@@ -322,7 +318,7 @@ export function filterBranchSections(
   sections: BranchSection[],
   query: string,
   tab: BranchFilterTab = "all",
-  nowSec: number = Date.now() / 1000
+  nowSec: number = Date.now() / 1000,
 ): BranchSection[] {
   const q = query.trim().toLowerCase();
   if (!q && tab === "all") return sections;
@@ -337,9 +333,9 @@ export function filterBranchSections(
       if (section.kind === "tags") {
         if (tab === "local" || tab === "remote" || tab === "active" || tab === "stale" || tab === "pinned") return null;
         const tags = section.tags.filter(
-          (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false)
+          (tag) => fuzzyMatch(q, tag.name) || (tag.message ? fuzzyMatch(q, tag.message) : false),
         );
-        if (tags.length === 0 && (q && !fuzzyMatch(q, section.label))) return null;
+        if (tags.length === 0 && q && !fuzzyMatch(q, section.label)) return null;
         return { ...section, tags, branchCount: tags.length };
       }
 

@@ -41,20 +41,12 @@ const editorOnly = (mode: "unmeasured" | "compact"): FilePaneLayout => ({
  * User preferences are inputs, not mutations: resizing never overwrites them.
  */
 export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayout {
-  const {
-    containerWidth,
-    explorerRequested,
-    dashboardRequested,
-    preferredPane,
-    compactPane,
-  } = input;
+  const { containerWidth, explorerRequested, dashboardRequested, preferredPane, compactPane } = input;
   if (!Number.isFinite(containerWidth) || containerWidth <= 0) {
     return editorOnly("unmeasured");
   }
 
-  const requestedWidth =
-    (explorerRequested ? EXPLORER_FOOTPRINT : 0) +
-    (dashboardRequested ? DASHBOARD_FOOTPRINT : 0);
+  const requestedWidth = (explorerRequested ? EXPLORER_FOOTPRINT : 0) + (dashboardRequested ? DASHBOARD_FOOTPRINT : 0);
   if (containerWidth >= FILE_EDITOR_MIN_WIDTH + requestedWidth) {
     return {
       mode: "wide",
@@ -64,13 +56,10 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
     };
   }
 
-  const canFitExplorer =
-    explorerRequested && containerWidth >= FILE_EDITOR_MIN_WIDTH + EXPLORER_FOOTPRINT;
-  const canFitDashboard =
-    dashboardRequested && containerWidth >= FILE_EDITOR_MIN_WIDTH + DASHBOARD_FOOTPRINT;
-  const compactPaneRequested = compactPane === "explorer"
-    ? explorerRequested
-    : compactPane === "dashboard" ? dashboardRequested : false;
+  const canFitExplorer = explorerRequested && containerWidth >= FILE_EDITOR_MIN_WIDTH + EXPLORER_FOOTPRINT;
+  const canFitDashboard = dashboardRequested && containerWidth >= FILE_EDITOR_MIN_WIDTH + DASHBOARD_FOOTPRINT;
+  const compactPaneRequested =
+    compactPane === "explorer" ? explorerRequested : compactPane === "dashboard" ? dashboardRequested : false;
   const compactPaneCanFit = compactPane === "explorer" ? canFitExplorer : canFitDashboard;
   if (compactPane && compactPaneRequested && !compactPaneCanFit) {
     return {
@@ -82,9 +71,7 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
   }
   const preferenceOrder: readonly FileSidePane[] =
     preferredPane === "explorer" ? ["explorer", "dashboard"] : ["dashboard", "explorer"];
-  const singlePane = preferenceOrder.find((pane) =>
-    pane === "explorer" ? canFitExplorer : canFitDashboard,
-  );
+  const singlePane = preferenceOrder.find((pane) => (pane === "explorer" ? canFitExplorer : canFitDashboard));
   if (singlePane) {
     return {
       mode: "single",

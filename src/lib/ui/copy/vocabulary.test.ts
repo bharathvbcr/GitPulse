@@ -49,7 +49,10 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   "min rung": { hit: ["min rung 2", "Minimum rung", "min rungs"], miss: ["minimum", "min height"] },
   rung: { hit: ["rung 3", "Rungs"], miss: ["strung", "sprung"] },
   "ledger record": { hit: ["3 ledger records", "Ledger record"], miss: ["ledger", "record", "the ledger entry"] },
-  "generation N": { hit: ["generation 12", "Generation #4"], miss: ["code generation", "generation", "next generation of tools"] },
+  "generation N": {
+    hit: ["generation 12", "Generation #4"],
+    miss: ["code generation", "generation", "next generation of tools"],
+  },
   is_fresh: { hit: ["is_fresh is false", "(is_fresh)"], miss: ["is fresh", "isFresh", "is-fresh"] },
   "snake_case identifier": {
     hit: ["failed: in_progress", "min_rung", "a_b_c"],
@@ -64,7 +67,16 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
-    miss: ["a !== b", "{#if !open}", "a != b", "!important", "Done.", "border-red-500/60! text-x", "'text-red-600!'", "bg-warn!"],
+    miss: [
+      "a !== b",
+      "{#if !open}",
+      "a != b",
+      "!important",
+      "Done.",
+      "border-red-500/60! text-x",
+      "'text-red-600!'",
+      "bg-warn!",
+    ],
   },
   "British spelling": {
     hit: ["Change the colour", "behaviour", "Customise", "initialising", "synchronisation", "centre"],
@@ -212,7 +224,14 @@ describe("harness is banned as a UI noun only, and the lint can only approximate
   const harness = patternFor("harness").pattern;
 
   it("skips path-shaped uses", () => {
-    for (const text of ["harness/foo.html", "open harness/foo.html", "/Users/x/harness", "harness.html", "scripts/harness-runner.mjs", "test-harness"]) {
+    for (const text of [
+      "harness/foo.html",
+      "open harness/foo.html",
+      "/Users/x/harness",
+      "harness.html",
+      "scripts/harness-runner.mjs",
+      "test-harness",
+    ]) {
       expect(harness.test(text), text).toBe(false);
     }
   });
@@ -318,7 +337,10 @@ describe("glossary and verbs", () => {
   it("retires exactly Reload, Recheck, Retry, Launch and Organise, each banned and each with a live replacement", () => {
     expect(RETIRED_VERBS.map((entry) => entry.verb)).toEqual(["Reload", "Recheck", "Retry", "Launch", "Organise"]);
     for (const retired of RETIRED_VERBS) {
-      expect(findBannedTerms(retired.verb, RETIRED_VERB_TERMS).map((b) => b.term), retired.verb).toContain(retired.verb);
+      expect(
+        findBannedTerms(retired.verb, RETIRED_VERB_TERMS).map((b) => b.term),
+        retired.verb,
+      ).toContain(retired.verb);
       expect(retired.use.trim().length).toBeGreaterThan(0);
     }
   });

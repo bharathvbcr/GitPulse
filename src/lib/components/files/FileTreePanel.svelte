@@ -48,11 +48,7 @@
     parentDirectoryRowIndex,
     type FileRow,
   } from "../../files/fileTree";
-  import {
-    classifyExplorerPathInput,
-    filterPathsByFileQuery,
-    parseFileQuery,
-  } from "../../files/fileQuery";
+  import { classifyExplorerPathInput, filterPathsByFileQuery, parseFileQuery } from "../../files/fileQuery";
   import {
     clearExplorerBrowseFolder,
     explorerBrowseFolder,
@@ -494,9 +490,7 @@
       }
       if (!intent) return;
       const target =
-        pathProbe?.rawPath === intent.rawPath &&
-        pathProbe.status === "resolved" &&
-        pathProbe.target
+        pathProbe?.rawPath === intent.rawPath && pathProbe.status === "resolved" && pathProbe.target
           ? pathProbe.target
           : await resolvePathTarget(intent.rawPath, effectiveRepoPath);
       if (!guard.isLive() || $currentRepoPath !== originRepo) return;
@@ -508,9 +502,7 @@
       }
 
       if (target.gitRoot) {
-        const inBaseRepo =
-          baseRepoPath !== null &&
-          sameRepo(target.gitRoot, baseRepoPath, pathOpts);
+        const inBaseRepo = baseRepoPath !== null && sameRepo(target.gitRoot, baseRepoPath, pathOpts);
         if (inBaseRepo) {
           if (isBrowseFolder) clearExplorerBrowseFolder();
           clearNames();
@@ -686,8 +678,7 @@
         hasLoaded = true;
         if (
           activeBrowseFolder &&
-          (activeBrowseFolder.folderPath !== listing.folderPath ||
-            activeBrowseFolder.truncated !== listing.truncated)
+          (activeBrowseFolder.folderPath !== listing.folderPath || activeBrowseFolder.truncated !== listing.truncated)
         ) {
           setExplorerBrowseFolder({
             ...activeBrowseFolder,
@@ -779,11 +770,7 @@
     let result = scanned.paths;
 
     const pillScope =
-      statusFilter === "conflicted"
-        ? "conflict"
-        : statusFilter === "modified"
-          ? "modified"
-          : statusFilter;
+      statusFilter === "conflicted" ? "conflict" : statusFilter === "modified" ? "modified" : statusFilter;
     const scope = parsedQuery.status !== "all" ? parsedQuery.status : pillScope;
     if (scope !== "all") {
       result = result.filter((p) => statusMatchesScope(statusMap.get(p), scope));
@@ -801,9 +788,7 @@
   /** The scan hit its time budget; the listing below is a prefix. */
   let filterTruncated = $derived(filterResult.truncated);
 
-  let isFiltering = $derived(
-    debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null
-  );
+  let isFiltering = $derived(debouncedQuery.trim().length > 0 || statusFilter !== "all" || selectedExt !== null);
 
   /**
    * The query grammar, stated once. It used to live in the input's
@@ -833,29 +818,23 @@
   }[];
 
   let anyChanges = $derived(
-    statusCounts.modified + statusCounts.staged + statusCounts.untracked + statusCounts.conflicted >
-      0,
+    statusCounts.modified + statusCounts.staged + statusCounts.untracked + statusCounts.conflicted > 0,
   );
 
   // A filter the shelf is hiding would narrow the listing with nothing on
   // screen to explain it, so an applied filter forces the shelf open.
   let filtersOpen = $derived(filtersPinned || selectedExt !== null || sortOrder !== "name-asc");
 
-
   // Flattened rows
   // The tree depends only on the listing; a folder toggle re-flattens it
   // without rebuilding it. `flattenFileTree` reads the tree, never mutates it.
   let tree = $derived(buildFileTree(filteredPaths));
   let rows = $derived.by<FileRow[]>(() => {
-    const flattened = flattenFileTree(tree, (dirPath) =>
-      isFiltering ? false : collapsed[dirPath] === true,
-    );
+    const flattened = flattenFileTree(tree, (dirPath) => (isFiltering ? false : collapsed[dirPath] === true));
     if (sortOrder === "name-asc") return flattened;
     // Non-name sorts are flat file lists. Reset hierarchy metadata along with
     // removing directory rows so ARIA level and ArrowLeft remain truthful.
-    const fileRows = flattened
-      .filter((row) => row.kind === "file")
-      .map((row) => ({ ...row, depth: 0 }));
+    const fileRows = flattened.filter((row) => row.kind === "file").map((row) => ({ ...row, depth: 0 }));
     if (sortOrder === "name-desc") {
       return [...fileRows].reverse();
     }
@@ -972,33 +951,24 @@
     }
   }
 
-
-
   function treeItemId(row: FileRow): string {
     return `file-tree-item-${encodeURIComponent(row.key).replaceAll("%", "_")}`;
   }
 
-  function openContextMenu(
-    row: FileRow,
-    event: MouseEvent | KeyboardEvent,
-    keyboardAnchor?: HTMLElement | null,
-  ) {
+  function openContextMenu(row: FileRow, event: MouseEvent | KeyboardEvent, keyboardAnchor?: HTMLElement | null) {
     event.preventDefault();
     event.stopPropagation();
     selectedIndex = rows.findIndex((candidate) => candidate.key === row.key);
     const eventAnchor = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
     const anchor = keyboardAnchor ?? eventAnchor;
     const rect = anchor?.getBoundingClientRect();
-    const x = event instanceof MouseEvent && event.clientX > 0
-      ? event.clientX
-      : (rect?.left ?? 8) + Math.min(rect?.width ?? 0, 32);
-    const y = event instanceof MouseEvent && event.clientY > 0
-      ? event.clientY
-      : (rect?.bottom ?? 8);
+    const x =
+      event instanceof MouseEvent && event.clientX > 0
+        ? event.clientX
+        : (rect?.left ?? 8) + Math.min(rect?.width ?? 0, 32);
+    const y = event instanceof MouseEvent && event.clientY > 0 ? event.clientY : (rect?.bottom ?? 8);
     const active = document.activeElement;
-    contextMenuOpener = active instanceof HTMLElement && active !== document.body
-      ? active
-      : anchor;
+    contextMenuOpener = active instanceof HTMLElement && active !== document.body ? active : anchor;
     contextMenuRow = row;
     menuAnchor = { x, y };
   }
@@ -1050,9 +1020,7 @@
       closeContextMenu({ restoreFocus: true });
       return;
     }
-    const items = menuEl
-      ? [...menuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-      : [];
+    const items = menuEl ? [...menuEl.querySelectorAll<HTMLElement>('[role="menuitem"]')] : [];
     if (items.length === 0) return;
     const current = items.findIndex((item) => item === document.activeElement);
     let next: number | null = null;
@@ -1457,8 +1425,6 @@
       });
     }
   });
-
-
 </script>
 
 <div class="@container flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none">
@@ -1483,70 +1449,73 @@
       <!-- Wraps rather than scrolls: in a narrow rail (the dock's goes down to
            180px) with a host's buttons added, the buttons drop to a second
            line instead of hiding behind a scroll arrow. -->
-      <div class="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 px-2.5 py-1 min-h-9 w-full" data-explorer-title-row>
-    <div class="flex items-baseline gap-1.5 min-w-0">
-      <span class="gp-label @max-[15rem]:sr-only">Explorer</span>
-      <span
-        class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
-        title={filterTruncated
-          ? `At least ${filteredPaths.length} of ${listedPaths.length} files match — the filter stopped at its time budget, so this is a partial count`
-          : `${filteredPaths.length} of ${listedPaths.length} files shown`}
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 px-2.5 py-1 min-h-9 w-full"
+        data-explorer-title-row
       >
-        {#if filterTruncated}≥{/if}{filteredPaths.length}{#if isFiltering}<span
-            class="text-faint">/{listedPaths.length}</span
-          >{/if}
-      </span>
-    </div>
-    <div class="flex flex-wrap items-center justify-end gap-0.5 min-w-0 ml-auto">
-      {#if !isBrowseFolder}
-      <button
-        type="button"
-        onclick={() => createNewFile("")}
-        title="New file in repository root"
-        aria-label="New file in repository root"
-        class="gp-icon-btn"
-        data-size="sm"
-      >
-        <FilePlus size={13} />
-      </button>
-      <button
-        type="button"
-        onclick={() => createNewFolder("")}
-        title="New folder in repository root"
-        aria-label="New folder in repository root"
-        class="gp-icon-btn"
-        data-size="sm"
-      >
-        <FolderPlus size={13} />
-      </button>
-      {/if}
-      <button
-        type="button"
-        onclick={allCollapsed ? expandAll : collapseAll}
-        title={allCollapsed ? "Expand all folders" : "Collapse all folders"}
-        aria-label={allCollapsed ? "Expand all folders" : "Collapse all folders"}
-        class="gp-icon-btn"
-        data-size="sm"
-      >
-        <FoldVertical size={13} />
-      </button>
-      <button
-        type="button"
-        onclick={() => (filtersPinned = !filtersOpen)}
-        aria-expanded={filtersOpen}
-        aria-controls="file-tree-filters"
-        title="Sort and file-type filters"
-        aria-label="Sort and file-type filters"
-        class="gp-icon-btn {filtersOpen ? 'text-accent bg-accent/15' : ''}"
-        data-size="sm"
-      >
-        <SlidersHorizontal size={13} />
-      </button>
-      {#if headerActions}
-        <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
-        {@render headerActions()}
-      {/if}
-    </div>
+        <div class="flex items-baseline gap-1.5 min-w-0">
+          <span class="gp-label @max-[15rem]:sr-only">Explorer</span>
+          <span
+            class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
+            title={filterTruncated
+              ? `At least ${filteredPaths.length} of ${listedPaths.length} files match — the filter stopped at its time budget, so this is a partial count`
+              : `${filteredPaths.length} of ${listedPaths.length} files shown`}
+          >
+            {#if filterTruncated}≥{/if}{filteredPaths.length}{#if isFiltering}<span class="text-faint">
+                /{listedPaths.length}
+              </span>{/if}
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center justify-end gap-0.5 min-w-0 ml-auto">
+          {#if !isBrowseFolder}
+            <button
+              type="button"
+              onclick={() => createNewFile("")}
+              title="New file in repository root"
+              aria-label="New file in repository root"
+              class="gp-icon-btn"
+              data-size="sm"
+            >
+              <FilePlus size={13} />
+            </button>
+            <button
+              type="button"
+              onclick={() => createNewFolder("")}
+              title="New folder in repository root"
+              aria-label="New folder in repository root"
+              class="gp-icon-btn"
+              data-size="sm"
+            >
+              <FolderPlus size={13} />
+            </button>
+          {/if}
+          <button
+            type="button"
+            onclick={allCollapsed ? expandAll : collapseAll}
+            title={allCollapsed ? "Expand all folders" : "Collapse all folders"}
+            aria-label={allCollapsed ? "Expand all folders" : "Collapse all folders"}
+            class="gp-icon-btn"
+            data-size="sm"
+          >
+            <FoldVertical size={13} />
+          </button>
+          <button
+            type="button"
+            onclick={() => (filtersPinned = !filtersOpen)}
+            aria-expanded={filtersOpen}
+            aria-controls="file-tree-filters"
+            title="Sort and file-type filters"
+            aria-label="Sort and file-type filters"
+            class="gp-icon-btn {filtersOpen ? 'text-accent bg-accent/15' : ''}"
+            data-size="sm"
+          >
+            <SlidersHorizontal size={13} />
+          </button>
+          {#if headerActions}
+            <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
+            {@render headerActions()}
+          {/if}
+        </div>
       </div>
     </div>
     <ScrollCue target={explorerChrome} axis="x" />
@@ -1560,13 +1529,17 @@
       <div class="flex items-center gap-1.5 min-w-0" title={activeBrowseFolder.folderPath}>
         <FolderOpen size={12} class="text-warn shrink-0" />
         <span class="font-medium text-textPrimary truncate">{displayName(activeBrowseFolder.folderPath)}</span>
-        <span class="px-1 py-0.2 rounded bg-background border border-edge text-micro text-textMuted shrink-0">Folder</span>
+        <span class="px-1 py-0.2 rounded bg-background border border-edge text-micro text-textMuted shrink-0">
+          Folder
+        </span>
         {#if activeBrowseFolder.truncated}
           <span
             class="px-1 py-0.2 rounded bg-warn/15 text-warn text-micro font-medium shrink-0"
             title="Folder listing hit its file or depth limit; showing partial results"
             data-testid="explorer-browse-truncated"
-          >Partial</span>
+          >
+            Partial
+          </span>
         {/if}
       </div>
       {#if baseRepoPath}
@@ -1595,7 +1568,9 @@
          pill keeps one height whether or not there is a query. The contents
          toggle is one icon at the pill's right end, so the pill is one row at
          every rail width, the 264px sidebar included. -->
-    <div class="file-tree-filter-pill relative flex items-center gap-1.5 bg-background border border-edge rounded-full pl-2.5 pr-1 py-0.5 focus-within:border-(--field-focus-edge) transition-colors">
+    <div
+      class="file-tree-filter-pill relative flex items-center gap-1.5 bg-background border border-edge rounded-full pl-2.5 pr-1 py-0.5 focus-within:border-(--field-focus-edge) transition-colors"
+    >
       <Search size={12} class="pointer-events-none text-textMuted shrink-0" />
       <div class="relative flex-1 min-w-0">
         <input
@@ -1610,7 +1585,9 @@
           aria-label={fieldLabel}
           title={contentMode ? fieldLabel : QUERY_SYNTAX}
           spellcheck="false"
-          class="file-tree-filter w-full min-w-0 bg-transparent text-xs text-textPrimary placeholder:text-faint {fieldValue ? 'pr-5' : ''} {contentMode ? 'font-mono' : ''}"
+          class="file-tree-filter w-full min-w-0 bg-transparent text-xs text-textPrimary placeholder:text-faint {fieldValue
+            ? 'pr-5'
+            : ''} {contentMode ? 'font-mono' : ''}"
         />
         {#if fieldValue}
           <button
@@ -1631,8 +1608,12 @@
         disabled={isBrowseFolder}
         aria-pressed={contentMode}
         aria-label={CONTENTS_TOGGLE_LABEL}
-        title={isBrowseFolder ? "Content search is unavailable when browsing a plain folder" : contentsToggleTitle(mode)}
-        class="gp-icon-btn shrink-0 rounded-full {contentMode ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'} disabled:opacity-40 disabled:cursor-not-allowed"
+        title={isBrowseFolder
+          ? "Content search is unavailable when browsing a plain folder"
+          : contentsToggleTitle(mode)}
+        class="gp-icon-btn shrink-0 rounded-full {contentMode
+          ? 'text-accent bg-accent/15'
+          : 'text-textMuted hover:text-textPrimary'} disabled:opacity-40 disabled:cursor-not-allowed"
         data-size="sm"
         data-explorer-contents-toggle
       >
@@ -1681,7 +1662,11 @@
             {/if}
           </div>
         {:else if probe?.status === "error"}
-          <div role="alert" data-testid="explorer-path-error" class="px-2 py-1.5 rounded-lg border border-danger/35 bg-danger/10 text-meta text-danger flex items-start gap-1.5">
+          <div
+            role="alert"
+            data-testid="explorer-path-error"
+            class="px-2 py-1.5 rounded-lg border border-danger/35 bg-danger/10 text-meta text-danger flex items-start gap-1.5"
+          >
             <AlertCircle size={12} class="shrink-0 mt-0.5" />
             <span class="wrap-break-word">{probe.error}</span>
           </div>
@@ -1765,7 +1750,9 @@
           class="gp-chip shrink-0 {statusFilter === 'all' ? 'font-semibold' : ''}"
           data-tone={statusFilter === "all" ? "accent" : "neutral"}
           data-kind="count"
-        >All</button>
+        >
+          All
+        </button>
         {#each STATUS_SCOPES as scope (scope.id)}
           {@const count = statusCounts[scope.id]}
           {#if count > 0}
@@ -1812,7 +1799,9 @@
                 class="gp-chip font-mono {selectedExt === ext ? 'font-semibold' : ''}"
                 data-tone={selectedExt === ext ? "accent" : "neutral"}
                 data-kind="count"
-              >{ext.replace('.', '')}</button>
+              >
+                {ext.replace(".", "")}
+              </button>
             {/each}
           </div>
         {/if}
@@ -1824,114 +1813,140 @@
        field. The tree is hidden, not unmounted, so its folds, filter and
        scroll position survive a search. -->
   <div class="flex-1 min-h-0 flex flex-col" class:hidden={contentMode}>
-  {#if errorMsg && hasLoaded}
-    <div
-      role="status"
-      data-testid="file-tree-stale"
-      class="gp-notice shrink-0 text-meta"
-      data-tone="warn"
-    >
-      <div class="flex items-center justify-between gap-2">
-        <span>{describeFailure({ verb: "refresh", object: "the file list" }, errorMsg).headline} Showing the last successful listing.</span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
+    {#if errorMsg && hasLoaded}
+      <div role="status" data-testid="file-tree-stale" class="gp-notice shrink-0 text-meta" data-tone="warn">
+        <div class="flex items-center justify-between gap-2">
+          <span>
+            {describeFailure({ verb: "refresh", object: "the file list" }, errorMsg).headline} Showing the last successful
+            listing.
+          </span>
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-size="sm"
+            onclick={() => {
+              if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder);
+            }}
+          >
+            Try again
+          </button>
+        </div>
+        <div class="text-textMuted truncate" title={errorMsg}>{errorMsg}</div>
       </div>
-      <div class="text-textMuted truncate" title={errorMsg}>{errorMsg}</div>
-    </div>
-  {/if}
+    {/if}
 
-  <!-- Main Tree Viewport -->
-  <div
-    class="flex-1 min-h-0 relative"
-    role="tree"
-    aria-label="Workspace files"
-    aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
-      ? treeItemId(rows[selectedIndex])
-      : undefined}
-    tabindex="0"
-    onfocus={() => {
-      if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
-    }}
-    onkeydown={handleKeydown}
-  >
-    {#if isLoading && !hasLoaded}
-      <div class="p-3 space-y-1 overflow-hidden h-full">
-        <Skeleton variant="tree-row" count={14} />
-      </div>
-    {:else if errorMsg && !hasLoaded}
-      <div class="h-full flex flex-col items-center justify-center gap-2 text-xs p-4 text-center">
-        <span class="font-medium text-danger">{describeFailure({ verb: "list", object: "the files" }, errorMsg).headline}</span>
-        <span class="text-textMuted">{errorMsg}</span>
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
-      </div>
-    {:else if rows.length === 0}
-      {#if externalPathIntent}
-        <EmptyState
-          icon={FolderOpen}
-          title="External path"
-          hint="Press Enter or click the path action above to open this folder or file."
-        />
+    <!-- Main Tree Viewport -->
+    <div
+      class="flex-1 min-h-0 relative"
+      role="tree"
+      aria-label="Workspace files"
+      aria-activedescendant={selectedIndex >= 0 && selectedIndex < rows.length
+        ? treeItemId(rows[selectedIndex])
+        : undefined}
+      tabindex="0"
+      onfocus={() => {
+        if (selectedIndex < 0 && rows.length > 0) selectedIndex = 0;
+      }}
+      onkeydown={handleKeydown}
+    >
+      {#if isLoading && !hasLoaded}
+        <div class="p-3 space-y-1 overflow-hidden h-full">
+          <Skeleton variant="tree-row" count={14} />
+        </div>
+      {:else if errorMsg && !hasLoaded}
+        <div class="h-full flex flex-col items-center justify-center gap-2 text-xs p-4 text-center">
+          <span class="font-medium text-danger">
+            {describeFailure({ verb: "list", object: "the files" }, errorMsg).headline}
+          </span>
+          <span class="text-textMuted">{errorMsg}</span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => {
+              if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder);
+            }}
+          >
+            Try again
+          </button>
+        </div>
+      {:else if rows.length === 0}
+        {#if externalPathIntent}
+          <EmptyState
+            icon={FolderOpen}
+            title="External path"
+            hint="Press Enter or click the path action above to open this folder or file."
+          />
+        {:else}
+          <EmptyState
+            icon={Search}
+            title={isFiltering ? "No matching files" : isBrowseFolder ? "Folder is empty" : "Workspace is empty"}
+            hint={isFiltering
+              ? "Try clearing or relaxing your search/status filter."
+              : isBrowseFolder
+                ? "No files detected in this folder."
+                : "No files detected in this repository."}
+          />
+        {/if}
       {:else}
-        <EmptyState
-          icon={Search}
-          title={isFiltering ? "No matching files" : isBrowseFolder ? "Folder is empty" : "Workspace is empty"}
-          hint={isFiltering ? "Try clearing or relaxing your search/status filter." : isBrowseFolder ? "No files detected in this folder." : "No files detected in this repository."}
-        />
-      {/if}
-    {:else}
-      <div bind:this={containerEl} class="h-full">
-        <VirtualList
-          items={rows}
-          rowHeight={ROW_HEIGHT}
-          overscan={OVERSCAN}
-          contentWidth
-          bind:scrollTop
-          scrollCue
-          class="h-full"
-        >
-          {#snippet row(r, index)}
-            {#if r}
-              {@const isOpen = effectiveSelected === r.path}
-              {@const isCursor = rows[selectedIndex]?.key === r.key}
-              {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
-              {@const changeKind = classifyFileChange(status)}
-              {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
-              <div
-                id={treeItemId(r)}
-                role="treeitem"
-                tabindex="-1"
-                draggable="true"
-                aria-selected={isOpen}
-                aria-level={r.depth + 1}
-                aria-setsize={rows.length}
-                aria-posinset={index + 1}
-                aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
-                ondragstart={(e) => {
-                  const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
-                  const sep = base.includes("\\") ? "\\" : "/";
-                  const fullPath = base ? `${base}${sep}${r.path}` : r.path;
-                  e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
-                  e.dataTransfer?.setData("text/plain", r.path);
-                  if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
-                  terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
-                }}
-                ondragend={() => {
-                  terminalDropZones.endInAppDrag();
-                }}
-                onclick={() => rowAction(r)}
-                ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
-                onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
-                oncontextmenu={(e) => openContextMenu(r, e)}
-                style="height: {ROW_HEIGHT}px;"
-                class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
-                  ? 'bg-accent/15 text-textPrimary'
-                  : isCursor
-                    ? 'bg-surfaceHover text-textPrimary'
-                    : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
-                  ? 'ring-1 ring-inset ring-accent/40'
-                  : ''}"
-                title={r.path}
-              >
-                <!--
+        <div bind:this={containerEl} class="h-full">
+          <VirtualList
+            items={rows}
+            rowHeight={ROW_HEIGHT}
+            overscan={OVERSCAN}
+            contentWidth
+            bind:scrollTop
+            scrollCue
+            class="h-full"
+          >
+            {#snippet row(r, index)}
+              {#if r}
+                {@const isOpen = effectiveSelected === r.path}
+                {@const isCursor = rows[selectedIndex]?.key === r.key}
+                {@const status = r.kind === "file" ? statusMap.get(r.path) : null}
+                {@const changeKind = classifyFileChange(status)}
+                {@const dirtyCount = r.kind === "dir" ? (dirtyDirs.get(r.path) ?? 0) : 0}
+                <div
+                  id={treeItemId(r)}
+                  role="treeitem"
+                  tabindex="-1"
+                  draggable="true"
+                  aria-selected={isOpen}
+                  aria-level={r.depth + 1}
+                  aria-setsize={rows.length}
+                  aria-posinset={index + 1}
+                  aria-expanded={r.kind === "dir" ? !isCollapsed(r.path) : undefined}
+                  ondragstart={(e) => {
+                    const base = (effectiveRepoPath ?? "").replace(/[\\/]+$/, "");
+                    const sep = base.includes("\\") ? "\\" : "/";
+                    const fullPath = base ? `${base}${sep}${r.path}` : r.path;
+                    e.dataTransfer?.setData("application/x-waylode-filepath", fullPath);
+                    e.dataTransfer?.setData("text/plain", r.path);
+                    if (e.dataTransfer) e.dataTransfer.effectAllowed = "copy";
+                    terminalDropZones.beginInAppDrag([fullPath], r.kind === "file");
+                  }}
+                  ondragend={() => {
+                    terminalDropZones.endInAppDrag();
+                  }}
+                  onclick={() => rowAction(r)}
+                  ondblclick={() => {
+                    if (r.kind === "file") pinFile(r.path);
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") rowAction(r);
+                  }}
+                  oncontextmenu={(e) => openContextMenu(r, e)}
+                  style="height: {ROW_HEIGHT}px;"
+                  class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
+                    ? 'bg-accent/15 text-textPrimary'
+                    : isCursor
+                      ? 'bg-surfaceHover text-textPrimary'
+                      : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
+                    ? 'ring-1 ring-inset ring-accent/40'
+                    : ''}"
+                  title={r.path}
+                >
+                  <!--
                   The height is stated, not inherited. VirtualList places row
                   n at n * rowHeight and renders the snippet with no sizing
                   wrapper, so a row whose content happens to measure something
@@ -1952,90 +1967,107 @@
                   status marks. The list scrolls sideways to the rest of the
                   name instead.
                 -->
-                {#if isOpen}
-                  <span class="absolute inset-y-0 left-0 w-0.5 bg-accent" aria-hidden="true"></span>
-                {/if}
-                {#each { length: r.depth } as _, level (level)}
-                  <span
-                    class="absolute inset-y-0 w-px bg-edgeSoft pointer-events-none"
-                    style="left: {INDENT_BASE + level * INDENT_STEP}px;"
-                    aria-hidden="true"
-                  ></span>
-                {/each}
-
-                <div
-                  class="flex items-center gap-1.5 shrink-0"
-                  style="padding-left: {INDENT_BASE + r.depth * INDENT_STEP}px;"
-                >
-                  {#if r.kind === "dir"}
-                    {#if isCollapsed(r.path)}
-                      <ChevronRight size={12} class="shrink-0 text-textMuted" />
-                      <Folder size={13} class="shrink-0 text-warn/80" />
-                    {:else}
-                      <ChevronDown size={12} class="shrink-0 text-textMuted" />
-                      <FolderOpen size={13} class="shrink-0 text-warn" />
-                    {/if}
-                    <span class="whitespace-nowrap text-textPrimary font-medium">{r.name}</span>
-                    {#if dirtyCount > 0}
-                      <!-- A collapsed folder says how much it is hiding, not
-                           merely that it hides something. -->
-                      <span
-                        class="gp-chip shrink-0 font-mono"
-                        data-tone="warn"
-                        data-kind="count"
-                        title="{dirtyCount} changed {dirtyCount === 1 ? 'file' : 'files'} inside"
-                      >{dirtyCount}</span>
-                    {/if}
-                  {:else}
-                    <span class="w-3 shrink-0" aria-hidden="true"></span>
-                    <LanguageLogo filePath={r.path} size={14} class="shrink-0" />
-                    <span class="whitespace-nowrap {isOpen ? 'text-accent font-semibold' : status ? 'text-textPrimary' : 'text-textPrimary/80'}">
-                      {#each highlightMatches(r.name, debouncedQuery) as chunk, i (`${i}:${chunk.matched}:${chunk.text}`)}{#if chunk.matched}<mark class="bg-accent/30 text-textPrimary rounded-sm font-semibold">{chunk.text}</mark>{:else}{chunk.text}{/if}{/each}
-                    </span>
+                  {#if isOpen}
+                    <span class="absolute inset-y-0 left-0 w-0.5 bg-accent" aria-hidden="true"></span>
                   {/if}
-                </div>
+                  {#each { length: r.depth } as _, level (level)}
+                    <span
+                      class="absolute inset-y-0 w-px bg-edgeSoft pointer-events-none"
+                      style="left: {INDENT_BASE + level * INDENT_STEP}px;"
+                      aria-hidden="true"
+                    ></span>
+                  {/each}
 
-                <!-- Right: Git Status Badge & Churn -->
-                <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
-                  {#if status && changeKind !== "clean"}
-                    <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">{statusBadgeLabel(changeKind)}</span>
-                    {#if status.additions > 0 || status.deletions > 0}
-                      {@const churnWarnings = status.warnings ?? []}
-                      <!-- A count the backend flagged as possibly understated
+                  <div
+                    class="flex items-center gap-1.5 shrink-0"
+                    style="padding-left: {INDENT_BASE + r.depth * INDENT_STEP}px;"
+                  >
+                    {#if r.kind === "dir"}
+                      {#if isCollapsed(r.path)}
+                        <ChevronRight size={12} class="shrink-0 text-textMuted" />
+                        <Folder size={13} class="shrink-0 text-warn/80" />
+                      {:else}
+                        <ChevronDown size={12} class="shrink-0 text-textMuted" />
+                        <FolderOpen size={13} class="shrink-0 text-warn" />
+                      {/if}
+                      <span class="whitespace-nowrap text-textPrimary font-medium">{r.name}</span>
+                      {#if dirtyCount > 0}
+                        <!-- A collapsed folder says how much it is hiding, not
+                           merely that it hides something. -->
+                        <span
+                          class="gp-chip shrink-0 font-mono"
+                          data-tone="warn"
+                          data-kind="count"
+                          title="{dirtyCount} changed {dirtyCount === 1 ? 'file' : 'files'} inside"
+                        >
+                          {dirtyCount}
+                        </span>
+                      {/if}
+                    {:else}
+                      <span class="w-3 shrink-0" aria-hidden="true"></span>
+                      <LanguageLogo filePath={r.path} size={14} class="shrink-0" />
+                      <span
+                        class="whitespace-nowrap {isOpen
+                          ? 'text-accent font-semibold'
+                          : status
+                            ? 'text-textPrimary'
+                            : 'text-textPrimary/80'}"
+                      >
+                        {#each highlightMatches(r.name, debouncedQuery) as chunk, i (`${i}:${chunk.matched}:${chunk.text}`)}{#if chunk.matched}<mark
+                              class="bg-accent/30 text-textPrimary rounded-sm font-semibold"
+                            >
+                              {chunk.text}
+                            </mark>{:else}{chunk.text}{/if}{/each}
+                      </span>
+                    {/if}
+                  </div>
+
+                  <!-- Right: Git Status Badge & Churn -->
+                  <div class="ml-auto flex items-center gap-1 shrink-0 pl-2">
+                    {#if status && changeKind !== "clean"}
+                      <span class="px-1 py-0.5 text-micro font-semibold rounded {statusBadgeClass(changeKind)}">
+                        {statusBadgeLabel(changeKind)}
+                      </span>
+                      {#if status.additions > 0 || status.deletions > 0}
+                        {@const churnWarnings = status.warnings ?? []}
+                        <!-- A count the backend flagged as possibly understated
                            must not render identically to one it verified: the
                            tilde and amber say "at least this much". -->
-                      <span
-                        class="text-micro font-mono {churnWarnings.length > 0
-                          ? 'text-warn'
-                          : 'text-ok'}"
-                        title={churnWarnings.length > 0
-                          ? `Line counts may understate this file — ${churnWarnings.join("; ")}`
-                          : undefined}>{churnWarnings.length > 0 ? "~" : ""}+{status.additions}</span>
-                      <span
-                        class="text-micro font-mono {churnWarnings.length > 0
-                          ? 'text-warn'
-                          : 'text-danger'}">-{status.deletions}</span>
+                        <span
+                          class="text-micro font-mono {churnWarnings.length > 0 ? 'text-warn' : 'text-ok'}"
+                          title={churnWarnings.length > 0
+                            ? `Line counts may understate this file — ${churnWarnings.join("; ")}`
+                            : undefined}
+                        >
+                          {churnWarnings.length > 0 ? "~" : ""}+{status.additions}
+                        </span>
+                        <span class="text-micro font-mono {churnWarnings.length > 0 ? 'text-warn' : 'text-danger'}">
+                          -{status.deletions}
+                        </span>
+                      {/if}
                     {/if}
-                  {/if}
 
-                  <button
-                    type="button"
-                    tabindex="-1"
-                    onclick={(e) => { e.stopPropagation(); openContextMenu(r, e); }}
-                    aria-label={`Actions for ${r.path}`}
-                    class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-surface text-textMuted hover:text-textPrimary transition-opacity"
-                    title="Actions"
-                  >
-                    <MoreVertical size={11} />
-                  </button>
+                    <button
+                      type="button"
+                      tabindex="-1"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        openContextMenu(r, e);
+                      }}
+                      aria-label={`Actions for ${r.path}`}
+                      class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-surface text-textMuted hover:text-textPrimary transition-opacity"
+                      title="Actions"
+                    >
+                      <MoreVertical size={11} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            {/if}
-          {/snippet}
-        </VirtualList>
-      </div>
-    {/if}
-  </div>
+              {/if}
+            {/snippet}
+          </VirtualList>
+        </div>
+      {/if}
+    </div>
   </div>
 
   <div class="flex-1 min-h-0 flex flex-col" class:hidden={!contentMode}>
@@ -2050,7 +2082,8 @@
   <div
     bind:this={menuEl}
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     data-file-tree-menu
     role="menu"
     aria-label={`File actions for ${row.path}`}
@@ -2148,7 +2181,16 @@
           <span>Open SVG Code</span>
         </button>
       {:else}
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { chooseFile(row.path); repoStore.setActiveTab('code', 'explorer'); closeContextMenu(); }}>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            chooseFile(row.path);
+            repoStore.setActiveTab("code", "explorer");
+            closeContextMenu();
+          }}
+        >
           <FileCode size={13} class="text-accent" />
           <span>Open in viewer</span>
         </button>
@@ -2171,7 +2213,12 @@
               <Check size={13} />
               <span>Stage file</span>
             </button>
-            <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => discardFile(row.path)}>
+            <button
+              type="button"
+              role="menuitem"
+              class="gp-menu-item text-danger"
+              onclick={() => discardFile(row.path)}
+            >
               <Undo2 size={13} />
               <span>Discard changes…</span>
             </button>
@@ -2180,11 +2227,29 @@
 
         <div class="gp-menu-sep" role="separator"></div>
 
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            repoStore.selectFilePath(row.path);
+            repoStore.setActiveTab("history", "diff");
+            closeContextMenu();
+          }}
+        >
           <Layers size={13} class="text-info" />
           <span>View in diff tab</span>
         </button>
-        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            repoStore.selectFilePath(row.path);
+            repoStore.setActiveTab("code", "blame");
+            closeContextMenu();
+          }}
+        >
           <GitCommit size={13} class="text-accent" />
           <span>View Git blame</span>
         </button>
@@ -2212,7 +2277,12 @@
     </button>
 
     {#if effectiveRepoPath}
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void copyPath(`${effectiveRepoPath.replace(/[\\/]+$/, "")}/${row.path}`)}>
+      <button
+        type="button"
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => void copyPath(`${effectiveRepoPath.replace(/[\\/]+$/, "")}/${row.path}`)}
+      >
         <Copy size={13} class="text-textMuted" />
         <span>Copy full path</span>
       </button>

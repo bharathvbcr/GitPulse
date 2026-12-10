@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  clampScrollTop,
-  computeWindow,
-  ensureNonEmptyWindow,
-} from "../dom/virtualWindow";
+import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
 
 /**
  * Attacks computeWindow through the exact shape VirtualList.svelte calls it
@@ -29,17 +25,7 @@ function expectTotal(win: { start: number; end: number }, totalRows: number): vo
   }
 }
 
-const GARBAGE = [
-  Number.NaN,
-  Number.POSITIVE_INFINITY,
-  Number.NEGATIVE_INFINITY,
-  undefined,
-  null,
-  "",
-  "12",
-  "12px",
-  {},
-];
+const GARBAGE = [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, undefined, null, "", "12", "12px", {}];
 
 describe("computeWindow stress: scrollTop beyond content", () => {
   const VIEWS = [600, 1_000_000];
@@ -77,7 +63,7 @@ describe("computeWindow stress: scrollTop beyond content", () => {
       expectTotal(computeWindow(coerced, 600, 100, 20, 8), 100);
     }
     expect(computeWindow(Number(null), 600, 100, 20, 8)).toEqual({ start: 0, end: 38 }); // null -> 0
-    expect(computeWindow(Number(""), 600, 100, 20, 8)).toEqual({ start: 0, end: 38 });   // "" -> 0
+    expect(computeWindow(Number(""), 600, 100, 20, 8)).toEqual({ start: 0, end: 38 }); // "" -> 0
     // 12px < one row: floor(12/20) is still row 0.
     expect(computeWindow(Number("12"), 600, 100, 20, 8)).toEqual({ start: 0, end: 38 });
     expect(computeWindow(Number("12px"), 600, 100, 20, 8)).toEqual({ start: 0, end: 0 }); // NaN fail-closed
@@ -201,14 +187,14 @@ function frame(
   itemCount: number,
   rowHeight = 20,
   viewportHeight = 600,
-  overscan = 8
+  overscan = 8,
 ): { clamped: number; win: { start: number; end: number } } {
   const clamped = clampScrollTop(rawScrollTop, itemCount, rowHeight, viewportHeight);
   const win = ensureNonEmptyWindow(
     computeWindow(clamped, viewportHeight, itemCount, rowHeight, overscan),
     itemCount,
     rowHeight,
-    viewportHeight
+    viewportHeight,
   );
   return { clamped, win };
 }

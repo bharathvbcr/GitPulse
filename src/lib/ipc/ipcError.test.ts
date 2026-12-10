@@ -86,16 +86,19 @@ describe("a command's error shows the message it always showed", () => {
     rejection.payload = undefined;
   });
 
-  it.each(WIRE_CASES.filter((c) => c.kind !== "deferred_under_load"))("$kind: formatError, String, a template and .message agree with the old string", async (wire) => {
-    const thrown = await rejectedWith(wire);
-    const old = wire.message;
-    expect(formatError(thrown)).toBe(old.trim());
-    expect(String(thrown)).toBe(old);
-    expect(`${thrown as IpcError}`).toBe(old);
-    expect((thrown as Error).message).toBe(old);
-    // The `err instanceof Error ? err.message : String(err)` callers write.
-    expect(thrown instanceof Error ? thrown.message : String(thrown)).toBe(old);
-  });
+  it.each(WIRE_CASES.filter((c) => c.kind !== "deferred_under_load"))(
+    "$kind: formatError, String, a template and .message agree with the old string",
+    async (wire) => {
+      const thrown = await rejectedWith(wire);
+      const old = wire.message;
+      expect(formatError(thrown)).toBe(old.trim());
+      expect(String(thrown)).toBe(old);
+      expect(`${thrown as IpcError}`).toBe(old);
+      expect((thrown as Error).message).toBe(old);
+      // The `err instanceof Error ? err.message : String(err)` callers write.
+      expect(thrown instanceof Error ? thrown.message : String(thrown)).toBe(old);
+    },
+  );
 
   it("a rejection that is not an IpcError reaches the caller untouched", async () => {
     const plain = "not a Git repository";

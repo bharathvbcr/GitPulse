@@ -300,9 +300,7 @@ export function createGraphStaticCache(
 
   function sync(next: GraphCacheInputs, geometry: GraphCacheGeometry): void {
     const changed =
-      !sameCacheInputs(inputs, next) ||
-      geometry.rowHeight !== rowHeight ||
-      geometry.totalRows < totalRows;
+      !sameCacheInputs(inputs, next) || geometry.rowHeight !== rowHeight || geometry.totalRows < totalRows;
     rowHeight = geometry.rowHeight;
     totalRows = geometry.totalRows;
     rowsPerStrip = computeRowsPerStrip();
@@ -357,17 +355,7 @@ export function createGraphStaticCache(
       // by scrollTop, so a content-space dest Y would paint the graph 180px
       // (or however far the user scrolled) below the overlay rings and hits.
       const destY = srcTopCss - viewTop;
-      target.drawImage(
-        surface.canvas,
-        0,
-        sy,
-        surface.canvas.width,
-        sh,
-        0,
-        destY,
-        surface.canvas.width / dpr,
-        sh / dpr,
-      );
+      target.drawImage(surface.canvas, 0, sy, surface.canvas.width, sh, 0, destY, surface.canvas.width / dpr, sh / dpr);
       blittedDevicePixels += sh * surface.canvas.width;
     }
     return blittedDevicePixels > 0;

@@ -14,9 +14,22 @@
   import { LAYERS } from "../ui/layers";
   import { STATUSES, STATUS_LABELS } from "../workbench/vocabulary";
   import { TASK_CARD_FIELDS, TASK_CARD_FIELD_LABELS, canHideStatus } from "../ui/taskView";
-  import { MAX_WIP_LIMIT, SWIMLANES, SWIMLANE_LABELS, TASK_ORDERS, TASK_ORDER_LABELS, boardPrefs, effectiveSwimlane, sanitizeWipLimit } from "../ui/taskBoardViews";
+  import {
+    MAX_WIP_LIMIT,
+    SWIMLANES,
+    SWIMLANE_LABELS,
+    TASK_ORDERS,
+    TASK_ORDER_LABELS,
+    boardPrefs,
+    effectiveSwimlane,
+    sanitizeWipLimit,
+  } from "../ui/taskBoardViews";
 
-  let { disabled = false, board, boardName }: {
+  let {
+    disabled = false,
+    board,
+    boardName,
+  }: {
     disabled?: boolean;
     /** `boardKey` of the board on screen: limits belong to one board, not to every board. */
     board: string;
@@ -78,17 +91,22 @@
     aria-expanded={open}
     aria-haspopup="true"
     {disabled}
-    onclick={() => { open = !open; }}
+    onclick={() => {
+      open = !open;
+    }}
     title="Choose the board layout, how tightly it packs, which columns it shows and what each card carries."
   >
     <Settings2 size={12} />
     <span>View</span>
-    {#if customized}<span class="tabular-nums text-textMuted">{STATUSES.length - hidden.size}/{STATUSES.length}</span>{/if}
+    {#if customized}<span class="tabular-nums text-textMuted">
+        {STATUSES.length - hidden.size}/{STATUSES.length}
+      </span>{/if}
   </button>
   {#if open}
     <div
       use:portal={"body"}
-      use:popover={dismissal} out:popoverExit
+      use:popover={dismissal}
+      out:popoverExit
       data-task-view-menu
       class="view-panel fixed gp-menu gp-pop p-2 w-56 flex flex-col gap-0.5"
       style="z-index: {LAYERS.MENU}"
@@ -115,14 +133,20 @@
             role="radio"
             aria-checked={order === option}
             data-task-order-option={option}
-            title={option === "priority" ? "Most urgent first, then the earlier due date. Cards cannot be moved within a column in this order." : "Cards in the board's own order, where they can be moved."}
+            title={option === "priority"
+              ? "Most urgent first, then the earlier due date. Cards cannot be moved within a column in this order."
+              : "Cards in the board's own order, where they can be moved."}
             onclick={() => interfaceStore.setTaskOrder(option)}
           >
             {@render mark(order === option)}<span class="flex-1 text-textPrimary">{TASK_ORDER_LABELS[option]}</span>
           </button>
         {/each}
       </div>
-      {#if order === "priority"}<p class="note" data-testid="task-order-note">The List layout puts the most urgent rows first across every status. A search ranked by relevance keeps its own order. Priority first is priority, then due date. Suggest next also weighs severity, blockers, age, and verification.</p>{/if}
+      {#if order === "priority"}<p class="note" data-testid="task-order-note">
+          The List layout puts the most urgent rows first across every status. A search ranked by relevance keeps its
+          own order. Priority first is priority, then due date. Suggest next also weighs severity, blockers, age, and
+          verification.
+        </p>{/if}
 
       <p class="gp-label px-1.5 pt-2 pb-1" id="task-lanes-label">Group by</p>
       <div role="radiogroup" aria-labelledby="task-lanes-label" class="flex flex-col gap-0.5">
@@ -135,12 +159,18 @@
             data-task-lane-option={option}
             onclick={() => interfaceStore.setTaskSwimlane(option)}
           >
-            {@render mark(lane === option)}<span class="flex-1 text-textPrimary">{SWIMLANE_LABELS[option]}{option === "label" ? " (first label)" : ""}</span>
+            {@render mark(lane === option)}<span class="flex-1 text-textPrimary">
+              {SWIMLANE_LABELS[option]}{option === "label" ? " (first label)" : ""}
+            </span>
           </button>
         {/each}
       </div>
-      {#if laneIgnored}<p class="note" data-testid="task-lanes-note">The board's columns are already statuses, so grouping by status applies to the List layout only.</p>{/if}
-      {#if lane !== "none" && !laneIgnored}<p class="note">Dragging a card into another group changes its status only.</p>{/if}
+      {#if laneIgnored}<p class="note" data-testid="task-lanes-note">
+          The board's columns are already statuses, so grouping by status applies to the List layout only.
+        </p>{/if}
+      {#if lane !== "none" && !laneIgnored}<p class="note">
+          Dragging a card into another group changes its status only.
+        </p>{/if}
 
       <p class="gp-label px-1.5 pt-2 pb-1">Columns</p>
       {#each STATUSES as status (status)}
@@ -202,32 +232,82 @@
       {/each}
 
       <div class="gp-menu-sep" role="separator"></div>
-      <button
-        type="button"
-        class="reset"
-        disabled={!customized}
-        onclick={() => interfaceStore.resetTaskView()}
-      >Reset board view</button>
+      <button type="button" class="reset" disabled={!customized} onclick={() => interfaceStore.resetTaskView()}>
+        Reset board view
+      </button>
     </div>
   {/if}
 </div>
 
 {#snippet mark(on: boolean)}
-  {#if on}<SquareCheck size={11} class="text-accent shrink-0" />{:else}<Square size={11} class="text-textMuted shrink-0" />{/if}
+  {#if on}<SquareCheck size={11} class="text-accent shrink-0" />{:else}<Square
+      size={11}
+      class="text-textMuted shrink-0"
+    />{/if}
 {/snippet}
 
 <style>
-  .row{display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);text-align:left;width:100%}
-  .row:hover{background:rgb(var(--c-surface-hover) / 0.7)}
-  .row:focus-visible,.reset:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:-1px}
-  .reset{width:100%;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);text-align:left;color:rgb(var(--c-text-muted))}
-  .reset:hover:not(:disabled){color:rgb(var(--c-text));background:rgb(var(--c-surface-hover) / 0.7)}
-  .reset:disabled{opacity:.5}
-  .row:disabled{opacity:.55;cursor:default}
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: var(--gp-r-sm);
+    font-size: var(--text-meta);
+    text-align: left;
+    width: 100%;
+  }
+  .row:hover {
+    background: rgb(var(--c-surface-hover) / 0.7);
+  }
+  .row:focus-visible,
+  .reset:focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: -1px;
+  }
+  .reset {
+    width: 100%;
+    padding: 4px 6px;
+    border-radius: var(--gp-r-sm);
+    font-size: var(--text-meta);
+    text-align: left;
+    color: rgb(var(--c-text-muted));
+  }
+  .reset:hover:not(:disabled) {
+    color: rgb(var(--c-text));
+    background: rgb(var(--c-surface-hover) / 0.7);
+  }
+  .reset:disabled {
+    opacity: 0.5;
+  }
+  .row:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
   /* Lanes and limits made the panel taller than a short window; it scrolls rather than run off it. */
-  .view-panel{max-height:min(70vh,36rem);overflow:hidden auto}
-  .note{margin:0;padding:0 6px 4px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted))}
-  .limit{display:flex;align-items:center;gap:8px;padding:2px 6px;font-size:var(--text-meta)}
-  .limit input{width:4.5rem;font-size:var(--text-meta)}
-  .row:disabled:hover{background:transparent}
+  .view-panel {
+    max-height: min(70vh, 36rem);
+    overflow: hidden auto;
+  }
+  .note {
+    margin: 0;
+    padding: 0 6px 4px;
+    font-size: var(--text-micro);
+    line-height: 1.35;
+    color: rgb(var(--c-text-muted));
+  }
+  .limit {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 6px;
+    font-size: var(--text-meta);
+  }
+  .limit input {
+    width: 4.5rem;
+    font-size: var(--text-meta);
+  }
+  .row:disabled:hover {
+    background: transparent;
+  }
 </style>

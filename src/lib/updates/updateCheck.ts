@@ -92,10 +92,7 @@ export function isBetaVersion(version: string): boolean {
  * evidence of recency and allows one check so the user is never locked out of
  * updates indefinitely (matching Rust `updates::evaluate_with_backoff_mode`).
  */
-export function shouldAutoCheck(
-  prefs: { checkForUpdates: boolean; lastUpdateCheckAt: number },
-  now: number,
-): boolean {
+export function shouldAutoCheck(prefs: { checkForUpdates: boolean; lastUpdateCheckAt: number }, now: number): boolean {
   if (!prefs.checkForUpdates) return false;
   const last = prefs.lastUpdateCheckAt;
   if (!Number.isFinite(last) || last <= 0) return true;
@@ -121,9 +118,7 @@ export function describeUpdateCheck(result: UpdateCheck): UpdateStatus {
     const reason = result.error?.trim();
     return {
       kind: "failed",
-      message: reason
-        ? `Couldn't check for updates. ${reason}`
-        : "Couldn't check for updates.",
+      message: reason ? `Couldn't check for updates. ${reason}` : "Couldn't check for updates.",
     };
   }
   if (result.updateAvailable) {
@@ -314,11 +309,8 @@ export function checkForAppUpdate(
   optionsOrInvoke: UpdateInvoker | CheckForUpdateOptions = defaultInvoker,
 ): Promise<UpdateCheck> {
   const invokeFn =
-    typeof optionsOrInvoke === "function"
-      ? optionsOrInvoke
-      : (optionsOrInvoke.invokeFn ?? defaultInvoker);
-  const manual =
-    typeof optionsOrInvoke === "function" ? false : optionsOrInvoke.manual === true;
+    typeof optionsOrInvoke === "function" ? optionsOrInvoke : (optionsOrInvoke.invokeFn ?? defaultInvoker);
+  const manual = typeof optionsOrInvoke === "function" ? false : optionsOrInvoke.manual === true;
   const includeBetas = get(interfaceStore).includeBetaUpdates === true;
 
   // Custom invokers in unit tests bypass the shared default coalescing map
@@ -409,9 +401,7 @@ export type UpdateNotifyOutcome = "skipped" | "current" | "notified" | "failed";
  *      opted into a toast about a background request they did not make.
  *   4. A dismissed version stays silent, but only that exact version.
  */
-export async function maybeNotifyUpdate(
-  deps: UpdateNotifyDeps,
-): Promise<UpdateNotifyOutcome> {
+export async function maybeNotifyUpdate(deps: UpdateNotifyDeps): Promise<UpdateNotifyOutcome> {
   if (!shouldAutoCheck(deps.prefs, deps.now)) return "skipped";
 
   const result = await deps.check();

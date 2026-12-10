@@ -62,13 +62,7 @@ export interface QuickAddSegment {
 }
 
 export interface QuickAddWarning {
-  code:
-    | "too_long"
-    | "unknown_repository"
-    | "bad_priority"
-    | "bad_due"
-    | "label_cap"
-    | "empty_title";
+  code: "too_long" | "unknown_repository" | "bad_priority" | "bad_due" | "label_cap" | "empty_title";
   message: string;
 }
 
@@ -120,13 +114,24 @@ const MARKERS: Record<string, QuickAddTokenKind> = Object.assign(Object.create(n
 });
 
 const WEEKDAYS: Record<string, number> = Object.assign(Object.create(null), {
-  sun: 0, sunday: 0,
-  mon: 1, monday: 1,
-  tue: 2, tues: 2, tuesday: 2,
-  wed: 3, weds: 3, wednesday: 3,
-  thu: 4, thur: 4, thurs: 4, thursday: 4,
-  fri: 5, friday: 5,
-  sat: 6, saturday: 6,
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tues: 2,
+  tuesday: 2,
+  wed: 3,
+  weds: 3,
+  wednesday: 3,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6,
 });
 
 /**
@@ -384,13 +389,21 @@ export function parseQuickAdd(input: unknown, options: QuickAddOptions = {}): Qu
 
   if (raw.length > MAX_QUICK_ADD_LENGTH) {
     return {
-      title: "", description: "", priority: null, labels: [], owner: null, kind: null,
-      repositoryId: null, dueAt: null,
+      title: "",
+      description: "",
+      priority: null,
+      labels: [],
+      owner: null,
+      kind: null,
+      repositoryId: null,
+      dueAt: null,
       segments: [{ text: raw.slice(0, 200), kind: "text" }],
-      warnings: [{
-        code: "too_long",
-        message: `This line is ${raw.length} characters. Keep quick add under ${MAX_QUICK_ADD_LENGTH}, or open the full editor.`,
-      }],
+      warnings: [
+        {
+          code: "too_long",
+          message: `This line is ${raw.length} characters. Keep quick add under ${MAX_QUICK_ADD_LENGTH}, or open the full editor.`,
+        },
+      ],
       usable: false,
     };
   }
@@ -524,7 +537,14 @@ export function parseQuickAdd(input: unknown, options: QuickAddOptions = {}): Qu
   }
 
   return {
-    title, description, priority, labels, owner, kind, repositoryId, dueAt,
+    title,
+    description,
+    priority,
+    labels,
+    owner,
+    kind,
+    repositoryId,
+    dueAt,
     segments: segments.filter((segment) => segment.text.length > 0),
     warnings,
     usable: title.length > 0,
@@ -554,8 +574,9 @@ export function quickAddDraft(
     ? [parsed.repositoryId, ...defaults.repositoryIds.filter((id) => id !== parsed.repositoryId)]
     : [...defaults.repositoryIds];
   if (!repositoryIds.length) return null;
-  const primary = parsed.repositoryId
-    ?? (repositoryIds.includes(defaults.primaryRepositoryId) ? defaults.primaryRepositoryId : repositoryIds[0]);
+  const primary =
+    parsed.repositoryId ??
+    (repositoryIds.includes(defaults.primaryRepositoryId) ? defaults.primaryRepositoryId : repositoryIds[0]);
   return {
     title: parsed.title,
     description: parsed.description,

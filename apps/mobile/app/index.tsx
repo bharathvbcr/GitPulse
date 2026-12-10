@@ -4,11 +4,7 @@ import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
-import {
-  deriveCapabilityBadges,
-  type HarnessKind,
-  type SessionSnapshot,
-} from "@/protocol/types";
+import { deriveCapabilityBadges, type HarnessKind, type SessionSnapshot } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -36,9 +32,7 @@ export default function UnifiedInboxScreen() {
       return state.sessions.filter((s) => s.pending_approval_ids.length > 0);
     }
     if (filter === "attention") {
-      return state.sessions.filter(
-        (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
-      );
+      return state.sessions.filter((s) => Boolean(s.attention) || s.pending_approval_ids.length > 0);
     }
     return state.sessions.filter((s) => s.harness === filter);
   }, [state.sessions, filter]);
@@ -60,10 +54,7 @@ export default function UnifiedInboxScreen() {
           <Pressable style={styles.smallBtn} onPress={resyncNow}>
             <Text style={styles.smallBtnText}>Resync</Text>
           </Pressable>
-          <Pressable
-            style={[styles.smallBtn, styles.accentBtn]}
-            onPress={() => router.push("/pair")}
-          >
+          <Pressable style={[styles.smallBtn, styles.accentBtn]} onPress={() => router.push("/pair")}>
             <Text style={styles.smallBtnText}>Pair / Devices</Text>
           </Pressable>
         </View>
@@ -95,9 +86,7 @@ export default function UnifiedInboxScreen() {
       {/* Pending Approvals Queue */}
       {state.openTickets.length > 0 && (
         <View style={styles.section}>
-          <Text style={styles.sectionTitle}>
-            Pending Hardware-Signed Approvals ({state.openTickets.length})
-          </Text>
+          <Text style={styles.sectionTitle}>Pending Hardware-Signed Approvals ({state.openTickets.length})</Text>
           {state.openTickets.map((ticket) => (
             <Pressable
               key={ticket.ticket_id}
@@ -147,24 +136,20 @@ export default function UnifiedInboxScreen() {
             style={[styles.filterChip, filter === f.id && styles.filterChipActive]}
             onPress={() => setFilter(f.id)}
           >
-            <Text style={[styles.filterText, filter === f.id && styles.filterTextActive]}>
-              {f.label}
-            </Text>
+            <Text style={[styles.filterText, filter === f.id && styles.filterTextActive]}>{f.label}</Text>
           </Pressable>
         ))}
       </ScrollView>
 
       {/* Cross-Repo / Cross-Harness Session Rows */}
       <View style={styles.section}>
-        <Text style={styles.sectionTitle}>
-          Active Sessions ({filteredSessions.length})
-        </Text>
+        <Text style={styles.sectionTitle}>Active Sessions ({filteredSessions.length})</Text>
         {filteredSessions.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyTitle}>No sessions match "{filter}"</Text>
             <Text style={styles.emptySub}>
-              Pair a desktop running `wayloded --relay` (Geek / Squad / Enterprise) to view
-              live Claude, Antigravity, Codex, and Manvi sessions.
+              Pair a desktop running `wayloded --relay` (Geek / Squad / Enterprise) to view live Claude, Antigravity,
+              Codex, and Manvi sessions.
             </Text>
           </View>
         ) : (

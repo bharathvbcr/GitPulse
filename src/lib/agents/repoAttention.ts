@@ -27,13 +27,7 @@ import {
 } from "./plane";
 
 /** Reasons that mean "this repository's agents are waiting on the reader". */
-const ASKS: ReadonlySet<AttentionReason> = new Set([
-  "needs-you",
-  "error",
-  "pending",
-  "blocked",
-  "signalled",
-]);
+const ASKS: ReadonlySet<AttentionReason> = new Set(["needs-you", "error", "pending", "blocked", "signalled"]);
 
 /** Reasons that mean the plane could not say, rather than that nothing is wrong. */
 const UNREAD: ReadonlySet<AttentionReason> = new Set(["unscanned", "unprobed", "unmeasured"]);
@@ -122,7 +116,7 @@ export function planeTerminals(
       taskRunId: record.taskRunId ?? "",
       continuesRunId: record.continuesRunId ?? "",
       // Unknown stays unknown: no directory is not the repository root.
-      cwd: record.sessionId ? directories.get(record.sessionId) ?? null : null,
+      cwd: record.sessionId ? (directories.get(record.sessionId) ?? null) : null,
       attention: attention?.kind ?? null,
       attentionUrgency: attention?.urgency ?? null,
       attentionEvent: attention?.event ?? null,
@@ -168,9 +162,11 @@ export function probeFor(
   paths: PathIdentityOptions,
 ): PlaneProbe | undefined {
   const key = identityKey(repoPath, paths);
-  return probes.find((candidate) =>
-    identityKey(candidate.path, paths) === key ||
-    (candidate.snapshot?.worktrees?.items ?? []).some((item) => identityKey(item.path, paths) === key));
+  return probes.find(
+    (candidate) =>
+      identityKey(candidate.path, paths) === key ||
+      (candidate.snapshot?.worktrees?.items ?? []).some((item) => identityKey(item.path, paths) === key),
+  );
 }
 
 const asked = new Set<string>();
@@ -247,7 +243,14 @@ export function repoAgentPill(input: {
           : gap
             ? "The agents read reported a gap for this repository."
             : "Part of the agents read for this repository couldn't be measured.";
-    return { state: "unknown", live, reason: null, tone: null, phrase: !probe && scanning ? "Reading" : "Not read", why };
+    return {
+      state: "unknown",
+      live,
+      reason: null,
+      tone: null,
+      phrase: !probe && scanning ? "Reading" : "Not read",
+      why,
+    };
   }
   // Agent checkouts on disk are not running agents: only a live terminal makes
   // the pill appear when nothing asks for the reader.

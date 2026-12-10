@@ -25,10 +25,7 @@
 import { writable, type Readable } from "svelte/store";
 import { formatError } from "../ui/formatError";
 
-export type HoverFacet<T> =
-  | { state: "loading" }
-  | { state: "ready"; value: T }
-  | { state: "error"; error: string };
+export type HoverFacet<T> = { state: "loading" } | { state: "ready"; value: T } | { state: "error"; error: string };
 
 export interface CommitHoverInfo {
   repoPath: string;

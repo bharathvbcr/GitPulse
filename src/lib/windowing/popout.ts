@@ -29,10 +29,7 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
 
 export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
   const origin =
-    baseHref ??
-    (typeof window !== "undefined" && window.location?.href
-      ? window.location.href
-      : "http://localhost/");
+    baseHref ?? (typeof window !== "undefined" && window.location?.href ? window.location.href : "http://localhost/");
   const url = new URL(origin);
   url.searchParams.set("popout", kind);
   if (repoPath && repoPath.trim()) {

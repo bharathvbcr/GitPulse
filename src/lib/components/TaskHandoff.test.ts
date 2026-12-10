@@ -10,9 +10,16 @@ const owner = readFileSync(new URL("../workbench/taskTerminal.ts", import.meta.u
 
 describe("the agent handoff has one implementation", () => {
   it("compiles all three without warnings", () => {
-    for (const [name, source] of [["TaskHandoffForm", form], ["TaskHandoffSheet", sheet], ["TaskAgentPanel", panel]] as const) {
+    for (const [name, source] of [
+      ["TaskHandoffForm", form],
+      ["TaskHandoffSheet", sheet],
+      ["TaskAgentPanel", panel],
+    ] as const) {
       const { warnings } = compile(source, { generate: "client", filename: `${name}.svelte` });
-      expect(warnings.filter((w) => w.code !== "css-unused-selector"), name).toEqual([]);
+      expect(
+        warnings.filter((w) => w.code !== "css-unused-selector"),
+        name,
+      ).toEqual([]);
     }
   });
 
@@ -40,7 +47,10 @@ describe("the agent handoff has one implementation", () => {
     // the revision re-read and the remembered settings would immediately be
     // two different behaviours wearing one name.
     expect(form).toContain("prepareTaskRun");
-    for (const [name, host] of [["TaskHandoffSheet", sheet], ["TaskAgentPanel", panel]] as const) {
+    for (const [name, host] of [
+      ["TaskHandoffSheet", sheet],
+      ["TaskAgentPanel", panel],
+    ] as const) {
       expect(host, name).toContain("TaskHandoffForm");
       expect(host, name).not.toContain("prepareTaskRun");
       expect(host, name).not.toContain("checkoutCandidates");
@@ -64,9 +74,15 @@ describe("the agent handoff has one implementation", () => {
     expect(form).not.toContain("startTaskTerminal(");
     expect(form).not.toContain("showTaskTerminal(");
     expect(owner).toContain("startTerminal: startTaskTerminal,");
-    expect(owner.slice(owner.indexOf("export async function startPreparedAttempt"))).not.toMatch(/await (deps\.show|showTaskTerminal|showAttemptTerminal)\(/);
+    expect(owner.slice(owner.indexOf("export async function startPreparedAttempt"))).not.toMatch(
+      /await (deps\.show|showTaskTerminal|showAttemptTerminal)\(/,
+    );
     expect(panel).toContain("showAttemptTerminal(run)");
-    for (const [name, host] of [["TaskHandoffForm", form], ["TaskAgentPanel", panel], ["TaskHandoffSheet", sheet]] as const) {
+    for (const [name, host] of [
+      ["TaskHandoffForm", form],
+      ["TaskAgentPanel", panel],
+      ["TaskHandoffSheet", sheet],
+    ] as const) {
       expect(host, name).not.toContain("enqueueTaskTerminal(");
       expect(host, name).not.toContain("repoStore.openRepo(");
       expect(host, name).not.toContain("setGlobalSurface(");
@@ -81,7 +97,10 @@ describe("the agent handoff has one implementation", () => {
     // The form and the pane each carried their own wording ("Allow workspace
     // edits"), which disagreed with Settings → Agents ("Edit files") for the
     // same mode. One table, and its detail line under the choice.
-    for (const [name, host] of [["TaskHandoffForm", form], ["TaskAgentPanel", panel]] as const) {
+    for (const [name, host] of [
+      ["TaskHandoffForm", form],
+      ["TaskAgentPanel", panel],
+    ] as const) {
       expect(host, name).toContain('import { PERMISSION_LABELS } from "../terminal/agentDefaults"');
       expect(host, name).not.toMatch(/const PERMISSION_LABELS\s*:/);
     }
@@ -92,9 +111,11 @@ describe("the agent handoff has one implementation", () => {
     for (const field of ["model", "advisor"]) {
       expect(form).toContain(`modelOverrideChoices(settings.provider, "${field}")`);
     }
-    expect(form).toMatch(/<select class="gp-select" aria-label="Model"[\s\S]*?\{#each choices as id \(id\)\}/);
-    expect(form).toMatch(/<select class="gp-select" aria-label="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/);
-    expect(form).toMatch(/\{:else\}\s*<input class="gp-field" aria-label="Model"/);
+    expect(form).toMatch(/<select\s+class="gp-select"\s+aria-label="Model"[\s\S]*?\{#each choices as id \(id\)\}/);
+    expect(form).toMatch(
+      /<select\s+class="gp-select"\s+aria-label="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/,
+    );
+    expect(form).toMatch(/\{:else\}\s*<input\s+class="gp-field"\s+aria-label="Model"/);
   });
 
   it("sends the sheet's key and button through one guard that refuses after a preparation", () => {
@@ -103,7 +124,7 @@ describe("the agent handoff has one implementation", () => {
     // passed its gate again and prepared a second run in a forced worktree.
     expect(sheet).toMatch(/function launch\(\)\s*\{\s*if \(prepared \|\| busy \|\| !gate\.ok\) return;/);
     expect(sheet.match(/form\?\.launch\(\)/g)).toHaveLength(1);
-    expect(sheet).toContain('event.key === "Enter") { event.preventDefault(); launch(); }');
+    expect(sheet).toMatch(/event\.key === "Enter"\) \{\s*event\.preventDefault\(\);\s*launch\(\);\s*\}/);
     expect(sheet).toContain("onclick={launch}");
   });
 
@@ -113,7 +134,7 @@ describe("the agent handoff has one implementation", () => {
     // reads with no bound. Close, Escape and Done must not wait on that.
     expect(sheet).toContain("const closable = $derived(!busy || prepared);");
     expect(sheet).toContain('event.key === "Escape" && closable)');
-    expect(sheet).toContain('aria-label="Close agent handoff" disabled={!closable}');
+    expect(sheet).toMatch(/aria-label="Close agent handoff"\s+disabled=\{!closable\}/);
     expect(sheet).toMatch(/\{#if prepared\}\s*<span class="meta gate">/);
     expect(sheet).not.toContain("{#if prepared && !busy}");
   });
@@ -121,23 +142,33 @@ describe("the agent handoff has one implementation", () => {
   it("keeps an unanswered preparation for its task, past the form that sent it", () => {
     // Held in the form, it died with the sheet or the task tab, and the next
     // press minted a new identity for what may already be a committed run.
-    expect(form).toContain("let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));");
+    expect(form).toContain(
+      "let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));",
+    );
     const launch = form.slice(form.indexOf("export async function launch()"));
     // Held as the plain object, before it becomes state: `$state` deep-proxies
     // it, and structuredClone throws on a proxy, which failed every launch.
     expect(launch.indexOf("holdPendingPreparation(prepared);\n        pending = prepared;")).toBeGreaterThan(-1);
-    expect(launch.indexOf("holdPendingPreparation(prepared)")).toBeLessThan(launch.indexOf("prepareTaskRun(preparation)"));
+    expect(launch.indexOf("holdPendingPreparation(prepared)")).toBeLessThan(
+      launch.indexOf("prepareTaskRun(preparation)"),
+    );
     expect(launch).not.toContain("holdPendingPreparation(pending)");
     // A restored copy lets go once another form settles the hold.
-    expect(form).toMatch(/\$pendingPreparationsChanged;\s*untrack\(\(\) => \{\s*if \(!pending \|\| busy \|\| pendingPreparationFor\(pending\.task_id\)\?\.id === pending\.id\) return;\s*pending = null;/);
+    expect(form).toMatch(
+      /\$pendingPreparationsChanged;\s*untrack\(\(\) => \{\s*if \(!pending \|\| busy \|\| pendingPreparationFor\(pending\.task_id\)\?\.id === pending\.id\) return;\s*pending = null;/,
+    );
     expect(launch).toContain("releasePendingPreparation(preparation.task_id, preparation.id);\n      pending = null;");
     // A settled refusal is released even when it lands after the form is gone.
     const handler = launch.slice(launch.indexOf("} catch (cause) {"));
     expect(handler.indexOf("releasePendingPreparation(sent.task_id, sent.id)")).toBeGreaterThan(-1);
-    expect(handler.indexOf("releasePendingPreparation(sent.task_id, sent.id)")).toBeLessThan(handler.indexOf("if (disposed) return;"));
+    expect(handler.indexOf("releasePendingPreparation(sent.task_id, sent.id)")).toBeLessThan(
+      handler.indexOf("if (disposed) return;"),
+    );
     // The way out is deliberate and says what it cannot know.
-    expect(form).toContain('onclick={discard}>Discard it</button>');
-    expect(form).toMatch(/function discard\(\) \{\s*if \(!pending \|\| busy\) return;\s*releasePendingPreparation\(pending\.task_id, pending\.id\);/);
+    expect(form).toContain("onclick={discard}>Discard it</button>");
+    expect(form).toMatch(
+      /function discard\(\) \{\s*if \(!pending \|\| busy\) return;\s*releasePendingPreparation\(pending\.task_id, pending\.id\);/,
+    );
   });
 
   it("says the store answered when its reply to a preparation could not be read", () => {
@@ -148,7 +179,9 @@ describe("the agent handoff has one implementation", () => {
   it("asks whether a checkout is taken by its Git directory, without ever waiting on the answer", () => {
     // The store refuses by `git_dir`; an agent in a subfolder of the chosen
     // checkout was invisible to a comparison of directories.
-    expect(form).toContain("checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts)");
+    expect(form).toContain(
+      "checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts)",
+    );
     const ask = form.slice(form.indexOf("let identityTicket"), form.indexOf("let identityTicket") + 900);
     // Debounced, bounded, ticketed, and a failure is only "unknown".
     expect(ask).toContain("setTimeout(");
@@ -157,7 +190,9 @@ describe("the agent handoff has one implementation", () => {
     expect(ask).toContain("ticket === identityTicket");
     expect(ask).toMatch(/\(\) => \{\s*if \(!disposed && ticket === identityTicket\) targetGitDir = null;/);
     // Launch never waits on it: the gate does not read it.
-    expect(form.slice(form.indexOf("const gate = $derived("), form.indexOf("const gate = $derived(") + 200)).not.toContain("targetGitDir");
+    expect(
+      form.slice(form.indexOf("const gate = $derived("), form.indexOf("const gate = $derived(") + 200),
+    ).not.toContain("targetGitDir");
   });
 
   it("re-reads the saved task and refuses a revision that moved", () => {
@@ -174,7 +209,8 @@ describe("the agent handoff has one implementation", () => {
     // would be missed, and one editable control makes "Retry preparation" a lie.
     // One named exception: Discard is the way out of the lock, so it is
     // usable exactly while the lock holds, and refused only mid-request.
-    const discard = '<button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>';
+    const discard =
+      '<button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>';
     expect(form).toContain(discard);
     const markup = form.slice(form.indexOf("</script>")).replace(discard, "");
     const gates = markup.match(/\sdisabled=\{[^}]*\}/g) ?? [];
@@ -183,7 +219,7 @@ describe("the agent handoff has one implementation", () => {
   });
 
   it("publishes a prepared run before anything that can fail afterwards", () => {
-    const launch = form.slice(form.indexOf("const run = await bounded(prepareTaskRun"));
+    const launch = form.slice(form.search(/const run = await bounded\(\s*prepareTaskRun/));
     expect(launch.indexOf("onPrepared?.(run)")).toBeGreaterThan(-1);
     expect(launch.indexOf("onPrepared?.(run)")).toBeLessThan(launch.indexOf("await starting"));
     // An accepted attempt is started before anything asks whether this form
@@ -211,7 +247,9 @@ describe("the agent handoff has one implementation", () => {
     // (sanitizeHandoff). What only the source shows: the form does not store
     // the handoff itself, and the owner downgrades before it stores.
     expect(form).not.toContain("setTaskHandoff");
-    expect(owner).toContain('deps.remember(settings.permission === "bypass" ? { ...settings, permission: defaultHandoff().permission } : settings);');
+    expect(owner).toMatch(
+      /deps\.remember\(\s*settings\.permission === "bypass"\s*\?\s*\{ \.\.\.settings, permission: defaultHandoff\(\)\.permission \}\s*:\s*settings,?\s*\);/,
+    );
   });
   it("shows the run before the form once one is live", () => {
     // "Live" has to mean the same thing here as it does to the store, which
@@ -223,14 +261,14 @@ describe("the agent handoff has one implementation", () => {
     // their checkout are monitored; history is everything else.
     expect(panel).toContain("const rows = allRuns.filter((run) => runHoldsCheckout(run, clock)).map(monitor);");
     expect(panel).toContain("const live = $derived(monitored.map((row) => row.run));");
-    expect(panel).toContain("const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock))");
+    expect(panel).toMatch(/const ended = \$derived\(\s*allRuns\.filter\(\(run\) => !runHoldsCheckout\(run, clock\)\)/);
     expect(panel).not.toMatch(/LIVE\.includes/);
     // Open by default only for a task whose history has been read and has
     // nothing live: an unread history is not an empty one (readOnce).
     expect(panel).toContain("const formOpen = $derived(expandedForm ?? (readOnce && live.length === 0))");
     // Tailwind preflight's `[hidden]` has zero specificity; without this the
     // fold would be decorative and the form would stay on screen.
-    expect(panel).toContain("#task-agent-launch[hidden]{display:none}");
+    expect(panel).toMatch(/#task-agent-launch\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
   });
 
   it("keeps polling scoped to runs that still hold a checkout, by the shared helper", () => {
@@ -260,11 +298,8 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain('data-testid="handoff-keep-warm"');
     expect(form).toContain("Keep session warm for follow-ups");
     expect(form).toContain("choose({ keepWarm:");
-    expect(form).toContain(
-      'settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });'
+    expect(form).toMatch(
+      /settings = reconcileHandoff\(\{\s*provider: pending\.provider,\s*kind: pending\.kind \?\? "external_terminal",\s*permission: pending\.permission_mode,\s*keepWarm: settings\.keepWarm,?\s*\}\);/,
     );
   });
 });
-
-
-

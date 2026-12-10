@@ -25,9 +25,7 @@ export function BlastRadiusCard({ summary }: { summary: BlastRadiusSummary }) {
           <Text style={styles.warningText}>
             Lower-bound impact:{" "}
             {[
-              summary.unattributed_count > 0
-                ? `${summary.unattributed_count} unattributed lines`
-                : null,
+              summary.unattributed_count > 0 ? `${summary.unattributed_count} unattributed lines` : null,
               summary.walk_incomplete ? "walk_incomplete" : null,
               summary.truncated ? "truncated" : null,
             ]

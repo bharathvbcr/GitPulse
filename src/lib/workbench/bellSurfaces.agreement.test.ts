@@ -2,11 +2,22 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { countAgentsWaiting, projectMenuAgentState } from "../desktop/menuState";
 import { interfaceStore } from "../stores/interfaceStore";
-import { asksForReader as sharedAsks, parseAttention, type AttentionKind, type SessionActivity } from "../terminal/sessionActivity";
+import {
+  asksForReader as sharedAsks,
+  parseAttention,
+  type AttentionKind,
+  type SessionActivity,
+} from "../terminal/sessionActivity";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 import { planeTerminals, repoAgentPill } from "../agents/repoAttention";
 import { probe, project, task, tasks, terminal } from "../agents/__tests__/fixtures";
-import { asksForReader as paneAsks, attemptStage, monitorAttempt, taskAgentSummaries, type MonitorContext } from "./taskSessions";
+import {
+  asksForReader as paneAsks,
+  attemptStage,
+  monitorAttempt,
+  taskAgentSummaries,
+  type MonitorContext,
+} from "./taskSessions";
 import type { TaskRun } from "./client";
 
 // ADVERSARY (W5a): every surface that counts "an agent is waiting for you" must
@@ -19,8 +30,17 @@ const KINDS: readonly (AttentionKind | null)[] = ["needs-you", "error", "signall
 const NOW = 1_700_000_000;
 
 const attempt = {
-  id: "run-1", task_id: "t1", kind: "external_terminal", state: "running", session_id: "term-a",
-  created_at: NOW, expires_at: NOW + 600, updated_at: NOW, revision: 1, cwd: "/work/a", exit_code: null,
+  id: "run-1",
+  task_id: "t1",
+  kind: "external_terminal",
+  state: "running",
+  session_id: "term-a",
+  created_at: NOW,
+  expires_at: NOW + 600,
+  updated_at: NOW,
+  revision: 1,
+  cwd: "/work/a",
+  exit_code: null,
   outcome_uncertain: false,
 } as unknown as TaskRun;
 
@@ -31,9 +51,23 @@ const activityFor = (kind: AttentionKind | null): SessionActivity => ({
 });
 
 const context = (kind: AttentionKind | null): MonitorContext => ({
-  records: [{ key: "k", repoPath: "/work/a", label: "Claude Code", status: "running", close: async () => {}, taskRunId: "run-1", sessionId: "term-a" } as TerminalSessionRecord],
-  requests: [], capacityFull: false,
-  activity: () => activityFor(kind), pending: () => undefined, now: NOW, clock: NOW,
+  records: [
+    {
+      key: "k",
+      repoPath: "/work/a",
+      label: "Claude Code",
+      status: "running",
+      close: async () => {},
+      taskRunId: "run-1",
+      sessionId: "term-a",
+    } as TerminalSessionRecord,
+  ],
+  requests: [],
+  capacityFull: false,
+  activity: () => activityFor(kind),
+  pending: () => undefined,
+  now: NOW,
+  clock: NOW,
 });
 
 const surfaces = (kind: AttentionKind | null) => {
@@ -48,7 +82,9 @@ const surfaces = (kind: AttentionKind | null) => {
     trayRequests: projectMenuAgentState(new Map([["s", activityFor(kind)]]), []).agentsWaiting > 0,
     agentsTerminal: terminalPlane.attention.needing > 0,
     agentsTask: project({ tasks: tasks({ tasks: [task({ tone: kind ?? "quiet" })] }) }).attention.needing > 0,
-    repoPill: repoAgentPill({ plane: terminalPlane, probes: [probe()], repoPath: "/repo", paths: { caseInsensitive: false } }).state === "attention",
+    repoPill:
+      repoAgentPill({ plane: terminalPlane, probes: [probe()], repoPath: "/repo", paths: { caseInsensitive: false } })
+        .state === "attention",
   };
 };
 
@@ -78,7 +114,10 @@ describe("every surface counts a waiting agent by the one rule, for every state 
 
   it("treats idle_prompt as non-asking across every surface", () => {
     interfaceStore.setBellAsksForReader(false);
-    const parsed = parseAttention({ session: "term-a", channel: "hook", event: "idle_prompt", urgency: "informational" }, NOW)!;
+    const parsed = parseAttention(
+      { session: "term-a", channel: "hook", event: "idle_prompt", urgency: "informational" },
+      NOW,
+    )!;
     const act: SessionActivity = { lastOutputAt: null, title: null, attention: parsed.attention };
     const ctx: MonitorContext = { ...context(null), activity: () => act };
     const mapped = planeTerminals(
@@ -97,14 +136,33 @@ describe("every surface counts a waiting agent by the one rule, for every state 
     expect(projectMenuAgentState(new Map([["term-a", act]]), []).agentsInformational).toBe(1);
     expect(plane.attention.needing).toBe(0);
     expect(plane.notifications).toBe(1);
-    expect(repoAgentPill({ plane, probes: [probe()], repoPath: "/repo", paths: { caseInsensitive: false } }).state).toBe("active");
+    expect(
+      repoAgentPill({ plane, probes: [probe()], repoPath: "/repo", paths: { caseInsensitive: false } }).state,
+    ).toBe("active");
   });
 
   it("a hooked ask and a hook-less bell beside each other: off drops exactly the bell", () => {
     const two = (): number => {
       const runs = [attempt, { ...attempt, id: "run-2", session_id: "term-b" } as TaskRun];
-      const records = ["run-1", "run-2"].map((runId, i) => ({ key: `k${i}`, repoPath: "/work/a", label: "Claude Code", status: "running", close: async () => {}, taskRunId: runId, sessionId: i ? "term-b" : "term-a" }) as TerminalSessionRecord);
-      return taskAgentSummaries(runs, { ...context(null), records, activity: (id) => activityFor(id === "term-a" ? "signalled" : "needs-you") }).get("t1")?.asking ?? -1;
+      const records = ["run-1", "run-2"].map(
+        (runId, i) =>
+          ({
+            key: `k${i}`,
+            repoPath: "/work/a",
+            label: "Claude Code",
+            status: "running",
+            close: async () => {},
+            taskRunId: runId,
+            sessionId: i ? "term-b" : "term-a",
+          }) as TerminalSessionRecord,
+      );
+      return (
+        taskAgentSummaries(runs, {
+          ...context(null),
+          records,
+          activity: (id) => activityFor(id === "term-a" ? "signalled" : "needs-you"),
+        }).get("t1")?.asking ?? -1
+      );
     };
     interfaceStore.setBellAsksForReader(true);
     expect(two()).toBe(2);

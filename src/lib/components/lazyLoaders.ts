@@ -27,8 +27,7 @@ export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPane
 export const loadWorkspaceActions: MountLoader = () => import("./WorkspaceActions.svelte");
 export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
-export const loadWorkspacePresetPicker: MountLoader = () =>
-  import("./onboarding/WorkspacePresetPicker.svelte");
+export const loadWorkspacePresetPicker: MountLoader = () => import("./onboarding/WorkspacePresetPicker.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is
@@ -37,11 +36,7 @@ export const loadWorkspacePresetPicker: MountLoader = () =>
  * browser would lag the button that opened them. The walkthrough is not here;
  * App mounts it at startup, and the host-load strip loads as the status bar mounts.
  */
-export const WARMED_LOADERS: readonly MountLoader[] = [
-  loadViewGuideArt,
-  loadMergeBranchDialog,
-  loadRepoLogoBrowser,
-];
+export const WARMED_LOADERS: readonly MountLoader[] = [loadViewGuideArt, loadMergeBranchDialog, loadRepoLogoBrowser];
 
 type Schedule = (task: () => void) => void;
 

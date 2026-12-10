@@ -101,8 +101,6 @@ describe("remotes stress", () => {
 
   it("rename is the non-destructive name change; seturl still is not", () => {
     expect(isDestructiveRemoteChange({ kind: "rename", name: "a", new_name: "b" })).toBe(false);
-    expect(isDestructiveRemoteChange({ kind: "seturl", name: "a", url: "u", push: false })).toBe(
-      true,
-    );
+    expect(isDestructiveRemoteChange({ kind: "seturl", name: "a", url: "u", push: false })).toBe(true);
   });
 });

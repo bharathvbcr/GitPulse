@@ -31,10 +31,7 @@ export function headTip(repo: RepoHead, graph: GraphHead): string {
   return repo.currentPath && graph.visiblePath === repo.currentPath ? (graph.headId ?? "") : "";
 }
 
-export function createHeadTipStore(
-  repo: Readable<RepoHead>,
-  graph: Readable<GraphHead>,
-): Readable<string> {
+export function createHeadTipStore(repo: Readable<RepoHead>, graph: Readable<GraphHead>): Readable<string> {
   return derived([repo, graph], ([$repo, $graph]) => headTip($repo, $graph));
 }
 

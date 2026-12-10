@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import CommitDetails from "./CommitDetails.svelte";
 import { deriveAiReadiness, describeAiTarget, type AiStatus } from "../stores/harnessStore";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitDetails.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CommitDetails.svelte"), "utf8");
 
 describe("CommitDetails", () => {
   it("renders empty state when no commit is selected", () => {
@@ -31,7 +28,12 @@ describe("CommitDetails", () => {
         ready: false,
         detail: "No local model server answered.",
         selected: null,
-        manvi: { state: "ready", mode: "cloud", model: "claude-sonnet-5-5", selection: { provider: "anthropic", model: "claude-sonnet-5-5" } },
+        manvi: {
+          state: "ready",
+          mode: "cloud",
+          model: "claude-sonnet-5-5",
+          selection: { provider: "anthropic", model: "claude-sonnet-5-5" },
+        },
       } as unknown as AiStatus,
       claudeCredential: { status: { keySaved: true, account: null, accountError: null }, error: null },
     });
@@ -69,7 +71,9 @@ describe("CommitDetails", () => {
   });
 
   it("labels the signature from the one-commit verification, not from the details", () => {
-    expect(source).toContain("signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)");
+    expect(source).toContain(
+      "signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)",
+    );
     expect(source).not.toContain("gpg_status");
     expect(source).not.toContain('"Unsigned"');
   });
@@ -82,14 +86,19 @@ describe("CommitDetails", () => {
   });
 
   it("only announces clipboard success after the shared copy seam succeeds", () => {
-    const shaCopy = source.slice(source.indexOf("async function copySha"), source.indexOf("async function copyMessage"));
-    const messageCopy = source.slice(source.indexOf("async function copyMessage"), source.indexOf("async function explainCommit"));
+    const shaCopy = source.slice(
+      source.indexOf("async function copySha"),
+      source.indexOf("async function copyMessage"),
+    );
+    const messageCopy = source.slice(
+      source.indexOf("async function copyMessage"),
+      source.indexOf("async function explainCommit"),
+    );
     expect(shaCopy).toContain("if (!(await copyText(id)))");
     expect(messageCopy).toContain("if (!(await copyText(msg)))");
     expect(shaCopy).toContain("toastStore.error");
     expect(messageCopy).toContain("toastStore.error");
   });
-
 
   /**
    * The provenance effect tracked the whole repo store, so every draft
@@ -101,7 +110,9 @@ describe("CommitDetails", () => {
     // Keyed on the shared repository path and the derived commit id, both
     // compared by value: the effect itself runs only on a new target, so it
     // needs no hand-kept key in front of the fetch.
-    const start = source.indexOf("$effect(() => {\n    const repo = $currentRepoPath;\n    const id = currentCommitId;");
+    const start = source.indexOf(
+      "$effect(() => {\n    const repo = $currentRepoPath;\n    const id = currentCommitId;",
+    );
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, source.indexOf("// The label comes from the separate one-commit verification"));
     expect(effect).not.toContain("$repoStore");
@@ -186,7 +197,9 @@ describe("CommitDetails single current commit", () => {
     expect(preview).toContain("No changes in this commit");
     expect(preview).toContain("No changes in this file");
     // "No commit selected" is reserved for having no commit at all.
-    expect(preview.indexOf("No commit selected")).toBeGreaterThan(preview.indexOf("{:else if currentCommitId !== null}"));
+    expect(preview.indexOf("No commit selected")).toBeGreaterThan(
+      preview.indexOf("{:else if currentCommitId !== null}"),
+    );
     expect(source).toContain("$repoStore.selectedDiffPending");
     expect(source).toContain("repoStore.selectCommitFileDiff(id, filePath)");
     expect(source).toContain("repoStore.selectCommitDiff(id)");

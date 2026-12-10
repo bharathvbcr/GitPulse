@@ -71,7 +71,12 @@ describe("liveIndex controller", () => {
   it("closing or resetting during a busy result never revives its retry", async () => {
     for (const close of [false, true]) {
       let release!: (value: LiveRefreshOutcome) => void;
-      const maybeRefresh = vi.fn(() => new Promise<LiveRefreshOutcome>(resolve => { release = resolve; }));
+      const maybeRefresh = vi.fn(
+        () =>
+          new Promise<LiveRefreshOutcome>((resolve) => {
+            release = resolve;
+          }),
+      );
       const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
       index.onRepoChanged("/repo");
       await vi.advanceTimersByTimeAsync(0);
@@ -102,8 +107,7 @@ describe("liveIndex controller", () => {
   });
 
   it("retries a dirty event skipped while a manual build owns the writer", async () => {
-    const maybeRefresh = vi.fn(async () => outcome("refresh"))
-      .mockResolvedValueOnce(outcome("skip_building"));
+    const maybeRefresh = vi.fn(async () => outcome("refresh")).mockResolvedValueOnce(outcome("skip_building"));
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     index.onRepoChanged("/repo");
     await vi.advanceTimersByTimeAsync(0);
@@ -145,8 +149,9 @@ describe("liveIndex controller", () => {
   });
 
   it("schedules busy retries 1 s apart, doubling, capped", () => {
-    expect([1, 2, 3, 4, 5, 6, 30, 1e9].map(busyRetryDelayMs))
-      .toEqual([1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+    expect([1, 2, 3, 4, 5, 6, 30, 1e9].map(busyRetryDelayMs)).toEqual([
+      1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000,
+    ]);
     expect(busyRetryDelayMs(0)).toBe(1_000);
     expect(busyRetryDelayMs(Number.NaN)).toBe(1_000);
   });
@@ -167,9 +172,17 @@ describe("liveIndex controller", () => {
 
   it("retains inactive updates and removes closed snapshots including late completions", async () => {
     let release!: (result: LiveRefreshOutcome) => void;
-    const maybeRefresh = vi.fn(() => Promise.resolve(outcome("refresh")))
-      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
-    const index = createLiveIndex({ debounceMs: 0, maybeRefresh,
+    const maybeRefresh = vi
+      .fn(() => Promise.resolve(outcome("refresh")))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
+    const index = createLiveIndex({
+      debounceMs: 0,
+      maybeRefresh,
       scope: { activeKey: "/a", retainedKeys: ["/a", "/b"], visible: false },
     });
     index.onRepoChanged("/a");
@@ -193,8 +206,14 @@ describe("liveIndex controller", () => {
 
   it("publishes successful content revisions even with frozen time and a queued follow-up", async () => {
     let release!: (value: LiveRefreshOutcome) => void;
-    const maybeRefresh = vi.fn(() => Promise.resolve(outcome("skip_fresh")))
-      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const maybeRefresh = vi
+      .fn(() => Promise.resolve(outcome("skip_fresh")))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     index.onRepoChanged("/repo");
     await vi.advanceTimersByTimeAsync(0);
@@ -441,7 +460,9 @@ describe("liveIndex controller", () => {
       ],
       "/b": [outcome("refresh", { cooldown_remaining_ms: 30_000 })],
     };
-    const maybeRefresh = vi.fn(async (repo: string, _changed: boolean) => answers[repo]?.shift() ?? outcome("skip_fresh"));
+    const maybeRefresh = vi.fn(
+      async (repo: string, _changed: boolean) => answers[repo]?.shift() ?? outcome("skip_fresh"),
+    );
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     index.onRepoChanged("/a");
     await vi.advanceTimersByTimeAsync(0);
@@ -461,7 +482,8 @@ describe("liveIndex controller", () => {
   });
 
   it("gives up collecting a background build that outlives its deadline", async () => {
-    const maybeRefresh = vi.fn(async (_repo: string, _changed: boolean) => outcome("skip_building"))
+    const maybeRefresh = vi
+      .fn(async (_repo: string, _changed: boolean) => outcome("skip_building"))
       .mockResolvedValueOnce(outcome("started"));
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     index.onRepoChanged("/repo");
@@ -480,8 +502,13 @@ describe("liveIndex controller", () => {
     const answers: LiveRefreshOutcome[] = [
       outcome("refresh", {
         build: {
-          ok: false, binary: "/bin/devmap", lookup: "path_search", exit_code: null,
-          stdout: "", stderr: "devmap timed out after 900s", timed_out: true,
+          ok: false,
+          binary: "/bin/devmap",
+          lookup: "path_search",
+          exit_code: null,
+          stdout: "",
+          stderr: "devmap timed out after 900s",
+          timed_out: true,
         },
         reason: tooSlow,
         index_too_slow: true,
@@ -658,7 +685,9 @@ describe("liveIndex controller", () => {
       facts: { available: false, is_fresh: false, schema_ok: false, already_building: false },
       reason: "devmap deferred under load after 0.000s: background work is shed while the git spawn rate budget is low",
     });
-    const maybeRefresh = vi.fn(async (repo: string, _changed: boolean) => (repo === "/restored" ? shed : outcome("skip_fresh")));
+    const maybeRefresh = vi.fn(async (repo: string, _changed: boolean) =>
+      repo === "/restored" ? shed : outcome("skip_fresh"),
+    );
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     const tabs = ["/focused", "/restored"];
     index.setScope({ activeKey: "/focused", retainedKeys: tabs, visible: true });
@@ -687,8 +716,14 @@ describe("liveIndex controller", () => {
 
   it("retains a follow-up after changes during an in-flight build", async () => {
     let release!: (value: LiveRefreshOutcome) => void;
-    const maybeRefresh = vi.fn(() => Promise.resolve(outcome("refresh")))
-      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const maybeRefresh = vi
+      .fn(() => Promise.resolve(outcome("refresh")))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     index.onRepoChanged("/busy");
     await vi.advanceTimersByTimeAsync(0);
@@ -703,8 +738,14 @@ describe("liveIndex controller", () => {
 
   it("serializes repositories and keeps the running slot across reset", async () => {
     let release!: (value: LiveRefreshOutcome) => void;
-    const maybeRefresh = vi.fn(() => Promise.resolve(outcome("refresh")))
-      .mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const maybeRefresh = vi
+      .fn(() => Promise.resolve(outcome("refresh")))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+      );
     const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
     for (let i = 0; i < 32; i++) index.onRepoChanged(`/repo/${i}`);
     await vi.advanceTimersByTimeAsync(0);
@@ -752,7 +793,8 @@ describe("liveIndex controller", () => {
   });
 
   it("failure does not strand queued repositories", async () => {
-    const maybeRefresh = vi.fn(async () => outcome("refresh"))
+    const maybeRefresh = vi
+      .fn(async () => outcome("refresh"))
       .mockRejectedValueOnce(new Error("dependency unavailable"));
     const index = createLiveIndex({ maybeRefresh });
     index.onRepoChanged("/failed");
@@ -823,7 +865,7 @@ describe("liveIndex controller", () => {
     index.reset();
   });
 
-    it("coalesces a watcher storm into one maybeRefresh", async () => {
+  it("coalesces a watcher storm into one maybeRefresh", async () => {
     const maybeRefresh = vi.fn(async () => outcome("refresh"));
     const index = createLiveIndex({ debounceMs: 40, maybeRefresh });
     index.onRepoChanged("/repo/d");

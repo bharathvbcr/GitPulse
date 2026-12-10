@@ -14,9 +14,7 @@ describe("buildBlockReason", () => {
   });
 
   it("leaves Build available when the automatic path has stopped or has nothing to do", () => {
-    const open: Array<LiveIndexPhase | undefined> = [
-      "failed", "paused", "skipped", "idle", "ready", undefined,
-    ];
+    const open: Array<LiveIndexPhase | undefined> = ["failed", "paused", "skipped", "idle", "ready", undefined];
     for (const phase of open) expect(buildBlockReason(false, phase), String(phase)).toBeNull();
   });
 });

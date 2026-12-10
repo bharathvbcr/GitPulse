@@ -107,8 +107,7 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   const changelog =
-    options.changelog ??
-    path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), "CHANGELOG.md");
+    options.changelog ?? path.join(path.dirname(path.dirname(fileURLToPath(import.meta.url))), "CHANGELOG.md");
   let markdown;
   try {
     markdown = readFileSync(changelog, "utf8");

@@ -17,8 +17,7 @@ import { FLEET_ACTION_ID } from "../src/lib/desktop/nativeActions";
  * repository tab strip, the command palette, and the native View menu. Losing
  * any one of them during a refactor is silent otherwise.
  */
-const repo = (relative: string): string =>
-  readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
+const repo = (relative: string): string => readFileSync(new URL(`../${relative}`, import.meta.url), "utf8");
 
 const actions = repo("src-tauri/src/desktop/actions.rs");
 const menu = repo("src-tauri/src/desktop/menu.rs");
@@ -30,9 +29,7 @@ const persist = repo("src/lib/repos/persist.ts");
 
 describe("the Fleet surface stays reachable", () => {
   it("has a native action id, a parse arm and an event id", () => {
-    expect(actions, "FLEET id constant missing").toContain(
-      `pub const FLEET: &str = "${FLEET_ACTION_ID}"`,
-    );
+    expect(actions, "FLEET id constant missing").toContain(`pub const FLEET: &str = "${FLEET_ACTION_ID}"`);
     expect(actions, "FLEET has no parse arm").toContain("FLEET => Self::Fleet");
     // A constant with no reverse mapping is an action the frontend can never
     // be told about — the exact state Reflog was once in.
@@ -83,7 +80,7 @@ describe("Fleet is swapped by hiding, never by unmounting", () => {
     // every toggle: the PTY dies with its pane, and coming back re-hydrates
     // every open tab from scratch.
     expect(app).toContain('class:hidden={$interfaceStore.globalSurface !== "repository"}');
-    expect(app).toContain('class:hidden={!fleetOpen}');
+    expect(app).toContain("class:hidden={!fleetOpen}");
   });
 
   it("never gates the repository pane on the fleet flag with an if/else", () => {

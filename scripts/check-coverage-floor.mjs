@@ -456,7 +456,9 @@ function printHelp() {
   console.log("  --frontend-lines <percent>   frontend line floor (default: 90)");
   console.log("  --frontend-branches <percent> frontend branch floor (default: 85)");
   console.log("  --rust-lines <percent>       Rust line floor (default: 80)");
-  console.log("  --rust-branches <percent>    Rust branch floor (default: none; branch coverage is reported when the LCOV has it)");
+  console.log(
+    "  --rust-branches <percent>    Rust branch floor (default: none; branch coverage is reported when the LCOV has it)",
+  );
   console.log("  --json                       emit the result as JSON instead of the text report");
 }
 
@@ -491,9 +493,10 @@ export function main(argv = process.argv.slice(2)) {
     {
       label: "Rust",
       path: config.rustPath ?? path.join(config.root, "lcov.info"),
-      thresholds: config.rustBranches === null
-        ? { lines: config.rustLines }
-        : { lines: config.rustLines, branches: config.rustBranches },
+      thresholds:
+        config.rustBranches === null
+          ? { lines: config.rustLines }
+          : { lines: config.rustLines, branches: config.rustBranches },
     },
   ];
   let invalid = false;

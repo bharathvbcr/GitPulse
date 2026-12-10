@@ -104,11 +104,7 @@ export function createLivePoll(options: {
     if (decision.kind !== "poll") {
       // Idle or exhausted: stop spending ticks and say which.
       stopTimer();
-      publish(
-        decision.kind === "idle"
-          ? { kind: "idle", reason: "" }
-          : { kind: "paused", reason: decision.reason },
-      );
+      publish(decision.kind === "idle" ? { kind: "idle", reason: "" } : { kind: "paused", reason: decision.reason });
       return;
     }
     if (now() < nextAllowedAt) return;
@@ -138,11 +134,7 @@ export function createLivePoll(options: {
       return;
     }
     stopTimer();
-    publish(
-      next.kind === "idle"
-        ? { kind: "idle", reason: "" }
-        : { kind: "paused", reason: next.reason },
-    );
+    publish(next.kind === "idle" ? { kind: "idle", reason: "" } : { kind: "paused", reason: next.reason });
   }
 
   function sync(anyInFlight: boolean): void {

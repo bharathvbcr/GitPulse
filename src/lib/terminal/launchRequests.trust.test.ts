@@ -3,19 +3,32 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 // The app's own launch channel, with the real trust prompt behind it: only the
 // backend answer and the dialogs are faked.
 const invokeIpc = vi.fn();
-vi.mock("../ipc/invoke", async (importOriginal) => ({ ...(await importOriginal<typeof import("../ipc/invoke")>()), invoke: (...args: unknown[]) => invokeIpc(...args) }));
+vi.mock("../ipc/invoke", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ipc/invoke")>()),
+  invoke: (...args: unknown[]) => invokeIpc(...args),
+}));
 const askConfirm = vi.fn();
 const askChoice = vi.fn();
-vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args), askChoice: (...args: unknown[]) => askChoice(...args) }));
+vi.mock("../stores/modalStore", () => ({
+  askConfirm: (...args: unknown[]) => askConfirm(...args),
+  askChoice: (...args: unknown[]) => askChoice(...args),
+}));
 
 const { terminalLaunchRequests, TERMINAL_NOT_TRUSTED } = await import("./launchRequests");
 
 const preview = (scope: string, worktrees = 1) => ({
-  path: "/repo", git_dir: "/repo/.git", common_dir: "/repo/.git", identity: "id", scope, worktrees,
+  path: "/repo",
+  git_dir: "/repo/.git",
+  common_dir: "/repo/.git",
+  identity: "id",
+  scope,
+  worktrees,
 });
 
 beforeEach(() => {
-  invokeIpc.mockReset(); askConfirm.mockReset(); askChoice.mockReset();
+  invokeIpc.mockReset();
+  askConfirm.mockReset();
+  askChoice.mockReset();
   // Drain whatever a previous test left claimable.
   terminalLaunchRequests.take("/repo");
 });

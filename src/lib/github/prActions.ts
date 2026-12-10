@@ -38,7 +38,8 @@ export function describePrWorktree(opened: PrWorktreeOpened): string {
     if (created.low_disk) {
       parts.push(`Build caches were not copied for want of disk: ${created.low_disk.skipped.join(", ")}`);
     }
-    if (created.disk_unknown) parts.push("Free disk space couldn't be read, so no cache copy was limited on its account");
+    if (created.disk_unknown)
+      parts.push("Free disk space couldn't be read, so no cache copy was limited on its account");
     if (created.devmap?.status === "failed") parts.push(`Code map setup failed: ${created.devmap.error}`);
     if (created.devmap?.status === "skipped") parts.push(`Code map setup was skipped: ${created.devmap.reason}`);
   }
@@ -53,10 +54,7 @@ function withVerdict(message: string, policy: PolicyVerdict | null | undefined):
  * Opens the pull request in a new worktree. Records the gate verdict once.
  * Callers must not record it again.
  */
-export async function openPullRequestWorktree(
-  repoPath: string,
-  number: number,
-): Promise<Guarded<PrWorktreeOpened>> {
+export async function openPullRequestWorktree(repoPath: string, number: number): Promise<Guarded<PrWorktreeOpened>> {
   const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
     repoPath,
     number,
@@ -71,10 +69,7 @@ export async function openPullRequestWorktree(
  * Checks the pull request out in the open checkout. Records the gate verdict
  * once. Callers must not record it again.
  */
-export async function checkoutPullRequestInPlace(
-  repoPath: string,
-  number: number,
-): Promise<Guarded<string>> {
+export async function checkoutPullRequestInPlace(repoPath: string, number: number): Promise<Guarded<string>> {
   const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
     repoPath,
     number,

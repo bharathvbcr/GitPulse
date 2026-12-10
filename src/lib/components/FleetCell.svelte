@@ -69,9 +69,7 @@
    * and a baseline the value has not moved from — because neither is something
    * to draw. What matters is that neither renders as a zero.
    */
-  const deltaText = $derived(
-    cell.kind === "read" && cell.delta ? formatDelta(cell.delta, deltaUnit) : "",
-  );
+  const deltaText = $derived(cell.kind === "read" && cell.delta ? formatDelta(cell.delta, deltaUnit) : "");
 
   const now = Date.now();
   const alignClass = $derived(align === "right" ? "text-right justify-end" : "text-left justify-start");
@@ -103,8 +101,10 @@
       <span
         class="text-micro tabular-nums {deltaTone(cell.delta, deltaGoal)}"
         title={describeDelta(cell.delta, deltaUnit, label)}
-        data-testid="fleet-cell-delta">{deltaText}</span
+        data-testid="fleet-cell-delta"
       >
+        {deltaText}
+      </span>
     {/if}
     {#if scanning}
       <!-- Additive: the existing measurement stays on screen and stays true.
@@ -123,8 +123,10 @@
         class="text-warn text-micro font-semibold leading-none"
         title={partialNote}
         aria-label="{label}: partial — {partialNote}"
-        data-testid="fleet-cell-partial">≥</span
+        data-testid="fleet-cell-partial"
       >
+        ≥
+      </span>
     {/if}
   </div>
 {:else if scanning}

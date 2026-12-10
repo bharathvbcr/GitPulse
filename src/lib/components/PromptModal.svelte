@@ -4,13 +4,7 @@
   import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
-  import {
-    ALTERNATE_ANSWER,
-    cancelPrompt,
-    completePrompt,
-    promptError,
-    promptState,
-  } from "../stores/modalStore";
+  import { ALTERNATE_ANSWER, cancelPrompt, completePrompt, promptError, promptState } from "../stores/modalStore";
 
   let inputEl: HTMLInputElement | undefined = $state();
   let confirmEl: HTMLButtonElement | undefined = $state();
@@ -22,9 +16,7 @@
   let isConfirm = $derived(options?.mode === "confirm");
   // A refusal from `validate` replaces the opening error; typing clears both.
   let typed = $state(false);
-  let problem = $derived(
-    typed ? null : $promptError ?? (options?.mode === "text" ? options.error ?? null : null),
-  );
+  let problem = $derived(typed ? null : ($promptError ?? (options?.mode === "text" ? (options.error ?? null) : null)));
 
   $effect(() => {
     const current = pending;
@@ -33,7 +25,7 @@
       previousFocus = null;
       return;
     }
-    value = current.options.mode === "text" ? current.options.initialValue ?? "" : "";
+    value = current.options.mode === "text" ? (current.options.initialValue ?? "") : "";
     typed = false;
     // Focus lands after the DOM update; the prior holder is restored on close.
     previousFocus = document.activeElement;
@@ -97,7 +89,7 @@
             bind:this={inputEl}
             bind:value
             type="text"
-            placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
+            placeholder={options.mode === "text" ? (options.placeholder ?? "") : ""}
             class="gp-field w-full"
             aria-invalid={problem ? "true" : undefined}
             oninput={() => {

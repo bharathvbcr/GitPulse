@@ -41,7 +41,10 @@ const RETRYABLE_CODES = new Set(["transport_error", "worker_error", "store_error
 
 export function displayTitle(title: unknown, cap = 80): string {
   if (typeof title !== "string") return "(untitled)";
-  const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  const cleaned = title
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!cleaned) return "(untitled)";
   if (!Number.isFinite(cap) || cap < 8) return cleaned.slice(0, 8);
   return cleaned.length > cap ? `${cleaned.slice(0, cap - 1)}…` : cleaned;
@@ -126,9 +129,10 @@ export async function runBoundedSerial<T>(
   options: { limit?: number; cancelled?: () => boolean } = {},
 ): Promise<{ done: T[]; failed: { item: T; error: unknown }[]; skipped: T[] }> {
   const list = Array.isArray(items) ? items : [];
-  const cap = Number.isSafeInteger(options.limit) && (options.limit ?? 0) > 0
-    ? Math.min(options.limit as number, 10_000)
-    : MAX_DELETE_BATCH;
+  const cap =
+    Number.isSafeInteger(options.limit) && (options.limit ?? 0) > 0
+      ? Math.min(options.limit as number, 10_000)
+      : MAX_DELETE_BATCH;
   const skipped = list.slice(cap);
   const done: T[] = [];
   const failed: { item: T; error: unknown }[] = [];
@@ -173,21 +177,32 @@ export async function restoreTasks(
 /** Format a human-readable summary for a restore pass. */
 export function restoreSummary(result: DeleteBatchResult): string {
   const parts: string[] = [];
-  if (result.deleted.length) parts.push(`Restored ${result.deleted.length === 1 ? "1 task" : `${result.deleted.length} tasks`}.`);
+  if (result.deleted.length)
+    parts.push(`Restored ${result.deleted.length === 1 ? "1 task" : `${result.deleted.length} tasks`}.`);
   if (result.failed.length) {
     const first = result.failed[0];
-    parts.push(result.failed.length > 1
-      ? `${result.failed.length} failed (${first.code}: ${first.message}).`
-      : `Couldn't restore “${first.title}” (${first.code}: ${first.message}).`);
+    parts.push(
+      result.failed.length > 1
+        ? `${result.failed.length} failed (${first.code}: ${first.message}).`
+        : `Couldn't restore “${first.title}” (${first.code}: ${first.message}).`,
+    );
   }
-  if (result.skipped > 0) parts.push(`Held ${result.skipped} more — restore again to continue (cap ${MAX_DELETE_BATCH} per pass).`);
+  if (result.skipped > 0)
+    parts.push(`Held ${result.skipped} more — restore again to continue (cap ${MAX_DELETE_BATCH} per pass).`);
   return parts.length ? parts.join(" ") : "Nothing was restored.";
 }
 
 async function writeEach(
   tasks: readonly DeletableTask[],
   run: (attempt: DeleteAttempt) => Promise<void>,
-  options: { newID: () => string; limit?: number; cancelled?: () => boolean; timeout?: number; settled: (error: unknown) => boolean; timeoutMessage: string },
+  options: {
+    newID: () => string;
+    limit?: number;
+    cancelled?: () => boolean;
+    timeout?: number;
+    settled: (error: unknown) => boolean;
+    timeoutMessage: string;
+  },
 ): Promise<DeleteBatchResult> {
   const items = uniqueDeletable(tasks);
   const attempts = items
@@ -196,17 +211,26 @@ async function writeEach(
       return attempt ? { task, attempt } : null;
     })
     .filter((row): row is { task: DeletableTask; attempt: DeleteAttempt } => row !== null);
-  const exec = (attempt: DeleteAttempt) => bounded(run(attempt), writeTimeout(options.timeout), options.timeoutMessage ?? "Restore timed out. Try again to confirm its result.");
+  const exec = (attempt: DeleteAttempt) =>
+    bounded(
+      run(attempt),
+      writeTimeout(options.timeout),
+      options.timeoutMessage ?? "Restore timed out. Try again to confirm its result.",
+    );
 
-  const serial = await runBoundedSerial(attempts, async (row) => {
-    try {
-      await exec(row.attempt);
-    } catch (error) {
-      if (options.settled(error)) return;
-      if (!isRetryableDelete(error)) throw error;
-      await exec(row.attempt);
-    }
-  }, { limit: options.limit, cancelled: options.cancelled });
+  const serial = await runBoundedSerial(
+    attempts,
+    async (row) => {
+      try {
+        await exec(row.attempt);
+      } catch (error) {
+        if (options.settled(error)) return;
+        if (!isRetryableDelete(error)) throw error;
+        await exec(row.attempt);
+      }
+    },
+    { limit: options.limit, cancelled: options.cancelled },
+  );
 
   const failed: DeleteFailure[] = serial.failed.map((entry) => {
     const classified = classifyDeleteError(entry.error);

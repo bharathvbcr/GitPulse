@@ -31,9 +31,7 @@ function report({
   terminate?: boolean;
 } = {}) {
   const lines = lineCounts.map((count, index) => `DA:${index + 1},${count}`);
-  const branches = branchHits.map(
-    (count, index) => `BRDA:${index + 1},0,${index},${count}`,
-  );
+  const branches = branchHits.map((count, index) => `BRDA:${index + 1},0,${index},${count}`);
   const linesFound = lineCounts.length;
   const linesHit = lineCounts.filter((count) => count > 0).length;
   const branchesFound = branchHits.length;
@@ -110,10 +108,7 @@ describe("coverage floor contract", () => {
     // DA entries show hits. Both bugs in this parser came from inventing an
     // invariant and testing it against data invented by the same hand, so this
     // case is the producer's own bytes.
-    const fixture = readFileSync(
-      new URL("./fixtures/llvm-cov-real.info", import.meta.url),
-      "utf8",
-    );
+    const fixture = readFileSync(new URL("./fixtures/llvm-cov-real.info", import.meta.url), "utf8");
     const parsed = parseLcov(fixture);
     expect(parsed.totals.lines).toEqual({ found: 407, hit: 352 });
   });
@@ -123,10 +118,7 @@ describe("coverage floor contract", () => {
     // report satisfies LF == DA count and LH == DA hits, which is why the
     // invariant that broke on llvm-cov held for the frontend. Pinning both
     // means a change that suits one producer cannot silently break the other.
-    const fixture = readFileSync(
-      new URL("./fixtures/vitest-v8-real.info", import.meta.url),
-      "utf8",
-    );
+    const fixture = readFileSync(new URL("./fixtures/vitest-v8-real.info", import.meta.url), "utf8");
     const parsed = parseLcov(fixture);
     expect(parsed.totals.lines).toEqual({ found: 18, hit: 18 });
     expect(parsed.totals.branches?.found).toBe(22);
@@ -183,21 +175,15 @@ describe("coverage floor contract", () => {
   it("still rejects an execution count that is not a number at all", () => {
     // Relaxing the range must not relax the shape.
     for (const bad of ["abc", "-5", "1.5", ""]) {
-      expect(() =>
-        parseLcov(`TN:\nSF:a.rs\nDA:1,${bad}\nLF:1\nLH:1\nend_of_record`),
-      ).toThrow();
+      expect(() => parseLcov(`TN:\nSF:a.rs\nDA:1,${bad}\nLF:1\nLH:1\nend_of_record`)).toThrow();
     }
   });
 
   it("rejects forged summaries, missing data, duplicate lines, and truncation", () => {
     // Still corruption: a summary that is internally impossible.
     expect(() => parseLcov(report().replace("LH:1", "LH:99"))).toThrow(/LH cannot exceed LF/);
-    expect(() => parseLcov("TN:\nSF:src/example.ts\nLF:1\nLH:1\nend_of_record")).toThrow(
-      /no DA data records/,
-    );
-    expect(() => parseLcov(report().replace("LF:2\nLH:1", "DA:1,1\nLF:3\nLH:2"))).toThrow(
-      /duplicate DA line/,
-    );
+    expect(() => parseLcov("TN:\nSF:src/example.ts\nLF:1\nLH:1\nend_of_record")).toThrow(/no DA data records/);
+    expect(() => parseLcov(report().replace("LF:2\nLH:1", "DA:1,1\nLF:3\nLH:2"))).toThrow(/duplicate DA line/);
     expect(() => parseLcov(report({ terminate: false }))).toThrow(/unterminated/);
   });
 
@@ -235,10 +221,7 @@ describe("coverage floor contract", () => {
     expect(belowFloor.code).toBe(1);
     expect(belowFloor.output).toMatch(/Frontend lines 25\.00% is below required 90\.00%/);
 
-    await writeFile(
-      path.join(root, "coverage", "lcov.info"),
-      report({ source: "src/frontend.ts", terminate: false }),
-    );
+    await writeFile(path.join(root, "coverage", "lcov.info"), report({ source: "src/frontend.ts", terminate: false }));
     const malformed = await runScript(["--root", root]);
     expect(malformed.code).toBe(2);
     expect(malformed.output).toMatch(/Frontend invalid:.*unterminated/);

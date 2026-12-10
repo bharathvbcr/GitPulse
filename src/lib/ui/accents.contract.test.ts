@@ -73,9 +73,7 @@ class FakeStyle {
 describe("accent palette contrast", () => {
   // Derived from the catalog rather than listed: an accent added without a
   // legible pair fails here instead of shipping unreadable text.
-  const cases = ACCENTS.flatMap((accent) =>
-    (["dark", "light"] as const).map((theme) => [accent.id, theme] as const),
-  );
+  const cases = ACCENTS.flatMap((accent) => (["dark", "light"] as const).map((theme) => [accent.id, theme] as const));
 
   it.each(cases)("keeps %s accent text above WCAG AA in the %s theme", (id, theme) => {
     const rgb = accentFor(id).rgb[theme];
@@ -119,12 +117,8 @@ describe("the default accent is the stylesheet's own", () => {
     // ring — the tell that the setting is only half wired.
     for (const selector of ["html.dark", "html.light"]) {
       const block = themeBlock(selector);
-      expect(block, `${selector} --shadow-glow`).toMatch(
-        /--shadow-glow:[^;]*rgb\(var\(--c-accent\)/,
-      );
-      expect(block, `${selector} --ring-focus`).toMatch(
-        /--ring-focus:[^;]*rgb\(var\(--c-accent\)/,
-      );
+      expect(block, `${selector} --shadow-glow`).toMatch(/--shadow-glow:[^;]*rgb\(var\(--c-accent\)/);
+      expect(block, `${selector} --ring-focus`).toMatch(/--ring-focus:[^;]*rgb\(var\(--c-accent\)/);
     }
   });
 });

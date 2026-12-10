@@ -365,16 +365,21 @@ export function presetPatch(
   };
 }
 
-type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields =
+  | "customTheme"
+  | "customThemeByAppearance"
+  | "backdrop"
+  | "materialIntensity"
+  | "radiusScale"
+  | "fontUi"
+  | "fontMono";
 
 export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
   appearanceToClear?: Appearance,
 ): Partial<AppearancePrefs> {
   const targetAppearance = appearanceToClear ?? current.customTheme?.appearance;
-  const theme =
-    (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ??
-    current.customTheme;
+  const theme = (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ?? current.customTheme;
   if (theme === null) return {};
   const stamped = themeToPatch(theme);
   const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>

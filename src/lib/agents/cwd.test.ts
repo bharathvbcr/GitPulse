@@ -83,8 +83,11 @@ describe("readAgentCwds", () => {
 });
 
 describe("agentCwdTargets", () => {
-  const rec = (sessionId: string | null, label: string, fields: Record<string, unknown> = {}) =>
-    ({ sessionId, label, ...fields });
+  const rec = (sessionId: string | null, label: string, fields: Record<string, unknown> = {}) => ({
+    sessionId,
+    label,
+    ...fields,
+  });
 
   it("puts agents ahead of shells, so shells only fill what the cap leaves", () => {
     const shells = Array.from({ length: MAX_AGENT_CWD_READS }, (_, index) => rec(`sh-${index}`, "Shell"));
@@ -130,7 +133,10 @@ describe("createAgentDirectorySweep", () => {
     await settle();
     expect(calls).toHaveLength(1);
 
-    sessions.set([{ sessionId: "a", label: "Claude" }, { sessionId: "b", label: "Shell" }]);
+    sessions.set([
+      { sessionId: "a", label: "Claude" },
+      { sessionId: "b", label: "Shell" },
+    ]);
     await settle();
     expect(calls.at(-1)).toEqual(["a", "b"]);
     stop();

@@ -54,12 +54,7 @@
   import { parsePinned, pinnedKey, prunePinnedIndex, saveRepoPins, serializePinned } from "../branches/pins";
   import { browserStorage } from "../repos/persist";
   import { repoScope } from "../repos/repoScope.svelte";
-  import {
-    branchRowHeight,
-    branchRowLines,
-    sidebarRowHeight,
-    BRANCH_OVERSCAN,
-  } from "../sidebar/metrics";
+  import { branchRowHeight, branchRowLines, sidebarRowHeight, BRANCH_OVERSCAN } from "../sidebar/metrics";
   import { formatTimestamp, timestampTitle } from "../ui/timestampStyle";
   import { plural } from "../format";
   import { densityStore } from "../stores/densityStore";
@@ -117,11 +112,7 @@
   // Compact stays genuinely tight. Class literals are spelled out in full so
   // Tailwind's scanner sees every variant.
   let gapBand = $derived(
-    $densityStore === "compact"
-      ? "mb-1"
-      : $interfaceStore.density === "spacious"
-        ? "mb-2"
-        : "mb-1.5",
+    $densityStore === "compact" ? "mb-1" : $interfaceStore.density === "spacious" ? "mb-2" : "mb-1.5",
   );
   // Equal icon pills: one literal so Tailwind keeps every utility.
   const headerActionClass =
@@ -132,8 +123,7 @@
   // 150ms slow-start default the fill trailed that ring by a visible beat;
   // on the 80ms fast-out curve it lands with it. The `transition-[…]`
   // spelling is the one the reduced-motion rules in app.css switch off.
-  const ROW_MOTION =
-    "transition-[color,background-color] duration-(--gp-dur-instant) ease-(--gp-ease-effect)";
+  const ROW_MOTION = "transition-[color,background-color] duration-(--gp-dur-instant) ease-(--gp-ease-effect)";
   // The hover-revealed controls and the status dots they replace crossfade in
   // one spot, so they share one timing, and a revealed button's own hover
   // fill moves with its fade instead of snapping.
@@ -150,20 +140,12 @@
     return "ring-border/60 hover:bg-surfaceHover hover:ring-border";
   }
   let gapChips = $derived(
-    $densityStore === "compact"
-      ? "mb-1.5"
-      : $interfaceStore.density === "spacious"
-        ? "mb-2.5"
-        : "mb-2",
+    $densityStore === "compact" ? "mb-1.5" : $interfaceStore.density === "spacious" ? "mb-2.5" : "mb-2",
   );
   // The list's bottom padding clears the last row off the edge once the fade
   // is gone at the end of the list.
   let scrollerAir = $derived(
-    $densityStore === "compact"
-      ? "pb-1"
-      : $interfaceStore.density === "spacious"
-        ? "pb-3"
-        : "pb-2",
+    $densityStore === "compact" ? "pb-1" : $interfaceStore.density === "spacious" ? "pb-3" : "pb-2",
   );
   /** The chevron band and fade ramp at a scroll edge (`--gp-sidebar-cue-band` + `-ramp` in app.css, 2rem + 0.5rem). */
   const CUE_CLEAR_PX = 40;
@@ -213,9 +195,7 @@
   // spacer, the slice transform, keyboard navigation and "locate branch".
   // A second source of geometry is exactly how a variable-height list starts
   // scrolling to the wrong row.
-  let rowHeights = $derived(
-    allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))
-  );
+  let rowHeights = $derived(allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout)));
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 
   // clampScrollTopToOffsets mirrors VirtualList: after a filter/density
@@ -228,8 +208,8 @@
       clampScrollTopToOffsets(scrollTop, rowOffsets, viewportHeight),
       viewportHeight,
       rowOffsets,
-      BRANCH_OVERSCAN
-    )
+      BRANCH_OVERSCAN,
+    ),
   );
   let visibleRows = $derived(allRows.slice(win.start, win.end));
   let totalHeight = $derived(totalRowHeight(rowOffsets));
@@ -240,12 +220,8 @@
   // stored set would advertise pins whose branches were deleted elsewhere.
   let localCount = $derived($repoStore.branches.filter((b) => !b.is_remote).length);
   let remoteCount = $derived($repoStore.branches.filter((b) => b.is_remote).length);
-  let pinnedCount = $derived(
-    groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0
-  );
-  let staleCount = $derived(
-    $repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length
-  );
+  let pinnedCount = $derived(groupedSections.find((s) => s.kind === "pinned")?.branchCount ?? 0);
+  let staleCount = $derived($repoStore.branches.filter((b) => isStaleBranch(b.last_commit_timestamp)).length);
   let activeCount = $derived($repoStore.branches.length - staleCount);
 
   function isCollapsed(id: string, kind: BranchSection["kind"]): boolean {
@@ -405,9 +381,7 @@
   const freshness = freshnessStore.consumer("branches");
   const branchInfos = $derived($repoStore.branches);
   const branchTips = $derived([...new Set(branchInfos.map((b) => b.tip_commit_id))]);
-  const defaultBranchName = $derived(
-    branchInfos.find((b) => b.is_default && !b.is_remote)?.name ?? null,
-  );
+  const defaultBranchName = $derived(branchInfos.find((b) => b.is_default && !b.is_remote)?.name ?? null);
 
   $effect(() => {
     const path = $currentRepoPath;
@@ -678,9 +652,7 @@
     const target = repoStore.captureTarget();
     const name = await askText({
       title: at ? `Create tag at ${at.name}` : "Create tag at HEAD",
-      message: at
-        ? `Tag name pointing at ${at.commitId.slice(0, 7)}:`
-        : "Tag name for the current HEAD:",
+      message: at ? `Tag name pointing at ${at.commitId.slice(0, 7)}:` : "Tag name for the current HEAD:",
       placeholder: "v1.0.0",
       confirmLabel: "Create tag",
     });
@@ -770,11 +742,7 @@
   let menuShape = $derived.by(() => {
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
-    return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
-      : menu.tag
-        ? "tag"
-        : "";
+    return b ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}` : menu.tag ? "tag" : "";
   });
 
   /**
@@ -893,7 +861,9 @@
     <span class="truncate inline-flex items-center gap-0">
       {#each highlightMatches(text, q) as chunk, i (`${i}:${chunk.matched}:${chunk.text}`)}
         {#if chunk.matched}
-          <mark class="bg-accent/30 text-accent font-semibold rounded-(--gp-r-xs) px-0.5 leading-none">{chunk.text}</mark>
+          <mark class="bg-accent/30 text-accent font-semibold rounded-(--gp-r-xs) px-0.5 leading-none">
+            {chunk.text}
+          </mark>
         {:else}
           <span>{chunk.text}</span>
         {/if}
@@ -934,7 +904,11 @@
     <span class="inline-block w-6 h-1 rounded-full bg-border/70 animate-pulse shrink-0" aria-hidden="true"></span>
   {:else if statsFailed && statsMissing}
     <!-- Stats fetch failed outright: a dimmed static marker instead of zeros pretending "no churn". -->
-    <span class="inline-block w-6 h-1 rounded-full bg-danger/20 opacity-60 shrink-0" title="Churn unavailable (stats failed)" aria-hidden="true"></span>
+    <span
+      class="inline-block w-6 h-1 rounded-full bg-danger/20 opacity-60 shrink-0"
+      title="Churn unavailable (stats failed)"
+      aria-hidden="true"
+    ></span>
   {/if}
   {#if branch.additions > 0 || branch.deletions > 0}
     <ChurnBar additions={branch.additions} deletions={branch.deletions} />
@@ -950,24 +924,42 @@
     <span
       class="shrink-0 inline-flex items-center gap-0.5 text-micro font-mono text-textMuted"
       title="{plural(branch.files_changed, 'file')} changed vs {branch.compared_to || 'base'}"
-      >
+    >
       <FileDiff size={9} aria-hidden="true" />{branch.files_changed}
     </span>
   {/if}
   {#if branch.ahead_count > 0}
-    <span class="gp-chip font-mono font-semibold shrink-0" data-kind="count" data-size="inline" data-tone="ok" title="{branch.ahead_count} ahead of upstream">↑{branch.ahead_count}</span>
+    <span
+      class="gp-chip font-mono font-semibold shrink-0"
+      data-kind="count"
+      data-size="inline"
+      data-tone="ok"
+      title="{branch.ahead_count} ahead of upstream"
+    >
+      ↑{branch.ahead_count}
+    </span>
   {/if}
   {#if branch.behind_count > 0}
-    <span class="gp-chip font-mono font-semibold shrink-0" data-kind="count" data-size="inline" data-tone="warn" title="{branch.behind_count} behind upstream">↓{branch.behind_count}</span>
+    <span
+      class="gp-chip font-mono font-semibold shrink-0"
+      data-kind="count"
+      data-size="inline"
+      data-tone="warn"
+      title="{branch.behind_count} behind upstream"
+    >
+      ↓{branch.behind_count}
+    </span>
   {/if}
   {#if branch.commits_ahead_of_base > 0 && !branch.is_current}
     <span
       class="text-micro font-mono text-textMuted shrink-0"
-      title="{branch.commits_ahead_of_base} commits ahead of {branch.compared_to || 'base'}{branch.commits_behind_base > 0
+      title="{branch.commits_ahead_of_base} commits ahead of {branch.compared_to || 'base'}{branch.commits_behind_base >
+      0
         ? `, ${branch.commits_behind_base} behind`
         : ''}"
-      >+{branch.commits_ahead_of_base}</span
     >
+      +{branch.commits_ahead_of_base}
+    </span>
   {/if}
 {/snippet}
 
@@ -999,13 +991,13 @@
       class="shrink-0 text-micro font-mono {stale ? 'text-warn' : 'text-textMuted'}"
       title="Last commit {timestampTitle(branch.last_commit_timestamp, $interfaceStore.timestampStyle)}{stale
         ? ' — stale'
-        : ''}">{age}</span
+        : ''}"
     >
+      {age}
+    </span>
   {/if}
   {#if author}
-    <span class="truncate text-micro text-textMuted" title="Last commit by {author}"
-      >{age ? "· " : ""}{author}</span
-    >
+    <span class="truncate text-micro text-textMuted" title="Last commit by {author}">{age ? "· " : ""}{author}</span>
   {/if}
 {/snippet}
 
@@ -1021,7 +1013,9 @@
     onclick={() => void copyText(branch.name)}
     title="Copy branch name"
     aria-label="Copy branch name {branch.name}"
-  ><Copy size={12} /></button>
+  >
+    <Copy size={12} />
+  </button>
   <button
     type="button"
     class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-background text-textMuted {REVEAL_MOTION} shrink-0"
@@ -1051,18 +1045,21 @@
   <div
     class="gp-cv-row relative w-full flex items-center gap-1.5 group {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
       ? 'rounded-2xl'
-      : 'rounded-full pr-1'} {branch.is_current
-      ? 'text-accent font-semibold'
-      : 'text-textPrimary'} {rowSurface(branch.is_current, selected, isRowSelected)}"
-    style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 +
-      depth * 12}px;"
+      : 'rounded-full pr-1'} {branch.is_current ? 'text-accent font-semibold' : 'text-textPrimary'} {rowSurface(
+      branch.is_current,
+      selected,
+      isRowSelected,
+    )}"
+    style="height: {BRANCH_HEIGHT}px; contain-intrinsic-size: auto {BRANCH_HEIGHT}px; padding-left: {8 + depth * 12}px;"
   >
     <button
       type="button"
       onclick={(e) => togglePin(branch.name, e)}
       title={isPinned ? "Unpin branch" : "Pin branch to top"}
       aria-label={isPinned ? "Unpin branch" : "Pin branch to top"}
-      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned ? 'text-warn opacity-100' : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
+      class="p-0.5 rounded-full text-textMuted hover:text-warn {REVEAL_MOTION} shrink-0 {isPinned
+        ? 'text-warn opacity-100'
+        : 'opacity-0 group-hover:opacity-60 group-focus-within:opacity-60'}"
     >
       <Star size={11} class={isPinned ? "fill-warn" : ""} />
     </button>
@@ -1090,9 +1087,7 @@
              on the pair; beside three, centred would float it level with
              line two, so the three-line button top-aligns it instead. -->
         {@render branchGlyph(branch)}
-        <span
-          class="flex-1 min-w-0 flex flex-col justify-center {rowLines === 3 ? 'gap-1' : 'gap-0.5'}"
-        >
+        <span class="flex-1 min-w-0 flex flex-col justify-center {rowLines === 3 ? 'gap-1' : 'gap-0.5'}">
           <!-- Line one is the name's alone. Nothing after it can outgrow a
                chip, so the name truncates at the width of the sidebar rather
                than at whatever a row of buttons and counters left over.
@@ -1186,7 +1181,8 @@
     onclick={() => selectRef(row.tag.name)}
     oncontextmenu={(e) => openTagMenu(e, row.tag)}
     title={tagTooltip(row.tag)}
-    class="gp-cv-row w-full px-2 rounded-full flex items-center gap-1.5 text-left {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {$filterStore.selectedBranch === row.tag.name
+    class="gp-cv-row w-full px-2 rounded-full flex items-center gap-1.5 text-left {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {$filterStore.selectedBranch ===
+    row.tag.name
       ? 'text-accent'
       : 'text-textPrimary'} {rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
@@ -1200,8 +1196,9 @@
       <span
         class="ml-auto shrink-0 text-micro font-mono text-textMuted"
         title="{row.tag.commits_ahead_of_base} commits not in {row.tag.compared_to}"
-        >+{row.tag.commits_ahead_of_base}</span
       >
+        +{row.tag.commits_ahead_of_base}
+      </span>
     {/if}
   </button>
 {/snippet}
@@ -1212,8 +1209,11 @@
     type="button"
     onclick={() => toggle(row.folderId, "local")}
     aria-expanded={!closed}
-    class="gp-cv-row gp-label w-full flex items-center gap-1.5 hover:text-textPrimary {ROW_MOTION} select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
-    style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px; padding-left: {8 + row.depth * 12}px"
+    class="gp-cv-row gp-label w-full flex items-center gap-1.5 hover:text-textPrimary {ROW_MOTION} select-none {isRowSelected
+      ? 'bg-surfaceHover text-textPrimary'
+      : ''}"
+    style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px; padding-left: {8 +
+      row.depth * 12}px"
   >
     {#if closed}
       <ChevronRight size={12} class="shrink-0" />
@@ -1231,7 +1231,9 @@
     type="button"
     onclick={() => toggle(row.sectionId, row.section.kind)}
     aria-expanded={!closed}
-    class="gp-label w-full flex items-center gap-1 px-2 py-1 hover:text-textPrimary select-none {isRowSelected ? 'bg-surfaceHover text-textPrimary' : ''}"
+    class="gp-label w-full flex items-center gap-1 px-2 py-1 hover:text-textPrimary select-none {isRowSelected
+      ? 'bg-surfaceHover text-textPrimary'
+      : ''}"
     style="height: {HEADER_HEIGHT}px; contain-intrinsic-size: auto {HEADER_HEIGHT}px;"
   >
     {#if closed}
@@ -1328,7 +1330,14 @@
   </div>
 
   <div class="px-1 {gapBand}">
-    <button type="button" class="gp-btn w-full justify-center gap-1.5" data-size="sm" aria-label="Merge branches" disabled={!$repoStore.currentPath} onclick={() => runMerge()}>
+    <button
+      type="button"
+      class="gp-btn w-full justify-center gap-1.5"
+      data-size="sm"
+      aria-label="Merge branches"
+      disabled={!$repoStore.currentPath}
+      onclick={() => runMerge()}
+    >
       <GitMerge size={13} /> Merge…
     </button>
   </div>
@@ -1360,7 +1369,10 @@
       {#if query}
         <button
           type="button"
-          onclick={() => { query = ""; debouncedQuery = ""; }}
+          onclick={() => {
+            query = "";
+            debouncedQuery = "";
+          }}
           title="Clear filter"
           aria-label="Clear branch filter"
           class="text-textMuted hover:text-textPrimary p-0.5"
@@ -1373,66 +1385,68 @@
 
   <!-- Quick Filter Chips -->
   <div class="relative min-w-0">
-  <div bind:this={chipScroller} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
-    <button
-      type="button"
-      onclick={() => (activeTab = "all")}
-      aria-pressed={activeTab === "all"}
-      data-tone={activeTab === "all" ? "accent" : "neutral"}
-      class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'all' ? 'font-semibold' : ''}"
-    >
-      All
-    </button>
-    <button
-      type="button"
-      onclick={() => (activeTab = "local")}
-      aria-pressed={activeTab === "local"}
-      data-tone={activeTab === "local" ? "accent" : "neutral"}
-      class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'local' ? 'font-semibold' : ''}"
-    >
-      Local ({localCount})
-    </button>
-    <button
-      type="button"
-      onclick={() => (activeTab = "remote")}
-      aria-pressed={activeTab === "remote"}
-      data-tone={activeTab === "remote" ? "accent" : "neutral"}
-      class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'remote' ? 'font-semibold' : ''}"
-    >
-      Remote ({remoteCount})
-    </button>
-    {#if pinnedCount > 0}
+    <div bind:this={chipScroller} class="chip-strip flex items-center gap-1 px-1 {gapChips} overflow-x-auto">
       <button
         type="button"
-        onclick={() => (activeTab = "pinned")}
-        aria-pressed={activeTab === "pinned"}
-        data-tone={activeTab === "pinned" ? "warn" : "neutral"}
-        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary gap-0.5 {activeTab === 'pinned' ? 'font-semibold' : ''}"
+        onclick={() => (activeTab = "all")}
+        aria-pressed={activeTab === "all"}
+        data-tone={activeTab === "all" ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'all' ? 'font-semibold' : ''}"
       >
-        <Star size={9} class="fill-warn text-warn" />
-        {pinnedCount}
+        All
       </button>
-    {/if}
-    <button
-      type="button"
-      onclick={() => (activeTab = "active")}
-      aria-pressed={activeTab === "active"}
-      data-tone={activeTab === "active" ? "accent" : "neutral"}
-      class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'active' ? 'font-semibold' : ''}"
-    >
-      Active ({activeCount})
-    </button>
-    <button
-      type="button"
-      onclick={() => (activeTab = "stale")}
-      aria-pressed={activeTab === "stale"}
-      data-tone={activeTab === "stale" ? "accent" : "neutral"}
-      class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'stale' ? 'font-semibold' : ''}"
-    >
-      Stale ({staleCount})
-    </button>
-  </div>
-  <ScrollCue target={chipScroller} axis="x" />
+      <button
+        type="button"
+        onclick={() => (activeTab = "local")}
+        aria-pressed={activeTab === "local"}
+        data-tone={activeTab === "local" ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'local' ? 'font-semibold' : ''}"
+      >
+        Local ({localCount})
+      </button>
+      <button
+        type="button"
+        onclick={() => (activeTab = "remote")}
+        aria-pressed={activeTab === "remote"}
+        data-tone={activeTab === "remote" ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'remote' ? 'font-semibold' : ''}"
+      >
+        Remote ({remoteCount})
+      </button>
+      {#if pinnedCount > 0}
+        <button
+          type="button"
+          onclick={() => (activeTab = "pinned")}
+          aria-pressed={activeTab === "pinned"}
+          data-tone={activeTab === "pinned" ? "warn" : "neutral"}
+          class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary gap-0.5 {activeTab === 'pinned'
+            ? 'font-semibold'
+            : ''}"
+        >
+          <Star size={9} class="fill-warn text-warn" />
+          {pinnedCount}
+        </button>
+      {/if}
+      <button
+        type="button"
+        onclick={() => (activeTab = "active")}
+        aria-pressed={activeTab === "active"}
+        data-tone={activeTab === "active" ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'active' ? 'font-semibold' : ''}"
+      >
+        Active ({activeCount})
+      </button>
+      <button
+        type="button"
+        onclick={() => (activeTab = "stale")}
+        aria-pressed={activeTab === "stale"}
+        data-tone={activeTab === "stale" ? "accent" : "neutral"}
+        class="gp-chip shrink-0 cursor-pointer hover:text-textPrimary {activeTab === 'stale' ? 'font-semibold' : ''}"
+      >
+        Stale ({staleCount})
+      </button>
+    </div>
+    <ScrollCue target={chipScroller} axis="x" />
   </div>
 
   <!-- Create branch form -->
@@ -1466,39 +1480,39 @@
 
   <!-- Virtual Scroller Container -->
   <div class="relative flex-1 min-h-0">
-  <div
-    bind:this={containerEl}
-    bind:clientHeight={viewportHeight}
-    onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
-    class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
-  >
-    {#if allRows.length === 0}
-      <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
-    {:else}
-      <!-- Total Virtual Spacer -->
-      <div style="height: {totalHeight}px; position: relative; width: 100%;">
-        <!-- Rendered Slice Container -->
-        <div
-          style="transform: translate3d(0, {offsetY}px, 0); position: absolute; top: 0; left: 0; right: 0; will-change: transform;"
-        >
-          {#each visibleRows as row, i (row.key)}
-            {@const globalIdx = win.start + i}
-            {@const isRowSelected = selectedIndex === globalIdx}
-            {#if row.kind === "section-header"}
-              {@render sectionHeader(row, isRowSelected)}
-            {:else if row.kind === "folder-header"}
-              {@render folderHeader(row, isRowSelected)}
-            {:else if row.kind === "branch"}
-              {@render branchRow(row.branch, row.depth, isRowSelected)}
-            {:else}
-              {@render tagRow(row, isRowSelected)}
-            {/if}
-          {/each}
+    <div
+      bind:this={containerEl}
+      bind:clientHeight={viewportHeight}
+      onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}
+      class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
+    >
+      {#if allRows.length === 0}
+        <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      {:else}
+        <!-- Total Virtual Spacer -->
+        <div style="height: {totalHeight}px; position: relative; width: 100%;">
+          <!-- Rendered Slice Container -->
+          <div
+            style="transform: translate3d(0, {offsetY}px, 0); position: absolute; top: 0; left: 0; right: 0; will-change: transform;"
+          >
+            {#each visibleRows as row, i (row.key)}
+              {@const globalIdx = win.start + i}
+              {@const isRowSelected = selectedIndex === globalIdx}
+              {#if row.kind === "section-header"}
+                {@render sectionHeader(row, isRowSelected)}
+              {:else if row.kind === "folder-header"}
+                {@render folderHeader(row, isRowSelected)}
+              {:else if row.kind === "branch"}
+                {@render branchRow(row.branch, row.depth, isRowSelected)}
+              {:else}
+                {@render tagRow(row, isRowSelected)}
+              {/if}
+            {/each}
+          </div>
         </div>
-      </div>
-    {/if}
-  </div>
-  <ScrollCue target={containerEl} axis="y" />
+      {/if}
+    </div>
+    <ScrollCue target={containerEl} axis="y" />
   </div>
 </div>
 
@@ -1506,7 +1520,12 @@
   <LazyMount
     load={loadMergeBranchDialog}
     name="The merge dialog"
-    props={{ request: mergeRequest, onClose: () => { mergeRequest = null; } }}
+    props={{
+      request: mergeRequest,
+      onClose: () => {
+        mergeRequest = null;
+      },
+    }}
   />
 {/if}
 
@@ -1516,7 +1535,8 @@
     id="branch-create-menu"
     data-branch-create-menu
     use:portal={"body"}
-    use:popover={createMenuPopover} out:popoverExit
+    use:popover={createMenuPopover}
+    out:popoverExit
     class="fixed gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
     style="z-index: {LAYERS.MENU};"
     role="menu"
@@ -1556,7 +1576,8 @@
   <div
     bind:this={menuEl}
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     class="fixed min-w-44 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
     style="z-index: {LAYERS.MENU};"
     role="menu"
@@ -1567,12 +1588,28 @@
   >
     {#if menu.branch}
       {@const b = liveBranch(menu.branch)}
-      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); togglePin(name); }}>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const name = b.name;
+          closeMenu();
+          togglePin(name);
+        }}
+      >
         <Star size={12} class={pinnedNames.has(b.name) ? "fill-warn text-warn" : ""} />
         {pinnedNames.has(b.name) ? "Unpin branch" : "Pin branch"}
       </button>
       {#if !b.is_current}
-        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = checkoutNameFor(b); closeMenu(); checkoutName(name); }}>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            const name = checkoutNameFor(b);
+            closeMenu();
+            checkoutName(name);
+          }}
+        >
           <GitBranch size={12} /> Checkout
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => void runMerge(b, "default")}>
@@ -1592,10 +1629,26 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => void runRename(b)}>
           <Pencil size={12} /> Rename…
         </button>
-        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            const name = b.name;
+            closeMenu();
+            void repoStore.push(undefined, name);
+          }}
+        >
           <Upload size={12} /> Push
         </button>
-        <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => {
+            const name = b.name;
+            closeMenu();
+            void repoStore.pull(undefined, name);
+          }}
+        >
           <Download size={12} /> Pull
         </button>
         {#if !b.is_current}
@@ -1618,20 +1671,32 @@
       {/if}
     {:else if menu.tag}
       {@const t = menu.tag}
-      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); void repoStore.checkoutDetached(name); }}>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const name = t.name;
+          closeMenu();
+          void repoStore.checkoutDetached(name);
+        }}
+      >
         <GitBranch size={12} /> Checkout (detached)
       </button>
-      <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); selectRef(name); }}>
+      <button
+        role="menuitem"
+        class="gp-menu-item"
+        onclick={() => {
+          const name = t.name;
+          closeMenu();
+          selectRef(name);
+        }}
+      >
         <Tag size={12} /> Filter history
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(t.name)}>
         <Copy size={12} /> Copy name
       </button>
-      <button
-        role="menuitem"
-        class="gp-menu-item text-danger"
-        onclick={() => void runDeleteTag(t)}
-      >
+      <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runDeleteTag(t)}>
         <Trash2 size={12} /> Delete…
       </button>
     {/if}

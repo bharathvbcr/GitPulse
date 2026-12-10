@@ -92,18 +92,20 @@ mockIPCWithEvents((cmd, args) => {
     return { path: String(payload.repoPath ?? MAIN), name: "GitPulse", is_bare: false, common_dir: `${MAIN}/.git` };
   }
   if (cmd === "cmd_list_branches") {
-    return [{
-      name: "main",
-      is_current: true,
-      is_remote: false,
-      remote_name: null,
-      tip_commit_id: "abc123456789",
-      is_default: true,
-      is_gone: false,
-      last_commit_timestamp: 1700000000,
-      last_author: "Alex",
-      last_summary: "Work",
-    }];
+    return [
+      {
+        name: "main",
+        is_current: true,
+        is_remote: false,
+        remote_name: null,
+        tip_commit_id: "abc123456789",
+        is_default: true,
+        is_gone: false,
+        last_commit_timestamp: 1700000000,
+        last_author: "Alex",
+        last_summary: "Work",
+      },
+    ];
   }
   if (cmd === "cmd_get_status") return [];
   if (cmd === "cmd_list_tags") return { tags: [], truncated: false };
@@ -139,7 +141,16 @@ mockIPCWithEvents((cmd, args) => {
     if (method === "repositories.list") {
       return JSON.stringify({
         ok: true,
-        items: [{ id: "repo-1", revision: 1, updated_at: 1, name: "GitPulse", identity_key: `local:${MAIN}/.git`, remote_url: null }],
+        items: [
+          {
+            id: "repo-1",
+            revision: 1,
+            updated_at: 1,
+            name: "GitPulse",
+            identity_key: `local:${MAIN}/.git`,
+            remote_url: null,
+          },
+        ],
         total: 1,
         shown: 1,
         has_more: false,
@@ -256,9 +267,7 @@ try {
   );
 
   const claudeDetail =
-    scenario === "narrow"
-      ? `Allow Bash: ${"argsegment".repeat(22)}done`
-      : "Allow Bash: git push --dry-run";
+    scenario === "narrow" ? `Allow Bash: ${"argsegment".repeat(22)}done` : "Allow Bash: git push --dry-run";
   const agyDetail = "Completed plan synthesis cleanly";
   dataSummary.detailLength = claudeDetail.length;
 
@@ -279,9 +288,7 @@ try {
   view = mount(AgentsView, { target: stage });
   const root = () => stage.querySelector<HTMLElement>("[data-testid=agents-view]");
   const row = (name: string) =>
-    [...(root()?.querySelectorAll("[data-testid=agents-row]") ?? [])].find((n) =>
-      n.textContent?.includes(name),
-    );
+    [...(root()?.querySelectorAll("[data-testid=agents-row]") ?? [])].find((n) => n.textContent?.includes(name));
   const filterBtn = (labelRe: RegExp) =>
     [...(root()?.querySelectorAll("[data-testid^=agents-filter-]") ?? [])].find((b) =>
       labelRe.test(b.textContent?.trim() ?? ""),
@@ -299,34 +306,29 @@ try {
     agyInfo: agyRow?.textContent?.trim() ?? "",
     claudeRun: runRow?.textContent?.trim() ?? "",
   };
-  dataSummary.filterLabels = [...(root()?.querySelectorAll("[data-testid^=agents-filter-]") ?? [])].map(
-    (b) => b.textContent?.trim(),
+  dataSummary.filterLabels = [...(root()?.querySelectorAll("[data-testid^=agents-filter-]") ?? [])].map((b) =>
+    b.textContent?.trim(),
   );
 
-  check("AgentsView renders labelled region and treegrid", () =>
-    root()?.getAttribute("aria-label") === "Agents" &&
-    root()?.querySelector("table")?.getAttribute("role") === "treegrid",
+  check(
+    "AgentsView renders labelled region and treegrid",
+    () =>
+      root()?.getAttribute("aria-label") === "Agents" &&
+      root()?.querySelector("table")?.getAttribute("role") === "treegrid",
   );
 
   check("rows render LauncherIcon SVGs for Claude and Antigravity", () =>
     Boolean(
-      claudeRow?.querySelector('[data-launcher-icon="claude"]') &&
-        agyRow?.querySelector('[data-launcher-icon="agy"]'),
+      claudeRow?.querySelector('[data-launcher-icon="claude"]') && agyRow?.querySelector('[data-launcher-icon="agy"]'),
     ),
   );
 
   check("attention cells use semantic gp-chip badges with data-tone", () =>
-    Boolean(
-      claudeRow?.querySelector(".gp-chip[data-tone]") &&
-        agyRow?.querySelector(".gp-chip[data-tone]"),
-    ),
+    Boolean(claudeRow?.querySelector(".gp-chip[data-tone]") && agyRow?.querySelector(".gp-chip[data-tone]")),
   );
 
   check("inline detail previews are rendered in the table", () =>
-    Boolean(
-      claudeRow?.textContent?.includes(claudeDetail.slice(0, 60)) &&
-        agyRow?.textContent?.includes(agyDetail),
-    ),
+    Boolean(claudeRow?.textContent?.includes(claudeDetail.slice(0, 60)) && agyRow?.textContent?.includes(agyDetail)),
   );
 
   const needsActionBtn = filterBtn(/needs action/i);
@@ -379,25 +381,26 @@ try {
     showBtn.click();
     await settle(40);
   }
-  check("Focus / Show terminal action focuses the terminal session", () =>
-    revealed === 1 && get(interfaceStore).globalSurface === "repository",
+  check(
+    "Focus / Show terminal action focuses the terminal session",
+    () => revealed === 1 && get(interfaceStore).globalSurface === "repository",
   );
   interfaceStore.setAgentsOpen(true);
   await settle(40);
 
   if (scenario === "narrow" || width <= 420) {
     dataSummary.overflowX = stage.scrollWidth > stage.clientWidth + 1;
-    check("narrow viewport fits without horizontal overflow", () =>
-      stage.scrollWidth <= stage.clientWidth + 1 &&
-      (root()?.scrollWidth ?? 0) <= (root()?.clientWidth ?? 0) + 1,
+    check(
+      "narrow viewport fits without horizontal overflow",
+      () => stage.scrollWidth <= stage.clientWidth + 1 && (root()?.scrollWidth ?? 0) <= (root()?.clientWidth ?? 0) + 1,
     );
 
     const detailPrefix = claudeDetail.slice(0, 40);
     const liveClaudeRow = row("claude-block");
     const detailLeaf = liveClaudeRow
-      ? [...liveClaudeRow.querySelectorAll<HTMLElement>("*")].reverse().find((el) =>
-          el.textContent?.includes(detailPrefix),
-        )
+      ? [...liveClaudeRow.querySelectorAll<HTMLElement>("*")]
+          .reverse()
+          .find((el) => el.textContent?.includes(detailPrefix))
       : undefined;
     const stageRect = stage.getBoundingClientRect();
     const detailRect = detailLeaf?.getBoundingClientRect();
@@ -423,8 +426,9 @@ try {
     );
     dataSummary.narrowDetailRendered = Boolean(detailLeaf && detailRect && detailRect.width > 0);
     dataSummary.narrowDetailBounded = wrapsOrTruncates;
-    check("narrow viewport truncates or wraps >200-char detail without overflowing stage", () =>
-      claudeDetail.length > 200 && wrapsOrTruncates,
+    check(
+      "narrow viewport truncates or wraps >200-char detail without overflowing stage",
+      () => claudeDetail.length > 200 && wrapsOrTruncates,
     );
   }
 
@@ -461,8 +465,9 @@ const payload = {
   diagnostics: JSON.stringify(dataSummary),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
 document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {

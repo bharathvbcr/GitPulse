@@ -6,7 +6,8 @@ import { describe, expect, it } from "vitest";
 // Commands and query behavior now live in the typed palette modules; preserve
 // these entry-point contracts across the component and its canonical owners.
 const source = ["CommandPalette.svelte", "../palette/catalog.ts", "../palette/model.ts"]
-  .map(path => readFileSync(join(dirname(fileURLToPath(import.meta.url)), path), "utf8")).join("\n");
+  .map((path) => readFileSync(join(dirname(fileURLToPath(import.meta.url)), path), "utf8"))
+  .join("\n");
 
 describe("CommandPalette", () => {
   // Rendered in harness/paletteChecks.js: "fuzzy aliases find Quick Commit",
@@ -76,7 +77,7 @@ describe("CommandPalette", () => {
   });
 
   it("resets paging without tracking the page/highlight writes", () => {
-    const start = source.indexOf("void query; void repoPath");
+    const start = source.search(/void query;\s*void repoPath/);
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, start + 220);
     expect(effect).toContain("untrack(() => {");
@@ -87,7 +88,7 @@ describe("CommandPalette", () => {
   });
 
   it("keeps the path visible with an Active badge and surfaces inline feedback for disabled commands", () => {
-    expect(source).toContain("cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category)");
+    expect(source).toMatch(/cmd\.badge\s*\?\s*\(?cmd\.description \?\? cmd\.disabledReason \?\? cmd\.category\)?/);
     expect(source).toContain('badge: tab.isActive ? "Active" : undefined');
     expect(source).toContain("actionNotice = command.disabledReason");
     expect(source).toContain("data-palette-notice");

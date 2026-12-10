@@ -10,10 +10,7 @@ import { repoStore } from "../stores/repoStore";
 import { VIEW_NAV } from "../views/viewNav";
 import { destinationGuide, tipGuideKey } from "../views/viewGuide";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ViewTabBar.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ViewTabBar.svelte"), "utf8");
 
 describe("ViewTabBar has no menu left to dismiss", () => {
   /**
@@ -61,8 +58,7 @@ describe("ViewTabBar has no menu left to dismiss", () => {
   });
 });
 
-const header = (conflictedCount = 0) =>
-  render(ViewTabBar, { props: { conflictedCount } }).body;
+const header = (conflictedCount = 0) => render(ViewTabBar, { props: { conflictedCount } }).body;
 
 describe("ViewTabBar view visibility", () => {
   afterEach(() => {
@@ -103,8 +99,7 @@ describe("ViewTabBar view visibility", () => {
     // description and on `data-tip-guide`, not in a `title` that used to
     // repeat "Work (F10)" — a bare substring search over the markup would
     // still mix the visible suffix with that copy.
-    const labels = (html: string) =>
-      [...html.matchAll(/<span>([^<]*)<\/span>/g)].map(([, text]) => text);
+    const labels = (html: string) => [...html.matchAll(/<span>([^<]*)<\/span>/g)].map(([, text]) => text);
     expect(labels(header(0))).toContain("Work");
     expect(labels(header(0)).some((l) => l.startsWith("Work ("))).toBe(false);
     expect(labels(header(2))).toContain("Work (2)");
@@ -170,4 +165,3 @@ describe("ViewTabBar view visibility", () => {
     expect(source).toContain('interfaceStore.setGlobalSurface("repository")');
   });
 });
-

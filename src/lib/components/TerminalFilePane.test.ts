@@ -27,7 +27,10 @@ describe("TerminalFilePane contracts", () => {
   });
 
   it("answers for the drafts of the files it showed, except those another host still shows", () => {
-    const own = source.slice(source.indexOf("function ownDirtyPaths"), source.indexOf("$effect(() => {", source.indexOf("function ownDirtyPaths")));
+    const own = source.slice(
+      source.indexOf("function ownDirtyPaths"),
+      source.indexOf("$effect(() => {", source.indexOf("function ownDirtyPaths")),
+    );
     expect(own).toContain("hasDraft(v.repo, v.path)");
     expect(own).toContain("!isHeldElsewhere(v.repo, v.path, holder)");
     expect(source).toContain("const dirtyPaths = ownDirtyPaths();");
@@ -52,8 +55,8 @@ describe("TerminalFilePane contracts", () => {
         repoPath: "/repo",
       },
     });
-    expect(body).toContain("data-terminal-file-pane=\"file-1\"");
-    expect(body).toContain("data-testid=\"terminal-file-pane-explorer-toggle\"");
+    expect(body).toContain('data-terminal-file-pane="file-1"');
+    expect(body).toContain('data-testid="terminal-file-pane-explorer-toggle"');
     expect(body).toContain("Choose a file from the explorer");
   });
 
@@ -126,23 +129,30 @@ describe("TerminalFilePane contracts", () => {
       source.indexOf("export function handleViewChord(event: KeyboardEvent): boolean"),
       source.indexOf("onDestroy(() =>"),
     );
-    expect(chord).toContain('isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))');
+    expect(chord).toContain(
+      'isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))',
+    );
     expect(chord).toContain('triggerFileSearch(paneRoot, "line")');
     expect(chord).toContain('el.addEventListener("keydown", onKeydown)');
   });
 
   it("opens the Explorer page from a double-click on its Explorer card's empty space, and from a toolbar button", () => {
     const panelSource = readFileSync(join(here, "TerminalPanel.svelte"), "utf8");
-    const card = source.slice(source.lastIndexOf("<div", source.indexOf("data-terminal-file-explorer-card")), source.indexOf("<ExplorerRail"));
+    const card = source.slice(
+      source.lastIndexOf("<div", source.indexOf("data-terminal-file-explorer-card")),
+      source.indexOf("<ExplorerRail"),
+    );
     expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
     expect(source).toContain("onOpenExplorerPage?: () => void;");
-    expect(card).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
+    expect(card).toMatch(
+      /ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/,
+    );
     const button = source.indexOf('data-testid="terminal-file-open-explorer-page"');
     expect(button).toBeGreaterThan(-1);
     expect(source.slice(source.lastIndexOf("{#if onOpenExplorerPage}", button), button)).not.toContain("{/if}");
     expect(source.slice(button, source.indexOf("</button>", button))).toContain("onclick={onOpenExplorerPage}");
     // The terminal hands its host's page owner straight through.
-    expect(panelSource).toContain("onOpenExplorerPage={onOpenExplorerPage}");
+    expect(panelSource).toMatch(/(?:onOpenExplorerPage=\{onOpenExplorerPage\}|\{onOpenExplorerPage\})/);
   });
 
   it("exits diff mode once per HTML preview or split open request nonce without locking Diff out", () => {

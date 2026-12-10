@@ -76,9 +76,7 @@ function sanitizeSeries(raw: unknown): StorageSnapshot[] {
 function sanitizeMap(raw: unknown): StorageHistoryMap {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const out: StorageHistoryMap = {};
-  const entries = Object.entries(raw as Record<string, unknown>).filter(
-    ([key]) => key.length > 0,
-  );
+  const entries = Object.entries(raw as Record<string, unknown>).filter(([key]) => key.length > 0);
   // Keep the newest-inserted repositories beyond the cap, mirroring the
   // eviction order recordSnapshot uses.
   const keepFrom = Math.max(0, entries.length - MAX_REPOS_WITH_HISTORY);
@@ -117,11 +115,7 @@ export function saveHistory(storage: StorageLike | null, map: StorageHistoryMap)
  * [`COALESCE_WINDOW_MS`] REPLACE the newest entry — rapid rescan clicking
  * must not fabricate a steep-growth staircase.
  */
-export function recordSnapshot(
-  map: StorageHistoryMap,
-  repoKey: string,
-  snapshot: StorageSnapshot,
-): StorageHistoryMap {
+export function recordSnapshot(map: StorageHistoryMap, repoKey: string, snapshot: StorageSnapshot): StorageHistoryMap {
   if (!repoKey) return map;
   const existing = sanitizeSeries(map[repoKey]);
   const next: StorageSnapshot[] = existing.slice();

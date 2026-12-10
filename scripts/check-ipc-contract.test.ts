@@ -101,114 +101,122 @@ describe("check:ipc contract", { timeout: 30_000 }, () => {
     expect(stdout).toMatch(/cmd_zzz_unwired_handler/);
   });
 
-  it("resolves same-file const command names, and fails closed on ones it cannot", async () => {
-    const resolvable = await makeTempDir("dynamic-ok");
-    await writeFile(
-      path.join(resolvable, "dynamic.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\nconst CMD_RESOLVE = "cmd_resolve_git_root";\nawait invoke(CMD_RESOLVE);\n',
-    );
-    const ok = await runScript(["--extra-dir", resolvable]);
-    expect(ok.code).toBe(0);
-    expect(ok.stdout).not.toMatch(/manual-review sites\s*:\s*[1-9]/);
+  it(
+    "resolves same-file const command names, and fails closed on ones it cannot",
+    async () => {
+      const resolvable = await makeTempDir("dynamic-ok");
+      await writeFile(
+        path.join(resolvable, "dynamic.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\nconst CMD_RESOLVE = "cmd_resolve_git_root";\nawait invoke(CMD_RESOLVE);\n',
+      );
+      const ok = await runScript(["--extra-dir", resolvable]);
+      expect(ok.code).toBe(0);
+      expect(ok.stdout).not.toMatch(/manual-review sites\s*:\s*[1-9]/);
 
-    const unresolvable = await makeTempDir("dynamic-bad");
-    await writeFile(
-      path.join(unresolvable, "dynamic.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\nconst name = computeName();\nawait invoke(name);\n',
-    );
-    const bad = await runScript(["--extra-dir", unresolvable]);
-    expect(bad.code).toBe(1);
-    expect(bad.stdout).toMatch(/manual-review sites\s*:\s*1/);
-    expect(bad.stdout).toMatch(/could not be resolved locally/);
-    // Two full checker runs at ~2.3s each sit right on vitest's 5s default, so
-    // this failed intermittently under load — a flaky gate, which is a gate
-    // people learn to ignore. Same budget the five-run test above already uses.
-  }, STRESS_TIMEOUT_MS);
+      const unresolvable = await makeTempDir("dynamic-bad");
+      await writeFile(
+        path.join(unresolvable, "dynamic.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\nconst name = computeName();\nawait invoke(name);\n',
+      );
+      const bad = await runScript(["--extra-dir", unresolvable]);
+      expect(bad.code).toBe(1);
+      expect(bad.stdout).toMatch(/manual-review sites\s*:\s*1/);
+      expect(bad.stdout).toMatch(/could not be resolved locally/);
+      // Two full checker runs at ~2.3s each sit right on vitest's 5s default, so
+      // this failed intermittently under load — a flaky gate, which is a gate
+      // people learn to ignore. Same budget the five-run test above already uses.
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
-  it("recognizes invoke calls whose generic argument nests one level deep", async () => {
-    // Regression: `invoke<Guarded<string>>("cmd_…")` used to be invisible to
-    // the scanner (the old regex could not span the nested `>`), so real call
-    // sites silently vanished and their handlers read as orphaned.
-    const nested = await makeTempDir("generic-nested");
-    await writeFile(
-      path.join(nested, "nested.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\n'
-        + 'interface Guarded<T> { output: T }\n'
-        + 'const r = invoke<Guarded<string>>("cmd_github_cancel_run", { runId: 1 });\n'
-        + 'const s = await invoke<Guarded<Guarded<string>>>("cmd_github_rerun_run", { runId: 2 });\n'
-        + 'const t = await invoke<Guarded<Guarded<string[]>>>("cmd_github_checkout_pr", { number: 3 });\n'
-        + 'console.log(r, s, t);\n',
-    );
-    const ok = await runScript(["--extra-dir", nested]);
-    expect(ok.code).toBe(0);
-    expect(ok.stdout).not.toMatch(/orphaned handlers\s*:\s*[1-9]/);
-    expect(ok.stdout).not.toMatch(/manual-review sites\s*:\s*[1-9]/);
+  it(
+    "recognizes invoke calls whose generic argument nests one level deep",
+    async () => {
+      // Regression: `invoke<Guarded<string>>("cmd_…")` used to be invisible to
+      // the scanner (the old regex could not span the nested `>`), so real call
+      // sites silently vanished and their handlers read as orphaned.
+      const nested = await makeTempDir("generic-nested");
+      await writeFile(
+        path.join(nested, "nested.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\n' +
+          "interface Guarded<T> { output: T }\n" +
+          'const r = invoke<Guarded<string>>("cmd_github_cancel_run", { runId: 1 });\n' +
+          'const s = await invoke<Guarded<Guarded<string>>>("cmd_github_rerun_run", { runId: 2 });\n' +
+          'const t = await invoke<Guarded<Guarded<string[]>>>("cmd_github_checkout_pr", { number: 3 });\n' +
+          "console.log(r, s, t);\n",
+      );
+      const ok = await runScript(["--extra-dir", nested]);
+      expect(ok.code).toBe(0);
+      expect(ok.stdout).not.toMatch(/orphaned handlers\s*:\s*[1-9]/);
+      expect(ok.stdout).not.toMatch(/manual-review sites\s*:\s*[1-9]/);
 
-    // One level of nesting is fully scanned: an unregistered command behind
-    // a nested-generic invoke still fails loudly as a missing command.
-    const tooDeep = await makeTempDir("generic-too-deep");
-    await writeFile(
-      path.join(tooDeep, "deep.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\n'
-        + 'type D<A> = A;\n'
-        + 'await invoke<D<string>>("cmd_definitely_not_registered_xyz");\n',
-    );
-    const deep = await runScript(["--extra-dir", tooDeep]);
-    expect(deep.code).toBe(1);
-    expect(deep.stdout).toMatch(/missing commands\s*:\s*1/);
-    expect(deep.stdout).toMatch(/cmd_definitely_not_registered_xyz/);
+      // One level of nesting is fully scanned: an unregistered command behind
+      // a nested-generic invoke still fails loudly as a missing command.
+      const tooDeep = await makeTempDir("generic-too-deep");
+      await writeFile(
+        path.join(tooDeep, "deep.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\n' +
+          "type D<A> = A;\n" +
+          'await invoke<D<string>>("cmd_definitely_not_registered_xyz");\n',
+      );
+      const deep = await runScript(["--extra-dir", tooDeep]);
+      expect(deep.code).toBe(1);
+      expect(deep.stdout).toMatch(/missing commands\s*:\s*1/);
+      expect(deep.stdout).toMatch(/cmd_definitely_not_registered_xyz/);
 
-    // Arbitrarily deep nesting must stay visible too: depth-counted bracket
-    // matching, not a fixed nesting budget. An unregistered name behind three
-    // levels still fails loudly.
-    const triple = await makeTempDir("generic-triple");
-    await writeFile(
-      path.join(triple, "triple.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\n'
-        + 'interface Guarded<T> { output: T }\n'
-        + 'const t = invoke<Guarded<Guarded<string[]>>>("cmd_definitely_not_registered_triple");\n'
-        + 'console.log(t);\n',
-    );
-    const tripleRun = await runScript(["--extra-dir", triple]);
-    expect(tripleRun.code).toBe(1);
-    expect(tripleRun.stdout).toMatch(/missing commands\s*:\s*1/);
-    expect(tripleRun.stdout).toMatch(/cmd_definitely_not_registered_triple/);
+      // Arbitrarily deep nesting must stay visible too: depth-counted bracket
+      // matching, not a fixed nesting budget. An unregistered name behind three
+      // levels still fails loudly.
+      const triple = await makeTempDir("generic-triple");
+      await writeFile(
+        path.join(triple, "triple.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\n' +
+          "interface Guarded<T> { output: T }\n" +
+          'const t = invoke<Guarded<Guarded<string[]>>>("cmd_definitely_not_registered_triple");\n' +
+          "console.log(t);\n",
+      );
+      const tripleRun = await runScript(["--extra-dir", triple]);
+      expect(tripleRun.code).toBe(1);
+      expect(tripleRun.stdout).toMatch(/missing commands\s*:\s*1/);
+      expect(tripleRun.stdout).toMatch(/cmd_definitely_not_registered_triple/);
 
-    // Generics may span lines (object-typed payloads read better that way):
-    // an unregistered command behind a multi-line generic still fails loudly.
-    const multiline = await makeTempDir("generic-multiline");
-    await writeFile(
-      path.join(multiline, "multiline.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\n'
-        + 'const res = await invoke<{\n'
-        + '  stdout_tail: string;\n'
-        + '  exit_code: number | null;\n'
-        + '}>("cmd_definitely_not_registered_multiline", {});\n'
-        + 'console.log(res);\n',
-    );
-    const multilineRun = await runScript(["--extra-dir", multiline]);
-    expect(multilineRun.code).toBe(1);
-    expect(multilineRun.stdout).toMatch(/missing commands\s*:\s*1/);
-    expect(multilineRun.stdout).toMatch(/cmd_definitely_not_registered_multiline/);
+      // Generics may span lines (object-typed payloads read better that way):
+      // an unregistered command behind a multi-line generic still fails loudly.
+      const multiline = await makeTempDir("generic-multiline");
+      await writeFile(
+        path.join(multiline, "multiline.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\n' +
+          "const res = await invoke<{\n" +
+          "  stdout_tail: string;\n" +
+          "  exit_code: number | null;\n" +
+          '}>("cmd_definitely_not_registered_multiline", {});\n' +
+          "console.log(res);\n",
+      );
+      const multilineRun = await runScript(["--extra-dir", multiline]);
+      expect(multilineRun.code).toBe(1);
+      expect(multilineRun.stdout).toMatch(/missing commands\s*:\s*1/);
+      expect(multilineRun.stdout).toMatch(/cmd_definitely_not_registered_multiline/);
 
-    // String contents are opaque: a `<` inside a literal must not open a
-    // span that blanks later call sites.
-    const quoted = await makeTempDir("generic-quoted");
-    await writeFile(
-      path.join(quoted, "quoted.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\n'
-        + 'const hint = "use x<y then z>w";\n'
-        + 'await invoke("cmd_resolve_git_root", {});\n'
-        + 'await invoke("cmd_definitely_not_registered_quoted", {});\n'
-        + 'console.log(hint);\n',
-    );
-    const quotedRun = await runScript(["--extra-dir", quoted]);
-    expect(quotedRun.code).toBe(1);
-    // Only the genuinely unregistered command fails; the registered one
-    // beside it proves the string's stray brackets hid nothing.
-    expect(quotedRun.stdout).toMatch(/missing commands\s*:\s*1/);
-    expect(quotedRun.stdout).toMatch(/cmd_definitely_not_registered_quoted/);
-  }, STRESS_TIMEOUT_MS);
+      // String contents are opaque: a `<` inside a literal must not open a
+      // span that blanks later call sites.
+      const quoted = await makeTempDir("generic-quoted");
+      await writeFile(
+        path.join(quoted, "quoted.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\n' +
+          'const hint = "use x<y then z>w";\n' +
+          'await invoke("cmd_resolve_git_root", {});\n' +
+          'await invoke("cmd_definitely_not_registered_quoted", {});\n' +
+          "console.log(hint);\n",
+      );
+      const quotedRun = await runScript(["--extra-dir", quoted]);
+      expect(quotedRun.code).toBe(1);
+      // Only the genuinely unregistered command fails; the registered one
+      // beside it proves the string's stray brackets hid nothing.
+      expect(quotedRun.stdout).toMatch(/missing commands\s*:\s*1/);
+      expect(quotedRun.stdout).toMatch(/cmd_definitely_not_registered_quoted/);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("scans this repo's real src and src-tauri paths by default", () => {
     expect(DEFAULT_LIB_RS).toMatch(/[\\/]src-tauri[\\/]src[\\/]lib\.rs$/);
@@ -233,35 +241,39 @@ describe("check:ipc contract", { timeout: 30_000 }, () => {
     expect(stderr).not.toMatch(/paths\[0\]|TypeError/);
   });
 
-  it("does not count lookalike invoke callees as invocation sites", async () => {
-    const srcDir = await makeTempDir("anchor-src");
-    await writeFile(
-      path.join(srcDir, "caller.ts"),
-      [
-        'import { invoke } from "@tauri-apps/api/core";',
-        'function safeInvoke(cmd: string) { return cmd; }',
-        'safeInvoke("cmd_phantom");',
-        "",
-      ].join("\n"),
-    );
-    // Run against the real tree plus one extra dir whose only "call site"
-    // goes through a non-invoke alias. Unanchored matching would record
-    // `cmd_phantom` as invoked-but-unregistered and blow up the
-    // missing-commands ledger.
-    const ok = await runScript(["--extra-dir", srcDir]);
-    expect(ok.code).toBe(0);
-    expect(ok.stdout).not.toMatch(/missing commands\s*:\s*[1-9]/);
+  it(
+    "does not count lookalike invoke callees as invocation sites",
+    async () => {
+      const srcDir = await makeTempDir("anchor-src");
+      await writeFile(
+        path.join(srcDir, "caller.ts"),
+        [
+          'import { invoke } from "@tauri-apps/api/core";',
+          "function safeInvoke(cmd: string) { return cmd; }",
+          'safeInvoke("cmd_phantom");',
+          "",
+        ].join("\n"),
+      );
+      // Run against the real tree plus one extra dir whose only "call site"
+      // goes through a non-invoke alias. Unanchored matching would record
+      // `cmd_phantom` as invoked-but-unregistered and blow up the
+      // missing-commands ledger.
+      const ok = await runScript(["--extra-dir", srcDir]);
+      expect(ok.code).toBe(0);
+      expect(ok.stdout).not.toMatch(/missing commands\s*:\s*[1-9]/);
 
-    // Control: the same command through the real invoke DOES trip the check.
-    await writeFile(
-      path.join(srcDir, "caller.ts"),
-      'import { invoke } from "@tauri-apps/api/core";\nawait invoke("cmd_phantom");\n',
-    );
-    const bad = await runScript(["--extra-dir", srcDir]);
-    expect(bad.code).toBe(1);
-    expect(bad.stdout).toMatch(/missing commands\s*:\s*1/);
-    // Two checker runs, same reason as above.
-  }, STRESS_TIMEOUT_MS);
+      // Control: the same command through the real invoke DOES trip the check.
+      await writeFile(
+        path.join(srcDir, "caller.ts"),
+        'import { invoke } from "@tauri-apps/api/core";\nawait invoke("cmd_phantom");\n',
+      );
+      const bad = await runScript(["--extra-dir", srcDir]);
+      expect(bad.code).toBe(1);
+      expect(bad.stdout).toMatch(/missing commands\s*:\s*1/);
+      // Two checker runs, same reason as above.
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("report alignment (A3)", () => {
@@ -295,9 +307,7 @@ describe("report alignment (A3)", () => {
 // frontend tree, which took 5.2 s against the 5 s default on a macOS runner.
 describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
   it("finds every #[tauri::command] in the crate, including async and attribute-separated ones", () => {
-    const found = scanAnnotatedCommands([
-      fileURLToPath(new URL("../src-tauri/src", import.meta.url)),
-    ]);
+    const found = scanAnnotatedCommands([fileURLToPath(new URL("../src-tauri/src", import.meta.url))]);
     // Cross-checked three ways against the real crate: the generate_handler!
     // list, a raw attribute count, and this scanner all report the same total.
     // 262 since the git write-path commands (cmd_auto_fetch,
@@ -494,10 +504,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     tempDirs.push(dir);
     const srcDir = path.join(dir, "src-tauri", "src");
     await mkdir(srcDir, { recursive: true });
-    await writeFile(
-      path.join(srcDir, "lib.rs"),
-      "fn main() {\n  tauri::generate_handler![commands::cmd_live];\n}\n",
-    );
+    await writeFile(path.join(srcDir, "lib.rs"), "fn main() {\n  tauri::generate_handler![commands::cmd_live];\n}\n");
     await writeFile(
       path.join(srcDir, "commands.rs"),
       [
@@ -594,7 +601,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     const workbenchDir = path.join(dir, "src", "lib", "workbench");
     await mkdir(srcDir, { recursive: true });
     await mkdir(workbenchDir, { recursive: true });
-    await writeFile(path.join(srcDir, "lib.rs"), "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n");
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n",
+    );
     await writeFile(
       path.join(srcDir, "workbench.rs"),
       '#[tauri::command]\npub fn cmd_workbench_request() {}\nfn dispatch(m: &str) { if m == "a.one" {} }\n',

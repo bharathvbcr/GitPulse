@@ -42,7 +42,10 @@ vi.mock("../insights/client", () => ({ getCollisionRisk: mocks.getCollisionRisk 
 vi.mock("../ipc/invoke", () => ({ invoke: mocks.invoke }));
 vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }));
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
-vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister }));
+vi.mock("./waveStore", () => ({
+  findActiveWave: mocks.findActiveWave,
+  createWavePersister: mocks.createWavePersister,
+}));
 vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave }));
 vi.mock("./attemptWorktree", () => ({
   mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
@@ -65,8 +68,7 @@ async function build(maxPriority?: number): Promise<WaveDeps> {
   return waveDeps("repo-1", async () => {}, maxPriority);
 }
 
-const runner = (state: "running" | "done"): WaveRunner =>
-  ({ record: () => ({ state }) }) as unknown as WaveRunner;
+const runner = (state: "running" | "done"): WaveRunner => ({ record: () => ({ state }) }) as unknown as WaveRunner;
 
 beforeEach(() => {
   for (const mock of Object.values(mocks)) mock.mockReset();
@@ -99,7 +101,10 @@ describe("taskApi", () => {
 describe("the wave's reads", () => {
   it("asks Manvi for the board's repository, under the person's priority filter, and drops blocked tasks", async () => {
     mocks.suggestTasks.mockResolvedValue({
-      suggestions: [{ id: "a", title: "A" }, { id: "b", title: "B" }],
+      suggestions: [
+        { id: "a", title: "A" },
+        { id: "b", title: "B" },
+      ],
       blocked: [{ id: "a" }],
       board: { scanned: 2, complete: true, unhydrated: 0 },
       excluded: { unread: 0 },
@@ -107,7 +112,9 @@ describe("the wave's reads", () => {
     });
     const deps = await build(1);
     const read = await deps.suggest(live());
-    expect(mocks.suggestTasks).toHaveBeenCalledWith(expect.objectContaining({ repository_id: "repo-1", max_priority: 1 }));
+    expect(mocks.suggestTasks).toHaveBeenCalledWith(
+      expect.objectContaining({ repository_id: "repo-1", max_priority: 1 }),
+    );
     expect(read).toEqual({ candidates: [{ id: "b", title: "B" }], unread: "", unchecked: 3 });
   });
 
@@ -119,7 +126,12 @@ describe("the wave's reads", () => {
     const deps = await build();
     const scopes = await deps.scopes(["a", "b"], live());
     expect(mocks.loadTaskScopes).toHaveBeenCalledWith(mocks.invoke, "/repo", ["a", "b"]);
-    expect(scopes).toEqual(new Map([["a", ["x.ts", "y.ts"]], ["b", []]]));
+    expect(scopes).toEqual(
+      new Map([
+        ["a", ["x.ts", "y.ts"]],
+        ["b", []],
+      ]),
+    );
   });
 
   it("turns the collision risk into held paths", async () => {
@@ -175,8 +187,15 @@ describe("launching a member", () => {
     const read = await deps.launch("t1", { runId: "run-1", requestId: "req-1" }, live());
     expect(mocks.prepareTaskRun).toHaveBeenCalledWith(
       expect.objectContaining({
-        kind: "managed", id: "run-1", request_id: "req-1", task_id: "t1", source_revision: 9,
-        repository_id: "repo-1", repository_revision: 4, repo_path: "/repo", worktree: true,
+        kind: "managed",
+        id: "run-1",
+        request_id: "req-1",
+        task_id: "t1",
+        source_revision: 9,
+        repository_id: "repo-1",
+        repository_revision: 4,
+        repo_path: "/repo",
+        worktree: true,
         acknowledge_bypass: false,
       }),
     );
@@ -330,7 +349,9 @@ describe("resuming after a restart", () => {
 describe("starting and resuming the one wave", () => {
   it("refuses to start beside another wave on the board, or when the board was not read far enough", async () => {
     mocks.findActiveWave.mockResolvedValueOnce({ record: { id: "w" }, complete: true });
-    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/before a restart is still marked running/);
+    await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(
+      /before a restart is still marked running/,
+    );
     mocks.findActiveWave.mockResolvedValueOnce({ record: null, complete: false });
     await expect(beginWave({ repositoryId: "repo-1", n: 1, waves: 1 })).rejects.toThrow(/couldn't be read far enough/);
     expect(mocks.startWave).not.toHaveBeenCalled();

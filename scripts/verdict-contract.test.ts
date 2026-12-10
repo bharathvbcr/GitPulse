@@ -78,9 +78,7 @@ describe("the status vocabulary covers the contract", () => {
     const members = [...union![1].matchAll(/"([a-z_]+)"/g)].map((m) => m[1]).sort();
 
     expect(members).toEqual(Object.keys(RUST_TO_CONTRACT).sort());
-    expect([...new Set(Object.values(RUST_TO_CONTRACT))].sort()).toEqual(
-      [...contractStates].sort(),
-    );
+    expect([...new Set(Object.values(RUST_TO_CONTRACT))].sort()).toEqual([...contractStates].sort());
   });
 
   it("gives every non-clean allow its own label and detail", () => {
@@ -92,10 +90,9 @@ describe("the status vocabulary covers the contract", () => {
     const labels = /export function verdictLabel[\s\S]*?\n}/.exec(store);
     expect(labels).not.toBeNull();
     const returned = [...labels![0].matchAll(/return "(.*?)"/g)].map((m) => m[1]);
-    expect(
-      new Set(returned).size,
-      "two statuses share a label, so the user cannot tell them apart",
-    ).toBe(returned.length);
+    expect(new Set(returned).size, "two statuses share a label, so the user cannot tell them apart").toBe(
+      returned.length,
+    );
   });
 });
 

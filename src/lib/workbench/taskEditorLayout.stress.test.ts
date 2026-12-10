@@ -12,9 +12,27 @@ import {
 const POLLUTION = ["__proto__", "constructor", "prototype", "toString", "valueOf", "hasOwnProperty"];
 const INVISIBLE = ["\u202e", "\u200b", "\u00a0", "\u0000", "\u001b", "\u007f"];
 const HOSTILE_SAVED: unknown[] = [
-  false, true, 0, 1, -1, 2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY,
-  "", "true", "false", "yes", "saved", null, undefined,
-  {}, [], Object.create(null), () => true, new Boolean(true),
+  false,
+  true,
+  0,
+  1,
+  -1,
+  2,
+  Number.NaN,
+  Number.POSITIVE_INFINITY,
+  Number.NEGATIVE_INFINITY,
+  "",
+  "true",
+  "false",
+  "yes",
+  "saved",
+  null,
+  undefined,
+  {},
+  [],
+  Object.create(null),
+  () => true,
+  new Boolean(true),
   ...POLLUTION,
 ];
 
@@ -25,9 +43,11 @@ function assertValidSections(saved: unknown): void {
   expect(sections.map((section) => section.n)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   expect(new Set(sections.map((section) => section.id)).size).toBe(EDITOR_SECTION_IDS.length);
   const ids = sections.map((section) => section.id);
-  expect(ids).toEqual(isSaved
-    ? ["repositories", "title", "criteria", "assist", "logs", "schedule", "relations"]
-    : ["repositories", "assist", "title", "criteria", "logs", "schedule", "relations"]);
+  expect(ids).toEqual(
+    isSaved
+      ? ["repositories", "title", "criteria", "assist", "logs", "schedule", "relations"]
+      : ["repositories", "assist", "title", "criteria", "logs", "schedule", "relations"],
+  );
   const title = sections.find((section) => section.id === "title")!;
   const assist = sections.find((section) => section.id === "assist")!;
   if (isSaved) {
@@ -67,7 +87,22 @@ describe("task editor layout under hostile input", () => {
   });
 
   it("treats only real notes / busy / reviewable as attention across the boolean lattice", () => {
-    const notesPool: unknown[] = ["", " ", "\n", "\t\n", ...INVISIBLE, "Keep E42", "  Keep E42  ", null, undefined, 0, 1, true, { text: "x" }, ...POLLUTION];
+    const notesPool: unknown[] = [
+      "",
+      " ",
+      "\n",
+      "\t\n",
+      ...INVISIBLE,
+      "Keep E42",
+      "  Keep E42  ",
+      null,
+      undefined,
+      0,
+      1,
+      true,
+      { text: "x" },
+      ...POLLUTION,
+    ];
     const flagPool: unknown[] = [false, true, 0, 1, "true", "false", null, undefined, {}, [], ...POLLUTION];
     let sawTrue = 0;
     let sawFalse = 0;
@@ -76,7 +111,8 @@ describe("task editor layout under hostile input", () => {
         for (const reviewable of flagPool) {
           const result = assistAttention({ notes, busy, reviewable });
           expect(typeof result).toBe("boolean");
-          const expectTrue = (typeof notes === "string" && notes.trim().length > 0) || busy === true || reviewable === true;
+          const expectTrue =
+            (typeof notes === "string" && notes.trim().length > 0) || busy === true || reviewable === true;
           expect(result, JSON.stringify({ notes, busy, reviewable })).toBe(expectTrue);
           if (result) sawTrue += 1;
           else sawFalse += 1;

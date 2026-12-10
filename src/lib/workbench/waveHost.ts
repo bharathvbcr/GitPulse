@@ -17,7 +17,20 @@ import { repoStore } from "../stores/repoStore";
 import { loadTaskScopes } from "../tasks/scopes";
 import type { WorktreeInfo } from "../branches/types";
 import {
-  MAX_SUGGESTIONS, WorkbenchError, getRepository, getTask, getTaskRun, listTasks, newID, prepareTaskRun, putTask, request, suggestTasks, taskWrite, type SuggestParams, type TaskRun,
+  MAX_SUGGESTIONS,
+  WorkbenchError,
+  getRepository,
+  getTask,
+  getTaskRun,
+  listTasks,
+  newID,
+  prepareTaskRun,
+  putTask,
+  request,
+  suggestTasks,
+  taskWrite,
+  type SuggestParams,
+  type TaskRun,
 } from "./client";
 import { mergeVerifiedAttempt, mergeVerifiedAttemptBatch } from "./attemptWorktree";
 import { WORKTREE_PREPARE_TIMEOUT_MS, bounded } from "./taskActions";
@@ -26,7 +39,16 @@ import { startPreparedAttempt } from "./taskTerminal";
 import { getVerification, runVerification } from "./verification";
 import { supportsManaged } from "./vocabulary";
 import { createWavePersister, findActiveWave, type WaveTaskApi } from "./waveStore";
-import { resumeWave, startWave, type Held, type HeldRead, type RunRead, type Suggestion, type WaveDeps, type WaveRunner } from "./waveLaunch";
+import {
+  resumeWave,
+  startWave,
+  type Held,
+  type HeldRead,
+  type RunRead,
+  type Suggestion,
+  type WaveDeps,
+  type WaveRunner,
+} from "./waveLaunch";
 import type { TaskSuggestions } from "./client";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -38,14 +60,22 @@ export const HOST_VERIFY_LIMIT = 2;
 
 /** What a wave asks Manvi to rank: the board's repository and the same priority filter as the Suggest next panel (absent: any priority). */
 export function suggestParams(repositoryId: string, maxPriority?: number): SuggestParams {
-  return { limit: MAX_SUGGESTIONS, repository_id: repositoryId, ...(maxPriority === undefined ? {} : { max_priority: maxPriority }) };
+  return {
+    limit: MAX_SUGGESTIONS,
+    repository_id: repositoryId,
+    ...(maxPriority === undefined ? {} : { max_priority: maxPriority }),
+  };
 }
 
 /** Starts a verification; with `base` the checkout is judged over that range (a re-verify after a merge). */
 async function startVerification(taskId: string, base?: string): Promise<void> {
-  if (!base) { await runVerification(taskId); return; }
+  if (!base) {
+    await runVerification(taskId);
+    return;
+  }
   const raw = await request("verifications.run", { id: taskId, base });
-  if (typeof raw !== "object" || raw === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
+  if (typeof raw !== "object" || raw === null)
+    throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
 }
 
 export const taskApi: WaveTaskApi = {
@@ -58,11 +88,17 @@ export const taskApi: WaveTaskApi = {
 export function readSuggestion(answer: TaskSuggestions): Suggestion {
   const reasons: string[] = [];
   if (!answer.board.complete) reasons.push(`the board was only partly read (${answer.board.scanned} tasks scanned)`);
-  if (answer.board.unhydrated > 0) reasons.push(`${answer.board.unhydrated} open task${answer.board.unhydrated === 1 ? "'s" : "s'"} links were not read`);
-  if (answer.excluded.unread > 0) reasons.push(`${answer.excluded.unread} task${answer.excluded.unread === 1 ? " was" : "s were"} left out unread`);
+  if (answer.board.unhydrated > 0)
+    reasons.push(
+      `${answer.board.unhydrated} open task${answer.board.unhydrated === 1 ? "'s" : "s'"} links were not read`,
+    );
+  if (answer.excluded.unread > 0)
+    reasons.push(`${answer.excluded.unread} task${answer.excluded.unread === 1 ? " was" : "s were"} left out unread`);
   const blocked = new Set(answer.blocked.map((entry) => entry.id));
   return {
-    candidates: answer.suggestions.filter((entry) => !blocked.has(entry.id)).map((entry) => ({ id: entry.id, title: entry.title })),
+    candidates: answer.suggestions
+      .filter((entry) => !blocked.has(entry.id))
+      .map((entry) => ({ id: entry.id, title: entry.title })),
     unread: reasons.length ? `${reasons.join("; ")}, so a blocker may be among what was not read.` : "",
     unchecked: answer.verification.unchecked,
   };
@@ -76,7 +112,9 @@ function readRun(run: TaskRun): RunRead {
 async function checkoutFor(repositoryId: string): Promise<string> {
   const repository = await getRepository(repositoryId);
   const tabs = get(repoStore).openTabs.map((tab) => ({ path: tab.path, label: tab.label }));
-  const path = normalizeCheckout(preferredCheckout(checkoutCandidates(repositoryId, [repository], tabs, { caseInsensitive: isCaseInsensitiveFs() })));
+  const path = normalizeCheckout(
+    preferredCheckout(checkoutCandidates(repositoryId, [repository], tabs, { caseInsensitive: isCaseInsensitiveFs() })),
+  );
   if (!path) throw new Error("No working checkout of this repository is open, so a wave has nowhere to start from.");
   return path;
 }
@@ -89,7 +127,11 @@ function stoppable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) return resolve();
-    const done = () => { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done);
   });
@@ -107,16 +149,19 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
  * lines skipped, or one claim named no holder. The two are not the same
  * sentence in the wave note.
  */
-export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_error" | "claims_truncated" | "claims_total">): HeldRead {
+export function heldFromRisk(
+  risk: Pick<CollisionRisk, "file_claims" | "claims_error" | "claims_truncated" | "claims_total">,
+): HeldRead {
   const claims = risk.file_claims ?? [];
   const partial: string[] = [];
   const held: Held[] = [];
   for (const claim of claims) {
-    const holder = claim.source === "declared" && claim.run_id
-      ? `run ${claim.run_id}`
-      : claim.source === "observed" && claim.session_id
-        ? `session ${claim.session_id}`
-        : "";
+    const holder =
+      claim.source === "declared" && claim.run_id
+        ? `run ${claim.run_id}`
+        : claim.source === "observed" && claim.session_id
+          ? `session ${claim.session_id}`
+          : "";
     if (!claim.path || !holder) {
       partial.push(`a claim on ${claim.path || "an unnamed path"} named no holder`);
       continue;
@@ -126,11 +171,16 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
   const error = (risk.claims_error ?? "").trim();
   if (error && held.length === 0) return { held, unreadable: [error, ...partial].join("; ") };
   if (error) partial.unshift(error);
-  if (risk.claims_truncated) partial.unshift(`the notices cover the newest ${claims.length} of ${risk.claims_total ?? "more"} claims`);
+  if (risk.claims_truncated)
+    partial.unshift(`the notices cover the newest ${claims.length} of ${risk.claims_total ?? "more"} claims`);
   return partial.length ? { held, partial: partial.join("; ") } : { held };
 }
 
-export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number): Promise<WaveDeps> {
+export async function waveDeps(
+  repositoryId: string,
+  persist: WaveDeps["persist"],
+  maxPriority?: number,
+): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
   return {
     pollMs: 2_500,
@@ -139,10 +189,15 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
     id: newID,
     sleep,
     persist,
-    suggest: async (signal) => readSuggestion(await bounded(suggestTasks(suggestParams(repositoryId, maxPriority)), undefined, undefined, signal)),
+    suggest: async (signal) =>
+      readSuggestion(
+        await bounded(suggestTasks(suggestParams(repositoryId, maxPriority)), undefined, undefined, signal),
+      ),
     scopes: async (ids, signal) => {
       const found = await stoppable(loadTaskScopes(invoke, checkout, ids), signal);
-      return new Map(Object.values(found).map((scope) => [scope.id, [...scope.planned_files, ...scope.agent_appended_files]]));
+      return new Map(
+        Object.values(found).map((scope) => [scope.id, [...scope.planned_files, ...scope.agent_appended_files]]),
+      );
     },
     heldPaths: async (signal) => {
       try {
@@ -167,20 +222,37 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       const saved = get(interfaceStore).taskHandoff;
       const latest = await bounded(getTask(taskId), undefined, undefined, signal);
       const repository = await bounded(getRepository(repositoryId), undefined, undefined, signal);
-      const run = await bounded(prepareTaskRun({
-        kind: "managed", id: ids.runId, request_id: ids.requestId, task_id: latest.id, source_revision: latest.revision,
-        repository_id: repository.id, repository_revision: repository.revision, repo_path: checkout, worktree: true,
-        provider: supportsManaged(saved.provider) ? saved.provider : "claude",
-        permission_mode: saved.permission === "bypass" ? "ask" : saved.permission, acknowledge_bypass: false,
-      }), WORKTREE_PREPARE_TIMEOUT_MS, undefined, signal);
+      const run = await bounded(
+        prepareTaskRun({
+          kind: "managed",
+          id: ids.runId,
+          request_id: ids.requestId,
+          task_id: latest.id,
+          source_revision: latest.revision,
+          repository_id: repository.id,
+          repository_revision: repository.revision,
+          repo_path: checkout,
+          worktree: true,
+          provider: supportsManaged(saved.provider) ? saved.provider : "claude",
+          permission_mode: saved.permission === "bypass" ? "ask" : saved.permission,
+          acknowledge_bypass: false,
+        }),
+        WORKTREE_PREPARE_TIMEOUT_MS,
+        undefined,
+        signal,
+      );
       // Ends the wait on a stop; the run it was starting is left to its agent, like any started run.
       const started = await stoppable(startPreparedAttempt(run), signal);
       if (!started.ok) throw new Error(started.error);
       return readRun(started.run);
     },
     getRun: async (runId, signal) => {
-      try { return readRun(await stoppable(getTaskRun(runId), signal)); }
-      catch (cause) { if (cause instanceof WorkbenchError && cause.code === "not_found") return null; throw cause; }
+      try {
+        return readRun(await stoppable(getTaskRun(runId), signal));
+      } catch (cause) {
+        if (cause instanceof WorkbenchError && cause.code === "not_found") return null;
+        throw cause;
+      }
     },
     verify: async (taskId, signal, post) => {
       await bounded(startVerification(taskId, post?.base), undefined, undefined, signal);
@@ -189,7 +261,8 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
         const verdict = await bounded(getVerification(taskId), undefined, undefined, signal);
         // After a merge the task's newest record may still be the earlier one: a verdict is waited for only once it is for the tip asked about.
         const settled = verdict.state !== "running" && (!post || verdict.record?.head === post.head);
-        if (settled || Date.now() > until) return { state: verdict.state, stale: verdict.stale, head: verdict.record?.head || null };
+        if (settled || Date.now() > until)
+          return { state: verdict.state, stale: verdict.stale, head: verdict.record?.head || null };
         await sleep(VERIFY_POLL_MS, signal);
         if (signal.aborted) throw new Error("The wave was stopped while waiting for verification.");
       }
@@ -198,13 +271,19 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       const opts = { caseInsensitive: isCaseInsensitiveFs() };
       const key = identityKey(cwd, opts);
       // The head is all this reads, and the listing alone carries it.
-      const own = (await stoppable(invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "listing" }), signal)).find((entry) => identityKey(entry.path, opts) === key);
+      const own = (
+        await stoppable(invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "listing" }), signal)
+      ).find((entry) => identityKey(entry.path, opts) === key);
       if (!own) throw new Error(`${cwd} is no longer a worktree of the repository.`);
       return own.head;
     },
     merge: async ({ runId, cwd, head }) => {
       const taskId = (await getTaskRun(runId)).task_id;
-      const merged = await mergeVerifiedAttempt({ id: runId, cwd, state: "exited", expires_at: 0 }, head, taskId || undefined);
+      const merged = await mergeVerifiedAttempt(
+        { id: runId, cwd, state: "exited", expires_at: 0 },
+        head,
+        taskId || undefined,
+      );
       return { message: merged.message, beforeOid: merged.beforeOid, afterOid: merged.afterOid };
     },
     mergeBatch: async (targets) => {
@@ -214,10 +293,16 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
           taskId: (await getTaskRun(target.runId)).task_id,
         })),
       );
-      const out: ({ ok: true; result: { message: string; beforeOid: string; afterOid: string | null } } | { ok: false; cause: unknown })[] =
-        new Array(targets.length);
+      const out: (
+        | { ok: true; result: { message: string; beforeOid: string; afterOid: string | null } }
+        | { ok: false; cause: unknown }
+      )[] = new Array(targets.length);
       const validIndices: number[] = [];
-      const batchItems: { run: { id: string; cwd: string; state: "exited"; expires_at: number }; expectedHead: string; taskId?: string }[] = [];
+      const batchItems: {
+        run: { id: string; cwd: string; state: "exited"; expires_at: number };
+        expectedHead: string;
+        taskId?: string;
+      }[] = [];
       for (let i = 0; i < lookups.length; i += 1) {
         const lookup = lookups[i];
         if (lookup.status === "rejected") {
@@ -238,17 +323,26 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
         const idx = validIndices[j];
         const res = results[j];
         out[idx] = res.ok
-          ? { ok: true, result: { message: res.merged.message, beforeOid: res.merged.beforeOid, afterOid: res.merged.afterOid } }
+          ? {
+              ok: true,
+              result: { message: res.merged.message, beforeOid: res.merged.beforeOid, afterOid: res.merged.afterOid },
+            }
           : { ok: false, cause: res.cause };
       }
       return out;
     },
     mainState: async (signal) => {
       // The count and the parked operation are the two things that make the main checkout not free to merge into.
-      const listing = await stoppable(invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "dirty" }), signal);
+      const listing = await stoppable(
+        invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: checkout, depth: "dirty" }),
+        signal,
+      );
       const main = listing.find((entry) => entry.is_main);
       if (!main) throw new Error("The repository lists no main worktree.");
-      const parked = await stoppable(invoke<RepoOperation | null>("cmd_repo_operation", { repoPath: main.path }), signal);
+      const parked = await stoppable(
+        invoke<RepoOperation | null>("cmd_repo_operation", { repoPath: main.path }),
+        signal,
+      );
       return { dirty: main.dirty_files, operation: parked ? kindLabel(parked.kind) : null };
     },
   };
@@ -266,12 +360,25 @@ function adopt(runner: WaveRunner): WaveRunner {
   return runner;
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }): Promise<WaveRunner> {
-  if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
+export async function beginWave(input: {
+  repositoryId: string;
+  n: number;
+  waves: number;
+  acceptUnchecked?: boolean;
+  maxPriority?: number;
+}): Promise<WaveRunner> {
+  if (current?.record().state === "running")
+    throw new Error("A wave is already running. Stop it before starting another.");
   const found = await findActiveWave(taskApi);
-  if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
-  if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)));
+  if (found.record)
+    throw new Error(
+      "A wave from before a restart is still marked running on the board. Resume or stop it before starting another.",
+    );
+  if (!found.complete)
+    throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
+  return adopt(
+    await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)),
+  );
 }
 
 /** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */
@@ -279,6 +386,14 @@ export async function resumeActiveWave(): Promise<{ runner: WaveRunner | null; c
   if (current) return { runner: current, complete: true };
   const found = await findActiveWave(taskApi);
   if (!found.record) return { runner: null, complete: found.complete };
-  const persist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
-  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority))), complete: found.complete };
+  const persist = createWavePersister(
+    taskApi,
+    found.record.members.map((m) => m.taskId),
+  );
+  return {
+    runner: adopt(
+      await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority)),
+    ),
+    complete: found.complete,
+  };
 }

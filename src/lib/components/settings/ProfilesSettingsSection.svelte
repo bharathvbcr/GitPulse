@@ -81,8 +81,7 @@
     try {
       const doc = await exportToolsConfig();
       exportedJson = JSON.stringify(doc, null, 2);
-      statusMsg =
-        "Exported portable tools.json settings. Secrets and protection modes are not included.";
+      statusMsg = "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     }

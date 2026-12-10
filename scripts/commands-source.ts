@@ -17,7 +17,5 @@ export function readCommandsSource(): string {
     .filter((name) => name.endsWith(".rs") && name !== "mod.rs")
     .filter((name) => name !== "tests.rs" && !name.endsWith("_tests.rs"))
     .sort();
-  return [...groups, "mod.rs"]
-    .map((name) => readFileSync(new URL(name, COMMANDS_DIR), "utf8"))
-    .join("\n");
+  return [...groups, "mod.rs"].map((name) => readFileSync(new URL(name, COMMANDS_DIR), "utf8")).join("\n");
 }

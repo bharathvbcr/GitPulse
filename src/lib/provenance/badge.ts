@@ -60,14 +60,7 @@ export const PASS_VERDICTS: readonly string[] = ["passed", "pass", "ok", "green"
 export const NARROWED_VERDICTS: readonly string[] = ["passed-affected"];
 
 /** Verdict strings this build understands as a recorded failure. */
-export const FAIL_VERDICTS: readonly string[] = [
-  "failed",
-  "fail",
-  "error",
-  "red",
-  "failure",
-  "blocked",
-];
+export const FAIL_VERDICTS: readonly string[] = ["failed", "fail", "error", "red", "failure", "blocked"];
 
 /** Confidence as a whole percentage, or null when it was never measured. */
 export function confidencePercent(f: ProvenanceFreshness): number | null {
@@ -119,9 +112,7 @@ export function freshnessBadge(f: ProvenanceFreshness): FreshnessBadge {
       kind: "unknown",
       tone: "muted",
       label: "unknown",
-      detail:
-        f.unmeasured_reason ||
-        "this commit's provenance notes couldn't be read, so nothing is known about it",
+      detail: f.unmeasured_reason || "this commit's provenance notes couldn't be read, so nothing is known about it",
     };
   }
 

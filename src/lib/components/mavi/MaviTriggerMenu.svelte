@@ -120,12 +120,7 @@
       </div>
     </div>
 
-    <div
-      bind:this={listEl}
-      class="mavi-trigger-list"
-      role="listbox"
-      aria-label={categoryTitle}
-    >
+    <div bind:this={listEl} class="mavi-trigger-list" role="listbox" aria-label={categoryTitle}>
       {#if trigger.kind === "/"}
         {#if commands.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching commands</div>
@@ -147,11 +142,7 @@
               <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
               <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
               <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
-              <span
-                class="gp-chip shrink-0"
-                data-kind="label"
-                data-tone={cmd.kind === "action" ? "neutral" : "accent"}
-              >
+              <span class="gp-chip shrink-0" data-kind="label" data-tone={cmd.kind === "action" ? "neutral" : "accent"}>
                 {cmd.kind === "action" ? "Action" : "Prompt"}
               </span>
             </button>
@@ -206,11 +197,7 @@
             >
               <LauncherIcon kind={opt.agent} size={13} />
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
-              <span
-                class="gp-chip shrink-0"
-                data-kind="label"
-                data-tone={opt.agent === "agy" ? "info" : "neutral"}
-              >
+              <span class="gp-chip shrink-0" data-kind="label" data-tone={opt.agent === "agy" ? "info" : "neutral"}>
                 {opt.agentLabel}
               </span>
               <span class="text-meta text-textMuted truncate flex-1 min-w-0">{opt.detail}</span>

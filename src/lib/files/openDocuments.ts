@@ -169,10 +169,7 @@ function emptyDocument(repo: string, path: string): OpenDocument {
 }
 
 /** True when `repo`/`path` is in read-only folder-browse mode and writes must be refused. */
-export function isDocumentReadOnly(
-  repo: string | null | undefined,
-  path?: string | null,
-): boolean {
+export function isDocumentReadOnly(repo: string | null | undefined, path?: string | null): boolean {
   if (!repo) return false;
   if (isExplorerBrowseFolder(repo)) return true;
   if (path) return getDocument(repo, path)?.readOnly ?? false;
@@ -254,11 +251,7 @@ export function isHeldElsewhere(repo: string, path: string, holder: string): boo
  * keeps its scroll and selection; `remount` blanks it first for a reload that
  * must close the editor on the disk version.
  */
-export function loadDocument(
-  repo: string,
-  path: string,
-  options: LoadDocumentOptions = {},
-): Promise<DocumentLoad> {
+export function loadDocument(repo: string, path: string, options: LoadDocumentOptions = {}): Promise<DocumentLoad> {
   const target = normalizeDocumentPath(path);
   const key = documentKey(repo, target);
   const useFolderMode = options.folderMode ?? isExplorerBrowseFolder(repo);
@@ -335,7 +328,7 @@ export function editDocument(repo: string, path: string, content: string, source
     // A refusal belongs to the draft it refused; a new draft starts clean.
     return {
       ...doc,
-      draft: { content, sourceContent: source, base: existing ? existing.base : doc.blob?.disk_base ?? null },
+      draft: { content, sourceContent: source, base: existing ? existing.base : (doc.blob?.disk_base ?? null) },
       refusal: existing ? doc.refusal : null,
     };
   });
@@ -344,7 +337,9 @@ export function editDocument(repo: string, path: string, content: string, source
 
 /** Called only after the user explicitly confirms discarding this draft. */
 export function discardDraft(repo: string, path: string): void {
-  patch(repo, path, (doc) => (doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null }));
+  patch(repo, path, (doc) =>
+    doc.draft === null && doc.refusal === null ? doc : { ...doc, draft: null, refusal: null },
+  );
   settle(repo, path);
 }
 
@@ -371,9 +366,7 @@ export function documentConflict(doc: OpenDocument | undefined): DocumentConflic
   if (!doc?.draft) return null;
   if (doc.refusal) return doc.refusal;
   const diskBase = doc.blob?.disk_base;
-  return doc.draft.base !== null && diskBase != null && diskBase !== doc.draft.base
-    ? { actual: diskBase }
-    : null;
+  return doc.draft.base !== null && diskBase != null && diskBase !== doc.draft.base ? { actual: diskBase } : null;
 }
 
 /**
@@ -385,9 +378,8 @@ export function documentConflict(doc: OpenDocument | undefined): DocumentConflic
 function completeSave(repo: string, path: string, savedContent: string, savedBase: string): void {
   patch(repo, path, (doc) => {
     const draft = doc.draft;
-    const kept = draft && draft.content !== savedContent
-      ? { ...draft, sourceContent: savedContent, base: savedBase }
-      : null;
+    const kept =
+      draft && draft.content !== savedContent ? { ...draft, sourceContent: savedContent, base: savedBase } : null;
     // The blob now is what was written, so its base is the saved one: left
     // stale it would read as an external change to the next keystroke.
     const blob = doc.blob ? { ...doc.blob, text: savedContent, disk_base: savedBase } : null;

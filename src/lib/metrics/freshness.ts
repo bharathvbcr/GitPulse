@@ -283,10 +283,7 @@ export function describeError(err: unknown, metricName: string): string {
   return `${metricName} measurement failed with no message`;
 }
 
-export function createMetric<T>(
-  definition: MetricDefinition<T>,
-  clock: MetricClock = REAL_CLOCK,
-): Metric<T> {
+export function createMetric<T>(definition: MetricDefinition<T>, clock: MetricClock = REAL_CLOCK): Metric<T> {
   const maxRepos = Math.max(1, definition.maxRepos ?? 8);
   const debounceMs = Math.max(0, definition.debounceMs);
   const minIntervalMs = Math.max(0, definition.minIntervalMs);
@@ -311,9 +308,7 @@ export function createMetric<T>(
   function recordCost(repoPath: string, cell: Cell<T>, durationMs: number): void {
     if (!costFloor || !costStore || !Number.isFinite(durationMs) || durationMs < 0) return;
     cell.costEwmaMs =
-      cell.costEwmaMs === null
-        ? durationMs
-        : costAlpha * durationMs + (1 - costAlpha) * cell.costEwmaMs;
+      cell.costEwmaMs === null ? durationMs : costAlpha * durationMs + (1 - costAlpha) * cell.costEwmaMs;
     try {
       costStore.save(definition.name, repoPath, cell.costEwmaMs);
     } catch {
@@ -332,8 +327,10 @@ export function createMetric<T>(
   }
 
   function canMeasureAutomatically(repoPath: string, cell: Cell<T>): boolean {
-    return cell.listeners.size > 0 && (scope === null ||
-      (scope.visible && scope.activeKey === repoPath && scope.retainedKeys.includes(repoPath)));
+    return (
+      cell.listeners.size > 0 &&
+      (scope === null || (scope.visible && scope.activeKey === repoPath && scope.retainedKeys.includes(repoPath)))
+    );
   }
 
   function touch(repoPath: string): Cell<T> {
@@ -420,7 +417,9 @@ export function createMetric<T>(
     // Reserve before invoking either subscribers or the provider. Providers
     // may throw synchronously, and subscribers may request another refresh.
     let complete!: () => void;
-    const run = new Promise<void>((resolve) => { complete = resolve; });
+    const run = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
     cell.inflight = run;
     publish(repoPath, cell, { ...cell.snapshot, state: "loading" });
     const startedAt = clock.now();
@@ -438,9 +437,7 @@ export function createMetric<T>(
         });
       } catch (err) {
         if (disposed || generation !== cell.generation || cell.queuedRefresh) return;
-        const message = definition.formatError
-          ? definition.formatError(err)
-          : describeError(err, definition.name);
+        const message = definition.formatError ? definition.formatError(err) : describeError(err, definition.name);
         try {
           definition.onFailure?.(repoPath, message);
         } catch {
@@ -665,10 +662,7 @@ export function createMetricRegistry(): MetricRegistry {
  * nothing at all rather than a reassuring "up to date" badge that would have
  * to be trusted.
  */
-export function describeStaleness(
-  snapshot: MetricSnapshot<unknown>,
-  now: number,
-): string | null {
+export function describeStaleness(snapshot: MetricSnapshot<unknown>, now: number): string | null {
   if (snapshot.stale === null) return null;
   switch (snapshot.stale) {
     case "never-measured":

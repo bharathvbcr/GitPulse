@@ -36,9 +36,7 @@ function writeStorage(record: ViewedRecord): void {
   try {
     const entries = Object.entries(record);
     const trimmed =
-      entries.length > MAX_SCOPES
-        ? Object.fromEntries(entries.slice(entries.length - MAX_SCOPES))
-        : record;
+      entries.length > MAX_SCOPES ? Object.fromEntries(entries.slice(entries.length - MAX_SCOPES)) : record;
     globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(trimmed));
   } catch {
     /* storage unavailable or quota exceeded: keep in-memory state */
@@ -117,9 +115,7 @@ export function stepUnviewedFile(
         })
       : null;
 
-  const currentIdx = currentKey
-    ? entries.findIndex((entry) => entryKey(entry) === currentKey)
-    : -1;
+  const currentIdx = currentKey ? entries.findIndex((entry) => entryKey(entry) === currentKey) : -1;
 
   if (currentIdx < 0) {
     if (delta === 1) return entries.find(isUnviewed) ?? null;

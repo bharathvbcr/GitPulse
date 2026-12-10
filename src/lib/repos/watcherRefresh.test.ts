@@ -430,9 +430,7 @@ describe("watcher refresh policy: lifecycle and stress", () => {
       // count; only hand-offs (an active debounce outliving a switch) can
       // exceed it, and there are at most as many as switches.
       const elapsed = h.at() - 1_000_000;
-      expect(backgroundRuns - handOffs).toBeLessThanOrEqual(
-        Math.ceil(elapsed / BACKGROUND_REFRESH_SPACING_MS) + 1,
-      );
+      expect(backgroundRuns - handOffs).toBeLessThanOrEqual(Math.ceil(elapsed / BACKGROUND_REFRESH_SPACING_MS) + 1);
     }
   });
 });

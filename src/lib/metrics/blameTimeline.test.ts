@@ -106,11 +106,7 @@ describe("buildBlameTimeline denominators", () => {
     const byKey = Object.fromEntries(timeline.extras.map((extra) => [extra.key, extra.lines]));
     expect(byKey).toEqual({ uncommitted: 4, future: 2, undated: 3 });
     // Order is the one they are drawn in: newest-flavoured first.
-    expect(timeline.extras.map((extra) => extra.key)).toEqual([
-      "uncommitted",
-      "future",
-      "undated",
-    ]);
+    expect(timeline.extras.map((extra) => extra.key)).toEqual(["uncommitted", "future", "undated"]);
     expect(timeline.datedLines).toBe(5);
   });
 
@@ -123,10 +119,7 @@ describe("buildBlameTimeline denominators", () => {
     // git dates a not-yet-committed line with the current time. The OID, not
     // the timestamp, is what says the line has no commit.
     for (const zero of [ZERO, ZERO_SHA256]) {
-      const timeline = buildBlameTimeline(
-        [line({ commit_id: zero, timestamp: at(2026, 9, 19) })],
-        NOW,
-      );
+      const timeline = buildBlameTimeline([line({ commit_id: zero, timestamp: at(2026, 9, 19) })], NOW);
       expect(timeline.extras.map((extra) => extra.key)).toEqual(["uncommitted"]);
       expect(timeline.datedLines).toBe(0);
       // And it is not counted as a commit or an author of record.
@@ -153,10 +146,7 @@ describe("buildBlameTimeline denominators", () => {
 describe("the axis", () => {
   it("runs from the oldest line to the period containing now, with gaps drawn", () => {
     const timeline = buildBlameTimeline(
-      [
-        ...block(10, { timestamp: at(2025, 6, 4) }),
-        ...block(10, { timestamp: at(2026, 9, 2) }),
-      ],
+      [...block(10, { timestamp: at(2025, 6, 4) }), ...block(10, { timestamp: at(2026, 9, 2) })],
       NOW,
     );
     expect(timeline.granularity).toBe("month");
@@ -342,11 +332,9 @@ describe("one selection model behind all three ways in", () => {
       NOW,
     );
     const fresh: BlameSelection = { kind: "band", id: "fresh" };
-    expect(
-      [...block(3, { timestamp: at(2026, 9, 18) })].every((entry) =>
-        selectionMatches(entry, fresh, skewed),
-      ),
-    ).toBe(true);
+    expect([...block(3, { timestamp: at(2026, 9, 18) })].every((entry) => selectionMatches(entry, fresh, skewed))).toBe(
+      true,
+    );
     expect(selectionMatches(line({ timestamp: at(2030, 1, 1) }), fresh, skewed)).toBe(false);
     expect(selectionMatches(line({ commit_id: ZERO }), fresh, skewed)).toBe(false);
     expect(selectionMatches(line({ timestamp: 0 }), fresh, skewed)).toBe(false);
@@ -355,9 +343,7 @@ describe("one selection model behind all three ways in", () => {
   it("tells the two selection kinds apart when toggling", () => {
     expect(sameSelection({ kind: "band", id: "fresh" }, { kind: "band", id: "fresh" })).toBe(true);
     expect(sameSelection({ kind: "band", id: "fresh" }, { kind: "band", id: "old" })).toBe(false);
-    expect(sameSelection({ kind: "band", id: "fresh" }, { kind: "bucket", key: "fresh" })).toBe(
-      false,
-    );
+    expect(sameSelection({ kind: "band", id: "fresh" }, { kind: "bucket", key: "fresh" })).toBe(false);
     expect(sameSelection({ kind: "bucket", key: "a" }, { kind: "bucket", key: "a" })).toBe(true);
     expect(sameSelection(null, { kind: "bucket", key: "a" })).toBe(false);
     expect(sameSelection(null, null)).toBe(true);
@@ -371,9 +357,7 @@ describe("one selection model behind all three ways in", () => {
     expect(selectionLabel({ kind: "band", id: "settled" }, timeline)).toBeNull();
     expect(selectionLabel({ kind: "band", id: "fresh" }, timeline)).toBe("lines < 7d");
     expect(selectionLabel({ kind: "bucket", key: "uncommitted" }, timeline)).toBe("Uncommitted");
-    expect(selectionLabel({ kind: "bucket", key: timeline.periods[0].key }, timeline)).toBe(
-      timeline.periods[0].label,
-    );
+    expect(selectionLabel({ kind: "bucket", key: timeline.periods[0].key }, timeline)).toBe(timeline.periods[0].label);
   });
 });
 
@@ -405,10 +389,7 @@ describe("the age rail", () => {
     // One fresh line among sixty old ones is exactly what a reader opens the
     // map to find; painting the bucket "old" would hide it. The intensity is
     // what keeps that from reading as a solid block of new code.
-    const lines = [
-      ...block(59, { timestamp: at(2024, 1, 1) }),
-      ...block(1, { timestamp: at(2026, 9, 18) }),
-    ];
+    const lines = [...block(59, { timestamp: at(2024, 1, 1) }), ...block(1, { timestamp: at(2026, 9, 18) })];
     const ticks = buildAgeTicks(lines, NOW, 1);
     expect(ticks).toHaveLength(1);
     expect(ticks[0].tone).toBe("fresh");
@@ -435,12 +416,8 @@ describe("the age rail", () => {
     expect(toneColor("fresh", 1)).toBe(`rgba(${fresh.rgb}, ${fresh.fillAlpha.toFixed(3)})`);
     // A single line in a large bucket floors at 0.35 of the band's alpha
     // rather than fading to an invisible mark.
-    expect(toneColor("fresh", 0.001)).toBe(
-      `rgba(${fresh.rgb}, ${(0.35 * fresh.fillAlpha).toFixed(3)})`,
-    );
-    expect(toneColor("fresh", Number.NaN)).toBe(
-      `rgba(${fresh.rgb}, ${fresh.fillAlpha.toFixed(3)})`,
-    );
+    expect(toneColor("fresh", 0.001)).toBe(`rgba(${fresh.rgb}, ${(0.35 * fresh.fillAlpha).toFixed(3)})`);
+    expect(toneColor("fresh", Number.NaN)).toBe(`rgba(${fresh.rgb}, ${fresh.fillAlpha.toFixed(3)})`);
     // Uncommitted rides the themeable accent, not a fifth fixed hue.
     expect(toneColor("uncommitted", 1)).toBe("rgb(var(--c-accent) / 1.000)");
     expect(toneColor("undated", 1)).toBe("rgba(107, 114, 128, 0.500)");
@@ -476,11 +453,7 @@ describe("summary readings", () => {
 
   it("reports the median age of the dated lines in whole days", () => {
     const timeline = buildBlameTimeline(
-      [
-        line({ timestamp: at(2026, 9, 18) }),
-        line({ timestamp: at(2026, 9, 9) }),
-        line({ timestamp: at(2026, 8, 20) }),
-      ],
+      [line({ timestamp: at(2026, 9, 18) }), line({ timestamp: at(2026, 9, 9) }), line({ timestamp: at(2026, 8, 20) })],
       NOW,
     );
     expect(timeline.medianAgeDays).toBe(10);
@@ -560,9 +533,7 @@ describe("the age scale has one owner", () => {
 
   it("tints a row only when its age is knowable", () => {
     const fresh = AGE_BANDS[0];
-    expect(blameRowTint(line({ timestamp: Math.floor(NOW / 1000) - 3600 }), NOW)).toBe(
-      bandColor(fresh, "tint"),
-    );
+    expect(blameRowTint(line({ timestamp: Math.floor(NOW / 1000) - 3600 }), NOW)).toBe(bandColor(fresh, "tint"));
     expect(bandColor(fresh, "fill")).toBe(`rgba(${fresh.rgb}, ${fresh.fillAlpha})`);
 
     // The three cases that are not ages. An undated line is not an ancient
@@ -571,12 +542,8 @@ describe("the age scale has one owner", () => {
     // them would also disagree with the band filter, which excludes all three.
     expect(blameRowTint(line({ timestamp: 0 }), NOW)).toBe("transparent");
     expect(blameRowTint(line({ timestamp: Number.NaN }), NOW)).toBe("transparent");
-    expect(blameRowTint(line({ timestamp: Math.floor(NOW / 1000) + 86_400 }), NOW)).toBe(
-      "transparent",
-    );
-    expect(
-      blameRowTint(line({ commit_id: ZERO, timestamp: Math.floor(NOW / 1000) }), NOW),
-    ).toBe("transparent");
+    expect(blameRowTint(line({ timestamp: Math.floor(NOW / 1000) + 86_400 }), NOW)).toBe("transparent");
+    expect(blameRowTint(line({ commit_id: ZERO, timestamp: Math.floor(NOW / 1000) }), NOW)).toBe("transparent");
   });
 
   it("puts the band shares and the periods over the same population", () => {
@@ -593,9 +560,7 @@ describe("the age scale has one owner", () => {
     expect(byId).toEqual({ fresh: 40, recent: 25, settled: 0, old: 15 });
 
     // The legend keeps naming the whole scale even where a band is empty.
-    expect(timeline.bands.map((share) => share.band.id)).toEqual(
-      AGE_BANDS.map((band) => band.id),
-    );
+    expect(timeline.bands.map((share) => share.band.id)).toEqual(AGE_BANDS.map((band) => band.id));
 
     // Both partitions cover exactly the file, so a reader can add either one
     // up and get 100% — and a clock-skewed line is in the `future` extra in

@@ -25,9 +25,7 @@ describe("familyFromCommonDir", () => {
     const b = familyFromCommonDir("/users/ME//GitPulse/.GIT", folding);
     expect(a?.key).toBe(b?.key);
     // A case-sensitive volume keeps them apart: two directories, two families.
-    expect(familyFromCommonDir("/a/R/.git", sensitive)?.key).not.toBe(
-      familyFromCommonDir("/a/r/.git", sensitive)?.key,
-    );
+    expect(familyFromCommonDir("/a/R/.git", sensitive)?.key).not.toBe(familyFromCommonDir("/a/r/.git", sensitive)?.key);
   });
 
   it("normalizes Windows and UNC paths without losing the prefix", () => {
@@ -85,9 +83,11 @@ describe("checkoutName", () => {
   });
 
   it("calls an agent worktree by its session and names the agent separately", () => {
-    expect(
-      checkoutName("/x/GitPulse/.claude/worktrees/handoff-fix", "handoff-fix", "/x/GitPulse", identity),
-    ).toEqual({ name: "handoff-fix", primary: false, agent: "claude" });
+    expect(checkoutName("/x/GitPulse/.claude/worktrees/handoff-fix", "handoff-fix", "/x/GitPulse", identity)).toEqual({
+      name: "handoff-fix",
+      primary: false,
+      agent: "claude",
+    });
   });
 
   it("falls back to the tab label for a hand-made worktree or an empty slug", () => {
@@ -96,8 +96,6 @@ describe("checkoutName", () => {
       primary: false,
       agent: "",
     });
-    expect(checkoutName("/x/GitPulse/.codex/worktrees", "worktrees", "/x/GitPulse", identity).name).toBe(
-      "worktrees",
-    );
+    expect(checkoutName("/x/GitPulse/.codex/worktrees", "worktrees", "/x/GitPulse", identity).name).toBe("worktrees");
   });
 });

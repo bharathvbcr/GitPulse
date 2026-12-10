@@ -5,10 +5,7 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "../ipc/invoke";
 import { clearEditorDraftRegistryForTests, unsavedEditorDrafts } from "./editorDraftRegistry";
-import {
-  clearExplorerBrowseFolder,
-  setExplorerBrowseFolder,
-} from "./explorerFolder";
+import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "./explorerFolder";
 import { UnbasedDraft } from "./fileWrite";
 import {
   claimDocuments,
@@ -593,9 +590,7 @@ describe("read-only browse folder mode", () => {
     expect(getDocument(FOLDER, "notes.md")?.draft).toBeNull();
 
     await expect(saveDocument(FOLDER, "notes.md", "changed\n")).rejects.toThrow(/read-only/i);
-    await expect(
-      saveDocument(REPO, "a.ts", "changed\n", { folderMode: true }),
-    ).rejects.toThrow(/read-only/i);
+    await expect(saveDocument(REPO, "a.ts", "changed\n", { folderMode: true })).rejects.toThrow(/read-only/i);
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 });

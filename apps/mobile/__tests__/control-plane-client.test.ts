@@ -415,9 +415,7 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     client.connect();
 
     await new Promise((r) => setTimeout(r, 15));
-    expect(capturedUrls[0]).toBe(
-      "wss://relay.gitpulse.dev/v1/tunnel/ws?role=client&after_epoch=0&after_seq=0",
-    );
+    expect(capturedUrls[0]).toBe("wss://relay.gitpulse.dev/v1/tunnel/ws?role=client&after_epoch=0&after_seq=0");
     expect(capturedHeaders[0]).toMatchObject({
       "X-GitPulse-Device": "ios-dev-42",
       "X-GitPulse-Signature": "ed25519SigB64==",

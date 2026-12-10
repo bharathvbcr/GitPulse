@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"),
-  "utf8"
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "Sidebar.svelte"), "utf8");
 
 describe("Sidebar", () => {
   it("labels its icon-only controls for screen readers", () => {
@@ -55,7 +52,7 @@ describe("Sidebar resize shell", () => {
     expect(source).toContain("aria-valuenow=");
     expect(source).toContain("aria-valuemin={SIDEBAR_MIN_WIDTH}");
     expect(source).toContain("aria-valuemax={SIDEBAR_MAX_WIDTH}");
-    expect(source).toContain("tabindex=\"0\"");
+    expect(source).toContain('tabindex="0"');
   });
 
   it("resizes via pointer capture and keyboard steps, resetting on double-click", () => {
@@ -68,7 +65,9 @@ describe("Sidebar resize shell", () => {
     // Double-click resets — but NOT within the post-drag suppression window:
     // a two-click fine-tune must never snap back to the default mid-gesture.
     expect(source).toContain("lastDragEndAt");
-    expect(source).toMatch(/ondblclick=\{\(\) => \{\s*if \(Date\.now\(\) - lastDragEndAt > 250\)\s*layoutStore\.setWidth\(SIDEBAR_DEFAULT_WIDTH\);/);
+    expect(source).toMatch(
+      /ondblclick=\{\(\) => \{\s*if \(Date\.now\(\) - lastDragEndAt > 250\)\s*layoutStore\.setWidth\(SIDEBAR_DEFAULT_WIDTH\);/,
+    );
   });
 
   it("drives width from the persisted layout store, not a hardcoded class", () => {
@@ -99,7 +98,7 @@ describe("Sidebar resize shell", () => {
 
   it("keeps a 44 px rail in the column while the overlay panel floats", () => {
     expect(source).toContain("data-sidebar-rail-slot");
-    expect(source).toContain("style=\"width:{SIDEBAR_COLLAPSED_WIDTH}px\"");
+    expect(source).toContain('style="width:{SIDEBAR_COLLAPSED_WIDTH}px"');
     expect(source).toContain("inert={!collapsed}");
     expect(source).toContain("data-sidebar-panel");
   });
@@ -177,7 +176,7 @@ describe("Sidebar repo pulse strip", () => {
   it("summarizes the working tree with additions, deletions, conflicts, or clean state", () => {
     expect(source).toContain("+{totalAdditions}");
     expect(source).toContain("−{totalDeletions}");
-    expect(source).toContain("{dirtyCount} changed file{dirtyCount === 1 ? \"\" : \"s\"}");
+    expect(source).toContain('{dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}');
     expect(source).toContain("{#if conflictedCount > 0}");
     expect(source).toContain("<AlertTriangle");
     expect(source).toContain("Working tree clean");
@@ -185,10 +184,7 @@ describe("Sidebar repo pulse strip", () => {
   });
 
   it("lays a clean working tree out as a title row plus an empty change bar", () => {
-    const card = source.slice(
-      source.indexOf("At-a-glance repo pulse"),
-      source.indexOf("Main Scrollable Section"),
-    );
+    const card = source.slice(source.indexOf("At-a-glance repo pulse"), source.indexOf("Main Scrollable Section"));
     const title = card.indexOf(">Working tree clean<");
     const bar = card.indexOf("data-working-tree-bar");
     // The old status was one 16px line. The title has to sit above a track.
@@ -235,7 +231,7 @@ describe("Sidebar repo pulse strip", () => {
   });
 
   it("stays hidden when no repository is open", () => {
-    expect(source).toContain('{#if $repoStore.currentPath}');
+    expect(source).toContain("{#if $repoStore.currentPath}");
   });
 });
 
@@ -339,7 +335,7 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('from "../sidebar/layoutStore"');
     const layoutStoreSource = readFileSync(
       join(dirname(fileURLToPath(import.meta.url)), "../sidebar/layoutStore.ts"),
-      "utf8"
+      "utf8",
     );
     expect(layoutStoreSource).toContain('"gitpulse_sidebar_sections"');
     expect(layoutStoreSource).toContain('"gitpulse_sidebar_layout"');
@@ -419,10 +415,7 @@ describe("Sidebar change lists", () => {
     expect(source).toMatch(/\{#if sidebarView === "graph"\}\s*<LazyView load=\{loadSidebarGraph\}/);
     // The panel itself always exists, so the tab's aria-controls resolves.
     expect(source).toContain('id={panelId("sidebar-view", "graph")}');
-    const paneSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "SidebarGraphPane.svelte"),
-      "utf8",
-    );
+    const paneSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SidebarGraphPane.svelte"), "utf8");
     // The Diff view's History graph, not a second implementation, under its
     // own row ids and freshness consumer so the two columns never collide.
     expect(paneSource).toContain("<CommitGraphRail");
@@ -460,10 +453,14 @@ describe("Sidebar change lists", () => {
     );
     // One decision owns which targets count (opensExplorerPage); a row keeps
     // its own double-click, which pins the file where its click opened it.
-    expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
+    expect(root).toMatch(
+      /ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/,
+    );
     expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
     // Navigation goes through the page owner every other entry point uses.
-    expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
+    expect(explorerPaneSource).toMatch(
+      /function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/,
+    );
     // A gesture alone is mouse-only; the same move is one labelled button.
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
     expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');

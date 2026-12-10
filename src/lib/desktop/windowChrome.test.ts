@@ -65,9 +65,7 @@ describe("syncWindowChrome", () => {
   it("lets the latest call win when an older call resolves last", async () => {
     const sync = await freshSync();
     let releaseStale!: () => void;
-    tauriWindow.setTitle.mockImplementationOnce(
-      () => new Promise<void>((resolve) => (releaseStale = resolve)),
-    );
+    tauriWindow.setTitle.mockImplementationOnce(() => new Promise<void>((resolve) => (releaseStale = resolve)));
 
     const stale = sync("old — main", 7);
     await vi.waitUntil(() => tauriWindow.setTitle.mock.calls.length === 1);
