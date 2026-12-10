@@ -875,4 +875,36 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("preserves queued turns during reconnecting and flushes them once idle or ready", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "gpu", dir: "~/app" },
+      mode: "ask",
+      firstMessage: "start",
+    });
+    const sentBefore = host.sent.length;
+
+    // Agent is working, user queues one turn, then SSH drops to reconnecting.
+    host.status!(summary("s1", { target: { kind: "ssh", host: "gpu", dir: "~/app" }, phase: "working" }));
+    await store.send(key, "queued while working");
+    expect(store.queues[key]).toEqual(["queued while working"]);
+
+    host.status!(summary("s1", { target: { kind: "ssh", host: "gpu", dir: "~/app" }, phase: "reconnecting" }));
+    // Must not flush during reconnecting.
+    expect(host.sent).toHaveLength(sentBefore);
+    expect(store.errors[key]).toBeUndefined();
+
+    // Typing another message while reconnecting also queues it.
+    await store.send(key, "queued while reconnecting");
+    expect(store.queues[key]).toEqual(["queued while working", "queued while reconnecting"]);
+    expect(host.sent).toHaveLength(sentBefore);
+
+    // Once reconnected and idle, queued messages flush automatically with no error banner.
+    host.status!(summary("s1", { target: { kind: "ssh", host: "gpu", dir: "~/app" }, phase: "idle", last_activity_ms: 99 }));
+    await vi.waitFor(() => expect(host.sent).toHaveLength(sentBefore + 1));
+    expect(host.sent.at(-1)!.text).toBe("queued while working\n\nqueued while reconnecting");
+    expect(store.queues[key]).toEqual([]);
+    expect(store.errors[key]).toBeUndefined();
+  });
 });
