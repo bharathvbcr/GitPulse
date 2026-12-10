@@ -108,19 +108,28 @@ export function parseChord(chord: string, os: HostOS = "macos"): ParsedChord | n
     return { meta, ctrl, alt, shift, key };
   }
 
-  const parts = input.split("+").map((p) => p.trim()).filter(Boolean);
+  const parts = input.endsWith("++")
+    ? [
+        ...input
+          .slice(0, -2)
+          .split("+")
+          .map((p) => p.trim())
+          .filter(Boolean),
+        "+",
+      ]
+    : input.split("+").map((p) => p.trim()).filter(Boolean);
   if (parts.length === 0) return null;
   const rawKey = parts.pop()!;
   for (const mod of parts) {
     const m = mod.toLowerCase();
-    if (m === "cmdorctrl" || m === "primary") {
+    if (m === "cmdorctrl" || m === "commandorcontrol" || m === "primary" || m === "mod") {
       if (os === "macos") meta = true;
       else ctrl = true;
     } else if (m === "cmd" || m === "meta" || m === "super" || m === "command") {
       meta = true;
     } else if (m === "ctrl" || m === "control") {
       ctrl = true;
-    } else if (m === "alt" || m === "option") {
+    } else if (m === "alt" || m === "option" || m === "opt") {
       alt = true;
     } else if (m === "shift") {
       shift = true;
