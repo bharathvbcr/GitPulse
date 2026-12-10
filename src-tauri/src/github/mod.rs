@@ -3040,6 +3040,16 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Edits a pull request's title, body, and/or base branch (`gh pr edit`).
+    Edit {
+        number: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+    },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3143,6 +3153,35 @@ pub fn pr_action_argv(
                 args.push("--delete-branch".into());
             }
         }
+        PrAction::Edit {
+            number,
+            title,
+            body,
+            base,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if title.is_none() && body.is_none() && base.is_none() {
+                return Err(
+                    "Pull request edit requires at least one of title, body, or base".into(),
+                );
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(title) = title {
+                validate_gh_title("Pull request", title)?;
+                args.extend(["--title".to_string(), title.trim().to_string()]);
+            }
+            if let Some(body) = body {
+                validate_gh_body("Pull request", body)?;
+                args.extend(["--body".to_string(), body.clone()]);
+            }
+            if let Some(base) = base {
+                crate::engine::git_writer::validate_ref_name(base)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), base.clone()]);
+            }
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
@@ -3164,6 +3203,88 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct GhStackPr {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(rename = "headRefName", default)]
+    head_ref_name: String,
+    #[serde(rename = "baseRefName", default)]
+    base_ref_name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// Lists GitHub pull requests with body content for stack sync planning and execution.
+pub fn list_pull_requests_for_stack(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    state: &str,
+) -> Result<Vec<crate::github::forge::ForgePrRef>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let normalized_state = match state.to_ascii_lowercase().as_str() {
+        "all" => "all",
+        "merged" => "merged",
+        "closed" => "closed",
+        _ => "open",
+    };
+    let stdout = run_gh(
+        remote,
+        &[
+            "pr",
+            "list",
+            "--state",
+            normalized_state,
+            "--limit",
+            "100",
+            "--json",
+            "number,title,state,headRefName,baseRefName,url,body",
+        ],
+        Duration::from_secs(45),
+        Some(&repo),
+    )?;
+    let raw: Vec<GhStackPr> = serde_json::from_slice(&stdout)
+        .map_err(|e| CommandError::from(format!("could not parse gh pull-request output: {e}")))?;
+    Ok(raw
+        .into_iter()
+        .map(|pr| crate::github::forge::ForgePrRef {
+            number: pr.number,
+            url: pr.url,
+            title: sanitize_gh_title(&pr.title),
+            head_ref: pr.head_ref_name,
+            base_ref: pr.base_ref_name,
+            body: pr.body,
+            state: pr.state.to_ascii_uppercase(),
+        })
+        .collect())
+}
+
+/// Parses a PR number and URL from `gh pr create` stdout (e.g. `https://github.com/o/r/pull/42`).
+pub fn parse_created_pr_url(output: &str) -> Option<(u64, String)> {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            let clean = trimmed.trim_end_matches('/');
+            if let Some(last) = clean.rsplit('/').next() {
+                if let Ok(number) = last.parse::<u64>() {
+                    if number > 0 {
+                        return Some((number, clean.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
@@ -6430,5 +6551,76 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_action_edit_builds_validated_argv() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "waylode".into(),
+        };
+        let argv = pr_action_argv(
+            &remote,
+            &PrAction::Edit {
+                number: 42,
+                title: Some("  Updated title  ".into()),
+                body: Some("Body with nav table".into()),
+                base: Some("feat/parent".into()),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "42",
+                "--title",
+                "Updated title",
+                "--body",
+                "Body with nav table",
+                "--base",
+                "feat/parent",
+                "--repo",
+                "acme/waylode",
+            ]
+        );
+
+        let empty_err = pr_action_argv(
+            &remote,
+            &PrAction::Edit {
+                number: 42,
+                title: None,
+                body: None,
+                base: None,
+            },
+            None,
+        );
+        assert!(empty_err.is_err());
+
+        let zero_err = pr_action_argv(
+            &remote,
+            &PrAction::Edit {
+                number: 0,
+                title: None,
+                body: None,
+                base: Some("main".into()),
+            },
+            None,
+        );
+        assert!(zero_err.is_err());
+    }
+
+    #[test]
+    fn parse_created_pr_url_extracts_number_and_url() {
+        let out = "Creating pull request...\nhttps://github.com/acme/waylode/pull/128\n";
+        assert_eq!(
+            parse_created_pr_url(out),
+            Some((128, "https://github.com/acme/waylode/pull/128".to_string()))
+        );
+        assert_eq!(parse_created_pr_url("no url here"), None);
     }
 }

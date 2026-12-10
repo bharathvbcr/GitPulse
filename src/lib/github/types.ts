@@ -242,7 +242,8 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "edit"; number: number; title?: string; body?: string; base?: string };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

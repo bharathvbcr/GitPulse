@@ -4,8 +4,9 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeCreatePrRequest,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgePrRef, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef, ForgeStackAdapter,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -142,6 +143,143 @@ impl ForgeProvider for BitbucketProvider {
     }
 }
 
+impl ForgeStackAdapter for BitbucketProvider {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::Bitbucket
+    }
+
+    fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        state: &str,
+    ) -> Result<Vec<ForgePrRef>, CommandError> {
+        let query = match state.to_ascii_lowercase().as_str() {
+            "all" => "pullrequests?state=OPEN&state=MERGED&pagelen=50",
+            "merged" => "pullrequests?state=MERGED&pagelen=50",
+            "closed" => "pullrequests?state=DECLINED&state=SUPERSEDED&pagelen=50",
+            _ => "pullrequests?state=OPEN&pagelen=50",
+        };
+        let body = self.get_json(repo, query)?;
+        parse_bitbucket_pr_refs(&body)
+    }
+
+    fn get_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<ForgePrRef, CommandError> {
+        let body = self.get_json(repo, &format!("pullrequests/{number}"))?;
+        parse_bitbucket_pr_ref(&body)
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        req: &ForgeCreatePrRequest,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        gate(&[
+            "bitbucket-api",
+            "pr",
+            "create",
+            "--source",
+            &req.head_branch,
+            "--destination",
+            &req.base_branch,
+        ])?;
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Creating a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let url = Self::repo_endpoint(repo, "pullrequests")?;
+        let payload = serde_json::json!({
+            "title": req.title.trim(),
+            "description": req.body,
+            "source": { "branch": { "name": req.head_branch } },
+            "destination": { "branch": { "name": req.base_branch } },
+        });
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket pull request creation failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_pr_ref(&resp.body)
+    }
+
+    fn retarget_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_base: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let num_str = number.to_string();
+        gate(&[
+            "bitbucket-api",
+            "pr",
+            "edit",
+            &num_str,
+            "--destination",
+            new_base,
+        ])?;
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Retargeting a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let existing = self.get_pull_request(repo, number)?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{number}"))?;
+        let payload = serde_json::json!({
+            "title": existing.title,
+            "destination": { "branch": { "name": new_base } },
+        });
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket pull request retarget failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_pr_ref(&resp.body)
+    }
+
+    fn edit_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        new_body: &str,
+        gate: &dyn Fn(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<ForgePrRef, CommandError> {
+        let num_str = number.to_string();
+        gate(&["bitbucket-api", "pr", "edit", &num_str, "--description"])?;
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Editing a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let existing = self.get_pull_request(repo, number)?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{number}"))?;
+        let payload = serde_json::json!({
+            "title": existing.title,
+            "description": new_body,
+        });
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket pull request edit failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_pr_ref(&resp.body)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct BbPage<T> {
     #[serde(default = "Vec::new")]
@@ -185,6 +323,8 @@ struct BbPrRaw {
     id: u64,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    description: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -341,6 +481,42 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
             }
         })
         .collect())
+}
+
+pub fn parse_bitbucket_pr_ref(bytes: &[u8]) -> Result<ForgePrRef, CommandError> {
+    let pr: BbPrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+    Ok(bitbucket_raw_to_ref(pr))
+}
+
+pub fn parse_bitbucket_pr_refs(bytes: &[u8]) -> Result<Vec<ForgePrRef>, CommandError> {
+    let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
+    Ok(page.values.into_iter().map(bitbucket_raw_to_ref).collect())
+}
+
+fn bitbucket_raw_to_ref(pr: BbPrRaw) -> ForgePrRef {
+    ForgePrRef {
+        number: pr.id,
+        url: pr
+            .links
+            .and_then(|l| l.html)
+            .map(|h| h.href)
+            .unwrap_or_default(),
+        title: pr.title,
+        head_ref: pr
+            .source
+            .and_then(|s| s.branch)
+            .map(|b| b.name)
+            .unwrap_or_default(),
+        base_ref: pr
+            .destination
+            .and_then(|d| d.branch)
+            .map(|b| b.name)
+            .unwrap_or_default(),
+        body: pr.description,
+        state: pr.state.to_ascii_uppercase(),
+    }
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
@@ -513,5 +689,13 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+
+        let pr_ref = parse_bitbucket_pr_ref(
+            br#"{"id": 15, "title": "Stack PR", "description": "Existing prose", "state": "OPEN", "source": {"branch": {"name": "feat/b2"}}, "destination": {"branch": {"name": "feat/b1"}}, "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/15"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(pr_ref.number, 15);
+        assert_eq!(pr_ref.body, "Existing prose");
+        assert_eq!(pr_ref.base_ref, "feat/b1");
     }
 }
