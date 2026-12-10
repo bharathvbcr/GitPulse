@@ -162,10 +162,10 @@ describe("createAdaptiveTimer async single-flight", () => {
     resetForegroundFocus();
   });
 
-  function deferred<T = void>() {
-    let resolve!: (value: T | PromiseLike<T>) => void;
+  function deferred() {
+    let resolve!: () => void;
     let reject!: (reason?: unknown) => void;
-    const promise = new Promise<T>((res, rej) => {
+    const promise = new Promise<void>((res, rej) => {
       resolve = res;
       reject = rej;
     });
@@ -270,12 +270,28 @@ describe("createAdaptiveTimer async single-flight", () => {
       active += 1;
       peak = Math.max(peak, active);
       const thenable: PromiseLike<void> = {
-        then(onfulfilled) {
-          finish = () => {
-            active -= 1;
-            onfulfilled?.(undefined);
-          };
-          return thenable;
+        then<TResult1 = void, TResult2 = never>(
+          onfulfilled?: ((value: void) => TResult1 | PromiseLike<TResult1>) | null,
+          onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+        ): PromiseLike<TResult1 | TResult2> {
+          return new Promise<TResult1 | TResult2>((resolve, reject) => {
+            finish = () => {
+              active -= 1;
+              try {
+                if (onfulfilled) {
+                  resolve(onfulfilled(undefined));
+                } else {
+                  resolve(undefined as unknown as TResult1);
+                }
+              } catch (err) {
+                if (onrejected) {
+                  resolve(onrejected(err));
+                } else {
+                  reject(err);
+                }
+              }
+            };
+          });
         },
       };
       return thenable;
