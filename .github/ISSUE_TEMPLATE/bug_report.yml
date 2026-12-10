@@ -111,6 +111,28 @@ body:
         for where the log files are.
       render: text
 
+  - type: markdown
+    attributes:
+      value: |
+        ### Waylode Labs Bounty Program (optional)
+        Looking to claim an existing bounty instead? Browse open bounties and reserve a 7-day claim lock on the
+        [Waylode Labs Bounty Portal](https://waylode.vbcr.dev/bounties).
+
+  - type: dropdown
+    id: bounty-tier
+    attributes:
+      label: Labs bounty nomination (optional)
+      description: |
+        Maintainers review bug reports for Labs compute-credit bounty eligibility (`bounty:eligible`).
+        Credits are non-transferable and scoped exclusively to the Manvi harness AWS Bedrock pool and sandboxed agent VMs.
+      options:
+        - Not a bounty nomination
+        - "T1 Bug (`bounty:t1-bug`) — reproducible bug with minimal repro & diagnostics"
+        - "T2 Fix (`bounty:t2-fix`) — scoped bug fix with regression tests"
+        - "T3 Feature (`bounty:t3-feature`) — scoped enhancement or cross-layer improvement"
+    validations:
+      required: false
+
   - type: checkboxes
     id: checks
     attributes:
@@ -120,3 +142,5 @@ body:
           required: true
         - label: This is not a security vulnerability (those go through docs/SECURITY.md).
           required: true
+        - label: If this issue is later marked `bounty:eligible`, I understand claims are reserved via waylode.vbcr.dev/bounties under a 7-day TTL.
+          required: false

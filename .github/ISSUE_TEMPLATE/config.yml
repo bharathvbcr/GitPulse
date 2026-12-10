@@ -9,6 +9,9 @@ contact_links:
   - name: Idea or open-ended proposal
     url: https://github.com/bharathvbcr/GitPulse/discussions/new?category=ideas
     about: Start in Ideas. A scoped, actionable request can use the feature template instead.
+  - name: Waylode Labs Bounty Portal
+    url: https://waylode.vbcr.dev/bounties
+    about: Browse open bounty:eligible issues, check 50-user cohort slots, reserve a 7-day claim lock, and track scoped Bedrock/VM credit payouts.
   - name: Contributing guide
     url: https://github.com/bharathvbcr/GitPulse/blob/main/CONTRIBUTING.md
     about: Development setup, how to run the tests, and architecture orientation.
