@@ -6,7 +6,10 @@
 //! - Outbox seeds always start with `confirmed: false`, canonical JSON payload, deterministic
 //!   SHA-256 `payload_digest`, and `idempotency_key` matching `dc-store/src/workbench/queue_outbox.sql`.
 
-use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
+use super::{
+    configured_jira_hosts, forge_http_request, is_trusted_jira_host, lookup_forge_token,
+    normalize_forge_host, validate_https_api_base,
+};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -188,7 +191,7 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
-    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
+    let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"], true)
         .ok_or_else(|| {
             CommandError::from(
                 "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
@@ -352,20 +355,44 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
 // ---------------------------------------------------------------------------
 
 /// Fetches issues from Jira Cloud REST v3 (`/rest/api/3/search/jql`) with SSRF validation.
+///
+/// Ambient `JIRA_API_TOKEN` fallback is restricted to hosts explicitly listed in
+/// `WAYLODE_JIRA_HOSTS`; host-scoped OS Keychain entries remain active for any exact host.
 pub fn fetch_jira_issues(
     site_base_url: &str,
     jql: &str,
     email: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    fetch_jira_issues_with_env_fallback(site_base_url, jql, email, limit, false)
+}
+
+/// Internal Jira fetch helper allowing callers with a saved, explicitly consented
+/// Jira source configuration to opt into ambient `JIRA_API_TOKEN` fallback.
+/// (The `task_source` module that held `JiraSourceConfig` was removed as unused,
+/// so today only [`fetch_jira_issues`] calls this, with the override off.)
+pub(crate) fn fetch_jira_issues_with_env_fallback(
+    site_base_url: &str,
+    jql: &str,
+    email: Option<&str>,
+    limit: usize,
+    allow_env_fallback_override: bool,
+) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
-    let host = base.host_str().unwrap_or("jira").to_string();
-    let token =
-        lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"]).ok_or_else(|| {
-            CommandError::from(format!(
-                "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN"
-            ))
-        })?;
+    let host = normalize_forge_host(base.host_str().unwrap_or("jira"));
+    let allow_env_fallback =
+        allow_env_fallback_override || is_trusted_jira_host(&host, &configured_jira_hosts());
+    let token = lookup_forge_token(
+        JIRA_KEYCHAIN_SERVICE,
+        &host,
+        &["JIRA_API_TOKEN"],
+        allow_env_fallback,
+    )
+    .ok_or_else(|| {
+        CommandError::from(format!(
+            "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN (add {host} to WAYLODE_JIRA_HOSTS to allow ambient JIRA_API_TOKEN)"
+        ))
+    })?;
 
     let mut search_url = base.clone();
     search_url.set_path("/rest/api/3/search/jql");
@@ -615,5 +642,40 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn ambient_jira_token_is_refused_for_unconfigured_hosts() {
+        let _lock = super::super::test_env::lock();
+        let _hosts = super::super::test_env::ScopedEnvVar::set("WAYLODE_JIRA_HOSTS", "");
+        let _token =
+            super::super::test_env::ScopedEnvVar::set("JIRA_API_TOKEN", "jira-canary-inert-0000");
+
+        let jira_err =
+            fetch_jira_issues("https://jira.untrusted.invalid", "project = TEST", None, 1)
+                .expect_err("must reject untrusted host")
+                .into_message();
+        assert!(
+            jira_err.contains("requires a token"),
+            "unexpected error: {jira_err}"
+        );
+
+        let _configured = super::super::test_env::ScopedEnvVar::set(
+            "WAYLODE_JIRA_HOSTS",
+            "Jira.Company.Example., acme.atlassian.net",
+        );
+        let configured_hosts = configured_jira_hosts();
+        assert!(is_trusted_jira_host(
+            "jira.company.example",
+            &configured_hosts
+        ));
+        assert!(is_trusted_jira_host(
+            "ACME.ATLASSIAN.NET.",
+            &configured_hosts
+        ));
+        assert!(!is_trusted_jira_host(
+            "jira.untrusted.invalid",
+            &configured_hosts
+        ));
     }
 }
