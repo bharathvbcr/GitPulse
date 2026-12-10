@@ -623,3 +623,21 @@ pub async fn cmd_tracker_import_jira(
     })
     .await
 }
+
+/// Store a Linear or Jira API token in the OS Keychain (never written to files or browser storage).
+#[tauri::command(async)]
+pub async fn cmd_tracker_save_token(
+    tracker: crate::github::forge::trackers::TrackerKind,
+    token: String,
+    site_base_url: Option<String>,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        let token = zeroize::Zeroizing::new(token);
+        crate::github::forge::trackers::save_tracker_token(
+            tracker,
+            site_base_url.as_deref(),
+            &token,
+        )
+    })
+    .await
+}

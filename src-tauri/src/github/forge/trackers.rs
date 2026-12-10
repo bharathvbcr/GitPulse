@@ -6,7 +6,9 @@
 //! - Outbox seeds always start with `confirmed: false`, canonical JSON payload, deterministic
 //!   SHA-256 `payload_digest`, and `idempotency_key` matching `dc-store/src/workbench/queue_outbox.sql`.
 
-use super::{forge_http_request, lookup_forge_token, validate_https_api_base};
+use super::{
+    forge_http_request, keychain, lookup_forge_token, validate_forge_token, validate_https_api_base,
+};
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
@@ -176,6 +178,31 @@ pub fn map_tracker_priority(raw: &str) -> &'static str {
         "3" | "medium" | "normal" => "medium",
         _ => "low",
     }
+}
+
+/// Stores a Linear or Jira API token in the OS Keychain under the same service and account
+/// that [`fetch_linear_issues`] and [`fetch_jira_issues`] read from.
+pub fn save_tracker_token(
+    tracker: TrackerKind,
+    site_base_url: Option<&str>,
+    token: &str,
+) -> Result<(), CommandError> {
+    let clean_token = validate_forge_token(token).map_err(CommandError::from)?;
+    let (service, account) = match tracker {
+        TrackerKind::Linear => (LINEAR_KEYCHAIN_SERVICE, "linear".to_string()),
+        TrackerKind::Jira => {
+            let raw_url = site_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CommandError::from("Jira site URL is required before saving a Jira API token")
+                })?;
+            let base = validate_https_api_base(raw_url)?;
+            let host = base.host_str().unwrap_or("jira").to_string();
+            (JIRA_KEYCHAIN_SERVICE, host)
+        }
+    };
+    keychain::save_non_interactive(service, &account, clean_token).map_err(CommandError::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -615,5 +642,24 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn save_tracker_token_validates_token_and_jira_https_ssrf_rules() {
+        assert!(save_tracker_token(TrackerKind::Linear, None, "   ").is_err());
+        assert!(save_tracker_token(TrackerKind::Linear, None, "bad\ntoken").is_err());
+        assert!(save_tracker_token(TrackerKind::Jira, None, "valid_token_123").is_err());
+        assert!(save_tracker_token(
+            TrackerKind::Jira,
+            Some("http://acme.atlassian.net"),
+            "valid_token_123"
+        )
+        .is_err());
+        assert!(save_tracker_token(
+            TrackerKind::Jira,
+            Some("https://127.0.0.1"),
+            "valid_token_123"
+        )
+        .is_err());
     }
 }

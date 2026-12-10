@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { Check, ExternalLink, GitPullRequest, Import, KeyRound, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -9,14 +9,18 @@
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
+    lookupExistingTaskRevisions,
     postForgeNote,
+    saveTrackerToken,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
+    type TrackerKind,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import { loadTrackerSettings, saveTrackerSettings } from "../../forge/trackerSettings";
   import type { GitHubContext } from "../../github/types";
-  import { newID, putTask, type Task } from "../../workbench/client";
+  import { getTask, newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
@@ -55,22 +59,56 @@
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
 
-  // Trackers state
-  let trackerKind = $state<"linear" | "jira">("linear");
-  let linearTeamKey = $state("");
-  let jiraBaseUrl = $state("https://acme.atlassian.net");
-  let jiraJql = $state("ORDER BY updated DESC");
-  let jiraEmail = $state("");
-  let fetchLimit = $state(20);
+  // Trackers state (non-secret fields persisted in local workspace settings; tokens are ephemeral and saved only to OS Keychain)
+  const initialTrackerSettings = loadTrackerSettings();
+  let trackerKind = $state<TrackerKind>(initialTrackerSettings.trackerKind);
+  let linearTeamKey = $state(initialTrackerSettings.linearTeamKey);
+  let jiraBaseUrl = $state(initialTrackerSettings.jiraBaseUrl);
+  let jiraJql = $state(initialTrackerSettings.jiraJql);
+  let jiraEmail = $state(initialTrackerSettings.jiraEmail);
+  let fetchLimit = $state(initialTrackerSettings.fetchLimit);
+  let trackerToken = $state("");
+  let savingToken = $state(false);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
+  let existingRevisions = $state<Record<string, number>>({});
+  let wasOpen = false;
+
+  const selectedUpdateCount = $derived(
+    fetchedTasks.filter((t) => selectedIds.has(t.id) && existingRevisions[t.id] !== undefined).length,
+  );
 
   $effect(() => {
-    if (isOpen) {
+    if (isOpen && !wasOpen) {
       tabOverride = null;
+      const restored = loadTrackerSettings();
+      trackerKind = restored.trackerKind;
+      linearTeamKey = restored.linearTeamKey;
+      jiraBaseUrl = restored.jiraBaseUrl;
+      jiraJql = restored.jiraJql;
+      jiraEmail = restored.jiraEmail;
+      fetchLimit = restored.fetchLimit;
+      trackerToken = "";
       if ($currentRepoPath && !discovered) {
         void handleDiscover();
       }
+    } else if (!isOpen && wasOpen) {
+      trackerToken = "";
+    }
+    wasOpen = isOpen;
+  });
+
+  $effect(() => {
+    const snapshot = {
+      trackerKind,
+      linearTeamKey,
+      jiraBaseUrl,
+      jiraJql,
+      jiraEmail,
+      fetchLimit,
+    };
+    if (isOpen) {
+      saveTrackerSettings(snapshot);
     }
   });
 
@@ -153,7 +191,48 @@
     }
   }
 
+  function selectTrackerKind(next: TrackerKind) {
+    if (trackerKind !== next) {
+      trackerKind = next;
+      trackerToken = "";
+      error = null;
+      notice = null;
+    }
+  }
+
+  async function handleSaveTrackerToken() {
+    const trimmedToken = trackerToken.trim();
+    if (!trimmedToken) {
+      error = `Enter a ${trackerKind === "linear" ? "Linear" : "Jira"} API token before saving to Keychain.`;
+      return;
+    }
+    if (trackerKind === "jira" && !jiraBaseUrl.trim()) {
+      error = "Enter your Jira site URL before saving a Jira API token.";
+      return;
+    }
+    savingToken = true;
+    error = null;
+    notice = null;
+    try {
+      await saveTrackerToken({
+        tracker: trackerKind,
+        token: trimmedToken,
+        siteBaseUrl: trackerKind === "jira" ? jiraBaseUrl : null,
+      });
+      trackerToken = "";
+      notice = `Saved ${trackerKind === "linear" ? "Linear" : "Jira"} API token to OS Keychain.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      savingToken = false;
+    }
+  }
+
   async function handleFetchTrackerIssues() {
+    if (trackerKind === "jira" && !jiraBaseUrl.trim()) {
+      error = "Enter your Jira site URL (e.g. https://your-org.atlassian.net) before fetching issues.";
+      return;
+    }
     busy = true;
     error = null;
     notice = null;
@@ -169,6 +248,10 @@
             });
       fetchedTasks = items;
       selectedIds = new Set(items.map((item) => item.id));
+      existingRevisions = await lookupExistingTaskRevisions(
+        items.map((item) => item.id),
+        getTask,
+      );
       notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
@@ -195,8 +278,19 @@
     error = null;
     notice = null;
     try {
-      const { imported, failed } = await importTasksToWorkbench(chosen, repositoryId, putTask, newID);
+      const { imported, failed } = await importTasksToWorkbench(
+        chosen,
+        repositoryId,
+        putTask,
+        newID,
+        getTask,
+      );
       if (imported.length > 0) {
+        const nextRevisions = { ...existingRevisions };
+        for (const task of imported) {
+          nextRevisions[task.id] = task.revision;
+        }
+        existingRevisions = nextRevisions;
         onImported?.(imported);
       }
       if (failed.length > 0) {
@@ -381,7 +475,7 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "linear"}
                   data-active={trackerKind === "linear"}
-                  onclick={() => (trackerKind = "linear")}
+                  onclick={() => selectTrackerKind("linear")}
                 >
                   Linear
                 </button>
@@ -390,7 +484,7 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "jira"}
                   data-active={trackerKind === "jira"}
-                  onclick={() => (trackerKind = "jira")}
+                  onclick={() => selectTrackerKind("jira")}
                 >
                   Jira
                 </button>
@@ -412,11 +506,57 @@
               />
             {:else}
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input type="url" class="gp-field" placeholder="https://org.atlassian.net" bind:value={jiraBaseUrl} aria-label="Jira site URL" />
-                <input type="text" class="gp-field" placeholder="JQL query" bind:value={jiraJql} aria-label="Jira JQL" />
-                <input type="email" class="gp-field" placeholder="Atlassian email (optional)" bind:value={jiraEmail} aria-label="Jira email" />
+                <input
+                  type="url"
+                  class="gp-field"
+                  placeholder="https://your-org.atlassian.net"
+                  bind:value={jiraBaseUrl}
+                  aria-label="Jira site URL"
+                  data-testid="jira-site-input"
+                />
+                <input
+                  type="text"
+                  class="gp-field"
+                  placeholder="JQL query"
+                  bind:value={jiraJql}
+                  aria-label="Jira JQL"
+                  data-testid="jira-jql-input"
+                />
+                <input
+                  type="email"
+                  class="gp-field"
+                  placeholder="Atlassian email (optional)"
+                  bind:value={jiraEmail}
+                  aria-label="Jira email"
+                  data-testid="jira-email-input"
+                />
               </div>
             {/if}
+
+            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="password"
+                autocomplete="off"
+                class="gp-field flex-1"
+                placeholder={trackerKind === "linear"
+                  ? "Linear API key (stored in OS Keychain)"
+                  : "Jira API token (stored in OS Keychain)"}
+                bind:value={trackerToken}
+                aria-label={trackerKind === "linear" ? "Linear API key" : "Jira API token"}
+                data-testid="tracker-token-input"
+              />
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                disabled={savingToken || !trackerToken.trim()}
+                onclick={() => void handleSaveTrackerToken()}
+                data-testid="tracker-save-token-btn"
+              >
+                {#if savingToken}<LoaderCircle size={11} class="animate-spin" />{:else}<KeyRound size={11} />{/if}
+                <span>Save to Keychain</span>
+              </button>
+            </div>
 
             <div class="flex justify-end">
               <button
@@ -448,7 +588,7 @@
                   data-testid="tracker-import-selected-btn"
                 >
                   <Check size={11} />
-                  <span>Import selected onto Task Board</span>
+                  <span>{selectedUpdateCount > 0 ? "Re-import and update" : "Import selected onto Task Board"}</span>
                 </button>
               </div>
               <ul class="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
@@ -464,7 +604,11 @@
                       <div class="text-micro text-textMuted flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span class="gp-chip" data-tone="neutral">{item.status}</span>
                         <span class="gp-chip" data-tone="neutral">{item.priority}</span>
-                        <span class="font-mono">outbox: {item.outbox_seed.state} (confirmed={String(item.outbox_seed.confirmed)})</span>
+                        {#if existingRevisions[item.id] !== undefined}
+                          <span class="gp-chip" data-tone="accent" data-testid="tracker-item-status-update">Update</span>
+                        {:else}
+                          <span class="gp-chip" data-tone="ok" data-testid="tracker-item-status-new">New</span>
+                        {/if}
                       </div>
                     </div>
                   </li>

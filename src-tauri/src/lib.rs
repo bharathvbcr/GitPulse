@@ -96,7 +96,6 @@ pub mod storage;
 pub mod supervisor;
 pub mod syntax;
 pub mod sysload;
-pub mod task_source;
 pub mod tasks;
 pub mod teardown;
 pub mod terminal;
@@ -1091,6 +1090,7 @@ pub fn run() {
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            cmd_tracker_save_token,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,
