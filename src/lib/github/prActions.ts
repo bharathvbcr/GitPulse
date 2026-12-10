@@ -1,4 +1,10 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrReviewInlineComment,
+  PrThreadAction,
+  PullRequestDetail,
+} from "./types";
+import type { ReviewComment } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -85,6 +91,49 @@ export async function checkoutPullRequestInPlace(
 
 export { withVerdict };
 
+/** Maps local anchored draft comments into GitHub inline review comment payloads. */
+export function reviewCommentsToInlinePayload(
+  comments: readonly ReviewComment[],
+): PrReviewInlineComment[] {
+  return comments.map((comment) => {
+    const side = comment.side === "old" ? "LEFT" : "RIGHT";
+    const payload: PrReviewInlineComment = {
+      path: comment.filePath,
+      line: comment.endLine,
+      side,
+      body: comment.note,
+    };
+    if (comment.endLine > comment.startLine) {
+      payload.start_line = comment.startLine;
+      payload.start_side = side;
+    }
+    return payload;
+  });
+}
+
+/**
+ * Replies to, resolves, or unresolves an existing GitHub pull request review
+ * thread through the command gate. Records the policy verdict and action once.
+ */
+export async function runPrThreadAction(
+  repoPath: string,
+  action: PrThreadAction,
+): Promise<Guarded<string>> {
+  const label = `pr thread ${action.kind} ${action.thread_id}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_thread_action", {
+      repoPath,
+      action,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-thread-${action.kind}`, label, ok: false });
+    throw error;
+  }
+}
+
 /**
  * Confirms, sends and journals one pull-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
@@ -165,6 +214,24 @@ export function describePrAction(
       };
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const inlineCount = action.comments?.length ?? 0;
+      if (inlineCount > 0) {
+        const pinned = shortHash(action.head_oid ?? context.pr?.head_oid);
+        const lines = [
+          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+          `Includes ${inlineCount} inline comment${inlineCount === 1 ? "" : "s"}${pinned ? ` pinned to ${pinned}` : ""}.`,
+        ];
+        if (action.body.trim()) {
+          lines.push(`Review text:\n${action.body.trim()}`);
+        }
+        lines.push(published);
+        return {
+          title: action.verdict === "approve" ? "Approve Pull Request" : "Publish Review",
+          message: lines.join("\n\n"),
+          confirmLabel: "Publish to GitHub",
+          destructive: false,
+        };
+      }
       return {
         title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
         message: [

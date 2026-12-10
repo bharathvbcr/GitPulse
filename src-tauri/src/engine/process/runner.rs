@@ -126,6 +126,54 @@ pub fn run_command_in_env(
     Err(err.into())
 }
 
+/// Like [`run_command_in`], piping `stdin` to the child process.
+pub fn run_command_in_with_stdin(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    cwd: Option<&Path>,
+    stdin: &[u8],
+) -> Result<Vec<u8>, CommandError> {
+    let output = capture_command_with_stdin(program, args, cwd, timeout, &[], stdin)?;
+    if output.success {
+        return Ok(output.stdout);
+    }
+    let err = output.stderr_text();
+    if err.is_empty() {
+        return Err(format!("{} failed with status {}", program, output.status_code).into());
+    }
+    Err(err.into())
+}
+
+/// Runs `program` with a hard timeout, bounded pipes, and `stdin` written to the child.
+pub fn capture_command_with_stdin(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+    stdin: &[u8],
+) -> Result<CapturedOutput, CommandError> {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = build_capture_command_in(
+        program,
+        args,
+        cwd,
+        extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+        PathSource::Inherited,
+    );
+    let out = run_bounded(cmd, program, timeout, Some(stdin))?.require_complete(program)?;
+    Ok(CapturedOutput {
+        stdout: out.stdout,
+        stderr: out.stderr,
+        success: out.success,
+        status_code: out.status_code,
+    })
+}
+
 /// Runs `program` with a hard timeout and bounded pipes.
 ///
 /// `cwd` is optional. When set, it must already be a directory the caller has

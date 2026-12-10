@@ -370,6 +370,8 @@ const NO_TS_MIRROR = new Map<string, string>([
 function serializedName(variant: string, rule: string | undefined): string {
   if (rule === "lowercase") return variant.toLowerCase();
   if (rule === "snake_case") return variant.replace(/(?<!^)(?=[A-Z])/g, "_").toLowerCase();
+  // GitHub review comment diff sides use GitHub's SCREAMING_SNAKE_CASE (`LEFT`, `RIGHT`).
+  if (rule === "SCREAMING_SNAKE_CASE") return variant.replace(/(?<!^)(?=[A-Z])/g, "_").toUpperCase();
   // MergeMode spells its variants as git spells the flags (`ff-only`, `no-ff`).
   if (rule === "kebab-case") return variant.replace(/(?<!^)(?=[A-Z])/g, "-").toLowerCase();
   // Used by the hook wire types, whose field and variant names are fixed by the
