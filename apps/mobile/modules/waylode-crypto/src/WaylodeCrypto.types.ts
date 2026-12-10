@@ -162,6 +162,52 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+export type NativeTransportState =
+  | "disconnected"
+  | "connecting"
+  | "handshaking"
+  | "connected"
+  | "revoked";
+
+export interface NativeTransportOpenParams {
+  readonly relay_base_url: string;
+  readonly host_id: string;
+  readonly remote_cert_json: string;
+  readonly device_cert_json?: string;
+  readonly initial_host_epoch: number;
+  readonly initial_last_seq: number;
+  readonly heartbeat_interval_ms?: number;
+  readonly read_timeout_ms?: number;
+  readonly handshake_timeout_ms?: number;
+}
+
+export type NativeTransportEvent =
+  | {
+      readonly session_id: string;
+      readonly kind: "state";
+      readonly state: NativeTransportState;
+    }
+  | {
+      readonly session_id: string;
+      readonly kind: "message";
+      readonly data: string;
+    }
+  | {
+      readonly session_id: string;
+      readonly kind: "error";
+      readonly message: string;
+    }
+  | {
+      readonly session_id: string;
+      readonly kind: "close";
+      readonly code: number;
+      readonly reason: string;
+    };
+
+export interface NativeTransportSubscription {
+  remove(): void;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
@@ -188,6 +234,19 @@ export interface NativeWaylodeCryptoBinding {
   tunnelEncrypt(sessionId: string, plaintextB64: string): Promise<string>;
   tunnelDecrypt(sessionId: string, ciphertextB64: string): Promise<string>;
   tunnelClose(sessionId: string): Promise<void>;
+  transportOpen?(params: NativeTransportOpenParams): Promise<{ session_id: string }>;
+  transportSendEvent?(sessionId: string, payloadJson: string): Promise<void>;
+  transportNotifyForeground?(sessionId: string): Promise<void>;
+  transportNotifyNetworkChanged?(sessionId: string): Promise<void>;
+  transportUpdateHostEpoch?(sessionId: string, newEpoch: number): Promise<void>;
+  transportClose?(sessionId: string): Promise<void>;
+  addListener?(
+    eventName: "onTransportEvent",
+    listener: (event: NativeTransportEvent) => void,
+  ): NativeTransportSubscription;
+  addTransportListener?(
+    listener: (event: NativeTransportEvent) => void,
+  ): NativeTransportSubscription;
   presentApprovalSheet(request: NativeApprovalSheetRequest): Promise<NativeApprovalSheetOutcome>;
   presentSteeringConfirmSheet(
     request: NativeSteeringSheetRequest,

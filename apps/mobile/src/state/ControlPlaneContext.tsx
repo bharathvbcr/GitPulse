@@ -57,6 +57,122 @@ export interface ControlPlaneContextValue {
   readonly resyncNow: () => void;
 }
 
+export interface MobileAppStateLike {
+  readonly currentState?: string;
+  addEventListener(
+    event: "change",
+    listener: (nextState: string) => void,
+  ): { remove: () => void };
+}
+
+export interface MobileNetworkStateLike {
+  readonly isConnected?: boolean | null;
+  readonly isInternetReachable?: boolean | null;
+  readonly type?: string | null;
+}
+
+export interface MobileNetInfoLike {
+  addEventListener(listener: (state: MobileNetworkStateLike) => void): () => void;
+}
+
+export interface MobileLifecycleDeps {
+  readonly appState?: MobileAppStateLike | null;
+  readonly netInfo?: MobileNetInfoLike | null;
+  readonly globalTarget?: {
+    addEventListener?: (event: string, listener: () => void) => void;
+    removeEventListener?: (event: string, listener: () => void) => void;
+  } | null;
+}
+
+/**
+ * Attaches React Native `AppState` (background/inactive -> active) and network
+ * connectivity change listeners so OS transitions immediately invoke
+ * `client.notifyForeground()` and `client.notifyNetworkChanged()` on the native
+ * Rust UniFFI transport owner.
+ */
+export function attachMobileLifecycleListeners(
+  client: Pick<ControlPlaneClient, "notifyForeground" | "notifyNetworkChanged">,
+  deps: MobileLifecycleDeps = {},
+): () => void {
+  const cleanups: Array<() => void> = [];
+
+  let appStateModule = deps.appState;
+  if (appStateModule === undefined) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const rn = require("react-native") as { AppState?: MobileAppStateLike };
+      appStateModule = rn.AppState ?? null;
+    } catch {
+      appStateModule = null;
+    }
+  }
+
+  if (appStateModule && typeof appStateModule.addEventListener === "function") {
+    let previousAppState = appStateModule.currentState ?? "active";
+    const sub = appStateModule.addEventListener("change", (nextState) => {
+      const wasBackgrounded = previousAppState === "background" || previousAppState === "inactive";
+      previousAppState = nextState;
+      if (wasBackgrounded && nextState === "active") {
+        client.notifyForeground();
+      }
+    });
+    cleanups.push(() => sub.remove());
+  }
+
+  let netInfoModule = deps.netInfo;
+  if (netInfoModule === undefined) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const maybeNetInfo = require("@react-native-community/netinfo") as {
+        default?: MobileNetInfoLike;
+        addEventListener?: MobileNetInfoLike["addEventListener"];
+      };
+      netInfoModule = maybeNetInfo.default ?? (maybeNetInfo.addEventListener ? (maybeNetInfo as MobileNetInfoLike) : null);
+    } catch {
+      netInfoModule = null;
+    }
+  }
+
+  if (netInfoModule && typeof netInfoModule.addEventListener === "function") {
+    let seenInitial = false;
+    let lastNetworkKey = "";
+    const unsubNet = netInfoModule.addEventListener((netState) => {
+      const key = `${String(netState.type ?? "")}:${String(netState.isConnected ?? "")}:${String(netState.isInternetReachable ?? "")}`;
+      if (!seenInitial) {
+        seenInitial = true;
+        lastNetworkKey = key;
+        return;
+      }
+      if (key !== lastNetworkKey) {
+        lastNetworkKey = key;
+        if (netState.isConnected !== false) {
+          client.notifyNetworkChanged();
+        }
+      }
+    });
+    cleanups.push(unsubNet);
+  } else {
+    const target =
+      deps.globalTarget !== undefined
+        ? deps.globalTarget
+        : (globalThis as unknown as {
+            addEventListener?: (event: string, listener: () => void) => void;
+            removeEventListener?: (event: string, listener: () => void) => void;
+          });
+    if (target && typeof target.addEventListener === "function") {
+      const onOnline = () => client.notifyNetworkChanged();
+      target.addEventListener("online", onOnline);
+      cleanups.push(() => target.removeEventListener?.("online", onOnline));
+    }
+  }
+
+  return () => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
+}
+
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
 export function ControlPlaneProvider({
@@ -74,6 +190,7 @@ export function ControlPlaneProvider({
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
+  const lastSeqRef = useRef(0);
 
   pairedHostRef.current = pairedHost;
 
@@ -84,6 +201,7 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getLastSeq: () => lastSeqRef.current,
       }),
     [relayWsBaseUrl],
   );
@@ -102,11 +220,19 @@ export function ControlPlaneProvider({
 
   useEffect(() => {
     hostEpochRef.current = client.getState().hostEpoch;
+    lastSeqRef.current = client.getState().lastSeq;
     const unsub = client.subscribe((next) => {
       hostEpochRef.current = next.hostEpoch;
+      lastSeqRef.current = next.lastSeq;
       setState(next);
     });
     return unsub;
+  }, [client]);
+
+  // Wire OS AppState foreground resume & network connectivity change callbacks directly
+  // into the native Rust UniFFI transport handle.
+  useEffect(() => {
+    return attachMobileLifecycleListeners(client);
   }, [client]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)

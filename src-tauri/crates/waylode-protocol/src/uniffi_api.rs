@@ -21,10 +21,16 @@ use crate::canonical::{
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
+pub use crate::supervisor::{
+    MobileTransportCallback, MobileTransportConfig, MobileTransportSession, SupervisorConfig,
+    TransportConnectionState,
+};
 use crate::wire::{
     ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
     SignedSteeringConfirm,
 };
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Computes lowercase hex `input_sha256` from `tool_name`, JSON-encoded `tool_input_json`,
 /// and `cwd`. Fails closed with [`ProtocolError::NonCanonicalNumber`] if `tool_input_json`
@@ -324,6 +330,51 @@ pub fn tunnel_encrypt(session: &mut TunnelSession, plaintext: &[u8]) -> Result<V
 pub fn tunnel_decrypt(session: &mut TunnelSession, ciphertext: &[u8]) -> Result<Vec<u8>> {
     let plain = session.decrypt(ciphertext)?;
     Ok(plain.to_vec())
+}
+
+/// Opens a native Rust [`MobileTransportSession`] that owns the mobile WebSocket carrier,
+/// `/v1/identity/revocations` fetch, Noise `IK` handshake, heartbeat watchdog, and
+/// epoch-change re-handshake state machine.
+///
+/// Security boundary: raw Ed25519/X25519 key bytes are passed in from native Keychain/Keystore,
+/// wrapped in `Zeroizing` inside Rust, and never returned across the JS bridge.
+#[allow(clippy::too_many_arguments)]
+pub fn mobile_transport_open(
+    relay_base_url: &str,
+    device_id: &str,
+    ed25519_seed: &[u8],
+    local_x25519_secret: &[u8],
+    identity_pub_ed25519: &[u8],
+    host_id: &str,
+    remote_cert_json: &str,
+    device_cert_json: Option<&str>,
+    initial_host_epoch: u64,
+    initial_last_seq: u64,
+    callback: Arc<dyn MobileTransportCallback>,
+) -> Result<MobileTransportSession> {
+    let ed_seed = Zeroizing::new(slice_to_array32(ed25519_seed, "ed25519_seed")?);
+    let x_secret = Zeroizing::new(slice_to_array32(
+        local_x25519_secret,
+        "local_x25519_secret",
+    )?);
+    let id_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+
+    MobileTransportSession::start(
+        MobileTransportConfig {
+            relay_base_url: relay_base_url.to_string(),
+            device_id: device_id.to_string(),
+            ed25519_seed: ed_seed,
+            local_x25519_secret: x_secret,
+            identity_pub_ed25519: id_pub,
+            host_id: host_id.to_string(),
+            remote_cert_json: remote_cert_json.to_string(),
+            device_cert_json: device_cert_json.map(ToString::to_string),
+            initial_host_epoch,
+            initial_last_seq,
+            supervisor: SupervisorConfig::default(),
+        },
+        callback,
+    )
 }
 
 fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {

@@ -1,23 +1,17 @@
 import {
   WaylodeCrypto,
   assertNoRawKeyMaterial,
+  type NativeTransportEvent,
+  type NativeTransportState,
+  type NativeTransportSubscription,
 } from "@waylode/crypto";
-import type { OuterFrame, SignedRevocationList } from "../protocol/types";
 import type {
+  ConnectionState,
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
-
-export interface RawCarrierSocketLike {
-  send(data: string): void;
-  close(code?: number, reason?: string): void;
-  onopen: (() => void) | null;
-  onmessage: ((event: { data: string }) => void) | null;
-  onclose: ((event: { code: number; reason?: string }) => void) | null;
-  onerror: ((event: unknown) => void) | null;
-}
 
 export interface PairedRelayHost {
   readonly hostId: string;
@@ -30,11 +24,13 @@ export interface PairedRelayHost {
 export type NoiseRelayCryptoFacade = Pick<
   typeof WaylodeCrypto,
   | "signRelayRequest"
-  | "tunnelInitiatorNew"
-  | "tunnelHandshakeComplete"
-  | "tunnelEncrypt"
-  | "tunnelDecrypt"
-  | "tunnelClose"
+  | "transportOpen"
+  | "transportSendEvent"
+  | "transportNotifyForeground"
+  | "transportNotifyNetworkChanged"
+  | "transportUpdateHostEpoch"
+  | "transportClose"
+  | "addTransportListener"
 >;
 
 export type RelayFetchImpl = (
@@ -47,13 +43,13 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
-  readonly createRawSocket?: (
-    url: string,
-    headers: Record<string, string>,
-  ) => RawCarrierSocketLike;
+  readonly getLastSeq?: () => number;
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
+  readonly heartbeatIntervalMs?: number;
+  readonly readTimeoutMs?: number;
+  readonly handshakeTimeoutMs?: number;
 }
 
 export class RelayHttpError extends Error {
@@ -173,100 +169,81 @@ export function base64ToUtf8(inputB64: string): string {
   throw new Error("Base64 decoder unavailable in current runtime.");
 }
 
-function defaultCreateRawSocket(
-  url: string,
-  headers: Record<string, string>,
-): RawCarrierSocketLike {
-  assertSecureRelayUrl(url);
-  const RnWs = (globalThis as unknown as {
-    WebSocket?: new (
-      u: string,
-      protocols?: string | string[],
-      options?: { headers?: Record<string, string> },
-    ) => RawCarrierSocketLike;
-  }).WebSocket;
-  if (!RnWs) {
-    throw new Error("WebSocket carrier unavailable in current runtime.");
-  }
-  return new RnWs(url, undefined, { headers });
-}
-
-function classifyOutboundFrame(rawJson: string): OuterFrame["class"] {
-  try {
-    const parsed = JSON.parse(rawJson) as { type?: string };
-    if (parsed.type === "approval_decide" || parsed.type === "approval_created") {
-      return "approval";
-    }
-    if (
-      parsed.type === "pty_input" ||
-      parsed.type === "pty_output" ||
-      parsed.type === "pty_resize"
-    ) {
-      return "pty";
-    }
-  } catch {
-    // Fallback to control class
-  }
-  return "control";
-}
-
-function isValidSignedRevocationList(candidate: unknown): candidate is SignedRevocationList {
-  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
-  const obj = candidate as Partial<SignedRevocationList>;
-  return (
-    typeof obj.version === "number" &&
-    typeof obj.issued_at === "number" &&
-    typeof obj.expires_at === "number" &&
-    Array.isArray(obj.revoked_device_ids) &&
-    typeof obj.identity_sig_b64 === "string" &&
-    obj.identity_sig_b64.trim().length > 0
-  );
-}
-
-function assertCryptoFacadeAvailable(crypto: NoiseRelayCryptoFacade): void {
+function assertNativeTransportFacadeAvailable(crypto: NoiseRelayCryptoFacade): void {
   const required: Array<keyof NoiseRelayCryptoFacade> = [
     "signRelayRequest",
-    "tunnelInitiatorNew",
-    "tunnelHandshakeComplete",
-    "tunnelEncrypt",
-    "tunnelDecrypt",
-    "tunnelClose",
+    "transportOpen",
+    "transportSendEvent",
+    "transportNotifyForeground",
+    "transportNotifyNetworkChanged",
+    "transportUpdateHostEpoch",
+    "transportClose",
+    "addTransportListener",
   ];
   for (const fnName of required) {
     if (typeof crypto[fnName] !== "function") {
       throw new Error(
-        `Fail-closed: Native WaylodeCrypto.${fnName} is unavailable. Plaintext fallback is forbidden.`,
+        `Fail-closed: Native WaylodeCrypto.${fnName} is unavailable. Plaintext or JS-socket fallback is forbidden.`,
       );
     }
   }
 }
 
-function normalizeRequestUri(urlOrPath: string): string {
-  const trimmed = urlOrPath.trim();
-  if (trimmed.startsWith("/")) {
-    return trimmed;
+function parseCursorFromRequestUri(
+  urlOrPath: string,
+  fallbackEpoch: number,
+  fallbackSeq: number,
+): { epoch: number; seq: number } {
+  let epoch = fallbackEpoch;
+  let seq = fallbackSeq;
+  try {
+    const queryIdx = urlOrPath.indexOf("?");
+    if (queryIdx >= 0) {
+      const params = new URLSearchParams(urlOrPath.slice(queryIdx + 1));
+      const epRaw = params.get("after_epoch");
+      const seqRaw = params.get("after_seq");
+      if (epRaw !== null) {
+        const parsedEp = Number.parseInt(epRaw, 10);
+        if (Number.isFinite(parsedEp) && parsedEp >= 0) {
+          epoch = parsedEp;
+        }
+      }
+      if (seqRaw !== null) {
+        const parsedSeq = Number.parseInt(seqRaw, 10);
+        if (Number.isFinite(parsedSeq) && parsedSeq >= 0) {
+          seq = parsedSeq;
+        }
+      }
+    }
+  } catch {
+    // Use fallback cursor
   }
-  const parsed = assertSecureRelayUrl(trimmed);
-  return `${parsed.pathname}${parsed.search}`;
+  return { epoch, seq };
+}
+
+function mapNativeState(state: NativeTransportState): ConnectionState {
+  return state;
 }
 
 /**
- * Fail-closed Noise `IK` (`GPTF` v1) + Ed25519 request-signed `ControlPlaneTransport`.
+ * Thin TypeScript adapter over the native Rust UniFFI transport owner
+ * (`waylode-protocol::supervisor::MobileTransportSession`).
  *
- * Security invariants:
- * - Enforces non-loopback `https://` / `wss://` only (`http://` / `ws://` strictly for
- *   `127.0.0.1`, `localhost`, `[::1]`).
- * - Signs every relay HTTP request and WebSocket upgrade with Ed25519 via `WaylodeCrypto.signRelayRequest`.
- * - Completes a 2-step Noise `IK` handshake (`noise_ik_init` -> `noise_ik_resp` ->
- *   `tunnelHandshakeComplete`) bound to `(stream_id = "<host_id>:<host_epoch>", host_epoch)`
- *   and a 1024-bit sliding replay window in Rust `TunnelSession`.
- * - Never sends or accepts unencrypted `ControlPlaneEvent` JSON on the wire.
+ * Native Rust owns:
+ * - Ed25519 request-signed WebSocket carrier & `rustls` (`ring` + OS roots) TLS
+ * - `/v1/identity/revocations` fetch & monotonicity enforcement
+ * - 2-step Noise `IK` handshake with handshake timeout and epoch-change re-handshake
+ * - WebSocket `Ping`/`Pong` heartbeat watchdog and jittered reconnect backoff
+ * - Strict `OuterFrame` encryption/decryption and fail-closed plaintext rejection
+ * - Permanent termination on relay close code `4003`
+ *
+ * TypeScript only subscribes to decrypted events and connection state callbacks,
+ * and forwards OS foreground / network-change lifecycle notifications.
  */
 export function createNoiseRelayTransport(
   options: NoiseRelayTransportOptions,
 ): ControlPlaneTransport {
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
-  const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
@@ -277,7 +254,11 @@ export function createNoiseRelayTransport(
     body?: unknown,
     extraHeaders?: Record<string, string>,
   ): Promise<TResponse> {
-    assertCryptoFacadeAvailable(crypto);
+    if (typeof crypto.signRelayRequest !== "function") {
+      throw new Error(
+        "Fail-closed: Native WaylodeCrypto.signRelayRequest is unavailable.",
+      );
+    }
     const normalizedPath = path.startsWith("/") ? path : `/${path}`;
     const targetUrl = `${httpBase}${normalizedPath}`;
     assertSecureRelayUrl(targetUrl);
@@ -325,23 +306,23 @@ export function createNoiseRelayTransport(
 
   return {
     protocol: "noise_ik_gptf_v1",
+    managesLifecycle: true,
     fetchJson,
 
-    connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
+    connectEncrypted(urlOrUri: string): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
       let messageHandler: ((event: { data: string }) => void) | null = null;
       let closeHandler: ((event: { code: number; reason?: string }) => void) | null = null;
       let errorHandler: ((error: unknown) => void) | null = null;
+      let stateChangeHandler: ((state: ConnectionState) => void) | null = null;
 
-      let rawWs: RawCarrierSocketLike | null = null;
       let closed = false;
-      let tunnelSessionId: string | null = null;
-      let activeStreamId = "";
-      let activeHostId = "";
-      let tunnelReady = false;
-      let flushing = false;
-      let outSeq = 0;
+      let sessionId: string | null = null;
+      let subscription: NativeTransportSubscription | null = null;
       const pendingOutbound: string[] = [];
+      let pendingEpochUpdate: number | null = null;
+      let pendingForeground = false;
+      let pendingNetworkChange = false;
 
       const failClosedClose = (code: number, reason: string, err?: unknown) => {
         if (err !== undefined) {
@@ -349,52 +330,75 @@ export function createNoiseRelayTransport(
         }
         if (closed) return;
         closed = true;
-        const activeTunnel = tunnelSessionId;
-        tunnelSessionId = null;
-        tunnelReady = false;
-        if (activeTunnel) {
-          void crypto.tunnelClose(activeTunnel).catch(() => {});
+        subscription?.remove();
+        subscription = null;
+        const activeId = sessionId;
+        sessionId = null;
+        if (activeId) {
+          void crypto.transportClose(activeId).catch(() => {});
         }
-        rawWs?.close(code, reason);
-        rawWs = null;
         closeHandler?.({ code, reason });
       };
 
-      const flushOutbound = async (): Promise<void> => {
-        if (flushing || !rawWs || closed || !tunnelSessionId || !tunnelReady) return;
-        const pairedHost = options.getPairedHost();
-        if (!pairedHost) {
-          throw new Error("SECURITY VIOLATION: Cannot flush outbound frames without paired host.");
+      const dispatchNativeEvent = (event: NativeTransportEvent) => {
+        if (closed || !sessionId || event.session_id !== sessionId) {
+          return;
         }
-        flushing = true;
-        try {
-          while (pendingOutbound.length > 0 && rawWs && !closed && tunnelSessionId && tunnelReady) {
-            const plaintext = pendingOutbound.shift()!;
-            const ct = await crypto.tunnelEncrypt(tunnelSessionId, utf8ToBase64(plaintext));
-            outSeq += 1;
-            const frame: OuterFrame = {
-              v: 1,
-              frame_id: `${activeStreamId}:${outSeq}`,
-              stream_id: activeStreamId,
-              seq: outSeq,
-              from_device: options.getDeviceId(),
-              to_devices: [pairedHost.hostId],
-              ttl_sec: 120,
-              class: classifyOutboundFrame(plaintext),
-              ciphertext_b64: ct,
-            };
-            rawWs.send(JSON.stringify(frame));
+        switch (event.kind) {
+          case "state": {
+            const mapped = mapNativeState(event.state);
+            stateChangeHandler?.(mapped);
+            if (mapped === "connected") {
+              openHandler?.();
+            }
+            break;
           }
-        } finally {
-          flushing = false;
+          case "message": {
+            messageHandler?.({ data: event.data });
+            break;
+          }
+          case "error": {
+            errorHandler?.(new Error(event.message));
+            break;
+          }
+          case "close": {
+            if (event.code === 4003) {
+              closed = true;
+              subscription?.remove();
+              subscription = null;
+              sessionId = null;
+            }
+            closeHandler?.({ code: event.code, reason: event.reason });
+            break;
+          }
+        }
+      };
+
+      const flushPendingCommands = async (activeId: string): Promise<void> => {
+        if (pendingEpochUpdate !== null) {
+          const ep = pendingEpochUpdate;
+          pendingEpochUpdate = null;
+          await crypto.transportUpdateHostEpoch(activeId, ep);
+        }
+        if (pendingForeground) {
+          pendingForeground = false;
+          await crypto.transportNotifyForeground(activeId);
+        }
+        if (pendingNetworkChange) {
+          pendingNetworkChange = false;
+          await crypto.transportNotifyNetworkChanged(activeId);
+        }
+        while (pendingOutbound.length > 0 && !closed && sessionId === activeId) {
+          const payloadJson = pendingOutbound.shift()!;
+          await crypto.transportSendEvent(activeId, payloadJson);
         }
       };
 
       const start = async () => {
         try {
-          assertCryptoFacadeAvailable(crypto);
+          assertNativeTransportFacadeAvailable(crypto);
         } catch (err) {
-          failClosedClose(1011, "noise_crypto_unavailable", err);
+          failClosedClose(1011, "native_transport_unavailable", err);
           return;
         }
 
@@ -420,210 +424,63 @@ export function createNoiseRelayTransport(
           return;
         }
 
-        let requestUri: string;
-        let fullUrl: string;
         try {
-          requestUri = normalizeRequestUri(urlOrUri);
-          fullUrl = `${wsOrigin}${requestUri}`;
-          assertSecureRelayUrl(fullUrl);
+          assertSecureRelayUrl(wsOrigin);
+          if (!urlOrUri.trim().startsWith("/")) {
+            assertSecureRelayUrl(urlOrUri);
+          }
         } catch (err) {
           failClosedClose(1008, "insecure_relay_url", err);
           return;
         }
 
-        let authHeaders: Record<string, string>;
+        const cursor = parseCursorFromRequestUri(
+          urlOrUri,
+          options.getHostEpoch(),
+          options.getLastSeq?.() ?? 0,
+        );
+
+        let queuedBeforeSessionId: NativeTransportEvent[] = [];
         try {
-          const signed = await crypto.signRelayRequest("GET", requestUri, now(), "");
-          assertNoRawKeyMaterial(signed, "signRelayRequest");
-          authHeaders = { ...(extraHeaders ?? {}), ...signed };
-        } catch (err) {
-          failClosedClose(1008, "relay_auth_sign_failed", err);
-          return;
-        }
-
-        if (closed) return;
-
-        let socket: RawCarrierSocketLike;
-        try {
-          socket = createRawSocket(fullUrl, authHeaders);
-        } catch (err) {
-          failClosedClose(1006, err instanceof Error ? err.message : String(err), err);
-          return;
-        }
-        rawWs = socket;
-
-        socket.onopen = () => {
-          if (closed) return;
-          const activeHost = options.getPairedHost();
-          const setupTunnel = async () => {
-            if (!activeHost?.remoteCertJson) {
-              throw new Error(
-                "Fail-closed: Missing paired host DeviceCertificate v2 during Noise IK setup.",
-              );
+          subscription = crypto.addTransportListener((event) => {
+            if (!sessionId) {
+              queuedBeforeSessionId.push(event);
+              return;
             }
-
-            const revocations = await fetchJson<SignedRevocationList>(
-              "GET",
-              "/v1/identity/revocations",
-            );
-            if (!isValidSignedRevocationList(revocations)) {
-              throw new Error(
-                "Fail-closed: Relay returned invalid or unsigned SignedRevocationList.",
-              );
-            }
-
-            const hostEpoch = options.getHostEpoch();
-            const streamId = `${activeHost.hostId}:${hostEpoch}`;
-            const init = await crypto.tunnelInitiatorNew({
-              remote_cert_json: activeHost.remoteCertJson,
-              revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
-              now_sec: Math.floor(now() / 1000),
-              stream_id: streamId,
-              host_epoch: hostEpoch,
-            });
-            assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
-
-            tunnelSessionId = init.session_id;
-            activeStreamId = streamId;
-            activeHostId = activeHost.hostId;
-            tunnelReady = false;
-
-            const initPayload: Record<string, unknown> = {
-              v: 1,
-              type: "noise_ik_init",
-              stream_id: streamId,
-              from_device: deviceId,
-              to_devices: [activeHost.hostId],
-              handshake_init_b64: init.handshake_init_b64,
-            };
-            if (activeHost.deviceCertJson) {
-              initPayload.certificate_b64 = utf8ToBase64(activeHost.deviceCertJson);
-            }
-            socket.send(JSON.stringify(initPayload));
-          };
-
-          void setupTunnel().catch((err) => {
-            failClosedClose(1011, "noise_ik_handshake_failed", err);
+            dispatchNativeEvent(event);
           });
-        };
+        } catch (err) {
+          failClosedClose(1011, "native_transport_unavailable", err);
+          return;
+        }
 
-        socket.onmessage = (ev) => {
-          if (closed) return;
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(ev.data);
-          } catch {
+        try {
+          const opened = await crypto.transportOpen({
+            relay_base_url: `${wsOrigin}/v1/tunnel/ws`,
+            host_id: pairedHost.hostId,
+            remote_cert_json: pairedHost.remoteCertJson,
+            device_cert_json: pairedHost.deviceCertJson,
+            initial_host_epoch: Math.max(options.getHostEpoch(), cursor.epoch),
+            initial_last_seq: cursor.seq,
+            heartbeat_interval_ms: options.heartbeatIntervalMs,
+            read_timeout_ms: options.readTimeoutMs,
+            handshake_timeout_ms: options.handshakeTimeoutMs,
+          });
+          assertNoRawKeyMaterial(opened, "transportOpen");
+          if (closed) {
+            void crypto.transportClose(opened.session_id).catch(() => {});
             return;
           }
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            return;
+          sessionId = opened.session_id;
+          const buffered = queuedBeforeSessionId;
+          queuedBeforeSessionId = [];
+          for (const ev of buffered) {
+            dispatchNativeEvent(ev);
           }
-          const rec = parsed as Record<string, unknown>;
-
-          if (rec.type === "noise_ik_resp") {
-            const respStreamId = typeof rec.stream_id === "string" ? rec.stream_id : "";
-            const msg2B64 =
-              typeof rec.handshake_resp_b64 === "string"
-                ? rec.handshake_resp_b64
-                : typeof rec.msg2_b64 === "string"
-                  ? rec.msg2_b64
-                  : "";
-            if (
-              !tunnelSessionId ||
-              tunnelReady ||
-              (respStreamId && respStreamId !== activeStreamId) ||
-              !msg2B64
-            ) {
-              failClosedClose(
-                1011,
-                "noise_ik_resp_invalid",
-                new Error("Fail-closed: Invalid or mismatched noise_ik_resp."),
-              );
-              return;
-            }
-            void crypto
-              .tunnelHandshakeComplete(tunnelSessionId, msg2B64)
-              .then(async (res) => {
-                assertNoRawKeyMaterial(res, "tunnelHandshakeComplete");
-                if (closed) return;
-                tunnelReady = true;
-                openHandler?.();
-                await flushOutbound();
-              })
-              .catch((err) => {
-                failClosedClose(1011, "noise_ik_handshake_complete_failed", err);
-              });
-            return;
-          }
-
-          if (rec.v === 1 && typeof rec.ciphertext_b64 === "string") {
-            const frame = parsed as OuterFrame;
-            if (!tunnelSessionId || !tunnelReady) {
-              errorHandler?.(
-                new Error("Fail-closed: Received GPTF OuterFrame before Noise IK completed."),
-              );
-              return;
-            }
-            if (frame.stream_id !== activeStreamId) {
-              errorHandler?.(
-                new Error(
-                  `Fail-closed: OuterFrame stream_id mismatch (expected ${activeStreamId}, got ${String(frame.stream_id)}).`,
-                ),
-              );
-              return;
-            }
-            if (frame.from_device !== activeHostId) {
-              errorHandler?.(
-                new Error(
-                  `Fail-closed: OuterFrame from_device mismatch (expected ${activeHostId}, got ${String(frame.from_device)}).`,
-                ),
-              );
-              return;
-            }
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (!closed) {
-                  messageHandler?.({ data: base64ToUtf8(ptB64) });
-                }
-              })
-              .catch((err) => {
-                errorHandler?.(err);
-              });
-            return;
-          }
-
-          if (rec.type === "cursor_gap") {
-            messageHandler?.({ data: ev.data });
-            return;
-          }
-
-          errorHandler?.(
-            new Error(
-              `Fail-closed: Rejected unencrypted inbound relay message type "${String(rec.type ?? "unknown")}".`,
-            ),
-          );
-        };
-
-        socket.onerror = (err) => {
-          if (!closed) {
-            errorHandler?.(err);
-          }
-        };
-
-        socket.onclose = (ev) => {
-          const activeTunnel = tunnelSessionId;
-          tunnelSessionId = null;
-          tunnelReady = false;
-          if (activeTunnel) {
-            void crypto.tunnelClose(activeTunnel).catch(() => {});
-          }
-          if (!closed) {
-            closed = true;
-            closeHandler?.({ code: ev.code, reason: ev.reason ?? "" });
-          }
-        };
+          await flushPendingCommands(opened.session_id);
+        } catch (err) {
+          failClosedClose(1011, "native_transport_open_failed", err);
+        }
       };
 
       void Promise.resolve().then(() => {
@@ -635,21 +492,51 @@ export function createNoiseRelayTransport(
       return {
         sendEncryptedEvent(payload: Record<string, unknown>) {
           if (closed) return;
-          pendingOutbound.push(JSON.stringify(payload));
-          if (rawWs && tunnelReady && tunnelSessionId) {
-            void flushOutbound().catch((err) => errorHandler?.(err));
+          const json = JSON.stringify(payload);
+          if (sessionId) {
+            void crypto.transportSendEvent(sessionId, json).catch((err) => errorHandler?.(err));
+          } else {
+            pendingOutbound.push(json);
           }
         },
-        close(code?: number, reason?: string) {
-          closed = true;
-          const activeTunnel = tunnelSessionId;
-          tunnelSessionId = null;
-          tunnelReady = false;
-          if (activeTunnel) {
-            void crypto.tunnelClose(activeTunnel).catch(() => {});
+        notifyForeground() {
+          if (closed) return;
+          if (sessionId) {
+            void crypto.transportNotifyForeground(sessionId).catch((err) => errorHandler?.(err));
+          } else {
+            pendingForeground = true;
           }
-          rawWs?.close(code, reason);
-          rawWs = null;
+        },
+        notifyNetworkChanged() {
+          if (closed) return;
+          if (sessionId) {
+            void crypto
+              .transportNotifyNetworkChanged(sessionId)
+              .catch((err) => errorHandler?.(err));
+          } else {
+            pendingNetworkChange = true;
+          }
+        },
+        updateHostEpoch(newEpoch: number) {
+          if (closed) return;
+          if (sessionId) {
+            void crypto
+              .transportUpdateHostEpoch(sessionId, newEpoch)
+              .catch((err) => errorHandler?.(err));
+          } else {
+            pendingEpochUpdate = newEpoch;
+          }
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          subscription?.remove();
+          subscription = null;
+          const activeId = sessionId;
+          sessionId = null;
+          if (activeId) {
+            void crypto.transportClose(activeId).catch(() => {});
+          }
         },
         get onopen() {
           return openHandler;
@@ -674,6 +561,12 @@ export function createNoiseRelayTransport(
         },
         set onerror(handler: ((event: unknown) => void) | null) {
           errorHandler = handler;
+        },
+        get onstatechange() {
+          return stateChangeHandler;
+        },
+        set onstatechange(handler: ((state: ConnectionState) => void) | null) {
+          stateChangeHandler = handler;
         },
       };
     },

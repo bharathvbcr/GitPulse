@@ -31,6 +31,7 @@ object WaylodeRustBridge {
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
+    private val transportHandles = ConcurrentHashMap<String, Long>()
 
     init {
         try {
@@ -112,6 +113,36 @@ object WaylodeRustBridge {
     external fun nativeTunnelFree(handle: Long)
     external fun nativeDeriveEd25519Public(secret: ByteArray): ByteArray
     external fun nativeDeriveX25519Public(secret: ByteArray): ByteArray
+
+    interface NativeTransportCallback {
+        fun onStateChange(state: String)
+        fun onMessage(decryptedJson: String)
+        fun onError(errorMessage: String)
+        fun onClose(code: Int, reason: String)
+    }
+
+    external fun nativeTransportOpen(
+        relayBaseUrl: String,
+        deviceId: String,
+        ed25519Seed: ByteArray,
+        localX25519Secret: ByteArray,
+        identityPubEd25519: ByteArray,
+        hostId: String,
+        remoteCertJson: String,
+        deviceCertJson: String?,
+        initialHostEpoch: Long,
+        initialLastSeq: Long,
+        heartbeatIntervalMs: Long,
+        readTimeoutMs: Long,
+        handshakeTimeoutMs: Long,
+        callback: NativeTransportCallback,
+    ): Long
+
+    external fun nativeTransportSendEvent(handle: Long, payloadJson: String)
+    external fun nativeTransportNotifyForeground(handle: Long)
+    external fun nativeTransportNotifyNetworkChanged(handle: Long)
+    external fun nativeTransportUpdateHostEpoch(handle: Long, newEpoch: Long)
+    external fun nativeTransportClose(handle: Long)
 
     fun openPreviewWithStoredIdentityKey(
         context: Context,
@@ -217,6 +248,114 @@ object WaylodeRustBridge {
         pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
         val handle = tunnelHandles.remove(sessionId) ?: return
         nativeTunnelFree(handle)
+    }
+
+    fun transportOpen(
+        context: Context,
+        relayBaseUrl: String,
+        deviceId: String,
+        hostId: String,
+        remoteCertJson: String,
+        deviceCertJson: String?,
+        initialHostEpoch: Long,
+        initialLastSeq: Long,
+        heartbeatIntervalMs: Long,
+        readTimeoutMs: Long,
+        handshakeTimeoutMs: Long,
+        onEvent: (Map<String, Any>) -> Unit,
+    ): String {
+        val edSecret = unwrapIdentitySecret(context, "ed25519_v1")
+            ?: throw IllegalStateException("Ed25519 identity key not initialized")
+        val xSecret = unwrapIdentitySecret(context, "x25519_v1")
+            ?: run {
+                Arrays.fill(edSecret, 0.toByte())
+                throw IllegalStateException("X25519 identity key not initialized")
+            }
+        val identityPub = unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+            ?: run {
+                Arrays.fill(edSecret, 0.toByte())
+                Arrays.fill(xSecret, 0.toByte())
+                throw IllegalStateException("Pinned account IdentityKey pubkey missing")
+            }
+
+        val sessionId = UUID.randomUUID().toString()
+        val callback = object : NativeTransportCallback {
+            override fun onStateChange(state: String) {
+                onEvent(mapOf("session_id" to sessionId, "kind" to "state", "state" to state))
+            }
+
+            override fun onMessage(decryptedJson: String) {
+                onEvent(mapOf("session_id" to sessionId, "kind" to "message", "data" to decryptedJson))
+            }
+
+            override fun onError(errorMessage: String) {
+                onEvent(mapOf("session_id" to sessionId, "kind" to "error", "message" to errorMessage))
+            }
+
+            override fun onClose(code: Int, reason: String) {
+                onEvent(mapOf("session_id" to sessionId, "kind" to "close", "code" to code, "reason" to reason))
+            }
+        }
+
+        return try {
+            val handle = nativeTransportOpen(
+                relayBaseUrl,
+                deviceId,
+                edSecret,
+                xSecret,
+                identityPub,
+                hostId,
+                remoteCertJson,
+                deviceCertJson,
+                initialHostEpoch,
+                initialLastSeq,
+                heartbeatIntervalMs,
+                readTimeoutMs,
+                handshakeTimeoutMs,
+                callback,
+            )
+            transportHandles[sessionId] = handle
+            sessionId
+        } finally {
+            Arrays.fill(edSecret, 0.toByte())
+            Arrays.fill(xSecret, 0.toByte())
+        }
+    }
+
+    fun transportSendEvent(sessionId: String, payloadJson: String) {
+        val handle = transportHandles[sessionId]
+            ?: throw IllegalStateException("Native transport session not found: $sessionId")
+        nativeTransportSendEvent(handle, payloadJson)
+    }
+
+    fun transportNotifyForeground(sessionId: String) {
+        val handle = transportHandles[sessionId]
+            ?: throw IllegalStateException("Native transport session not found: $sessionId")
+        nativeTransportNotifyForeground(handle)
+    }
+
+    fun transportNotifyNetworkChanged(sessionId: String) {
+        val handle = transportHandles[sessionId]
+            ?: throw IllegalStateException("Native transport session not found: $sessionId")
+        nativeTransportNotifyNetworkChanged(handle)
+    }
+
+    fun transportUpdateHostEpoch(sessionId: String, newEpoch: Long) {
+        val handle = transportHandles[sessionId]
+            ?: throw IllegalStateException("Native transport session not found: $sessionId")
+        nativeTransportUpdateHostEpoch(handle, newEpoch)
+    }
+
+    fun transportClose(sessionId: String) {
+        val handle = transportHandles.remove(sessionId) ?: return
+        nativeTransportClose(handle)
+    }
+
+    fun transportCloseAll() {
+        val keys = transportHandles.keys.toList()
+        for (id in keys) {
+            transportClose(id)
+        }
     }
 
     fun ensureWrappedIdentitySecret(context: Context, keyName: String): ByteArray {

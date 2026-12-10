@@ -29,6 +29,12 @@ public final class WaylodeCryptoModule: Module {
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
 
+        Events("onTransportEvent")
+
+        OnDestroy {
+            WaylodeRustBridge.shared.transportCloseAll()
+        }
+
         AsyncFunction("ensureDeviceKeys") { () throws -> [String: Any] in
             return try self.ensureOrCreateDeviceKeys()
         }
@@ -159,6 +165,74 @@ public final class WaylodeCryptoModule: Module {
 
         AsyncFunction("tunnelClose") { (sessionId: String) in
             WaylodeRustBridge.shared.tunnelClose(sessionId: sessionId)
+        }
+
+        AsyncFunction("transportOpen") { (params: [String: Any]) throws -> [String: String] in
+            guard
+                let relayBaseUrl = params["relay_base_url"] as? String,
+                let hostId = params["host_id"] as? String,
+                let remoteCertJson = params["remote_cert_json"] as? String
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "Malformed transportOpen params",
+                ])
+            }
+            let deviceCertJson = params["device_cert_json"] as? String
+            let initialHostEpoch = UInt64(max(0, (params["initial_host_epoch"] as? Int) ?? 0))
+            let initialLastSeq = UInt64(max(0, (params["initial_last_seq"] as? Int) ?? 0))
+            let heartbeatIntervalMs = (params["heartbeat_interval_ms"] as? Int).map { UInt64(max(1, $0)) }
+            let readTimeoutMs = (params["read_timeout_ms"] as? Int).map { UInt64(max(1, $0)) }
+            let handshakeTimeoutMs = (params["handshake_timeout_ms"] as? Int).map { UInt64(max(1, $0)) }
+
+            let deviceId = try self.ensureDeviceId()
+            var edSecret = try self.loadSharedKeychainSecret(account: Self.ed25519KeyAccount)
+            defer { edSecret.resetBytes(in: 0..<edSecret.count) }
+            var xSecret = try self.loadSharedKeychainSecret(account: Self.x25519KeyAccount)
+            defer { xSecret.resetBytes(in: 0..<xSecret.count) }
+            let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+
+            let sessionId = try WaylodeRustBridge.shared.transportOpen(
+                relayBaseUrl: relayBaseUrl,
+                deviceId: deviceId,
+                ed25519Seed: edSecret,
+                localX25519Secret: xSecret,
+                identityPubEd25519: identityPub,
+                hostId: hostId,
+                remoteCertJson: remoteCertJson,
+                deviceCertJson: deviceCertJson,
+                initialHostEpoch: initialHostEpoch,
+                initialLastSeq: initialLastSeq,
+                heartbeatIntervalMs: heartbeatIntervalMs,
+                readTimeoutMs: readTimeoutMs,
+                handshakeTimeoutMs: handshakeTimeoutMs,
+                onEvent: { [weak self] payload in
+                    self?.sendEvent("onTransportEvent", payload)
+                }
+            )
+            return ["session_id": sessionId]
+        }
+
+        AsyncFunction("transportSendEvent") { (sessionId: String, payloadJson: String) throws in
+            try WaylodeRustBridge.shared.transportSendEvent(sessionId: sessionId, payloadJson: payloadJson)
+        }
+
+        AsyncFunction("transportNotifyForeground") { (sessionId: String) throws in
+            try WaylodeRustBridge.shared.transportNotifyForeground(sessionId: sessionId)
+        }
+
+        AsyncFunction("transportNotifyNetworkChanged") { (sessionId: String) throws in
+            try WaylodeRustBridge.shared.transportNotifyNetworkChanged(sessionId: sessionId)
+        }
+
+        AsyncFunction("transportUpdateHostEpoch") { (sessionId: String, newEpoch: Int) throws in
+            try WaylodeRustBridge.shared.transportUpdateHostEpoch(
+                sessionId: sessionId,
+                newEpoch: UInt64(max(0, newEpoch))
+            )
+        }
+
+        AsyncFunction("transportClose") { (sessionId: String) in
+            WaylodeRustBridge.shared.transportClose(sessionId: sessionId)
         }
 
         AsyncFunction("presentApprovalSheet") { (request: [String: Any], promise: Promise) in

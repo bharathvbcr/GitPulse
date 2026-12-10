@@ -12,8 +12,10 @@ import {
   base64ToUtf8,
   createNoiseRelayTransport,
   utf8ToBase64,
-  type RawCarrierSocketLike,
+  type NoiseRelayCryptoFacade,
 } from "../src/client/noiseRelayTransport";
+import { attachMobileLifecycleListeners } from "../src/state/ControlPlaneContext";
+import type { NativeTransportEvent } from "@waylode/crypto";
 import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
 
 function makeTicket(id: string): ApprovalTicket {
@@ -138,10 +140,11 @@ describe("ControlPlaneClient state machine", () => {
 
     expect(client.getState().resyncing).toBe(true);
     expect(client.getState().hostEpoch).toBe(2);
+    expect(client.getState().lastSeq).toBe(0);
     expect(sent).toContainEqual({
       type: "snapshot_resync_req",
       after_epoch: 2,
-      after_seq: 5,
+      after_seq: 0,
     });
     expect(client.getState().banners[0]?.kind).toBe("cursor_gap");
 
@@ -295,17 +298,132 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+  it("closes prior socket on reconnect and ignores stale socket callbacks (zero duplicate timers)", () => {
+    const sockets: Array<EncryptedTunnelSocket & { closedCount: number }> = [];
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      scheduleTimer: (fn, ms) => {
+        timers.push({ fn, ms });
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          const sock: EncryptedTunnelSocket & { closedCount: number } = {
+            closedCount: 0,
+            sendEncryptedEvent() {},
+            close() {
+              this.closedCount += 1;
+            },
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+          sockets.push(sock);
+          return sock;
+        },
+      },
+    });
+
+    client.connect();
+    expect(sockets).toHaveLength(1);
+    const sock1 = sockets[0]!;
+
+    client.connect();
+    expect(sockets).toHaveLength(2);
+    expect(sock1.closedCount).toBe(1);
+    const sock2 = sockets[1]!;
+
+    // Stale close/message/open from sock1 MUST be ignored and must not spawn reconnect timers.
+    sock1.onclose?.({ code: 1006, reason: "stale_close" });
+    sock1.onmessage?.({
+      data: JSON.stringify({
+        type: "approval_created",
+        host_epoch: 1,
+        seq: 1,
+        ticket: makeTicket("stale-ticket"),
+      }),
+    });
+    expect(timers).toHaveLength(0);
+    expect(client.getState().openTickets).toHaveLength(0);
+
+    // Active sock2 works normally
+    sock2.onopen?.();
+    expect(client.getState().connectionState).toBe("connected");
+  });
+
+  it("wires AppState foreground resume and NetInfo network changes to notifyForeground/notifyNetworkChanged", () => {
+    const callbacks: {
+      appState: ((state: string) => void) | null;
+      netInfo: ((state: { type?: string; isConnected?: boolean; isInternetReachable?: boolean }) => void) | null;
+    } = { appState: null, netInfo: null };
+    let appStateRemoved = false;
+    let netInfoRemoved = false;
+
+    const calls: string[] = [];
+    const cleanup = attachMobileLifecycleListeners(
+      {
+        notifyForeground: () => calls.push("foreground"),
+        notifyNetworkChanged: () => calls.push("network"),
+      },
+      {
+        appState: {
+          currentState: "active",
+          addEventListener(_event, listener) {
+            callbacks.appState = listener;
+            return {
+              remove() {
+                appStateRemoved = true;
+              },
+            };
+          },
+        },
+        netInfo: {
+          addEventListener(listener) {
+            callbacks.netInfo = listener;
+            return () => {
+              netInfoRemoved = true;
+            };
+          },
+        },
+      },
+    );
+
+    // Transition active -> background -> active triggers notifyForeground once
+    callbacks.appState?.("background");
+    expect(calls).toEqual([]);
+    callbacks.appState?.("active");
+    expect(calls).toEqual(["foreground"]);
+
+    // Transition inactive -> active also triggers notifyForeground
+    callbacks.appState?.("inactive");
+    callbacks.appState?.("active");
+    expect(calls).toEqual(["foreground", "foreground"]);
+
+    // Initial NetInfo snapshot does not trigger recycle; switching wifi -> cellular does
+    callbacks.netInfo?.({ type: "wifi", isConnected: true, isInternetReachable: true });
+    expect(calls).toEqual(["foreground", "foreground"]);
+    callbacks.netInfo?.({ type: "cellular", isConnected: true, isInternetReachable: true });
+    expect(calls).toEqual(["foreground", "foreground", "network"]);
+
+    // Offline transition does not trigger recycle; coming back online does
+    callbacks.netInfo?.({ type: "none", isConnected: false, isInternetReachable: false });
+    expect(calls).toEqual(["foreground", "foreground", "network"]);
+    callbacks.netInfo?.({ type: "wifi", isConnected: true, isInternetReachable: true });
+    expect(calls).toEqual(["foreground", "foreground", "network", "network"]);
+
+    cleanup();
+    expect(appStateRemoved).toBe(true);
+    expect(netInfoRemoved).toBe(true);
+  });
 });
 
-describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {
-  const validRevocationsResp = {
-    version: 1,
-    issued_at: 1_700_000_000,
-    expires_at: 1_900_000_000,
-    revoked_device_ids: ["revoked-dev-1"],
-    identity_sig_b64: "ed25519RevocationSig==",
-  };
-
+describe("C1: Native Rust UniFFI transport adapter + Ed25519 signing + HTTPS/WSS enforcement", () => {
   it("enforces non-loopback https:// / wss:// only and allows http:// / ws:// strictly for loopback", () => {
     expect(() => assertSecureRelayUrl("https://relay.gitpulse.dev")).not.toThrow();
     expect(() => assertSecureRelayUrl("wss://relay.gitpulse.dev/v1/tunnel/ws")).not.toThrow();
@@ -329,13 +447,50 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     }
   });
 
-  it("completes 2-step Noise IK bound to <host_id>:<host_epoch>, signs WS/HTTP with Ed25519, encrypts OuterFrames, and rejects plaintext", async () => {
-    const capturedHeaders: Array<Record<string, string>> = [];
-    const capturedUrls: string[] = [];
-    const fetchedHeaders: Array<Record<string, string>> = [];
-    const rawSent: string[] = [];
-    const tunnelCalls: string[] = [];
-    let rawSocket: RawCarrierSocketLike | null = null;
+  it("delegates WebSocket carrier, Noise IK, heartbeats, epoch bump, and lifecycle callbacks to native Rust UniFFI transport", async () => {
+    const calls: string[] = [];
+    const sentToRust: string[] = [];
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    const nativeBus: { emit: ((ev: NativeTransportEvent) => void) | null } = { emit: null };
+
+    const mockNativeCrypto: NoiseRelayCryptoFacade = {
+      async signRelayRequest(method, requestUri) {
+        calls.push(`sign:${method}:${requestUri}`);
+        return {
+          "X-GitPulse-Device": "ios-dev-42",
+          "X-GitPulse-Timestamp": "1700000000000",
+          "X-GitPulse-Signature": "ed25519SigB64==",
+        };
+      },
+      async transportOpen(params) {
+        calls.push(`open:${params.relay_base_url}:${params.host_id}:${params.initial_host_epoch}`);
+        return { session_id: "native-sess-1" };
+      },
+      async transportSendEvent(sessionId, payloadJson) {
+        calls.push(`send:${sessionId}`);
+        sentToRust.push(payloadJson);
+      },
+      async transportNotifyForeground(sessionId) {
+        calls.push(`fg:${sessionId}`);
+      },
+      async transportNotifyNetworkChanged(sessionId) {
+        calls.push(`net:${sessionId}`);
+      },
+      async transportUpdateHostEpoch(sessionId, newEpoch) {
+        calls.push(`epoch:${sessionId}:${newEpoch}`);
+      },
+      async transportClose(sessionId) {
+        calls.push(`close:${sessionId}`);
+      },
+      addTransportListener(listener) {
+        nativeBus.emit = listener;
+        return {
+          remove() {
+            nativeBus.emit = null;
+          },
+        };
+      },
+    };
 
     const transport = createNoiseRelayTransport({
       relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
@@ -348,182 +503,82 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
         deviceCertJson: '{"version":2,"device_id":"ios-dev-42"}',
       }),
-      fetchImpl: async (_url, init) => {
-        fetchedHeaders.push(init.headers);
-        return {
-          ok: true,
-          status: 200,
-          async json() {
-            return validRevocationsResp;
-          },
-        };
-      },
-      createRawSocket: (url, headers) => {
-        capturedUrls.push(url);
-        capturedHeaders.push(headers);
-        const sock: RawCarrierSocketLike = {
-          send(data) {
-            rawSent.push(data);
-          },
-          close() {},
-          onopen: null,
-          onmessage: null,
-          onclose: null,
-          onerror: null,
-        };
-        rawSocket = sock;
-        return sock;
-      },
-      crypto: {
-        async signRelayRequest(method, requestUri) {
-          tunnelCalls.push(`sign:${method}:${requestUri}`);
-          return {
-            "X-GitPulse-Device": "ios-dev-42",
-            "X-GitPulse-Timestamp": "1700000000000",
-            "X-GitPulse-Signature": "ed25519SigB64==",
-          };
-        },
-        async tunnelInitiatorNew(params) {
-          tunnelCalls.push(`init:${params.stream_id}:${params.host_epoch}`);
-          expect(params.stream_id).toBe("mac-studio-1:7");
-          expect(params.host_epoch).toBe(7);
-          return { session_id: "noise-sess-99", handshake_init_b64: "noiseInitPayload==" };
-        },
-        async tunnelHandshakeComplete(sessionId, msg2B64) {
-          tunnelCalls.push(`complete:${sessionId}:${msg2B64}`);
-          return { session_id: sessionId, handshake_hash_b64: "hashB64==" };
-        },
-        async tunnelEncrypt(sessionId, plaintextB64) {
-          tunnelCalls.push(`enc:${sessionId}`);
-          return `enc(${plaintextB64})`;
-        },
-        async tunnelDecrypt(sessionId, ciphertextB64) {
-          tunnelCalls.push(`dec:${sessionId}`);
-          return ciphertextB64.replace(/^enc\(/, "").replace(/\)$/, "");
-        },
-        async tunnelClose(sessionId) {
-          tunnelCalls.push(`close:${sessionId}`);
-        },
-      },
+      crypto: mockNativeCrypto,
     });
+    expect(transport.managesLifecycle).toBe(true);
 
     const client = new ControlPlaneClient({
       relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
       deviceId: "ios-dev-42",
+      scheduleTimer: (fn, ms) => {
+        timers.push({ fn, ms });
+        return timers.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
       transport,
     });
     client.connect();
 
     await new Promise((r) => setTimeout(r, 15));
-    expect(capturedUrls[0]).toBe(
-      "wss://relay.gitpulse.dev/v1/tunnel/ws?role=client&after_epoch=0&after_seq=0",
-    );
-    expect(capturedHeaders[0]).toMatchObject({
-      "X-GitPulse-Device": "ios-dev-42",
-      "X-GitPulse-Signature": "ed25519SigB64==",
-    });
+    expect(calls).toContain("open:wss://relay.gitpulse.dev/v1/tunnel/ws:mac-studio-1:7");
 
-    rawSocket!.onopen?.();
-    await new Promise((r) => setTimeout(r, 15));
-    expect(fetchedHeaders[0]).toMatchObject({
-      "X-GitPulse-Device": "ios-dev-42",
-      "X-GitPulse-Signature": "ed25519SigB64==",
-    });
-    expect(tunnelCalls).toContain("init:mac-studio-1:7:7");
-    expect(client.getState().connectionState).toBe("connecting");
+    // Native Rust advances state: handshaking -> connected
+    nativeBus.emit?.({ session_id: "native-sess-1", kind: "state", state: "handshaking" });
+    expect(client.getState().connectionState).toBe("handshaking");
 
-    const initFrame = JSON.parse(rawSent[0]!) as Record<string, unknown>;
-    expect(initFrame.type).toBe("noise_ik_init");
-    expect(initFrame.stream_id).toBe("mac-studio-1:7");
-    expect(initFrame.handshake_init_b64).toBe("noiseInitPayload==");
-
-    // Queued send before handshake completion must NOT emit plaintext JSON
-    client.requestInboxSnapshot();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(rawSent).toHaveLength(1);
-
-    // Complete Noise IK handshake
-    rawSocket!.onmessage?.({
-      data: JSON.stringify({
-        type: "noise_ik_resp",
-        stream_id: "mac-studio-1:7",
-        handshake_resp_b64: "noiseRespMsg2==",
-      }),
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(tunnelCalls).toContain("complete:noise-sess-99:noiseRespMsg2==");
+    nativeBus.emit?.({ session_id: "native-sess-1", kind: "state", state: "connected" });
     expect(client.getState().connectionState).toBe("connected");
-    // Outbound frames are strictly encrypted GPTF v1 OuterFrames (never raw JSON)
-    expect(rawSent.length).toBeGreaterThanOrEqual(2);
-    for (const wireFrameRaw of rawSent.slice(1)) {
-      expect(wireFrameRaw).not.toContain("snapshot_resync_req");
-      const outer = JSON.parse(wireFrameRaw) as Record<string, unknown>;
-      expect(outer.v).toBe(1);
-      expect(outer.stream_id).toBe("mac-studio-1:7");
-      expect(String(outer.ciphertext_b64)).toMatch(/^enc\(/);
-    }
+    expect(sentToRust.some((s) => s.includes("snapshot_resync_req"))).toBe(true);
 
-    // Plaintext inbound control event must be rejected (never applied to state)
-    rawSocket!.onmessage?.({
+    // Native Rust delivers decrypted approval_created event
+    nativeBus.emit?.({
+      session_id: "native-sess-1",
+      kind: "message",
       data: JSON.stringify({
         type: "approval_created",
         host_epoch: 7,
-        seq: 1,
-        ticket: makeTicket("forged-plaintext"),
-      }),
-    });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(client.getState().openTickets).toHaveLength(0);
-
-    // Encrypted OuterFrame with mismatched stream_id must also be rejected
-    const badStreamPlain = JSON.stringify({
-      type: "approval_created",
-      host_epoch: 7,
-      seq: 1,
-      ticket: makeTicket("wrong-stream"),
-    });
-    rawSocket!.onmessage?.({
-      data: JSON.stringify({
-        v: 1,
-        frame_id: "other:1",
-        stream_id: "mac-studio-1:99",
-        seq: 1,
-        from_device: "mac-studio-1",
-        to_devices: ["ios-dev-42"],
-        ttl_sec: 60,
-        class: "approval",
-        ciphertext_b64: `enc(${utf8ToBase64(badStreamPlain)})`,
-      }),
-    });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(client.getState().openTickets).toHaveLength(0);
-
-    // Valid encrypted OuterFrame decrypts & updates state
-    const validPlain = JSON.stringify({
-      type: "approval_created",
-      host_epoch: 7,
-      seq: 2,
-      ticket: makeTicket("tkt-e2ee-ok"),
-    });
-    rawSocket!.onmessage?.({
-      data: JSON.stringify({
-        v: 1,
-        frame_id: "mac-studio-1:7:2",
-        stream_id: "mac-studio-1:7",
         seq: 2,
-        from_device: "mac-studio-1",
-        to_devices: ["ios-dev-42"],
-        ttl_sec: 60,
-        class: "approval",
-        ciphertext_b64: `enc(${utf8ToBase64(validPlain)})`,
+        ticket: makeTicket("tkt-e2ee-ok"),
       }),
     });
-    await new Promise((r) => setTimeout(r, 15));
     expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-e2ee-ok"]);
-    expect(base64ToUtf8("dGVzdA==")).toBe("test");
+    expect(client.getState().hostEpoch).toBe(7);
+    expect(client.getState().lastSeq).toBe(2);
+
+    // Epoch bump via cursor_gap resets lastSeq to 0 and notifies native Rust
+    nativeBus.emit?.({
+      session_id: "native-sess-1",
+      kind: "message",
+      data: JSON.stringify({
+        type: "cursor_gap",
+        current_epoch: 8,
+        oldest_available_seq: 1,
+        latest_seq: 3,
+      }),
+    });
+    expect(client.getState().hostEpoch).toBe(8);
+    expect(client.getState().lastSeq).toBe(0);
+    expect(calls).toContain("epoch:native-sess-1:8");
+
+    // Lifecycle hooks forward directly to native Rust transport
+    client.notifyForeground();
+    client.notifyNetworkChanged();
+    expect(calls).toContain("fg:native-sess-1");
+    expect(calls).toContain("net:native-sess-1");
+
+    // Transient native close does NOT spawn JS reconnect timers (native Rust owns backoff)
+    nativeBus.emit?.({ session_id: "native-sess-1", kind: "close", code: 1006, reason: "heartbeat_timeout" });
+    expect(client.getState().connectionState).toBe("disconnected");
+    expect(timers).toHaveLength(0);
+
+    // Close 4003 permanently revokes
+    nativeBus.emit?.({ session_id: "native-sess-1", kind: "close", code: 4003, reason: "device_revoked" });
+    expect(client.getState().connectionState).toBe("revoked");
+    expect(client.getState().openTickets).toHaveLength(0);
+    expect(base64ToUtf8(utf8ToBase64("test"))).toBe("test");
   });
 
-  it("fails closed when transport is plaintext, native crypto is unavailable, or signing fails", async () => {
+  it("fails closed when transport is plaintext or native transport is unavailable", async () => {
     expect(
       () =>
         new ControlPlaneClient({
@@ -551,7 +606,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         }),
     ).toThrow(/SECURITY VIOLATION/i);
 
-    let rawSocketOpened = false;
     const brokenCryptoTransport = createNoiseRelayTransport({
       relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
       getDeviceId: () => "ios-dev-1",
@@ -560,10 +614,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
         hostId: "mac-1",
         remoteCertJson: '{"version":2}',
       }),
-      createRawSocket: () => {
-        rawSocketOpened = true;
-        throw new Error("must not open raw socket when native crypto fails");
-      },
       // No mock crypto injected -> WaylodeCrypto native module is unavailable in Node/Vitest -> fails closed!
     });
 
@@ -572,7 +622,6 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     sock.onclose = (ev) => closeReasons.push(ev.reason ?? "");
     sock.sendEncryptedEvent({ type: "ping", ts_ms: 1 });
     await new Promise((r) => setTimeout(r, 20));
-    expect(rawSocketOpened).toBe(false);
-    expect(closeReasons[0]).toBe("relay_auth_sign_failed");
+    expect(closeReasons[0]).toBe("native_transport_unavailable");
   });
 });

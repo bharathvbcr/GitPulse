@@ -42,6 +42,12 @@ class WaylodeCryptoModule : Module() {
     override fun definition() = ModuleDefinition {
         Name("WaylodeCrypto")
 
+        Events("onTransportEvent")
+
+        OnDestroy {
+            WaylodeRustBridge.transportCloseAll()
+        }
+
         AsyncFunction("ensureDeviceKeys") {
             ensureOrCreateDeviceKeys()
         }
@@ -131,6 +137,55 @@ class WaylodeCryptoModule : Module() {
 
         AsyncFunction("tunnelClose") { sessionId: String ->
             WaylodeRustBridge.tunnelClose(sessionId)
+        }
+
+        AsyncFunction("transportOpen") { params: Map<String, Any?> ->
+            val relayBaseUrl = params["relay_base_url"] as? String ?: ""
+            val hostId = params["host_id"] as? String ?: ""
+            val remoteCertJson = params["remote_cert_json"] as? String ?: ""
+            val deviceCertJson = params["device_cert_json"] as? String
+            val initialHostEpoch = (params["initial_host_epoch"] as? Number)?.toLong() ?: 0L
+            val initialLastSeq = (params["initial_last_seq"] as? Number)?.toLong() ?: 0L
+            val heartbeatIntervalMs = (params["heartbeat_interval_ms"] as? Number)?.toLong() ?: 0L
+            val readTimeoutMs = (params["read_timeout_ms"] as? Number)?.toLong() ?: 0L
+            val handshakeTimeoutMs = (params["handshake_timeout_ms"] as? Number)?.toLong() ?: 0L
+            val deviceId = ensureDeviceId()
+
+            val sessionId = WaylodeRustBridge.transportOpen(
+                context = reactContext,
+                relayBaseUrl = relayBaseUrl,
+                deviceId = deviceId,
+                hostId = hostId,
+                remoteCertJson = remoteCertJson,
+                deviceCertJson = deviceCertJson,
+                initialHostEpoch = initialHostEpoch,
+                initialLastSeq = initialLastSeq,
+                heartbeatIntervalMs = heartbeatIntervalMs,
+                readTimeoutMs = readTimeoutMs,
+                handshakeTimeoutMs = handshakeTimeoutMs,
+                onEvent = { payload -> sendEvent("onTransportEvent", payload) },
+            )
+            mapOf("session_id" to sessionId)
+        }
+
+        AsyncFunction("transportSendEvent") { sessionId: String, payloadJson: String ->
+            WaylodeRustBridge.transportSendEvent(sessionId, payloadJson)
+        }
+
+        AsyncFunction("transportNotifyForeground") { sessionId: String ->
+            WaylodeRustBridge.transportNotifyForeground(sessionId)
+        }
+
+        AsyncFunction("transportNotifyNetworkChanged") { sessionId: String ->
+            WaylodeRustBridge.transportNotifyNetworkChanged(sessionId)
+        }
+
+        AsyncFunction("transportUpdateHostEpoch") { sessionId: String, newEpoch: Long ->
+            WaylodeRustBridge.transportUpdateHostEpoch(sessionId, newEpoch)
+        }
+
+        AsyncFunction("transportClose") { sessionId: String ->
+            WaylodeRustBridge.transportClose(sessionId)
         }
 
         AsyncFunction("presentApprovalSheet") { request: Map<String, Any?>, promise: Promise ->

@@ -26,6 +26,7 @@ final class WaylodeRustBridge {
     private let lock = NSLock()
     private var pendingHandshakes: [String: AnyObject] = [:]
     private var tunnelHandles: [String: AnyObject] = [:]
+    private var transportSessions: [String: AnyObject] = [:]
 
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
@@ -269,4 +270,178 @@ final class WaylodeRustBridge {
         tunnelHandles.removeValue(forKey: sessionId)
         lock.unlock()
     }
+
+    func transportOpen(
+        relayBaseUrl: String,
+        deviceId: String,
+        ed25519Seed: Data,
+        localX25519Secret: Data,
+        identityPubEd25519: Data,
+        hostId: String,
+        remoteCertJson: String,
+        deviceCertJson: String?,
+        initialHostEpoch: UInt64,
+        initialLastSeq: UInt64,
+        heartbeatIntervalMs: UInt64?,
+        readTimeoutMs: UInt64?,
+        handshakeTimeoutMs: UInt64?,
+        onEvent: @escaping ([String: Any]) -> Void
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        let sessionId = UUID().uuidString.lowercased()
+        let callback = SwiftTransportCallback(sessionId: sessionId, onEvent: onEvent)
+        let session = try WaylodeProtocol.mobileTransportOpen(
+            relayBaseUrl: relayBaseUrl,
+            deviceId: deviceId,
+            ed25519Seed: ed25519Seed,
+            localX25519Secret: localX25519Secret,
+            identityPubEd25519: identityPubEd25519,
+            hostId: hostId,
+            remoteCertJson: remoteCertJson,
+            deviceCertJson: deviceCertJson,
+            initialHostEpoch: initialHostEpoch,
+            initialLastSeq: initialLastSeq,
+            heartbeatIntervalMs: heartbeatIntervalMs,
+            readTimeoutMs: readTimeoutMs,
+            handshakeTimeoutMs: handshakeTimeoutMs,
+            callback: callback
+        )
+        lock.lock()
+        transportSessions[sessionId] = session as AnyObject
+        lock.unlock()
+        return sessionId
+        #else
+        throw BridgeError.frameworkUnavailable("mobile_transport_open")
+        #endif
+    }
+
+    func transportSendEvent(sessionId: String, payloadJson: String) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = transportSessions[sessionId]
+        lock.unlock()
+        guard let session = handle as? MobileTransportSession else {
+            throw BridgeError.tunnelSessionNotFound(sessionId)
+        }
+        try session.sendEncryptedEvent(payloadJson: payloadJson)
+        #else
+        throw BridgeError.frameworkUnavailable("mobile_transport_send_event")
+        #endif
+    }
+
+    func transportNotifyForeground(sessionId: String) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = transportSessions[sessionId]
+        lock.unlock()
+        guard let session = handle as? MobileTransportSession else {
+            throw BridgeError.tunnelSessionNotFound(sessionId)
+        }
+        try session.notifyForeground()
+        #else
+        throw BridgeError.frameworkUnavailable("mobile_transport_notify_foreground")
+        #endif
+    }
+
+    func transportNotifyNetworkChanged(sessionId: String) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = transportSessions[sessionId]
+        lock.unlock()
+        guard let session = handle as? MobileTransportSession else {
+            throw BridgeError.tunnelSessionNotFound(sessionId)
+        }
+        try session.notifyNetworkChanged()
+        #else
+        throw BridgeError.frameworkUnavailable("mobile_transport_notify_network_changed")
+        #endif
+    }
+
+    func transportUpdateHostEpoch(sessionId: String, newEpoch: UInt64) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = transportSessions[sessionId]
+        lock.unlock()
+        guard let session = handle as? MobileTransportSession else {
+            throw BridgeError.tunnelSessionNotFound(sessionId)
+        }
+        try session.updateHostEpoch(newEpoch: newEpoch)
+        #else
+        throw BridgeError.frameworkUnavailable("mobile_transport_update_host_epoch")
+        #endif
+    }
+
+    func transportClose(sessionId: String) {
+        lock.lock()
+        let handle = transportSessions.removeValue(forKey: sessionId)
+        lock.unlock()
+        #if canImport(WaylodeProtocol)
+        if let session = handle as? MobileTransportSession {
+            session.close()
+        }
+        #else
+        _ = handle
+        #endif
+    }
+
+    func transportCloseAll() {
+        lock.lock()
+        let sessions = transportSessions.values
+        transportSessions.removeAll()
+        lock.unlock()
+        #if canImport(WaylodeProtocol)
+        for handle in sessions {
+            if let session = handle as? MobileTransportSession {
+                session.close()
+            }
+        }
+        #else
+        _ = sessions
+        #endif
+    }
 }
+
+#if canImport(WaylodeProtocol)
+private final class SwiftTransportCallback: MobileTransportCallback {
+    private let sessionId: String
+    private let onEvent: ([String: Any]) -> Void
+
+    init(sessionId: String, onEvent: @escaping ([String: Any]) -> Void) {
+        self.sessionId = sessionId
+        self.onEvent = onEvent
+    }
+
+    func onStateChange(state: TransportConnectionState) {
+        onEvent([
+            "session_id": sessionId,
+            "kind": "state",
+            "state": state.asStr(),
+        ])
+    }
+
+    func onMessage(decryptedJson: String) {
+        onEvent([
+            "session_id": sessionId,
+            "kind": "message",
+            "data": decryptedJson,
+        ])
+    }
+
+    func onError(errorMessage: String) {
+        onEvent([
+            "session_id": sessionId,
+            "kind": "error",
+            "message": errorMessage,
+        ])
+    }
+
+    func onClose(code: UInt16, reason: String) {
+        onEvent([
+            "session_id": sessionId,
+            "kind": "close",
+            "code": Int(code),
+            "reason": reason,
+        ])
+    }
+}
+#endif

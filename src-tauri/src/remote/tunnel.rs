@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -24,6 +24,11 @@ pub use waylode_protocol::crypto::{
     sign_relay_request, verify_approval_decision, verify_steering_confirm,
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
     DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+};
+pub use waylode_protocol::supervisor::{
+    HeartbeatWatchdog, ReconnectBackoff, SupervisorConfig, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_READ_TIMEOUT, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN,
+    WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
@@ -54,34 +59,8 @@ pub(super) fn relay_tls_config_from_roots(
     certs: Vec<rustls::pki_types::CertificateDer<'static>>,
     load_errors: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(format!(
-            "no usable root certificates in the OS trust store (errors: {load_errors})"
-        ));
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("protocol versions: {e}"))?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    Ok(Arc::new(config))
+    waylode_protocol::supervisor::relay_tls_config_from_roots(certs, load_errors)
 }
-
-/// WS close code sent by `gitpulse-relay` on device revocation or tier downgrade.
-pub const WS_CLOSE_REVOKED_OR_DOWNGRADED: u16 = 4003;
-
-/// WS close code sent by `gitpulse-relay` on graceful server drain/restart.
-pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
-
-/// Minimum reconnect backoff delay (`250ms`).
-pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
-
-/// Maximum reconnect backoff delay (`15s`).
-pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
@@ -521,65 +500,6 @@ impl HostNoiseManager {
     }
 }
 
-/// Mandatory jittered exponential reconnect backoff (`250ms..15s`).
-#[derive(Debug, Clone)]
-pub struct ReconnectBackoff {
-    attempt: u32,
-    min: Duration,
-    max: Duration,
-}
-
-impl Default for ReconnectBackoff {
-    fn default() -> Self {
-        Self {
-            attempt: 0,
-            min: RECONNECT_BACKOFF_MIN,
-            max: RECONNECT_BACKOFF_MAX,
-        }
-    }
-}
-
-impl ReconnectBackoff {
-    pub fn reset(&mut self) {
-        self.attempt = 0;
-    }
-
-    /// Returns the next jittered delay strictly within `[250ms, 15s]`.
-    pub fn next_delay(&mut self) -> Duration {
-        let mut entropy = [0u8; 8];
-        let rand_u64 = match getrandom::fill(&mut entropy) {
-            Ok(()) => u64::from_le_bytes(entropy),
-            Err(err) => {
-                eprintln!(
-                    "waylode-remote: reconnect backoff entropy fallback after getrandom failure: {err}"
-                );
-                let nanos = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
-                nanos ^ u64::from(self.attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            }
-        };
-        self.next_delay_with_entropy(rand_u64)
-    }
-
-    /// Deterministic variant for unit testing jitter bounds.
-    pub fn next_delay_with_entropy(&mut self, entropy: u64) -> Duration {
-        let min_ms = self.min.as_millis() as u64;
-        let max_ms = self.max.as_millis() as u64;
-        let shift = self.attempt.min(16);
-        let exp_ceiling = min_ms.saturating_mul(1u64 << shift).min(max_ms);
-        self.attempt = self.attempt.saturating_add(1);
-        let span = exp_ceiling.saturating_sub(min_ms);
-        let jittered = if span == 0 {
-            min_ms
-        } else {
-            min_ms + (entropy % (span + 1))
-        };
-        Duration::from_millis(jittered.clamp(min_ms, max_ms))
-    }
-}
-
 /// Supplies current open approval tickets so the host can re-announce them on
 /// every connect/reconnect (`inbox_snapshot`, Opus R6).
 pub trait InboxSnapshotProvider: Send + Sync {
@@ -659,8 +579,36 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_config(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+        &SupervisorConfig::default(),
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection to `gitpulse-relay` using an explicit
+/// [`SupervisorConfig`] (heartbeat interval, read timeout, handshake timeout).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_config(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
+    supervisor_config: &SupervisorConfig,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
@@ -757,13 +705,16 @@ pub async fn run_host_tunnel_once(
         Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
         Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
     };
-    let (ws_stream, _resp) =
-        match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
-            .await
-        {
-            Ok(pair) => pair,
-            Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
-        };
+    let (ws_stream, _resp) = match tokio::time::timeout(
+        supervisor_config.handshake_timeout,
+        tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector)),
+    )
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+        Err(_) => return TunnelSessionEnd::TransportError("ws connect handshake_timeout".into()),
+    };
 
     let host_epoch = noise_mgr
         .lock()
@@ -780,8 +731,19 @@ pub async fn run_host_tunnel_once(
         },
     );
 
+    let release_to_native = |reason: String| {
+        let _ = write_remote_approval_state(
+            &params.state_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason,
+                updated_at_ms: now_unix_ms(),
+            },
+        );
+    };
+
     let (mut ws_sink, mut ws_source) = ws_stream.split();
     let mut snapshot_seq: u64 = 0;
+    let mut watchdog = HeartbeatWatchdog::from_config(supervisor_config);
 
     // Opus R6: Host is source of truth — emit full `inbox_snapshot` on every
     // connect/reconnect re-announcing all open approval tickets.
@@ -795,22 +757,38 @@ pub async fn run_host_tunnel_once(
     )
     .await
     {
+        release_to_native(format!("inbox_snapshot_send_failed: {err}"));
         return TunnelSessionEnd::TransportError(err);
     }
 
     loop {
+        let ping_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(
+            watchdog.next_ping_deadline(),
+        ));
+        let read_timeout_sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(
+            watchdog.next_timeout_deadline(),
+        ));
+
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
-                    let _ = write_remote_approval_state(
-                        &params.state_dir,
-                        &RemoteApprovalState::ReleasedToNative {
-                            reason: "daemon_shutdown".into(),
-                            updated_at_ms: now_unix_ms(),
-                        },
-                    );
+                    release_to_native("daemon_shutdown".into());
                     return TunnelSessionEnd::Shutdown;
+                }
+            }
+            _ = ping_sleep => {
+                watchdog.record_ping_sent(Instant::now());
+                if let Err(e) = ws_sink.send(Message::Ping(Vec::new().into())).await {
+                    release_to_native(format!("ws_ping_error: {e}"));
+                    return TunnelSessionEnd::TransportError(format!("ws ping: {e}"));
+                }
+            }
+            _ = read_timeout_sleep => {
+                if watchdog.is_timed_out(Instant::now()) {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    release_to_native("heartbeat_timeout".into());
+                    return TunnelSessionEnd::TransportError("heartbeat_timeout".into());
                 }
             }
             maybe_out = async {
@@ -822,6 +800,7 @@ pub async fn run_host_tunnel_once(
                 if let Some(msg) = maybe_out {
                     if let Ok(json) = serde_json::to_string(&msg) {
                         if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                            release_to_native(format!("ws_send_error: {e}"));
                             return TunnelSessionEnd::TransportError(format!("ws send: {e}"));
                         }
                     }
@@ -830,42 +809,50 @@ pub async fn run_host_tunnel_once(
             maybe_in = ws_source.next() => {
                 match maybe_in {
                     None => {
+                        release_to_native("ws_stream_closed".into());
                         return TunnelSessionEnd::TransportError("ws stream closed".into());
                     }
                     Some(Err(e)) => {
+                        release_to_native(format!("ws_read_error: {e}"));
                         return TunnelSessionEnd::TransportError(format!("ws read: {e}"));
                     }
                     Some(Ok(Message::Ping(payload))) => {
+                        watchdog.record_activity(Instant::now());
                         if let Err(e) = ws_sink.send(Message::Pong(payload)).await {
+                            release_to_native(format!("ws_pong_error: {e}"));
                             return TunnelSessionEnd::TransportError(format!("ws pong: {e}"));
                         }
+                    }
+                    Some(Ok(Message::Pong(_))) => {
+                        watchdog.record_activity(Instant::now());
                     }
                     Some(Ok(Message::Close(frame))) => {
                         let (code, reason) = frame
                             .map(|f| (u16::from(f.code), f.reason.to_string()))
                             .unwrap_or((u16::from(CloseCode::Normal), String::new()));
                         if code == WS_CLOSE_REVOKED_OR_DOWNGRADED {
-                            let _ = write_remote_approval_state(
-                                &params.state_dir,
-                                &RemoteApprovalState::ReleasedToNative {
-                                    reason: if reason.is_empty() {
-                                        "relay_close_4003".into()
-                                    } else {
-                                        format!("relay_close_4003: {reason}")
-                                    },
-                                    updated_at_ms: now_unix_ms(),
-                                },
-                            );
+                            release_to_native(if reason.is_empty() {
+                                "relay_close_4003".into()
+                            } else {
+                                format!("relay_close_4003: {reason}")
+                            });
                             return TunnelSessionEnd::RevokedOrDowngraded(reason);
                         }
                         if code == WS_CLOSE_GOING_AWAY {
+                            release_to_native(if reason.is_empty() {
+                                "relay_close_1001".into()
+                            } else {
+                                format!("relay_close_1001: {reason}")
+                            });
                             return TunnelSessionEnd::GoingAway(reason);
                         }
+                        release_to_native(format!("ws_closed_{code}: {reason}"));
                         return TunnelSessionEnd::TransportError(format!(
                             "ws closed ({code}): {reason}"
                         ));
                     }
                     Some(Ok(Message::Text(text))) => {
+                        watchdog.record_activity(Instant::now());
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
                                 RelayWireMessage::CursorGap(event)
@@ -881,6 +868,7 @@ pub async fn run_host_tunnel_once(
                                     )
                                     .await
                                     {
+                                        release_to_native(format!("inbox_snapshot_send_failed: {err}"));
                                         return TunnelSessionEnd::TransportError(err);
                                     }
                                 }
@@ -915,7 +903,9 @@ pub async fn run_host_tunnel_once(
                             }
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        watchdog.record_activity(Instant::now());
+                    }
                 }
             }
         }
@@ -978,6 +968,7 @@ pub(crate) fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use waylode_protocol::crypto::{
         ed25519_public_from_secret, issue_device_certificate, issue_revocation_list,
         x25519_public_from_secret,
