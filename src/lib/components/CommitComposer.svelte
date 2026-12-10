@@ -84,15 +84,20 @@
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
+  let amendKeepMessage = $derived(isAmending && !commitMessage.trim());
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
-      : quickCommit
-        ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+      : amendKeepMessage
+        ? `Amend HEAD keeping its commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+        : isAmending
+          ? `Amend HEAD with this commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : quickCommit
+            ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+            : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -237,7 +242,7 @@
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
-    if (!message) return;
+    if (!message && !isAmending) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
@@ -580,7 +585,7 @@
         data-variant="primary"
       >
         <Send size={12} />
-        <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        <span>{amendKeepMessage ? "Amend (keep message)" : isAmending ? `Amend (${commitCount})` : `${quickCommit ? "Commit all" : "Commit"} (${commitCount})`}</span>
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->

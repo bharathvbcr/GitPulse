@@ -10,15 +10,9 @@ pub async fn cmd_rebase_interactive(
     steps: Vec<RebaseStep>,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
-        // The gate must judge the commands that actually run, and
-        // execute_rebase_sequence never runs `git rebase`: it replays the
-        // steps with checkout --detach / cherry-pick / commit --amend /
-        // branch -f (see GitWriter::execute_rebase_sequence). A rendered
-        // `git rebase …` line is a command that does not exist; worse, `-i`
-        // names an interactive session this client never opens. Derive the
-        // exact planned sequence here and put every line through the gate;
-        // a refusal on ANY of them refuses the whole rebase before the
-        // first mutation.
+        // Gate the native `git rebase -i --onto <onto> <onto>` command that
+        // `GitWriter::execute_rebase_sequence` runs, after mirroring its input
+        // validations so invalid plans are refused before reaching the gate.
         let planned = rebase_planned_commands(&repo_path, &onto_commit, &steps)?;
         let fold = VerdictFold::default();
         for argv in &planned {
@@ -27,11 +21,6 @@ pub async fn cmd_rebase_interactive(
         }
         GitWriter::execute_rebase_sequence(&repo_path, &onto_commit, &steps)?;
         Ok(Guarded {
-            // Representative-verdict policy for multi-command actions: the
-            // strictest pass travels with the result (Blocked can never be
-            // attached — it errors out above). A single "last" verdict would
-            // surface the trailing `git checkout`, hiding an earlier warning
-            // or demotion on the mutating cherry-picks.
             policy: fold
                 .finish()
                 .expect("at least one planned command is always gated"),
@@ -236,26 +225,11 @@ pub async fn cmd_reset(
     .await
 }
 
-/// The exact mutating commands [`GitWriter::execute_rebase_sequence`] will run
-/// for this rebase, in execution order — derived here because engine/ cannot
-/// own a shared argv builder without this file growing a second gate seam.
+/// The exact mutating command [`GitWriter::execute_rebase_sequence`] will run
+/// for this rebase: native `git rebase -i --onto <onto_oid> <onto_oid>`.
 ///
-/// Mirrored decision points (keep in lockstep with the writer):
-/// - validations first (onto, steps non-empty, every step oid);
-/// - `checkout --detach <onto>`;
-/// - per step: `cherry-pick [cid|-n cid]`, plus the amend each action makes
-///   (Squash amends preserving the message via `--amend --no-edit`, Fixup the
-///   same, Reword amends `-m <composed> --amend`);
-/// - rollback pair that runs whenever a step fails: `cherry-pick --abort`,
-///   then `checkout -f <branch|head>` — gated proactively because they are
-///   part of what this invocation may execute;
-/// - on a branch, the success tail: `branch -f <branch> HEAD`, then
-///   `checkout <branch>` (the retry reruns the same argv).
-///
-/// Read-only probes (status, merge-base ancestry, symbolic-ref, log) are not
-/// gated, matching the existing fetch/status precedent. A failing reword
-/// composition refuses up front — strictly safer than the writer's
-/// mid-sequence failure.
+/// Mirrors the writer's input validations so an invalid plan never reaches the
+/// gate or the subprocess layer.
 pub(super) fn rebase_planned_commands(
     repo_path: &str,
     onto_commit: &str,
@@ -266,104 +240,51 @@ pub(super) fn rebase_planned_commands(
     if steps.is_empty() {
         return Err("Rebase sequence is empty".into());
     }
-    // Mirror of the writer's own input validations, so a sequence it would
-    // refuse never reaches the gate or the subprocess layer.
-    if let Some(first) = steps.first() {
-        if matches!(
-            first.action,
-            crate::engine::git_writer::RebaseActionKind::Squash
-                | crate::engine::git_writer::RebaseActionKind::Fixup
-        ) {
-            return Err(format!(
-                "Cannot '{}' commit {} without a previous commit to combine into",
-                match first.action {
-                    crate::engine::git_writer::RebaseActionKind::Squash => "squash",
-                    _ => "fixup",
-                },
-                first.commit_id
-            )
-            .into());
-        }
-    }
+    let mut has_kept_commit = false;
     for step in steps {
         validate_oid_or_revision(&step.commit_id)?;
-    }
-
-    let original_head = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-    // Must agree with the writer this previews: a refused read is an error,
-    // never "detached".
-    let original_branch = crate::engine::git_reader::head_branch(&repo)?;
-
-    let mut planned: Vec<Vec<String>> = vec![vec![
-        "git".into(),
-        "checkout".into(),
-        "--detach".into(),
-        onto_commit.into(),
-    ]];
-
-    for step in steps {
-        match &step.action {
+        match step.action {
+            crate::engine::git_writer::RebaseActionKind::Squash if !has_kept_commit => {
+                return Err(format!(
+                    "Cannot 'squash' commit {} without a previous commit to combine into",
+                    step.commit_id
+                )
+                .into());
+            }
+            crate::engine::git_writer::RebaseActionKind::Fixup if !has_kept_commit => {
+                return Err(format!(
+                    "Cannot 'fixup' commit {} without a previous commit to combine into",
+                    step.commit_id
+                )
+                .into());
+            }
             crate::engine::git_writer::RebaseActionKind::Pick
             | crate::engine::git_writer::RebaseActionKind::Reword(_) => {
-                planned.push(vec![
-                    "git".into(),
-                    "cherry-pick".into(),
-                    step.commit_id.clone(),
-                ]);
-            }
-            crate::engine::git_writer::RebaseActionKind::Squash
-            | crate::engine::git_writer::RebaseActionKind::Fixup => {
-                planned.push(vec![
-                    "git".into(),
-                    "cherry-pick".into(),
-                    "-n".into(),
-                    step.commit_id.clone(),
-                ]);
-            }
-            crate::engine::git_writer::RebaseActionKind::Drop => {}
-        }
-        match &step.action {
-            // Squash folds into the picked commit keeping its message;
-            // Fixup keeps it too, discarding the folded commit's own.
-            crate::engine::git_writer::RebaseActionKind::Squash
-            | crate::engine::git_writer::RebaseActionKind::Fixup => {
-                planned.push(commit_amend_argv("", true));
-            }
-            crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
-                let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                let message = reworded_message(&original, new_msg);
-                planned.push(commit_amend_argv(&message, true));
+                has_kept_commit = true;
             }
             _ => {}
         }
     }
+    let onto_oid = git_text(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{onto_commit}^{{commit}}"),
+        ],
+    )?
+    .trim()
+    .to_string();
 
-    // Rollback commands: executed iff some step fails. Judged regardless so a
-    // posture that denies them refuses the whole rebase before HEAD moves.
-    planned.push(vec!["git".into(), "cherry-pick".into(), "--abort".into()]);
-    let restore_target = original_branch
-        .clone()
-        .unwrap_or_else(|| original_head.clone());
-    planned.push(vec![
+    Ok(vec![vec![
         "git".into(),
-        "checkout".into(),
-        "-f".into(),
-        restore_target,
-    ]);
-
-    // Success tail, only when the session started on a branch.
-    if let Some(branch) = original_branch {
-        planned.push(vec![
-            "git".into(),
-            "branch".into(),
-            "-f".into(),
-            branch.clone(),
-            "HEAD".into(),
-        ]);
-        planned.push(vec!["git".into(), "checkout".into(), branch]);
-    }
-
-    Ok(planned)
+        "rebase".into(),
+        "-i".into(),
+        "--onto".into(),
+        onto_oid.clone(),
+        onto_oid,
+    ]])
 }
 
 #[tauri::command(async)]

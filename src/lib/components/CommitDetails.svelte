@@ -22,7 +22,7 @@
     GitBranchPlus,
     RotateCcw,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetToCommit } from "../branches/commitActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -502,8 +502,8 @@
         <button
           type="button"
           class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-danger"
-          onclick={() => void resetKeepTo(selectedCommit.id, actionLabel)}
-          title="Reset the current branch here (keeps local changes)… — previews which commits would leave the branch first"
+          onclick={() => void resetToCommit(selectedCommit.id, actionLabel)}
+          title="Reset the current branch here (Soft, Mixed, Keep, or Hard)… — previews which commits would leave the branch first"
           aria-label="Reset the current branch to this commit"
         >
           <RotateCcw size={13} /> Reset

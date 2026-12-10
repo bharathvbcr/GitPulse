@@ -101,8 +101,11 @@
     Pin,
     PinOff,
     Plus,
+    RotateCcw,
     Search,
   } from "@lucide/svelte";
+  import { askConfirm } from "../stores/modalStore";
+  import { reportFailure } from "../stores/mutationOutcome";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
@@ -113,13 +116,39 @@
   import { floatingPanelDismiss } from "../ui/panelDismiss";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../ui/popover";
   import { portal } from "../dom/portal";
-  import { askConfirm } from "../stores/modalStore";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
 
   let overlay = $derived($panelModes.sidebar === "overlay");
   let collapsed = $derived($layoutStore.collapsed);
+  async function handleForcePush() {
+    pushMenuOpen = false;
+    const target = repoStore.captureTarget();
+    const branch = $repoStore.currentBranch ?? "current branch";
+    const confirmed = await askConfirm({
+      title: "Force push (with lease)",
+      message: `Force push "${branch}" to its upstream using --force-with-lease --force-if-includes? This overwrites remote history if no unseen commits arrived on the remote.`,
+      confirmLabel: "Force push",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.push(undefined, undefined, true, target);
+    reportFailure(outcome, "Couldn't force push");
+  }
+
+  async function handleDiscardFile(filePath: string) {
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm({
+      title: "Discard file changes",
+      message: `Permanently discard all unstaged changes in ${filePath}? Untracked files will be removed. This cannot be undone.`,
+      confirmLabel: "Discard file",
+      destructive: true,
+    });
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(filePath, target);
+    reportFailure(outcome, "Couldn't discard file changes");
+  }
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -255,19 +284,6 @@
     },
     onDismiss: (reason) => closePushMenu(reason === "escape"),
   });
-
-  async function runForcePush() {
-    const target = repoStore.captureTarget();
-    const branchLabel = $repoStore.currentBranch || "current branch";
-    const ok = await askConfirm({
-      title: "Force push with lease",
-      message: `Force-push ${branchLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
-      confirmLabel: "Force Push with Lease",
-      destructive: true,
-    });
-    if (!ok) return;
-    await repoStore.push(undefined, undefined, true, target);
-  }
 
   /** The floating panel rises out of the rail's edge: transform and opacity only. */
   function panelIn(_node: Element) {
@@ -779,7 +795,7 @@
               bind:this={expandedPushTriggerEl}
               type="button"
               data-push-menu-trigger
-              data-testid="sidebar-push-menu-trigger"
+              data-testid="sidebar-push-menu-btn"
               class="gp-btn shrink-0 px-1! rounded-l-none hover:text-accent disabled:cursor-not-allowed" data-size="sm"
               onclick={toggleExpandedPushMenu}
               disabled={$repoStore.isLoading}
@@ -998,6 +1014,19 @@
                           type="button"
                           onclick={(e) => {
                             e.stopPropagation();
+                            void handleDiscardFile(f.path);
+                          }}
+                          title="Discard file"
+                          aria-label="Discard file"
+                          data-testid="sidebar-discard-file-btn"
+                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          onclick={(e) => {
+                            e.stopPropagation();
                             void repoStore.stageFile(f.path);
                           }}
                           title="Stage file"
@@ -1145,7 +1174,7 @@
           type="button"
           data-push-menu-trigger
           class="gp-icon-btn hover:text-accent"
-          onclick={(e) => (e.shiftKey ? void runForcePush() : void repoStore.push())}
+          onclick={(e) => (e.shiftKey ? void handleForcePush() : void repoStore.push())}
           oncontextmenu={(e) => {
             e.preventDefault();
             openPushMenu(collapsedPushTriggerEl);
@@ -1278,7 +1307,7 @@
       data-testid="sidebar-force-push-item"
       onclick={() => {
         closePushMenu();
-        void runForcePush();
+        void handleForcePush();
       }}
     >
       <ArrowUpFromLine size={12} class="shrink-0" />

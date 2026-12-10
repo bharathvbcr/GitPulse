@@ -33,7 +33,22 @@ export interface ConfirmPromptOptions extends PromptBaseOptions {
   alternateLabel?: string;
 }
 
-export type PromptOptions = TextPromptOptions | ConfirmPromptOptions;
+export interface SelectPromptOption {
+  value: string;
+  label: string;
+  description?: string;
+  destructive?: boolean;
+}
+
+export interface SelectPromptOptions extends PromptBaseOptions {
+  mode: "select";
+  options: readonly SelectPromptOption[];
+  initialValue: string;
+  /** Base destructiveness (e.g. commits leaving the branch). */
+  destructive?: boolean;
+}
+
+export type PromptOptions = TextPromptOptions | ConfirmPromptOptions | SelectPromptOptions;
 
 interface PendingPrompt {
   options: PromptOptions;
@@ -82,6 +97,13 @@ export function askText(options: Omit<TextPromptOptions, "mode">): Promise<strin
 /** Resolves true only on explicit confirm; cancel/Escape/backdrop resolve false. */
 export function askConfirm(options: Omit<ConfirmPromptOptions, "mode">): Promise<boolean> {
   return begin({ ...options, mode: "confirm" }).then((value) => value === true);
+}
+
+/** Resolves with the chosen option value, or null on cancel/Escape/backdrop. */
+export function askSelect(options: Omit<SelectPromptOptions, "mode">): Promise<string | null> {
+  return begin({ ...options, mode: "select" }).then((value) =>
+    typeof value === "string" ? value : null
+  );
 }
 
 /** What an alternate press completes a prompt with. */

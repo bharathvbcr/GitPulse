@@ -19,6 +19,16 @@
   let pending = $derived($promptState);
   let options = $derived(pending?.options ?? null);
   let isConfirm = $derived(options?.mode === "confirm");
+  let isSelect = $derived(options?.mode === "select");
+  let selectedChoice = $derived(
+    options?.mode === "select"
+      ? options.options.find((opt) => opt.value === value) ?? null
+      : null,
+  );
+  let isDestructive = $derived(
+    (options?.mode === "confirm" && options.destructive) ||
+      (options?.mode === "select" && (options.destructive || selectedChoice?.destructive)),
+  );
   // A refusal from `validate` replaces the opening error; typing clears both.
   let typed = $state(false);
   let problem = $derived(
@@ -28,7 +38,12 @@
   $effect(() => {
     const current = pending;
     if (!current) return;
-    value = current.options.mode === "text" ? current.options.initialValue ?? "" : "";
+    value =
+      current.options.mode === "text"
+        ? current.options.initialValue ?? ""
+        : current.options.mode === "select"
+          ? current.options.initialValue
+          : "";
     typed = false;
     void tick().then(() => {
       if (current.options.mode === "text") {
@@ -54,7 +69,7 @@
   layer={LAYERS.PROMPT}
   title={options?.title ?? ""}
   onclose={cancelPrompt}
-  initialFocus={() => (isConfirm ? confirmEl ?? null : inputEl ?? null)}
+  initialFocus={() => (isConfirm || isSelect ? confirmEl ?? null : inputEl ?? null)}
 >
   {#if options}
     <form id={formId} class="space-y-3" onsubmit={submit}>
@@ -62,7 +77,39 @@
         <p class="text-textMuted leading-relaxed whitespace-pre-wrap wrap-break-word">{options.message}</p>
       {/if}
 
-      {#if !isConfirm}
+      {#if isSelect && options.mode === "select"}
+        <div role="radiogroup" aria-label={options.title} class="space-y-1.5">
+          {#each options.options as choice (choice.value)}
+            {@const checked = value === choice.value}
+            <label
+              class="flex cursor-pointer items-start gap-2.5 rounded-xl border p-2.5 transition-colors {checked
+                ? choice.destructive
+                  ? 'border-danger bg-danger/10'
+                  : 'border-accent bg-accent/10'
+                : 'border-edge bg-background hover:bg-surfaceHover/60'}"
+            >
+              <input
+                type="radio"
+                name="prompt-select-choice"
+                value={choice.value}
+                checked={checked}
+                onchange={() => (value = choice.value)}
+                class="mt-0.5 shrink-0 accent-accent"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="block font-semibold {choice.destructive ? 'text-danger' : 'text-textPrimary'}">
+                  {choice.label}
+                </span>
+                {#if choice.description}
+                  <span class="block text-micro text-textMuted leading-snug mt-0.5">
+                    {choice.description}
+                  </span>
+                {/if}
+              </span>
+            </label>
+          {/each}
+        </div>
+      {:else if !isConfirm}
         <input
           bind:this={inputEl}
           bind:value
@@ -98,7 +145,7 @@
         type="submit"
         form={formId}
         class="gp-btn"
-        data-variant={isConfirm && options.mode === "confirm" && options.destructive ? "danger" : "primary"}
+        data-variant={isDestructive ? "danger" : "primary"}
       >
         {options.confirmLabel ?? "OK"}
       </button>
