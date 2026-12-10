@@ -1189,3 +1189,33 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
 }
+
+#[test]
+fn default_limits_retain_24_hours_and_64_mib() {
+    let limits = Limits::default();
+    assert_eq!(limits.max_age, Duration::from_secs(24 * 60 * 60));
+    assert_eq!(limits.total_bytes, 64 * 1024 * 1024);
+}
+
+#[test]
+fn redacted_read_masks_credentials_and_gpst_session_tokens() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let pat = format!("{}{}", "ghp_", "a1B2c3D4e5F6".repeat(3));
+    let session_tok = format!("gpst_{}", "deadbeef".repeat(8));
+    let payload = format!("export TOKEN={pat}\nexport GITPULSE_SESSION_TOKEN={session_tok}\nok\n");
+    record(&store, "term-1-1", payload.as_bytes(), 64);
+
+    let (got, tail) = tail(store.read("term-1-1", 4096, true, None));
+    let text = String::from_utf8(got).unwrap();
+    assert!(tail.redacted);
+    assert!(!text.contains(&pat), "PAT leaked in redacted read: {text}");
+    assert!(
+        !text.contains(&session_tok),
+        "gpst_ token leaked in redacted read: {text}"
+    );
+    assert!(
+        text.contains("ok"),
+        "non-secret output should remain: {text}"
+    );
+}

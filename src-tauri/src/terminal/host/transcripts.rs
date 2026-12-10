@@ -110,13 +110,20 @@ pub(super) struct Limits {
     pub max_age: Duration,
 }
 
+/// Default host retention limits.
+///
+/// Raw PTY bytes remain on disk under `0600` permissions during this retention
+/// window so local terminal replay stays lossless without adding overhead to
+/// the PTY write thread. Because the files on disk are unredacted, local backup
+/// tools or same-user processes can still read raw output until it expires or
+/// is evicted.
 impl Default for Limits {
     fn default() -> Self {
         Self {
             segment_bytes: 4 * 1024 * 1024,
-            total_bytes: 256 * 1024 * 1024,
+            total_bytes: 64 * 1024 * 1024,
             queue_bytes: 4 * 1024 * 1024,
-            max_age: Duration::from_secs(14 * 24 * 60 * 60),
+            max_age: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -1594,14 +1601,15 @@ fn mask_leading_key_body(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(format!("<private key redacted>{}", &text[end_to..]))
 }
 
-/// `bytes` with secrets masked by the ledger's redaction, clipped to its
-/// newest `max` bytes on a character boundary. The flag says it was clipped.
+/// `bytes` with secrets masked by the ledger's redaction and the shared
+/// `gpst_` session-token scrubber, clipped to its newest `max` bytes on a
+/// character boundary. The flag says it was clipped.
 /// `bytes` should reach back past the `max` it is clipped to (see
 /// [`REDACT_LOOKBACK`]), so what the redaction needs to recognise a secret is
 /// there when the secret is.
 fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     let lossy = String::from_utf8_lossy(bytes);
-    let text = crate::ledger::redact::text(&mask_leading_key_body(&lossy));
+    let text = crate::terminal::orchestrate::scrub_screen_text(&mask_leading_key_body(&lossy));
     if text.len() <= max {
         return (text.into_bytes(), false);
     }

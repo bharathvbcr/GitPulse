@@ -126,10 +126,42 @@ fn suggested_file_name(format: ExportFormat, suggested: &str) -> String {
     format!("{stem}{suffix}")
 }
 
+/// Prepares export payloads before writing to disk.
+///
+/// Retained terminal output is scrubbed with the shared ledger redactor and
+/// `gpst_` session-token scrubber so exported logs never leak credentials by
+/// default. Themes and Pulse cards are structured non-terminal exports and
+/// pass through unchanged.
+pub(crate) fn prepare_export_data(kind: ExportKind, data: String) -> String {
+    match kind {
+        ExportKind::TerminalOutput => crate::terminal::orchestrate::scrub_screen_text(&data),
+        ExportKind::Theme | ExportKind::PulseCard => data,
+    }
+}
+
 /// Writes the export to the path the person picked, replacing what is there
-/// (the panel has already asked about replacing it).
+/// (the panel has already asked about replacing it), with owner-only (`0600`)
+/// permissions on Unix hosts.
 pub(crate) fn write_export(path: &Path, data: &[u8]) -> Result<(), String> {
-    std::fs::write(path, data).map_err(|error| write_failure(path, &error))
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(data)?;
+        Ok(())
+    })();
+    write_result.map_err(|error| write_failure(path, &error))
 }
 
 /// One plain sentence for a failed write, naming the file.
@@ -179,7 +211,9 @@ pub async fn cmd_save_export(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| plan.file_name.clone());
-    off_thread(move || write_export(&path, data.as_bytes()).map_err(CommandError::from)).await?;
+    let prepared = prepare_export_data(kind, data);
+    off_thread(move || write_export(&path, prepared.as_bytes()).map_err(CommandError::from))
+        .await?;
     Ok(Some(saved_name))
 }
 
@@ -322,5 +356,52 @@ mod export_tests {
             ]
         );
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());
+    }
+
+    #[test]
+    fn prepare_export_data_redacts_terminal_output_credentials_and_gpst_tokens() {
+        let pat = format!("{}{}", "ghp_", "0123456789ab".repeat(3));
+        let gpst = format!("gpst_{}", "cafe1234".repeat(8));
+        let raw =
+            format!("Authorization: Bearer {pat}\nGITPULSE_SESSION_TOKEN={gpst}\nhello world\n");
+        let scrubbed = prepare_export_data(ExportKind::TerminalOutput, raw.clone());
+        assert!(!scrubbed.contains(&pat), "PAT leaked: {scrubbed}");
+        assert!(!scrubbed.contains(&gpst), "gpst_ leaked: {scrubbed}");
+        assert!(
+            scrubbed.contains("hello world"),
+            "plain text lost: {scrubbed}"
+        );
+
+        // Non-terminal exports pass through unchanged.
+        assert_eq!(prepare_export_data(ExportKind::Theme, raw.clone()), raw);
+        assert_eq!(prepare_export_data(ExportKind::PulseCard, raw.clone()), raw);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_enforces_0600_permissions_on_new_and_replaced_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let fresh = dir.path().join("terminal-output.txt");
+        write_export(&fresh, b"clean output").expect("write fresh");
+        let fresh_mode = std::fs::metadata(&fresh)
+            .expect("meta fresh")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fresh_mode, 0o600);
+
+        let existing = dir.path().join("existing.txt");
+        std::fs::write(&existing, b"old").expect("seed");
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644");
+        write_export(&existing, b"new").expect("overwrite");
+        let existing_mode = std::fs::metadata(&existing)
+            .expect("meta existing")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(existing_mode, 0o600);
     }
 }

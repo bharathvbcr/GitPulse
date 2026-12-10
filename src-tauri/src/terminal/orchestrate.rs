@@ -609,7 +609,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 /// Scrubs secrets via [`crate::ledger::redact::text`] and replaces any
-/// `gpst_<64-hex>` capability token with `[REDACTED]`.
+/// `gpst_<hex>` capability token with `<redacted>`.
 pub(crate) fn scrub_screen_text(raw: &str) -> String {
     let scrubbed = crate::ledger::redact::text(raw);
     scrub_session_tokens(&scrubbed)
@@ -617,7 +617,7 @@ pub(crate) fn scrub_screen_text(raw: &str) -> String {
 
 const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;
 
-fn scrub_session_tokens(input: &str) -> String {
+pub(crate) fn scrub_session_tokens(input: &str) -> String {
     if !input.contains(SESSION_TOKEN_PREFIX) {
         return input.to_owned();
     }

@@ -251,7 +251,7 @@ pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
     out["work_ref"] = json!(envelope.work_ref);
     out["work_oid"] = json!(envelope.work_oid);
     out["envelope"] = serde_json::to_value(envelope).map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok(super::redact_mcp_egress(out))
 }
 
 fn required_text(value: &Option<String>, what: &str, action: &str) -> Result<String, String> {
@@ -333,13 +333,13 @@ fn list_handoffs(a: &AgentHandoffArgs) -> Result<Value, String> {
         .map_err(CommandError::into_message)?;
     let handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
         .map_err(CommandError::into_message)?;
-    Ok(json!({
+    Ok(super::redact_mcp_egress(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "action": "list",
         "total": handoffs.len(),
         "handoffs": handoffs,
-    }))
+    })))
 }
 
 /// The peer acting on an existing handoff: actor_peer, else from_peer, else peer.

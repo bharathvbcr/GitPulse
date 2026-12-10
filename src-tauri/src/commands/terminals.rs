@@ -196,11 +196,19 @@ pub async fn cmd_terminal_listening_ports(
     .await
 }
 
+/// Default redaction setting for transcript read commands: secrets are masked
+/// unless the local caller explicitly opts out with `redact: Some(false)`.
+#[inline]
+fn default_transcript_redact(redact: Option<bool>) -> bool {
+    redact.unwrap_or(true)
+}
+
 /// The newest `max_bytes` of a session's saved output (default and ceiling:
 /// `MAX_TRANSCRIPT_TAIL_BYTES`), for a session still running or one that has
 /// ended, including one that ended before the app or the terminal host
-/// restarted. Read-only: it never attaches. `redact` masks secrets in the
-/// host before the bytes leave it. `run_id` names the run the caller is asking
+/// restarted. Read-only: it never attaches. `redact` defaults to `true` and
+/// masks secrets in the host before the bytes leave it; pass `false` to opt
+/// out locally. `run_id` names the run the caller is asking
 /// about: terminal ids repeat across reboots, so with it a session that a later
 /// one reused answers `reused`, never the other session's output. The answer
 /// says which of found, missing, unreadable (and why), reused and unavailable
@@ -218,7 +226,7 @@ pub async fn cmd_terminal_transcript(
             state,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            default_transcript_redact(redact),
             run_id.as_deref(),
         )
     })
@@ -549,7 +557,8 @@ pub async fn cmd_terminal_legacy_kill(
 
 /// The newest `max_bytes` (default and ceiling: `MAX_TRANSCRIPT_TAIL_BYTES`)
 /// of a session's saved output on an earlier version's terminal host.
-/// Read-only: it never attaches. `redact` masks secrets in that host.
+/// Read-only: it never attaches. `redact` defaults to `true` and masks secrets
+/// in that host; pass `false` to opt out locally.
 #[tauri::command(async)]
 pub async fn cmd_terminal_legacy_transcript(
     state: State<'_, crate::terminal::TerminalSessions>,
@@ -563,7 +572,7 @@ pub async fn cmd_terminal_legacy_transcript(
             protocol,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            default_transcript_redact(redact),
         )
     })
     .await
@@ -897,4 +906,16 @@ pub async fn cmd_terminal_grant_to_parent(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod transcript_default_tests {
+    use super::default_transcript_redact;
+
+    #[test]
+    fn transcript_commands_default_to_redacted_and_allow_explicit_opt_out() {
+        assert!(default_transcript_redact(None));
+        assert!(default_transcript_redact(Some(true)));
+        assert!(!default_transcript_redact(Some(false)));
+    }
 }
