@@ -68,6 +68,10 @@ path = "src/bin/waylode-hook.rs"
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
 
+[[bin]]
+name = "waylode-browserd"
+path = "src/bin/waylode-browserd.rs"
+
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
 # and the gate is deeper than the name suggests: it forwards `wry/transparent`,
