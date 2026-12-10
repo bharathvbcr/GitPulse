@@ -457,9 +457,19 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // _run, _replay and _reset.
     // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
     // _export_folder, _open_session, _close_session and _apply_session.
+    // 568 with #1161's competitor worktree hook importer and inline editor
+    // commands: cmd_detect_competitor_hooks, cmd_import_competitor_hooks, and
+    // cmd_save_worktree_hooks.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(565);
+    expect(found.size).toBe(568);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
+    for (const hookCmd of [
+      "cmd_detect_competitor_hooks",
+      "cmd_import_competitor_hooks",
+      "cmd_save_worktree_hooks",
+    ]) {
+      expect(found.has(hookCmd)).toBe(true);
+    }
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
       "cmd_browser_apply_edit_batch",

@@ -7,9 +7,12 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadCompetitorHooksBanner: ViewLoader = () => import("./CompetitorHooksBanner.svelte");
+  const loadWorktreeHooksEditor: ViewLoader = () => import("./WorktreeHooksEditor.svelte");
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import Checkbox from "./Checkbox.svelte";
   import ErrorNotice from "./ErrorNotice.svelte";
@@ -30,7 +33,13 @@
   import { currentRepoPath, repoStore, type MutationOutcome } from "../stores/repoStore";
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
-  import { worktreeSetupNotices, type WorktreeHooksPreview } from "../branches/types";
+  import {
+    worktreeSetupNotices,
+    type CompetitorHooksCandidate,
+    type WorktreeHooksConfig,
+    type WorktreeHooksPreview,
+  } from "../branches/types";
+  import { cloneHooksConfig, emptyHooksConfig } from "../worktrees/hooksEditor";
   import {
     defaultWorktreeParentDir,
     suggestWorktreePath,
@@ -75,6 +84,16 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let hooksEditing = $state(false);
+  let hooksDraft = $state<WorktreeHooksConfig>(emptyHooksConfig());
+  // Conductor / Cursor worktree scripts found in the repository, offered for a
+  // one-time import into `.waylode/hooks.json` when the modal opens.
+  let competitorCandidates = $state<CompetitorHooksCandidate[]>([]);
+  let selectedCompetitorFile = $state<string | null>(null);
+  let competitorDismissed = $state(false);
+  let competitorOverwriteConfirm = $state(false);
+  let competitorBusy = $state(false);
+  let competitorError = $state<string | null>(null);
   // Bumped by every preview read and by a repository switch: only the latest
   // read may apply its answer or clear the busy flag.
   let hooksPreviewSeq = 0;
@@ -104,9 +123,124 @@
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
+      hooksEditing = false;
+      hooksDraft = emptyHooksConfig();
+      competitorCandidates = [];
+      selectedCompetitorFile = null;
+      competitorDismissed = false;
+      competitorOverwriteConfirm = false;
+      competitorBusy = false;
+      competitorError = null;
       onClose?.();
     },
   );
+
+  const activeCompetitor = $derived(
+    competitorCandidates.find((c) => c.source_file === selectedCompetitorFile) ??
+      competitorCandidates[0] ??
+      null,
+  );
+
+  $effect(() => {
+    if (isOpen) {
+      untrack(() => void detectCompetitorHooks());
+    }
+  });
+
+  async function detectCompetitorHooks() {
+    const repo = $currentRepoPath;
+    const epoch = tabScope.epoch;
+    if (!repo || competitorDismissed) return;
+    competitorBusy = true;
+    competitorError = null;
+    try {
+      const detected = await invoke<CompetitorHooksCandidate[]>("cmd_detect_competitor_hooks", { repoPath: repo });
+      if (!tabScope.isCurrent(epoch)) return;
+      competitorCandidates = detected;
+      selectedCompetitorFile = detected[0]?.source_file ?? null;
+      competitorOverwriteConfirm = false;
+    } catch (err: unknown) {
+      if (tabScope.isCurrent(epoch)) competitorError = reportPanelError("worktrees", err);
+    } finally {
+      if (tabScope.isCurrent(epoch)) competitorBusy = false;
+    }
+  }
+
+  async function importCompetitorHooks(candidate: CompetitorHooksCandidate) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    if (candidate.target_exists && !competitorOverwriteConfirm) {
+      competitorOverwriteConfirm = true;
+      return;
+    }
+    const epoch = tabScope.epoch;
+    competitorBusy = true;
+    competitorError = null;
+    try {
+      const imported = await invoke<WorktreeHooksPreview>("cmd_import_competitor_hooks", {
+        repoPath: repo,
+        sourceFile: candidate.source_file,
+        overwrite: candidate.target_exists && competitorOverwriteConfirm,
+        approve: true,
+      });
+      if (!tabScope.isCurrent(epoch)) return;
+      // An in-flight preview read must not replace the imported file's answer.
+      hooksPreviewSeq += 1;
+      hooksPreview = imported;
+      hooksDraft = cloneHooksConfig(imported.config);
+      hooksEditing = false;
+      hooksError = null;
+      hooksBusy = false;
+      runHooks = true;
+      competitorDismissed = true;
+      competitorCandidates = [];
+      competitorOverwriteConfirm = false;
+      toastStore.success(`Imported ${candidate.source_file} into ${imported.file}`);
+    } catch (err: unknown) {
+      if (tabScope.isCurrent(epoch)) competitorError = reportPanelError("worktrees", err);
+    } finally {
+      if (tabScope.isCurrent(epoch)) competitorBusy = false;
+    }
+  }
+
+  function startEditingHooks() {
+    hooksDraft = cloneHooksConfig(hooksPreview?.config);
+    hooksEditing = true;
+    hooksError = null;
+  }
+
+  function cancelEditingHooks() {
+    hooksEditing = false;
+    hooksDraft = cloneHooksConfig(hooksPreview?.config);
+    hooksError = null;
+  }
+
+  async function saveEditedHooks() {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const epoch = tabScope.epoch;
+    // An in-flight preview read must not replace the saved file's answer.
+    hooksPreviewSeq += 1;
+    hooksBusy = true;
+    hooksError = null;
+    try {
+      const saved = await invoke<WorktreeHooksPreview>("cmd_save_worktree_hooks", {
+        repoPath: repo,
+        config: hooksDraft,
+        approve: true,
+      });
+      if (!tabScope.isCurrent(epoch)) return;
+      hooksPreview = saved;
+      hooksDraft = cloneHooksConfig(saved.config);
+      hooksEditing = false;
+      toastStore.success(`Saved and approved ${saved.file}`);
+    } catch (err: unknown) {
+      const message = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch)) hooksError = message;
+    } finally {
+      if (tabScope.isCurrent(epoch)) hooksBusy = false;
+    }
+  }
 
   // Keep the sibling-path preview synced with branch and parent folder until
   // the user edits the destination path directly.
@@ -166,7 +300,10 @@
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) hooksPreview = preview;
+      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) {
+        hooksPreview = preview;
+        if (!hooksEditing) hooksDraft = cloneHooksConfig(preview?.config);
+      }
     } catch (err: unknown) {
       if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) {
         hooksError = reportPanelError("worktrees", err);
@@ -245,7 +382,7 @@
   }
 
   function requestClose() {
-    guardedDismiss(isCreating || hooksBusy, onClose);
+    guardedDismiss(isCreating || hooksBusy || competitorBusy, onClose);
   }
 </script>
 
@@ -392,6 +529,27 @@
             </div>
           </div>
 
+          {#if !competitorDismissed && activeCompetitor}
+            <LazyView
+              load={loadCompetitorHooksBanner}
+              name="competitor hooks importer"
+              props={{
+                candidates: competitorCandidates,
+                active: activeCompetitor,
+                overwriteConfirm: competitorOverwriteConfirm,
+                busy: competitorBusy,
+                error: competitorError,
+                onSelect: (sourceFile: string) => {
+                  selectedCompetitorFile = sourceFile;
+                  competitorOverwriteConfirm = false;
+                },
+                onDismiss: () => (competitorDismissed = true),
+                onCancelOverwrite: () => (competitorOverwriteConfirm = false),
+                onImport: (candidate: CompetitorHooksCandidate) => void importCompetitorHooks(candidate),
+              }}
+            />
+          {/if}
+
           <details bind:open={showAdvanced} class="rounded-xl border border-edgeSoft bg-surface/50 px-3 py-2 text-meta" data-testid="worktree-advanced-options">
             <summary class="cursor-pointer select-none font-medium text-textMuted hover:text-textPrimary">
               Advanced options
@@ -429,33 +587,73 @@
                 onchange={(next) => (zeroCopyDevmap = next)}
               />
               <Checkbox
-                label="Run repository hooks (.gitpulse/hooks)"
+                label="Run repository hooks (.waylode/hooks)"
                 checked={runHooks}
                 disabled={isCreating}
                 onchange={(next) => {
                   runHooks = next;
+                  if (!next) hooksEditing = false;
                   void readHooksPreview();
                 }}
               />
               {#if runHooks}
-                <div class="rounded-xl bg-surface p-2 text-micro text-textMuted border border-edgeSoft" data-testid="worktree-hooks-consent">
+                <div class="rounded-xl bg-surface p-2 text-micro text-textMuted border border-edgeSoft space-y-1.5" data-testid="worktree-hooks-consent">
                   {#if hooksError}
                     <ErrorNotice
                       message={hooksError}
                       compact
                       retrying={hooksBusy}
-                      onRetry={() => void readHooksPreview()}
+                      onRetry={() => void (hooksEditing ? saveEditedHooks() : readHooksPreview())}
                       onDismiss={() => (hooksError = null)}
                       testId="worktrees-hooks-error"
                     />
+                  {/if}
+                  {#if hooksEditing}
+                    <LazyView
+                      load={loadWorktreeHooksEditor}
+                      name="worktree hooks editor"
+                      props={{
+                        draft: hooksDraft,
+                        busy: hooksBusy,
+                        onChange: (next: WorktreeHooksConfig) => (hooksDraft = next),
+                        onCancel: cancelEditingHooks,
+                        onSave: () => void saveEditedHooks(),
+                      }}
+                    />
                   {:else if hooksBusy && !hooksPreview}
                     <p>Reading the hooks file…</p>
-                  {:else if !hooksPreview}
-                    <p>This repository has no hooks file.</p>
-                  {:else}
-                    <p>
-                      {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
-                    </p>
+                  {:else if !hooksPreview && !hooksError}
+                    <div class="flex items-center justify-between gap-2">
+                      <p>This repository has no hooks file.</p>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-variant="ghost"
+                        data-size="sm"
+                        data-testid="worktree-hooks-edit-btn"
+                        disabled={isCreating}
+                        onclick={startEditingHooks}
+                      >
+                        Create hooks
+                      </button>
+                    </div>
+                  {:else if hooksPreview}
+                    <div class="flex items-start justify-between gap-1.5">
+                      <p class="min-w-0">
+                        {hooksPreview.file} runs these as shell commands in the new worktree, when merging, and before removing:
+                      </p>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-variant="ghost"
+                        data-size="sm"
+                        data-testid="worktree-hooks-edit-btn"
+                        disabled={hooksBusy || isCreating}
+                        onclick={startEditingHooks}
+                      >
+                        Edit
+                      </button>
+                    </div>
                     <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
                     {#if hooksPreview.approved}
                       <p class="mt-1">Approved. Editing the file asks again.</p>

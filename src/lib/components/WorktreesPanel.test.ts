@@ -619,3 +619,55 @@ describe("WorktreesPanel list preview bound and scan notice", () => {
   });
 });
 
+describe("CreateWorktreeModal competitor hook importer and inline editor", () => {
+  const bannerSource = readFileSync(
+    join(here, "CompetitorHooksBanner.svelte"),
+    "utf8",
+  );
+  const editorSource = readFileSync(
+    join(here, "WorktreeHooksEditor.svelte"),
+    "utf8",
+  );
+
+  it("detects competitor hooks when Add Worktree opens, guards overwrites, and approves on import", () => {
+    expect(createModalSource).toContain('invoke<CompetitorHooksCandidate[]>("cmd_detect_competitor_hooks"');
+    expect(createModalSource).toContain('invoke<WorktreeHooksPreview>("cmd_import_competitor_hooks"');
+    expect(createModalSource).toContain("loadCompetitorHooksBanner");
+    expect(createModalSource).toContain("if (candidate.target_exists && !competitorOverwriteConfirm)");
+    expect(bannerSource).toContain('data-testid="competitor-hooks-import-banner"');
+    expect(bannerSource).toContain('data-testid="competitor-hooks-converted-preview"');
+    expect(bannerSource).toContain('data-testid="competitor-hooks-import-btn"');
+    expect(bannerSource).toContain("Overwrite & Approve");
+    expect(bannerSource).toContain("Import & Approve");
+  });
+
+  it("supports inline editing, reordering, and Save & Approve for all four hooks", () => {
+    expect(createModalSource).toContain('invoke<WorktreeHooksPreview>("cmd_save_worktree_hooks"');
+    expect(createModalSource).toContain("loadWorktreeHooksEditor");
+    expect(editorSource).toContain('data-testid="worktree-hooks-inline-editor"');
+    expect(editorSource).toContain('data-testid="worktree-hooks-save-approve"');
+    expect(editorSource).toContain("addHookCommand");
+    expect(editorSource).toContain("moveHookCommand");
+    expect(editorSource).toContain("removeHookCommand");
+    expect(editorSource).toContain("Save & Approve");
+  });
+
+  it("resets importer and inline editor state on repository tab switch", () => {
+    const reset = createModalSource.slice(
+      createModalSource.indexOf("const tabScope = repoScope("),
+      createModalSource.indexOf("\n  );", createModalSource.indexOf("const tabScope = repoScope(")),
+    );
+    for (const clear of [
+      "hooksEditing = false;",
+      "hooksDraft = emptyHooksConfig();",
+      "competitorCandidates = [];",
+      "selectedCompetitorFile = null;",
+      "competitorDismissed = false;",
+      "competitorOverwriteConfirm = false;",
+      "competitorBusy = false;",
+      "competitorError = null;",
+    ]) {
+      expect(reset).toContain(clear);
+    }
+  });
+});

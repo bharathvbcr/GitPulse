@@ -473,6 +473,8 @@ export interface WorktreeRemoval {
   cleanup_error?: string | null;
   /** As on {@link MergeTeardownResult.sweep_problems}. */
   sweep_problems?: string[];
+  /** Set when `pre_remove` hooks exist but were not approved, so none ran. */
+  hook_notice?: string | null;
 }
 
 /**
@@ -508,18 +510,34 @@ export interface WorktreeHooksConfig {
   post_create: string[];
   pre_merge: string[];
   post_merge: string[];
+  pre_remove: string[];
 }
 
 /**
- * The repository's `.gitpulse/hooks` file as the approval dialog shows it.
- * Mirrors `engine::worktree_hooks::WorktreeHooksPreview`. `approved` is true
- * only for this exact text; any edit asks again.
+ * The repository's `.waylode/hooks` (or legacy `.gitpulse/hooks`) file as the
+ * approval dialog shows it. Mirrors `engine::worktree_hooks::WorktreeHooksPreview`.
+ * `approved` is true only for this exact text; any edit asks again.
  */
 export interface WorktreeHooksPreview {
   file: string;
   content: string;
   config: WorktreeHooksConfig;
   approved: boolean;
+}
+
+/**
+ * A detected Conductor or Cursor worktree hooks file and its converted
+ * `.waylode/hooks.json` preview. Mirrors
+ * `engine::worktree_hooks_import::CompetitorHooksCandidate`.
+ */
+export interface CompetitorHooksCandidate {
+  source: "conductor" | "cursor" | string;
+  source_file: string;
+  source_content: string;
+  converted_content: string;
+  config: WorktreeHooksConfig;
+  warnings: string[];
+  target_exists: boolean;
 }
 
 /** What seeding a worktree's DevMap store did (mirrors the Rust `DevmapOutcome`). */
