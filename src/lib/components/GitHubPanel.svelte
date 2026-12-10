@@ -78,6 +78,17 @@
     workflowStateLabel,
   } from "../github/runActions";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
+  import PaginationBar from "./PaginationBar.svelte";
+  import {
+    DEFAULT_PAGE_SIZE,
+    DEFAULT_RUNS_PAGE_SIZE,
+    formatSectionHeaderCount,
+  } from "../ui/pagination";
+  import type {
+    GitHubIssuesPage,
+    GitHubPrsPage,
+    GitHubReleasesPage,
+  } from "../github/types";
   import { formatReleaseDate } from "../ops/model";
   import { pullRequestCreateUrl } from "../github/compareUrl";
   import {
@@ -183,6 +194,31 @@
   const prActionsLocked = $derived(checkingOut.size > 0 || openingWorktree.size > 0 || detailBusy);
   let inflight: AsyncGuard | null = null;
 
+  // --- Per-section pagination state (independent per section) ---
+  let prsPage = $state(1);
+  let prsPerPage = $state(DEFAULT_PAGE_SIZE);
+  let prsPageLoading = $state(false);
+  let prsFetchedAt = $state<number | null>(null);
+
+  let issuesPage = $state(1);
+  let issuesPerPage = $state(DEFAULT_PAGE_SIZE);
+  let issuesPageLoading = $state(false);
+  let issuesFetchedAt = $state<number | null>(null);
+
+  let workflowsPage = $state(1);
+  let workflowsPerPage = $state(DEFAULT_PAGE_SIZE);
+  let workflowsFetchedAt = $state<number | null>(null);
+
+  let runsPage = $state(1);
+  let runsPerPage = $state(DEFAULT_RUNS_PAGE_SIZE);
+  let runsPageLoading = $state(false);
+  let runsFetchedAt = $state<number | null>(null);
+
+  let releasesPage = $state(1);
+  let releasesPerPage = $state(DEFAULT_PAGE_SIZE);
+  let releasesPageLoading = $state(false);
+  let releasesFetchedAt = $state<number | null>(null);
+
   // --- Actions workflows (CI/CD) ---
   let workflows = $state<WorkflowsReport | null>(null);
   let workflowsLoading = $state(false);
@@ -254,6 +290,12 @@
   const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
   const runsTruncated = $derived(
     runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  );
+  const runsTotalCount = $derived(
+    runsFromPoll ? (liveRuns?.total_count ?? null) : (ctx?.runs_pagination?.total_count ?? null),
+  );
+  const runsTotalPages = $derived(
+    runsFromPoll ? (liveRuns?.total_pages ?? null) : (ctx?.runs_pagination?.total_pages ?? null),
   );
   /**
    * Whether the source the rows on screen actually came from ran.
@@ -339,10 +381,15 @@
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const report = await invoke<GitHubRunsReport>("cmd_github_runs", {
+        repoPath: repo,
+        page: runsPage,
+        perPage: runsPerPage,
+      });
       if ($repoStore.currentPath !== repo) return false;
       liveRuns = report;
       if (report.checked) {
+        runsFetchedAt = Date.now();
         // Which runs just went red is the native observer's call, the one the
         // CI watcher also acts on (`github/outcome.rs`). The rule: a run is
         // announced only if it is red in this listing and the panel's own
@@ -484,6 +531,18 @@
       // gave up. Nothing else may.
       livePoll?.reset();
       fetchedAt = Date.now();
+      prsPage = next.prs_pagination?.page ?? 1;
+      prsPerPage = next.prs_pagination?.per_page ?? DEFAULT_PAGE_SIZE;
+      prsFetchedAt = fetchedAt;
+      issuesPage = next.issues_pagination?.page ?? 1;
+      issuesPerPage = next.issues_pagination?.per_page ?? DEFAULT_PAGE_SIZE;
+      issuesFetchedAt = fetchedAt;
+      runsPage = next.runs_pagination?.page ?? 1;
+      runsPerPage = next.runs_pagination?.per_page ?? DEFAULT_RUNS_PAGE_SIZE;
+      runsFetchedAt = fetchedAt;
+      releasesPage = next.releases_pagination?.page ?? 1;
+      releasesPerPage = next.releases_pagination?.per_page ?? DEFAULT_PAGE_SIZE;
+      releasesFetchedAt = fetchedAt;
       // One clock per fetch, so two pull requests opened in the same second
       // cannot disagree about their age.
       velocityNow = Date.now();
@@ -546,15 +605,22 @@
     actionError = `${failure("refresh", "the remote", message)} — showing ${fetchedAgo ? `data fetched ${fetchedAgo}` : "the last data read"}`;
   }
 
-  async function loadWorkflowsFor(repo: string) {
+  async function loadWorkflowsFor(repo: string, page = 1, perPage = workflowsPerPage) {
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
-      const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
+      const next = await invoke<WorkflowsReport>("cmd_github_workflows", {
+        repoPath: repo,
+        page,
+        perPage,
+      });
       if (!guard.isLive()) return;
       workflows = next;
+      workflowsPage = next.page ?? page;
+      workflowsPerPage = next.per_page ?? perPage;
+      workflowsFetchedAt = Date.now();
       workflowsCache.set(repo, next);
     } catch (err) {
       if (!guard.isLive()) return;
@@ -567,6 +633,177 @@
       };
     } finally {
       if (guard.isLive()) workflowsLoading = false;
+    }
+  }
+
+  async function loadPrsPage(nextPage: number, nextPerPage = prsPerPage) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || prsPageLoading) return;
+    prsPageLoading = true;
+    try {
+      const result = await invoke<GitHubPrsPage>("cmd_github_prs_page", {
+        repoPath: repo,
+        page: nextPage,
+        perPage: nextPerPage,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      ctx = {
+        ...ctx,
+        pull_requests: result.pull_requests,
+        prs_truncated: result.truncated,
+        prs_pagination: {
+          page: result.page,
+          per_page: result.per_page,
+          total_count: result.total_count,
+          total_pages: result.total_pages,
+        },
+        prs_error: result.error,
+      };
+      prsPage = result.page;
+      prsPerPage = result.per_page;
+      prsFetchedAt = Date.now();
+      velocityNow = prsFetchedAt;
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", "pull requests page", err);
+      }
+    } finally {
+      prsPageLoading = false;
+    }
+  }
+
+  async function loadIssuesPage(nextPage: number, nextPerPage = issuesPerPage) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || issuesPageLoading) return;
+    issuesPageLoading = true;
+    try {
+      const result = await invoke<GitHubIssuesPage>("cmd_github_issues_page", {
+        repoPath: repo,
+        page: nextPage,
+        perPage: nextPerPage,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      ctx = {
+        ...ctx,
+        issues: result.issues,
+        issues_truncated: result.truncated,
+        issues_pagination: {
+          page: result.page,
+          per_page: result.per_page,
+          total_count: result.total_count,
+          total_pages: result.total_pages,
+        },
+        issues_error: result.error,
+      };
+      issuesPage = result.page;
+      issuesPerPage = result.per_page;
+      issuesFetchedAt = Date.now();
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", "issues page", err);
+      }
+    } finally {
+      issuesPageLoading = false;
+    }
+  }
+
+  async function loadWorkflowsPage(nextPage: number, nextPerPage = workflowsPerPage) {
+    const repo = $repoStore.currentPath;
+    if (!repo || workflowsLoading) return;
+    workflowsLoading = true;
+    try {
+      const next = await invoke<WorkflowsReport>("cmd_github_workflows_page", {
+        repoPath: repo,
+        page: nextPage,
+        perPage: nextPerPage,
+      });
+      if ($repoStore.currentPath !== repo) return;
+      workflows = next;
+      workflowsPage = next.page ?? nextPage;
+      workflowsPerPage = next.per_page ?? nextPerPage;
+      workflowsFetchedAt = Date.now();
+      workflowsCache.set(repo, next);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", "workflows page", err);
+      }
+    } finally {
+      workflowsLoading = false;
+    }
+  }
+
+  async function loadRunsPage(nextPage: number, nextPerPage = runsPerPage) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || runsPageLoading) return;
+    runsPageLoading = true;
+    try {
+      const report = await invoke<GitHubRunsReport>("cmd_github_runs_page", {
+        repoPath: repo,
+        page: nextPage,
+        perPage: nextPerPage,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      liveRuns = null;
+      ctx = {
+        ...ctx,
+        workflow_runs: report.runs,
+        runs_truncated: report.truncated,
+        runs_pagination: {
+          page: report.page ?? nextPage,
+          per_page: report.per_page ?? nextPerPage,
+          total_count: report.total_count,
+          total_pages: report.total_pages,
+        },
+        runs_error: report.error,
+      };
+      runsPage = report.page ?? nextPage;
+      runsPerPage = report.per_page ?? nextPerPage;
+      runsFetchedAt = Date.now();
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", "workflow runs page", err);
+      }
+    } finally {
+      runsPageLoading = false;
+    }
+  }
+
+  async function loadReleasesPage(nextPage: number, nextPerPage = releasesPerPage) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !ctx || releasesPageLoading) return;
+    releasesPageLoading = true;
+    try {
+      const result = await invoke<GitHubReleasesPage>("cmd_github_releases_page", {
+        repoPath: repo,
+        page: nextPage,
+        perPage: nextPerPage,
+      });
+      if ($repoStore.currentPath !== repo || !ctx) return;
+      ctx = {
+        ...ctx,
+        releases: result.releases,
+        releases_truncated: result.truncated,
+        releases_pagination: {
+          page: result.page,
+          per_page: result.per_page,
+          total_count: result.total_count,
+          total_pages: result.total_pages,
+        },
+        releases_error: result.error,
+      };
+      releasesPage = result.page;
+      releasesPerPage = result.per_page;
+      releasesFetchedAt = Date.now();
+      ctxCache.set(repo, ctx);
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        actionError = failure("load", "releases page", err);
+      }
+    } finally {
+      releasesPageLoading = false;
     }
   }
 
@@ -1171,11 +1408,18 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if ctx.pull_requests.length > 0 || (ctx.prs_pagination?.total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatSectionHeaderCount(ctx.pull_requests.length, ctx.prs_pagination?.total_count, ctx.prs_truncated ?? false)}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {ctx.pull_requests.length} on page
                 </span>
               {/if}
               <button
@@ -1270,7 +1514,7 @@
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint="{ctx.pull_requests.length} open pull requests on this page (filters apply to the current page)."
                 compact
                 action={{ label: "Clear filter", onClick: clearPrFilter }}
               />
@@ -1361,23 +1605,40 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
-            {/if}
+            <PaginationBar
+              page={prsPage}
+              perPage={prsPerPage}
+              totalCount={ctx.prs_pagination?.total_count ?? null}
+              totalPages={ctx.prs_pagination?.total_pages ?? null}
+              truncated={ctx.prs_truncated ?? false}
+              loading={prsPageLoading || loading}
+              fetchedAt={prsFetchedAt ?? fetchedAt}
+              label="pull requests"
+              onPageChange={(nextPage) => void loadPrsPage(nextPage)}
+              onPerPageChange={(nextPerPage) => void loadPrsPage(1, nextPerPage)}
+              onRefresh={() => void loadPrsPage(prsPage, prsPerPage)}
+            />
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0 || (ctx.issues_pagination?.total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatSectionHeaderCount(ctx.issues.length, ctx.issues_pagination?.total_count, ctx.issues_truncated)}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
                 <input
                   class="gp-field w-full pl-7!" data-size="sm"
                   type="search"
-                  placeholder="Filter issues"
-                  aria-label="Filter issues"
+                  placeholder="Filter issues on page"
+                  aria-label="Filter issues on current page"
                   bind:value={issueQuery}
                 />
               </label>
@@ -1397,7 +1658,7 @@
             <EmptyState
               icon={Search}
               title="No issue matches this filter"
-              hint="{c.issues.length} open issues are loaded."
+              hint="{c.issues.length} open issues on this page (filters apply to the current page)."
               compact
               action={{ label: "Clear filter", onClick: () => (issueQuery = "") }}
             />
@@ -1436,8 +1697,20 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+          {#if c.issues.length > 0 || issuesPage > 1}
+            <PaginationBar
+              page={issuesPage}
+              perPage={issuesPerPage}
+              totalCount={c.issues_pagination?.total_count ?? null}
+              totalPages={c.issues_pagination?.total_pages ?? null}
+              truncated={c.issues_truncated}
+              loading={issuesPageLoading || loading}
+              fetchedAt={issuesFetchedAt ?? fetchedAt}
+              label="issues"
+              onPageChange={(nextPage) => void loadIssuesPage(nextPage)}
+              onPerPageChange={(nextPerPage) => void loadIssuesPage(1, nextPerPage)}
+              onRefresh={() => void loadIssuesPage(issuesPage, issuesPerPage)}
+            />
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1721,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && (workflows.workflows.length > 0 || (workflows.total_count ?? 0) > 0)}
+              <span class="gp-chip" data-kind="count" data-tone="neutral">
+                {formatSectionHeaderCount(workflows.workflows.length, workflows.total_count, workflows.truncated)}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1513,9 +1793,19 @@
               noun="workflows"
               bind:expanded={workflowsExpanded}
             />
-            {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
-            {/if}
+            <PaginationBar
+              page={workflowsPage}
+              perPage={workflowsPerPage}
+              totalCount={workflows.total_count ?? null}
+              totalPages={workflows.total_pages ?? null}
+              truncated={workflows.truncated}
+              loading={workflowsLoading}
+              fetchedAt={workflowsFetchedAt}
+              label="workflows"
+              onPageChange={(nextPage) => void loadWorkflowsPage(nextPage)}
+              onPerPageChange={(nextPerPage) => void loadWorkflowsPage(1, nextPerPage)}
+              onRefresh={() => void loadWorkflowsPage(workflowsPage, workflowsPerPage)}
+            />
           {/if}
         </section>
 
@@ -1536,7 +1826,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0 || (runsTotalCount ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatSectionHeaderCount(runs.length, runsTotalCount, runsTruncated)}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1609,7 +1906,7 @@
             <EmptyState
               icon={Play}
               title="No run on this branch"
-              hint="{runs.length} recent runs are loaded, none of them for {$repoStore.currentBranch}."
+              hint="{runs.length} runs on this page, none of them for {$repoStore.currentBranch} (filters apply to the current page)."
               compact
               action={{ label: "Show all runs", onClick: () => (runsThisBranch = false) }}
             />
@@ -1681,8 +1978,20 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {#if runs.length > 0 || runsPage > 1}
+            <PaginationBar
+              page={runsPage}
+              perPage={runsPerPage}
+              totalCount={runsTotalCount}
+              totalPages={runsTotalPages}
+              truncated={runsTruncated}
+              loading={runsPageLoading || loading}
+              fetchedAt={runsFetchedAt ?? fetchedAt}
+              label="workflow runs"
+              onPageChange={(nextPage) => void loadRunsPage(nextPage)}
+              onPerPageChange={(nextPerPage) => void loadRunsPage(1, nextPerPage)}
+              onRefresh={() => void loadRunsPage(runsPage, runsPerPage)}
+            />
           {/if}
         </section>
 
@@ -1690,8 +1999,10 @@
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
-              {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+              {#if (ctx.releases?.length ?? 0) > 0 || (ctx.releases_pagination?.total_count ?? 0) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatSectionHeaderCount(ctx.releases?.length ?? 0, ctx.releases_pagination?.total_count, ctx.releases_truncated ?? false)}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1717,7 +2028,7 @@
             <EmptyState
               icon={Tag}
               title="No latest release found"
-              hint="{ctx.releases.length} releases are loaded, none of them marked latest."
+              hint="{ctx.releases.length} releases on this page, none of them marked latest (filters apply to the current page)."
               compact
               action={{ label: "Show all releases", onClick: () => (latestReleaseOnly = false) }}
             />
@@ -1764,9 +2075,19 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
-            {/if}
+            <PaginationBar
+              page={releasesPage}
+              perPage={releasesPerPage}
+              totalCount={ctx.releases_pagination?.total_count ?? null}
+              totalPages={ctx.releases_pagination?.total_pages ?? null}
+              truncated={ctx.releases_truncated ?? false}
+              loading={releasesPageLoading || loading}
+              fetchedAt={releasesFetchedAt ?? fetchedAt}
+              label="releases"
+              onPageChange={(nextPage) => void loadReleasesPage(nextPage)}
+              onPerPageChange={(nextPerPage) => void loadReleasesPage(1, nextPerPage)}
+              onRefresh={() => void loadReleasesPage(releasesPage, releasesPerPage)}
+            />
           {/if}
           <ReleasePublish
             releases={ctx.releases ?? []}

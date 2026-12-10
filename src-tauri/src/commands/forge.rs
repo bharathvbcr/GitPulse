@@ -4,35 +4,48 @@ use super::*;
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
-pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
+pub async fn cmd_github_context(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> GitHubContext {
+    // `load_github_context_page` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the
     // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    off_thread(move || {
+        Ok::<_, String>(crate::github::load_github_context_page(
+            &repo_path, page, per_page,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_pagination: None,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        runs_pagination: None,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        issues_pagination: None,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        releases_pagination: None,
+        warnings: Vec::new(),
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -42,9 +55,16 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
 /// here it carries its own failure rather than rejecting, and `checked:
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
-pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
+pub async fn cmd_github_runs(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> crate::github::GitHubRunsReport {
     off_thread(move || {
-        Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(crate::github::load_workflow_runs_report_page(
+            &repo_path, page, per_page,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -56,6 +76,10 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        page: None,
+        per_page: None,
+        total_count: None,
+        total_pages: None,
         error: Some(e),
         went_red: Vec::new(),
     })
@@ -65,9 +89,16 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
 /// [`cmd_github_context`], the report carries its own error state instead of
 /// rejecting: "could not check" must stay distinct from "no alerts".
 #[tauri::command(async)]
-pub async fn cmd_github_dependabot_alerts(repo_path: String) -> DependabotReport {
+pub async fn cmd_github_dependabot_alerts(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> DependabotReport {
     off_thread(move || {
-        Ok::<_, String>(load_dependabot_alerts(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(crate::github::load_dependabot_alerts_page(
+            &repo_path, page, per_page,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -94,13 +125,65 @@ pub async fn cmd_github_author_avatars(
 /// [`cmd_github_dependabot_alerts`], the report carries its own error state
 /// instead of rejecting: "could not check" must stay distinct from "no alerts".
 #[tauri::command(async)]
-pub async fn cmd_github_code_scanning_alerts(repo_path: String) -> CodeScanningReport {
+pub async fn cmd_github_code_scanning_alerts(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> CodeScanningReport {
     off_thread(move || {
-        Ok::<_, String>(load_code_scanning_alerts(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(crate::github::load_code_scanning_alerts_page(
+            &repo_path, page, per_page,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(CodeScanningReport::transport_failure)
+}
+
+/// Paginated pull requests section fetch for independent section navigation.
+#[tauri::command(async)]
+pub async fn cmd_github_prs_page(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::GitHubPrsPage, IpcError> {
+    off_thread(move || Ok(crate::github::load_prs_page(&repo_path, page, per_page))).await
+}
+
+/// Paginated issues section fetch for independent section navigation.
+#[tauri::command(async)]
+pub async fn cmd_github_issues_page(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::GitHubIssuesPage, IpcError> {
+    off_thread(move || Ok(crate::github::load_issues_page(&repo_path, page, per_page))).await
+}
+
+/// Paginated releases section fetch for independent section navigation.
+#[tauri::command(async)]
+pub async fn cmd_github_releases_page(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<crate::github::GitHubReleasesPage, IpcError> {
+    off_thread(move || {
+        Ok(crate::github::load_releases_page(
+            &repo_path, page, per_page,
+        ))
+    })
+    .await
+}
+
+/// Paginated workflow runs section fetch for independent section navigation.
+#[tauri::command(async)]
+pub async fn cmd_github_runs_page(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> crate::github::GitHubRunsReport {
+    cmd_github_runs(repo_path, page, per_page).await
 }
 
 #[tauri::command(async)]
@@ -222,19 +305,35 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
-/// The repository's Actions workflows (`gh workflow list`). A separate,
-/// lazily-loaded command rather than another section of
+/// The repository's Actions workflows (`gh api repos/.../actions/workflows`).
+/// A separate, lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,
 /// and the workflows list is only needed on its own panel.
 #[tauri::command(async)]
-pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
+pub async fn cmd_github_workflows(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> crate::github::actions::WorkflowsReport {
     off_thread(move || {
-        Ok::<_, String>(crate::github::actions::load_workflows_report(&repo_path))
-            .map_err(CommandError::from)
+        Ok::<_, String>(crate::github::actions::load_workflows_report_page(
+            &repo_path, page, per_page,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
     .unwrap_or_else(|e| crate::github::actions::WorkflowsReport::unavailable(false, Some(e)))
+}
+
+/// Paginated workflows section fetch for independent section navigation.
+#[tauri::command(async)]
+pub async fn cmd_github_workflows_page(
+    repo_path: String,
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> crate::github::actions::WorkflowsReport {
+    cmd_github_workflows(repo_path, page, per_page).await
 }
 
 /// Dispatches a workflow (`gh workflow run <selector> --ref <ref>`), after

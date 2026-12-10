@@ -24,6 +24,7 @@
   import { formatError } from "../../ui/formatError";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import PaginationBar from "../PaginationBar.svelte";
 
   let {
     isOpen = false,
@@ -61,7 +62,12 @@
   let jiraBaseUrl = $state("https://acme.atlassian.net");
   let jiraJql = $state("ORDER BY updated DESC");
   let jiraEmail = $state("");
-  let fetchLimit = $state(20);
+  let fetchLimit = $state(25);
+  let trackerPage = $state(1);
+  let trackerTotalCount = $state<number | null>(null);
+  let trackerTotalPages = $state<number | null>(null);
+  let trackerHasNextPage = $state(false);
+  let trackerFetchedAt = $state<number | null>(null);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
 
@@ -153,23 +159,30 @@
     }
   }
 
-  async function handleFetchTrackerIssues() {
+  async function handleFetchTrackerIssues(nextPage = 1, nextPerPage = fetchLimit) {
     busy = true;
     error = null;
     notice = null;
     try {
-      const items =
+      const result =
         trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit)
+          ? await importLinearIssues(linearTeamKey || null, nextPerPage, nextPage)
           : await importJiraIssues({
               siteBaseUrl: jiraBaseUrl,
               jql: jiraJql,
               email: jiraEmail || null,
-              limit: fetchLimit,
+              page: nextPage,
+              perPage: nextPerPage,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = result.items;
+      trackerPage = result.page;
+      fetchLimit = result.per_page;
+      trackerTotalCount = result.total_count;
+      trackerTotalPages = result.total_pages;
+      trackerHasNextPage = result.has_next_page;
+      trackerFetchedAt = Date.now();
+      selectedIds = new Set(result.items.map((item) => item.id));
+      notice = `Fetched ${result.items.length} issue(s) (page ${result.page}${result.total_pages ? ` of ${result.total_pages}` : ""}) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -396,8 +409,8 @@
                 </button>
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
-                <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <span>Per page</span>
+                <input type="number" min="1" max="100" class="gp-field w-16" bind:value={fetchLimit} />
               </label>
             </div>
 
@@ -470,6 +483,19 @@
                   </li>
                 {/each}
               </ul>
+              <PaginationBar
+                page={trackerPage}
+                perPage={fetchLimit}
+                totalCount={trackerTotalCount}
+                totalPages={trackerTotalPages}
+                hasNextPage={trackerHasNextPage}
+                loading={busy}
+                fetchedAt={trackerFetchedAt}
+                label={trackerKind === "linear" ? "Linear issues" : "Jira issues"}
+                onPageChange={(nextPage) => void handleFetchTrackerIssues(nextPage, fetchLimit)}
+                onPerPageChange={(nextPerPage) => void handleFetchTrackerIssues(1, nextPerPage)}
+                onRefresh={() => void handleFetchTrackerIssues(trackerPage, fetchLimit)}
+              />
             </div>
           {/if}
         {/if}

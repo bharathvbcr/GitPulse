@@ -114,4 +114,60 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
   });
+
+  it("forwards explicit page and perPage params for forge context and tracker imports", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
+    await loadForgeContext(repo, { page: 2, perPage: 25 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", {
+      repo,
+      page: 2,
+      perPage: 25,
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      items: [],
+      page: 3,
+      per_page: 25,
+      total_count: null,
+      total_pages: null,
+      has_next_page: false,
+    });
+    await importLinearIssues("ENG", 25, 3, 25);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
+      teamKey: "ENG",
+      limit: 25,
+      page: 3,
+      perPage: 25,
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      items: [],
+      page: 2,
+      per_page: 50,
+      total_count: 120,
+      total_pages: 3,
+      has_next_page: true,
+    });
+    await importJiraIssues({
+      siteBaseUrl: "https://acme.atlassian.net",
+      jql: "project = WAY",
+      page: 2,
+      perPage: 50,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
+      siteBaseUrl: "https://acme.atlassian.net",
+      jql: "project = WAY",
+      email: null,
+      limit: 50,
+      page: 2,
+      perPage: 50,
+    });
+  });
 });

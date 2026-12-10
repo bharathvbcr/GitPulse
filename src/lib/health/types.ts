@@ -164,6 +164,10 @@ export interface DependabotReport {
   slug: string;
   alerts: DependabotAlertInfo[];
   truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
   /**
    * Severity tiers whose alerts are missing because that tier's request failed
    * or the fetch deadline cut it off. Non-empty means `alerts` is a lower
@@ -208,6 +212,10 @@ export interface CodeScanningReport {
   slug: string;
   alerts: CodeScanningAlertInfo[];
   truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
   /** Same contract as {@link DependabotReport.partial_tiers}. */
   partial_tiers?: string[];
   error?: string | null;
@@ -241,6 +249,13 @@ function parseUnavailableReason(value: unknown): GithubUnavailableReason | undef
   throw new Error("health: unavailable_reason was not a known reason");
 }
 
+function optionalPositiveInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return undefined;
+}
+
 function parseGithubSecurityEnvelope<TAlert>(
   value: unknown,
   kind: string,
@@ -251,6 +266,10 @@ function parseGithubSecurityEnvelope<TAlert>(
   slug: string;
   alerts: TAlert[];
   truncated: boolean;
+  page?: number;
+  per_page?: number;
+  total_count?: number;
+  total_pages?: number;
   partial_tiers: string[];
   error?: string | null;
   unavailable_reason?: GithubUnavailableReason;
@@ -282,6 +301,10 @@ function parseGithubSecurityEnvelope<TAlert>(
     slug: typeof value.slug === "string" ? value.slug : "",
     alerts: Array.isArray(value.alerts) ? (value.alerts as TAlert[]) : [],
     truncated: value.truncated === true,
+    page: optionalPositiveInt(value.page),
+    per_page: optionalPositiveInt(value.per_page),
+    total_count: optionalPositiveInt(value.total_count),
+    total_pages: optionalPositiveInt(value.total_pages),
     partial_tiers: stringArray(value.partial_tiers, `${kind} partial_tiers`),
     error: typeof error === "string" ? error : error === null ? null : undefined,
     unavailable_reason: parseUnavailableReason(value.unavailable_reason),

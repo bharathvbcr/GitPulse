@@ -84,6 +84,8 @@
   import { coverageGap, formatHealthReport, formatDeadCodeStatus, observedTotal } from "../health/report";
   import {
     githubAlertsCache,
+    loadCodeScanningAlertsPage,
+    loadDependabotAlertsPage,
     loadGithubAlerts,
   } from "../health/githubAlerts";
   import { buildRunnablePlanSteps, type RunnablePlanStep } from "../terminal/tokenize";
@@ -151,9 +153,15 @@
   let dependabot = $state<DependabotReport | null>(null);
   let dependabotCheckedAt = $state<number | null>(null);
   let dependabotRequestFailed = $state(false);
+  let dependabotPage = $state(1);
+  let dependabotPerPage = $state(50);
+  let dependabotPageLoading = $state(false);
   let codeScanning = $state<CodeScanningReport | null>(null);
   let codeScanningCheckedAt = $state<number | null>(null);
   let codeScanningRequestFailed = $state(false);
+  let codeScanningPage = $state(1);
+  let codeScanningPerPage = $state(50);
+  let codeScanningPageLoading = $state(false);
   let deadSymbols = $state<CodeintelDeadSymbol[]>([]);
   let deadSymbolsAvailable = $state(false);
   let deadSymbolsReason = $state<string | null>(null);
@@ -278,7 +286,7 @@
 
   /** Open Dependabot alerts, for the header badge. */
   let openDependabotCount = $derived(
-    dependabot?.available ? dependabot.alerts.length : 0,
+    dependabot?.available ? (dependabot.total_count ?? dependabot.alerts.length) : 0,
   );
   let dependabotBadgeClass = $derived(
     dependabot?.available ? badgeClassFor(dependabot.alerts) : "",
@@ -288,7 +296,7 @@
   );
   /** Open code scanning alerts, for the header badge. */
   let openCodeScanningCount = $derived(
-    codeScanning?.available ? codeScanning.alerts.length : 0,
+    codeScanning?.available ? (codeScanning.total_count ?? codeScanning.alerts.length) : 0,
   );
   let codeScanningBadgeClass = $derived(
     codeScanning?.available ? badgeClassFor(codeScanning.alerts) : "",
@@ -457,13 +465,13 @@
   }));
   let dependabotCount = $derived.by<SectionCount>(() => ({
     shown: dependabot?.alerts.length ?? 0,
-    total: dependabot?.alerts.length ?? 0,
-    atLeast: dependabot?.truncated === true,
+    total: dependabot?.total_count ?? dependabot?.alerts.length ?? 0,
+    atLeast: dependabot?.truncated === true && dependabot?.total_count == null,
   }));
   let codeScanningCount = $derived.by<SectionCount>(() => ({
     shown: codeScanning?.alerts.length ?? 0,
-    total: codeScanning?.alerts.length ?? 0,
-    atLeast: codeScanning?.truncated === true,
+    total: codeScanning?.total_count ?? codeScanning?.alerts.length ?? 0,
+    atLeast: codeScanning?.truncated === true && codeScanning?.total_count == null,
   }));
 
   /**
@@ -1071,6 +1079,12 @@
     const github = githubAlertsCache.get(path);
     untrack(() => {
       checkingGithub = false;
+      dependabotPage = 1;
+      dependabotPerPage = 50;
+      dependabotPageLoading = false;
+      codeScanningPage = 1;
+      codeScanningPerPage = 50;
+      codeScanningPageLoading = false;
       // The cancelled scan's `finally` no longer releases this; the next scan
       // to start sets it again.
       loading = false;
@@ -1148,6 +1162,48 @@
 
   // Declared last: the first call runs synchronously, during this script.
   onDestroy(currentRepoPath.subscribe((path) => untrack(() => followRepository(path))));
+
+  async function fetchDependabotPage(nextPage: number, nextPerPage = dependabotPerPage) {
+    const repo = $currentRepoPath;
+    if (!repo || dependabotPageLoading) return;
+    dependabotPageLoading = true;
+    try {
+      const { report: nextReport, requestFailed } = await loadDependabotAlertsPage(
+        repo,
+        nextPage,
+        nextPerPage,
+      );
+      if ($currentRepoPath !== repo) return;
+      dependabot = nextReport;
+      dependabotRequestFailed = requestFailed;
+      dependabotCheckedAt = Date.now();
+      dependabotPage = nextReport.page ?? nextPage;
+      dependabotPerPage = nextReport.per_page ?? nextPerPage;
+    } finally {
+      dependabotPageLoading = false;
+    }
+  }
+
+  async function fetchCodeScanningPage(nextPage: number, nextPerPage = codeScanningPerPage) {
+    const repo = $currentRepoPath;
+    if (!repo || codeScanningPageLoading) return;
+    codeScanningPageLoading = true;
+    try {
+      const { report: nextReport, requestFailed } = await loadCodeScanningAlertsPage(
+        repo,
+        nextPage,
+        nextPerPage,
+      );
+      if ($currentRepoPath !== repo) return;
+      codeScanning = nextReport;
+      codeScanningRequestFailed = requestFailed;
+      codeScanningCheckedAt = Date.now();
+      codeScanningPage = nextReport.page ?? nextPage;
+      codeScanningPerPage = nextReport.per_page ?? nextPerPage;
+    } finally {
+      codeScanningPageLoading = false;
+    }
+  }
 
   async function openExternal(url: string) {
     // The shared opener throws on failure (no window.open fallback: inside a
@@ -1258,6 +1314,11 @@
       noun="Dependabot alerts"
       rowCount={dependabot?.alerts.length ?? 0}
       bind:expanded={expandedLists.dependabot}
+      loading={dependabotPageLoading || checkingGithub}
+      fetchedAt={dependabotCheckedAt}
+      onPageChange={(nextPage) => void fetchDependabotPage(nextPage)}
+      onPerPageChange={(nextPerPage) => void fetchDependabotPage(1, nextPerPage)}
+      onRefresh={() => void fetchDependabotPage(dependabotPage, dependabotPerPage)}
       columns={DEPENDABOT_COLUMNS}
       row={dependabotRows}
     />
@@ -1270,6 +1331,11 @@
       noun="code scanning alerts"
       rowCount={codeScanning?.alerts.length ?? 0}
       bind:expanded={expandedLists["code-scanning"]}
+      loading={codeScanningPageLoading || checkingGithub}
+      fetchedAt={codeScanningCheckedAt}
+      onPageChange={(nextPage) => void fetchCodeScanningPage(nextPage)}
+      onPerPageChange={(nextPerPage) => void fetchCodeScanningPage(1, nextPerPage)}
+      onRefresh={() => void fetchCodeScanningPage(codeScanningPage, codeScanningPerPage)}
       columns={CODE_SCANNING_COLUMNS}
       row={codeScanningRows}
     />
@@ -1308,12 +1374,12 @@
            open severity. -->
       {#if openDependabotCount > 0}
         <span class={`shrink-0 ${dependabotBadgeClass}`}>
-          · Dependabot {openDependabotCount}{dependabot?.truncated ? "+" : ""}
+          · Dependabot {openDependabotCount}{dependabot?.truncated && dependabot?.total_count == null ? "+" : ""}
         </span>
       {/if}
       {#if openCodeScanningCount > 0}
         <span class={`shrink-0 ${codeScanningBadgeClass}`}>
-          · Code scanning {openCodeScanningCount}{codeScanning?.truncated ? "+" : ""}
+          · Code scanning {openCodeScanningCount}{codeScanning?.truncated && codeScanning?.total_count == null ? "+" : ""}
         </span>
       {/if}
     {/snippet}
