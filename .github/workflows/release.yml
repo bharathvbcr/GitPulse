@@ -871,7 +871,7 @@ jobs:
           bun tauri bundle --target universal-apple-darwin ${extra[@]+"${extra[@]}"}
 
       - name: Inspect macOS Universal App Bundle
-        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+        run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
@@ -1082,22 +1082,202 @@ jobs:
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
         run: node scripts/release-state.mjs attest
 
+  # Post-upload macOS verification: downloads the final draft .dmg, .app.tar.gz,
+  # and SHA256SUMS.txt directly from GitHub, checks digests, mounts the DMG
+  # read-only, extracts the app archive, and runs inspectAppBundle with
+  # `codesign --verify --deep --strict` on both bundles. Kept read-only
+  # (`contents: read`) so only `verify` updates draft release notes.
+  verify-macos:
+    name: Verify Draft macOS Installers
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    runs-on: macos-latest
+    # Sized generously for downloads, hdiutil mount, tar extraction, and deep
+    # codesign verification (note macOS runners can also queue 12-19 minutes
+    # between jobs, see the macos-frontend note above).
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Release Tag for macOS Verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Confirm macOS Verification Tools
+        run: |
+          set -euo pipefail
+          command -v gh
+          command -v hdiutil
+          command -v codesign
+          command -v tar
+
+      - name: Download And Verify Draft macOS Installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+          RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/macos-verify
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+          import path from "node:path";
+          import { parseTag } from "./scripts/check-release-version.mjs";
+          import {
+            EXPECTED_BUNDLE_IDENTIFIER,
+            PLATFORM_INSTALLERS,
+            credentialFreeEnv,
+            declaredBinaryNames,
+            inspectAppBundle,
+            supplementNames,
+          } from "./scripts/check-release-assets.mjs";
+          import { fetchReleaseAsset, verifyChecksumsManifest } from "./scripts/release-state.mjs";
+
+          const repo = process.env.GH_REPO ?? "";
+          const releaseId = process.env.RELEASE_ID ?? "";
+          const downloadDir = process.env.RELEASE_DOWNLOAD_DIR ?? "";
+          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
+          if (!parsed.ok) throw new Error(parsed.reason);
+          const version = parsed.version;
+          const binaries = declaredBinaryNames(readFileSync("src-tauri/Cargo.toml", "utf8"));
+
+          const releaseRes = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], {
+            encoding: "utf8",
+            maxBuffer: 4 * 1024 * 1024,
+            env: { ...process.env, GH_PROMPT_DISABLED: "1" },
+          });
+          if (releaseRes.status !== 0) {
+            throw new Error(`gh api failed to read draft release ${releaseId}: ${(releaseRes.stderr ?? "").trim()}`);
+          }
+          const release = JSON.parse(releaseRes.stdout);
+          if (release.draft !== true || String(release.id) !== releaseId) {
+            throw new Error(`Release ${releaseId} is not the expected mutable draft`);
+          }
+          const allAssets = (release.assets ?? []).map((asset) => ({
+            id: asset.id,
+            name: String(asset.name),
+            size: asset.size,
+            digest: String(asset.digest ?? "").toLowerCase(),
+          }));
+          const byName = new Map(allAssets.map((asset) => [asset.name, asset]));
+          const [dmgName, appTarName] = PLATFORM_INSTALLERS["macos-latest"](version);
+          const sumsName = supplementNames(version).checksums;
+
+          const sha256File = (file) => `sha256:${createHash("sha256").update(readFileSync(file)).digest("hex")}`;
+
+          mkdirSync(downloadDir, { recursive: true });
+          const work = mkdtempSync(path.join(downloadDir, "verify-"));
+          const mountDir = path.join(work, "dmg-mount");
+          const extractDir = path.join(work, "app-tar");
+          let mounted = false;
+
+          try {
+            const downloaded = new Map();
+            for (const name of [dmgName, appTarName, sumsName]) {
+              const asset = byName.get(name);
+              if (!asset) throw new Error(`Draft is missing ${name}`);
+              const dest = path.join(work, name);
+              fetchReleaseAsset({ repo, asset, dest });
+              const gotSize = statSync(dest).size;
+              if (gotSize !== asset.size) {
+                throw new Error(`${name} downloaded ${gotSize} bytes, expected ${asset.size}`);
+              }
+              const gotDigest = sha256File(dest);
+              if (gotDigest !== asset.digest) {
+                throw new Error(`${name} SHA-256 mismatch (${gotDigest} vs ${asset.digest})`);
+              }
+              downloaded.set(name, { path: dest, digest: gotDigest });
+            }
+
+            const sumsText = readFileSync(downloaded.get(sumsName).path, "utf8");
+            const parsedSums = verifyChecksumsManifest({ version, assets: allAssets, manifestText: sumsText });
+            for (const name of [dmgName, appTarName]) {
+              if (parsedSums.get(name) !== downloaded.get(name).digest) {
+                throw new Error(`Downloaded ${name} does not match ${sumsName}`);
+              }
+            }
+
+            const safeEnv = credentialFreeEnv(process.env);
+            mkdirSync(mountDir, { recursive: true });
+            const attach = spawnSync("hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir, downloaded.get(dmgName).path], {
+              encoding: "utf8",
+              env: safeEnv,
+            });
+            if (attach.status !== 0) {
+              throw new Error(`hdiutil attach failed for ${dmgName}: ${(attach.stderr || attach.stdout || "").trim()}`);
+            }
+            mounted = true;
+
+            mkdirSync(extractDir, { recursive: true });
+            const untar = spawnSync("tar", ["-xzf", downloaded.get(appTarName).path, "-C", extractDir], {
+              encoding: "utf8",
+              env: safeEnv,
+            });
+            if (untar.status !== 0) {
+              throw new Error(`tar extraction failed for ${appTarName}: ${(untar.stderr || untar.stdout || "").trim()}`);
+            }
+
+            for (const [label, appPath] of [
+              [dmgName, path.join(mountDir, "Waylode.app")],
+              [appTarName, path.join(extractDir, "Waylode.app")],
+            ]) {
+              const verdict = inspectAppBundle({
+                appPath,
+                binaries,
+                universal: true,
+                expectedVersion: version,
+                expectedIdentifier: EXPECTED_BUNDLE_IDENTIFIER,
+                verifySignature: true,
+              });
+              if (!verdict.ok) {
+                throw new Error(`${label} verification failed: ${verdict.violations.join("; ")}`);
+              }
+              console.log(`OK: ${label} verified (universal Mach-O, Info.plist, no source maps, codesign --verify --deep --strict)`);
+            }
+
+            for (const [name, entry] of downloaded) {
+              if (sha256File(entry.path) !== entry.digest) {
+                throw new Error(`${name} changed during verification`);
+              }
+            }
+          } finally {
+            if (mounted) {
+              const safeEnv = credentialFreeEnv(process.env);
+              const detach = spawnSync("hdiutil", ["detach", mountDir], { encoding: "utf8", env: safeEnv });
+              if (detach.status !== 0) {
+                spawnSync("hdiutil", ["detach", "-force", mountDir], { encoding: "utf8", env: safeEnv });
+              }
+            }
+            rmSync(work, { recursive: true, force: true });
+          }
+          NODE
+
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, verify-macos]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
     if: always()
     runs-on: ubuntu-latest
-    # Seven bundles are downloaded and opened before the notes are written.
-    # That check has one 10-minute budget (BUNDLE_CHECK_BUDGET_MS in
-    # scripts/release-state.mjs) and refuses by name when it runs out; with
+    # Eleven bundles on stable (nine on beta) are downloaded and opened before
+    # the notes are written (only the macOS DMG is opened on macOS in
+    # verify-macos). That check has one 15-minute budget (BUNDLE_CHECK_BUDGET_MS
+    # in scripts/release-state.mjs) and refuses by name when it runs out; with
     # 3 minutes of setup and
     # 10 minutes for the 10 bounded gh/git calls finalize makes around it, it
     # fits here with 2 minutes to spare (release-workflow.test.ts counts the
-    # calls). Ten minutes was sized for the metadata check.
-    timeout-minutes: 25
+    # calls).
+    timeout-minutes: 30
     permissions:
       # `contents: write` is the *minimum* that works here, not a convenience:
       # the REST releases API only lists draft releases for callers with push
@@ -1119,6 +1299,7 @@ jobs:
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
+          echo "verify-macos job result: ${{ needs.verify-macos.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
             exit 1
@@ -1147,6 +1328,10 @@ jobs:
             echo "::error::Checksums or SBOMs were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
+          if [ "${{ needs.verify-macos.result }}" != "success" ]; then
+            echo "::error::Post-upload macOS draft verification concluded ${{ needs.verify-macos.result }}. The draft release for $RELEASE_TAG is NOT verified — do not publish it."
+            exit 1
+          fi
 
       - name: Checkout Release Tag for Verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1159,15 +1344,18 @@ jobs:
         with:
           node-version: 22
 
-      # The bundle check opens MSI and NSIS installers with 7-Zip, which the
-      # ubuntu-24.04 image ships (p7zip-full, a transitional package that
-      # pulls in 7zip). Nothing is installed here: a missing tool must fail
-      # this step by name, not be papered over.
+      # The bundle check opens MSI and NSIS installers with 7-Zip, RPMs with
+      # rpm2cpio + cpio, and AppImages with offset-based unsquashfs. Nothing is
+      # installed here: a missing tool must fail this step by name, not be
+      # papered over.
       - name: Confirm Bundle Inspection Tools
         run: |
           set -euo pipefail
           command -v 7z
           command -v gh
+          command -v rpm2cpio
+          command -v cpio
+          command -v unsquashfs
 
       - name: Verify Draft Assets And Apply Changelog Notes
         env:
@@ -1182,15 +1370,15 @@ jobs:
           # A beta ships no rpm (see "Bundle Targets For This Version").
           if [[ "$RELEASE_TAG" == *-beta.* ]]; then
             installers="All ten installers (a beta ships no .rpm)"
-            unopened="The dmg and both AppImages are not opened."
+            opened_summary="All ten uploaded installers were downloaded from the draft, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened across Ubuntu and macOS: both debs, both AppImages, both MSIs, both NSIS installers, the macOS app archive, and the mounted macOS DMG each hold every [[bin]] in src-tauri/Cargo.toml for their architecture, carry no source maps, and both macOS bundles passed codesign --verify --deep --strict."
           else
             installers="All twelve installers"
-            unopened="The dmg, both rpms and both AppImages are not opened."
+            opened_summary="All twelve uploaded installers were downloaded from the draft, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened across Ubuntu and macOS: both debs, both rpms, both AppImages, both MSIs, both NSIS installers, the macOS app archive, and the mounted macOS DMG each hold every [[bin]] in src-tauri/Cargo.toml for their architecture, carry no source maps, and both macOS bundles passed codesign --verify --deep --strict."
           fi
           {
             echo "### Release $RELEASE_TAG — draft verified"
             echo
             echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
-            echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
+            echo "$opened_summary"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

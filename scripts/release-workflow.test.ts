@@ -175,7 +175,7 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify-macos", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
@@ -216,10 +216,13 @@ describe("release workflow contracts", () => {
     expect(job("macos-bundle")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify-macos"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
+    expect(writeGrants(job("verify-macos"))).toEqual([]);
+    expect(needs("verify-macos")).toContain("attest");
+    expect(needs("verify-macos")).toContain("tests");
   });
 
   it("uses exact asset-manifest verification after the matrix completes", () => {
@@ -332,7 +335,7 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -374,26 +377,49 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   const finalize = verify.indexOf("node scripts/release-state.mjs finalize");
   expect(finalize).toBeGreaterThan(0);
   // finalize refuses to run without a download directory, so it must be set
-  // in the same step; and ten minutes was sized before seven downloads.
+  // in the same step; and ten minutes was sized before eleven downloads.
   const step = verify.slice(verify.lastIndexOf("      - name:", finalize), finalize);
   expect(step).toContain("RELEASE_DOWNLOAD_DIR: ${{ runner.temp }}/bundles");
-  expect(verify).toContain("timeout-minutes: 25");
+  expect(verify).toContain("timeout-minutes: 30");
   expect(verify).not.toContain("timeout-minutes: 10");
-  // 7-Zip opens MSI and NSIS; it ships on the image (p7zip-full pulls in
-  // 7zip), so nothing is installed and a missing tool fails by name.
+  // 7-Zip, rpm2cpio/cpio, and unsquashfs open MSI/NSIS, RPM, and AppImage;
+  // nothing is installed and a missing tool fails by name.
   expect(verify).not.toMatch(/apt-get|apt install|msitools/);
   // One `command -v` per tool: `command -v a b` exits 0 when only one is found.
-  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n/);
-  expect(verify).toContain("The dmg, both rpms and both AppImages are not opened.");
+  expect(verify.slice(0, finalize)).toMatch(/command -v 7z\n\s+command -v gh\n\s+command -v rpm2cpio\n\s+command -v cpio\n\s+command -v unsquashfs\n/);
+  expect(verify).not.toContain("are not opened.");
   // A beta ships no rpm (scripts/check-release-assets.mjs bundleArgs), and the
   // summary says so rather than claiming twelve installers and two rpms.
   expect(verify).toContain('if [[ "$RELEASE_TAG" == *-beta.* ]]; then');
   expect(verify).toContain("All ten installers (a beta ships no .rpm)");
-  expect(verify).toContain("The dmg and both AppImages are not opened.");
+  expect(verify).toContain("All twelve uploaded installers were downloaded from the draft");
+  expect(verify).toContain("All ten uploaded installers were downloaded from the draft");
+  expect(verify).toContain("codesign --verify --deep --strict");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
   expect(stateScript).toContain('declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")');
   expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
+});
+
+it("verifies uploaded draft macOS DMG and app archive on macOS with read-only permissions and DMG detach cleanup", () => {
+  const verifyMacos = job("verify-macos");
+  expect(verifyMacos).toContain("runs-on: macos-latest");
+  expect(writeGrants(verifyMacos)).toEqual([]);
+  expect(verifyMacos).toContain("contents: read");
+  const limit = Number(/^ {4}timeout-minutes:\s*(\d+)/m.exec(verifyMacos)?.[1]);
+  expect(limit).toBeGreaterThanOrEqual(20);
+  expect(limit).toBeLessThanOrEqual(60);
+  expect(verifyMacos).toContain("command -v gh");
+  expect(verifyMacos).toContain("command -v hdiutil");
+  expect(verifyMacos).toContain("command -v codesign");
+  expect(verifyMacos).toContain("command -v tar");
+  expect(verifyMacos).toContain("fetchReleaseAsset");
+  expect(verifyMacos).toContain("verifyChecksumsManifest");
+  expect(verifyMacos).toContain('"attach", "-nobrowse", "-readonly"');
+  expect(verifyMacos).toContain('"detach"');
+  expect(verifyMacos).toContain("finally {");
+  expect(verifyMacos).toContain("inspectAppBundle");
+  expect(verifyMacos).toContain("verifySignature: true");
 });
 
 /**
@@ -493,8 +519,9 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, verify-macos]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain('if [ "${{ needs.verify-macos.result }}" != "success" ]; then');
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {
@@ -591,7 +618,7 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   expect(bundle).toContain('*) echo "::error::$file is not universal ($archs)."; exit 1 ;;');
   expect(bundle).toContain("bun tauri bundle --target universal-apple-darwin");
   expect(bundle).not.toContain("tauri build");
-  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");
+  expect(bundle).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal --verify-signature");
   expect(bundle).toContain("node scripts/check-ptyd-release.mjs --binary src-tauri/target/universal-apple-darwin/release/waylode-ptyd");
   // The names are read from the upload steps, and each download asks for what
   // the job before it uploaded. Only the bundle job's artifact matches what

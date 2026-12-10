@@ -164,10 +164,15 @@ export function parseTag(tag) {
  */
 export const BETA_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "nsis", "msi"]);
 
+/** The full explicit bundle target list including RPM (used alongside `bundleArgs` which omits RPM on beta Linux legs). */
+export const ALL_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "rpm", "nsis", "msi"]);
+
 /**
  * The bundle target rules the app version and `bundle.targets` must meet
- * together. Checked on every run so a beta cannot build with `"rpm"` or `"all"`,
- * and a stable release cannot accidentally ship without `.rpm`.
+ * together. Checked on every run so a beta cannot use `"all"` (while allowing
+ * either `BETA_BUNDLE_TARGETS` or `ALL_BUNDLE_TARGETS`, since release/CI Linux
+ * legs pass `--bundles deb,appimage` via `bundleArgs` on prereleases), and a
+ * stable release cannot accidentally ship without `.rpm`.
  *
  * @param {string} version the agreed app version
  * @param {string} tauriConfPath
@@ -185,23 +190,23 @@ export function checkBundleTargets(version, tauriConfPath) {
   } catch {
     return [];
   }
+  const matchesList = (/** @type {readonly string[]} */ expectedList) =>
+    Array.isArray(targets)
+    && targets.every((t) => typeof t === "string")
+    && new Set(targets).size === targets.length
+    && JSON.stringify([...targets].sort()) === JSON.stringify([...expectedList].sort());
   if (parsed.beta !== null) {
-    const expected = [...BETA_BUNDLE_TARGETS].sort();
-    const valid =
-      Array.isArray(targets)
-      && targets.every((t) => typeof t === "string")
-      && new Set(targets).size === targets.length
-      && JSON.stringify([...targets].sort()) === JSON.stringify(expected);
+    const valid = matchesList(BETA_BUNDLE_TARGETS) || matchesList(ALL_BUNDLE_TARGETS);
     if (!valid) {
       return [
-        `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
+        `beta ${version} needs bundle.targets = ${JSON.stringify([...BETA_BUNDLE_TARGETS])} (or ${JSON.stringify([...ALL_BUNDLE_TARGETS])}) in src-tauri/tauri.conf.json (found ${JSON.stringify(hasTargets ? targets : null)}): RPM rejects "-" in -beta.N versions`,
       ];
     }
     return [];
   }
-  if (hasTargets && targets !== "all") {
+  if (hasTargets && targets !== "all" && !matchesList(ALL_BUNDLE_TARGETS)) {
     return [
-      `stable ${version} must set bundle.targets = "all" in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
+      `stable ${version} must set bundle.targets = "all" (or include "rpm") in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
     ];
   }
   return [];

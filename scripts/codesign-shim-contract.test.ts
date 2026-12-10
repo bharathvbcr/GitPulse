@@ -152,14 +152,20 @@ describe("universal-build codesign shim", () => {
       expect(recorded[0]).toContain("-d");
     });
 
-    it("skips a helper that is not in the directory rather than inventing a file", () => {
-      const recorded = withRecorder((dir, env) => {
+    it("fails immediately without signing the main binary when any declared helper is missing", () => {
+      const outcome = withRecorder((dir, env) => {
         writeFileSync(join(dir, MAIN_BINARY), "");
-        execFileSync(shimPath, signArgs(join(dir, MAIN_BINARY)), { env: { ...process.env, ...env } });
-        return readFileSync(env.RECORD as string, "utf8").trim().split("\n");
+        const result = spawnSync(shimPath, signArgs(join(dir, MAIN_BINARY)), {
+          encoding: "utf8",
+          env: { ...process.env, ...env },
+        });
+        const logExists = existsSync(env.RECORD as string);
+        return { status: result.status, stderr: result.stderr, logExists };
       });
-      expect(recorded).toHaveLength(1);
-      expect(recorded[0].endsWith(`/${MAIN_BINARY}`) || recorded[0].endsWith(` ${MAIN_BINARY}`)).toBe(true);
+      expect(outcome.status).not.toBe(0);
+      expect(outcome.stderr).toMatch(/missing declared nested helper/);
+      expect(outcome.stderr).toContain(helpers[0]);
+      expect(outcome.logExists).toBe(false);
     });
   });
 
