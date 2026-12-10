@@ -17,7 +17,7 @@ import type {
 } from "../isolation/types";
 
 export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
-  posture: "native",
+  posture: "contained",
   runtime: "auto",
   egress: {
     mode: "open",

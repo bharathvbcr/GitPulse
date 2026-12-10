@@ -13,20 +13,27 @@
 //!     loopback, RFC1918, link-local, CGNAT, ULA, NAT64 (`64:ff9b::/96`), IPv4-compatible
 //!     (`::a.b.c.d`), 6to4 (`2002::/16`), benchmark (`198.18.0.0/15`), IPv4-mapped
 //!     (`::ffff:...`), and cloud metadata SSRF targets, dialing the validated IP directly.
-//! - Credential injection in v1 is strictly bound to exact `http://` (plain HTTP /
-//!   local reverse-proxy) origins: HTTPS `CONNECT` tunnels pass end-to-end encrypted
-//!   without MITM header injection (so HTTPS provider auth inside containers requires
-//!   a TLS reverse-proxy route or container-side login).
+//! - Forward-proxy credential injection is strictly bound to exact `http://`
+//!   origins (`matching_credential_headers`), and HTTPS `CONNECT` tunnels pass
+//!   end-to-end encrypted without MITM header injection.
+//! - For bound HTTPS provider API endpoints (`api.anthropic.com`, `api.openai.com`,
+//!   `api.x.ai`, `generativelanguage.googleapis.com`, etc.), the proxy also exposes
+//!   authenticated local reverse-proxy routes (`/_waylode_proxy/<auth_token>/<slug>/...`).
+//!   Children receive provider base-URL overrides (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`,
+//!   `XAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`) plus `waylode-proxy-placeholder:<VAR>`,
+//!   and the host proxy strips the placeholder, injects the real credential header, and
+//!   originates TLS to the validated upstream origin using `rustls`.
 //! - Every decision is recorded in a bounded ring buffer (`EgressAuditLog`) with
 //!   secrets redacted.
 
 use crate::isolation::policy::{EgressMode, EgressPolicy};
 use base64::Engine as _;
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use url::Url;
@@ -357,17 +364,38 @@ pub fn evaluate_egress_host(
 
 /// Finds matching [`CredentialBinding`] entries whose `allowed_origins` exactly contain `origin`.
 ///
-/// Only injects on `http://` origins (plain HTTP reverse-proxy / local endpoint), never on
+/// Only injects on `http://` origins (plain HTTP forward-proxy / local endpoint), never on
 /// plaintext port-443 upgrades.
 pub fn matching_credential_headers<'a>(
     policy: &'a EgressPolicy,
     secrets: &'a ProxySecretStore,
     origin: &str,
 ) -> Vec<(String, String)> {
+    matching_credential_headers_inner(policy, secrets, origin, false)
+}
+
+/// Finds matching [`CredentialBinding`] entries for a local reverse-proxy route whose
+/// upstream origin may be `https://` (TLS originated by the host proxy) or `http://`.
+pub fn matching_credential_headers_for_reverse_proxy<'a>(
+    policy: &'a EgressPolicy,
+    secrets: &'a ProxySecretStore,
+    upstream_origin: &str,
+) -> Vec<(String, String)> {
+    matching_credential_headers_inner(policy, secrets, upstream_origin, true)
+}
+
+fn matching_credential_headers_inner<'a>(
+    policy: &'a EgressPolicy,
+    secrets: &'a ProxySecretStore,
+    origin: &str,
+    allow_https: bool,
+) -> Vec<(String, String)> {
     let Some(norm_origin) = canonical_origin(origin) else {
         return Vec::new();
     };
-    if !norm_origin.starts_with("http://") {
+    let scheme_ok =
+        norm_origin.starts_with("http://") || (allow_https && norm_origin.starts_with("https://"));
+    if !scheme_ok {
         return Vec::new();
     }
     let mut headers = Vec::new();
@@ -391,6 +419,84 @@ pub fn matching_credential_headers<'a>(
         }
     }
     headers
+}
+
+/// Path prefix used for local reverse-proxy origin mapping on the loopback egress proxy.
+pub const REVERSE_PROXY_PREFIX: &str = "/_waylode_proxy/";
+
+/// Maps a local reverse-proxy path slug to an upstream provider origin and optional
+/// provider base-URL environment variable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReverseProxyRoute {
+    pub slug: String,
+    pub upstream_origin: String,
+    pub base_url_env_var: Option<String>,
+}
+
+fn known_provider_route_meta(canonical: &str) -> Option<(&'static str, &'static str)> {
+    match canonical {
+        "https://api.anthropic.com" => Some(("anthropic", "ANTHROPIC_BASE_URL")),
+        "https://api.openai.com" => Some(("openai", "OPENAI_BASE_URL")),
+        "https://api.x.ai" => Some(("xai", "XAI_BASE_URL")),
+        "https://generativelanguage.googleapis.com" => Some(("gemini", "GOOGLE_GEMINI_BASE_URL")),
+        _ => None,
+    }
+}
+
+/// Derives deterministic local reverse-proxy routes from `policy.credential_bindings`.
+pub fn reverse_proxy_routes_for_policy(policy: &EgressPolicy) -> Vec<ReverseProxyRoute> {
+    let mut routes: Vec<ReverseProxyRoute> = Vec::new();
+    let mut seen_origins: Vec<String> = Vec::new();
+    let mut custom_idx = 0usize;
+
+    for binding in &policy.credential_bindings {
+        for raw_origin in &binding.allowed_origins {
+            let Some(canon) = canonical_origin(raw_origin) else {
+                continue;
+            };
+            if seen_origins.contains(&canon) {
+                continue;
+            }
+            seen_origins.push(canon.clone());
+            if let Some((slug, env_var)) = known_provider_route_meta(&canon) {
+                routes.push(ReverseProxyRoute {
+                    slug: slug.to_owned(),
+                    upstream_origin: canon,
+                    base_url_env_var: Some(env_var.to_owned()),
+                });
+            } else {
+                let slug = format!("origin-{custom_idx}");
+                custom_idx += 1;
+                routes.push(ReverseProxyRoute {
+                    slug,
+                    upstream_origin: canon,
+                    base_url_env_var: None,
+                });
+            }
+        }
+    }
+    routes
+}
+
+/// Builds the local reverse-proxy base URL for a route slug.
+pub fn reverse_proxy_base_url(
+    proxy_host_port: &str,
+    auth_token: Option<&str>,
+    slug: &str,
+) -> String {
+    let authority = proxy_host_port
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host_port)| host_port)
+        .unwrap_or(authority);
+    match auth_token.filter(|t| !t.is_empty()) {
+        Some(tok) => format!("http://{authority}{REVERSE_PROXY_PREFIX}{tok}/{slug}"),
+        None => format!("http://{authority}{REVERSE_PROXY_PREFIX}{slug}"),
+    }
 }
 
 /// Builds a sanitized child environment map:
@@ -417,6 +523,28 @@ pub fn sanitized_child_env(
         "all_proxy",
     ] {
         out.insert(key.to_owned(), proxy_url.to_owned());
+    }
+    out
+}
+
+/// Extends [`sanitized_child_env`] by also setting provider base-URL environment variables
+/// (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `XAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`)
+/// pointing at the authenticated local reverse-proxy routes for any bound HTTPS provider
+/// origins present in `policy.credential_bindings`.
+pub fn sanitized_child_env_with_reverse_proxy(
+    base_env: &[(String, String)],
+    policy: &EgressPolicy,
+    proxy_url: &str,
+    auth_token: Option<&str>,
+) -> HashMap<String, String> {
+    let mut out = sanitized_child_env(base_env, policy, proxy_url);
+    for route in reverse_proxy_routes_for_policy(policy) {
+        if let Some(env_var) = route.base_url_env_var {
+            out.insert(
+                env_var,
+                reverse_proxy_base_url(proxy_url, auth_token, &route.slug),
+            );
+        }
     }
     out
 }
@@ -722,6 +850,22 @@ async fn handle_client(
 
     let mut client = reader.into_inner();
 
+    if !method.eq_ignore_ascii_case("CONNECT") && target.starts_with(REVERSE_PROXY_PREFIX) {
+        return handle_reverse_proxy_request(
+            client,
+            &method,
+            &target,
+            &version,
+            &head_lines,
+            &policy,
+            &secrets,
+            &audit,
+            auth_token.as_deref().map(String::as_str),
+            allow_loopback_for_test,
+        )
+        .await;
+    }
+
     if !check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str)) {
         audit.record(EgressAuditEntry {
             timestamp_secs: now_secs(),
@@ -938,6 +1082,344 @@ async fn handle_client(
         .map_err(|e| format!("upstream write error: {e}"))?;
 
     let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_reverse_proxy_request(
+    mut client: TcpStream,
+    method: &str,
+    target: &str,
+    version: &str,
+    head_lines: &[String],
+    policy: &EgressPolicy,
+    secrets: &ProxySecretStore,
+    audit: &EgressAuditLog,
+    expected_token: Option<&str>,
+    allow_loopback_for_test: bool,
+) -> Result<(), String> {
+    let rest = target
+        .strip_prefix(REVERSE_PROXY_PREFIX)
+        .unwrap_or_default();
+    let after_token = match expected_token {
+        Some(expected) => {
+            let Some((provided_tok, remainder)) = rest.split_once('/') else {
+                audit.record(EgressAuditEntry {
+                    timestamp_secs: now_secs(),
+                    method: method.to_owned(),
+                    target_host: String::new(),
+                    target_origin: String::new(),
+                    decision: EgressDecision::BlockedUnauthorized,
+                    credential_injected: false,
+                    detail: "missing reverse-proxy session token".into(),
+                });
+                let _ = write_error_response(
+                    &mut client,
+                    407,
+                    "Proxy Authentication Required",
+                    "Reverse-proxy authentication required",
+                )
+                .await;
+                return Ok(());
+            };
+            if !ct_eq(provided_tok.as_bytes(), expected.as_bytes()) {
+                audit.record(EgressAuditEntry {
+                    timestamp_secs: now_secs(),
+                    method: method.to_owned(),
+                    target_host: String::new(),
+                    target_origin: String::new(),
+                    decision: EgressDecision::BlockedUnauthorized,
+                    credential_injected: false,
+                    detail: "invalid reverse-proxy session token".into(),
+                });
+                let _ = write_error_response(
+                    &mut client,
+                    407,
+                    "Proxy Authentication Required",
+                    "Reverse-proxy authentication required",
+                )
+                .await;
+                return Ok(());
+            }
+            remainder
+        }
+        None => rest,
+    };
+
+    let (slug, upstream_path_and_query) = match after_token.split_once('/') {
+        Some((s, tail)) => (s, format!("/{tail}")),
+        None => match after_token.split_once('?') {
+            Some((s, q)) => (s, format!("/?{q}")),
+            None => (after_token, "/".to_owned()),
+        },
+    };
+
+    let routes = reverse_proxy_routes_for_policy(policy);
+    let Some(route) = routes.into_iter().find(|r| r.slug == slug) else {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method: method.to_owned(),
+            target_host: String::new(),
+            target_origin: String::new(),
+            decision: EgressDecision::BlockedInvalidTarget,
+            credential_injected: false,
+            detail: format!("unknown reverse-proxy route '{slug}'"),
+        });
+        let _ = write_error_response(&mut client, 404, "Not Found", "Unknown reverse-proxy route")
+            .await;
+        return Ok(());
+    };
+
+    let Ok(upstream_url) = Url::parse(&route.upstream_origin) else {
+        let _ =
+            write_error_response(&mut client, 400, "Bad Request", "Invalid upstream origin").await;
+        return Ok(());
+    };
+    let host = upstream_url
+        .host_str()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+        .to_owned();
+    let is_https = upstream_url.scheme().eq_ignore_ascii_case("https");
+    let port = upstream_url
+        .port_or_known_default()
+        .unwrap_or(if is_https { 443 } else { 80 });
+    let origin = route.upstream_origin.clone();
+
+    let host_decision = evaluate_egress_host(policy, &host, allow_loopback_for_test);
+    if host_decision != EgressDecision::Allowed {
+        audit.record(EgressAuditEntry {
+            timestamp_secs: now_secs(),
+            method: method.to_owned(),
+            target_host: host.clone(),
+            target_origin: origin,
+            decision: host_decision,
+            credential_injected: false,
+            detail: format!("blocked reverse-proxy request to {host}"),
+        });
+        let _ = write_error_response(
+            &mut client,
+            403,
+            "Forbidden",
+            "Blocked by Waylode egress policy",
+        )
+        .await;
+        return Ok(());
+    }
+
+    let validated_addrs =
+        match resolve_and_validate_addrs(&host, port, allow_loopback_for_test).await {
+            Ok(addrs) => addrs,
+            Err((decision, detail)) => {
+                audit.record(EgressAuditEntry {
+                    timestamp_secs: now_secs(),
+                    method: method.to_owned(),
+                    target_host: host.clone(),
+                    target_origin: origin,
+                    decision,
+                    credential_injected: false,
+                    detail,
+                });
+                let _ = write_error_response(
+                    &mut client,
+                    403,
+                    "Forbidden",
+                    "Blocked by Waylode egress policy",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+    let injected_headers = matching_credential_headers_for_reverse_proxy(policy, secrets, &origin);
+    audit.record(EgressAuditEntry {
+        timestamp_secs: now_secs(),
+        method: method.to_owned(),
+        target_host: host.clone(),
+        target_origin: origin.clone(),
+        decision: EgressDecision::Allowed,
+        credential_injected: !injected_headers.is_empty(),
+        detail: "reverse-proxy request forwarded".into(),
+    });
+
+    let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+
+    let mut outbound_req = format!("{method} {upstream_path_and_query} {version}\r\n");
+    outbound_req.push_str(&format!("Host: {host_header}\r\n"));
+
+    let injected_names: Vec<String> = injected_headers
+        .iter()
+        .map(|(k, _)| k.to_ascii_lowercase())
+        .collect();
+    let mut saw_connection = false;
+    for header in head_lines.iter().skip(1) {
+        let lower = header.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:")
+            || lower.starts_with("proxy-authorization:")
+            || lower.starts_with("host:")
+        {
+            continue;
+        }
+        if let Some((name, _)) = header.split_once(':') {
+            if injected_names.contains(&name.trim().to_ascii_lowercase()) {
+                continue;
+            }
+            if name.trim().eq_ignore_ascii_case("connection") {
+                saw_connection = true;
+            }
+        }
+        outbound_req.push_str(header);
+        outbound_req.push_str("\r\n");
+    }
+    if !saw_connection {
+        outbound_req.push_str("Connection: close\r\n");
+    }
+    for (name, val) in &injected_headers {
+        outbound_req.push_str(&format!("{name}: {val}\r\n"));
+    }
+    outbound_req.push_str("\r\n");
+
+    let mut upstream = TcpStream::connect(validated_addrs.as_slice())
+        .await
+        .map_err(|e| format!("reverse-proxy upstream connect failed: {e}"))?;
+
+    if is_https {
+        proxy_https_upstream(&mut client, upstream, &host, outbound_req.as_bytes()).await
+    } else {
+        upstream
+            .write_all(outbound_req.as_bytes())
+            .await
+            .map_err(|e| format!("reverse-proxy upstream write error: {e}"))?;
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+        Ok(())
+    }
+}
+
+async fn flush_tls_writes(
+    conn: &mut rustls::ClientConnection,
+    upstream: &mut TcpStream,
+) -> Result<(), String> {
+    let mut buf = Vec::new();
+    while conn.wants_write() {
+        buf.clear();
+        conn.write_tls(&mut buf)
+            .map_err(|e| format!("TLS write_tls failed: {e}"))?;
+        if !buf.is_empty() {
+            upstream
+                .write_all(&buf)
+                .await
+                .map_err(|e| format!("TLS upstream socket write failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+async fn proxy_https_upstream(
+    client: &mut TcpStream,
+    mut upstream: TcpStream,
+    host: &str,
+    outbound_head: &[u8],
+) -> Result<(), String> {
+    let tls_config = crate::remote::tunnel::relay_tls_client_config()?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+        .map_err(|e| format!("invalid TLS server name '{host}': {e}"))?;
+    let mut conn = rustls::ClientConnection::new(tls_config, server_name)
+        .map_err(|e| format!("failed to initialize TLS client connection: {e}"))?;
+
+    let mut tls_in = vec![0u8; 16 * 1024];
+    let mut plain_out = vec![0u8; 16 * 1024];
+
+    flush_tls_writes(&mut conn, &mut upstream).await?;
+    while conn.is_handshaking() {
+        let n = upstream
+            .read(&mut tls_in)
+            .await
+            .map_err(|e| format!("TLS handshake read failed: {e}"))?;
+        if n == 0 {
+            return Err("TLS upstream closed during handshake".into());
+        }
+        let mut slice = &tls_in[..n];
+        while !slice.is_empty() {
+            conn.read_tls(&mut slice)
+                .map_err(|e| format!("TLS handshake read_tls failed: {e}"))?;
+            conn.process_new_packets()
+                .map_err(|e| format!("TLS handshake packet error: {e}"))?;
+        }
+        flush_tls_writes(&mut conn, &mut upstream).await?;
+    }
+
+    conn.writer()
+        .write_all(outbound_head)
+        .map_err(|e| format!("TLS request write failed: {e}"))?;
+    flush_tls_writes(&mut conn, &mut upstream).await?;
+
+    let mut client_in = vec![0u8; 16 * 1024];
+    let mut client_eof = false;
+
+    loop {
+        tokio::select! {
+            res = client.read(&mut client_in), if !client_eof => {
+                match res {
+                    Ok(0) => {
+                        client_eof = true;
+                        conn.send_close_notify();
+                        let _ = flush_tls_writes(&mut conn, &mut upstream).await;
+                    }
+                    Ok(n) => {
+                        conn.writer()
+                            .write_all(&client_in[..n])
+                            .map_err(|e| format!("TLS body write failed: {e}"))?;
+                        flush_tls_writes(&mut conn, &mut upstream).await?;
+                    }
+                    Err(_) => {
+                        client_eof = true;
+                        conn.send_close_notify();
+                        let _ = flush_tls_writes(&mut conn, &mut upstream).await;
+                    }
+                }
+            }
+            res = upstream.read(&mut tls_in) => {
+                let n = match res {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                let mut slice = &tls_in[..n];
+                let mut peer_closed = false;
+                while !slice.is_empty() {
+                    conn.read_tls(&mut slice)
+                        .map_err(|e| format!("TLS read_tls failed: {e}"))?;
+                    let io_state = conn
+                        .process_new_packets()
+                        .map_err(|e| format!("TLS process_new_packets failed: {e}"))?;
+                    if io_state.peer_has_closed() {
+                        peer_closed = true;
+                    }
+                    loop {
+                        match conn.reader().read(&mut plain_out) {
+                            Ok(0) => break,
+                            Ok(m) => {
+                                if client.write_all(&plain_out[..m]).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => return Ok(()),
+                        }
+                    }
+                }
+                let _ = flush_tls_writes(&mut conn, &mut upstream).await;
+                if peer_closed {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = client.flush().await;
     Ok(())
 }
 
@@ -1234,6 +1716,150 @@ mod tests {
             .any(|e| e.decision == EgressDecision::BlockedUnauthorized));
 
         let _ = tokio::join!(t1, t2);
+        proxy.shutdown();
+    }
+
+    #[test]
+    fn reverse_proxy_routes_and_env_map_known_https_provider_endpoints() {
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["api.anthropic.com".into(), "api.openai.com".into()],
+            credential_bindings: vec![
+                CredentialBinding {
+                    env_var: "ANTHROPIC_API_KEY".into(),
+                    allowed_origins: vec!["https://api.anthropic.com".into()],
+                    header_name: "x-api-key".into(),
+                    header_prefix: None,
+                },
+                CredentialBinding {
+                    env_var: "OPENAI_API_KEY".into(),
+                    allowed_origins: vec!["https://api.openai.com".into()],
+                    header_name: "authorization".into(),
+                    header_prefix: Some("Bearer ".into()),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("ANTHROPIC_API_KEY".into(), "sk-ant-secret".into());
+
+        // Forward-proxy HTTP-only matcher still refuses https:// origins.
+        assert!(
+            matching_credential_headers(&policy, &secrets, "https://api.anthropic.com").is_empty()
+        );
+        // Reverse-proxy matcher accepts bound https:// origins (host proxy originates TLS).
+        assert_eq!(
+            matching_credential_headers_for_reverse_proxy(
+                &policy,
+                &secrets,
+                "https://api.anthropic.com"
+            ),
+            vec![("x-api-key".to_owned(), "sk-ant-secret".to_owned())]
+        );
+
+        let env = sanitized_child_env_with_reverse_proxy(
+            &[],
+            &policy,
+            "http://waylode:tok123@127.0.0.1:4555",
+            Some("tok123"),
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_API_KEY").map(String::as_str),
+            Some("waylode-proxy-placeholder:ANTHROPIC_API_KEY")
+        );
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("waylode-proxy-placeholder:OPENAI_API_KEY")
+        );
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:4555/_waylode_proxy/tok123/anthropic")
+        );
+        assert_eq!(
+            env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:4555/_waylode_proxy/tok123/openai")
+        );
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_route_authenticates_rewrites_host_and_injects_real_credential() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                req_str.len(),
+                req_str
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            inject_credential_origins: vec![format!("http://127.0.0.1:{upstream_port}")],
+            credential_bindings: vec![CredentialBinding {
+                env_var: "OPENAI_API_KEY".into(),
+                allowed_origins: vec![format!("http://127.0.0.1:{upstream_port}")],
+                header_name: "authorization".into(),
+                header_prefix: Some("Bearer ".into()),
+            }],
+        };
+        let mut secrets = ProxySecretStore::default();
+        secrets
+            .secrets_by_env
+            .insert("OPENAI_API_KEY".into(), "sk-real-openai-key".into());
+
+        let proxy = start_egress_proxy_for_test(policy, secrets, Some("rp-tok".into()))
+            .await
+            .unwrap();
+
+        // 1. Bad token is rejected with 407.
+        let mut bad = TcpStream::connect(proxy.addr).await.unwrap();
+        bad.write_all(
+            b"POST /_waylode_proxy/wrong-tok/origin-0/v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut bad_resp = String::new();
+        bad.read_to_string(&mut bad_resp).await.unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 407"), "bad_resp={bad_resp}");
+
+        // 2. Valid token strips placeholder and injects real Authorization header.
+        let mut ok_client = TcpStream::connect(proxy.addr).await.unwrap();
+        ok_client
+            .write_all(
+                b"POST /_waylode_proxy/rp-tok/origin-0/v1/responses?stream=true HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer waylode-proxy-placeholder:OPENAI_API_KEY\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut ok_resp = String::new();
+        ok_client.read_to_string(&mut ok_resp).await.unwrap();
+        assert!(
+            ok_resp.contains("POST /v1/responses?stream=true HTTP/1.1"),
+            "ok_resp={ok_resp}"
+        );
+        assert!(
+            ok_resp.contains(&format!("Host: 127.0.0.1:{upstream_port}")),
+            "ok_resp={ok_resp}"
+        );
+        assert!(
+            ok_resp.contains("authorization: Bearer sk-real-openai-key"),
+            "ok_resp={ok_resp}"
+        );
+        assert!(!ok_resp.contains("waylode-proxy-placeholder"));
+        assert!(!ok_resp.contains("rp-tok"));
+
+        let _ = upstream_task.await;
         proxy.shutdown();
     }
 }

@@ -1,20 +1,23 @@
 //! Step 1: Provider-first containment strategy resolver.
 //!
-//! Avoids double-sandboxing and macOS Keychain lockouts by delegating to each
-//! provider's native sandbox when available while reporting capabilities honestly:
-//! - `codex`: native `--sandbox` only (does NOT enforce Waylode `deny_read` or egress allowlists).
-//! - `agy`: native `--sandbox` enforces terminal restrictions only (NOT filesystem/network isolation).
+//! Avoids double-sandboxing and macOS Keychain lockouts by delegating to
+//! Claude Code's native sandbox while routing providers without full `deny_read`
+//! enforcement (`codex`, `agy`, `grok`, and raw shells) through Waylode's OS
+//! sandbox (`os_sandbox.rs`):
 //! - `claude`: lane-scoped `--settings` JSON enabling BOTH Claude's Bash sandbox
 //!   (`sandbox.enabled`, `failIfUnavailable`, `sandbox.filesystem.denyRead`/`denyWrite`,
 //!   `sandbox.network.allowedDomains`) AND `permissions.deny` (`Read(...)`, `Edit(...)`,
 //!   `Write(...)`, `WebFetch`) + `permissions.disableBypassPermissionsMode: "disable"`
 //!   to cover non-Bash built-in tools (`Read`/`Edit`/`Write`/`WebFetch`), while keeping
 //!   the outer `claude` process unsandboxed so macOS Keychain OAuth access remains intact.
+//! - `codex` & `agy`: wrapped in Waylode's OS sandbox (`WaylodeSeatbelt` / `WaylodeBwrap`)
+//!   with their internal `--sandbox` flags coordinated/disabled so Waylode enforces
+//!   home-path and repository `.env` `deny_read` rules without nested-sandbox failures.
 //! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
 
 use crate::isolation::policy::{
     expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
-    EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -34,7 +37,7 @@ pub struct ContainedStrategy {
     pub claude_sandbox_value: Option<Value>,
     /// Structured `"permissions"` value (`deny` + `disableBypassPermissionsMode: "disable"`).
     pub claude_permissions_value: Option<Value>,
-    /// True ONLY for sandbox-less providers (`grok`) and raw shells.
+    /// True for Waylode OS-sandboxed targets (`codex`, `agy`, `grok`, and raw shells).
     pub needs_os_sandbox: bool,
     /// Truthful note when the selected provider sandbox does not enforce all policy fields.
     pub degraded_reason: Option<String>,
@@ -69,7 +72,89 @@ pub fn normalize_provider_name(program: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
-fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
+const MAX_ENV_SCAN_DEPTH: usize = 6;
+const MAX_ENV_SCAN_DIRS: usize = 4096;
+
+/// Returns true if `name` is a secret-bearing dotenv filename (`.env` or `.env.*`),
+/// excluding template/example files (`.env.example`, `.env.sample`, `.env.template`).
+pub fn is_protected_dotenv_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".env" {
+        return true;
+    }
+    if lower.starts_with(".env.") {
+        return !matches!(
+            lower.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        );
+    }
+    false
+}
+
+/// Discovers repository `.env` and `.env.*` files (excluding `.env.example`,
+/// `.env.sample`, and `.env.template`) under `repo_root` with bounded depth and
+/// directory count, skipping VCS and build/dependency directories.
+pub fn discover_repo_env_files(repo_root: &Path) -> Vec<PathBuf> {
+    let mut found = BTreeSet::new();
+    // Always include the root `.env` path so Seatbelt and Claude deny rules
+    // protect it even if created after session start (bwrap skips nonexistent files).
+    found.insert(repo_root.join(".env"));
+
+    if !repo_root.is_dir() {
+        return found.into_iter().collect();
+    }
+
+    let mut stack: Vec<(PathBuf, usize)> = vec![(repo_root.to_path_buf(), 0)];
+    let mut visited_dirs = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited_dirs >= MAX_ENV_SCAN_DIRS {
+            break;
+        }
+        visited_dirs += 1;
+
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < MAX_ENV_SCAN_DEPTH
+                    && !matches!(
+                        name_str,
+                        ".git"
+                            | "node_modules"
+                            | "target"
+                            | "dist"
+                            | "build"
+                            | ".next"
+                            | "vendor"
+                            | ".venv"
+                            | "__pycache__"
+                    )
+                {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if (ft.is_file() || ft.is_symlink()) && is_protected_dotenv_name(name_str) {
+                found.insert(entry.path());
+            }
+        }
+    }
+
+    found.into_iter().collect()
+}
+
+fn collect_deny_read(
+    repo_root: &Path,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
     let mut deny_read = Vec::new();
     if let Some(home) = home_dir {
         for p in expand_protected_home_paths(home) {
@@ -79,6 +164,9 @@ fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<S
         for rel in crate::isolation::policy::default_protected_home_rel_paths() {
             deny_read.push(format!("~/{rel}"));
         }
+    }
+    for env_file in discover_repo_env_files(repo_root) {
+        deny_read.push(env_file.to_string_lossy().into_owned());
     }
     deny_read.extend(policy.deny_read.iter().cloned());
     dedup_strings(&mut deny_read);
@@ -132,7 +220,7 @@ pub fn build_claude_sandbox_value(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Value {
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let allow_write = collect_allow_write(repo_root, policy);
 
@@ -260,7 +348,9 @@ fn windows_rule_path(path: &str) -> Result<String, String> {
 /// under it. `norm` is the rule's spelling; `native` is the path as the host
 /// spells it, the one a filesystem check can open.
 fn looks_like_file_path(norm: &str, native: &str) -> bool {
-    norm.ends_with("/config")
+    let leaf = norm.rsplit('/').next().unwrap_or(norm);
+    is_protected_dotenv_name(leaf)
+        || norm.ends_with("/config")
         || norm.ends_with("/.git")
         || norm.ends_with("/commondir")
         || norm.ends_with("/config.worktree")
@@ -297,7 +387,7 @@ pub fn build_claude_permissions_value(
              The lane is refused rather than started with a rule that protects nothing."
         )
     };
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let mut deny_rules = Vec::new();
 
@@ -458,89 +548,81 @@ pub fn resolve_contained_strategy(
 
     match norm.as_str() {
         "codex" => {
-            let extra_args = if matches!(mode, "inspect" | "ask" | "edit" | "preapproved") {
-                Vec::new()
-            } else {
-                vec!["--sandbox".into(), "workspace-write".into()]
-            };
-            let degraded = Some(
-                "codex --sandbox enforces workspace-write containment only; custom deny_read and egress domain allowlists are not enforced by codex"
-                    .to_owned(),
-            );
+            // Codex's internal `--sandbox` does not enforce Waylode `deny_read` rules
+            // (home credentials or repository `.env` files), so Waylode wraps Codex in
+            // its own OS sandbox and disables Codex's internal sandbox (`--sandbox
+            // danger-full-access`, applied only after caller bypass flags are rejected)
+            // to prevent nested Seatbelt/Landlock failures.
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let allow_write = collect_allow_write(repo_root, policy);
+            let os_owner = platform_os_sandbox_owner()?;
             Ok(ContainedStrategy {
-                owner: SandboxOwner::ProviderCodex,
-                extra_args,
+                owner: os_owner,
+                extra_args: vec!["--sandbox".into(), "danger-full-access".into()],
                 claude_settings_json: None,
                 claude_sandbox_value: None,
                 claude_permissions_value: None,
-                needs_os_sandbox: false,
-                degraded_reason: degraded.clone(),
+                needs_os_sandbox: true,
+                degraded_reason: None,
                 spawn_spec: IsolationSpawnSpec {
                     posture: IsolationPosture::Contained,
-                    owner: SandboxOwner::ProviderCodex,
+                    owner: os_owner,
                     runtime: policy.runtime,
-                    egress: EgressPolicy {
-                        mode: EgressMode::Open,
-                        ..Default::default()
-                    },
+                    egress: policy.egress.clone(),
                     limits: policy.limits.clone(),
                     repo_root: Some(repo_str),
                     git_common_dir: common_str,
-                    deny_read: Vec::new(),
-                    deny_write: Vec::new(),
-                    allow_write: Vec::new(),
+                    deny_read,
+                    deny_write,
+                    allow_write,
                     claude_settings_json: None,
                     devcontainer_path: None,
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
-                    degraded_reason: degraded,
+                    degraded_reason: None,
                 },
             })
         }
         "agy" => {
-            let extra_args = if matches!(mode, "auto_review" | "preapproved") {
-                Vec::new()
-            } else {
-                vec!["--sandbox".into()]
-            };
-            let degraded = Some(
-                "agy --sandbox enforces terminal restrictions only; filesystem deny_read/deny_write and egress domain allowlists are not enforced by agy"
-                    .to_owned(),
-            );
+            // Agy's `--sandbox` enforces terminal restrictions only and does not enforce
+            // filesystem `deny_read` rules. Route through Waylode's OS sandbox and omit
+            // Agy's internal `--sandbox` flag to avoid nested sandbox failures.
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let allow_write = collect_allow_write(repo_root, policy);
+            let os_owner = platform_os_sandbox_owner()?;
             Ok(ContainedStrategy {
-                owner: SandboxOwner::ProviderAgy,
-                extra_args,
+                owner: os_owner,
+                extra_args: Vec::new(),
                 claude_settings_json: None,
                 claude_sandbox_value: None,
                 claude_permissions_value: None,
-                needs_os_sandbox: false,
-                degraded_reason: degraded.clone(),
+                needs_os_sandbox: true,
+                degraded_reason: None,
                 spawn_spec: IsolationSpawnSpec {
                     posture: IsolationPosture::Contained,
-                    owner: SandboxOwner::ProviderAgy,
+                    owner: os_owner,
                     runtime: policy.runtime,
-                    egress: EgressPolicy {
-                        mode: EgressMode::Open,
-                        ..Default::default()
-                    },
+                    egress: policy.egress.clone(),
                     limits: policy.limits.clone(),
                     repo_root: Some(repo_str),
                     git_common_dir: common_str,
-                    deny_read: Vec::new(),
-                    deny_write: Vec::new(),
-                    allow_write: Vec::new(),
+                    deny_read,
+                    deny_write,
+                    allow_write,
                     claude_settings_json: None,
                     devcontainer_path: None,
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
-                    degraded_reason: degraded,
+                    degraded_reason: None,
                 },
             })
         }
         name if is_claude_provider(name, cfg!(windows)) => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let sandbox_value =
@@ -582,7 +664,7 @@ pub fn resolve_contained_strategy(
         }
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
@@ -728,7 +810,7 @@ mod tests {
     use crate::isolation::policy::EgressPolicy;
 
     #[test]
-    fn provider_first_never_nests_os_sandbox_on_codex_claude_or_agy() {
+    fn claude_stays_provider_owned_while_codex_agy_grok_and_shells_use_waylode_os_sandbox() {
         let repo = Path::new("/tmp/repo");
         let common = Path::new("/tmp/main-repo/.git");
         let policy = IsolationPolicy {
@@ -736,57 +818,68 @@ mod tests {
             ..Default::default()
         };
 
-        for provider in ["codex", "claude", "agy", "/usr/local/bin/codex"] {
-            let resolved = resolve_contained_strategy(
-                Some(provider),
-                Some("edit"),
-                repo,
-                Some(common),
-                &policy,
-                Some(Path::new("/Users/test")),
-            );
-            // Native Windows refuses Claude before any strategy exists: its
-            // sandbox does not run there.
-            if cfg!(windows) && provider == "claude" {
-                assert_eq!(
-                    resolved.err().as_deref(),
-                    Some(NATIVE_WINDOWS_CLAUDE_REFUSAL)
-                );
-                continue;
-            }
-            let strategy = resolved.expect("provider strategy");
-            assert!(
-                strategy.owner.is_provider_owned(),
-                "{provider} should be provider-owned, got {:?}",
-                strategy.owner
-            );
-            assert!(
-                !strategy.needs_os_sandbox,
-                "{provider} must never nest outer OS sandbox"
-            );
+        let claude = resolve_contained_strategy(
+            Some("claude"),
+            Some("edit"),
+            repo,
+            Some(common),
+            &policy,
+            Some(Path::new("/Users/test")),
+        );
+        if cfg!(windows) {
+            assert_eq!(claude.err().as_deref(), Some(NATIVE_WINDOWS_CLAUDE_REFUSAL));
+        } else {
+            let strategy = claude.expect("claude strategy");
+            assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
+            assert!(strategy.owner.is_provider_owned());
+            assert!(!strategy.needs_os_sandbox);
         }
 
         if cfg!(any(target_os = "macos", target_os = "linux")) {
-            for target in [Some("grok"), Some("/bin/zsh"), None] {
+            for target in [
+                Some("codex"),
+                Some("/usr/local/bin/codex"),
+                Some("agy"),
+                Some("grok"),
+                Some("/bin/zsh"),
+                None,
+            ] {
                 let strategy = resolve_contained_strategy(
                     target,
-                    None,
+                    Some("edit"),
                     repo,
                     Some(common),
                     &policy,
                     Some(Path::new("/Users/test")),
                 )
                 .expect("os sandbox strategy");
-                assert!(strategy.owner.is_waylode_os_sandbox());
+                assert!(
+                    strategy.owner.is_waylode_os_sandbox(),
+                    "{target:?} should use Waylode OS sandbox, got {:?}",
+                    strategy.owner
+                );
                 assert!(strategy.needs_os_sandbox);
+                assert!(strategy.degraded_reason.is_none());
             }
         }
     }
 
     #[test]
-    fn codex_and_agy_do_not_overreport_unenforced_fs_or_egress_isolation() {
-        let repo = Path::new("/tmp/repo");
-        let common = Path::new("/tmp/main-repo/.git");
+    fn codex_and_agy_enforce_home_and_repo_dotenv_deny_read_via_waylode_os_sandbox() {
+        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let common = tmp.path().join("main-repo/.git");
+        std::fs::create_dir_all(repo.join("apps/api")).unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(repo.join(".env.local"), "LOCAL_SECRET=2").unwrap();
+        std::fs::write(repo.join("apps/api/.env.production"), "PROD_SECRET=3").unwrap();
+        std::fs::write(repo.join(".env.example"), "EXAMPLE=0").unwrap();
+        std::fs::write(repo.join(".env.sample"), "SAMPLE=0").unwrap();
+        std::fs::write(repo.join(".env.template"), "TEMPLATE=0").unwrap();
+
         let policy = IsolationPolicy {
             posture: IsolationPosture::Contained,
             egress: EgressPolicy {
@@ -802,19 +895,80 @@ mod tests {
             let strategy = resolve_contained_strategy(
                 Some(provider),
                 Some("edit"),
-                repo,
-                Some(common),
+                &repo,
+                Some(&common),
                 &policy,
                 Some(Path::new("/Users/test")),
             )
             .unwrap();
-            assert!(strategy.spawn_spec.deny_read.is_empty());
-            assert!(strategy.spawn_spec.deny_write.is_empty());
-            assert!(strategy.spawn_spec.allow_write.is_empty());
-            assert_eq!(strategy.spawn_spec.egress.mode, EgressMode::Open);
-            assert!(strategy.degraded_reason.is_some());
-            assert!(strategy.spawn_spec.effective().degraded_reason.is_some());
+            assert!(strategy.owner.is_waylode_os_sandbox());
+            assert!(strategy.needs_os_sandbox);
+            assert!(strategy.degraded_reason.is_none());
+            assert!(strategy
+                .spawn_spec
+                .deny_read
+                .contains(&"/Users/test/.ssh".to_owned()));
+            assert!(strategy
+                .spawn_spec
+                .deny_read
+                .contains(&"/Users/test/.corporate-secret".to_owned()));
+            assert!(strategy
+                .spawn_spec
+                .deny_read
+                .iter()
+                .any(|p| p.ends_with("/.env")));
+            assert!(strategy
+                .spawn_spec
+                .deny_read
+                .iter()
+                .any(|p| p.ends_with("/.env.local")));
+            assert!(strategy
+                .spawn_spec
+                .deny_read
+                .iter()
+                .any(|p| p.ends_with("apps/api/.env.production")));
+            assert!(
+                !strategy
+                    .spawn_spec
+                    .deny_read
+                    .iter()
+                    .any(|p| p.ends_with(".env.example")
+                        || p.ends_with(".env.sample")
+                        || p.ends_with(".env.template")),
+                "template env files must not be denied: {:?}",
+                strategy.spawn_spec.deny_read
+            );
+            assert!(!strategy.spawn_spec.deny_write.is_empty());
+            assert!(!strategy.spawn_spec.allow_write.is_empty());
+            assert_eq!(strategy.spawn_spec.egress.mode, EgressMode::Allowlist);
         }
+    }
+
+    #[test]
+    fn discover_repo_env_files_finds_secret_dotenvs_and_skips_templates_and_build_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("packages/web")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join(".env"), "A=1").unwrap();
+        std::fs::write(root.join(".env.production"), "B=2").unwrap();
+        std::fs::write(root.join("packages/web/.env.local"), "C=3").unwrap();
+        std::fs::write(root.join(".env.example"), "EX=1").unwrap();
+        std::fs::write(root.join(".env.sample"), "SA=1").unwrap();
+        std::fs::write(root.join(".env.template"), "TE=1").unwrap();
+        std::fs::write(root.join("node_modules/pkg/.env"), "SKIP=1").unwrap();
+        std::fs::write(root.join("target/debug/.env"), "SKIP=2").unwrap();
+
+        let found = discover_repo_env_files(root);
+        assert!(found.contains(&root.join(".env")));
+        assert!(found.contains(&root.join(".env.production")));
+        assert!(found.contains(&root.join("packages/web/.env.local")));
+        assert!(!found.contains(&root.join(".env.example")));
+        assert!(!found.contains(&root.join(".env.sample")));
+        assert!(!found.contains(&root.join(".env.template")));
+        assert!(!found.contains(&root.join("node_modules/pkg/.env")));
+        assert!(!found.contains(&root.join("target/debug/.env")));
     }
 
     #[test]

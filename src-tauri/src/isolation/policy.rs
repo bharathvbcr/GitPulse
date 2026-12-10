@@ -21,9 +21,9 @@ static POLICY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "snake_case")]
 pub enum IsolationPosture {
     /// Host-native execution with existing Waylode command/hook gates only.
-    #[default]
     Native,
     /// Process-level OS or provider-native containment on the host.
+    #[default]
     Contained,
     /// Ephemeral OCI container, Apple microVM, or hardened remote SSH container.
     Container,
@@ -1624,5 +1624,37 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn default_isolation_posture_is_contained_with_native_opt_out_preserved() {
+        assert_eq!(IsolationPosture::default(), IsolationPosture::Contained);
+        let default_policy = IsolationPolicy::default();
+        assert_eq!(default_policy.posture, IsolationPosture::Contained);
+
+        // Absent policy file resolves to Contained by default.
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load_policy(dir.path()).unwrap();
+        assert_eq!(loaded.posture, IsolationPosture::Contained);
+
+        // Explicit Native user override persists and resolves predictably without an enterprise floor.
+        let native_policy = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..Default::default()
+        };
+        save_policy(dir.path(), &native_policy).unwrap();
+        let reloaded = load_policy(dir.path()).unwrap();
+        assert_eq!(reloaded.posture, IsolationPosture::Native);
+
+        // Enterprise floor still clamps explicit Native overrides up to the required posture.
+        let floor = EnterprisePostureFloor {
+            min_posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let (clamped, violations) = enforce_posture_floor(&reloaded, &floor);
+        assert_eq!(clamped.posture, IsolationPosture::Contained);
+        assert!(violations
+            .iter()
+            .any(|v| v.rule == "enterprise.posture_below_floor"));
     }
 }

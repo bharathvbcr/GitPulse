@@ -893,8 +893,53 @@ mod tests {
         }
     }
 
+    /// Temporarily opts the test config directory into `IsolationPosture::Native`
+    /// so tests that exercise host-native managed Manvi launches pass the
+    /// `isolation_unsupported` gate under the default `Contained` posture.
+    struct NativeIsolationGuard {
+        policy_path: Option<std::path::PathBuf>,
+        previous: Option<Vec<u8>>,
+    }
+
+    impl NativeIsolationGuard {
+        fn enable() -> Self {
+            let Some(dir) = crate::tool_config::default_config_dir() else {
+                return Self {
+                    policy_path: None,
+                    previous: None,
+                };
+            };
+            let policy_path = dir.join("isolation-policy.json");
+            let previous = std::fs::read(&policy_path).ok();
+            let mut native_policy = crate::isolation::policy::IsolationPolicy::default();
+            native_policy.posture = crate::isolation::policy::IsolationPosture::Native;
+            crate::isolation::policy::save_policy(&dir, &native_policy)
+                .expect("save Native isolation policy for managed_run test");
+            Self {
+                policy_path: Some(policy_path),
+                previous,
+            }
+        }
+    }
+
+    impl Drop for NativeIsolationGuard {
+        fn drop(&mut self) {
+            if let Some(path) = &self.policy_path {
+                match &self.previous {
+                    Some(bytes) => {
+                        let _ = std::fs::write(path, bytes);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn managed_launch_uses_native_birth_and_retries_without_another_activation() {
+        let _native = NativeIsolationGuard::enable();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         git_global(&["init", root.to_str().unwrap()]).unwrap();
@@ -948,6 +993,7 @@ mod tests {
 
     #[test]
     fn managed_launch_registers_peer_in_peers_json() {
+        let _native = NativeIsolationGuard::enable();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "agy");
         let thread_id = "77777777-7777-4777-8777-777777777777";
@@ -1077,6 +1123,7 @@ mod tests {
     /// changed state, but that a *new* attempt can be prepared straight away.
     #[test]
     fn a_refused_preparation_hands_the_repository_back_instead_of_holding_it() {
+        let _native = NativeIsolationGuard::enable();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "claude");
         let refusal = launch_with(
@@ -1148,6 +1195,7 @@ mod tests {
     /// leaves the row exactly where its owner can still find it.
     #[test]
     fn an_attempt_already_claimed_is_left_to_the_session_that_owns_it() {
+        let _native = NativeIsolationGuard::enable();
         let dir = tempfile::tempdir().unwrap();
         let (state, _) = prepared_attempt(dir.path(), "codex");
         let failure = launch_with(
@@ -1172,6 +1220,7 @@ mod tests {
 
     #[test]
     fn incompatible_or_unobservable_preparation_is_stopped_without_activation() {
+        let _native = NativeIsolationGuard::enable();
         for case in ["old-host", "future-host", "wrong-phase", "missing-process"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("repo");
@@ -1520,6 +1569,7 @@ mod tests {
 
     #[test]
     fn managed_launch_forwards_bounded_max_continuations_and_omits_zero_default() {
+        let _native = NativeIsolationGuard::enable();
         let pid = std::process::id();
         let birth = process_birth::read(pid).unwrap();
         for (label, raw_input, expected_cont) in [
