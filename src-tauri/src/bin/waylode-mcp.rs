@@ -1835,11 +1835,17 @@ fn typed_value(tool: &Value, key: &str, raw: &str) -> Result<Value, String> {
     };
     match schema["type"].as_str() {
         Some("string") => Ok(Value::String(raw.to_owned())),
-        declared => serde_json::from_str(raw).map_err(|_| {
-            format!(
+        declared => serde_json::from_str(raw).or_else(|_| {
+            if declared == Some("array")
+                && schema["items"]["type"].as_str() == Some("string")
+                && !raw.trim_start().starts_with('[')
+            {
+                return Ok(Value::Array(vec![Value::String(raw.to_owned())]));
+            }
+            Err(format!(
                 "{key} takes {}; {raw:?} is not JSON (quote strings inside arrays and objects, or use --json)",
                 declared.unwrap_or("a JSON value")
-            )
+            ))
         }),
     }
 }
@@ -2759,6 +2765,35 @@ mod cli_tests {
             panic!("parse failed")
         };
         assert_eq!(arguments, json!({ "repo_path": "/a=b" }));
+
+        // A string-array property parses valid JSON arrays first, wraps a bare
+        // string as a single-element array, and still rejects malformed `[...]`
+        // array syntax or non-string array schemas.
+        let string_array_tool = json!({
+            "name": "test_arrays",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "ids": { "type": "array", "items": { "type": "integer" } }
+                }
+            }
+        });
+        assert_eq!(
+            typed_value(&string_array_tool, "paths", r#"["src/a.rs","src/b.rs"]"#),
+            Ok(json!(["src/a.rs", "src/b.rs"]))
+        );
+        assert_eq!(
+            typed_value(&string_array_tool, "paths", "src/main.rs"),
+            Ok(json!(["src/main.rs"]))
+        );
+        let malformed = typed_value(&string_array_tool, "paths", "[src/main.rs]").unwrap_err();
+        assert!(
+            malformed.contains("array") && malformed.contains("JSON"),
+            "{malformed}"
+        );
+        let non_string_array = typed_value(&string_array_tool, "ids", "foo").unwrap_err();
+        assert!(non_string_array.contains("array"), "{non_string_array}");
     }
 
     #[test]
