@@ -28,7 +28,7 @@
   import { featureStore } from "../features/featureStore";
   import { elementHidden } from "../features/clamp";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
-  import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
+  import { hostLoadPulseBridge } from "../stores/hostLoadPulseBridge";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
@@ -91,8 +91,16 @@
   let watchState = $derived($watchStore);
   let statusUnavailableSince = $derived($statusUnavailableSinceStore ?? null);
 
+  let hostLoad = $derived($hostLoadPulseBridge);
+
   onMount(() => {
-    startHostLoad();
+    let alive = true;
+    void import("../stores/hostLoadStore")
+      .then(({ startHostLoad }) => {
+        if (!alive) return;
+        startHostLoad();
+      })
+      .catch((error) => diagnostics.warn("hostLoad", `couldn't load host-load sampler: ${String(error)}`));
     // Loaded, not imported: the wiring reaches the terminal's GPU renderer,
     // which otherwise loads only with the terminal panel, and would put it in
     // the entry chunk. Until it binds, the pool and the graph cache hold the
@@ -100,6 +108,9 @@
     void import("../stores/resourceBudgetWiring")
       .then(({ startResourceBudgets }) => startResourceBudgets())
       .catch((error) => diagnostics.warn("hostLoad", `couldn't size caches from the resource profile: ${String(error)}`));
+    return () => {
+      alive = false;
+    };
   });
   let watchLabel = $derived(watchMarker(watchState));
 
@@ -115,13 +126,13 @@
    */
   let hostLoadRefusing = $derived(
     Boolean(
-      $hostLoadPulse &&
-        $hostLoadPulse.enabled &&
-        ($hostLoadPulse.state === "fresh" || $hostLoadPulse.state === "stale_recent") &&
-        $hostLoadPulse.role !== "unsupported" &&
-        $hostLoadPulse.role !== "not_sampling" &&
-        !$hostLoadPulse.governor.admit &&
-        !$hostLoadPulse.governor.overridden,
+      hostLoad &&
+        hostLoad.enabled &&
+        (hostLoad.state === "fresh" || hostLoad.state === "stale_recent") &&
+        hostLoad.role !== "unsupported" &&
+        hostLoad.role !== "not_sampling" &&
+        !hostLoad.governor.admit &&
+        !hostLoad.governor.overridden,
     ),
   );
   let resolved = $derived(

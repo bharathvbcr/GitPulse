@@ -13,6 +13,8 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { maviStore } from "../../mavi/store.svelte";
+  import { maviAttention, maviSummaries } from "../../mavi/presence";
+  import type { MaviSummary } from "../../mavi/types";
   import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
@@ -38,6 +40,18 @@
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
   let profileMutedRepos = $state<string[]>([]);
+
+  $effect(() => {
+    maviAttention.set(maviStore.attention());
+  });
+
+  $effect(() => {
+    maviSummaries.set(
+      maviStore.records
+        .map((r) => maviStore.summaryOf(r))
+        .filter((s): s is MaviSummary => s !== null),
+    );
+  });
 
   function recordRepoPath(record: ThreadRecord): string | null {
     return record.target.kind === "local" ? record.target.root : record.target.dir;

@@ -59,18 +59,8 @@ export const AGENT_COLUMNS = [
 
 export type AgentColumnKey = (typeof AGENT_COLUMNS)[number]["key"];
 
-export type AgentFilter = "all" | "attention" | "notifications" | "gaps" | "live" | "parallel";
-
-export function isAgentFilter(value: unknown): value is AgentFilter {
-  return (
-    value === "all" ||
-    value === "attention" ||
-    value === "notifications" ||
-    value === "gaps" ||
-    value === "live" ||
-    value === "parallel"
-  );
-}
+import { isAgentFilter, type AgentFilter } from "./agentPrefs";
+export { isAgentFilter, type AgentFilter };
 
 /**
  * Why a row is on the reader's plate, most urgent first when stored on a row.

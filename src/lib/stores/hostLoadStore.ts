@@ -1,6 +1,7 @@
 import { derived, get, writable, type Readable } from "svelte/store";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import { connectHostLoadPulse } from "./hostLoadPulseBridge";
 import { isTauri } from "../platform";
 import { refusalNotice } from "../health/hostLoad";
 import { toastStore } from "./toastStore";
@@ -1188,6 +1189,7 @@ export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promi
 }
 
 export const hostLoadPulse: Readable<HostLoadPulse | null> = { subscribe: pulseStore.subscribe };
+connectHostLoadPulse(hostLoadPulse);
 export const hostLoadStatus: Readable<HostLoadStatus | null> = {
   subscribe: statusStore.subscribe,
 };

@@ -47,17 +47,17 @@ import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
 import type { BackdropId } from "../ui/appearance/backdrops";
-import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import type { ThemePreset } from "../ui/appearance/presets";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
-import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
+import type { SaveOutcome } from "../ui/appearance/savedThemes";
+import { getPresetMutators, getSavedThemeMutators } from "../ui/appearance/themeMutators";
 import { customWallpaper } from "../ui/appearance/wallpaperStore";
 import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
-import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
+import { hostLoadPulseBridge } from "./hostLoadPulseBridge";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
-import { isAgentFilter, type AgentFilter } from "../agents/plane";
-import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
+import { isAgentFilter, isAgentGroupMode, type AgentFilter, type AgentGroupMode } from "../agents/agentPrefs";
 import {
   DEFAULT_TAB_WIDTH,
   isDiffLayout,
@@ -88,7 +88,7 @@ import {
   DEFAULT_TASK_REPOSITORY_SORT,
   isTaskRepositorySort,
   type TaskRepositorySort,
-} from "../workbench/taskRepositories";
+} from "../workbench/taskRepositorySort";
 import {
   deleteView,
   isSwimlane,
@@ -103,7 +103,7 @@ import {
   type TaskOrder,
   type TaskViewSnapshot,
 } from "../ui/taskBoardViews";
-import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/taskHandoff";
+import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/taskHandoffPrefs";
 import type { CodePercentageMode } from "../language/barStats";
 import {
   DEFAULT_EDITOR_CHOICE,
@@ -1167,7 +1167,16 @@ function createInterfaceStore() {
      * Takes the theme out of force, with whatever it stamped that is still as it
      * left it: a preset's wallpaper and material, any theme's corner scale and fonts.
      */
-    clearTheme: () => patch((prefs) => clearThemePatch(prefs)),
+    clearTheme: () => {
+      const mutators = getPresetMutators();
+      if (mutators) {
+        patch((prefs) => mutators.clearThemePatch(prefs));
+      } else {
+        void import("../ui/appearance/presets").then(({ clearThemePatch }) =>
+          patch((prefs) => clearThemePatch(prefs)),
+        );
+      }
+    },
     /** Applies several appearance fields at once (an imported theme), as one save. */
     patchAppearance: (changes: Partial<AppearancePrefs>) => patch(changes),
     /**
@@ -1199,26 +1208,62 @@ function createInterfaceStore() {
      * the window to the preset's appearance, because a theme only draws in its own.
      */
     applyPreset: (preset: ThemePreset) => {
-      patch((prefs) => presetPatch(preset, prefs));
-      themeStore.setTheme(preset.theme.appearance);
+      const mutators = getPresetMutators();
+      if (mutators) {
+        patch((prefs) => mutators.presetPatch(preset, prefs));
+        themeStore.setTheme(preset.theme.appearance);
+      } else {
+        void import("../ui/appearance/presets").then(({ presetPatch }) => {
+          patch((prefs) => presetPatch(preset, prefs));
+          themeStore.setTheme(preset.theme.appearance);
+        });
+      }
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
-      patch(themeSelectionPatch(theme));
-      themeStore.setTheme(theme.appearance);
+      const mutators = getPresetMutators();
+      if (mutators) {
+        patch(mutators.themeSelectionPatch(theme));
+        themeStore.setTheme(theme.appearance);
+      } else {
+        void import("../ui/appearance/presets").then(({ themeSelectionPatch }) => {
+          patch(themeSelectionPatch(theme));
+          themeStore.setTheme(theme.appearance);
+        });
+      }
     },
     /** Puts `theme` on the shelf. A full shelf refuses rather than dropping someone's theme. */
     saveTheme: (theme: GitPulseTheme): SaveOutcome => {
-      let outcome: SaveOutcome = "full";
-      patch((prefs) => {
-        const next = withSavedTheme(prefs.savedThemes, theme);
-        outcome = next.outcome;
-        return { savedThemes: next.list };
-      });
+      const mutators = getSavedThemeMutators();
+      if (mutators) {
+        let outcome: SaveOutcome = "full";
+        patch((prefs) => {
+          const next = mutators.withSavedTheme(prefs.savedThemes, theme);
+          outcome = next.outcome;
+          return { savedThemes: next.list };
+        });
+        return outcome;
+      }
+      const key = `${theme.appearance}\u0000${theme.name.toLowerCase()}`;
+      const existing = current.savedThemes.some(
+        (entry) => `${entry.appearance}\u0000${entry.name.toLowerCase()}` === key,
+      );
+      const outcome: SaveOutcome = existing ? "replaced" : current.savedThemes.length >= 24 ? "full" : "added";
+      void import("../ui/appearance/savedThemes").then(({ withSavedTheme }) =>
+        patch((prefs) => ({ savedThemes: withSavedTheme(prefs.savedThemes, theme).list })),
+      );
       return outcome;
     },
-    removeSavedTheme: (theme: Pick<GitPulseTheme, "name" | "appearance">) =>
-      patch((prefs) => ({ savedThemes: withoutSavedTheme(prefs.savedThemes, theme) })),
+    removeSavedTheme: (theme: Pick<GitPulseTheme, "name" | "appearance">) => {
+      const mutators = getSavedThemeMutators();
+      if (mutators) {
+        patch((prefs) => ({ savedThemes: mutators.withoutSavedTheme(prefs.savedThemes, theme) }));
+      } else {
+        void import("../ui/appearance/savedThemes").then(({ withoutSavedTheme }) =>
+          patch((prefs) => ({ savedThemes: withoutSavedTheme(prefs.savedThemes, theme) })),
+        );
+      }
+    },
     setReduceMotion: (reduce: boolean) => patch({ reduceMotion: reduce }),
     setNativeGlass: (on: boolean) => patch({ nativeGlass: on }),
     setHighRefresh: (on: boolean) => patch({ highRefresh: on }),
@@ -1518,11 +1563,22 @@ installAppearance({
 });
 // The moving wallpaper, beside the still: it decides on its own inputs (the
 // host's power and load among them) and owns the one layer that moves.
+// Connected lazily so `hostLoadStore` stays off the module-evaluation path until
+// wallpaper motion actually requests a pulse.
+let hostLoadConnected = false;
+function startLazyHostLoad(): void {
+  if (hostLoadConnected) return;
+  hostLoadConnected = true;
+  void import("./hostLoadStore").then(({ startHostLoad }) => {
+    startHostLoad();
+  });
+}
+
 installWallpaperMotion({
   prefs: interfaceStore,
   platform: hostPlatform,
   custom: customWallpaper,
-  pulse: hostLoadPulse,
-  startPulse: startHostLoad,
+  pulse: hostLoadPulseBridge,
+  startPulse: startLazyHostLoad,
 });
 installHeaderLabels(interfaceStore);

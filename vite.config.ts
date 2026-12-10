@@ -37,7 +37,7 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -50,40 +50,132 @@ const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
  * this tree: 402 distinct icons across 60 files, 120 of them reachable only
  * through a `LazyView` boundary — so a third of a 176 KB chunk was parsed at
  * boot for views the session may never open, which is precisely what splitting
- * those views was meant to avoid. Left unlisted, Rollup's own shared-chunk pass
+ * those views was meant to avoid. Left unlisted, Rolldown's own shared-chunk pass
  * puts glyphs used by both graphs in a common chunk and lazy-only glyphs inside
  * the view chunk that needs them.
  *
  * Each icon is its own module, so this does not fragment the build the way an
  * unsplit monolithic package would: an icon is placed with its importers.
  */
-export function gitpulseManualChunk(id: string): string | undefined {
-  const normalized = id.replaceAll("\\", "/");
-  if (!normalized.includes("/node_modules/")) return undefined;
-  if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
-  if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
-  if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
-  if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
-  if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";
-  return "vendor";
+function normalizeModuleId(id: string): string {
+  return id.replaceAll("\\", "/");
 }
 
-/** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export const GITPULSE_CODE_SPLITTING_MIN_SIZE = 2_048;
+
+export const GITPULSE_VENDOR_GROUPS = [
+  {
+    name: "vendor-xterm-addons",
+    priority: 50,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/addon-"),
+  },
+  {
+    name: "vendor-xterm",
+    priority: 40,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/"),
+  },
+  {
+    name: "vendor-svelte",
+    priority: 30,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/svelte/"),
+  },
+  {
+    name: "vendor-tauri",
+    priority: 20,
+    minSize: 0,
+    test: (id: string) => normalizeModuleId(id).includes("/node_modules/@tauri-apps/"),
+  },
+  {
+    name: "vendor",
+    priority: 10,
+    minSize: 0,
+    test: (id: string) => {
+      const normalized = normalizeModuleId(id);
+      return (
+        normalized.includes("/node_modules/") &&
+        !normalized.includes("/node_modules/@lucide/svelte/")
+      );
+    },
+  },
+] as const;
+
+export const GITPULSE_APP_SHARED_GROUPS = [
+  {
+    name: "app-stores",
+    priority: 6,
+    minSize: GITPULSE_CODE_SPLITTING_MIN_SIZE,
+    test: (id: string) => {
+      const normalized = normalizeModuleId(id);
+      return (
+        normalized.includes("/src/lib/stores/repoStore.ts") ||
+        normalized.includes("/src/lib/stores/interfaceStore.ts") ||
+        normalized.includes("/src/lib/stores/graphStore.ts") ||
+        normalized.includes("/src/lib/stores/keymapStore.ts") ||
+        normalized.includes("/src/lib/repos/") ||
+        normalized.includes("/src/lib/diagnostics/")
+      );
+    },
+  },
+  {
+    name: "app-runtime",
+    priority: 5,
+    minSize: GITPULSE_CODE_SPLITTING_MIN_SIZE,
+    test: (id: string) => {
+      const normalized = normalizeModuleId(id);
+      return (
+        normalized.includes("/src/lib/agents/plane.ts") ||
+        normalized.includes("/src/lib/terminal/links.ts") ||
+        normalized.includes("/src/lib/terminal/tabs.ts") ||
+        normalized.includes("/src/lib/terminal/gpuRenderer.ts") ||
+        normalized.includes("/src/lib/desktop/menuState") ||
+        normalized.includes("/src/lib/desktop/nativeShell") ||
+        normalized.includes("/src/lib/diff/conflictSession.ts") ||
+        normalized.includes("/src/lib/metrics/") ||
+        normalized.includes("/src/lib/ui/platformCopy.ts") ||
+        normalized.includes("/src/lib/work/projection.ts") ||
+        normalized.includes("/src/lib/workbench/taskSessions.ts") ||
+        normalized.includes("/src/lib/components/LanguageLogo.svelte") ||
+        normalized.includes("/src/lib/components/HarnessBadge.svelte") ||
+        normalized.includes("/src/lib/components/Skeleton.svelte")
+      );
+    },
+  },
+] as const;
+
+export function gitpulseManualChunk(id: string): string | undefined {
+  for (const group of GITPULSE_VENDOR_GROUPS) {
+    if (group.test(id)) return group.name;
+  }
+  return undefined;
+}
+
+/**
+ * Fail the build if later imports silently recreate the monolithic bundle.
+ *
+ * Runs in the `post` phase so it measures final emitted chunk bytes AFTER
+ * Vite 8's `vite:build-import-analysis` injects `__vite__mapDeps`.
+ */
+export function gitpulseBundleBudget(): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
+            );
+          }
         }
-      }
+      },
     },
   };
 }
@@ -161,10 +253,13 @@ export default defineConfig({
     // WKWebView/WebKitGTK follow the system WebKit, WebView2 follows Edge.
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
-    rollupOptions: {
+    rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
       output: {
-        manualChunks: gitpulseManualChunk,
+        codeSplitting: {
+          minSize: GITPULSE_CODE_SPLITTING_MIN_SIZE,
+          groups: [...GITPULSE_VENDOR_GROUPS, ...GITPULSE_APP_SHARED_GROUPS],
+        },
       },
     },
   },

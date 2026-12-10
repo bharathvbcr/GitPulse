@@ -455,3 +455,11 @@ export function sameTheme(a: GitPulseTheme | null, b: GitPulseTheme | null): boo
   if (a === null || b === null) return a === b;
   return JSON.stringify(a) === JSON.stringify(b);
 }
+
+import { registerPresetMutators } from "./themeMutators";
+
+registerPresetMutators({
+  clearThemePatch,
+  presetPatch,
+  themeSelectionPatch,
+});

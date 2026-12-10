@@ -1,7 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
-import { isTauri } from "../platform";
 import { invoke, type IpcOptions } from "../ipc/invoke";
-import { createWorkbenchChanges, type WorkbenchSubscriber } from "./changes";
 import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence, readEventLoopDelay } from "../runtime/loadCadence";
 import { selectionWire, type ModelSelection } from "./taskModel";
@@ -10,18 +7,11 @@ import { isSessionId } from "../terminal/tabs";
 import type { ModelChoice as LaunchModelChoice } from "../terminal/agentDefaults";
 import { PERMISSION_MODES, asAgentProvider, asTaskStatus, supportsManaged, type AgentProvider, type ManagedProvider, type PermissionMode, type RunKind, type TaskStatus } from "./vocabulary";
 
+import { WorkbenchError, explainError } from "./workbenchError";
+export { WorkbenchError, explainError };
+export { subscribeWorkbenchChanges } from "./changesSubscription";
 export type { ModelSelection };
 export type { WorkbenchChange, WorkbenchSubscriber } from "./changes";
-
-const workbenchChanges = createWorkbenchChanges({ listen, explain: (cause) => explainError(cause) });
-/**
- * Follow the host's `workbench-changed` events through the one shared
- * subscription (`changes.ts`): each write reaches a subscriber once. Outside
- * the desktop host there is no event, and nothing is subscribed.
- */
-export function subscribeWorkbenchChanges(subscriber: WorkbenchSubscriber): () => void {
-  return isTauri() ? workbenchChanges.subscribe(subscriber) : () => {};
-}
 
 export { STATUSES, STATUS_LABELS, asTaskStatus, PERMISSION_MODES, AGENT_PROVIDERS, asAgentProvider } from "./vocabulary";
 export type { TaskStatus, PermissionMode, RunKind, AgentProvider } from "./vocabulary";
@@ -126,11 +116,6 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  * result is the host's observation of GitHub or of a local run and a renderer must not be able to write one.
  */
 export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
-
-export interface WorkbenchError {
-  readonly code: string;
-  message: string;
-}
 
 export const ATTENTION_TITLES = {
   run_exited: "Coding agent exited", run_failed: "Coding agent couldn't start",
@@ -402,9 +387,6 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
-export class WorkbenchError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
-}
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid();
@@ -568,11 +550,6 @@ export function page<T>(value: unknown, decode: (raw: unknown) => T): Page<T> {
   const total = integer(raw.total), shown = integer(raw.shown), more = boolean(raw.has_more), cursor = nullableText(raw.next_cursor);
   if (shown !== raw.items.length || total < shown || (more && (!cursor || shown === 0)) || (!more && cursor !== null)) return invalid();
   return { items: raw.items.map(decode), total, shown, has_more: more, next_cursor: cursor };
-}
-export function explainError(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") return error.message;
-  return typeof error === "string" ? error : "Task storage is unavailable. Try again.";
 }
 export function newID(): string { return crypto.randomUUID(); }
 export const WORKBENCH_REQUEST_TIMEOUT_MS = 30_000;

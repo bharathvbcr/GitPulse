@@ -27,6 +27,7 @@ export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPane
 export const loadWorkspaceActions: MountLoader = () => import("./WorkspaceActions.svelte");
 export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
+export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
 

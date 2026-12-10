@@ -15,7 +15,7 @@ import { collapsedInactiveGroups, explicitlyExpandedGroups } from "../repos/grou
 import { isTauri, type HostOS } from "../platform";
 import { invoke } from "../ipc/invoke";
 import { createBoardAgents, type BoardAgents } from "../workbench/boardAgents";
-import { subscribeWorkbenchChanges } from "../workbench/client";
+import { subscribeWorkbenchChanges } from "../workbench/changesSubscription";
 import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 import type { AgentInboxThread, InboxSnapshot } from "../agents/inboxTypes";
 
@@ -241,14 +241,13 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     boardWatch.start();
     stops.push(() => boardWatch.stop());
 
-    const unlistenWorkbench = subscribeWorkbenchChanges({
+    stops.push(subscribeWorkbenchChanges({
       changed: () => {
         void boardWatch.refresh();
         void refreshInbox(false);
       },
       unavailable: () => {},
-    });
-    stops.push(unlistenWorkbench);
+    }));
 
     if (typeof document !== "undefined" && typeof window !== "undefined") {
       const unbindForeground = bindForegroundChanges(document, window, () => {

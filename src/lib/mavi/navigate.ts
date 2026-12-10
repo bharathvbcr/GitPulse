@@ -6,11 +6,13 @@
  */
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
-import { maviStore } from "./store.svelte";
 
-export function showMaviThread(key: string): Promise<void> {
+const loadMaviStore = () => import("./store.svelte").then((mod) => mod.maviStore);
+
+export async function showMaviThread(key: string): Promise<void> {
   interfaceStore.setGlobalSurface("repository");
   repoStore.setActiveTab("mavi");
+  const maviStore = await loadMaviStore();
   return maviStore.open(key);
 }
 
@@ -20,6 +22,7 @@ export function showMaviThread(key: string): Promise<void> {
  * that session any more.
  */
 export async function showMaviSession(sessionId: string): Promise<boolean> {
+  const maviStore = await loadMaviStore();
   const record = maviStore.recordFor(sessionId);
   if (!record) return false;
   await showMaviThread(record.key);
@@ -30,5 +33,5 @@ export async function showMaviSession(sessionId: string): Promise<boolean> {
 export function composeMaviThread(message = "", options: { newWorktree?: boolean } = {}): void {
   interfaceStore.setGlobalSurface("repository");
   repoStore.setActiveTab("mavi");
-  maviStore.requestCompose(message, options);
+  void loadMaviStore().then((maviStore) => maviStore.requestCompose(message, options));
 }

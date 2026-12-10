@@ -214,21 +214,20 @@ export function workspaceMembershipLabel(count: number): string {
   return `${count} ${count === 1 ? "repository" : "repositories"}`;
 }
 
-/** How the Tasks scope navigator orders its Repositories list. */
-export const TASK_REPOSITORY_SORTS = ["name-asc", "name-desc", "open", "recent"] as const;
-export type TaskRepositorySort = (typeof TASK_REPOSITORY_SORTS)[number];
-export const DEFAULT_TASK_REPOSITORY_SORT: TaskRepositorySort = "name-asc";
-
-export const TASK_REPOSITORY_SORT_LABELS: Record<TaskRepositorySort, string> = {
-  "name-asc": "Name, A to Z",
-  "name-desc": "Name, Z to A",
-  open: "Open first",
-  recent: "Recently added",
+import {
+  DEFAULT_TASK_REPOSITORY_SORT,
+  isTaskRepositorySort,
+  TASK_REPOSITORY_SORT_LABELS,
+  TASK_REPOSITORY_SORTS,
+  type TaskRepositorySort,
+} from "./taskRepositorySort";
+export {
+  DEFAULT_TASK_REPOSITORY_SORT,
+  isTaskRepositorySort,
+  TASK_REPOSITORY_SORT_LABELS,
+  TASK_REPOSITORY_SORTS,
+  type TaskRepositorySort,
 };
-
-export function isTaskRepositorySort(value: unknown): value is TaskRepositorySort {
-  return TASK_REPOSITORY_SORTS.some((sort) => sort === value);
-}
 
 export interface SortableNavigatorRepository {
   id: string;

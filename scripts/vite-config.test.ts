@@ -1,8 +1,12 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  GITPULSE_CODE_SPLITTING_MIN_SIZE,
+  GITPULSE_VENDOR_GROUPS,
+  MAX_PRODUCTION_CHUNK_BYTES,
+  gitpulseBundleBudget,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
   tauriHotUpdateDecision,
@@ -41,6 +45,68 @@ describe("gitpulseManualChunk", () => {
     );
     expect(gitpulseManualChunk("/repo/src/lib/components/CoverageViewer.svelte")).toBeUndefined();
     expect(gitpulseManualChunk("/repo/node_modules/tiny-package/index.js")).toBe("vendor");
+  });
+
+  it("configures Rolldown codeSplitting vendor groups in priority order and leaves lucide unclaimed", () => {
+    expect(GITPULSE_CODE_SPLITTING_MIN_SIZE).toBeGreaterThanOrEqual(2_000);
+    expect(GITPULSE_VENDOR_GROUPS.map((g) => g.name)).toEqual([
+      "vendor-xterm-addons",
+      "vendor-xterm",
+      "vendor-svelte",
+      "vendor-tauri",
+      "vendor",
+    ]);
+    for (let i = 1; i < GITPULSE_VENDOR_GROUPS.length; i++) {
+      expect(GITPULSE_VENDOR_GROUPS[i - 1].priority).toBeGreaterThan(
+        GITPULSE_VENDOR_GROUPS[i].priority,
+      );
+    }
+    const lucideId = "/repo/node_modules/@lucide/svelte/dist/icons/bug.js";
+    expect(GITPULSE_VENDOR_GROUPS.some((g) => g.test(lucideId))).toBe(false);
+    const lucideWinId = "C:\\repo\\node_modules\\@lucide\\svelte\\dist\\icons\\bug.js";
+    expect(GITPULSE_VENDOR_GROUPS.some((g) => g.test(lucideWinId))).toBe(false);
+  });
+});
+
+describe("gitpulseBundleBudget", () => {
+  it("registers generateBundle in post order so it measures final bytes after __vite__mapDeps injection", () => {
+    const plugin = gitpulseBundleBudget();
+    expect(plugin.name).toBe("gitpulse-bundle-budget");
+    expect(plugin.apply).toBe("build");
+    expect(plugin.generateBundle).toMatchObject({ order: "post" });
+    expect(typeof (plugin.generateBundle as { handler?: unknown }).handler).toBe("function");
+  });
+
+  it("fails chunks exceeding MAX_PRODUCTION_CHUNK_BYTES and allows chunks at the limit", () => {
+    const plugin = gitpulseBundleBudget();
+    const hook = plugin.generateBundle as {
+      order: string;
+      handler: (
+        this: { error: (message: string) => void },
+        options: unknown,
+        bundle: Record<string, { type: string; fileName: string; code: string }>,
+      ) => void;
+    };
+    const error = vi.fn();
+    hook.handler.call({ error }, {}, {
+      "assets/main.js": {
+        type: "chunk",
+        fileName: "assets/main.js",
+        code: "a".repeat(MAX_PRODUCTION_CHUNK_BYTES),
+      },
+    });
+    expect(error).not.toHaveBeenCalled();
+
+    hook.handler.call({ error }, {}, {
+      "assets/main.js": {
+        type: "chunk",
+        fileName: "assets/main.js",
+        code: "a".repeat(MAX_PRODUCTION_CHUNK_BYTES + 1),
+      },
+    });
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining(`assets/main.js is ${MAX_PRODUCTION_CHUNK_BYTES + 1} bytes`),
+    );
   });
 });
 

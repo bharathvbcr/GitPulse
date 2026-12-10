@@ -131,7 +131,7 @@ vi.mock("../workbench/boardAgents", () => ({
   },
 }));
 
-vi.mock("../workbench/client", () => ({
+vi.mock("../workbench/changesSubscription", () => ({
   subscribeWorkbenchChanges: (sub: typeof mocks.workbenchSubscriber) => {
     mocks.workbenchSubscriber = sub;
     return () => {
