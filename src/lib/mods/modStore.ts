@@ -2,12 +2,13 @@ import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
 import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
-import type { ModsSnapshot, ModsState } from "./types";
+import type { ModsChangedEvent, ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
 const MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
 
 const EMPTY_SNAPSHOT: ModsState = {
+  revision: 0,
   safeMode: false,
   safeModeReason: null,
   modsDir: "",
@@ -39,12 +40,20 @@ export function featureChangeDetector(): (disabled: readonly string[]) => boolea
   };
 }
 
-function applyInjectedCss(snapshot: ModsSnapshot) {
-  if (typeof document === "undefined") return;
+let lastAppliedCss: string | null = null;
+
+/** Resets the cached injected CSS string (used by tests when swapping mock DOMs). */
+export function resetInjectedCssCache(): void {
+  lastAppliedCss = null;
+}
+
+export function applyInjectedCss(snapshot: ModsSnapshot): boolean {
+  if (typeof document === "undefined") return false;
   let styleEl = document.getElementById(MOD_STYLE_ELEMENT_ID) as HTMLStyleElement | null;
   if (snapshot.safeMode) {
     styleEl?.remove();
-    return;
+    lastAppliedCss = null;
+    return false;
   }
   const chunks: string[] = [];
   for (const mod of snapshot.mods) {
@@ -54,14 +63,21 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
   }
   if (chunks.length === 0) {
     styleEl?.remove();
-    return;
+    lastAppliedCss = null;
+    return false;
+  }
+  const nextCss = chunks.join("\n");
+  if (styleEl && lastAppliedCss === nextCss) {
+    return false;
   }
   if (!styleEl) {
     styleEl = document.createElement("style");
     styleEl.id = MOD_STYLE_ELEMENT_ID;
     document.head.appendChild(styleEl);
   }
-  styleEl.textContent = chunks.join("\n");
+  styleEl.textContent = nextCss;
+  lastAppliedCss = nextCss;
+  return true;
 }
 
 function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
@@ -93,15 +109,21 @@ export function createGeneration(): { next(): number; isCurrent(token: number): 
   };
 }
 
-function createModStore() {
+export function createModStore() {
   const { subscribe, set } = writable<ModsState>(EMPTY_SNAPSHOT);
   // Answers can arrive out of order (a slow refresh started before a quick
   // toggle). Each call takes a token when it starts; an answer whose token is no
   // longer the newest is dropped, so an older read never overwrites a newer one.
   const generation = createGeneration();
   let current: ModsState = EMPTY_SNAPSHOT;
+  let adoptedRevision = 0;
+  let inFlightMutations = 0;
+  let pendingEventRevision: number | null = null;
 
   function adopt(snapshot: ModsState) {
+    if (typeof snapshot.revision === "number" && snapshot.revision > adoptedRevision) {
+      adoptedRevision = snapshot.revision;
+    }
     current = snapshot;
     set(snapshot);
     applyInjectedCss(snapshot);
@@ -113,26 +135,62 @@ function createModStore() {
     return [...get(featureStore).disabled];
   }
 
+  async function refresh(): Promise<ModsState> {
+    const token = generation.next();
+    try {
+      const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
+        disabledFeatures: disabled(),
+      });
+      return generation.isCurrent(token) ? adopt(snap) : current;
+    } catch (error) {
+      return generation.isCurrent(token) ? adopt(failClosedSnapshot(error)) : current;
+    }
+  }
+
   /** Runs `call` and adopts its answer unless a newer call has started since. */
   async function latest(call: () => Promise<ModsSnapshot>): Promise<ModsState> {
     const token = generation.next();
-    const snapshot = await call();
-    return generation.isCurrent(token) ? adopt(snapshot) : current;
+    inFlightMutations += 1;
+    try {
+      const snapshot = await call();
+      return generation.isCurrent(token) ? adopt(snapshot) : current;
+    } finally {
+      inFlightMutations -= 1;
+      if (inFlightMutations === 0 && pendingEventRevision !== null) {
+        const pending = pendingEventRevision;
+        pendingEventRevision = null;
+        if (pending > adoptedRevision) {
+          void refresh();
+        }
+      }
+    }
+  }
+
+  /**
+   * Handles a `waylode:mods-changed` event from the backend. Events whose
+   * revision has already been adopted (or arrives while the originating
+   * mutation is still in flight) do not trigger a redundant `cmd_mods_list`.
+   */
+  function handleChangedEvent(payload?: ModsChangedEvent | null): boolean {
+    const rev = payload?.revision;
+    if (typeof rev === "number") {
+      if (rev <= adoptedRevision) {
+        return false;
+      }
+      if (inFlightMutations > 0) {
+        pendingEventRevision =
+          pendingEventRevision === null ? rev : Math.max(pendingEventRevision, rev);
+        return false;
+      }
+    }
+    void refresh();
+    return true;
   }
 
   return {
     subscribe,
-    async refresh(): Promise<ModsState> {
-      const token = generation.next();
-      try {
-        const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
-          disabledFeatures: disabled(),
-        });
-        return generation.isCurrent(token) ? adopt(snap) : current;
-      } catch (error) {
-        return generation.isCurrent(token) ? adopt(failClosedSnapshot(error)) : current;
-      }
-    },
+    refresh,
+    handleChangedEvent,
     /**
      * Re-reads the mods whenever Settings → Features changes, because whether a
      * mod is blocked by a feature it requires is decided against that list.
@@ -143,7 +201,7 @@ function createModStore() {
     ): () => void {
       const changed = featureChangeDetector();
       return source.subscribe(({ disabled: now }) => {
-        if (changed(now)) void this.refresh();
+        if (changed(now)) void refresh();
       });
     },
     install: (source: string) =>

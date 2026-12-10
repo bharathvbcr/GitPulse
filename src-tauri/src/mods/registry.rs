@@ -1,10 +1,18 @@
-use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
+use super::css_sanitizer::{sanitize_mod_css, CssSanitizeResult, MAX_MOD_CSS_BYTES};
 use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Maximum aggregate sanitized CSS bytes allowed across all active mods.
+pub const MAX_AGGREGATE_SANITIZED_CSS_BYTES: usize = 256 * 1024;
+/// Maximum number of mods that may be active at the same time.
+pub const MAX_ACTIVE_MODS: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +46,7 @@ pub struct InstalledModView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModsSnapshot {
+    pub revision: u64,
     pub safe_mode: bool,
     pub safe_mode_reason: Option<String>,
     pub mods_dir: String,
@@ -119,6 +128,13 @@ pub struct ModRegistry {
     persisted: PersistedModState,
     /// Why `state.json` could not be used, until the next successful save.
     state_error: Option<String>,
+    /// In-memory cache of sanitized CSS outcomes keyed by `content_sha256` so
+    /// unchanged mods are not re-sanitized on every snapshot.
+    css_cache: Mutex<HashMap<String, Result<CssSanitizeResult, String>>>,
+    #[cfg(test)]
+    css_cache_hits: AtomicUsize,
+    #[cfg(test)]
+    css_cache_misses: AtomicUsize,
 }
 
 impl ModRegistry {
@@ -148,7 +164,42 @@ impl ModRegistry {
             root_dir: root_dir.to_path_buf(),
             persisted,
             state_error,
+            css_cache: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            css_cache_hits: AtomicUsize::new(0),
+            #[cfg(test)]
+            css_cache_misses: AtomicUsize::new(0),
         }
+    }
+
+    fn sanitize_css_cached(
+        &self,
+        content_sha256: &str,
+        bytes: &[u8],
+    ) -> Result<CssSanitizeResult, String> {
+        {
+            let cache = self
+                .css_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = cache.get(content_sha256) {
+                #[cfg(test)]
+                self.css_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return cached.clone();
+            }
+        }
+        #[cfg(test)]
+        self.css_cache_misses.fetch_add(1, Ordering::Relaxed);
+        let css_str = String::from_utf8_lossy(bytes).into_owned();
+        // A sanitiser fault must cost this mod its CSS, never the app.
+        let outcome = std::panic::catch_unwind(|| sanitize_mod_css(&css_str))
+            .unwrap_or_else(|_| Err("the CSS sanitiser failed on this file".into()));
+        let mut cache = self
+            .css_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(content_sha256.to_string(), outcome.clone());
+        outcome
     }
 
     fn save_state(&mut self) -> Result<(), String> {
@@ -239,6 +290,9 @@ impl ModRegistry {
         let safe_mode_reason = super::safe_mode_reason();
         let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
         let mut mods = Vec::new();
+        let mut seen_hashes = HashSet::new();
+        let mut active_mod_count = 0usize;
+        let mut aggregate_css_bytes = 0usize;
 
         if let Ok(entries) = fs::read_dir(&self.root_dir) {
             let mut dirs: Vec<PathBuf> = entries
@@ -266,6 +320,7 @@ impl ModRegistry {
                         css,
                         hash: content_sha256,
                     }) => {
+                        seen_hashes.insert(content_sha256.clone());
                         let approved = self
                             .persisted
                             .consent_hashes
@@ -300,14 +355,7 @@ impl ModRegistry {
                             }
                             Some(Ok(bytes)) => {
                                 css_bytes = Some(bytes.len());
-                                let css_str = String::from_utf8_lossy(&bytes).into_owned();
-                                // A sanitiser fault must cost this mod its CSS, never the app.
-                                let outcome =
-                                    std::panic::catch_unwind(|| sanitize_mod_css(&css_str))
-                                        .unwrap_or_else(|_| {
-                                            Err("the CSS sanitiser failed on this file".into())
-                                        });
-                                match outcome {
+                                match self.sanitize_css_cached(&content_sha256, &bytes) {
                                     Ok(res) => {
                                         sanitized_css = Some(res.css);
                                         css_warnings = res.warnings;
@@ -325,11 +373,34 @@ impl ModRegistry {
                             .collect();
 
                         let enabled = user_enabled && approved;
-                        let active = !safe_mode
+                        let mut active = !safe_mode
                             && enabled
                             && !needs_consent
                             && blocked_by_features.is_empty()
                             && error.is_none();
+
+                        if active {
+                            if active_mod_count >= MAX_ACTIVE_MODS {
+                                active = false;
+                                error = Some(format!(
+                                    "Active mod cap exceeded ({MAX_ACTIVE_MODS} active mods maximum)"
+                                ));
+                            } else {
+                                let mod_css_bytes = sanitized_css.as_ref().map_or(0, String::len);
+                                if aggregate_css_bytes.saturating_add(mod_css_bytes)
+                                    > MAX_AGGREGATE_SANITIZED_CSS_BYTES
+                                {
+                                    active = false;
+                                    error = Some(format!(
+                                        "Aggregate mod CSS budget exceeded ({} KiB maximum across active mods)",
+                                        MAX_AGGREGATE_SANITIZED_CSS_BYTES / 1024
+                                    ));
+                                } else {
+                                    active_mod_count += 1;
+                                    aggregate_css_bytes += mod_css_bytes;
+                                }
+                            }
+                        }
 
                         mods.push(InstalledModView {
                             manifest,
@@ -383,7 +454,15 @@ impl ModRegistry {
             }
         }
 
+        // Evict stale entries for removed or modified mods so the cache stays bounded.
+        let mut cache = self
+            .css_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|hash, _| seen_hashes.contains(hash));
+
         ModsSnapshot {
+            revision: super::next_mods_revision(),
             state_error: self.state_error.clone(),
             safe_mode,
             safe_mode_reason,
@@ -649,6 +728,117 @@ mod tests {
             // Either refused with a reason, or sanitised to nothing that applies.
             assert!(
                 view.error.is_some() || view.sanitized_css.as_deref().is_some_and(|c| c.is_empty())
+            );
+        }
+    }
+
+    fn write_named_css_mod(root: &Path, id: &str, css: &str) -> PathBuf {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": id,
+            "name": id,
+            "version": "1.0.0",
+            "css_file": "theme.css"
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("theme.css"), css).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unchanged_mods_reuse_cached_sanitization_results_across_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = write_named_css_mod(tmp.path(), "cached-mod", ".gp-card { color: red }");
+        let reg = ModRegistry::load(tmp.path());
+
+        let snap1 = reg.snapshot(&[]);
+        assert_eq!(reg.css_cache_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(reg.css_cache_hits.load(Ordering::Relaxed), 0);
+
+        let snap2 = reg.snapshot(&[]);
+        assert!(snap2.revision > snap1.revision);
+        assert_eq!(snap2.mods[0].sanitized_css, snap1.mods[0].sanitized_css);
+        assert_eq!(reg.css_cache_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(reg.css_cache_hits.load(Ordering::Relaxed), 1);
+
+        // Editing the CSS changes content_sha256 and triggers a single re-sanitization.
+        fs::write(dir.join("theme.css"), ".gp-card { color: blue }").unwrap();
+        let snap3 = reg.snapshot(&[]);
+        assert!(snap3.mods[0]
+            .sanitized_css
+            .as_deref()
+            .unwrap()
+            .contains("color: blue"));
+        assert_eq!(reg.css_cache_misses.load(Ordering::Relaxed), 2);
+        assert_eq!(reg.css_cache_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn aggregate_css_budget_marks_overflow_mods_inactive_with_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // ~115 KiB of sanitized CSS per mod (under the 128 KiB per-mod cap):
+        // two active mods (~230 KiB) fit within the 256 KiB aggregate budget,
+        // while the third (~345 KiB total) overflows and becomes inactive.
+        let selectors = (0..10)
+            .map(|i| format!(".s{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let heavy_css = format!("{selectors}{{color:red}}\n").repeat(120);
+        assert!(heavy_css.len() < MAX_MOD_CSS_BYTES);
+
+        for id in ["mod-a", "mod-b", "mod-c"] {
+            write_named_css_mod(tmp.path(), id, &heavy_css);
+        }
+        let mut reg = ModRegistry::load(tmp.path());
+        for id in ["mod-a", "mod-b", "mod-c"] {
+            enable(&mut reg, id);
+        }
+
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 3);
+        let active_count = snap.mods.iter().filter(|m| m.active).count();
+        assert_eq!(active_count, 2, "only two heavy mods fit in 256 KiB budget");
+        let overflow = snap.mods.iter().find(|m| !m.active).unwrap();
+        assert!(overflow.enabled);
+        assert!(
+            overflow
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Aggregate mod CSS budget exceeded")),
+            "expected aggregate CSS budget error, got {:?}",
+            overflow.error
+        );
+    }
+
+    #[test]
+    fn active_mod_cap_marks_overflow_mods_inactive_with_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let total = MAX_ACTIVE_MODS + 2;
+        for i in 0..total {
+            let id = format!("mod-{i:02}");
+            write_named_css_mod(tmp.path(), &id, ".gp-card { color: red }");
+        }
+        let mut reg = ModRegistry::load(tmp.path());
+        for i in 0..total {
+            enable(&mut reg, &format!("mod-{i:02}"));
+        }
+
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), total);
+        let active_count = snap.mods.iter().filter(|m| m.active).count();
+        assert_eq!(active_count, MAX_ACTIVE_MODS);
+        for overflow in &snap.mods[MAX_ACTIVE_MODS..] {
+            assert!(overflow.enabled);
+            assert!(!overflow.active);
+            assert!(
+                overflow
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Active mod cap exceeded")),
+                "expected active mod cap error, got {:?}",
+                overflow.error
             );
         }
     }

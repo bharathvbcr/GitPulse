@@ -5,11 +5,18 @@ pub mod schema;
 pub mod watcher;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
 static SAFE_MODE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static MODS_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the next strictly monotonic revision for mod snapshots and change
+/// notifications so the frontend can ignore stale or already-adopted events.
+pub fn next_mods_revision() -> u64 {
+    MODS_REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
 
 fn reason_lock() -> &'static Mutex<Option<String>> {
     SAFE_MODE_REASON.get_or_init(|| Mutex::new(None))

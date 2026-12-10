@@ -1,10 +1,66 @@
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Runtime};
 
 pub const EVENT_MODS_CHANGED: &str = "waylode:mods-changed";
+
+/// Payload carried by `EVENT_MODS_CHANGED` so the frontend can ignore stale or
+/// already-adopted revisions (for example, an event emitted by its own toggle).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModsChangedPayload {
+    pub revision: u64,
+}
+
+const INTERNAL_STATE_FILES: &[&str] = &["state.json", "state.json.tmp", "state.json.bak"];
+
+/// Returns true when `path` is one of the internal persistence files written by
+/// `ModRegistry::save_state` directly inside `root_dir`.
+fn is_internal_state_path(path: &Path, root_dir: &Path, canon_root: Option<&Path>) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !INTERNAL_STATE_FILES.contains(&file_name) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent == root_dir {
+        return true;
+    }
+    if let Some(canon) = canon_root {
+        if parent == canon {
+            return true;
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            if canon_parent == canon {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true when a filesystem event should trigger `EVENT_MODS_CHANGED`.
+/// Events that touch only `state.json`, `state.json.tmp`, or `state.json.bak`
+/// in `root_dir` are ignored because `save_state` writes them during toggles.
+pub(crate) fn should_emit_for_event(
+    event: &Event,
+    root_dir: &Path,
+    canon_root: Option<&Path>,
+) -> bool {
+    if event.paths.is_empty() {
+        return true;
+    }
+    event
+        .paths
+        .iter()
+        .any(|p| !is_internal_state_path(p, root_dir, canon_root))
+}
 
 /// A burst of file events is one change: the first event of a burst is
 /// announced at once, and once the directory has been quiet for `quiet` the
@@ -97,6 +153,8 @@ impl ModWatcher {
         // Through the supervisor, like every long-lived thread: a panic here is
         // recorded as a stopped subsystem instead of silently ending the
         // watcher (tests/supervised_threads.rs).
+        let watch_root = root_dir.to_path_buf();
+        let canon_root = std::fs::canonicalize(&watch_root).ok();
         crate::supervisor::spawn_once("waylode-mod-watcher", "mod watcher", move || {
             let mut debounce = Debouncer::new(Duration::from_millis(350));
             loop {
@@ -106,18 +164,27 @@ impl ModWatcher {
                 };
                 let announce = match received {
                     Ok(res) => {
-                        res.is_ok() && !super::is_safe_mode() && debounce.event(Instant::now())
+                        res.as_ref().is_ok_and(|ev| {
+                            should_emit_for_event(ev, &watch_root, canon_root.as_deref())
+                        }) && !super::is_safe_mode()
+                            && debounce.event(Instant::now())
                     }
                     Err(RecvTimeoutError::Timeout) => debounce.quiet_elapsed(Instant::now()),
                     Err(RecvTimeoutError::Disconnected) => {
                         if debounce.flush() && !super::is_safe_mode() {
-                            let _ = app.emit(EVENT_MODS_CHANGED, ());
+                            let payload = ModsChangedPayload {
+                                revision: super::next_mods_revision(),
+                            };
+                            let _ = app.emit(EVENT_MODS_CHANGED, payload);
                         }
                         break;
                     }
                 };
                 if announce {
-                    let _ = app.emit(EVENT_MODS_CHANGED, ());
+                    let payload = ModsChangedPayload {
+                        revision: super::next_mods_revision(),
+                    };
+                    let _ = app.emit(EVENT_MODS_CHANGED, payload);
                 }
             }
         })
@@ -175,5 +242,48 @@ mod tests {
         assert!(!d.event(ms(base, 50)));
         assert!(d.flush());
         assert!(!d.flush());
+    }
+
+    #[test]
+    fn internal_state_file_writes_do_not_trigger_mods_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let canon = std::fs::canonicalize(root).ok();
+
+        for name in ["state.json", "state.json.tmp", "state.json.bak"] {
+            let mut ev = Event::default();
+            ev.paths.push(root.join(name));
+            assert!(
+                !should_emit_for_event(&ev, root, canon.as_deref()),
+                "expected {name} to be ignored"
+            );
+        }
+
+        // Rename event touching both state.json.tmp and state.json is also ignored.
+        let mut rename_ev = Event::default();
+        rename_ev.paths.push(root.join("state.json.tmp"));
+        rename_ev.paths.push(root.join("state.json"));
+        assert!(!should_emit_for_event(&rename_ev, root, canon.as_deref()));
+
+        // Mod CSS edits, manifest edits, or files inside a mod subdir still emit.
+        for path in [
+            root.join("theme-mod").join("theme.css"),
+            root.join("theme-mod").join("manifest.json"),
+            root.join("theme-mod").join("state.json"),
+        ] {
+            let mut ev = Event::default();
+            ev.paths.push(path.clone());
+            assert!(
+                should_emit_for_event(&ev, root, canon.as_deref()),
+                "expected {} to trigger EVENT_MODS_CHANGED",
+                path.display()
+            );
+        }
+
+        // Mixed event containing both state.json and a mod CSS file still emits.
+        let mut mixed = Event::default();
+        mixed.paths.push(root.join("state.json"));
+        mixed.paths.push(root.join("theme-mod").join("theme.css"));
+        assert!(should_emit_for_event(&mixed, root, canon.as_deref()));
     }
 }

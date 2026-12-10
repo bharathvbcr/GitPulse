@@ -1,8 +1,14 @@
 use super::{off_thread, CommandError, IpcError};
 use crate::mods::package::install_mod_from_source;
 use crate::mods::registry::ModsSnapshot;
-use crate::mods::watcher::EVENT_MODS_CHANGED;
+use crate::mods::watcher::{ModsChangedPayload, EVENT_MODS_CHANGED};
 use crate::mods::{set_safe_mode, ModsState};
+
+fn mods_changed_payload(snap: &ModsSnapshot) -> ModsChangedPayload {
+    ModsChangedPayload {
+        revision: snap.revision,
+    }
+}
 use crate::tool_config::{self, ToolConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,7 +53,7 @@ pub async fn cmd_mods_install(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
+    let _ = app.emit(EVENT_MODS_CHANGED, mods_changed_payload(&snap));
     Ok(snap)
 }
 
@@ -71,7 +77,7 @@ pub async fn cmd_mods_set_enabled(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
+    let _ = app.emit(EVENT_MODS_CHANGED, mods_changed_payload(&snap));
     Ok(snap)
 }
 
@@ -92,7 +98,7 @@ pub async fn cmd_mods_uninstall(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
+    let _ = app.emit(EVENT_MODS_CHANGED, mods_changed_payload(&snap));
     Ok(snap)
 }
 
@@ -115,7 +121,7 @@ pub async fn cmd_mods_approve_consent(
         Ok(reg.snapshot(&disabled))
     })
     .await?;
-    let _ = app.emit(EVENT_MODS_CHANGED, ());
+    let _ = app.emit(EVENT_MODS_CHANGED, mods_changed_payload(&snap));
     Ok(snap)
 }
 
@@ -143,7 +149,7 @@ pub async fn cmd_mods_safe_mode(
     })
     .await?;
     if changed {
-        let _ = app.emit(EVENT_MODS_CHANGED, ());
+        let _ = app.emit(EVENT_MODS_CHANGED, mods_changed_payload(&snap));
     }
     Ok(snap)
 }
@@ -279,5 +285,35 @@ mod config_import_tests {
         let import = parse_config_import(&carried).unwrap();
         assert!(import.session_alerts.is_none());
         assert!(import.desktop_chrome.is_none() && import.notifications.is_none());
+    }
+
+    #[test]
+    fn mods_changed_payload_carries_monotonic_snapshot_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mod_dir = tmp.path().join("theme-mod");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(
+            mod_dir.join("manifest.json"),
+            serde_json::json!({
+                "schema": crate::mods::schema::MOD_SCHEMA_ID,
+                "id": "theme-mod",
+                "name": "Theme Mod",
+                "version": "1.0.0",
+                "css_file": "theme.css"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(mod_dir.join("theme.css"), ".gp-card { color: red }").unwrap();
+
+        let mut reg = crate::mods::registry::ModRegistry::load(tmp.path());
+        let initial = reg.snapshot(&[]);
+        let hash = initial.mods[0].content_sha256.clone();
+
+        reg.set_enabled("theme-mod", true, Some(&hash)).unwrap();
+        let after_toggle = reg.snapshot(&[]);
+        assert!(after_toggle.revision > initial.revision);
+        let payload = mods_changed_payload(&after_toggle);
+        assert_eq!(payload.revision, after_toggle.revision);
     }
 }

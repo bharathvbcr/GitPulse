@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const refresh = vi.fn(() => Promise.resolve());
 const followFeatures = vi.fn(() => () => undefined);
 const setSafeMode = vi.fn();
+const handleChangedEvent = vi.fn();
 const listen = vi.fn();
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
@@ -11,6 +12,7 @@ vi.mock("./modStore", () => ({
     refresh: () => refresh(),
     followFeatures: () => followFeatures(),
     setSafeMode: (...args: unknown[]) => setSafeMode(...args),
+    handleChangedEvent: (...args: unknown[]) => handleChangedEvent(...args),
   },
 }));
 
@@ -29,6 +31,7 @@ describe("mods boot", () => {
   beforeEach(() => {
     refresh.mockClear();
     setSafeMode.mockReset();
+    handleChangedEvent.mockReset();
     listen.mockReset();
   });
 
@@ -64,5 +67,21 @@ describe("mods boot", () => {
     const report = vi.fn();
     await enterSafeMode(report);
     expect(report).not.toHaveBeenCalled();
+  });
+
+  it("forwards waylode:mods-changed revision payloads to modStore.handleChangedEvent", async () => {
+    let handler: ((event: { payload: { revision: number } | null }) => void) | undefined;
+    listen.mockImplementation(async (_name: string, cb: typeof handler) => {
+      handler = cb;
+      return () => undefined;
+    });
+    const report = vi.fn();
+    const track = vi.fn();
+    startMods(track, report);
+    await vi.waitFor(() => expect(handler).toBeDefined());
+    handler?.({ payload: { revision: 7 } });
+    expect(handleChangedEvent).toHaveBeenCalledWith({ revision: 7 });
+    // Should not bypass handleChangedEvent with an extra refresh.
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 });
