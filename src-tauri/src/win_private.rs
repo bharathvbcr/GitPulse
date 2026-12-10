@@ -47,6 +47,12 @@ const INHERIT_TO_CHILDREN: u8 = 0x03;
 /// `FILE_ALL_ACCESS`.
 #[cfg(any(windows, test))]
 const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+/// Access-mask bits that allow modifying, deleting, or changing permissions on
+/// a file or directory (`FILE_WRITE_DATA`, `FILE_APPEND_DATA`, `FILE_WRITE_EA`,
+/// `FILE_DELETE_CHILD`, `FILE_WRITE_ATTRIBUTES`, `DELETE`, `WRITE_DAC`,
+/// `WRITE_OWNER`, `GENERIC_ALL`, `GENERIC_WRITE`).
+#[cfg(any(windows, test))]
+const ADMIN_WRITE_MASK: u32 = 0x500D_0156;
 
 /// The SID at the start of `bytes`, by its own header: a revision byte of 1,
 /// a sub-authority count of 1 to 15, a six-byte authority and that many
@@ -111,6 +117,67 @@ pub(crate) fn acl_private(acl: &[u8], mine: &[Vec<u8>]) -> bool {
         }
         match sid_at(&body[8..]) {
             Some(sid) if trusted(sid) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether `owner` is `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`, and
+/// `dacl` is present and grants no write/modify/delete/ownership bits to any
+/// SID outside Administrators, SYSTEM, and OWNER RIGHTS.
+///
+/// Non-admin users (e.g. `Users`, `Authenticated Users`) may hold read-only
+/// access so the desktop app can read managed enterprise policy files while
+/// preventing tampering by standard users.
+#[cfg(any(windows, test))]
+pub(crate) fn is_admin_owned_non_writable_security(owner: &[u8], dacl: Option<&[u8]>) -> bool {
+    if owner != ADMINISTRATORS_SID && owner != SYSTEM_SID {
+        return false;
+    }
+    let Some(acl) = dacl else {
+        return false;
+    };
+    let Some(header) = acl.get(..8) else {
+        return false;
+    };
+    let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let count = usize::from(u16::from_le_bytes([header[4], header[5]]));
+    if !matches!(header[0], 2 | 4) || size < 8 || size > acl.len() {
+        return false;
+    }
+    let acl = &acl[..size];
+    let admin_sid =
+        |sid: &[u8]| sid == ADMINISTRATORS_SID || sid == SYSTEM_SID || sid == OWNER_RIGHTS_SID;
+    let mut at = 8usize;
+    for _ in 0..count {
+        let Some(ace) = acl.get(at..at + 4) else {
+            return false;
+        };
+        let (kind, flags) = (ace[0], ace[1]);
+        let ace_size = usize::from(u16::from_le_bytes([ace[2], ace[3]]));
+        let Some(body) = acl.get(at..at.saturating_add(ace_size)) else {
+            return false;
+        };
+        if ace_size < 8 {
+            return false;
+        }
+        at += ace_size;
+        if flags & INHERIT_ONLY != 0 {
+            continue;
+        }
+        if UNREAD_ALLOW.contains(&kind) {
+            return false;
+        }
+        if !PLAIN_ALLOW.contains(&kind) {
+            continue;
+        }
+        let mask = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+        if (mask & ADMIN_WRITE_MASK) == 0 {
+            continue;
+        }
+        match sid_at(&body[8..]) {
+            Some(sid) if admin_sid(sid) => {}
             _ => return false,
         }
     }
@@ -218,6 +285,11 @@ pub(crate) mod sys {
             let mine = crate::sysload::winproc::sys::own_token_sids();
             super::owner_trusted(&self.owner, &mine)
         }
+
+        /// Owned by Administrators or SYSTEM, and not writable by non-admin users.
+        pub(crate) fn admin_owned_non_writable(&self) -> bool {
+            super::is_admin_owned_non_writable_security(&self.owner, self.dacl.as_deref())
+        }
     }
 
     fn wide(path: &Path) -> Vec<u16> {
@@ -316,6 +388,22 @@ pub(crate) mod sys {
         }
         // SAFETY: the call succeeded, so the pointers come from `descriptor`.
         unsafe { copy_out(owner, dacl, descriptor) }
+    }
+
+    /// Checks that `path` is not a symlink or reparse point, is owned by
+    /// Administrators or SYSTEM, and its DACL grants no write permissions to
+    /// non-admin principals.
+    pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Ok(false);
+        }
+        Ok(of_path(path).is_some_and(|sec| sec.admin_owned_non_writable()))
     }
 
     /// Replaces the DACL of the directory at `path` with a protected one that
@@ -533,5 +621,43 @@ mod tests {
             made[9], INHERIT_TO_CHILDREN,
             "files and folders inside inherit it"
         );
+    }
+
+    #[test]
+    fn admin_owned_non_writable_allows_readonly_users_and_rejects_non_admin_writes() {
+        const FILE_GENERIC_READ: u32 = 0x0012_0089;
+        const FILE_WRITE_DATA: u32 = 0x0000_0002;
+        let read_only_dacl = acl(&[
+            ace(0, 0, FILE_ALL_ACCESS, &ADMINISTRATORS_SID),
+            ace(0, 0, FILE_ALL_ACCESS, &SYSTEM_SID),
+            ace(0, 0, FILE_GENERIC_READ, &EVERYONE),
+        ]);
+        assert!(is_admin_owned_non_writable_security(
+            &ADMINISTRATORS_SID,
+            Some(&read_only_dacl)
+        ));
+        assert!(is_admin_owned_non_writable_security(
+            &SYSTEM_SID,
+            Some(&read_only_dacl)
+        ));
+        // Non-admin owner is rejected even with a read-only DACL.
+        assert!(!is_admin_owned_non_writable_security(
+            &USER,
+            Some(&read_only_dacl)
+        ));
+        // Missing DACL fails closed.
+        assert!(!is_admin_owned_non_writable_security(
+            &ADMINISTRATORS_SID,
+            None
+        ));
+        // Any write bit granted to a non-admin SID is rejected.
+        let writable_dacl = acl(&[
+            ace(0, 0, FILE_ALL_ACCESS, &ADMINISTRATORS_SID),
+            ace(0, 0, FILE_GENERIC_READ | FILE_WRITE_DATA, &USER),
+        ]);
+        assert!(!is_admin_owned_non_writable_security(
+            &ADMINISTRATORS_SID,
+            Some(&writable_dacl)
+        ));
     }
 }
