@@ -678,3 +678,29 @@ describe("CreateWorktreeModal competitor hook importer and inline editor", () =>
     }
   });
 });
+
+describe("Worktree lifecycle hooks and Worktree Setup modal", () => {
+  it("wires the Worktree Setup modal, toast requests and the per-row Run action", () => {
+    expect(source).toContain('data-testid="worktree-setup-open"');
+    expect(source).toContain('data-testid="worktree-run"');
+    expect(source).toContain("launchWorktreeRunAction");
+    expect(source).toContain("worktreeSetupRequests");
+    expect(source).toContain("WorktreeSetupModal.svelte");
+    expect(source).toContain("notifyWorktreeSetupNotices");
+    expect(createModalSource).toContain("notifyWorktreeSetupNotices");
+  });
+
+  it("enables runHooks: true for agent worktrees in the Mavi dispatcher and TerminalDock", () => {
+    const dispatchSource = readFileSync(
+      new URL("../mavi/dispatchController.svelte.ts", import.meta.url),
+      "utf8",
+    );
+    const dockSource = readFileSync(
+      new URL("./TerminalDock.svelte", import.meta.url),
+      "utf8",
+    );
+    expect(dispatchSource).toContain("runHooks: true");
+    expect(dockSource).toContain("runHooks: true");
+    expect(dockSource).toContain("launchWorktreeRunAction");
+  });
+});

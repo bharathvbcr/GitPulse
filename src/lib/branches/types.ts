@@ -510,9 +510,26 @@ export type HeldReason = "checkout_dirty" | "checkout_unreadable" | "checkout_lo
 /** `engine::worktree_hooks::WorktreeHooksConfig`. */
 export interface WorktreeHooksConfig {
   post_create: string[];
+  pre_remove: string[];
   pre_merge: string[];
   post_merge: string[];
-  pre_remove: string[];
+  /** Commands for the worktree run action (dev server); launched by `cmd_run_worktree_action`. */
+  run: string[];
+}
+
+/** `engine::cow_clone::worktree_include::WorktreeIncludeFile`. */
+export interface WorktreeIncludeFile {
+  exists: boolean;
+  content: string;
+}
+
+/** `commands::worktrees::WorktreeRunLaunched`. */
+export interface WorktreeRunLaunched {
+  session_id: string;
+  port: number;
+  worktree_path: string;
+  commands: string[];
+  file: string;
 }
 
 /**

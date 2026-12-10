@@ -14,15 +14,17 @@ export const HOOK_SECTIONS: readonly HookSectionMeta[] = [
   { key: "pre_merge", label: "Pre-merge", placeholder: "bun run test" },
   { key: "post_merge", label: "Post-merge", placeholder: "echo merged" },
   { key: "pre_remove", label: "Pre-remove", placeholder: "rm -rf .next" },
+  { key: "run", label: "Run", placeholder: "npm run dev -- --port $WAYLODE_PORT" },
 ];
 
-/** Returns an empty hooks configuration with all four lifecycle arrays initialized. */
+/** Returns an empty hooks configuration with every lifecycle array (and `run`) initialized. */
 export function emptyHooksConfig(): WorktreeHooksConfig {
   return {
     post_create: [],
     pre_merge: [],
     post_merge: [],
     pre_remove: [],
+    run: [],
   };
 }
 
@@ -33,6 +35,7 @@ export function cloneHooksConfig(config?: Partial<WorktreeHooksConfig> | null): 
     pre_merge: [...(config?.pre_merge ?? [])],
     post_merge: [...(config?.post_merge ?? [])],
     pre_remove: [...(config?.pre_remove ?? [])],
+    run: [...(config?.run ?? [])],
   };
 }
 

@@ -20731,4 +20731,87 @@ mod idle_trim_tests {
         );
         assert!(!wt_path.exists(), "force remove must delete worktree");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_runs_approved_pre_remove_hook_before_deleting_directory() {
+        let dir = crate::test_support::git_repo();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("teardown-wt");
+        let marker = wt_parent.path().join("pre-remove-ran.txt");
+
+        add_worktree(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            Some("feat/pre-remove"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let hooks_json = format!(
+            r#"{{"worktree":{{"pre_remove":["test -d \"$WAYLODE_WORKTREE_PATH\" && printf '%s' \"$WAYLODE_WORKTREE_PATH\" > '{}'"]}}}}"#,
+            marker.display()
+        );
+        std::fs::create_dir_all(dir.path().join(".gitpulse")).unwrap();
+        std::fs::write(dir.path().join(".gitpulse/hooks.json"), &hooks_json).unwrap();
+        crate::engine::approve_worktree_hooks(dir.path(), &hooks_json).unwrap();
+
+        let removal = remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            false,
+        )
+        .expect("worktree removed");
+        assert_eq!(removal.hook_error, None);
+        assert_eq!(removal.hook_notice, None);
+        assert!(!wt_path.exists(), "worktree directory was deleted");
+        assert!(
+            marker.exists(),
+            "pre_remove hook must run while worktree directory still exists"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_skips_unapproved_pre_remove_hook_and_reports_notice() {
+        let dir = crate::test_support::git_repo();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("teardown-unapproved");
+        let marker = wt_parent.path().join("should-not-exist.txt");
+
+        add_worktree(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            Some("feat/pre-remove-unapproved"),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let hooks_json = format!(
+            r#"{{"worktree":{{"pre_remove":["touch '{}'"]}}}}"#,
+            marker.display()
+        );
+        std::fs::create_dir_all(dir.path().join(".gitpulse")).unwrap();
+        std::fs::write(dir.path().join(".gitpulse/hooks.json"), &hooks_json).unwrap();
+
+        let removal = remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            false,
+        )
+        .expect("worktree removed");
+        assert_eq!(removal.hook_error, None);
+        assert!(
+            removal
+                .hook_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not been approved")),
+            "expected unapproved hook notice, got {:?}",
+            removal.hook_notice
+        );
+        assert!(!marker.exists(), "unapproved pre_remove hook must not run");
+        assert!(!wt_path.exists(), "worktree directory was deleted");
+    }
 }

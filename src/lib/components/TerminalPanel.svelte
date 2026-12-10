@@ -95,6 +95,7 @@
     BookmarkPlus,
     TriangleAlert,
     Clock,
+    Play,
   } from "@lucide/svelte";
   import { formatCountdown, providerLabel, rateLimitResumeStore } from "../terminal/rateLimitResume.svelte";
   import LiveSpendHud from "./LiveSpendHud.svelte";
@@ -348,6 +349,7 @@
     onOpenExternalInCodeView,
     onOpenExplorerPage,
     onCreateAgentWorktree,
+    onRunWorktreeAction,
     checkouts = [],
   }: {
     repoPath?: string | null;
@@ -396,6 +398,8 @@
       targetPath: string,
       newBranch: string,
     ) => Promise<{ ok: true; path: string } | { ok: false; error: string | null }>;
+    /** Launches the repository's approved worktree hooks `run` script for a worktree. */
+    onRunWorktreeAction?: (worktreePath: string) => Promise<unknown>;
     /**
      * The open repository tabs, for naming the checkout each listed session
      * runs in (repository, checkout, agent worktree), and for deciding which
@@ -3565,6 +3569,22 @@
       if (claimed.launcher === "reference") {
         const reference = claimedReference(claimed);
         claimed.complete(reference ? sendReferenceToAgent(reference.text, reference.checkout || undefined) : "There is nothing to send.");
+        return;
+      }
+      if (claimed.launcher === "attach") {
+        if (!claimed.attachSessionId) {
+          claimed.complete("An attach request requires a session id");
+          return;
+        }
+        const attached = openAttachedChildTab(tabState, {
+          sessionId: claimed.attachSessionId,
+          launcher: "shell",
+          name: claimed.name,
+          checkout: claimed.attachCheckout ?? here,
+          focus: true,
+        });
+        tabState = attached.state;
+        claimed.complete(attached.id ? undefined : capacityTitleFor("shell"));
         return;
       }
       if (claimed.launcher === "browser") {
@@ -7143,6 +7163,21 @@
           >
             <GitBranch size={13} class="shrink-0 text-accent" />
             <span class="truncate">Isolated Worktree Agent Split…</span>
+          </button>
+          <button
+            type="button"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-run-worktree-action"
+            disabled={!repoPath || !onRunWorktreeAction}
+            title="Run this worktree's approved worktree hooks run script on a free local port"
+            onclick={() => {
+              launcherMenuOpen = false;
+              const target = tabState.tabs.find((t) => t.id === tabState.activeId)?.checkout || repoPath;
+              if (target && onRunWorktreeAction) void onRunWorktreeAction(target);
+            }}
+          >
+            <Play size={13} class="shrink-0 text-ok" />
+            <span class="truncate">Run Worktree Script</span>
           </button>
           <button
             type="button"

@@ -7,6 +7,7 @@
    */
   const loadCreateWorktreeModal: MountLoader = () => import("./CreateWorktreeModal.svelte");
   const loadWorktreeLandReportModal: MountLoader = () => import("./WorktreeLandReportModal.svelte");
+  const loadWorktreeSetupModal: MountLoader = () => import("./WorktreeSetupModal.svelte");
 </script>
 
 <script lang="ts">
@@ -48,7 +49,15 @@
     Layers,
     LoaderCircle,
     X,
+    Play,
+    SlidersHorizontal,
   } from "@lucide/svelte";
+  import {
+    launchWorktreeRunAction,
+    notifyWorktreeSetupNotices,
+    worktreeSetupRequests,
+    type WorktreeSetupTab,
+  } from "../worktrees/setupRequests";
   import {
     buildBatchMergeLanes,
     dirtyReviewQueue,
@@ -109,6 +118,11 @@
   // its `pre_remove` hook: a forced removal reports the hook failure and still
   // removes the checkout. Never offered for an unscanned worktree.
   let forceRemoveFallback = $state<{ path: string; target: MutationTarget; error: string } | null>(null);
+  // The Worktree Setup modal (lifecycle scripts, run action and
+  // `.worktreeinclude`), and the row whose run script is starting.
+  let setupModalOpen = $state(false);
+  let setupModalTab = $state<WorktreeSetupTab>("scripts");
+  let runningWorktreePath = $state<string | null>(null);
 
   function launchCreateModal() {
     createModalMounted = true;
@@ -118,6 +132,35 @@
   function launchLandReport() {
     landReportMounted = true;
     showLandReport = true;
+  }
+  function showWorktreeSetup(tab: WorktreeSetupTab = "scripts") {
+    setupModalTab = tab;
+    setupModalOpen = true;
+  }
+
+  // A "Review hooks" toast action (or any other caller) asks for Worktree
+  // Setup by repository; only the panel showing that repository answers.
+  $effect(() => {
+    const req = $worktreeSetupRequests;
+    const repo = $currentRepoPath;
+    if (!req || !repo) return;
+    if (!sameRepo(req.repoPath, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+    untrack(() => {
+      showWorktreeSetup(req.tab);
+      worktreeSetupRequests.close();
+    });
+  });
+
+  async function runWorktree(wt: WorktreeInfo) {
+    const repo = $repoStore.currentPath;
+    if (!repo || runningWorktreePath === wt.path) return;
+    const epoch = tabScope.epoch;
+    runningWorktreePath = wt.path;
+    try {
+      await launchWorktreeRunAction(repo, wt.path, wt.name);
+    } finally {
+      if (tabScope.isCurrent(epoch) && runningWorktreePath === wt.path) runningWorktreePath = null;
+    }
   }
   let mergeConfirmPath = $state<string | null>(null);
   let mergingPath = $state<string | null>(null);
@@ -257,6 +300,8 @@
       clearArmedConfirms();
       removingPath = null;
       mergingPath = null;
+      setupModalOpen = false;
+      runningWorktreePath = null;
       forkingPath = null;
       lockingPaths = new Set();
       syncingPaths = new Set();
@@ -531,7 +576,7 @@
         return showFailure(outcome, "Couldn't remove the worktree", epoch);
       }
       // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+      notifyWorktreeSetupNotices(outcome.output ?? {}, "remove", target.path);
       // T-F09: a tab on the removed directory is stranded on a deleted path,
       // active or not. Only the active one used to close; a background tab
       // stayed open, held a tab slot, and was re-reported by every workspace
@@ -561,7 +606,7 @@
     error = null;
     const outcome = await repoStore.removeWorktree(pending.path, true, pending.target, true);
     if (!outcome.ok) return showFailure(outcome, "Couldn't force-remove the worktree", epoch);
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    notifyWorktreeSetupNotices(outcome.output ?? {}, "remove", pending.target.path);
     const stranded = $repoStore.openTabs.find((tab) => tab.path === pending.path);
     if (stranded) await repoStore.closeTab(stranded.id);
     if (!repoStore.targetIsActive(pending.target)) return;
@@ -1083,6 +1128,16 @@
     <div class="flex items-center gap-1">
       <button
         type="button"
+        onclick={() => showWorktreeSetup("scripts")}
+        title="Configure worktree lifecycle hooks, the run script and .worktreeinclude"
+        aria-label="Worktree Setup"
+        data-testid="worktree-setup-open"
+        class="min-w-6 min-h-6 inline-flex items-center justify-center rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+      >
+        <SlidersHorizontal size={11} />
+      </button>
+      <button
+        type="button"
         onclick={() => void load()}
         disabled={isLoading}
         title={isLoading ? "Refreshing worktrees…" : "Refresh worktrees"}
@@ -1386,6 +1441,17 @@
               ? 'opacity-100 pointer-events-auto'
               : 'opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto'}"
           >
+            <button
+              type="button"
+              onclick={() => void runWorktree(wt)}
+              disabled={runningWorktreePath === wt.path}
+              title={runningWorktreePath === wt.path ? "Starting run script…" : "Run worktree script (hooks file `run`)"}
+              aria-label="Run {wt.name}"
+              data-testid="worktree-run"
+              class="p-0.5 rounded-full {runningWorktreePath === wt.path ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-ok'}"
+            >
+              <Play size={11} />
+            </button>
             <button
               type="button"
               onclick={() => open(wt)}
@@ -1738,6 +1804,19 @@
         result: activeBatchResult,
         onClose: () => (showLandReport = false),
         onOpenWorktree: (path: string) => void repoStore.openRepo(path),
+      }}
+    />
+  {/if}
+
+  {#if setupModalOpen && $repoStore.currentPath}
+    <LazyMount
+      load={loadWorktreeSetupModal}
+      name="Worktree Setup"
+      props={{
+        open: setupModalOpen,
+        repoPath: $repoStore.currentPath,
+        initialTab: setupModalTab,
+        onclose: () => (setupModalOpen = false),
       }}
     />
   {/if}

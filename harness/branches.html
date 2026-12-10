@@ -24,8 +24,10 @@ await setThemeAndLand(themeStore, params.get("theme") === "light" ? "light" : "d
 const results = [], crashes = [], merges = [], copies = [], unexpected = [], transfers = [];
 const branchDeletes = [], tagDeletes = [], branchCreates = [], wtRemovals = [], wtCreates = [], hookApprovals = [], competitorImports = [], hookSaves = [];
 // The repository's hooks file as the host would read it; `approved` follows the last approval.
-let hooksFile = {file:".gitpulse/hooks",content:"post_create: make setup",config:{post_create:["make setup"],pre_merge:[],post_merge:[],pre_remove:[]},approved:false};
+let hooksFile = {file:".gitpulse/hooks",content:"post_create: make setup",config:{post_create:["make setup"],pre_merge:[],post_merge:[],pre_remove:[],run:[]},approved:false};
 let competitorHooks = [];
+let includeFile = {path:".worktreeinclude",content:".env\n.env.local\n",exists:true};
+const wtRuns = [];
 // The long worktree's change count; null is "not scanned", which is not clean.
 let wtDirty = 12;
 let taskMode = "off";
@@ -111,6 +113,9 @@ const fixture = {
     hooksFile = { file: ".waylode/hooks.json", content: rendered, config: a.config, approved: !!a.approve };
     return {...hooksFile};
   },
+  cmd_read_worktree_include: () => ({...includeFile}),
+  cmd_save_worktree_include: a => {includeFile = {path:".worktreeinclude",content:a.content,exists:true};return {...includeFile};},
+  cmd_run_worktree_action: a => {wtRuns.push(a);return {session_id:"fixture-run-1",port:45123,worktree_path:a.worktreePath,commands:["npm run dev -- --port $WAYLODE_PORT"],file:hooksFile.file};},
   cmd_remove_worktree: a => {wtRemovals.push({targetPath:a.targetPath,force:a.force});return null;},
   cmd_repository_trust: () => ({path:REPO,git_dir:`${REPO}/.git`,common_dir:`${REPO}/.git`,identity:"fixture",scope:"repository",worktrees:2}),
   // "off": no DevCouncil store. "partial": one worktree's binding cannot be
@@ -684,6 +689,21 @@ if(params.has("check")) {
     check("confirming competitor import writes and approves .waylode/hooks.json",
       competitorImports[0].sourceFile==="conductor.json"&&competitorImports[0].approve===true&&!wtHost.querySelector('[data-testid="competitor-hooks-import-banner"]'));
     competitorHooks=[];
+    // Worktree Setup modal: Scripts & Included Files tabs; saving never auto-approves.
+    wtHost.querySelector('[data-testid="worktree-setup-open"]')?.click();
+    await waitFor(()=>document.querySelector('[data-testid="worktree-setup-modal"]'));
+    const savesBeforeSetup=hookSaves.length;
+    document.querySelector('[data-testid="worktree-template-node"]')?.click();await settle();
+    document.querySelector('[data-testid="worktree-save-hooks"]')?.click();
+    await waitFor(()=>hookSaves.length===savesBeforeSetup+1&&hooksFile.approved===false);
+    check("Worktree Setup saves hooks (with a run script) without auto-approving",
+      hookSaves.at(-1).approve===false&&hookSaves.at(-1).config.run.length===1&&hooksFile.file===".waylode/hooks.json"
+      &&!!document.querySelector('[data-testid="worktree-approve-exact-hooks"]'));
+    document.querySelector('[data-testid="worktree-setup-tab-include"]')?.click();
+    await waitFor(()=>document.querySelector('[data-testid="worktree-include-textarea"]'));
+    document.querySelector('[data-testid="worktree-save-include"]')?.click();await settle();
+    check("Worktree Setup switches to Included Files tab and saves .worktreeinclude",includeFile.exists===true);
+    document.querySelector('[role="dialog"] button[aria-label="Close"]')?.click();await settle();
     // A task state that could not be read is not an unbound worktree: the row
     // says so, rather than the task line vanishing for everyone.
     const unavailable=()=>(wtHost.textContent.match(/task state unavailable/g)??[]).length;

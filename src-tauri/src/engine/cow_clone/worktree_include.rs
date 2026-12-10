@@ -53,10 +53,97 @@
 //! What is copied is logged by path, never by content.
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{CacheReport, CacheSelection, STANDARD_CACHE_DIRS, VIRTUALENV_DIRS};
+use crate::ipc_error::CommandError;
 use crate::sysload::{Reading, LOW_DISK_FLOOR};
+use serde::{Deserialize, Serialize};
+
+static INCLUDE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Largest `.worktreeinclude` file read or written through the Worktree Setup UI.
+pub const MAX_WORKTREE_INCLUDE_BYTES: u64 = 64 * 1024;
+
+/// The repository's `.worktreeinclude` file as read or written by Worktree Setup.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeIncludeFile {
+    pub exists: bool,
+    pub content: String,
+}
+
+/// Reads `.worktreeinclude` at `repo_root`, refusing symlinks, non-regular files,
+/// and oversized files. Missing file returns `exists: false` with empty content.
+pub fn read_worktree_include(repo_root: &Path) -> Result<WorktreeIncludeFile, CommandError> {
+    let path = repo_root.join(WORKTREE_INCLUDE_FILE);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorktreeIncludeFile {
+                exists: false,
+                content: String::new(),
+            });
+        }
+        Err(e) => return Err(format!("Cannot read {WORKTREE_INCLUDE_FILE}: {e}").into()),
+    };
+    if !meta.file_type().is_file() {
+        return Err(format!("Refusing {WORKTREE_INCLUDE_FILE}: it is not a regular file").into());
+    }
+    if meta.len() > MAX_WORKTREE_INCLUDE_BYTES {
+        return Err(format!(
+            "Refusing {WORKTREE_INCLUDE_FILE}: {} bytes is over the {MAX_WORKTREE_INCLUDE_BYTES} byte limit",
+            meta.len()
+        )
+        .into());
+    }
+    let content = fs::read_to_string(&path)
+        .map_err(|e| format!("Cannot read {WORKTREE_INCLUDE_FILE}: {e}"))?;
+    Ok(WorktreeIncludeFile {
+        exists: true,
+        content,
+    })
+}
+
+/// Atomically writes `.worktreeinclude` at `repo_root` after checking repository
+/// trust, size limits, and regular-file safety.
+pub fn save_worktree_include(
+    repo_root: &Path,
+    content: &str,
+) -> Result<WorktreeIncludeFile, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    if content.contains('\0') {
+        return Err(format!("Refusing {WORKTREE_INCLUDE_FILE}: content contains NUL bytes").into());
+    }
+    if content.len() as u64 > MAX_WORKTREE_INCLUDE_BYTES {
+        return Err(format!(
+            "Refusing {WORKTREE_INCLUDE_FILE}: {} bytes is over the {MAX_WORKTREE_INCLUDE_BYTES} byte limit",
+            content.len()
+        )
+        .into());
+    }
+    let path = repo_root.join(WORKTREE_INCLUDE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(
+                format!("Refusing {WORKTREE_INCLUDE_FILE}: it is not a regular file").into(),
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect {WORKTREE_INCLUDE_FILE}: {e}").into()),
+    }
+
+    let seq = INCLUDE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = repo_root.join(format!(".worktreeinclude.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("Cannot write {WORKTREE_INCLUDE_FILE}: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Cannot replace {WORKTREE_INCLUDE_FILE}: {e}").into());
+    }
+    read_worktree_include(repo_root)
+}
 
 /// The file, at the anchor checkout's root.
 pub const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";

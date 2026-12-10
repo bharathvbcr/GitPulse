@@ -7,6 +7,8 @@
 //! - `pre_merge`: Run checks/tests prior to merging a worktree into main.
 //! - `post_merge`: Run teardown/cleanup actions.
 //! - `pre_remove`: Run cleanup/archive commands before removing a worktree checkout.
+//! - `run`: Run the project or dev server inside a worktree with an allocated local port
+//!   (see [`prepare_worktree_run_action`]).
 //!
 //! # Security
 //! The file lives in the working tree, so whoever can write the tree (a pulled
@@ -27,7 +29,9 @@
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,6 +70,10 @@ pub struct WorktreeHooksConfig {
     pub post_merge: Vec<String>,
     #[serde(default)]
     pub pre_remove: Vec<String>,
+    /// Commands for the worktree `run` action (dev server). Never run by a
+    /// lifecycle event; only by [`prepare_worktree_run_action`]'s launch plan.
+    #[serde(default)]
+    pub run: Vec<String>,
 }
 
 impl WorktreeHooksConfig {
@@ -75,6 +83,7 @@ impl WorktreeHooksConfig {
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
             "pre_remove" => Ok(&self.pre_remove),
+            "run" => Ok(&self.run),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
@@ -93,6 +102,7 @@ impl WorktreeHooksConfig {
             pre_merge: clean(&self.pre_merge),
             post_merge: clean(&self.post_merge),
             pre_remove: clean(&self.pre_remove),
+            run: clean(&self.run),
         }
     }
 
@@ -103,14 +113,15 @@ impl WorktreeHooksConfig {
             &self.pre_merge,
             &self.post_merge,
             &self.pre_remove,
+            &self.run,
         ] {
             if list.len() > MAX_HOOK_COMMANDS
                 || list
                     .iter()
-                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
+                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS || c.contains('\0'))
             {
                 return Err(format!(
-                    "Invalid {label}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
+                    "Invalid {label}: a hook lists more than {MAX_HOOK_COMMANDS} commands, a command over {MAX_HOOK_COMMAND_CHARS} characters, or a NUL byte"
                 )
                 .into());
             }
@@ -264,7 +275,7 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
         let key = key.trim();
         if !matches!(
             key,
-            "post_create" | "pre_merge" | "post_merge" | "pre_remove"
+            "post_create" | "pre_merge" | "post_merge" | "pre_remove" | "run"
         ) {
             continue;
         }
@@ -274,7 +285,8 @@ fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, Command
             "post_create" => cfg.post_create = items,
             "pre_merge" => cfg.pre_merge = items,
             "post_merge" => cfg.post_merge = items,
-            _ => cfg.pre_remove = items,
+            "pre_remove" => cfg.pre_remove = items,
+            _ => cfg.run = items,
         }
     }
 
@@ -513,6 +525,132 @@ pub(crate) fn save_in(
         CommandError::from(format!(
             "Saved {CANONICAL_HOOKS_REL} could not be read back"
         ))
+    })
+}
+
+/// Approved, gate-checked execution plan for a worktree's `run` action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRunPlan {
+    pub file: String,
+    pub commands: Vec<String>,
+    pub program: String,
+    pub args: Vec<String>,
+    pub port: u16,
+    pub env: HashMap<String, String>,
+}
+
+/// Picks a free loopback port by binding port 0 and releasing it. Another
+/// process can take it before the dev server binds, which is acceptable for a
+/// convenience port hint.
+fn allocate_free_local_port() -> Result<u16, CommandError> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Cannot allocate a free local port for worktree run action: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Cannot inspect allocated local port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Validates repository trust, exact-content hook approval, and the harness
+/// command gate for the repository's `run` commands, then allocates a free
+/// local port (`WAYLODE_PORT` / `GITPULSE_PORT`) and returns the launch plan.
+pub fn prepare_worktree_run_action(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+) -> Result<WorktreeRunPlan, CommandError> {
+    prepare_worktree_run_action_with(
+        &approval_store()?,
+        repo_root,
+        worktree_dir,
+        branch,
+        &|repo, argv| crate::harness::guard_command(repo, argv).map(|_| ()),
+    )
+}
+
+fn prepare_worktree_run_action_with(
+    store: &Path,
+    repo_root: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    gate: HookGate<'_>,
+) -> Result<WorktreeRunPlan, CommandError> {
+    // Untrusted repositories must never run worktree actions.
+    crate::repository_trust::require(repo_root)?;
+    crate::repository_trust::require(worktree_dir)?;
+
+    let Some(loaded) = read_hooks_file(repo_root)? else {
+        return Err(
+            "This repository has no worktree hooks file with a run script configured."
+                .to_string()
+                .into(),
+        );
+    };
+    let commands: Vec<String> = loaded
+        .config
+        .commands("run")?
+        .iter()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    if commands.is_empty() {
+        return Err(format!(
+            "{} has no `run` commands configured. Open Worktree Setup to add one.",
+            loaded.file
+        )
+        .into());
+    }
+    if !is_approved(store, repo_root, &loaded)? {
+        return Err(format!(
+            "{} lists run commands that have not been approved, so nothing was started. Review and approve the file in Worktree Setup.",
+            loaded.file
+        )
+        .into());
+    }
+
+    let repo_text = repo_root
+        .to_str()
+        .ok_or("Repository path is not UTF-8")?
+        .to_string();
+    let wt_text = worktree_dir
+        .to_str()
+        .ok_or("Worktree path is not UTF-8")?
+        .to_string();
+
+    let program_spec: &[&str] = if cfg!(target_os = "windows") {
+        &["cmd", "/C"]
+    } else {
+        &["sh", "-c"]
+    };
+    for command in &commands {
+        let argv = [program_spec[0], program_spec[1], command.as_str()];
+        gate(&repo_text, &argv)
+            .map_err(|e| format!("Hook 'run' command '{command}' was refused: {e}"))?;
+    }
+
+    let port = allocate_free_local_port()?;
+    let port_text = port.to_string();
+    let mut env = HashMap::new();
+    env.insert("WAYLODE_PORT".to_string(), port_text.clone());
+    env.insert("GITPULSE_PORT".to_string(), port_text);
+    env.insert("WAYLODE_WORKTREE_PATH".to_string(), wt_text.clone());
+    env.insert("GITPULSE_WORKTREE_PATH".to_string(), wt_text);
+    env.insert("ROOT_WORKTREE_PATH".to_string(), repo_text);
+    if let Some(branch_name) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        env.insert("WAYLODE_BRANCH".to_string(), branch_name.to_string());
+        env.insert("GITPULSE_BRANCH".to_string(), branch_name.to_string());
+    }
+
+    let script = commands.join(" && ");
+    Ok(WorktreeRunPlan {
+        file: loaded.file.to_string(),
+        commands,
+        program: program_spec[0].to_string(),
+        args: vec![program_spec[1].to_string(), script],
+        port,
+        env,
     })
 }
 
@@ -1037,6 +1175,7 @@ post_merge = []
             pre_merge: vec![],
             post_merge: vec![],
             pre_remove: vec!["echo bye".to_string()],
+            run: vec![],
         };
 
         let saved = save_in(store.path(), repo.path(), &cfg, true).unwrap();
@@ -1049,5 +1188,125 @@ post_merge = []
         fs::write(repo.path().join(".waylode/hooks.json"), &edited).unwrap();
         let after_edit = preview_in(store.path(), repo.path()).unwrap().unwrap();
         assert!(!after_edit.approved);
+    }
+
+    #[test]
+    fn toml_and_json_parse_run_hooks() {
+        let toml = parse_simple_toml_hooks(
+            "[worktree]\npre_remove = [\"echo bye\"]\nrun = [\"npm run dev -- --port $WAYLODE_PORT\"]\n",
+        )
+        .unwrap();
+        assert_eq!(toml.pre_remove, vec!["echo bye"]);
+        assert_eq!(toml.run, vec!["npm run dev -- --port $WAYLODE_PORT"]);
+
+        let parsed = parse_json_hooks(
+            r#"{"worktree":{"post_create":["npm ci"],"pre_remove":["docker compose down"],"run":["npm run dev"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.post_create, vec!["npm ci"]);
+        assert_eq!(parsed.pre_remove, vec!["docker compose down"]);
+        assert_eq!(parsed.run, vec!["npm run dev"]);
+        assert_eq!(parsed.commands("run").unwrap(), &["npm run dev"]);
+    }
+
+    #[test]
+    fn save_in_without_approval_never_auto_approves_run_hooks() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let cfg = WorktreeHooksConfig {
+            post_create: vec!["  npm ci  ".to_string(), "".to_string()],
+            run: vec!["npm run dev".to_string()],
+            ..Default::default()
+        };
+        let preview = save_in(store.path(), repo.path(), &cfg, false).unwrap();
+        assert!(
+            !preview.approved,
+            "saving hooks without approve must never bypass explicit approval"
+        );
+        assert_eq!(preview.config.post_create, vec!["npm ci"]);
+        assert_eq!(preview.config.run, vec!["npm run dev"]);
+    }
+
+    #[test]
+    fn save_in_enforces_run_command_limits_and_nul_bytes() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let too_many = WorktreeHooksConfig {
+            run: (0..=MAX_HOOK_COMMANDS)
+                .map(|i| format!("echo {i}"))
+                .collect(),
+            ..Default::default()
+        };
+        let err = save_in(store.path(), repo.path(), &too_many, false).unwrap_err();
+        assert!(err.contains("more than"), "{err}", err = err.message());
+
+        let nul = WorktreeHooksConfig {
+            run: vec!["echo a\0b".to_string()],
+            ..Default::default()
+        };
+        let err = save_in(store.path(), repo.path(), &nul, false).unwrap_err();
+        assert!(err.contains("NUL"), "{err}", err = err.message());
+    }
+
+    #[test]
+    fn prepare_run_action_enforces_approval_gate_and_sets_port_env() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let content = r#"{"worktree":{"run":["npm run dev"]}}"#;
+        write_hooks(repo.path(), "hooks.json", content);
+
+        // Unapproved must be refused.
+        let err = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &allow,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not been approved"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Approve exact content -> gate still runs and can refuse.
+        approve_in(store.path(), repo.path(), content).unwrap();
+        let refuse = |_: &str, _: &[&str]| Err("blocked by policy".to_string());
+        let err = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &refuse,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("blocked by policy"),
+            "{err}",
+            err = err.message()
+        );
+
+        // Approved + gate allowed -> allocates free port & populates env.
+        let plan = prepare_worktree_run_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            Some("feat/test"),
+            &allow,
+        )
+        .unwrap();
+        assert!(plan.port > 0);
+        assert_eq!(plan.env.get("WAYLODE_PORT"), Some(&plan.port.to_string()));
+        assert_eq!(plan.env.get("GITPULSE_PORT"), Some(&plan.port.to_string()));
+        assert_eq!(
+            plan.env.get("WAYLODE_WORKTREE_PATH").map(String::as_str),
+            repo.path().to_str()
+        );
+        assert_eq!(
+            plan.env.get("WAYLODE_BRANCH").map(String::as_str),
+            Some("feat/test")
+        );
+        assert_eq!(plan.commands, vec!["npm run dev"]);
     }
 }

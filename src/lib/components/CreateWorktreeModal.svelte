@@ -34,12 +34,12 @@
   import { repoScope } from "../repos/repoScope.svelte";
   import { reportFailure } from "../stores/mutationOutcome";
   import {
-    worktreeSetupNotices,
     type CompetitorHooksCandidate,
     type WorktreeHooksConfig,
     type WorktreeHooksPreview,
   } from "../branches/types";
   import { cloneHooksConfig, emptyHooksConfig } from "../worktrees/hooksEditor";
+  import { notifyWorktreeSetupNotices } from "../worktrees/setupRequests";
   import {
     defaultWorktreeParentDir,
     suggestWorktreePath,
@@ -365,7 +365,7 @@
       if (!outcome.ok) return showFailure(outcome, "Couldn't create the worktree", epoch);
       // Created, but not everything it was asked to do happened. Said now,
       // while the reader still knows which worktree they just made.
-      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
+      notifyWorktreeSetupNotices(outcome.output ?? {}, "create", target?.path);
       if (!repoStore.targetIsActive(target)) return;
       newPath = "";
       newBranch = "";

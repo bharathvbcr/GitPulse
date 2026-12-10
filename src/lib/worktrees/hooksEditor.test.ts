@@ -12,12 +12,13 @@ import {
 } from "./hooksEditor";
 
 describe("worktree hooks inline editor helpers", () => {
-  it("lists all four lifecycle hooks including pre_remove", () => {
+  it("lists every lifecycle hook including pre_remove and the run action", () => {
     expect(HOOK_SECTIONS.map((s) => s.key)).toEqual([
       "post_create",
       "pre_merge",
       "post_merge",
       "pre_remove",
+      "run",
     ]);
   });
 
@@ -46,6 +47,7 @@ describe("worktree hooks inline editor helpers", () => {
       pre_merge: [],
       post_merge: [],
       pre_remove: ["rm -rf .next"],
+      run: [],
     });
     expect(competitorSourceLabel("conductor")).toBe("Conductor");
     expect(competitorSourceLabel("cursor")).toBe("Cursor");

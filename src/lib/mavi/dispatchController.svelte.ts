@@ -367,7 +367,9 @@ export function createDispatchController(options: DispatchControllerOptions = {}
         startPoint: startPoint || null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        // The backend still runs only hooks whose exact file content was
+        // approved; unapproved hooks come back as a `hook_notice`.
+        runHooks: true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
