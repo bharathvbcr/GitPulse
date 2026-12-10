@@ -13,22 +13,26 @@ vi.mock("../../ipc/invoke", async (importOriginal) => ({
   invalidateSharedReads: invalidate,
 }));
 
+import { IpcError } from "../../ipc/invoke";
 import { createRepoStore, type InvokeFn } from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
 
-const invoke: InvokeFn = async (cmd, args) => {
-  const path = String(args?.repoPath ?? "");
-  switch (cmd) {
-    case "cmd_resolve_repo": return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
-    case "cmd_list_tags": return { tags: [], truncated: false } as never;
-    case "cmd_stash_list": return { entries: [], truncated: false } as never;
-    case "cmd_get_status": case "cmd_list_branches": return [] as never;
-    case "cmd_watch_repo": return path as never;
-    default: return undefined as never;
-  }
-};
-
-function makeStore() {
+function makeStore(options: { untrustedPaths?: Set<string> } = {}) {
+  const invoke: InvokeFn = async (cmd, args) => {
+    const path = String(args?.repoPath ?? "");
+    if (options.untrustedPaths?.has(path) && cmd !== "cmd_resolve_repo") {
+      throw new IpcError("repository_trust_required", "Repository requires trust");
+    }
+    switch (cmd) {
+      case "cmd_resolve_repo": return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+      case "cmd_list_tags": return { tags: [], truncated: false } as never;
+      case "cmd_stash_list": return { entries: [], truncated: false } as never;
+      case "cmd_get_status": case "cmd_list_branches": return [] as never;
+      case "cmd_watch_repo": return path as never;
+      case "cmd_stage_file": return undefined as never;
+      default: return undefined as never;
+    }
+  };
   return createRepoStore({
     invoke,
     storage: memoryStorage(),
@@ -39,17 +43,50 @@ function makeStore() {
   });
 }
 
-describe("watcher events end the join generation", () => {
-  it("for an open repository, a path nobody has open, and an event with no path", async () => {
+describe("watcher events end the join generation with repository scoping", () => {
+  it("invalidates only the matched trusted repository, and ignores unopened paths", async () => {
     const store = makeStore();
     await store.openRepo("/r/open");
     invalidate.mockClear();
 
     await store.handleRepoChanged("/r/open");
     expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenLastCalledWith("/r/open");
+
     await store.handleRepoChanged("/r/not-open");
-    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates globally for a pathless event only when the active session is trusted", async () => {
+    const store = makeStore({ untrustedPaths: new Set(["/r/untrusted"]) });
+    invalidate.mockClear();
+
+    // No active session yet: pathless event does not invalidate.
     await store.handleRepoChanged(null);
-    expect(invalidate).toHaveBeenCalledTimes(3);
+    expect(invalidate).not.toHaveBeenCalled();
+
+    // Trusted active session: pathless event invalidates globally.
+    await store.openRepo("/r/open");
+    invalidate.mockClear();
+    await store.handleRepoChanged(null);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenLastCalledWith();
+
+    // Untrusted active session: neither path-specific nor pathless event invalidates.
+    await store.openRepo("/r/untrusted");
+    invalidate.mockClear();
+    await store.handleRepoChanged("/r/untrusted");
+    await store.handleRepoChanged(null);
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
+  it("does not invalidate shared reads for own-write echoes", async () => {
+    const store = makeStore();
+    await store.openRepo("/r/echo");
+    await store.stageFile("a.ts");
+    invalidate.mockClear();
+
+    await store.handleRepoChanged("/r/echo");
+    expect(invalidate).not.toHaveBeenCalled();
   });
 });

@@ -7,6 +7,7 @@ import { MAX_DEFERRED_RETRIES, jitteredRetryDelayMs } from "../async/deferral";
 import { withDeadline } from "../async/deadline";
 import { whenDocumentShown } from "../runtime/foreground";
 import { activity, observeSettled } from "../diagnostics/activity";
+import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 
 /**
  * What a command's error is, as far as the frontend acts on it. Mirrors
@@ -367,24 +368,53 @@ function carriesNamedArguments(rest: Rest): boolean {
 }
 
 /**
- * The join generation for identical in-flight reads (`sharedReads.ts`). A call
- * joins a running read only if both started in the same generation.
+ * The join generations for identical in-flight reads (`sharedReads.ts`). A call
+ * joins a running read only if both the global generation and its repository's
+ * generation still match what they were when the running read started.
  *
  * Module-wide, not per `withDeferralRetry` instance: what ends a generation
  * (a write through any entry point, a watcher event) is a fact about the
  * repository, not about one wrapper.
  */
 let readGeneration = 0;
+const repoReadGenerations = new Map<string, number>();
+
+/** Normalizes a repository path using the same platform case-sensitivity rule as `paths.ts`. */
+function repoGenerationKey(repoPath: string): string | null {
+  const key = identityKey(repoPath, { caseInsensitive: isCaseInsensitiveFs() });
+  return key || null;
+}
+
+/** Extracts and normalizes `args.repoPath` when present as a string data property on an arguments object. */
+function extractRepoKey(args: InvokeArgs | undefined): string | null {
+  if (!args || typeof args !== "object" || isBinary(args) || Array.isArray(args)) return null;
+  const repoPath = Object.getOwnPropertyDescriptor(args, "repoPath")?.value;
+  if (typeof repoPath !== "string") return null;
+  return repoGenerationKey(repoPath);
+}
+
+/** Advances either one repository's generation or, when no repo key applies, the global generation. */
+function bumpGeneration(repoKey: string | null): void {
+  if (repoKey !== null) {
+    repoReadGenerations.set(repoKey, (repoReadGenerations.get(repoKey) ?? 0) + 1);
+  } else {
+    readGeneration += 1;
+  }
+}
 
 /**
  * Ends the current join generation: reads already running will not be joined
- * by a call made from now on. For the one place that learns the repository
- * changed outside this window's own commands (`repoStore.handleRepoChanged`,
- * where watcher events enter), called BEFORE the refresh is requested, so the
- * refresh reads after the change instead of riding a read that began before it.
+ * by a call made from now on. When `repoPath` is provided and normalizes to a
+ * valid repository key, only that repository's generation advances so
+ * concurrent reads in unrelated repositories keep coalescing; when omitted (or
+ * unnormalizable), the global generation advances for all repositories.
+ *
+ * Called from `watchCoordinator.handleRepoChanged` BEFORE the refresh is
+ * requested, so the refresh reads after the change instead of riding a read
+ * that began before it.
  */
-export function invalidateSharedReads(): void {
-  readGeneration += 1;
+export function invalidateSharedReads(repoPath?: string): void {
+  bumpGeneration(repoPath !== undefined ? repoGenerationKey(repoPath) : null);
 }
 
 /**
@@ -461,7 +491,10 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
    */
   const retrying = new Map<string, { chain: Promise<unknown>; interests: Waiters }>();
   /** Allowlisted reads in flight, by command and canonical arguments; see `sharedReads.ts`. */
-  const sharing = new Map<string, { promise: Promise<unknown>; generation: number; interests: Waiters }>();
+  const sharing = new Map<
+    string,
+    { promise: Promise<unknown>; generation: number; repoGeneration: number; interests: Waiters }
+  >();
 
   /**
    * One call to `raw`, always as a promise. Tauri's own `invoke` returns one;
@@ -518,21 +551,33 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
       if (rest.length <= 1 && !isBinary(rest[0])) {
         const key = lazyRetryKey(cmd, rest[0]);
         if (key !== null) {
+          const repoKey = extractRepoKey(rest[0]);
+          const currentRepoGen = repoKey !== null ? (repoReadGenerations.get(repoKey) ?? 0) : 0;
           const live = sharing.get(key);
-          // Only a call that started in the same generation: anything that
-          // may have changed the repository since (a write, an unknown
-          // command, a watcher event) makes the running read a pre-change
-          // answer, which a caller asking now must not be handed.
+          // Only a call that started in the same global and repository
+          // generation: anything that may have changed this repository (or
+          // global state) since makes the running read a pre-change answer,
+          // which a caller asking now must not be handed.
           //
           // Not one that has been told to stop (`attach` refuses it): its
           // answer will be the cancellation, which a caller still waiting must
           // not receive.
-          if (live && live.generation === readGeneration && live.interests.attach(interest)) {
+          if (
+            live &&
+            live.generation === readGeneration &&
+            live.repoGeneration === currentRepoGen &&
+            live.interests.attach(interest)
+          ) {
             return live.promise as Promise<T>;
           }
           const interests = openWaiters(cmd, rest, interest);
           const shared = dispatchOne<T>(cmd, rest, interests);
-          sharing.set(key, { promise: shared, generation: readGeneration, interests });
+          sharing.set(key, {
+            promise: shared,
+            generation: readGeneration,
+            repoGeneration: currentRepoGen,
+            interests,
+          });
           const clear = () => {
             if (sharing.get(key)?.promise === shared) sharing.delete(key);
           };
@@ -543,12 +588,14 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
       return dispatchOne<T>(cmd, rest, openWaiters(cmd, rest, interest));
     }
     // Not a named read: it may change what a read would answer, so it ends
-    // the generation twice, when it is sent and when it settles. A read that
-    // started before either is never joined by one that starts after.
-    readGeneration += 1;
+    // the generation twice, when it is sent and when it settles. Scoped to
+    // `repoPath` when present so writes in one repository do not break
+    // coalescing in unrelated repositories.
+    const repoKey = extractRepoKey(rest[0]);
+    bumpGeneration(repoKey);
     const call = dispatchOne<T>(cmd, rest, openWaiters(cmd, rest, interest));
     const settled = () => {
-      readGeneration += 1;
+      bumpGeneration(repoKey);
     };
     call.then(settled, settled);
     return call;
