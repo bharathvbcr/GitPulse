@@ -135,6 +135,12 @@ export interface ProvisionBudgetView {
   current_spend_cents: number;
   remaining_cents: number;
   vms: CloudVmView[];
+  helper_available: boolean;
+  helper_path: string | null;
+  helper_guidance: string | null;
+  identity_file_configured: boolean;
+  public_key_ready: boolean;
+  public_key_problem: string | null;
 }
 
 export interface TeardownOutcome {
@@ -586,4 +592,53 @@ export type VmSize = (typeof VM_SIZES)[number];
 export function tokenSavedLabel(saved: boolean | null): string {
   if (saved === null) return "Saved in Keychain: unknown (the Keychain couldn't be asked)";
   return saved ? "Saved in Keychain: yes" : "Saved in Keychain: no";
+}
+
+/** UI summary of whether Cloud VM provisioning is ready to run. */
+export interface CloudVmProvisionReadiness {
+  ready: boolean;
+  tone: "ok" | "warn";
+  summary: string;
+  detail: string | null;
+}
+
+/**
+ * Translates `ProvisionBudgetView` helper and `.pub` key checks into the
+ * inline readiness banner and Provision VM button gate in `RunnersPanel`.
+ */
+export function cloudVmProvisionReadiness(budget: ProvisionBudgetView | null): CloudVmProvisionReadiness {
+  if (!budget) {
+    return {
+      ready: false,
+      tone: "warn",
+      summary: "Checking gitpulse-cloud helper and SSH public key readiness…",
+      detail: null,
+    };
+  }
+  if (!budget.helper_available) {
+    return {
+      ready: false,
+      tone: "warn",
+      summary: "gitpulse-cloud is not installed — Provision VM is disabled.",
+      detail:
+        budget.helper_guidance ??
+        "Install the optional gitpulse-cloud helper beside the Waylode executable or set WAYLODE_CLOUD_PATH to its path. You can still review and save cloud-vms.json.",
+    };
+  }
+  if (!budget.identity_file_configured || !budget.public_key_ready) {
+    return {
+      ready: false,
+      tone: "warn",
+      summary: "gitpulse-cloud is installed, but the SSH public key is not ready.",
+      detail:
+        budget.public_key_problem ??
+        "Set an SSH identity_file path in BYOK AWS Config whose matching .pub file is readable.",
+    };
+  }
+  return {
+    ready: true,
+    tone: "ok",
+    summary: "gitpulse-cloud helper and matching .pub SSH key are ready.",
+    detail: budget.helper_path ? `Helper: ${budget.helper_path}` : null,
+  };
 }

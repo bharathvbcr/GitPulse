@@ -18,7 +18,15 @@ describe("RunnersPanel", () => {
     expect(body).toContain('data-testid="runner-hostkey-input"');
     expect(body).toContain("no TOFU");
     expect(body).toContain('data-testid="cloud-profile-input"');
+    expect(body).toContain('data-testid="cloud-identity-file-input"');
     expect(body).toContain('data-testid="provision-create-btn"');
+  });
+
+  it("shows helper readiness, submits identity_file, and gates Provision VM on readiness", () => {
+    expect(source).toContain('data-testid="cloud-helper-status"');
+    expect(source).toContain("cloudVmProvisionReadiness(budget)");
+    expect(source).toContain("identity_file: cfgIdentityFile.trim()");
+    expect(source).toContain("disabled={!cloudReadiness.ready || !vmAlias.trim() || !vmLabel.trim() || busyId === \"provision-vm\"}");
   });
 
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {

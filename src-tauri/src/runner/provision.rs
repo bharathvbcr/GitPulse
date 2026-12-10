@@ -403,11 +403,27 @@ fn looks_like_aws_credential(raw: &str) -> bool {
     false
 }
 
-/// Validates and normalizes BYOK `cloud-vms.json` configuration. Refuses
-/// non-AWS providers, malformed regions, unsafe profiles/owner tags, AWS
-/// secrets/keys, and non-positive monthly budget caps.
-pub fn validate_and_normalize_cloud_vms_config(
+fn merge_opt_string(incoming: Option<&str>, existing: Option<&String>) -> Option<String> {
+    match incoming {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.cloned(),
+    }
+}
+
+/// Validates and normalizes BYOK `cloud-vms.json` configuration, merging
+/// incoming fields onto `existing` so omitted optional fields (`identity_file`,
+/// `user`, `arch`, `subnet_id`, `security_group_ids`, `instance_type`,
+/// `idle_destroy_after_s`, `max_lifetime_s`) are preserved across UI saves.
+pub fn merge_and_validate_cloud_vms_config(
     input: &CloudVmsConfigInput,
+    existing: Option<&CloudVmsConfig>,
 ) -> Result<CloudVmsConfig, String> {
     let provider = input.provider.trim().to_ascii_lowercase();
     if provider != "aws" {
@@ -463,24 +479,29 @@ pub fn validate_and_normalize_cloud_vms_config(
             "Monthly budget cap must be greater than $0.00 and at most $1,000,000.00.".to_string(),
         );
     }
-    let instance_type = match input.instance_type.as_deref().map(str::trim) {
-        None | Some("") => None,
+    let instance_type = match input.instance_type.as_deref() {
+        None => existing.and_then(|e| e.instance_type.clone()),
         Some(raw) => {
-            if raw.len() > 32
-                || !raw
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            {
-                return Err(
-                    "AWS instance type must be 1..=32 safe characters (for example, t3.large)."
-                        .to_string(),
-                );
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if trimmed.len() > 32
+                    || !trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                {
+                    return Err(
+                        "AWS instance type must be 1..=32 safe characters (for example, t3.large)."
+                            .to_string(),
+                    );
+                }
+                Some(trimmed.to_string())
             }
-            Some(raw.to_string())
         }
     };
     let idle_destroy_after_s = match input.idle_destroy_after_s {
-        None => None,
+        None => existing.and_then(|e| e.idle_destroy_after_s),
         Some(0) => {
             return Err("Idle auto-destroy TTL must be greater than zero seconds.".to_string());
         }
@@ -490,7 +511,7 @@ pub fn validate_and_normalize_cloud_vms_config(
         Some(secs) => Some(secs),
     };
     let max_lifetime_s = match input.max_lifetime_s {
-        None => None,
+        None => existing.and_then(|e| e.max_lifetime_s),
         Some(0) => {
             return Err("Maximum VM lifetime must be greater than zero seconds.".to_string());
         }
@@ -499,6 +520,19 @@ pub fn validate_and_normalize_cloud_vms_config(
         }
         Some(secs) => Some(secs),
     };
+    let incoming_sgs: Vec<String> = input
+        .security_group_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let security_group_ids = if incoming_sgs.is_empty() {
+        existing
+            .map(|e| e.security_group_ids.clone())
+            .unwrap_or_default()
+    } else {
+        incoming_sgs
+    };
     let cfg = CloudVmsConfig {
         version: 1,
         provider,
@@ -506,42 +540,38 @@ pub fn validate_and_normalize_cloud_vms_config(
         profile: Some(profile),
         owner_tag,
         monthly_budget_cap_cents: input.monthly_budget_cap_cents,
-        identity_file: input
-            .identity_file
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        user: input
-            .user
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        arch: input
-            .arch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        subnet_id: input
-            .subnet_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-        security_group_ids: input
-            .security_group_ids
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
+        identity_file: merge_opt_string(
+            input.identity_file.as_deref(),
+            existing.and_then(|e| e.identity_file.as_ref()),
+        ),
+        user: merge_opt_string(
+            input.user.as_deref(),
+            existing.and_then(|e| e.user.as_ref()),
+        ),
+        arch: merge_opt_string(
+            input.arch.as_deref(),
+            existing.and_then(|e| e.arch.as_ref()),
+        ),
+        subnet_id: merge_opt_string(
+            input.subnet_id.as_deref(),
+            existing.and_then(|e| e.subnet_id.as_ref()),
+        ),
+        security_group_ids,
         instance_type,
         idle_destroy_after_s,
         max_lifetime_s,
     };
     cfg.validate()?;
     Ok(cfg)
+}
+
+/// Validates and normalizes BYOK `cloud-vms.json` configuration. Refuses
+/// non-AWS providers, malformed regions, unsafe profiles/owner tags, AWS
+/// secrets/keys, and non-positive monthly budget caps.
+pub fn validate_and_normalize_cloud_vms_config(
+    input: &CloudVmsConfigInput,
+) -> Result<CloudVmsConfig, String> {
+    merge_and_validate_cloud_vms_config(input, None)
 }
 
 pub fn load_cloud_vms_config_in_dir(
@@ -660,7 +690,8 @@ pub fn save_cloud_vms_config_in_dir(
     dir: &std::path::Path,
     input: &CloudVmsConfigInput,
 ) -> Result<CloudVmsConfig, String> {
-    let cfg = validate_and_normalize_cloud_vms_config(input)?;
+    let existing = load_cloud_vms_config_in_dir(dir).ok().flatten();
+    let cfg = merge_and_validate_cloud_vms_config(input, existing.as_ref())?;
     let path = dir.join(CLOUD_VMS_CONFIG_FILE);
     let bytes = serde_json::to_vec_pretty(&cfg)
         .map_err(|e| format!("Could not serialize {CLOUD_VMS_CONFIG_FILE}: {e}"))?;
@@ -951,5 +982,76 @@ mod tests {
             save_cloud_vms_config_in_dir(dir.path(), &valid).unwrap();
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep-me");
         }
+    }
+
+    #[test]
+    fn save_cloud_vms_config_merges_and_preserves_omitted_optional_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = CloudVmsConfigInput {
+            provider: "aws".into(),
+            region: "us-east-1".into(),
+            profile: "byok-dev".into(),
+            owner_tag: "solo".into(),
+            monthly_budget_cap_cents: 5000,
+            identity_file: Some("/Users/dev/.ssh/id_ed25519".into()),
+            user: Some("ubuntu".into()),
+            arch: Some("x86_64".into()),
+            subnet_id: Some("subnet-0123456789abcdef0".into()),
+            security_group_ids: vec!["sg-0123456789abcdef0".into()],
+            instance_type: Some("t3.large".into()),
+            idle_destroy_after_s: Some(3600),
+            max_lifetime_s: Some(28_800),
+        };
+        save_cloud_vms_config_in_dir(dir.path(), &initial).unwrap();
+
+        // Saving partial UI fields preserves all omitted optional fields on disk.
+        let partial = CloudVmsConfigInput {
+            provider: "aws".into(),
+            region: "us-west-2".into(),
+            profile: "byok-prod".into(),
+            owner_tag: "team:core".into(),
+            monthly_budget_cap_cents: 12_500,
+            ..Default::default()
+        };
+        let merged = save_cloud_vms_config_in_dir(dir.path(), &partial).unwrap();
+        assert_eq!(merged.region, "us-west-2");
+        assert_eq!(merged.profile.as_deref(), Some("byok-prod"));
+        assert_eq!(merged.owner_tag, "team:core");
+        assert_eq!(merged.monthly_budget_cap_cents, 12_500);
+        assert_eq!(
+            merged.identity_file.as_deref(),
+            Some("/Users/dev/.ssh/id_ed25519")
+        );
+        assert_eq!(merged.user.as_deref(), Some("ubuntu"));
+        assert_eq!(merged.arch.as_deref(), Some("x86_64"));
+        assert_eq!(
+            merged.subnet_id.as_deref(),
+            Some("subnet-0123456789abcdef0")
+        );
+        assert_eq!(merged.security_group_ids, vec!["sg-0123456789abcdef0"]);
+        assert_eq!(merged.instance_type.as_deref(), Some("t3.large"));
+        assert_eq!(merged.idle_destroy_after_s, Some(3600));
+        assert_eq!(merged.max_lifetime_s, Some(28_800));
+
+        // Updating identity_file trims whitespace and still preserves manual fields.
+        let updated_key = CloudVmsConfigInput {
+            identity_file: Some("  /Users/dev/.ssh/id_waylode  ".into()),
+            ..partial.clone()
+        };
+        let saved_key = save_cloud_vms_config_in_dir(dir.path(), &updated_key).unwrap();
+        assert_eq!(
+            saved_key.identity_file.as_deref(),
+            Some("/Users/dev/.ssh/id_waylode")
+        );
+        assert_eq!(saved_key.user.as_deref(), Some("ubuntu"));
+        assert_eq!(
+            saved_key.subnet_id.as_deref(),
+            Some("subnet-0123456789abcdef0")
+        );
+        assert_eq!(saved_key.max_lifetime_s, Some(28_800));
+
+        // Reloading from disk matches the merged state.
+        let reloaded = load_cloud_vms_config_in_dir(dir.path()).unwrap().unwrap();
+        assert_eq!(reloaded, saved_key);
     }
 }

@@ -148,7 +148,8 @@ pub struct CloudVmView {
     pub ungated: bool,
 }
 
-/// Explicit monthly budget status and provisioned Cloud VMs (`cmd_provision_status` / `cmd_provision_budget_set`).
+/// Explicit monthly budget status, helper/key readiness, and provisioned Cloud
+/// VMs (`cmd_provision_status` / `cmd_provision_budget_set`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProvisionBudgetView {
     pub cap_set: bool,
@@ -156,6 +157,18 @@ pub struct ProvisionBudgetView {
     pub current_spend_cents: u64,
     pub remaining_cents: u64,
     pub vms: Vec<CloudVmView>,
+    /// Whether the optional `gitpulse-cloud` helper binary was resolved on disk.
+    pub helper_available: bool,
+    /// Resolved executable path for `gitpulse-cloud`, when found.
+    pub helper_path: Option<String>,
+    /// Actionable lookup guidance when `gitpulse-cloud` is missing.
+    pub helper_guidance: Option<String>,
+    /// Whether `identity_file` is configured in `cloud-vms.json`.
+    pub identity_file_configured: bool,
+    /// Whether `identity_file` is set and `{identity_file}.pub` is readable.
+    pub public_key_ready: bool,
+    /// Reason `identity_file` or `{identity_file}.pub` is not ready, if any.
+    pub public_key_problem: Option<String>,
 }
 
 /// Outcome of `cmd_provision_teardown`.
