@@ -44,7 +44,19 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_ask_evidence",
 ];
 
-fn depth_spec() -> Spec {
+/// Legacy `waylode_codeintel_*` tools that overlap `devmap_*` counterparts and
+/// share their defaults. Suppressed alongside [`TOOL_NAMES`] when
+/// `WAYLODE_MCP_NO_DEVMAP=1` is set (leaving `waylode_codeintel_suspects` and
+/// `waylode_codeintel_blast` active).
+pub(super) const OVERLAPPING_CODEINTEL_TOOLS: &[&str] = &[
+    "waylode_codeintel_search",
+    "waylode_codeintel_impact",
+    "waylode_codeintel_dependencies",
+    "waylode_codeintel_trace",
+    "waylode_codeintel_dead_symbols",
+];
+
+pub(super) fn depth_spec() -> Spec {
     Spec::int(
         "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         1,
@@ -52,7 +64,7 @@ fn depth_spec() -> Spec {
     )
 }
 
-fn confidence_spec() -> Spec {
+pub(super) fn confidence_spec() -> Spec {
     Spec::Num {
         desc: "Minimum edge confidence in [0,1] (default 0.0)",
         min: 0.0,
@@ -60,7 +72,7 @@ fn confidence_spec() -> Spec {
     }
 }
 
-fn min_rung_spec() -> Spec {
+pub(super) fn min_rung_spec() -> Spec {
     path_spec("Optional minimum resolution rung")
 }
 
@@ -134,7 +146,7 @@ tool_args! {
 // The path, language and kind narrowing `search` and `explore` share. The plural
 // lists and the single-value spellings are the standalone server's, and both are
 // read: a single value is one more entry of its list.
-fn paths_spec() -> Spec {
+pub(super) fn paths_spec() -> Spec {
     Spec::chars_array(
         "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused",
         devmap_query::MAX_SCOPE_PATHS,
@@ -142,7 +154,7 @@ fn paths_spec() -> Spec {
     )
 }
 
-fn languages_spec() -> Spec {
+pub(super) fn languages_spec() -> Spec {
     Spec::chars_array(
         "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused",
         devmap_query::MAX_SCOPE_LANGUAGES,
@@ -150,7 +162,7 @@ fn languages_spec() -> Spec {
     )
 }
 
-fn kinds_spec() -> Spec {
+pub(super) fn kinds_spec() -> Spec {
     Spec::chars_array(
         "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed",
         devmap_query::MAX_SCOPE_KINDS,
@@ -191,7 +203,7 @@ tool_args! {
 
 /// The options both name queries run with on this surface: the caller's
 /// filters, a verified freshness verdict, and (for `explore`) the neighbourhood.
-fn name_query_options(
+pub(super) fn name_query_options(
     paths: Option<Vec<String>>,
     path: Option<String>,
     languages: Option<Vec<String>>,
@@ -617,11 +629,86 @@ pub fn tool_definitions() -> Vec<Value> {
 /// is refused by [`WalkBounds`], so neither is silently replaced by a default.
 /// A call that names no depth walks [`MCP_DEFAULT_WALK_DEPTH`], the figure
 /// `depth_spec` advertises, not the app's own deeper default.
-fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
+pub(super) fn bounds(depth: Option<usize>, min_confidence: Option<f32>) -> WalkBounds {
     WalkBounds {
         max_depth: Some(depth.unwrap_or(MCP_DEFAULT_WALK_DEPTH)),
         min_confidence,
     }
+}
+
+/// Shared search execution for `devmap_search` and `waylode_codeintel_search`.
+pub(super) fn run_search(
+    repo_path: &str,
+    query: &str,
+    budget: Option<u32>,
+    options: &NameQueryOptions,
+) -> Value {
+    json!(crate::codeintel::search_with(
+        repo_path, query, budget, options
+    ))
+}
+
+/// Shared dependencies execution for `devmap_dependencies` and `waylode_codeintel_dependencies`.
+pub(super) fn run_dependencies(
+    repo_path: &str,
+    target: &str,
+    budget: Option<u32>,
+    min_rung: Option<&str>,
+    min_confidence: Option<f32>,
+) -> Value {
+    json!(crate::codeintel::dependencies_at_rung(
+        repo_path,
+        target,
+        budget,
+        min_rung,
+        bounds(None, min_confidence),
+        None
+    ))
+}
+
+/// Shared impact execution for `devmap_impact` and `waylode_codeintel_impact`.
+pub(super) fn run_impact(
+    repo_path: &str,
+    target: &str,
+    budget: Option<u32>,
+    depth: Option<usize>,
+    min_confidence: Option<f32>,
+    min_rung: Option<&str>,
+) -> Value {
+    json!(crate::codeintel::impact_at_rung(
+        repo_path,
+        target,
+        budget,
+        min_rung,
+        bounds(depth, min_confidence),
+        None
+    ))
+}
+
+/// Shared trace execution for `devmap_trace` and `waylode_codeintel_trace`.
+pub(super) fn run_trace(
+    repo_path: &str,
+    from: &str,
+    to: &str,
+    budget: Option<u32>,
+    depth: Option<usize>,
+    min_confidence: Option<f32>,
+    min_rung: Option<&str>,
+) -> Value {
+    json!(crate::codeintel::trace_between_at_rung(
+        repo_path,
+        from,
+        to,
+        budget,
+        min_rung,
+        bounds(depth, min_confidence),
+        None
+    ))
+}
+
+/// Shared dead-symbols execution for `devmap_dead_symbols` and `waylode_codeintel_dead_symbols`.
+pub(super) fn run_dead_symbols(repo_path: &str, budget: Option<u32>) -> Value {
+    json!(crate::codeintel::dead_symbols(repo_path, budget))
 }
 
 /// Dispatch one DevMap-parity tool through the in-process codeintel layer.
@@ -642,46 +729,40 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 a.kind,
                 false,
             );
-            Ok(json!(crate::codeintel::search_with(
-                &a.repo_path,
-                &a.query,
-                a.budget,
-                &options
-            )))
+            Ok(run_search(&a.repo_path, &a.query, a.budget, &options))
         }
         "devmap_dependencies" => {
             let a: DependenciesArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dependencies_at_rung(
+            Ok(run_dependencies(
                 &a.repo_path,
                 &a.target,
                 a.budget,
                 a.min_rung.as_deref(),
-                bounds(None, a.min_confidence),
-                None
-            )))
+                a.min_confidence,
+            ))
         }
         "devmap_impact" => {
             let a: ImpactArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::impact_at_rung(
+            Ok(run_impact(
                 &a.repo_path,
                 &a.target,
                 a.budget,
+                a.depth,
+                a.min_confidence,
                 a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+            ))
         }
         "devmap_trace" => {
             let a: TraceArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::trace_between_at_rung(
+            Ok(run_trace(
                 &a.repo_path,
                 &a.from,
                 &a.to,
                 a.budget,
+                a.depth,
+                a.min_confidence,
                 a.min_rung.as_deref(),
-                bounds(a.depth, a.min_confidence),
-                None
-            )))
+            ))
         }
         "devmap_neighbors" => {
             let a: NeighborsArgs = parse(name, arguments)?;
@@ -697,10 +778,7 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_dead_symbols" => {
             let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
-            )))
+            Ok(run_dead_symbols(&a.repo_path, a.budget))
         }
         "devmap_clones" => {
             let a: BudgetArgs = parse(name, arguments)?;
@@ -1647,5 +1725,183 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn overlapping_waylode_codeintel_tools_match_devmap_parity_defaults() {
+        let (_dir, root) = two_hop_repo();
+
+        // 1. search: identical results, freshness verified (not null), and scope filters honored.
+        let dm_search = super::super::handle_tool_call(
+            "devmap_search",
+            &json!({ "repo_path": root, "query": "probe", "kind": "function" }),
+        )
+        .expect("devmap_search succeeds");
+        let wc_search = super::super::handle_tool_call(
+            "waylode_codeintel_search",
+            &json!({ "repo_path": root, "query": "probe", "kind": "function" }),
+        )
+        .expect("waylode_codeintel_search succeeds");
+        assert_eq!(wc_search, dm_search);
+        assert!(
+            !wc_search["source_freshness"]["fresh"].is_null(),
+            "waylode_codeintel_search must enforce verify_freshness: true: {wc_search}"
+        );
+
+        // 2. dependencies: accepts `target` and legacy `file_path`, matches `devmap_dependencies`,
+        //    and rejects requests omitting both.
+        let dm_deps = super::super::handle_tool_call(
+            "devmap_dependencies",
+            &json!({ "repo_path": root, "target": "src/callee.rs", "min_confidence": 0.5 }),
+        )
+        .expect("devmap_dependencies succeeds");
+        let wc_deps_target = super::super::handle_tool_call(
+            "waylode_codeintel_dependencies",
+            &json!({ "repo_path": root, "target": "src/callee.rs", "min_confidence": 0.5 }),
+        )
+        .expect("waylode_codeintel_dependencies with target succeeds");
+        let wc_deps_file_path = super::super::handle_tool_call(
+            "waylode_codeintel_dependencies",
+            &json!({ "repo_path": root, "file_path": "src/callee.rs", "min_confidence": 0.5 }),
+        )
+        .expect("waylode_codeintel_dependencies with file_path succeeds");
+        assert_eq!(wc_deps_target, dm_deps);
+        assert_eq!(wc_deps_file_path, dm_deps);
+
+        let missing_both = super::super::handle_tool_call(
+            "waylode_codeintel_dependencies",
+            &json!({ "repo_path": root }),
+        );
+        assert!(
+            missing_both.is_err(),
+            "waylode_codeintel_dependencies must reject requests omitting both target and file_path"
+        );
+
+        // 3. impact: identical results and filter handling.
+        let dm_impact = super::super::handle_tool_call(
+            "devmap_impact",
+            &json!({ "repo_path": root, "target": "probe_island", "depth": 2, "min_confidence": 0.5 }),
+        )
+        .expect("devmap_impact succeeds");
+        let wc_impact = super::super::handle_tool_call(
+            "waylode_codeintel_impact",
+            &json!({ "repo_path": root, "target": "probe_island", "depth": 2, "min_confidence": 0.5 }),
+        )
+        .expect("waylode_codeintel_impact succeeds");
+        assert_eq!(wc_impact, dm_impact);
+
+        // 4. trace: identical results and filter handling.
+        let dm_trace = super::super::handle_tool_call(
+            "devmap_trace",
+            &json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island", "depth": 2 }),
+        )
+        .expect("devmap_trace succeeds");
+        let wc_trace = super::super::handle_tool_call(
+            "waylode_codeintel_trace",
+            &json!({ "repo_path": root, "from": "probe_caller", "to": "probe_island", "depth": 2 }),
+        )
+        .expect("waylode_codeintel_trace succeeds");
+        assert_eq!(wc_trace, dm_trace);
+
+        // 5. dead_symbols: identical results.
+        let dm_dead =
+            super::super::handle_tool_call("devmap_dead_symbols", &json!({ "repo_path": root }))
+                .expect("devmap_dead_symbols succeeds");
+        let wc_dead = super::super::handle_tool_call(
+            "waylode_codeintel_dead_symbols",
+            &json!({ "repo_path": root }),
+        )
+        .expect("waylode_codeintel_dead_symbols succeeds");
+        assert_eq!(wc_dead, dm_dead);
+    }
+
+    #[test]
+    fn overlapping_impact_and_trace_default_to_depth_three() {
+        let (_dir, root) = caller_chain_repo();
+
+        let dm_impact = super::super::handle_tool_call(
+            "devmap_impact",
+            &json!({ "repo_path": root, "target": "chain_0" }),
+        )
+        .expect("devmap_impact succeeds");
+        let wc_impact = super::super::handle_tool_call(
+            "waylode_codeintel_impact",
+            &json!({ "repo_path": root, "target": "chain_0" }),
+        )
+        .expect("waylode_codeintel_impact succeeds");
+        assert_eq!(wc_impact, dm_impact);
+        assert_eq!(
+            edge_symbols(&wc_impact).len(),
+            3,
+            "default depth 3 stops after 3 hops of a 4-hop chain: {wc_impact}"
+        );
+        assert!(
+            wc_impact["walk_incomplete"].is_string(),
+            "default depth-3 cap must mark 4-hop impact walk_incomplete: {wc_impact}"
+        );
+
+        let dm_trace = super::super::handle_tool_call(
+            "devmap_trace",
+            &json!({ "repo_path": root, "from": "chain_4", "to": "chain_0" }),
+        )
+        .expect("devmap_trace succeeds");
+        let wc_trace = super::super::handle_tool_call(
+            "waylode_codeintel_trace",
+            &json!({ "repo_path": root, "from": "chain_4", "to": "chain_0" }),
+        )
+        .expect("waylode_codeintel_trace succeeds");
+        assert_eq!(wc_trace, dm_trace);
+        assert!(
+            wc_trace["items"].as_array().unwrap().is_empty(),
+            "default depth 3 must not traverse 4 hops in trace: {wc_trace}"
+        );
+
+        // Explicit depth=4 reaches all 4 hops identically on both surfaces.
+        let dm_trace_4 = super::super::handle_tool_call(
+            "devmap_trace",
+            &json!({ "repo_path": root, "from": "chain_4", "to": "chain_0", "depth": 4 }),
+        )
+        .expect("devmap_trace depth 4 succeeds");
+        let wc_trace_4 = super::super::handle_tool_call(
+            "waylode_codeintel_trace",
+            &json!({ "repo_path": root, "from": "chain_4", "to": "chain_0", "depth": 4 }),
+        )
+        .expect("waylode_codeintel_trace depth 4 succeeds");
+        assert_eq!(wc_trace_4, dm_trace_4);
+        assert_eq!(wc_trace_4["items"].as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn overlapping_descriptions_and_discover_instructions_prefer_devmap() {
+        let catalog = super::super::catalog();
+        for (legacy, preferred) in [
+            ("waylode_codeintel_search", "devmap_search"),
+            ("waylode_codeintel_impact", "devmap_impact"),
+            ("waylode_codeintel_dependencies", "devmap_dependencies"),
+            ("waylode_codeintel_trace", "devmap_trace"),
+            ("waylode_codeintel_dead_symbols", "devmap_dead_symbols"),
+        ] {
+            let entry = catalog
+                .iter()
+                .find(|t| t["name"] == legacy)
+                .unwrap_or_else(|| panic!("{legacy} missing from catalog"));
+            let desc = entry["description"].as_str().unwrap_or_default();
+            assert!(
+                desc.contains("DEPRECATED") && desc.contains(preferred),
+                "{legacy} description must deprecate in favor of {preferred}: {desc}"
+            );
+        }
+
+        let discover = super::super::discover_result(true);
+        let instructions = discover["instructions"].as_str().unwrap_or_default();
+        assert!(
+            instructions.contains("Prefer `devmap_*`"),
+            "discover instructions should direct agents to prefer devmap_*: {instructions}"
+        );
+        assert!(
+            instructions.contains("waylode_codeintel_suspects")
+                && instructions.contains("waylode_codeintel_blast"),
+            "discover instructions should name Git-integrated extensions: {instructions}"
+        );
     }
 }

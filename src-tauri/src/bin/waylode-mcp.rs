@@ -1134,9 +1134,12 @@ ENVIRONMENT:
                                       cap below the 4 MiB frame; never raises it.
     WAYLODE_MCP_EXPOSE_LEGACY=1       Include deprecated gitpulse_* aliases in
                                       tools/list and prompts/list.
-    WAYLODE_MCP_NO_DEVMAP=1           Suppress the 11 embedded devmap_* tools
-                                      when standalone `devmap mcp` is loaded
-                                      (legacy fallback: GITPULSE_MCP_NO_DEVMAP).
+    WAYLODE_MCP_NO_DEVMAP=1           Suppress the 12 embedded devmap_* tools and
+                                      5 overlapping waylode_codeintel_* tools when
+                                      standalone `devmap mcp` is loaded (leaves
+                                      waylode_codeintel_suspects and
+                                      waylode_codeintel_blast active; legacy
+                                      fallback: GITPULSE_MCP_NO_DEVMAP).
 ";
 
 const TRUST_FORMS_PERSON: &str =

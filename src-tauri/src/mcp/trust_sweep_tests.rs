@@ -88,6 +88,7 @@ fn hand_arguments(name: &str) -> Option<Value> {
         // Optional in the schema, but with neither the handler answers before
         // it looks at the repository.
         "waylode_codeintel_blast" => json!({ "since": "HEAD" }),
+        "waylode_codeintel_dependencies" => json!({ "target": "a.rs" }),
         "waylode_agent_handoff" => json!({
             "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"]
         }),

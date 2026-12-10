@@ -1818,7 +1818,19 @@
         "type": "integer"
       },
       "file_path": {
-        "description": "Repo-relative file whose dependencies to read (at most 4096 characters)",
+        "description": "Repo-relative file or symbol whose dependencies to read (legacy alias for `target`) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -1828,11 +1840,16 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "target": {
+        "description": "File or symbol whose dependencies to read (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       }
     },
     "required": [
-      "repo_path",
-      "file_path"
+      "repo_path"
     ],
     "type": "object"
   },
@@ -1844,6 +1861,24 @@
         "maximum": 200000,
         "minimum": 1,
         "type": "integer"
+      },
+      "depth": {
+        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -1872,6 +1907,51 @@
         "maximum": 200000,
         "minimum": 1,
         "type": "integer"
+      },
+      "kind": {
+        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "kinds": {
+        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "language": {
+        "description": "One language; same as a single entry of languages (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "languages": {
+        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "path": {
+        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "paths": {
+        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
       },
       "query": {
         "description": "Symbol name or prefix (at most 4096 characters)",
@@ -1936,8 +2016,26 @@
         "minimum": 1,
         "type": "integer"
       },
+      "depth": {
+        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      },
       "from": {
         "description": "Symbol to trace from (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
