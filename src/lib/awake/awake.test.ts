@@ -209,21 +209,31 @@ describe("AwakeSettings.svelte rendering", () => {
     expect(body).toContain("Browser Occlusion Throttling");
     expect(body).toContain("iPhone Hotspot Failover");
     expect(body).toContain("Location Services");
+    expect(body).toContain('placeholder="e.g. My iPhone"');
+    expect(body).not.toContain("Bharath");
   });
 
-  it("renders macOS-only notice on non-macOS hosts", () => {
-    resetHostPlatformForTests({
-      os: "windows",
-      dock_hiding: false,
-      browser_sessions: false,
-      native_material: false,
-      liquid_glass: false,
-      high_refresh: false,
-    });
-    const { body } = render(AwakeSettings, {
-      props: { shown: () => false, filtering: false, active: true },
-    });
-    expect(body).toContain("Keep Awake is only available on macOS.");
-    expect(body).not.toContain('data-testid="awake-ventilation-notice"');
-  });
+  it.each(["windows", "linux"] as const)(
+    "renders only the macOS-only notice and zero interactive cards on %s",
+    (os) => {
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+      });
+      const { body } = render(AwakeSettings, {
+        props: { shown: () => true, filtering: false, active: true },
+      });
+      expect(body).toContain("Keep Awake is only available on macOS.");
+      expect(body).not.toContain('data-testid="awake-ventilation-notice"');
+      expect(body).not.toContain("<section");
+      expect(body).not.toContain('data-setting="awake-');
+      expect(body).not.toContain("Keychain");
+      expect(body).not.toContain("pmset");
+      expect(body).not.toContain("iPhone Hotspot");
+    },
+  );
 });

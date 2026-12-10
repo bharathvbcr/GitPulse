@@ -77,4 +77,9 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("wires platform-aware macOS-only capture notes for Agent ops on non-macOS hosts", () => {
+    expect(source).toContain("agentOpsTabTitle($hostPlatform.os)");
+    expect(source).toContain("agentOpsEmptyHint($hostPlatform.os)");
+  });
 });

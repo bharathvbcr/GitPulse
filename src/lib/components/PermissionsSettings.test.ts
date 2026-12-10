@@ -1,11 +1,16 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import PermissionsSettings from "./PermissionsSettings.svelte";
 import { DEFAULT_NEVER_REQUESTED_PERMISSIONS } from "../desktop/permissions";
 import { resetHostPlatformForTests } from "../stores/platformStore";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  resetHostPlatformForTests();
+});
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
@@ -75,4 +80,31 @@ describe("PermissionsSettings", () => {
     expect(source).toContain("Repository + worktrees");
     expect(source).toContain("Checkout only");
   });
+
+  it.each(["windows", "linux"] as const)(
+    "hides /Applications badges and macOS signing notes in Card 1 and states notification availability on %s",
+    (os) => {
+      vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+      });
+      const { body } = render(PermissionsSettings, { props: { active: true } });
+
+      expect(body).toContain('data-setting="permissions-environment"');
+      expect(body).toContain('data-testid="permissions-environment-nonmac"');
+      expect(body).not.toContain('data-testid="permissions-applications-badge"');
+      expect(body).not.toContain('data-testid="permissions-signing-badge"');
+      expect(body).not.toContain("App install &amp; signing identity");
+      expect(body).not.toContain("/Applications");
+      expect(body).toContain('data-setting="permissions-macos"');
+      expect(body).toContain("Desktop notifications are not yet available");
+      expect(body).toContain('data-setting="permissions-repo-trust"');
+      expect(body).toContain('data-setting="permissions-privacy-label"');
+    },
+  );
 });

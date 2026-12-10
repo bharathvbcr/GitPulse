@@ -100,7 +100,8 @@
   />
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="keep-terminals-note">
     {#if $hostPlatform.os === "windows" && !runningInHost}
-      On Windows, terminal sessions run inside Waylode and end when Waylode quits.
+      On Windows, terminal sessions run inside Waylode and end when Waylode quits. Detached terminal hosting is not
+      available on Windows; the toggle above applies only to hosted Manvi managed agent runs.
     {:else if backend && !runningInHost}
       The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
       Waylode and end when Waylode quits.

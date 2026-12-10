@@ -300,6 +300,12 @@ export function repositoryAccessGuidance(os: HostOS): string {
 export const PRIVACY_PERMISSIONS_SUMMARY =
   "macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
 
+/** Platform-aware summary for the Privacy & Permissions section in Settings. */
+export function privacyPermissionsSummary(os: HostOS): string {
+  if (os === "macos") return PRIVACY_PERMISSIONS_SUMMARY;
+  return "Folder access, trusted repositories, and what Waylode never requests.";
+}
+
 /** Advises the reader when macOS App Translocation is active. */
 export function translocationWarningCopy(): string {
   return "Waylode is running under macOS App Translocation (likely opened directly from Downloads or a disk image). Move Waylode.app to /Applications and reopen it so macOS privacy grants and CLI links persist across launches.";
@@ -381,6 +387,12 @@ export function repoTrustBoundaryCopy(os: HostOS): string {
 export const KEEP_AWAKE_SUMMARY =
   "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.";
 
+/** Platform-aware summary for the Keep Awake section in Settings. */
+export function keepAwakeSummary(os: HostOS): string {
+  if (os === "macos") return KEEP_AWAKE_SUMMARY;
+  return "Power management controls for keeping a system awake while agents run.";
+}
+
 /** Shown in place of the Keep Awake controls on every host but macOS. */
 export function keepAwakeUnavailableNotice(): string {
   return "Keep Awake is only available on macOS.";
@@ -421,5 +433,26 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */
 export function nonMacPermissionsSummary(os: HostOS): string {
-  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
+  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions without separate macOS privacy toggles. Desktop notifications are not yet available on ${osDisplayName(os)}; activity still appears in the in-app inbox.`;
+}
+
+/** Copy for the install-environment card in Privacy & Permissions on non-macOS hosts. */
+export function nonMacInstallEnvironmentCopy(os: HostOS): string {
+  return `App-bundle translocation and code-signing persistence checks apply to macOS only. On ${osDisplayName(os)}, Waylode runs directly from its installed executable.`;
+}
+
+/** Tooltip for the Agent ops tab in ReflogViewer. */
+export function agentOpsTabTitle(os: HostOS): string {
+  if (os === "macos") {
+    return "Pre-write snapshots recorded under refs/gitpulse/ops";
+  }
+  return "Pre-write snapshots recorded under refs/gitpulse/ops (automatic hook capture is macOS-only)";
+}
+
+/** Empty-state hint for the Agent ops tab in ReflogViewer. */
+export function agentOpsEmptyHint(os: HostOS): string {
+  if (os === "macos") {
+    return "Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops.";
+  }
+  return `Automatic pre-operation snapshot capture is currently macOS-only. On ${osDisplayName(os)}, this view only lists existing refs/gitpulse/ops snapshots already present in the repository.`;
 }

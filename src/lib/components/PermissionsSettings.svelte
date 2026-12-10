@@ -30,7 +30,9 @@
     type TrustedRepositoryEntry,
   } from "../desktop/permissions";
   import {
+    nonMacInstallEnvironmentCopy,
     nonMacPermissionsSummary,
+    osDisplayName,
     repoTrustBoundaryCopy,
     repositoryAccessGuidance,
     systemSettingsName,
@@ -186,10 +188,14 @@
   >
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <h3 class="gp-label">App install &amp; signing identity</h3>
+        <h3 class="gp-label">{nonMacHost ? "App install location" : "App install & signing identity"}</h3>
         {#if !filtering}
           <p class="text-textMuted text-micro mt-1">
-            Where Waylode is running from and whether operating system privacy grants persist across launches.
+            {#if nonMacHost}
+              Where Waylode is running from on {osDisplayName($hostPlatform.os)}.
+            {:else}
+              Where Waylode is running from and whether operating system privacy grants persist across launches.
+            {/if}
           </p>
         {/if}
       </div>
@@ -205,7 +211,18 @@
       </button>
     </div>
 
-    {#if bundle && signing}
+    {#if nonMacHost}
+      <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-1.5" data-testid="permissions-environment-nonmac">
+        <p class="text-micro text-textMuted leading-relaxed">
+          {nonMacInstallEnvironmentCopy($hostPlatform.os)}
+        </p>
+        {#if bundle?.executable_path}
+          <div class="font-mono text-micro text-textMuted break-all">
+            {bundle.executable_path}
+          </div>
+        {/if}
+      </div>
+    {:else if bundle && signing}
       {#if bundle.translocated}
         <div
           class="gp-notice px-3 py-2.5 text-micro"

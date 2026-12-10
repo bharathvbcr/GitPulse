@@ -172,6 +172,24 @@ describe("setup prompt", () => {
     const text = buildSetupPrompt(plan({ mcp_path: "/My Apps/it's/waylode-mcp" }));
     expect(text).toContain("ln -s '/My Apps/it'\\''s/waylode-mcp'");
   });
+
+  it("emits PowerShell commands and Windows paths instead of Unix symlinks when windows is true", () => {
+    const winPlan = plan({
+      mcp_path: "C:\\Program Files\\Waylode\\waylode-mcp.exe",
+      hook_path: "C:\\Program Files\\Waylode\\waylode-hook.exe",
+    });
+    const text = buildSetupPrompt(winPlan, true);
+    expect(text).toContain("PowerShell");
+    expect(text).toContain("LOCALAPPDATA");
+    expect(text).toContain("Copy-Item 'C:\\Program Files\\Waylode\\waylode-mcp.exe'");
+    expect(text).toContain("Copy-Item 'C:\\Program Files\\Waylode\\waylode-hook.exe'");
+    expect(text).toContain("$env:Path -split ';'");
+    expect(text).toContain("%USERPROFILE%\\.cargo\\bin\\waylode-mcp.exe");
+    expect(text).not.toContain("mkdir -p ~/.local/bin");
+    expect(text).not.toContain("ln -s ");
+    expect(text).not.toContain("echo $PATH");
+    expect(text).not.toContain("~/.cargo/bin/");
+  });
 });
 
 describe("plan wording", () => {
@@ -201,6 +219,12 @@ describe("plan wording", () => {
     expect(text).toContain("/Users/me/.local/bin/waylode-mcp");
     expect(text).toContain("claude mcp add x");
     expect(text).not.toContain("Link hook");
+  });
+
+  it("omits ~/.local/bin from connectConfirmText footer on Windows", () => {
+    const winText = connectConfirmText(plan({ actions: [] }), true);
+    expect(winText).not.toContain("~/.local/bin");
+    expect(winText).toContain("user local bin folder");
   });
 });
 

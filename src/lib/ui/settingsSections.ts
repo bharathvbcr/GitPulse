@@ -1,4 +1,10 @@
-import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+import type { HostOS } from "../platform";
+import {
+  KEEP_AWAKE_SUMMARY,
+  PRIVACY_PERMISSIONS_SUMMARY,
+  keepAwakeSummary,
+  privacyPermissionsSummary,
+} from "./platformCopy";
 
 /**
  * The Settings modal's category rail.
@@ -121,6 +127,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Whether Waylode checks its own repository for releases.",
   },
 ];
+
+export function settingsSectionSummary(section: SettingsSection, os: HostOS): string {
+  if (section.id === "permissions") return privacyPermissionsSummary(os);
+  if (section.id === "awake") return keepAwakeSummary(os);
+  return section.summary;
+}
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (

@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   MANVI_GO_INSTALL_LATEST,
+  PREREQ_REMEDIATION,
+  PREREQ_REMEDIATION_BY_OS,
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
+  getPrereqRemediation,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
@@ -147,5 +150,36 @@ describe("buildManviInstallCommand", () => {
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
+  });
+});
+
+describe("OS-aware prerequisite remediation", () => {
+  it("preserves macOS commands on macOS", () => {
+    expect(getPrereqRemediation("c_compiler", "macos")?.command).toBe("xcode-select --install");
+    expect(getPrereqRemediation("go", "macos")?.command).toBe("brew install go");
+    expect(getPrereqRemediation("cargo", "macos")?.command).toContain("sh.rustup.rs");
+    expect(PREREQ_REMEDIATION_BY_OS.macos).toBe(PREREQ_REMEDIATION);
+  });
+
+  it("returns Windows winget commands and omits macOS/Unix shell commands on Windows", () => {
+    expect(getPrereqRemediation("cargo", "windows")?.command).toBe("winget install Rustlang.Rustup");
+    expect(getPrereqRemediation("c_compiler", "windows")?.command).toContain("VisualStudio");
+    expect(getPrereqRemediation("go", "windows")?.command).toBe("winget install GoLang.Go");
+    for (const key of ["cargo", "c_compiler", "go", "curl"]) {
+      const entry = getPrereqRemediation(key, "windows");
+      expect(entry?.installHint).not.toMatch(/macOS|Homebrew|Xcode/);
+      expect(entry?.command ?? "").not.toMatch(/xcode-select|brew |sh\.rustup\.rs/);
+    }
+  });
+
+  it("returns Linux-appropriate guidance without Xcode or Homebrew commands on Linux", () => {
+    expect(getPrereqRemediation("c_compiler", "linux")?.command).toContain("build-essential");
+    expect(getPrereqRemediation("go", "linux")?.command).toBeUndefined();
+    expect(getPrereqRemediation("go", "linux")?.installHint).toContain("go.dev/dl/");
+    for (const key of ["cargo", "c_compiler", "go", "curl"]) {
+      const entry = getPrereqRemediation(key, "linux");
+      expect(entry?.installHint).not.toMatch(/macOS|Homebrew|Xcode/);
+      expect(entry?.command ?? "").not.toMatch(/xcode-select|brew /);
+    }
   });
 });
