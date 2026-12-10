@@ -45,6 +45,7 @@
 
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
+  import ActionButton from "./ActionButton.svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { invoke } from "../ipc/invoke";
@@ -1389,32 +1390,32 @@
       <select aria-label="Health agent task" bind:value={agentAction} class="gp-select max-w-44" data-width-cap="a single select, sized to its option labels">
         {#each HEALTH_AGENT_ACTIONS as action (action.id)}<option value={action.id}>{action.label}</option>{/each}
       </select>
-      <button
-        type="button"
-        class="gp-btn"
-        data-variant="primary"
-        data-size="sm"
-        bind:this={agentRunButton}
-        aria-label={`Run ${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`}
+      <ActionButton
+        variant="primary"
+        size="sm"
+        bind:buttonEl={agentRunButton}
+        label="Run"
+        accessibleContext={`${agentActionLabel} in ${PROVIDER_LABELS[agentLauncher]}`}
         title="Runs in Waylode’s terminal with this repository as the working directory"
         disabled={!agentPrompt || agentLaunching}
         onclick={() => void runHealthAgent()}
       >
-        {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
-        Run
-      </button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
+        {#snippet icon()}
+          {#if agentLaunching}<LoaderCircle size={12} class="animate-spin" />{:else}<Terminal size={12} />{/if}
+        {/snippet}
+      </ActionButton>
+      <ActionButton
+        size="sm"
+        label={agentCopied ? "Copied" : "Copy prompt"}
+        accessibleContext="for health agent"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >
-        {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
-        {agentCopied ? "Copied" : "Copy prompt"}
-      </button>
+        {#snippet icon()}
+          {#if agentCopied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
+        {/snippet}
+      </ActionButton>
       <button
         type="button"
         class="gp-btn ml-auto shrink-0"

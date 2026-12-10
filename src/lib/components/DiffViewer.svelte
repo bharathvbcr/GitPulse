@@ -240,6 +240,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import ActionButton from "./ActionButton.svelte";
   import type { FileBlob } from "../files/types";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { themeStore } from "../stores/themeStore";
@@ -2542,19 +2543,19 @@
     {/if}
 
     {#if $repoStore.currentPath !== null}
-      <button
-        type="button"
-        class="gp-btn {turnsShowing ? PRESSED : 'text-textMuted'}"
-        data-size="sm"
+      <ActionButton
+        class={turnsShowing ? PRESSED : 'text-textMuted'}
+        size="sm"
+        label="Turns"
+        labelClass="hidden sm:inline"
+        accessibleContext="checkpoints"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >
-        <History size={13} />
-        <span class="hidden sm:inline">Turns</span>
-      </button>
+        {#snippet icon()}<History size={13} />{/snippet}
+      </ActionButton>
     {/if}
 
     {#if !showingImage}
@@ -3379,34 +3380,30 @@
         <span class="truncate font-mono">{line.content}</span>
         {#if canExpandContext && hunkMeta}
           {#if hunkMeta.canExpandAbove > 0}
-            <button
-              type="button"
+            <ActionButton
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
+              label={`↑ +${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}`}
+              accessibleContext="Expand context above hunk"
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
-            </button>
+              class="shrink-0 px-1.5! font-sans text-micro"
+              size="sm"
+              variant="ghost"
+            />
           {/if}
           {#if hunkMeta.canExpandBelow}
-            <button
-              type="button"
+            <ActionButton
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
+              label={`↓ +${hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}`}
+              accessibleContext="Expand context below hunk"
               title="Expand context lines below"
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
-            </button>
+              class="shrink-0 px-1.5! font-sans text-micro"
+              size="sm"
+              variant="ghost"
+            />
           {/if}
         {/if}
         {#if isWorkingTreeFile}
@@ -3590,34 +3587,30 @@
         <span class="truncate text-meta text-textMuted">{row.line.content}</span>
         {#if canExpandContext && hunkMeta}
           {#if hunkMeta.canExpandAbove > 0}
-            <button
-              type="button"
+            <ActionButton
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
+              label={`↑ +${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}`}
+              accessibleContext="Expand context above hunk"
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
-            </button>
+              class="shrink-0 px-1.5! font-sans text-micro"
+              size="sm"
+              variant="ghost"
+            />
           {/if}
           {#if hunkMeta.canExpandBelow}
-            <button
-              type="button"
+            <ActionButton
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
+              label={`↓ +${hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}`}
+              accessibleContext="Expand context below hunk"
               title="Expand context lines below"
-              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
-              data-size="sm"
-              data-variant="ghost"
-            >
-              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
-            </button>
+              class="shrink-0 px-1.5! font-sans text-micro"
+              size="sm"
+              variant="ghost"
+            />
           {/if}
         {/if}
         {#if isWorkingTreeFile}
