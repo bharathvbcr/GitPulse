@@ -1141,10 +1141,6 @@
     // asked the whole fan-out again every 1.5 s, which kept it busy.
     retry: { baseMs: LIVE_MIN_GAP_MS, maxMs: LIVE_RETRY_MAX_MS },
     read: async () => {
-      // The agents on the cards follow the same spaced cadence, on screen
-      // focused or not; on every change they cost a read of runs and one per
-      // live run (workbench reads, no git). Their own timer still stops on blur.
-      void boardAgents.refresh();
       if (loading || moving) { background.schedule(); return; }
       membershipToken++;
       let failed = false;

@@ -8,8 +8,9 @@ import { describe, expect, it } from "vitest";
 // the browser harness `task-runs` drives the pane itself. These pin that the
 // pane reaches those owners instead of keeping its own copies.
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskAgentPanel.svelte"), "utf8");
-
 const boardSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskBoard.svelte"), "utf8");
+const agentsViewSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
+const editorSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskEditor.svelte"), "utf8");
 
 // ADVERSARIAL (L1, ft-67f95e2d item 3): `asksForReader` reads a module flag that
 // Svelte cannot track. A `$derived` that reaches it through a pure function is
@@ -35,10 +36,40 @@ describe("the bell setting reaches the pane and the board without a reload", () 
 // slow host it always had: effect_update_depth_exceeded and an 8-12 s main-thread stall in the
 // `task-runs` page on the Linux runner (about half of its runs). It reads a boolean instead.
 describe("the clock effect does not depend on what its own write rebuilds", () => {
-  it("asks anyLive (a boolean), not the live array", () => {
+  it("asks anyLive (a boolean), not the live array, and pauses when the Agents tab is hidden", () => {
     expect(source).toContain("const anyLive = $derived(live.length > 0);");
-    expect(source).toContain("if (!active || !anyLive) return;");
+    expect(source).toContain("if (!tabActive || !anyLive) return;");
     expect(source).not.toContain("if (!active || live.length === 0) return;");
+  });
+});
+
+describe("shared live-runs store and tab gating across TaskBoard, AgentsView, TaskEditor, and TaskAgentPanel", () => {
+  it("all three views acquire the shared live-runs store instead of separate pollers", () => {
+    for (const [name, text] of [
+      ["TaskBoard.svelte", boardSource],
+      ["AgentsView.svelte", agentsViewSource],
+      ["TaskAgentPanel.svelte", source],
+    ] as const) {
+      expect(text, name).toContain("createBoardAgents()");
+    }
+  });
+
+  it("TaskEditor gates TaskAgentPanel with tabActive={active && tab === \"agent\"}", () => {
+    expect(editorSource).toContain('tabActive={active && tab === "agent"}');
+  });
+
+  it("TaskAgentPanel derives live runs and pending counts from the shared store and pauses timers/history when tabActive is false", () => {
+    expect(source).not.toContain("listLiveTaskRuns");
+    expect(source).not.toContain("listPendingDecisions");
+    expect(source).not.toContain("readPendingRequests");
+    expect(source).toContain("if (!tabActive || !anyLive) return;");
+    expect(source).toContain("if (loading || disposed || !tabActive) return;");
+    expect(source).toContain("if (disposed || !tabActive) return;");
+    // Tab badges remain current via the shared store while the sheet is active.
+    expect(source).toContain("const liveRuns = $derived($boardAgents.runs.filter((run) => run.task_id === task.id));");
+    expect(source).toContain("const pending = $derived($boardAgents.pending);");
+    expect(source).toContain("$effect(() => { onCount?.(live.length); });");
+    expect(source).toContain("$effect(() => { onAttention?.(askingCount); });");
   });
 });
 

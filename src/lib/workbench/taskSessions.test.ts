@@ -1,6 +1,6 @@
 import { asksForReader as sharedAsksForReader, setSignalledAsksForReader } from "../terminal/sessionActivity";
 import { afterEach, describe, expect, it } from "vitest";
-import { ACTIVE_WINDOW_MS, GLANCE_RANK, agentGlance, asksForReader, attemptStage, attemptTerminalView, attemptUrgency, checkoutChanges, monitorAttempt, mostUrgent, orderMonitored, pendingRequests, releasedNote, requestsLine, shortSpan, taskAgentSummaries, waitingLabel, type AttemptSession, type MonitorContext } from "./taskSessions";
+import { ACTIVE_WINDOW_MS, GLANCE_RANK, MAX_PENDING_REQUEST_CONCURRENCY, agentGlance, asksForReader, attemptStage, attemptTerminalView, attemptUrgency, checkoutChanges, monitorAttempt, mostUrgent, orderMonitored, pendingRequests, readPendingRequests, releasedNote, requestsLine, shortSpan, taskAgentSummaries, waitingLabel, type AttemptSession, type MonitorContext } from "./taskSessions";
 import type { SessionActivity } from "../terminal/sessionActivity";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 import type { TaskTerminalRequest } from "../terminal/taskLaunches";
@@ -304,5 +304,50 @@ describe("the bell setting reaches the board and the pane through one rule", () 
     setSignalledAsksForReader(true);
     expect(taskAgentSummaries([attempt], context()).get("t1")).toEqual({ working: 1, asking: 1, tone: "signalled" });
     expect(attemptStage(monitorAttempt(attempt, context()), NOW)).toMatchObject({ stage: "needs-you" });
+  });
+});
+
+describe("readPendingRequests concurrency bound", () => {
+  it("runs at most 4 decisions.list calls concurrently when 12 managed runs are active", async () => {
+    const runs = Array.from({ length: 12 }, (_, i) => ({
+      id: `m-${i}`,
+      kind: "managed" as const,
+      session_id: `s-${i}`,
+    }));
+    let inFlight = 0;
+    let peak = 0;
+    const resolvers: (() => void)[] = [];
+
+    const promise = readPendingRequests(runs, (runId) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      return new Promise((resolve, reject) => {
+        resolvers.push(() => {
+          inFlight -= 1;
+          if (runId === "m-5") reject(new Error("transient"));
+          else resolve({ items: [{ state: "pending", actionable: true }], has_more: false });
+        });
+      });
+    });
+
+    // Wait a tick for initial workers to launch.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(MAX_PENDING_REQUEST_CONCURRENCY).toBeLessThanOrEqual(4);
+    expect(inFlight).toBe(MAX_PENDING_REQUEST_CONCURRENCY);
+    expect(peak).toBe(MAX_PENDING_REQUEST_CONCURRENCY);
+
+    // Drain all waves while verifying peak never exceeds 4.
+    while (resolvers.length > 0) {
+      const next = resolvers.shift()!;
+      next();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(peak).toBeLessThanOrEqual(4);
+    }
+
+    const result = await promise;
+    expect(peak).toBe(4);
+    expect(result.size).toBe(11);
+    expect(result.has("m-5")).toBe(false);
+    expect(result.get("m-0")).toEqual({ count: 1, more: false });
   });
 });

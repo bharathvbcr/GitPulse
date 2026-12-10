@@ -13,7 +13,47 @@ import { PERMISSION_MODES, asAgentProvider, asTaskStatus, supportsManaged, type 
 export type { ModelSelection };
 export type { WorkbenchChange, WorkbenchSubscriber } from "./changes";
 
-const workbenchChanges = createWorkbenchChanges({ listen, explain: (cause) => explainError(cause) });
+/**
+ * Pure workbench read methods whose identical in-flight calls coalesce within
+ * the same read generation. Kept method-scoped here rather than in
+ * `SHARED_READ_COMMANDS` (`src/lib/ipc/sharedReads.ts`) because all workbench
+ * writes share the `cmd_workbench_request` command name.
+ */
+export const SHARED_WORKBENCH_READ_METHODS: ReadonlySet<string> = new Set([
+  "runs.list",
+  "decisions.list",
+]);
+
+let workbenchReadGeneration = 0;
+const inFlightWorkbenchReads = new Map<string, { generation: number; promise: Promise<unknown> }>();
+
+/**
+ * Ends the current workbench read generation so subsequent `runs.list` or
+ * `decisions.list` calls never join a read that started before a write or
+ * `workbench-changed` event.
+ */
+export function invalidateWorkbenchReads(): void {
+  workbenchReadGeneration += 1;
+}
+
+function canonicalizeInput(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeInput);
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalizeInput(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+const workbenchChanges = createWorkbenchChanges({
+  listen,
+  explain: (cause) => explainError(cause),
+  onChange: () => invalidateWorkbenchReads(),
+});
 /**
  * Follow the host's `workbench-changed` events through the one shared
  * subscription (`changes.ts`): each write reaches a subscriber once. Outside
@@ -576,11 +616,36 @@ export function explainError(error: unknown): string {
 }
 export function newID(): string { return crypto.randomUUID(); }
 export const WORKBENCH_REQUEST_TIMEOUT_MS = 30_000;
-export async function request(method: WorkbenchMethod | ProposalMethod, input: Record<string, unknown>, options?: IpcOptions): Promise<unknown> {
+async function sendWorkbenchRequest(method: WorkbenchMethod | ProposalMethod, input: Record<string, unknown>, options?: IpcOptions): Promise<unknown> {
   try { return decodeJSON(await invoke<unknown>("cmd_workbench_request", { method, input: JSON.stringify(input) }, options)); }
   catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "transport_error";
     throw new WorkbenchError(code, explainError(error));
+  }
+}
+
+export async function request(method: WorkbenchMethod | ProposalMethod, input: Record<string, unknown>, options?: IpcOptions): Promise<unknown> {
+  if (SHARED_WORKBENCH_READ_METHODS.has(method)) {
+    if (options !== undefined) return sendWorkbenchRequest(method, input, options);
+    const key = `${method}\0${JSON.stringify(canonicalizeInput(input))}`;
+    const existing = inFlightWorkbenchReads.get(key);
+    if (existing && existing.generation === workbenchReadGeneration) return existing.promise;
+    const generation = workbenchReadGeneration;
+    const pending = sendWorkbenchRequest(method, input);
+    inFlightWorkbenchReads.set(key, { generation, promise: pending });
+    const clear = () => {
+      if (inFlightWorkbenchReads.get(key)?.promise === pending) inFlightWorkbenchReads.delete(key);
+    };
+    pending.then(clear, clear);
+    return pending;
+  }
+  // Non-read method: end the read generation on dispatch and again on settlement
+  // (matching `src/lib/ipc/invoke.ts`) so callers never join a pre-write read.
+  invalidateWorkbenchReads();
+  try {
+    return await sendWorkbenchRequest(method, input, options);
+  } finally {
+    invalidateWorkbenchReads();
   }
 }
 function decodeJSON(value: unknown): unknown {

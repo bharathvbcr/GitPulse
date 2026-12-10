@@ -1168,6 +1168,7 @@
         {repositories}
         {openTabs}
         {active}
+        tabActive={active && tab === "agent"}
         {dirty}
         disabled={saving || reloading || confirming || pending !== null || pendingDelete !== null || enhancementBusy}
         onCount={(count) => { workingCount = count; }}

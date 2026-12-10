@@ -38,6 +38,8 @@ type Listen = (event: string, handler: (event: { payload: unknown }) => void) =>
 export interface WorkbenchChangesDeps {
   listen: Listen;
   explain?: (cause: unknown) => string;
+  /** Invoked before subscribers on each delivered change (e.g. to invalidate shared read generations). */
+  onChange?: (change: WorkbenchChange) => void;
 }
 
 function readChange(payload: unknown): WorkbenchChange {
@@ -57,6 +59,7 @@ export function createWorkbenchChanges(deps: WorkbenchChangesDeps) {
   let seen: number[] = [];
 
   function deliver(change: WorkbenchChange): void {
+    deps.onChange?.(change);
     for (const subscriber of [...subscribers]) subscriber.changed(change);
   }
 

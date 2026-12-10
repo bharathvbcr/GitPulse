@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { createBoardAgents, type BoardAgentsDeps } from "./boardAgents";
+import { createBoardAgents, createSharedBoardAgents, type BoardAgentsDeps } from "./boardAgents";
 import { monitorAttempt, taskAgentSummaries, type MonitorContext } from "./taskSessions";
-import { TASK_RUN_POLL_MS } from "./runPoll";
-import { WorkbenchError, type TaskRun } from "./client";
+import { TASK_RUN_FALLBACK_POLL_MS, TASK_RUN_POLL_MS } from "./runPoll";
+import { WorkbenchError, type TaskRun, type WorkbenchSubscriber } from "./client";
 import type { SessionActivity } from "../terminal/sessionActivity";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
 
@@ -57,10 +57,22 @@ function harness(fields: Partial<BoardAgentsDeps> = {}) {
   const timers: { run: () => void; ms: number; id: number }[] = [];
   let next = 0;
   let background = false;
+  let changeSubscriber: WorkbenchSubscriber | null = null;
+  let subscribeCalls = 0;
+  let unsubscribeCalls = 0;
   const reads: { resolve: (value: { runs: TaskRun[]; complete: boolean }) => void; reject: (cause: unknown) => void }[] = [];
   const deps: Partial<BoardAgentsDeps> = {
     listRuns: () => new Promise((resolve, reject) => { reads.push({ resolve, reject }); }),
     listPending: async () => ({ items: [], has_more: false }),
+    subscribeChanges: (subscriber) => {
+      subscribeCalls += 1;
+      changeSubscriber = subscriber;
+      return () => {
+        unsubscribeCalls += 1;
+        if (changeSubscriber === subscriber) changeSubscriber = null;
+      };
+    },
+    bindForeground: () => () => {},
     clock: () => NOW,
     background: () => background,
     lag: () => 0,
@@ -72,6 +84,10 @@ function harness(fields: Partial<BoardAgentsDeps> = {}) {
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
   return {
     watch, timers, reads, flush,
+    get subscribeCalls() { return subscribeCalls; },
+    get unsubscribeCalls() { return unsubscribeCalls; },
+    emitChange(sequence: number | null = 1) { changeSubscriber?.changed({ sequence, source: sequence === null ? "external" : "local" }); },
+    emitUnavailable(message = "listener failed") { changeSubscriber?.unavailable(message); },
     setBackground(value: boolean) { background = value; },
     async answer(runs: TaskRun[], complete = true) { reads.shift()?.resolve({ runs, complete }); await flush(); },
     async fail(cause: unknown) { reads.shift()?.reject(cause); await flush(); },
@@ -210,5 +226,118 @@ describe("createBoardAgents", () => {
     host.watch.start();
     await host.answer([run({ id: "a" })], false);
     expect(get(host.watch).complete).toBe(false);
+  });
+
+  it("uses slow reconciliation polling while workbench-changed is connected and falls back to 5,000 ms when unavailable", async () => {
+    const host = harness();
+    host.watch.start();
+    expect(host.subscribeCalls).toBe(1);
+    await host.answer([run({ id: "a" })]);
+    expect(TASK_RUN_POLL_MS).toBeGreaterThanOrEqual(10_000);
+    expect(TASK_RUN_POLL_MS).toBeLessThanOrEqual(15_000);
+    expect(host.timers).toHaveLength(1);
+    expect(host.timers[0].ms).toBe(TASK_RUN_POLL_MS);
+
+    host.emitUnavailable("disconnected");
+    expect(host.timers).toHaveLength(1);
+    expect(host.timers[0].ms).toBe(TASK_RUN_FALLBACK_POLL_MS);
+    expect(TASK_RUN_FALLBACK_POLL_MS).toBe(5_000);
+
+    host.watch.stop();
+    expect(host.unsubscribeCalls).toBe(1);
+    expect(host.timers).toHaveLength(0);
+  });
+
+  it("coalesces bursts of workbench-changed events into one read via createLiveLoader", async () => {
+    vi.useFakeTimers();
+    try {
+      const host = harness();
+      host.watch.start();
+      expect(host.reads).toHaveLength(1);
+      host.reads.shift()?.resolve({ runs: [run({ id: "a" })], complete: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(host.reads).toHaveLength(0);
+
+      // Emit a burst of change events; liveLoader coalesces them into a single read.
+      host.emitChange(1);
+      host.emitChange(2);
+      host.emitChange(3);
+      expect(host.reads).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(host.reads).toHaveLength(1);
+      host.reads.shift()?.resolve({ runs: [run({ id: "a" }), run({ id: "b" })], complete: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(get(host.watch).runs.map((item) => item.id)).toEqual(["a", "b"]);
+      expect(host.reads).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears expired prepared rows via a local expiry timer without waiting for the next poll", async () => {
+    let now = NOW;
+    const host = harness({ clock: () => now });
+    host.watch.start();
+    // Prepared row expires in 3 seconds — well before the 12s fallback poll.
+    await host.answer([run({ id: "prep", state: "prepared", expires_at: SECONDS + 3 })]);
+    expect(get(host.watch).runs.map((item) => item.id)).toEqual(["prep"]);
+    expect(host.timers.map((t) => t.ms).sort((a, b) => a - b)).toEqual([3_000, TASK_RUN_POLL_MS]);
+
+    // Advance clock to expiry and fire the 3s expiry timer.
+    now = NOW + 3_000;
+    const expiryIndex = host.timers.findIndex((t) => t.ms === 3_000);
+    const [expiryTimer] = host.timers.splice(expiryIndex, 1);
+    expiryTimer.run();
+    await host.flush();
+
+    expect(get(host.watch).runs).toEqual([]);
+    expect(get(host.watch).readAt).toBe(NOW + 3_000);
+    // No live runs left, so the fallback poll timer was also cancelled without issuing any IPC read.
+    expect(host.reads).toHaveLength(0);
+    expect(host.timers).toHaveLength(0);
+  });
+});
+
+describe("createSharedBoardAgents", () => {
+  it("shares one underlying watch across multiple consumers and reference-counts start/stop", async () => {
+    let factoryCalls = 0;
+    let host!: ReturnType<typeof harness>;
+    const acquire = createSharedBoardAgents(() => {
+      factoryCalls += 1;
+      host = harness();
+      return host.watch;
+    });
+
+    const board = acquire();
+    const agentsView = acquire();
+    const panel = acquire();
+
+    board.start();
+    board.start(); // idempotent per consumer
+    agentsView.start();
+    panel.start();
+
+    expect(factoryCalls).toBe(1);
+    expect(host.subscribeCalls).toBe(1);
+    expect(host.reads).toHaveLength(1);
+
+    await host.answer([run({ id: "r1" })]);
+    expect(get(board).runs.map((r) => r.id)).toEqual(["r1"]);
+    expect(get(agentsView).runs.map((r) => r.id)).toEqual(["r1"]);
+    expect(get(panel).runs.map((r) => r.id)).toEqual(["r1"]);
+    expect(host.timers).toHaveLength(1);
+
+    // Stopping two consumers keeps the shared store active.
+    panel.stop();
+    panel.stop(); // idempotent per consumer
+    agentsView.stop();
+    expect(host.unsubscribeCalls).toBe(0);
+    expect(host.timers).toHaveLength(1);
+
+    // Stopping the last consumer stops the shared store and clears timers.
+    board.stop();
+    expect(host.unsubscribeCalls).toBe(1);
+    expect(host.timers).toHaveLength(0);
   });
 });
