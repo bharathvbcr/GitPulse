@@ -2132,6 +2132,9 @@ pub struct ToolConfig {
     pub notifications: NotificationPreferences,
     #[serde(default)]
     pub mcp: McpFamilySettings,
+    /// User-defined MCP prompt templates stored in `tools.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_prompts: Vec<CustomPromptTemplate>,
     /// Lid-closed Keep Awake preferences. Absent or invalid entries fall back
     /// cleanly to safe defaults.
     #[serde(
@@ -2245,6 +2248,7 @@ impl Default for ToolConfig {
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
+            custom_prompts: Vec::new(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
@@ -4741,6 +4745,369 @@ pub async fn cmd_custom_launchers_save(
         set_custom_launchers(profiles).map_err(crate::ipc_error::CommandError::plain)
     })
     .await
+}
+
+// ---------------------------------------------------------------------------
+// Turn Checkpoints, MCP Tool-Family Gates, and Custom Prompt Library
+// ---------------------------------------------------------------------------
+
+/// Summary of one MCP tool family gate and how many canonical tools it governs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpFamilySummary {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub enabled: bool,
+    pub default_enabled: bool,
+    pub tool_count: usize,
+}
+
+/// Combined state returned by `cmd_mcp_families_get` and `cmd_mcp_families_save`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpFamiliesState {
+    pub settings: McpFamilySettings,
+    pub families: Vec<McpFamilySummary>,
+}
+
+/// Argument definition for a user-defined MCP prompt template.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomPromptArgument {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// User-defined MCP prompt template persisted in `tools.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomPromptTemplate {
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub arguments: Vec<CustomPromptArgument>,
+    pub template: String,
+}
+
+/// Read-only descriptor of a built-in MCP prompt for the Prompt Library UI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuiltinPromptInfo {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub arguments: Vec<CustomPromptArgument>,
+    pub facets: Vec<String>,
+}
+
+/// Combined Prompt Library state (built-in + user-defined templates).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptLibraryState {
+    pub builtin: Vec<BuiltinPromptInfo>,
+    pub custom: Vec<CustomPromptTemplate>,
+}
+
+/// Save receipt for custom prompts, including whether `list_changed` notification was triggered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptLibrarySaveResult {
+    pub custom: Vec<CustomPromptTemplate>,
+    pub list_changed_emitted: bool,
+}
+
+const MAX_CUSTOM_PROMPTS: usize = 64;
+const MAX_PROMPT_ARGUMENTS: usize = 16;
+const MAX_PROMPT_TEMPLATE_BYTES: usize = 64 * 1024;
+
+fn is_valid_prompt_slug(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
+
+impl CustomPromptTemplate {
+    pub fn validated(self) -> Result<Self, String> {
+        let name = self.name.trim().to_string();
+        if !is_valid_prompt_slug(&name) {
+            return Err(format!(
+                "Prompt name '{name}' must be 1–64 lowercase letters, digits, '_' or '-' starting with a letter or digit."
+            ));
+        }
+        if crate::mcp::prompts::is_builtin_name(&name) {
+            return Err(format!(
+                "Prompt name '{name}' collides with a built-in Waylode prompt."
+            ));
+        }
+        let title = self.title.trim().to_string();
+        if title.is_empty() || title.len() > 120 {
+            return Err(format!(
+                "Prompt '{name}' requires a title between 1 and 120 characters."
+            ));
+        }
+        let description = self.description.trim().to_string();
+        let template = self.template.trim_end().to_string();
+        if template.trim().is_empty() {
+            return Err(format!("Prompt '{name}' template body cannot be empty."));
+        }
+        if template.len() > MAX_PROMPT_TEMPLATE_BYTES {
+            return Err(format!(
+                "Prompt '{name}' template exceeds the {MAX_PROMPT_TEMPLATE_BYTES}-byte limit."
+            ));
+        }
+        if self.arguments.len() > MAX_PROMPT_ARGUMENTS {
+            return Err(format!(
+                "Prompt '{name}' has too many arguments (max {MAX_PROMPT_ARGUMENTS})."
+            ));
+        }
+        let mut seen_args = std::collections::HashSet::new();
+        let mut arguments = Vec::with_capacity(self.arguments.len());
+        for arg in self.arguments {
+            let arg_name = arg.name.trim().to_string();
+            if !is_valid_prompt_slug(&arg_name) {
+                return Err(format!(
+                    "Prompt '{name}' argument '{arg_name}' must be a valid lowercase slug."
+                ));
+            }
+            if !seen_args.insert(arg_name.clone()) {
+                return Err(format!(
+                    "Prompt '{name}' defines duplicate argument '{arg_name}'."
+                ));
+            }
+            arguments.push(CustomPromptArgument {
+                name: arg_name,
+                description: arg.description.trim().to_string(),
+                required: arg.required,
+            });
+        }
+        Ok(Self {
+            name,
+            title,
+            description,
+            arguments,
+            template,
+        })
+    }
+}
+
+/// Returns the current `turn_checkpoints` settings from `tools.json`.
+pub fn turn_checkpoints_settings() -> TurnCheckpointSettings {
+    load_or_default().turn_checkpoints
+}
+
+/// Persists `turn_checkpoints.enabled` to `tools.json`.
+pub fn set_turn_checkpoints_enabled(enabled: bool) -> Result<TurnCheckpointSettings, String> {
+    let next = TurnCheckpointSettings { enabled };
+    update(|cfg| {
+        cfg.turn_checkpoints = next.clone();
+        Ok(())
+    })?;
+    Ok(next)
+}
+
+/// Returns the current `mcp` family settings from `tools.json`.
+pub fn mcp_family_settings() -> McpFamilySettings {
+    load_or_default().mcp
+}
+
+/// Builds the full `McpFamiliesState` with per-family tool counts from the canonical MCP tool catalog.
+pub fn mcp_families_state(settings: McpFamilySettings) -> McpFamiliesState {
+    let tools = crate::mcp::tools();
+    let specs: [(McpFamily, &str, &str); 7] = [
+        (
+            McpFamily::Devmap,
+            "DevMap & Code Intelligence",
+            "Code graph search, impact analysis, dependencies, dead symbols, and clone detection.",
+        ),
+        (
+            McpFamily::Tasks,
+            "Tasks & Kanban Board",
+            "Read, create, update, merge, and complete repository and workspace tasks.",
+        ),
+        (
+            McpFamily::Terminal,
+            "Terminal Sessions",
+            "Spawn, send input to, read output from, and close managed terminal tabs.",
+        ),
+        (
+            McpFamily::Worktrees,
+            "Worktrees & Checkpoints",
+            "Create/merge worktrees, restack branches, transfer claims, and inspect turn checkpoints.",
+        ),
+        (
+            McpFamily::Insights,
+            "Repository Insights",
+            "Active changes, collision risk, merge conflicts, provenance, and ledger history.",
+        ),
+        (
+            McpFamily::Browser,
+            "Embedded Browser",
+            "Open loopback URLs and inspect pages in Waylode's embedded browser dock.",
+        ),
+        (
+            McpFamily::Awake,
+            "Keep Awake (Opt-in)",
+            "Hold or release the host Keep Awake session (disabled by default for safety).",
+        ),
+    ];
+
+    let families = specs
+        .into_iter()
+        .map(|(family, label, description)| {
+            let tool_count = tools
+                .iter()
+                .filter(|t| {
+                    let Some(name) = t["name"].as_str() else {
+                        return false;
+                    };
+                    matches!(
+                        mcp_tool_gate(name),
+                        Some(McpGate::Families(fams)) if fams.contains(&family)
+                    )
+                })
+                .count();
+            McpFamilySummary {
+                key: family.key().to_string(),
+                label: label.to_string(),
+                description: description.to_string(),
+                enabled: family.allowed(&settings),
+                default_enabled: family.on_by_default(),
+                tool_count,
+            }
+        })
+        .collect();
+
+    McpFamiliesState { settings, families }
+}
+
+/// Persists `McpFamilySettings` to `tools.json` and returns the updated state with counts.
+pub fn set_mcp_family_settings(settings: McpFamilySettings) -> Result<McpFamiliesState, String> {
+    update(|cfg| {
+        cfg.mcp = settings;
+        Ok(())
+    })?;
+    Ok(mcp_families_state(settings))
+}
+
+/// Returns all validated user-defined MCP prompt templates from `tools.json`.
+pub fn custom_prompts() -> Vec<CustomPromptTemplate> {
+    let cfg = load_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for prompt in cfg.custom_prompts.into_iter().take(MAX_CUSTOM_PROMPTS) {
+        match prompt.validated() {
+            Ok(valid) => {
+                if seen.insert(valid.name.clone()) {
+                    out.push(valid);
+                }
+            }
+            Err(err) => {
+                log::warn!(target: "tool_config", "ignoring invalid custom prompt in tools.json: {err}");
+            }
+        }
+    }
+    out
+}
+
+/// Validates and persists user-defined MCP prompt templates to `tools.json`.
+pub fn set_custom_prompts(
+    prompts: Vec<CustomPromptTemplate>,
+) -> Result<Vec<CustomPromptTemplate>, String> {
+    if prompts.len() > MAX_CUSTOM_PROMPTS {
+        return Err(format!(
+            "At most {MAX_CUSTOM_PROMPTS} custom prompts are supported."
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut validated = Vec::with_capacity(prompts.len());
+    for prompt in prompts {
+        let valid = prompt.validated()?;
+        if !seen.insert(valid.name.clone()) {
+            return Err(format!("Duplicate custom prompt name '{}'.", valid.name));
+        }
+        validated.push(valid);
+    }
+    update(|cfg| {
+        cfg.custom_prompts = validated.clone();
+        Ok(())
+    })?;
+    Ok(validated)
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoints_get() -> Result<TurnCheckpointSettings, crate::ipc_error::IpcError>
+{
+    crate::commands::off_thread(move || Ok(turn_checkpoints_settings())).await
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoints_save(
+    enabled: bool,
+) -> Result<TurnCheckpointSettings, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || {
+        set_turn_checkpoints_enabled(enabled).map_err(crate::ipc_error::CommandError::plain)
+    })
+    .await
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_mcp_families_get() -> Result<McpFamiliesState, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || Ok(mcp_families_state(mcp_family_settings()))).await
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_mcp_families_save(
+    settings: McpFamilySettings,
+) -> Result<McpFamiliesState, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || {
+        set_mcp_family_settings(settings).map_err(crate::ipc_error::CommandError::plain)
+    })
+    .await
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_custom_prompts_list() -> Result<PromptLibraryState, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || {
+        Ok(PromptLibraryState {
+            builtin: crate::mcp::prompts::builtin_info(),
+            custom: custom_prompts(),
+        })
+    })
+    .await
+}
+
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_custom_prompts_save(
+    app: tauri::AppHandle,
+    prompts: Vec<CustomPromptTemplate>,
+) -> Result<PromptLibrarySaveResult, crate::ipc_error::IpcError> {
+    use tauri::Emitter;
+    let saved = crate::commands::off_thread(move || {
+        set_custom_prompts(prompts).map_err(crate::ipc_error::CommandError::plain)
+    })
+    .await?;
+    let emitted = app
+        .emit(
+            "mcp:prompts-list-changed",
+            serde_json::json!({ "method": "notifications/prompts/list_changed" }),
+        )
+        .is_ok();
+    Ok(PromptLibrarySaveResult {
+        custom: saved,
+        list_changed_emitted: emitted,
+    })
 }
 
 #[cfg(test)]

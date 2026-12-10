@@ -1,3 +1,4 @@
-//! Read-only workspace and MCP importers for migrating from external tools.
+//! Workspace/MCP importers, host configuration sync, and project rule file helpers.
 
+pub mod host_sync;
 pub mod importers;

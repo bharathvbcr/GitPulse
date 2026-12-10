@@ -27,7 +27,7 @@ export interface NamedFeature {
 
 export type BackgroundFeature = NamedFeature;
 
-export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
+export type GlobalSurfaceName = "fleet" | "tasks" | "agents" | "agent-config";
 export type HideName = "terminal" | "manvi" | "host-load";
 
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
@@ -63,6 +63,11 @@ export const SURFACE_FEATURES: readonly NamedFeature[] = [
     id: "surface:agents",
     label: "Agents",
     summary: "The plane of live agent sessions, their worktrees and what needs you.",
+  },
+  {
+    id: "surface:agent-config",
+    label: "Agent Config",
+    summary: "Full-window control plane for agent models, rules, MCP gates, host sync, and prompts.",
   },
 ];
 

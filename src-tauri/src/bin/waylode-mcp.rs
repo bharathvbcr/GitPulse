@@ -414,6 +414,40 @@ impl Wire {
         }
     }
 
+    /// Emits a JSON-RPC 2.0 server notification (no `id`) to the connected client.
+    fn send_notification(&self, method: &str, params: Option<Value>) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let payload = match params {
+            Some(p) => json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": p,
+            }),
+            None => json!({
+                "jsonrpc": "2.0",
+                "method": method,
+            }),
+        };
+        let Ok(line) = serde_json::to_string(&payload) else {
+            return false;
+        };
+        if line.len() + 1 > self.cap {
+            return true;
+        }
+        let Ok(out) = &self.out else {
+            return false;
+        };
+        match out.write(format!("{line}\n").as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(&error);
+                false
+            }
+        }
+    }
+
     /// The error that stands in for a response of `bytes` that cannot be
     /// written, as a line; `None` when even that does not fit, in which case the
     /// request goes unanswered and the session keeps running.
@@ -889,6 +923,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let lifecycle = LifecycleGuard::live();
     spawn_watchdog(Arc::clone(&watchlist), Arc::clone(&wire));
+    spawn_prompts_watcher(Arc::clone(&wire), lifecycle.poll_interval);
 
     let input = match HostInput::new(Arc::clone(&wire), lifecycle.clone()) {
         Ok(input) => input,
@@ -915,6 +950,40 @@ fn serve(wire: Arc<Wire>) -> Stop {
     // responses.
     drain_in_flight(&in_flight, budget);
     stop
+}
+
+/// Polls `tools.json` for changes to user-defined prompt templates and emits
+/// `notifications/prompts/list_changed` when the catalog changes.
+fn spawn_prompts_watcher(wire: Arc<Wire>, poll_interval: Duration) {
+    let _ = waylode_lib::supervisor::spawn_service("mcp-prompts-watcher", move || {
+        let mut last_fingerprint = waylode_lib::mcp::prompts::custom_prompts_fingerprint();
+        let mut last_mtime = waylode_lib::tool_config::config_path()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        loop {
+            std::thread::sleep(poll_interval);
+            if wire.broken.load(Ordering::Acquire) {
+                return;
+            }
+            let now_mtime = waylode_lib::tool_config::config_path()
+                .ok()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .and_then(|m| m.modified().ok());
+            if now_mtime == last_mtime {
+                continue;
+            }
+            last_mtime = now_mtime;
+            waylode_lib::tool_config::invalidate_cache();
+            let now_fingerprint = waylode_lib::mcp::prompts::custom_prompts_fingerprint();
+            if now_fingerprint != last_fingerprint {
+                last_fingerprint = now_fingerprint;
+                if !wire.send_notification("notifications/prompts/list_changed", None) {
+                    return;
+                }
+            }
+        }
+    });
 }
 
 /// Wait for `in_flight` to fall below the ceiling. False if it never did.

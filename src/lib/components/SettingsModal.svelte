@@ -831,6 +831,7 @@
   const SURFACE_VISIBILITY_OPTIONS: readonly { id: GlobalSurfaceName; label: string }[] = [
     { id: "fleet", label: "Fleet" },
     { id: "agents", label: "Agents" },
+    { id: "agent-config", label: "Agent Config" },
     { id: "tasks", label: "Tasks" },
   ];
 
@@ -1936,151 +1937,46 @@
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
-                  <h3 class="gp-label">MCP plugin</h3>
-                  <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
-                    <p class="text-textMuted text-micro mb-2">
-                      Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
-                      Waylode plugin package, which ships a manifest for each. The default copy below
-                      includes <code class="font-mono">.codex-plugin/plugin.json</code> +
-                      <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
-                      MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
-                      tools require explicit invocation).
-                    </p>
-                    {#if mcpError}
-                      <div
-                        class="flex items-start gap-1.5 text-warn text-micro mb-2"
-                      >
-                        <AlertTriangle size={12} class="shrink-0 mt-px" />
-                        <span>{mcpError}</span>
-                      </div>
-                    {:else if !mcpInfo}
-                      <p class="text-textMuted text-micro mb-2" data-testid="mcp-info-pending">Reading plugin info…</p>
-                    {:else}
-                      <div class="space-y-1.5 rounded-xl border border-edge bg-surfaceHover/40 p-2.5">
-                        <div class="flex items-start gap-2">
-                          <Plug size={13} class="text-accent shrink-0 mt-0.5" />
-                          <div class="min-w-0">
-                            <div class="text-textPrimary text-meta font-medium">
-                              {mcpInfo.server_name} · MCP {mcpInfo.protocol_version}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all">
-                              {#if mcpInfo.binary_found}
-                                {mcpInfo.binary_path}
-                              {:else}
-                                {mcpInfo.binary_error}
-                              {/if}
-                            </div>
-                            <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
-                              waylode-hook:
-                              {#if mcpInfo.hook_found}
-                                {mcpInfo.hook_path}
-                              {:else}
-                                not reachable. {mcpInfo.hook_error}
-                              {/if}
-                            </div>
-                            {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
-                              <div class="text-warn text-micro mt-1" data-testid="path-status">
-                                {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
-                                {:else if !mcpInfo.binary_on_path}
-                                  <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
-                                {:else}
-                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
-                                {/if}
-                                Copy the manifests below instead: they name the binaries by absolute path.
-                              </div>
-                            {/if}
-                            <div class="text-textMuted text-micro mt-1">
-                              {#if mcpInfo.plugin_found}
-                                Plugin: {mcpInfo.plugin_path}
-                                {#if mcpInfo.plugin_error.trim()}
-                                  <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
-                                {/if}
-                              {:else}
-                                {mcpInfo.plugin_error}
-                              {/if}
-                            </div>
+                  <h3 class="gp-label">MCP plugin &amp; host sync</h3>
+                  <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")} class="flex flex-col gap-3">
+                    <div class="rounded-xl border border-edge bg-surfaceHover/40 p-3 flex flex-col gap-2.5" data-testid="agent-config-summary-card">
+                      <div class="flex items-start justify-between gap-3 flex-wrap">
+                        <div class="min-w-0 flex-1">
+                          <div class="text-textPrimary text-meta font-medium flex items-center gap-1.5">
+                            <Plug size={13} class="text-accent shrink-0" />
+                            <span>Manage MCP hosts, tool-family gates, rules &amp; prompts in Agent Config</span>
                           </div>
-                        </div>
-                        <div class="flex flex-wrap gap-1.5 pt-1">
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.plugin_manifest_json}
-                            onclick={() => void copyMcp("plugin", mcpInfo?.plugin_manifest_json ?? "")}
-                          >
-                            {#if mcpCopied === "plugin"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .codex-plugin/plugin.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.mcp_config_json}
-                            onclick={() => void copyMcp("mcp", mcpInfo?.mcp_config_json ?? "")}
-                          >
-                            {#if mcpCopied === "mcp"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            .mcp.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.hooks_config_json}
-                            onclick={() => void copyMcp("hooks", mcpInfo?.hooks_config_json ?? "")}
-                          >
-                            {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            hooks.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Cursor mcp.json
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Antigravity MCP config
-                          </button>
-                          <button
-                            type="button"
-                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
-                            disabled={!mcpInfo.binary_found}
-                            onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
-                          >
-                            {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            OpenCode opencode.json
-                          </button>
-                        </div>
-                        {#if mcpInfo.hooks_config_json}
-                          <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
-                            On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                          <p class="text-textMuted text-micro mt-1 leading-snug">
+                            Configure models, setting sources, custom launchers, turn checkpoints, all 7 MCP tool-family gates,
+                            diff-previewed host sync (Claude Code, Cursor, Codex, OpenCode, <code class="font-mono">.mcp.json</code>),
+                            repository rule files (<code class="font-mono">CLAUDE.md</code>, <code class="font-mono">AGENTS.md</code>,
+                            <code class="font-mono">.cursor/rules/*.mdc</code>), and custom MCP prompts in the dedicated full-window workspace.
                           </p>
-                        {/if}
-                        {#if mcpInfo.tools.length > 0}
-                          <details class="pt-1">
-                            <summary class="cursor-pointer text-micro text-textMuted">
-                              {mcpInfo.tools.length} tools (start with {FIRST_AGENT_TOOL})
-                            </summary>
-                            <ul class="mt-1 space-y-0.5 max-h-32 overflow-y-auto">
-                              {#each mcpInfo.tools as tool, i (`${tool.name}#${i}`)}
-                                <li class="font-mono text-micro text-textPrimary">
-                                  {tool.name}
-                                  <span class="text-textMuted font-sans"> — {tool.title}</span>
-                                </li>
-                              {/each}
-                            </ul>
-                          </details>
-                        {/if}
+                          {#if mcpInfo}
+                            <div class="text-textMuted text-micro font-mono mt-1.5 break-all">
+                              {mcpInfo.server_name} · MCP {mcpInfo.protocol_version} · {mcpInfo.tools.length} tools
+                              {#if mcpInfo.binary_found}
+                                · {mcpInfo.binary_path}
+                              {/if}
+                            </div>
+                          {/if}
+                        </div>
+                        <button
+                          type="button"
+                          class="gp-btn shrink-0"
+                          data-variant="primary"
+                          data-size="sm"
+                          onclick={() => {
+                            interfaceStore.setAgentConfigOpen(true);
+                            onClose();
+                          }}
+                          data-testid="open-agent-config-from-settings-btn"
+                        >
+                          Open Agent Config
+                        </button>
                       </div>
-                    {/if}
-                    <div class="pt-3">
+                    </div>
+                    <div class="pt-1">
                       <AgentConnectPanel active={isOpen && activeSection === "agents"} />
                     </div>
                   </div>
@@ -2110,17 +2006,6 @@
                         active={isOpen && activeSection === "agents"}
                       />
                     </div>
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["external-tools"])}>
-                  <!-- Part of the external-tools entry (it has no catalog row of
-                       its own), so it follows that entry's visibility. -->
-                  <div hidden={!shown("external-tools")}>
-                    <AgentIntegrationPanel
-                      repoPath={isOpen && activeSection === "agents"
-                        ? $repoStore.currentPath
-                        : null}
-                    />
                   </div>
                 </section>
                 </div>

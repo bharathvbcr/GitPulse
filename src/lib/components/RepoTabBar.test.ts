@@ -91,10 +91,15 @@ describe("RepoTabBar", () => {
       const { body } = render(RepoTabBar);
       expect(body.match(/role="tablist"/g)).toHaveLength(1);
       expect(body).toContain('aria-label="Workspace"');
-      // The surfaces are tabs of that list, in Fleet, Agents, Tasks order.
+      // The surfaces are tabs of that list, in Fleet, Agents, Agent Config, Tasks order.
       const tabs = [...body.matchAll(/<button\b[^>]*role="tab"[^>]*>/g)].map((match) => match[0]);
       const surfaces = tabs.filter((tag) => tag.includes("data-surface-tab"));
-      expect(surfaces.map((tag) => /data-surface-tab="(\w+)"/.exec(tag)?.[1])).toEqual(["fleet", "agents", "tasks"]);
+      expect(surfaces.map((tag) => /data-surface-tab="([\w-]+)"/.exec(tag)?.[1])).toEqual([
+        "fleet",
+        "agents",
+        "agent-config",
+        "tasks",
+      ]);
       // Exactly one tab is the roving stop: the active repository, with the
       // repository surface showing.
       expect(tabs.filter((tag) => tag.includes('tabindex="0"'))).toHaveLength(1);

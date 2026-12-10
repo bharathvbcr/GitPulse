@@ -496,6 +496,19 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
+    "allow-cmd-turn-checkpoints-get",
+    "allow-cmd-turn-checkpoints-save",
+    "allow-cmd-mcp-families-get",
+    "allow-cmd-mcp-families-save",
+    "allow-cmd-custom-prompts-list",
+    "allow-cmd-custom-prompts-save",
+    "allow-cmd-host-sync-preview",
+    "allow-cmd-host-sync-apply",
+    "allow-cmd-host-sync-rollback",
+    "allow-cmd-rule-files-list",
+    "allow-cmd-rule-file-read",
+    "allow-cmd-rule-file-save",
+    "allow-cmd-rule-file-rollback",
     "allow-cmd-export-diagnostics-bundle"
   ]
 }
