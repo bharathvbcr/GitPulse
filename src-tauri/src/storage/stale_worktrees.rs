@@ -28,9 +28,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// Linked worktrees examined per report. Past it the rest are counted, not
-/// examined, and the report says so.
-const MAX_EXAMINED: usize = 64;
+/// Total time spent examining linked worktrees per report. Past it the rest
+/// are counted, not examined, and the report says so.
+const SCAN_BUDGET: Duration = Duration::from_secs(30);
 /// Total time spent sizing the stale ones; each gets the walk's own file cap.
 const SIZING_BUDGET: Duration = Duration::from_secs(60);
 /// Idle days every stale worktree needs, integrated or not. A worktree made
@@ -75,7 +75,7 @@ pub struct StaleWorktreeReport {
     pub idle_days: u32,
     /// Linked worktrees the repository lists.
     pub listed: u32,
-    /// Of those, how many were examined (at most 64).
+    /// Of those, how many were examined within the scan time budget.
     pub examined: u32,
     pub worktrees: Vec<StaleWorktree>,
     pub issues: Vec<String>,
@@ -104,11 +104,46 @@ pub(crate) fn stale_worktrees_with(
     measure: bool,
     now: u64,
 ) -> Result<StaleWorktreeReport, CommandError> {
+    stale_worktrees_with_budget(
+        repo_path,
+        idle_days,
+        processes_in,
+        measure,
+        now,
+        SCAN_BUDGET,
+    )
+}
+
+pub(crate) fn stale_worktrees_with_budget(
+    repo_path: &str,
+    idle_days: u32,
+    processes_in: ProcessesIn<'_>,
+    measure: bool,
+    now: u64,
+    scan_budget: Duration,
+) -> Result<StaleWorktreeReport, CommandError> {
     let repo = git_cli::validate_repo(repo_path)?;
     let infos = crate::engine::worktree::list_worktrees_lite(&repo.to_string_lossy())?;
     let main = infos.iter().find(|i| i.is_main);
     let main_branch = main.and_then(|i| i.branch.clone());
-    let linked: Vec<_> = infos.iter().filter(|i| !i.is_main && !i.is_bare).collect();
+    let mut linked: Vec<_> = infos.iter().filter(|i| !i.is_main && !i.is_bare).collect();
+    // Prioritize prunable (missing-directory) records first, then oldest-modified
+    // lanes so a time-bounded scan always inspects the most likely stale worktrees.
+    linked.sort_by_key(|info| {
+        let path = Path::new(&info.path);
+        let prunable = info.is_prunable || !path.is_dir();
+        let modified = if prunable {
+            0
+        } else {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(u64::MAX)
+        };
+        (!prunable, modified, info.path.as_str())
+    });
     let mut report = StaleWorktreeReport {
         repo_path: repo.to_string_lossy().into_owned(),
         idle_days,
@@ -137,8 +172,12 @@ pub(crate) fn stale_worktrees_with(
             tasks.error
         ));
     }
+    let scan_deadline = Instant::now() + scan_budget;
     let sizing_deadline = Instant::now() + SIZING_BUDGET;
-    for info in linked.iter().take(MAX_EXAMINED) {
+    for info in &linked {
+        if report.examined > 0 && Instant::now() >= scan_deadline {
+            break;
+        }
         report.examined += 1;
         let path = Path::new(&info.path);
         let mut row = StaleWorktree {
@@ -276,10 +315,10 @@ pub(crate) fn stale_worktrees_with(
         }
         report.worktrees.push(row);
     }
-    if linked.len() > MAX_EXAMINED {
+    let unexamined = linked.len().saturating_sub(report.examined as usize);
+    if unexamined > 0 {
         report.issues.push(format!(
-            "{} linked worktree(s) past the first {MAX_EXAMINED} were not examined",
-            linked.len() - MAX_EXAMINED
+            "{unexamined} linked worktree(s) were not examined within the scan time budget"
         ));
     }
     Ok(report)
@@ -607,6 +646,77 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("git worktree prune")),
             "{done:?}"
+        );
+    }
+
+    #[test]
+    fn repositories_with_more_than_64_linked_worktrees_scan_past_index_64() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git_cli::git_global(&["init", "-q", "-b", "main", repo.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        let count = 68usize;
+        for i in 0..count {
+            let name = format!("wt-{i:03}");
+            let wt = root.join(&name);
+            git(
+                &repo,
+                &["worktree", "add", "-q", "-b", &name, wt.to_str().unwrap()],
+            );
+            crate::test_support::trust_repo(&wt);
+        }
+
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report =
+            stale_worktrees_with(repo.to_str().unwrap(), 7, none, false, later(2)).unwrap();
+        assert_eq!(report.listed, count as u32);
+        assert_eq!(report.examined, count as u32);
+        assert!(
+            report.issues.is_empty(),
+            "all {count} linked worktrees should be examined: {:?}",
+            report.issues
+        );
+        // Entry past index 64 (wt-067) must be inspected and marked stale.
+        let last = row(&report, "wt-067");
+        assert!(last.stale, "entry past index 64 must be stale: {last:?}");
+    }
+
+    #[test]
+    fn time_budget_prioritizes_prunable_and_reports_unexamined() {
+        let (_temp, root) = fixture();
+        let gone = root.join("done");
+        std::fs::remove_dir_all(&gone).unwrap();
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report = stale_worktrees_with_budget(
+            root.join("repo").to_str().unwrap(),
+            7,
+            none,
+            false,
+            later(2),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(report.listed, 3);
+        assert_eq!(report.examined, 1);
+        assert_eq!(report.worktrees.len(), 1);
+        assert!(
+            report.worktrees[0].prunable,
+            "prunable worktree must be prioritized first: {:?}",
+            report.worktrees[0]
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.contains("2 linked worktree(s)") && i.contains("time budget")),
+            "unexamined worktrees must be reported in issues: {:?}",
+            report.issues
         );
     }
 }

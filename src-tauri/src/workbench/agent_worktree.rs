@@ -429,21 +429,16 @@ pub fn plan_fork_target(
         }
     }
 
-    for n in 1usize..=64 {
-        let lane = if n == 1 {
-            format!("{stemmed}-fork")
-        } else {
-            format!("{stemmed}-fork-{n}")
-        };
-        let path = container.join(&lane);
+    let try_candidate = |lane: &str| -> Result<Option<(String, String)>, CommandError> {
+        let path = container.join(lane);
         if path.exists() {
-            continue;
+            return Ok(None);
         }
         let branch = explicit_branch
             .map(str::to_string)
-            .unwrap_or_else(|| lane_branch(&lane));
+            .unwrap_or_else(|| lane_branch(lane));
         if existing(&main, &path, &branch).map_err(|e| CommandError::plain(e.message))? {
-            continue;
+            return Ok(None);
         }
         let branch_taken = crate::engine::git_cli::git_captured(
             &main,
@@ -455,17 +450,47 @@ pub fn plan_fork_target(
             ],
         )?;
         if branch_taken.success {
-            continue;
+            return Ok(None);
         }
         let path_text = path
             .to_str()
             .ok_or_else(|| CommandError::plain("The forked worktree path is not valid Unicode."))?
             .to_owned();
-        return Ok((path_text, branch));
+        Ok(Some((path_text, branch)))
+    };
+
+    for n in 1usize..=64 {
+        let lane = if n == 1 {
+            format!("{stemmed}-fork")
+        } else {
+            format!("{stemmed}-fork-{n}")
+        };
+        if let Some(target) = try_candidate(&lane)? {
+            return Ok(target);
+        }
+    }
+
+    static FALLBACK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let mut bytes = [0u8; 4];
+        let suffix = if getrandom::fill(&mut bytes).is_ok() {
+            format!("{:08x}", u32::from_be_bytes(bytes))
+        } else {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let seq = FALLBACK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("{:08x}{:04x}", nanos as u32, (seq & 0xffff) as u16)
+        };
+        let lane = format!("{stemmed}-fork-{suffix}");
+        if let Some(target) = try_candidate(&lane)? {
+            return Ok(target);
+        }
     }
 
     Err(CommandError::plain(
-        "All candidate fork worktree names (-fork-1..64) already exist; clean up old forks or specify a target path and branch.",
+        "Could not allocate a unique fork worktree name after -fork-64 and random suffix fallback; clean up old forks or specify a target path and branch.",
     ))
 }
 
@@ -1504,6 +1529,44 @@ mod tests {
             tree_bytes(&shared),
             shared_bytes,
             "removal followed the target link and deleted the shared directory"
+        );
+    }
+
+    #[test]
+    fn plan_fork_target_falls_back_after_64_existing_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo_with_cache(dir.path());
+        let container = super::gitpulse_lane_container(&root);
+        std::fs::create_dir_all(&container).unwrap();
+        let source = container.join("alpha");
+        std::fs::create_dir_all(&source).unwrap();
+
+        // Populate all 64 sequential fork slots (-fork, -fork-2 .. -fork-64).
+        std::fs::create_dir_all(container.join("alpha-fork")).unwrap();
+        for n in 2usize..=64 {
+            std::fs::create_dir_all(container.join(format!("alpha-fork-{n}"))).unwrap();
+        }
+
+        let (planned_path, planned_branch) =
+            super::plan_fork_target(root.to_str().unwrap(), source.to_str().unwrap(), None)
+                .expect("plan_fork_target must succeed after 64 existing forks");
+
+        let planned = Path::new(&planned_path);
+        assert!(
+            !planned.exists(),
+            "planned fallback path must not collide with existing forks: {planned_path}"
+        );
+        let file_name = planned
+            .file_name()
+            .and_then(|s| s.to_str())
+            .expect("planned file name");
+        assert!(
+            file_name.starts_with("alpha-fork-"),
+            "fallback lane must keep alpha-fork- prefix: {file_name}"
+        );
+        assert!(
+            planned_branch.contains("alpha-fork-"),
+            "fallback branch must derive from fallback lane: {planned_branch}"
         );
     }
 }

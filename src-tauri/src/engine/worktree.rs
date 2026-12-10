@@ -1026,6 +1026,36 @@ pub fn is_gitpulse_lane(kind: &str) -> bool {
     kind.eq_ignore_ascii_case(GITPULSE_LANE_KIND)
 }
 
+/// Whether `worktree_path` is a GitPulse-managed agent lane worktree under
+/// `.gitpulse/worktrees/<slug>`.
+pub fn is_gitpulse_lane_path(worktree_path: &str) -> bool {
+    agent_layout(worktree_path)
+        .is_some_and(|layout| is_gitpulse_lane(&layout.kind) && !layout.slug.is_empty())
+}
+
+/// Finds the linked (non-primary) worktree path currently checked out on
+/// `branch`, if any.
+pub fn linked_worktree_path_for_branch(repo_path: &str, branch: &str) -> Option<String> {
+    let family = resolve_worktree_family(repo_path, repo_path).ok()?;
+    let entries = read_worktree_entries(&family.anchor).ok()?;
+    let anchor_id = lane_identity(&family.anchor);
+    entries
+        .into_iter()
+        .find(|e| {
+            e.branch.as_deref() == Some(branch) && lane_identity(Path::new(&e.path)) != anchor_id
+        })
+        .map(|e| e.path)
+}
+
+/// Default merge-teardown policy when the caller omits `remove_worktree`:
+/// `true` for GitPulse agent lanes under `.gitpulse/worktrees/<slug>`, `false`
+/// for non-agent worktrees or branches without a linked agent lane.
+pub fn default_remove_worktree_for_branch(repo_path: &str, source_branch: &str) -> bool {
+    linked_worktree_path_for_branch(repo_path, source_branch)
+        .as_deref()
+        .is_some_and(is_gitpulse_lane_path)
+}
+
 /// GitPulse's task-worktree container relative to the main checkout, in the
 /// `/`-separated form an `info/exclude` pattern takes. Always
 /// `.<GITPULSE_LANE_KIND>/<WORKTREES_SEGMENT>`; a test holds the two together.
