@@ -45,9 +45,22 @@ describe("TerminalPanel: unzoom and sash drags", () => {
     expect(body).toContain("createMoveCoalescer");
     expect(body).toContain("moves.push(");
     expect(body.indexOf("moves.flush()")).toBeLessThan(body.indexOf("sashDragging = false"));
-    // No measurement in the pointermove handler itself.
-    const onMove = body.slice(body.indexOf("const onMove"), body.indexOf("const finish"));
-    expect(onMove).not.toContain("getBoundingClientRect");
+    // Geometry is snapshotted once on pointerdown, never re-read inside the
+    // per-frame coalesced callback or the pointermove handler.
+    const beforeCoalescer = body.slice(0, body.indexOf("createMoveCoalescer"));
+    const coalescerAndMove = body.slice(body.indexOf("createMoveCoalescer"), body.indexOf("const finish"));
+    expect(beforeCoalescer).toContain("panesContainerEl.getBoundingClientRect()");
+    expect(coalescerAndMove).not.toContain("getBoundingClientRect");
+    expect(body).toContain("verticalSplitRatioBounds(");
+  });
+
+  it("clamps vertical sash keyboard steps and ARIA bounds with verticalSplitRatioBounds", () => {
+    const keydownBody = panel.slice(panel.indexOf("function handleSashKeydown"), panel.indexOf("function sashAriaBounds"));
+    expect(keydownBody).toContain("verticalSplitRatioBounds(");
+    const ariaBody = panel.slice(panel.indexOf("function sashAriaBounds"), panel.indexOf("function resolveTabDropZone"));
+    expect(ariaBody).toContain("verticalSplitRatioBounds(");
+    expect(panel).toContain("aria-valuemin={ariaBounds.min}");
+    expect(panel).toContain("aria-valuemax={ariaBounds.max}");
   });
 });
 

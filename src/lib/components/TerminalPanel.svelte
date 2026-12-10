@@ -221,6 +221,8 @@
     replacePane,
     resizeBranch,
     serializeSplitWorkspace,
+    SPLIT_RATIO_MAX,
+    SPLIT_RATIO_MIN,
     splitGroupDisplayLabel,
     splitPane,
     summarizeHiddenSplitSiblings,
@@ -229,6 +231,7 @@
     swapWithAdjacentSplitPane,
     terminalSplitChord,
     upsertSplitGroup,
+    verticalSplitRatioBounds,
     visiblePaneIds,
     type PersistedSplitLeafMeta,
     type SashDescriptor,
@@ -618,6 +621,7 @@
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  let panesCanvasHeight = $state(0);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
@@ -3651,11 +3655,28 @@
   });
   $effect(() => {
     const canvas = panesContainerEl;
-    if (!canvas || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    if (!canvas) {
+      panesCanvasHeight = 0;
+      return;
+    }
+    panesCanvasHeight = canvas.clientHeight;
+    if (typeof ResizeObserver === "undefined") return;
+    let heightRaf: number | null = null;
+    const observer = new ResizeObserver(() => {
+      if (heightRaf === null) {
+        heightRaf = requestAnimationFrame(() => {
+          heightRaf = null;
+          panesCanvasHeight = canvas.clientHeight;
+        });
+      }
+      scheduleSplitGridReport();
+    });
     observer.observe(canvas);
     if (canvas.parentElement) observer.observe(canvas.parentElement);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      if (heightRaf !== null) cancelAnimationFrame(heightRaf);
+    };
   });
 
   function handleChildClosed(payload: TerminalChildClosedPayload) {
@@ -4902,7 +4923,9 @@
   }
 
   function startSashDrag(event: PointerEvent, sash: SashDescriptor) {
-    if (event.button !== 0 || !panesContainerEl) return;
+    if (event.button !== 0 || !panesContainerEl || !splitRoot) return;
+    const startRect = panesContainerEl.getBoundingClientRect();
+    if (startRect.width <= 0 || startRect.height <= 0) return;
     event.preventDefault();
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement | null;
@@ -4915,21 +4938,28 @@
     }
     sashDragging = true;
 
-    // One measurement and one re-normalisation per frame, from the newest pointer
-    // position: pointer events outrun frames, and each forced layout the screen
-    // never shows is wasted. Release applies the last position before it ends.
+    const verticalBounds =
+      sash.direction === "col"
+        ? verticalSplitRatioBounds(splitRoot, sash.branchId, sash.parentBox.height * startRect.height)
+        : null;
+
+    // One re-normalisation per frame from the newest pointer position against
+    // the geometry snapshotted on pointerdown: freezing the canvas rect avoids
+    // feedback loops with `minimumSplitHeight` and avoids forcing layout every
+    // frame. Release applies the last position before it ends.
     const moves = createMoveCoalescer<{ clientX: number; clientY: number }>((moveEvent) => {
-      if (!panesContainerEl || !splitRoot) return;
-      const rect = panesContainerEl.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
+      if (!splitRoot) return;
       if (sash.direction === "row") {
-        const relX = (moveEvent.clientX - rect.left) / rect.width;
+        const relX = (moveEvent.clientX - startRect.left) / startRect.width;
         const localRatio = sash.parentBox.width > 0 ? (relX - sash.parentBox.left) / sash.parentBox.width : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       } else {
-        const relY = (moveEvent.clientY - rect.top) / rect.height;
+        const relY = (moveEvent.clientY - startRect.top) / startRect.height;
         const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
-        setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
+        const clampedRatio = verticalBounds
+          ? Math.min(verticalBounds.max, Math.max(verticalBounds.min, localRatio))
+          : localRatio;
+        setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, clampedRatio));
       }
     });
     const onMove = (moveEvent: PointerEvent) => moves.push({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
@@ -4962,12 +4992,30 @@
     } else if (sash.direction === "col" && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
       event.stopPropagation();
-      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, sash.ratio + (event.key === "ArrowDown" ? step : -step)));
+      const canvasHeight = panesContainerEl?.getBoundingClientRect().height || paneCanvasMinHeight;
+      const bounds = verticalSplitRatioBounds(splitRoot, sash.branchId, sash.parentBox.height * canvasHeight);
+      const nextRatio = Math.min(
+        bounds.max,
+        Math.max(bounds.min, sash.ratio + (event.key === "ArrowDown" ? step : -step)),
+      );
+      setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, nextRatio));
     } else if (event.key === "Enter" || event.key === "Home") {
       event.preventDefault();
       event.stopPropagation();
       setActiveSplitTree(equalizeSplits(splitRoot, sash.branchId));
     }
+  }
+
+  function sashAriaBounds(sash: SashDescriptor): { min: number; max: number } {
+    if (sash.direction !== "col" || !splitRoot) {
+      return { min: Math.round(SPLIT_RATIO_MIN * 100), max: Math.round(SPLIT_RATIO_MAX * 100) };
+    }
+    const canvasHeight = Math.max(panesCanvasHeight, paneCanvasMinHeight);
+    const bounds = verticalSplitRatioBounds(splitRoot, sash.branchId, sash.parentBox.height * canvasHeight);
+    return {
+      min: Math.round(bounds.min * 100),
+      max: Math.round(bounds.max * 100),
+    };
   }
 
   function resolveTabDropZone(event: DragEvent, paneId: string): TabDropZone | null {
@@ -8342,6 +8390,7 @@
           </div>
         {/each}
         {#each splitLayout.sashes as sash (sash.branchId)}
+          {@const ariaBounds = sashAriaBounds(sash)}
           <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing; Svelte's static check classifies role="separator" as non-interactive. -->
           <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -8351,8 +8400,8 @@
             aria-orientation={sash.direction === "row" ? "vertical" : "horizontal"}
             aria-label={sash.direction === "row" ? "Resize split columns (double-click to equalize)" : "Resize split rows (double-click to equalize)"}
             aria-valuenow={Math.round(sash.ratio * 100)}
-            aria-valuemin={15}
-            aria-valuemax={85}
+            aria-valuemin={ariaBounds.min}
+            aria-valuemax={ariaBounds.max}
             data-split-sash={sash.branchId}
             class="terminal-split-sash absolute flex items-center justify-center select-none group {sash.direction === 'row' ? '-ml-[3px] w-1.5 cursor-col-resize' : '-mt-[3px] h-1.5 cursor-row-resize'}"
             style:z-index={LAYERS.STICKY}

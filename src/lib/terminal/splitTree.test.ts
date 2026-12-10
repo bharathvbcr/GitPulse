@@ -24,6 +24,7 @@ import {
   normalizeSplitGroups,
   remapSplitTree,
   upsertSplitGroup,
+  verticalSplitRatioBounds,
   type SplitNode,
 } from "./splitTree";
 
@@ -63,6 +64,140 @@ describe("minimumSplitHeight", () => {
     for (const box of Object.values(computeSplitLayout(root, "p1").panes)) {
       expect(box.height * total).toBeGreaterThanOrEqual(min - 1e-9);
     }
+  });
+});
+
+describe("verticalSplitRatioBounds", () => {
+  const min = MIN_PANE_HEIGHT_PX;
+
+  it("locks a 2-pane vertical split at 0.5 on a 400px compact dock canvas without inflating minimumSplitHeight", () => {
+    const root = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(root?.kind).toBe("branch");
+    if (root?.kind !== "branch") return;
+
+    const bounds = verticalSplitRatioBounds(root, root.id, 2 * min);
+    expect(bounds).toEqual({ min: 0.5, max: 0.5 });
+
+    for (const attempted of [0.15, 0.25, 0.75, 0.85]) {
+      const clamped = Math.min(bounds.max, Math.max(bounds.min, attempted));
+      const resized = resizeBranch(root, root.id, clamped);
+      expect(minimumSplitHeight(resized, "p1")).toBe(2 * min);
+    }
+  });
+
+  it("allows 0.333..0.667 ratios on a 600px tall dock with zero canvas height growth", () => {
+    const root = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(root?.kind).toBe("branch");
+    if (root?.kind !== "branch") return;
+
+    const bounds = verticalSplitRatioBounds(root, root.id, 3 * min);
+    expect(bounds.min).toBeCloseTo(1 / 3, 6);
+    expect(bounds.max).toBeCloseTo(2 / 3, 6);
+
+    const topClamped = resizeBranch(root, root.id, bounds.min);
+    expect(minimumSplitHeight(topClamped, "p1")).toBeLessThanOrEqual(3 * min);
+    expect(topClamped?.kind === "branch" && topClamped.ratio).toBeCloseTo(1 / 3, 6);
+
+    const bottomClamped = resizeBranch(root, root.id, bounds.max);
+    expect(minimumSplitHeight(bottomClamped, "p1")).toBeLessThanOrEqual(3 * min);
+    expect(bottomClamped?.kind === "branch" && bottomClamped.ratio).toBeCloseTo(2 / 3, 6);
+  });
+
+  it("saturates at [SPLIT_RATIO_MIN, SPLIT_RATIO_MAX] on very tall docks and collapses over-constrained heights", () => {
+    const root = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(root?.kind).toBe("branch");
+    if (root?.kind !== "branch") return;
+
+    expect(verticalSplitRatioBounds(root, root.id, 2000)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
+    expect(verticalSplitRatioBounds(root, root.id, 300)).toEqual({
+      min: 0.5,
+      max: 0.5,
+    });
+  });
+
+  it("bounds nested 3-pane vertical stacks without inflating canvas height or locking out reversal", () => {
+    let root = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    root = splitPane(root, "p2", "p3", "col", "after", 0.5);
+    root = equalizeSplits(root);
+    expect(root?.kind).toBe("branch");
+    if (root?.kind !== "branch") return;
+
+    // At 600px (3 * 200px), the outer sash is locked at 1/3.
+    const tight = verticalSplitRatioBounds(root, root.id, 3 * min);
+    expect(tight.min).toBeCloseTo(1 / 3, 6);
+    expect(tight.max).toBeCloseTo(1 / 3, 6);
+
+    // At 900px, each pane starts at 300px; dragging the top sash moves p1|p2
+    // within [200px, 400px] while p3 stays at 300px, keeping canvas <= 900px.
+    const tall = verticalSplitRatioBounds(root, root.id, 900);
+    expect(tall.min).toBeCloseTo(2 / 9, 6);
+    expect(tall.max).toBeCloseTo(4 / 9, 6);
+
+    const movedUp = resizeBranch(root, root.id, tall.min);
+    expect(minimumSplitHeight(movedUp, "p1")).toBeLessThanOrEqual(900);
+
+    // After dragging up, the user can still drag back down to 4/9.
+    const afterUpBounds = verticalSplitRatioBounds(movedUp, root.id, 900);
+    expect(afterUpBounds.min).toBeCloseTo(2 / 9, 6);
+    expect(afterUpBounds.max).toBeCloseTo(4 / 9, 6);
+
+    const movedDown = resizeBranch(movedUp, root.id, afterUpBounds.max);
+    expect(minimumSplitHeight(movedDown, "p1")).toBeLessThanOrEqual(900);
+  });
+
+  it("computes bounds from subtree minimum heights for mixed row and col trees", () => {
+    // Top: p1 (min 200px). Bottom: row(p2, col(p3, p4)) (min 400px).
+    let root = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    root = splitPane(root, "p2", "p3", "row", "after", 0.5);
+    root = splitPane(root, "p3", "p4", "col", "after", 0.5);
+    expect(root?.kind).toBe("branch");
+    if (root?.kind !== "branch") return;
+
+    // At 600px (200 + 400), only 1/3 keeps both subtrees at their minimums.
+    const tight = verticalSplitRatioBounds(root, root.id, 600);
+    expect(tight.min).toBeCloseTo(1 / 3, 6);
+    expect(tight.max).toBeCloseTo(1 / 3, 6);
+
+    // At 900px: top >= 200/900 (2/9), bottom >= 400/900 -> max = 5/9.
+    const tall = verticalSplitRatioBounds(root, root.id, 900);
+    expect(tall.min).toBeCloseTo(2 / 9, 6);
+    expect(tall.max).toBeCloseTo(5 / 9, 6);
+
+    const atMax = resizeBranch(root, root.id, tall.max);
+    expect(minimumSplitHeight(atMax, "p1")).toBeLessThanOrEqual(900);
+  });
+
+  it("falls back to [SPLIT_RATIO_MIN, SPLIT_RATIO_MAX] for row branches, missing ids, or invalid heights", () => {
+    const row = splitPane(null, "p1", "p2", "row", "after", 0.5);
+    expect(row?.kind).toBe("branch");
+    if (row?.kind !== "branch") return;
+
+    expect(verticalSplitRatioBounds(row, row.id, 400)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
+    expect(verticalSplitRatioBounds(row, "missing", 400)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
+    expect(verticalSplitRatioBounds(null, row.id, 400)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
+    const col = splitPane(null, "p1", "p2", "col", "after", 0.5);
+    expect(col?.kind).toBe("branch");
+    if (col?.kind !== "branch") return;
+    expect(verticalSplitRatioBounds(col, col.id, 0)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
+    expect(verticalSplitRatioBounds(col, col.id, Number.NaN)).toEqual({
+      min: SPLIT_RATIO_MIN,
+      max: SPLIT_RATIO_MAX,
+    });
   });
 });
 

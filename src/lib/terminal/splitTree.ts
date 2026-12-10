@@ -599,6 +599,42 @@ export function computeSplitLayout(
  */
 export const MIN_PANE_HEIGHT_PX = 200;
 
+export interface RatioBounds {
+  readonly min: number;
+  readonly max: number;
+}
+
+function subtreeMinHeight(node: SplitNode, minPanePx: number): number {
+  if (node.kind === "leaf") return minPanePx;
+  const a = subtreeMinHeight(node.a, minPanePx);
+  const b = subtreeMinHeight(node.b, minPanePx);
+  if (node.direction === "row") return Math.max(a, b);
+  const r = clampSplitRatio(node.ratio);
+  return Math.max(a / r, b / (1 - r));
+}
+
+function findBranch(root: SplitNode | null, branchId: string): SplitBranch | null {
+  if (!root || root.kind === "leaf") return null;
+  if (root.id === branchId) return root;
+  return findBranch(root.a, branchId) ?? findBranch(root.b, branchId);
+}
+
+function runSegmentNodes(
+  node: SplitNode,
+  direction: SplitDirection,
+  share = 1,
+  out: Array<{ node: SplitNode; share: number }> = [],
+): Array<{ node: SplitNode; share: number }> {
+  if (node.kind === "branch" && node.direction === direction) {
+    const r = clampSplitRatio(node.ratio);
+    runSegmentNodes(node.a, direction, share * r, out);
+    runSegmentNodes(node.b, direction, share * (1 - r), out);
+  } else {
+    out.push({ node, share });
+  }
+  return out;
+}
+
 /**
  * The height the pane area must be for every visible pane of
  * `computeSplitLayout` to get at least `minPanePx`.
@@ -617,15 +653,68 @@ export function minimumSplitHeight(
   minPanePx: number = MIN_PANE_HEIGHT_PX,
 ): number {
   if (zoomApplies(root, activeId, zoomedPaneId) || !root || root.kind === "leaf") return minPanePx;
-  const need = (node: SplitNode): number => {
-    if (node.kind === "leaf") return minPanePx;
-    const a = need(node.a);
-    const b = need(node.b);
-    if (node.direction === "row") return Math.max(a, b);
-    const r = clampSplitRatio(node.ratio);
-    return Math.max(a / r, b / (1 - r));
-  };
-  return need(root);
+  return subtreeMinHeight(root, minPanePx);
+}
+
+/**
+ * Pixel-feasible `[min, max]` ratio bounds for a `col` branch given its
+ * current allocated pixel height and `minPanePx`.
+ *
+ * Because `minimumSplitHeight` expands the scroll canvas whenever a vertical
+ * pane would dip below `minPanePx`, dragging or keyboard-stepping a vertical
+ * sash past these bounds would inflate the canvas instead of moving the
+ * divider. Matching `resizeBranch`'s same-direction run semantics, only the
+ * two segments immediately beside the sash change size, so nested vertical
+ * stacks and mixed `row`/`col` trees bound the sash by the subtree minimum
+ * heights of both adjacent children.
+ */
+export function verticalSplitRatioBounds(
+  root: SplitNode | null,
+  branchId: string,
+  branchHeightPx: number,
+  minPanePx: number = MIN_PANE_HEIGHT_PX,
+): RatioBounds {
+  const fallback: RatioBounds = { min: SPLIT_RATIO_MIN, max: SPLIT_RATIO_MAX };
+  if (
+    !root ||
+    !branchId ||
+    !Number.isFinite(branchHeightPx) ||
+    branchHeightPx <= 0 ||
+    !Number.isFinite(minPanePx) ||
+    minPanePx <= 0
+  ) {
+    return fallback;
+  }
+
+  const branch = findBranch(root, branchId);
+  if (!branch || branch.direction !== "col") return fallback;
+
+  const segments = runSegmentNodes(branch, "col");
+  const boundary = runSegmentNodes(branch.a, "col").length;
+  const leftSeg = segments[boundary - 1];
+  const rightSeg = segments[boundary];
+  if (!leftSeg || !rightSeg) return fallback;
+
+  const before = segments.slice(0, boundary).reduce((sum, seg) => sum + seg.share, 0);
+  const minLeftPx = subtreeMinHeight(leftSeg.node, minPanePx);
+  const minRightPx = subtreeMinHeight(rightSeg.node, minPanePx);
+
+  // Round inward at 1e9 precision (matching `applyRunSizes`) so clamping to a
+  // boundary never nudges `minimumSplitHeight` above `branchHeightPx`.
+  const rawMin = Math.ceil((before - leftSeg.share + minLeftPx / branchHeightPx) * 1e9) / 1e9;
+  const rawMax = Math.floor((before + rightSeg.share - minRightPx / branchHeightPx) * 1e9) / 1e9;
+
+  const min = Math.max(SPLIT_RATIO_MIN, rawMin);
+  const max = Math.min(SPLIT_RATIO_MAX, rawMax);
+  if (min > max) {
+    const span = leftSeg.share + rightSeg.share;
+    const totalNeed = minLeftPx + minRightPx;
+    const mid = clampSplitRatio(
+      before - leftSeg.share + (totalNeed > 0 ? span * (minLeftPx / totalNeed) : span * 0.5),
+    );
+    return { min: mid, max: mid };
+  }
+  return { min, max };
 }
 
 /**
