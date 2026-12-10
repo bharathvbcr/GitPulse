@@ -19565,6 +19565,110 @@ mod scan_once_tests {
         assert_eq!(status_reads::vouched_in(&dir), 0);
     }
 
+    /// In a multi-worktree repo, an active sibling staging files and writing
+    /// turn checkpoints / `<common>/gitpulse/` metadata emits events under the
+    /// shared common git directory. The idle sibling's watch must not advance
+    /// its `PollSkip` epoch for those paths, so `Voucher::vouches` and
+    /// `status_cell::read_in` reuse cached status with zero convictions.
+    #[cfg(unix)]
+    #[test]
+    fn idle_sibling_reuses_cached_status_while_active_worktree_stages_and_checkpoints() {
+        let (_main, _parent, linked) = repo_with_worktrees(2);
+        let idle = linked[0].canonicalize().unwrap();
+        let active = linked[1].canonicalize().unwrap();
+        let idle_git_dir = crate::engine::git_cli::resolve_git_dir(&idle).unwrap();
+        let active_git_dir = crate::engine::git_cli::resolve_git_dir(&active).unwrap();
+        let common_dir = crate::engine::git_cli::resolve_git_common_dir(&idle).unwrap();
+        assert_ne!(idle_git_dir, common_dir);
+
+        let watch = crate::watcher::vouch::test_seam::arm_with_internal_roots(
+            &idle,
+            vec![idle_git_dir.clone(), common_dir.clone()],
+        );
+        let voucher = crate::watcher::vouch::voucher_for(&idle).expect("armed voucher");
+
+        // Prime the idle sibling's status cell.
+        let first = read_status_since(&idle, None, Instant::now()).unwrap();
+        assert!(first.led);
+        let epoch_after_prime = watch.filter.skip().epoch_now();
+
+        // Active sibling stages a new file and writes a turn checkpoint + Waylode metadata.
+        std::fs::write(active.join("active-work.txt"), "hello\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args(["add", "active-work.txt"])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{add:?}");
+
+        let head_oid = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(head_oid.status.success());
+        let oid = String::from_utf8_lossy(&head_oid.stdout).trim().to_string();
+        let checkpoint = std::process::Command::new("git")
+            .args([
+                "update-ref",
+                "refs/gitpulse/turns/0123456789abcdef/0001",
+                &oid,
+            ])
+            .current_dir(&active)
+            .output()
+            .unwrap();
+        assert!(checkpoint.status.success(), "{checkpoint:?}");
+
+        let claims_path = common_dir.join("gitpulse/file-claims.jsonl");
+        std::fs::create_dir_all(claims_path.parent().unwrap()).unwrap();
+        std::fs::write(&claims_path, "{}\n").unwrap();
+
+        // Deliver the common-dir FSEvents that the idle sibling's recursive
+        // `target.common` watch receives from those sibling writes.
+        let modify = |path: PathBuf| {
+            Ok(
+                notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Data(
+                    notify::event::DataChange::Content,
+                )))
+                .add_path(path),
+            )
+        };
+        for path in [
+            active_git_dir.join("index"),
+            common_dir.join("objects/ab/cdef0123456789"),
+            common_dir.join("logs/refs/gitpulse/turns/0123456789abcdef/0001"),
+            common_dir.join("refs/gitpulse/turns/0123456789abcdef/0001"),
+            claims_path,
+        ] {
+            let _ = watch.filter.admit(&modify(path));
+        }
+
+        assert_eq!(watch.filter.skip().epoch_now(), epoch_after_prime);
+        let now = Instant::now();
+        assert!(
+            voucher.vouches(epoch_after_prime, first.started, now),
+            "Voucher::vouches must keep vouching for idle sibling"
+        );
+
+        let reused = consenting(|| read_status_since(&idle, None, now)).unwrap();
+        assert!(!reused.led, "idle sibling must reuse cached PorcelainRead");
+        assert_eq!(reused.bytes, first.bytes);
+        assert_eq!(gix_reads(std::slice::from_ref(&idle)), 1);
+        assert_eq!(status_reads::vouched_in(&idle), 1);
+        assert!(!watch.filter.skip().is_convicted());
+
+        // A real edit in the idle worktree's own git_dir/index or common
+        // info/exclude still advances the epoch and forces a fresh read.
+        let _ = watch.filter.admit(&modify(common_dir.join("info/exclude")));
+        assert!(!voucher.vouches(epoch_after_prime, first.started, Instant::now()));
+        let fresh = consenting(|| read_status_since(&idle, None, Instant::now())).unwrap();
+        assert!(
+            fresh.led,
+            "common info/exclude change must invalidate cache"
+        );
+        assert!(!watch.filter.skip().is_convicted());
+    }
+
     /// A failure is not kept: once the worktree is back the next ask reads it.
     #[test]
     fn a_failed_read_is_never_kept() {
