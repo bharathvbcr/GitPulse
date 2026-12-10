@@ -3447,11 +3447,11 @@ html.dark {
 }
 /* ===== END STATUS POPOVER TOKENS ===== */
 
-/* Recovery doors that sit inside a moddable region (the palette and shortcuts
-   buttons, Diagnostics) carry data-waylode-protected. A mod's selectors never
-   match them or their children (the scoper appends a :not() guard), and they
-   own an opaque background and a text colour so a mod cannot hide their label
-   by colouring the region around them to match. */
+/* Recovery doors and agent supervision controls that sit inside a moddable
+   region carry data-waylode-protected. A mod's selectors never match them or
+   their children (the scoper appends a :not() guard), and they own an opaque
+   background and a text colour so a mod cannot hide their label by colouring
+   the region around them to match. */
 [data-waylode-protected="true"] {
   background-color: rgb(var(--c-surface));
   color: rgb(var(--c-text));
@@ -3469,6 +3469,54 @@ html.dark {
 }
 [data-waylode-protected="true"].contents {
   background-color: transparent;
+}
+/* Semantic tone & button variant overrides on protected controls: stay
+   unlayered so they outrank @layer waylode-mod while keeping opaque,
+   surface-blended backgrounds and native foreground contrast. */
+[data-waylode-protected="true"]:is([data-tone="warn"], .text-warn) {
+  background-color: color-mix(in srgb, rgb(var(--c-warn)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-warn));
+}
+[data-waylode-protected="true"]:is([data-tone="danger"], .text-danger) {
+  background-color: color-mix(in srgb, rgb(var(--c-danger)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-danger));
+}
+[data-waylode-protected="true"]:is([data-tone="ok"], .text-ok) {
+  background-color: color-mix(in srgb, rgb(var(--c-ok)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-ok));
+}
+[data-waylode-protected="true"]:is([data-tone="accent"], .text-accent) {
+  background-color: color-mix(in srgb, rgb(var(--c-accent)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-accent));
+}
+[data-waylode-protected="true"]:is([data-tone="info"], .text-info) {
+  background-color: color-mix(in srgb, rgb(var(--c-info)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-info));
+}
+[data-waylode-protected="true"][data-tone="unknown"] {
+  background-color: color-mix(in srgb, rgb(var(--c-unknown)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--c-unknown));
+}
+[data-waylode-protected="true"][data-tone="neutral"] {
+  background-color: var(--mac-fill-surface-hover, rgb(var(--c-surface-hover)));
+  color: rgb(var(--c-text-muted));
+}
+[data-waylode-protected="true"][data-variant="primary"] {
+  background-color: rgb(var(--c-accent));
+  background-image: var(--brand-gradient);
+  color: rgb(var(--c-on-accent));
+  font-weight: 600;
+}
+[data-waylode-protected="true"][data-variant="danger"] {
+  background-color: rgb(var(--c-danger));
+  color: rgb(var(--c-on-danger));
+  font-weight: 600;
+}
+[data-waylode-protected="true"].font-medium {
+  font-weight: 500;
+}
+[data-waylode-protected="true"].font-semibold {
+  font-weight: 600;
 }
 
 /* OSC 133 command chip (src/lib/terminal/blockChip.ts). The decoration element

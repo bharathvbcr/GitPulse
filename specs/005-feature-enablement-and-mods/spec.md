@@ -108,9 +108,9 @@ So that I can customize Waylode without running anyone's code. On 2026-11-29 the
 
 **Acceptance Scenarios**:
 - **Scenario: A mod's CSS can only theme**
-  - **Given** a mod whose CSS uses a property outside the theming allowlist, an escaped property name, `url()`, `@import`, a custom-property definition, a substring attribute selector or a forbidden pseudo-class
+  - **Given** a mod whose CSS uses a property outside the theming allowlist, an escaped property name, `!important`, `url()`, `@import`, a custom-property definition, a substring attribute selector, oversized spacing, a supervision hook selector, or a forbidden pseudo-class
   - **When** it is installed or refreshed
-  - **Then** the declaration is dropped or the sheet is refused with the reason listed, every remaining selector is scoped under the moddable root, and recovery doors (`data-waylode-protected`) are never matched.
+  - **Then** `!important` is stripped, disallowed declarations are dropped or the sheet is refused with the reason listed, every remaining selector is scoped under the moddable root inside a low-precedence `@layer waylode-mod` cascade layer, and neither recovery doors nor agent supervision controls (`data-waylode-protected`, including approval and question cards, Manvi policy chips, host-load alerts, terminal bypass notices, task agent decisions, and status bar alerts) are ever matched or visually spoofed.
 - **Scenario: Consent is bound to content**
   - **Given** an installed mod
   - **When** it has not been enabled, or one byte of its manifest or CSS changes after enabling

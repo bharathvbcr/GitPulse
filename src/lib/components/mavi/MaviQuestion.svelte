@@ -72,6 +72,7 @@
 
 <section
   class="mavi-question gp-card"
+  data-waylode-protected="true"
   aria-label="Question from the agent"
   data-request={tool.approval?.requestId}
   data-state={open ? "open" : declined ? "declined" : "answered"}

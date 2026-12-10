@@ -136,6 +136,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
   class="mavi-approval gp-card overflow-hidden"
+  data-waylode-protected="true"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
   tabindex="-1"
