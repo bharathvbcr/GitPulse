@@ -11,6 +11,7 @@ import {
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
+  parseWorkflowYaml,
   pipedDownloads,
   unpinnedActions,
   workflowFiles,
@@ -71,6 +72,58 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("keeps coverage.yml read-only with no write permissions at workflow or job level", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    const doc = parseWorkflowYaml(coverage);
+    expect(doc).toBeInstanceOf(Map);
+    const root = doc as Map<string, unknown>;
+
+    const findWritePermissions = (node: unknown, location: string): string[] => {
+      if (!node) return [];
+      if (node instanceof Map) {
+        const writes: string[] = [];
+        for (const [scope, value] of node.entries()) {
+          const scalarValue =
+            typeof value === "object" && value !== null && "kind" in value && (value as { kind: string }).kind === "scalar"
+              ? (value as { value: string }).value
+              : String(value);
+          if (scalarValue === "write" || scalarValue === "write-all") {
+            writes.push(`${location}.${scope}: ${scalarValue}`);
+          }
+        }
+        return writes;
+      }
+      if (typeof node === "object" && "kind" in node) {
+        const typed = node as { kind: string; value?: string; text?: string };
+        if (typed.kind === "scalar" && (typed.value === "write-all" || typed.value === "write")) {
+          return [`${location}: ${typed.value}`];
+        }
+        if (typed.kind === "flow" && /\bwrite(?:-all)?\b/.test(typed.text ?? "")) {
+          return [`${location}: ${typed.text}`];
+        }
+      }
+      return [];
+    };
+
+    const topPermissions = root.get("permissions");
+    expect(topPermissions, "coverage.yml must declare top-level permissions").toBeInstanceOf(Map);
+    expect((topPermissions as Map<string, { value?: string }>).get("contents")?.value).toBe("read");
+
+    const writeGrants = [...findWritePermissions(topPermissions, "workflow.permissions")];
+    const jobs = root.get("jobs");
+    expect(jobs).toBeInstanceOf(Map);
+    for (const [jobName, jobNode] of (jobs as Map<string, unknown>).entries()) {
+      if (jobNode instanceof Map && jobNode.has("permissions")) {
+        writeGrants.push(...findWritePermissions(jobNode.get("permissions"), `jobs.${jobName}.permissions`));
+      }
+    }
+
+    expect(writeGrants).toEqual([]);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
