@@ -4612,6 +4612,11 @@ pub struct WorktreeCreated {
     /// Most recent verified Claude Code session id found for the forked source checkout, if any.
     #[serde(default)]
     pub source_session_id: Option<String>,
+    /// Warnings from `.worktreeinclude` secret scanning (e.g. secret-bearing
+    /// files skipped by default or an unreadable `.worktreeinclude` file).
+    /// Never contains secret values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_include_warnings: Vec<String>,
 }
 
 /// Whether, and how, creating a worktree also seeds its DevMap store. Seeding
@@ -4753,6 +4758,7 @@ pub fn add_worktree_configured(
             head_oid: None,
             carried_uncommitted: false,
             source_session_id: None,
+            worktree_include_warnings: Vec::new(),
         };
         if run_hooks {
             let repo = validate_repo(repo_path)?;
@@ -4841,6 +4847,7 @@ pub fn add_worktree_with_devmap(
         head_oid: None,
         carried_uncommitted: false,
         source_session_id: None,
+        worktree_include_warnings: Vec::new(),
     };
     let target = Path::new(&created.path);
     let anchor = resolve_worktree_family(repo_path, &created.path)
@@ -4920,6 +4927,7 @@ pub fn add_worktree_with_devmap(
                 created.low_disk = report.low_disk;
                 created.disk_unknown = report.disk_unknown;
                 created.clone_budget = report.clone_budget;
+                created.worktree_include_warnings = report.worktree_include_warnings;
             }
             Err(error) => created.cache_error = Some(error.into_message()),
         }
@@ -4935,6 +4943,7 @@ pub fn add_worktree_with_devmap(
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
+        created.worktree_include_warnings = report.worktree_include_warnings;
     }
     if run_hooks {
         let repo = validate_repo(repo_path)?;

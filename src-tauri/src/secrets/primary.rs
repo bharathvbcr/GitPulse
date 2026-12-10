@@ -17,6 +17,9 @@ use super::run::{resolve_kingfisher, scan_with_binary, ScanTicket, SCAN_DEADLINE
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
 use crate::leak_scan::worktree::{scan_worktree, WorktreeLimits, WorktreeScan};
+use crate::leak_scan::worktree_include::{
+    scan_worktree_include, SecretCopyCategory, WorktreeIncludeScan, WORKTREE_INCLUDE_FILE,
+};
 use crate::leak_scan::{ENGINE, MAX_REPORTED_SKIPS};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -137,7 +140,12 @@ pub(super) fn scan_primary(
     kingfisher_present: bool,
 ) -> SecretsReport {
     match scan_worktree(repo, limits) {
-        Ok(scan) => report_from_worktree(scan, limits, kingfisher_present),
+        Ok(scan) => {
+            let mut report = report_from_worktree(scan, limits, kingfisher_present);
+            let include_scan = scan_worktree_include(repo);
+            merge_worktree_include_scan(&mut report, include_scan);
+            report
+        }
         Err(failure) => {
             let mut report = SecretsReport::failed(failure.0, None);
             report.engine = ENGINE.to_string();
@@ -147,6 +155,103 @@ pub(super) fn scan_primary(
             report
         }
     }
+}
+
+fn worktree_include_category_slug(category: SecretCopyCategory) -> &'static str {
+    match category {
+        SecretCopyCategory::EnvFile => "env_file",
+        SecretCopyCategory::PrivateKey => "private_key",
+        SecretCopyCategory::Certificate => "certificate",
+        SecretCopyCategory::CredentialFile => "credential_file",
+        SecretCopyCategory::DetectedSecret => "detected_secret",
+    }
+}
+
+/// Merge `.worktreeinclude` scan findings and unreadable-file skips into a
+/// primary `SecretsReport` without changing its IPC schema.
+fn merge_worktree_include_scan(report: &mut SecretsReport, scan: WorktreeIncludeScan) {
+    if !scan.present {
+        return;
+    }
+    if let Some(reason) = scan.unreadable_reason {
+        report.skipped_total = report.skipped_total.saturating_add(1);
+        if report.skipped.len() < MAX_REPORTED_SKIPS {
+            report.skipped.push(SecretSkip {
+                path: WORKTREE_INCLUDE_FILE.to_string(),
+                reason,
+                bytes: None,
+            });
+        }
+        report.completeness = ScanCompleteness::Partial;
+        return;
+    }
+    if scan.warnings.is_empty() {
+        return;
+    }
+
+    let mut seen: HashSet<(String, Option<u32>, String)> = report
+        .findings
+        .iter()
+        .map(|f| (f.path.clone(), f.line, f.rule_id.clone()))
+        .collect();
+    let mut added: u32 = 0;
+
+    for warning in scan.warnings {
+        if !warning.secret_hits.is_empty() {
+            for hit in warning.secret_hits {
+                let rule_id = hit.rule.to_string();
+                let key = (hit.path.clone(), Some(hit.line), rule_id.clone());
+                if seen.insert(key) {
+                    report.findings.push(SecretFinding {
+                        rule_id,
+                        rule_name: String::new(),
+                        path: hit.path,
+                        line: Some(hit.line),
+                        confidence: String::new(),
+                        location: SecretLocation::Ignored,
+                        secret_group: 0,
+                    });
+                    added = added.saturating_add(1);
+                }
+            }
+        } else {
+            let rule_id = format!(
+                "worktreeinclude.{}",
+                worktree_include_category_slug(warning.category)
+            );
+            let path = WORKTREE_INCLUDE_FILE.to_string();
+            let line = Some(warning.line);
+            let key = (path.clone(), line, rule_id.clone());
+            if seen.insert(key) {
+                report.findings.push(SecretFinding {
+                    rule_id,
+                    rule_name: warning.message,
+                    path,
+                    line,
+                    confidence: String::new(),
+                    location: SecretLocation::Ignored,
+                    secret_group: 0,
+                });
+                added = added.saturating_add(1);
+            }
+        }
+    }
+
+    if added == 0 {
+        return;
+    }
+
+    report.findings.sort_by(|a, b| {
+        rank(a.location)
+            .cmp(&rank(b.location))
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+    let dropped = report.findings.len() > MAX_FINDINGS;
+    report.findings.truncate(MAX_FINDINGS);
+    report.findings_total = report.findings_total.saturating_add(added);
+    report.findings_truncated |= dropped;
 }
 
 fn report_from_worktree(

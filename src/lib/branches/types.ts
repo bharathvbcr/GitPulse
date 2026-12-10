@@ -409,6 +409,8 @@ export interface WorktreeCreated {
    * caller asked for it; `failed` carries the error, `skipped` the reason.
    */
   devmap?: DevmapOutcome;
+  /** Warnings from `.worktreeinclude` secret scanning (blocked files or unreadable include file). */
+  worktree_include_warnings?: string[];
 }
 
 /**
@@ -428,6 +430,7 @@ export function worktreeSetupNotices(
     cleanup_error?: string | null;
     sweep_problems?: string[];
     checkout_note?: string | null;
+    worktree_include_warnings?: string[];
   },
   when: "create" | "merge" | "remove",
 ): string[] {
@@ -443,6 +446,9 @@ export function worktreeSetupNotices(
   }
   if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
+  if (when === "create" && done.worktree_include_warnings?.length) {
+    notices.push(...done.worktree_include_warnings);
+  }
   if (done.hook_error) {
     notices.push(when === "create"
       ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`

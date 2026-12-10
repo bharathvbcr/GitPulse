@@ -120,6 +120,11 @@ pub struct CacheSelection {
     /// gets none and `CacheReport::clone_budget` says why. Zero here; real
     /// worktree creation reads the policy through [`Self::for_new_worktree`].
     pub max_target_clones: u32,
+    /// Allow `.worktreeinclude` to copy secret-bearing files (dotenv, private
+    /// keys, certificates, credentials, or files containing `dc_redact` hits)
+    /// into the new worktree. Defaults to `false` so secrets are never
+    /// replicated across worktrees without explicit opt-in.
+    pub allow_secret_worktree_include: bool,
 }
 
 impl Default for CacheSelection {
@@ -129,6 +134,7 @@ impl Default for CacheSelection {
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: 0,
+            allow_secret_worktree_include: false,
         }
     }
 }
@@ -162,6 +168,10 @@ pub struct CacheReport {
     /// A Cargo `target` was not cloned because the clone budget was reached:
     /// advice, not a failure, naming the count and the setting.
     pub clone_budget: Option<String>,
+    /// Warnings emitted while scanning or guarding `.worktreeinclude` (e.g.
+    /// secret-bearing files skipped by default or an unreadable `.worktreeinclude`
+    /// file). Never contains secret values.
+    pub worktree_include_warnings: Vec<String>,
 }
 
 impl CacheReport {

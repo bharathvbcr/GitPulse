@@ -460,3 +460,88 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
         assert!(!wire.contains(&secret[..12]), "{label}: {wire}");
     }
 }
+
+#[test]
+fn scan_primary_surfaces_worktreeinclude_secret_hits_and_pattern_warnings_without_leaking() {
+    let dir = git_repo();
+    let secret = token();
+    write(dir.path(), ".gitignore", ".env.local\nlocal-dev.json\n");
+    write(
+        dir.path(),
+        ".worktreeinclude",
+        ".env.local\nkeys/*.key\nlocal-dev.json\n.env.example\n",
+    );
+    write(
+        dir.path(),
+        ".env.local",
+        &format!("GITHUB_TOKEN={secret}\n"),
+    );
+    write(
+        dir.path(),
+        "local-dev.json",
+        &format!("{{\"token\":\"{secret}\"}}\n"),
+    );
+    git_in(dir.path(), &["add", ".gitignore", ".worktreeinclude"]);
+
+    let report = scan_primary(dir.path(), WorktreeLimits::DEFAULT, false);
+
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.completeness, ScanCompleteness::Complete);
+    assert_eq!(report.findings_total, 3, "{:?}", report.findings);
+
+    // Embedded secret hits in gitignored files are reported with SecretLocation::Ignored.
+    let env_hit = report
+        .findings
+        .iter()
+        .find(|f| f.path == ".env.local")
+        .expect(".env.local hit");
+    assert_eq!(env_hit.location, SecretLocation::Ignored);
+    assert_eq!(env_hit.line, Some(1));
+
+    let json_hit = report
+        .findings
+        .iter()
+        .find(|f| f.path == "local-dev.json")
+        .expect("local-dev.json hit");
+    assert_eq!(json_hit.location, SecretLocation::Ignored);
+    assert_eq!(json_hit.line, Some(1));
+
+    // Pattern-only warning maps to .worktreeinclude at its line number.
+    let key_pattern = report
+        .findings
+        .iter()
+        .find(|f| f.path == ".worktreeinclude")
+        .expect("pattern-only .worktreeinclude finding");
+    assert_eq!(key_pattern.line, Some(2));
+    assert_eq!(key_pattern.location, SecretLocation::Ignored);
+    assert_eq!(key_pattern.rule_id, "worktreeinclude.private_key");
+
+    let wire = serde_json::to_string(&report).unwrap();
+    assert!(
+        !wire.contains(&secret) && !wire.contains(&secret[..12]),
+        "secret leaked in SecretsReport: {wire}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_primary_marks_symlinked_worktreeinclude_as_partial_skip() {
+    let dir = git_repo();
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, ".env\n").unwrap();
+    std::os::unix::fs::symlink(&outside, dir.path().join(".worktreeinclude")).unwrap();
+
+    let report = scan_primary(dir.path(), WorktreeLimits::DEFAULT, false);
+
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.completeness, ScanCompleteness::Partial);
+    assert!(report.skipped_total >= 1);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.path == ".worktreeinclude" && s.reason.contains("symlink")),
+        "{:?}",
+        report.skipped
+    );
+}

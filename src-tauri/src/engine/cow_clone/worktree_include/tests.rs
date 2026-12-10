@@ -44,15 +44,15 @@ fn sync(anchor: &Path, worktree: &Path) -> CacheReport {
 
 #[test]
 fn only_files_both_listed_and_ignored_are_copied() {
-    let (_main, _parent, anchor, worktree) = repo(".env\n.env.local\nlocal.toml\n");
+    let (_main, _parent, anchor, worktree) = repo(".env.example\n.env.sample\nlocal.toml\n");
     write(
         &anchor,
         ".worktreeinclude",
-        ".env\nconfig/*.json\nlocal.toml\n",
+        ".env.example\nconfig/*.json\nlocal.toml\n",
     );
-    write(&anchor, ".env", "SECRET=1");
+    write(&anchor, ".env.example", "EXAMPLE=1");
     // Ignored, not listed.
-    write(&anchor, ".env.local", "SECRET=2");
+    write(&anchor, ".env.sample", "SAMPLE=2");
     // Listed, not ignored: an untracked file a copy would show in git status.
     write(&anchor, "config/dev.json", "{}");
     // Listed and ignored.
@@ -61,14 +61,15 @@ fn only_files_both_listed_and_ignored_are_copied() {
     let report = sync(&anchor, &worktree);
 
     assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.worktree_include_warnings, Vec::<String>::new());
     let mut included = report.included.clone();
     included.sort();
-    assert_eq!(included, [".env", "local.toml"]);
+    assert_eq!(included, [".env.example", "local.toml"]);
     assert_eq!(
-        fs::read_to_string(worktree.join(".env")).unwrap(),
-        "SECRET=1"
+        fs::read_to_string(worktree.join(".env.example")).unwrap(),
+        "EXAMPLE=1"
     );
-    assert!(!worktree.join(".env.local").exists());
+    assert!(!worktree.join(".env.sample").exists());
     assert!(!worktree.join("config/dev.json").exists());
     // The copies are invisible to git in the worktree.
     let status = crate::engine::git_cli::git_text(&worktree, &["status", "--porcelain"]).unwrap();
@@ -96,32 +97,32 @@ fn a_tracked_file_the_include_names_is_never_copied() {
 
 #[test]
 fn a_negated_ignore_rule_is_gits_answer_not_a_copy() {
-    let (_main, _parent, anchor, worktree) = repo("*.env\n!keep.env\n");
-    write(&anchor, ".worktreeinclude", "*.env\n");
-    write(&anchor, "a.env", "a");
-    write(&anchor, "keep.env", "not ignored");
+    let (_main, _parent, anchor, worktree) = repo("*.cfg\n!keep.cfg\n");
+    write(&anchor, ".worktreeinclude", "*.cfg\n");
+    write(&anchor, "a.cfg", "a");
+    write(&anchor, "keep.cfg", "not ignored");
 
     let report = sync(&anchor, &worktree);
 
-    assert_eq!(report.included, ["a.env"]);
-    assert!(!worktree.join("keep.env").exists());
+    assert_eq!(report.included, ["a.cfg"]);
+    assert!(!worktree.join("keep.cfg").exists());
 }
 
 #[test]
 fn a_file_under_an_ignored_directory_is_copied_with_its_parents() {
-    let (_main, _parent, anchor, worktree) = repo("secrets/\n");
-    write(&anchor, ".worktreeinclude", "secrets/*.pem\n");
-    write(&anchor, "secrets/dev.pem", "key");
-    write(&anchor, "secrets/notes.txt", "not listed");
+    let (_main, _parent, anchor, worktree) = repo("local-cfg/\n");
+    write(&anchor, ".worktreeinclude", "local-cfg/*.toml\n");
+    write(&anchor, "local-cfg/dev.toml", "mode = 'dev'");
+    write(&anchor, "local-cfg/notes.txt", "not listed");
 
     let report = sync(&anchor, &worktree);
 
-    assert_eq!(report.included, ["secrets/dev.pem"]);
+    assert_eq!(report.included, ["local-cfg/dev.toml"]);
     assert_eq!(
-        fs::read_to_string(worktree.join("secrets/dev.pem")).unwrap(),
-        "key"
+        fs::read_to_string(worktree.join("local-cfg/dev.toml")).unwrap(),
+        "mode = 'dev'"
     );
-    assert!(!worktree.join("secrets/notes.txt").exists());
+    assert!(!worktree.join("local-cfg/notes.txt").exists());
 }
 
 #[test]
@@ -200,25 +201,25 @@ fn more_files_than_the_cap_copies_none_and_says_why() {
 #[cfg(unix)]
 #[test]
 fn a_link_is_never_followed_on_either_side() {
-    let (_main, _parent, anchor, worktree) = repo("*.env\nlinked/\nout/\n");
-    write(&anchor, ".worktreeinclude", "*.env\nout/*.env\n");
+    let (_main, _parent, anchor, worktree) = repo("*.cfg\nlinked/\nout/\n");
+    write(&anchor, ".worktreeinclude", "*.cfg\nout/*.cfg\n");
     let outside = tempfile::tempdir().unwrap();
-    write(outside.path(), "real.env", "outside");
+    write(outside.path(), "real.cfg", "outside");
     // A link in the anchor: skipped, not copied as its target.
-    std::os::unix::fs::symlink(outside.path().join("real.env"), anchor.join("link.env")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("real.cfg"), anchor.join("link.cfg")).unwrap();
     // A listed file whose parent is a link in the worktree: refused.
-    write(&anchor, "out/a.env", "a");
+    write(&anchor, "out/a.cfg", "a");
     std::os::unix::fs::symlink(outside.path(), worktree.join("out")).unwrap();
 
     let report = sync(&anchor, &worktree);
 
-    assert!(!worktree.join("link.env").exists());
+    assert!(!worktree.join("link.cfg").exists());
     assert!(
-        !outside.path().join("a.env").exists(),
+        !outside.path().join("a.cfg").exists(),
         "the copy followed a link out of the worktree"
     );
     assert!(
-        report.failures.iter().any(|f| f.contains("out/a.env")),
+        report.failures.iter().any(|f| f.contains("out/a.cfg")),
         "{report:?}"
     );
 }
@@ -226,9 +227,9 @@ fn a_link_is_never_followed_on_either_side() {
 #[test]
 fn the_app_path_copies_the_include_even_with_build_caches_off() {
     // The repository owner's list of local files is not an optional cache.
-    let (_main, parent, anchor, _worktree) = repo(".env\nnode_modules/\n");
-    write(&anchor, ".worktreeinclude", ".env\n");
-    write(&anchor, ".env", "SECRET=1");
+    let (_main, parent, anchor, _worktree) = repo(".env.example\nnode_modules/\n");
+    write(&anchor, ".worktreeinclude", ".env.example\n");
+    write(&anchor, ".env.example", "EXAMPLE=1");
     write(&anchor, "node_modules/pkg/index.js", "x");
     let target = parent.path().join("no-caches");
     let created = crate::commands::add_worktree_guarded(
@@ -246,7 +247,10 @@ fn the_app_path_copies_the_include_even_with_build_caches_off() {
     )
     .expect("created");
     assert_eq!(created.output.cache_error, None);
-    assert_eq!(fs::read_to_string(target.join(".env")).unwrap(), "SECRET=1");
+    assert_eq!(
+        fs::read_to_string(target.join(".env.example")).unwrap(),
+        "EXAMPLE=1"
+    );
     assert!(
         !target.join("node_modules").exists(),
         "caches were asked off"
@@ -255,9 +259,9 @@ fn the_app_path_copies_the_include_even_with_build_caches_off() {
 
 #[test]
 fn the_app_add_worktree_path_honours_the_include() {
-    let (_main, parent, anchor, _worktree) = repo(".env\n");
-    write(&anchor, ".worktreeinclude", ".env\n");
-    write(&anchor, ".env", "SECRET=1");
+    let (_main, parent, anchor, _worktree) = repo(".env.example\n");
+    write(&anchor, ".worktreeinclude", ".env.example\n");
+    write(&anchor, ".env.example", "EXAMPLE=1");
     let target = parent.path().join("from-the-app");
     let created = crate::commands::add_worktree_guarded(
         anchor.to_str().unwrap(),
@@ -273,25 +277,161 @@ fn the_app_add_worktree_path_honours_the_include() {
     )
     .expect("created");
     assert_eq!(created.output.cache_error, None);
-    assert_eq!(fs::read_to_string(target.join(".env")).unwrap(), "SECRET=1");
+    assert_eq!(
+        fs::read_to_string(target.join(".env.example")).unwrap(),
+        "EXAMPLE=1"
+    );
 }
 
 #[test]
 fn devmap_and_gitpulse_state_dirs_are_never_copied_by_worktreeinclude() {
-    let (_main, _parent, anchor, worktree) = repo(".env\n.devcouncil/\n.devmap/\n.gitpulse/\n");
+    let (_main, _parent, anchor, worktree) =
+        repo("local.toml\n.devcouncil/\n.devmap/\n.gitpulse/\n");
     write(&anchor, ".worktreeinclude", "*\n.*\n");
-    write(&anchor, ".env", "OK=1");
+    write(&anchor, "local.toml", "ok = 1");
     write(&anchor, ".devcouncil/codeintel/devmap.sqlite", "donor-db");
     write(&anchor, ".devmap/codeintel/stack_lease.json", "{}");
     write(&anchor, ".gitpulse/state.json", "{}");
 
     let report = sync(&anchor, &worktree);
     assert_eq!(report.failures, Vec::<String>::new());
-    assert_eq!(fs::read_to_string(worktree.join(".env")).unwrap(), "OK=1");
+    assert_eq!(
+        fs::read_to_string(worktree.join("local.toml")).unwrap(),
+        "ok = 1"
+    );
     assert!(
         !worktree.join(".devcouncil").exists()
             && !worktree.join(".devmap").exists()
             && !worktree.join(".gitpulse").exists(),
         ".worktreeinclude must never raw-copy sibling DevMap or GitPulse state"
+    );
+}
+
+#[test]
+fn secret_bearing_worktreeinclude_files_are_blocked_by_default_without_leaking_values() {
+    let (_main, _parent, anchor, worktree) =
+        repo(".env\n.env.example\n.env.sample\nkeys/\nlocal-dev.json\nlocal.toml\n");
+    let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+    write(
+        &anchor,
+        ".worktreeinclude",
+        ".env\n.env.example\n.env.sample\nkeys/*.key\nlocal-dev.json\nlocal.toml\n",
+    );
+    write(&anchor, ".env", &format!("GH_TOKEN={token}\n"));
+    write(&anchor, ".env.example", "GH_TOKEN=replace-me\n");
+    write(&anchor, ".env.sample", "GH_TOKEN=sample\n");
+    write(&anchor, "keys/prod.key", "not-real-key-material\n");
+    write(
+        &anchor,
+        "local-dev.json",
+        &format!("{{\"token\":\"{token}\"}}\n"),
+    );
+    write(&anchor, "local.toml", "port = 3000\n");
+
+    let report = sync(&anchor, &worktree);
+
+    assert_eq!(report.failures, Vec::<String>::new());
+    // Safe templates and non-secret configs are still copied.
+    let mut included = report.included.clone();
+    included.sort();
+    assert_eq!(included, [".env.example", ".env.sample", "local.toml"]);
+    assert!(worktree.join(".env.example").is_file());
+    assert!(worktree.join(".env.sample").is_file());
+    assert!(worktree.join("local.toml").is_file());
+
+    // Secret-bearing files are blocked by default.
+    assert!(!worktree.join(".env").exists());
+    assert!(!worktree.join("keys/prod.key").exists());
+    assert!(!worktree.join("local-dev.json").exists());
+
+    // Warnings name each blocked path and never leak the secret value.
+    assert_eq!(
+        report.worktree_include_warnings.len(),
+        3,
+        "{:?}",
+        report.worktree_include_warnings
+    );
+    let joined = report.worktree_include_warnings.join("\n");
+    assert!(joined.contains(".env"), "{joined}");
+    assert!(joined.contains("keys/prod.key"), "{joined}");
+    assert!(joined.contains("local-dev.json"), "{joined}");
+    assert!(
+        !joined.contains(&token) && !joined.contains(&token[..12]),
+        "secret leaked in warnings: {joined}"
+    );
+}
+
+#[test]
+fn allow_secret_worktree_include_opt_in_copies_flagged_files() {
+    let (_main, _parent, anchor, worktree) = repo(".env\n");
+    write(&anchor, ".worktreeinclude", ".env\n");
+    write(&anchor, ".env", "SECRET=1\n");
+
+    let selection = CacheSelection {
+        allow_secret_worktree_include: true,
+        ..CacheSelection::default()
+    };
+    let report = clone_ignored_caches(&anchor, &worktree, &selection).expect("sync ran");
+
+    assert_eq!(report.failures, Vec::<String>::new());
+    assert_eq!(report.worktree_include_warnings, Vec::<String>::new());
+    assert_eq!(report.included, [".env"]);
+    assert_eq!(
+        fs::read_to_string(worktree.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_worktreeinclude_aborts_fail_closed_and_records_warning() {
+    let (_main, _parent, anchor, worktree) = repo("local.toml\n");
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "outside.include", "local.toml\n");
+    std::os::unix::fs::symlink(
+        outside.path().join("outside.include"),
+        anchor.join(".worktreeinclude"),
+    )
+    .unwrap();
+    write(&anchor, "local.toml", "ok = 1\n");
+
+    let report = sync(&anchor, &worktree);
+
+    assert!(report.included.is_empty());
+    assert!(!worktree.join("local.toml").exists());
+    assert!(
+        report
+            .failures
+            .iter()
+            .any(|f| f.contains(".worktreeinclude") && f.contains("symlink")),
+        "{report:?}"
+    );
+    assert!(
+        report
+            .worktree_include_warnings
+            .iter()
+            .any(|w| w.contains(".worktreeinclude") && w.contains("symlink")),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn oversized_worktreeinclude_file_is_blocked_fail_closed_by_default() {
+    let (_main, _parent, anchor, worktree) = repo("big.dat\nlocal.toml\n");
+    write(&anchor, ".worktreeinclude", "big.dat\nlocal.toml\n");
+    let oversized = vec![b'a'; (MAX_SCANNED_FILE_BYTES as usize) + 1];
+    fs::write(anchor.join("big.dat"), oversized).unwrap();
+    write(&anchor, "local.toml", "ok = 1\n");
+
+    let report = sync(&anchor, &worktree);
+
+    assert_eq!(report.included, ["local.toml"]);
+    assert!(!worktree.join("big.dat").exists());
+    assert!(
+        report
+            .worktree_include_warnings
+            .iter()
+            .any(|w| w.contains("big.dat") && w.contains("secret-scan limit")),
+        "{report:?}"
     );
 }

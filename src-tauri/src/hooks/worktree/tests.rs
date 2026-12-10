@@ -391,16 +391,72 @@ fn a_container_that_is_a_link_is_refused() {
 
 #[test]
 fn caches_and_the_include_are_copied_as_for_an_app_created_worktree() {
-    let fixture = fixture();
+    let fixture = fixture_with(|root| {
+        fs::write(root.join(".gitignore"), ".env\nlocal.toml\nnode_modules/\n").unwrap();
+    });
+    crate::test_support::trust_repo(&fixture.root);
     fs::create_dir_all(fixture.root.join("node_modules/pkg")).unwrap();
     fs::write(fixture.root.join("node_modules/pkg/index.js"), "x").unwrap();
-    fs::write(fixture.root.join(".worktreeinclude"), ".env\n").unwrap();
-    fs::write(fixture.root.join(".env"), "SECRET=1").unwrap();
+    fs::write(fixture.root.join(".worktreeinclude"), "local.toml\n").unwrap();
+    fs::write(fixture.root.join("local.toml"), "port = 3000\n").unwrap();
 
     let path = created(&fixture, "with-caches");
 
     assert!(path.join("node_modules/pkg/index.js").is_file());
-    assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), "SECRET=1");
+    assert_eq!(
+        fs::read_to_string(path.join("local.toml")).unwrap(),
+        "port = 3000\n"
+    );
+}
+
+#[test]
+fn worktree_create_hook_blocks_secret_include_files_and_reports_warnings_in_notes() {
+    let fixture = fixture_with(|root| {
+        fs::write(
+            root.join(".gitignore"),
+            ".env\n.env.example\nlocal-dev.json\nnode_modules/\n",
+        )
+        .unwrap();
+    });
+    crate::test_support::trust_repo(&fixture.root);
+    let token = format!("ghp_{}", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
+    fs::write(
+        fixture.root.join(".worktreeinclude"),
+        ".env\n.env.example\nlocal-dev.json\n",
+    )
+    .unwrap();
+    fs::write(fixture.root.join(".env"), format!("GH_TOKEN={token}\n")).unwrap();
+    fs::write(fixture.root.join(".env.example"), "GH_TOKEN=example\n").unwrap();
+    fs::write(
+        fixture.root.join("local-dev.json"),
+        format!("{{\"token\":\"{token}\"}}\n"),
+    )
+    .unwrap();
+
+    let gate = Recorder::answering(PolicyStatus::Allowed);
+    let finished = create(
+        &input_for_create(&fixture.root, "secret-guard"),
+        &|repo, argv| gate.judge(repo, argv),
+        &progress(),
+    );
+    assert_eq!(finished.exit_code, 0, "{finished:?}");
+    let path = PathBuf::from(finished.path.expect("worktree path"));
+    assert!(!path.join(".env").exists(), ".env must be blocked");
+    assert!(
+        !path.join("local-dev.json").exists(),
+        "embedded secret file must be blocked"
+    );
+    assert_eq!(
+        fs::read_to_string(path.join(".env.example")).unwrap(),
+        "GH_TOKEN=example\n"
+    );
+    let notes = finished.notes.join("\n");
+    assert!(notes.contains(".env"), "{notes}");
+    assert!(notes.contains("local-dev.json"), "{notes}");
+    assert!(
+        !notes.contains(&token) && !notes.contains(&token[..12]),
+        "secret value leaked in hook notes: {notes}"
+    );
 }
 
 #[cfg(unix)]
