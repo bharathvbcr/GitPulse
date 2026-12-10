@@ -48,14 +48,33 @@ const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 /**
- * package.json script names a workflow (or a command line) invokes: `bun run x`.
- * Bare `bun test` is Bun's own test runner, not the `test` script, so it is
- * deliberately not matched.
+ * Bun commands a workflow (or a gate command line) invokes:
+ * - `bun run <script>` -> `<script>`
+ * - `bun --cwd <dir> [run] <script>` / `bun run --cwd <dir> <script>` -> `bun --cwd <dir> <script>`
+ * - `bun x <tool>` / `bunx <tool>` -> `bun x <tool>`
+ *
+ * `bun install ...` (including `bun install --frozen-lockfile --cwd ...`) and
+ * `bun --cwd <dir> install` are dependency installation, not test gates, so
+ * they are excluded. Bare `bun test` is Bun's own test runner, not a
+ * package.json script, so it is deliberately not matched.
  */
-function npmScripts(text: string): Set<string> {
+function bunCommands(text: string): Set<string> {
   const found = new Set<string>();
-  for (const match of text.matchAll(/\bbun run ([\w:.-]+)/g)) {
+  const uncommented = text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n");
+  for (const match of uncommented.matchAll(/\bbun\s+run\s+--cwd(?:=|\s+)(\S+)\s+([\w:.-]+)/g)) {
+    if (match[2] !== "install") found.add(`bun --cwd ${match[1]} ${match[2]}`);
+  }
+  for (const match of uncommented.matchAll(/\bbun\s+run\s+(?!-)([\w:.-]+)/g)) {
     found.add(match[1]);
+  }
+  for (const match of uncommented.matchAll(/\bbun\s+--cwd(?:=|\s+)(\S+)\s+(?:run\s+)?([\w:.-]+)/g)) {
+    if (match[2] !== "install") found.add(`bun --cwd ${match[1]} ${match[2]}`);
+  }
+  for (const match of uncommented.matchAll(/\bbun(?:x|\s+x)\s+([\w@./:-]+)/g)) {
+    found.add(`bun x ${match[1]}`);
   }
   return found;
 }
@@ -63,48 +82,98 @@ function npmScripts(text: string): Set<string> {
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
 
-/** Every npm script this runner would invoke, directly or by declared cover. */
+/** Every bun command this runner would invoke, directly or by declared cover. */
 function gateScripts(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
     if (gate.program === "bun") {
-      found.add(gate.args[0] === "run" ? gate.args[1] : gate.args[0]);
+      for (const cmd of bunCommands(commandLine(gate))) found.add(cmd);
     }
     for (const covered of gate.covers ?? []) {
-      for (const script of npmScripts(covered)) found.add(script);
+      for (const cmd of bunCommands(covered)) found.add(cmd);
     }
   }
   return found;
 }
 
+function uncoveredWorkflowCommands(workflowTexts: string[], covered: Set<string> = gateScripts()): string[] {
+  const remote = new Set<string>();
+  for (const text of workflowTexts) {
+    for (const cmd of bunCommands(text)) remote.add(cmd);
+  }
+  return [...remote].filter((cmd) => !covered.has(cmd)).sort();
+}
+
 describe("ci:local mirrors the workflows it stands in for", () => {
   it("runs every npm gate the push workflows run", () => {
+    const pushTexts = PUSH_WORKFLOWS.map((file) => workflow(file));
     const remote = new Set<string>();
-    for (const file of PUSH_WORKFLOWS) {
-      for (const script of npmScripts(workflow(file))) remote.add(script);
+    for (const text of pushTexts) {
+      for (const cmd of bunCommands(text)) remote.add(cmd);
     }
-    // `bun install` is dependency installation, not a gate, and is not a
-    // `bun run` script, so it never enters this set. Nothing is exempt.
+    // `bun install` (including `--cwd`) is dependency installation, not a gate,
+    // so it never enters this set. Nothing else is exempt.
     expect(remote.size).toBeGreaterThan(5);
 
-    const local = gateScripts();
-    const missing = [...remote].filter((script) => !local.has(script)).sort();
+    const missing = uncoveredWorkflowCommands(pushTexts);
     expect(missing).toEqual([]);
+  });
+
+  it("detects uncovered bun --cwd and bun x steps while ignoring bun install --cwd", () => {
+    const syntheticWorkflow = [
+      "      - name: Subpackage Check",
+      "        run: |",
+      "          bun install --frozen-lockfile --cwd packages/new-pkg",
+      "          bun --cwd packages/new-pkg typecheck",
+      "          bun --cwd packages/new-pkg test",
+      "      - name: Ad-hoc Vitest",
+      "        run: bun x vitest run --config vitest.e2e.config.ts tests/e2e/foo.test.ts",
+    ].join("\n");
+
+    const found = bunCommands(syntheticWorkflow);
+    expect([...found].sort()).toEqual([
+      "bun --cwd packages/new-pkg test",
+      "bun --cwd packages/new-pkg typecheck",
+      "bun x vitest",
+    ]);
+
+    const missing = uncoveredWorkflowCommands([syntheticWorkflow]);
+    expect(missing).toEqual([
+      "bun --cwd packages/new-pkg test",
+      "bun --cwd packages/new-pkg typecheck",
+      "bun x vitest",
+    ]);
+  });
+
+  it("includes gates for waylode-core, apps/mobile, and portable E2E suites", () => {
+    const expected = [
+      ["core-typecheck", "bun run typecheck:core"],
+      ["core-tests", "bun run test:core"],
+      ["mobile-typecheck", "bun run typecheck:mobile"],
+      ["mobile-tests", "bun run test:mobile"],
+      ["e2e-portable", "bun run test:e2e:portable"],
+    ] as const;
+    for (const [id, cmd] of expected) {
+      const gate = GATES.find((g) => g.id === id);
+      expect(gate, `missing gate ${id}`).toBeDefined();
+      expect(commandLine(gate!)).toBe(cmd);
+      expect(gate!.covers).toContain(cmd);
+    }
   });
 
   it("claims no coverage of a step the workflows no longer run", () => {
     const everywhere = new Set<string>();
     for (const file of ALL_WORKFLOWS) {
-      for (const script of npmScripts(workflow(file))) everywhere.add(script);
+      for (const cmd of bunCommands(workflow(file))) everywhere.add(cmd);
     }
     const claimed = new Set<string>();
     for (const gate of GATES) {
       for (const covered of gate.covers ?? []) {
-        for (const script of npmScripts(covered)) claimed.add(script);
+        for (const cmd of bunCommands(covered)) claimed.add(cmd);
       }
     }
     expect(claimed.size).toBeGreaterThan(5);
-    const stale = [...claimed].filter((script) => !everywhere.has(script)).sort();
+    const stale = [...claimed].filter((cmd) => !everywhere.has(cmd)).sort();
     expect(stale).toEqual([]);
 
     // Every verbatim command declared in gate.covers (including non-npm commands

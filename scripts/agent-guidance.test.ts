@@ -79,6 +79,43 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s lists the five DevMap skills and all twe
   }
 });
 
+it("keeps AGENTS.md and CLAUDE.md byte-for-byte identical", () => {
+  const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+  const claude = readFileSync(new URL("../CLAUDE.md", import.meta.url), "utf8");
+  expect(claude).toBe(agents);
+});
+
+it.each(["AGENTS.md", "CLAUDE.md"])("%s documents bun run ci:local and core local verification commands", (name) => {
+  const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    scripts: Record<string, string>;
+  };
+
+  const requiredCommands = [
+    "bun run ci:local",
+    "bun run check",
+    "bun run test",
+    "bun run build",
+    "bun run typecheck:core",
+    "bun run test:core",
+    "bun run typecheck:mobile",
+    "bun run test:mobile",
+    "bun run test:e2e:portable",
+    "bun run check:workflows",
+    "cargo fmt",
+    "cargo clippy",
+    "cargo test",
+  ];
+  for (const command of requiredCommands) {
+    expect(guide, `${name} omits verification command ${command}`).toContain(command);
+  }
+
+  for (const match of guide.matchAll(/\bbun run ([\w:.-]+)/g)) {
+    const script = match[1];
+    expect(pkg.scripts[script], `${name} references unknown package.json script: ${script}`).toBeDefined();
+  }
+});
+
 // Antigravity loads only the first 24000 bytes of a skill body and `agy plugin
 // validate --strict` rejects a longer one, so the staged plugin bundle fails to
 // validate. The file size bounds the body size from above.

@@ -100,6 +100,16 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run `bun run ci:local` before pushing to execute the full local CI gate suite without stopping on the first failure (run `node scripts/ci-local.mjs --list` to inspect every gate). For targeted checks while iterating:
+
+- **Frontend checks**: `bun run check` (Svelte + TypeScript typecheck), `bun run test` (Vitest unit tests), `bun run test:tz` (timezone & DST tests), `bun run build` (Vite production build), and contract checks (`bun run check:ipc`, `bun run check:types`, `bun run check:release`, `bun run check:brand-assets`, `bun run check:vendor-edits`).
+- **Sub-package checks**: `bun run typecheck:core` and `bun run test:core` (`packages/waylode-core`); `bun run typecheck:mobile` and `bun run test:mobile` (`apps/mobile`).
+- **Portable E2E tests**: `bun run test:e2e:portable` (runs `tier2..tier5` under `vitest.e2e.config.ts`; `tests/e2e/tier1-feature-coverage.test.ts` requires Cargo and sibling DevCouncil checkouts).
+- **Rust checks**: `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`, `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`, `cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --test-threads=1`, `bun run check:headless`, and `bun run check:headless-tests` (plus standalone crates `crates/waylode-worktree`, `crates/waylode-gate-proxy`, and `src-tauri/crates/waylode-vt`).
+- **Workflow lint**: `bun run check:workflows` (`actionlint` and static workflow policy checks).
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
