@@ -10,6 +10,7 @@
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { redactDiagnosticText } from "../diagnostics/diagnostics";
+  import type { WaylodedStatus } from "../diagnostics/types";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { manviSectionId } from "../ui/manviFocus";
@@ -21,7 +22,7 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, History, Play, Plus, RefreshCw, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
   import {
     createCapabilityGrant,
     listCapabilityGrants,
@@ -51,6 +52,95 @@
   let logCopied = $state(false);
   let adopting = $state(false);
   let adoptError = $state<string | null>(null);
+  let waylodedStatus = $state<WaylodedStatus | null>(null);
+  let waylodedError = $state<string | null>(null);
+  let refreshingActivity = $state(false);
+  const waylodedRequests = beginGeneration();
+
+  async function refreshWaylodedStatus() {
+    const generation = waylodedRequests.next();
+    try {
+      const status = await invoke<WaylodedStatus>("cmd_wayloded_status", {});
+      if (!waylodedRequests.isCurrent(generation)) return;
+      waylodedStatus = status;
+      waylodedError = null;
+    } catch (error: unknown) {
+      if (!waylodedRequests.isCurrent(generation)) return;
+      waylodedError = failure("check", "background sync daemon", redactDiagnosticText(formatError(error)));
+    }
+  }
+
+  async function refreshActivity() {
+    const repo = $currentRepoPath;
+    if (!repo || refreshingActivity) return;
+    refreshingActivity = true;
+    try {
+      await harnessStore.catchUp(repo);
+      await refreshWaylodedStatus();
+    } finally {
+      refreshingActivity = false;
+    }
+  }
+
+  let waylodedBadge = $derived.by(() => {
+    if (waylodedError) {
+      return {
+        tone: "danger",
+        label: "wayloded check failed",
+        detail: waylodedError,
+      };
+    }
+    if (!waylodedStatus) {
+      return {
+        tone: "neutral",
+        label: "wayloded checking…",
+        detail: "Checking background attribution daemon status.",
+      };
+    }
+    if (waylodedStatus.mode === "error" || waylodedStatus.error) {
+      return {
+        tone: waylodedStatus.running ? "warn" : "danger",
+        label: waylodedStatus.running ? "wayloded warning" : "wayloded error",
+        detail: redactDiagnosticText(waylodedStatus.error ?? "Background sync daemon reported an error."),
+      };
+    }
+    if (waylodedStatus.running && waylodedStatus.mismatch) {
+      return {
+        tone: "warn",
+        label: "wayloded mismatch",
+        detail: `External wayloded (pid ${waylodedStatus.pid ?? "?"}, version ${waylodedStatus.version ?? "unknown"}) differs from app ${waylodedStatus.app_version}.`,
+      };
+    }
+    if (waylodedStatus.running && waylodedStatus.managed) {
+      const cycleNote = waylodedStatus.last_cycle > 0
+        ? ` · cycle #${waylodedStatus.last_cycle} (${waylodedStatus.last_recorded} recorded)`
+        : "";
+      return {
+        tone: "ok",
+        label: "wayloded active",
+        detail: `Desktop-supervised wayloded running (pid ${waylodedStatus.pid ?? "?"})${cycleNote}.`,
+      };
+    }
+    if (waylodedStatus.running) {
+      return {
+        tone: "info",
+        label: "wayloded external",
+        detail: `Reusing externally started wayloded daemon (pid ${waylodedStatus.pid ?? "?"}).`,
+      };
+    }
+    if (waylodedStatus.mode === "unavailable") {
+      return {
+        tone: "warn",
+        label: "wayloded unavailable",
+        detail: "Bundled wayloded binary was not found; use Refresh to catch up manually.",
+      };
+    }
+    return {
+      tone: "neutral",
+      label: "wayloded inactive",
+      detail: "Background attribution daemon is not running.",
+    };
+  });
 
   let harnessError = $derived($harnessStore.error);
   // Newest first: the question the journal answers is "what just happened".
@@ -105,7 +195,10 @@
     10_000,
     (repo) => {
       grantClock = Date.now();
-      if ($currentRepoPath === repo) void refreshGrants(repo, false);
+      if ($currentRepoPath === repo) {
+        void refreshGrants(repo, false);
+        void refreshWaylodedStatus();
+      }
     },
     {
       // Visibility-aware for the same reason the status poll is: this timer
@@ -162,6 +255,7 @@
         return;
       }
       void refreshGrants(repo, grantsRepo !== repo);
+      void refreshWaylodedStatus();
       // Grant consumption and expiry can change while the disclosure stays
       // open. Key the timer by repository rather than this effect's execution:
       // repoStore can publish unrelated same-path status changes more often
@@ -552,12 +646,36 @@
 
       <!-- Agent activity journal -->
       <section class="gp-card p-4 space-y-2">
-        <div class="flex items-center justify-between">
-          <h3 class="gp-label flex items-center gap-1.5">
-            <History size={11} />
-            <span>Agent activity ({recentActions.length})</span>
-          </h3>
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2 flex-wrap">
+            <h3 class="gp-label flex items-center gap-1.5">
+              <History size={11} />
+              <span>Agent activity ({recentActions.length})</span>
+            </h3>
+            <span
+              class="gp-chip font-mono"
+              data-kind="label"
+              data-tone={waylodedBadge.tone}
+              data-testid="wayloded-supervision-status"
+              title={waylodedBadge.detail}
+            >
+              {waylodedBadge.label}
+            </span>
+          </div>
           <div class="flex items-center gap-1">
+            <button
+              type="button"
+              onclick={() => void refreshActivity()}
+              disabled={!$currentRepoPath || refreshingActivity}
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              data-testid="policy-activity-refresh"
+              title="Run transcript and reflog catch-up immediately"
+            >
+              <RefreshCw size={11} class={refreshingActivity ? "animate-spin" : ""} />
+              <span>{refreshingActivity ? "Refreshing…" : "Refresh"}</span>
+            </button>
             {#if recentActions.length > 0}
               <button
                 onclick={() => void copyLog()}

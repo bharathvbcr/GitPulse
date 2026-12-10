@@ -378,6 +378,7 @@ export const CONTRACTS = Object.freeze([
   // dropped field would silently stop saying so.
   { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
+  { label: "wayloded-status", rustPath: rust("desktop", "wayloded.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["WaylodedStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
   { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
   { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },

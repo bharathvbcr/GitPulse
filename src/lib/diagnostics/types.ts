@@ -54,3 +54,21 @@ export interface DaemonStatus {
   /** Set when the lock could not be examined, which is not "not running". */
   error: string | null;
 }
+
+/**
+ * Supervision status for the desktop-managed or external `wayloded` daemon.
+ * Mirrors `WaylodedStatus` in src-tauri/src/desktop/wayloded.rs.
+ */
+export interface WaylodedStatus {
+  mode: "managed" | "external" | "stopped" | "unavailable" | "error";
+  running: boolean;
+  managed: boolean;
+  pid: number | null;
+  version: string | null;
+  app_version: string;
+  mismatch: boolean;
+  repos: string[];
+  last_cycle: number;
+  last_recorded: number;
+  error: string | null;
+}

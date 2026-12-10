@@ -1736,10 +1736,16 @@
   // genuine path change, or trust arriving for it, may switch.
   $effect(() => {
     const path = $currentRepoPath;
-    if (trustRequired) return;
+    if (trustRequired) {
+      untrack(() => {
+        void invoke("cmd_wayloded_supervise", { repoPath: null }).catch(() => {});
+      });
+      return;
+    }
     untrack(() => {
       harnessStore.activateRepository(path);
       if (path) void harnessStore.catchUp(path);
+      void invoke("cmd_wayloded_supervise", { repoPath: path ?? null }).catch(() => {});
     });
   });
 

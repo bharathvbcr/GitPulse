@@ -1062,6 +1062,12 @@ fn announce(repo_path: &str, cursor: i64) {
 #[cfg(not(feature = "gui"))]
 fn announce(_repo_path: &str, _cursor: i64) {}
 
+/// Announces that an external writer (such as `wayloded`) appended rows to
+/// `repo_path`'s ledger so the open desktop journal refreshes via `syncLedger`.
+pub(crate) fn notify_external_append(repo_path: &str, cursor: i64) {
+    announce(repo_path, cursor);
+}
+
 /// One segment of an event action name: lowercase ASCII letters and digits,
 /// every other character folded to `_`.
 ///
