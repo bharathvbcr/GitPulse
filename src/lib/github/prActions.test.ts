@@ -33,6 +33,12 @@ const pr: PullRequestDetail = {
   review_decision: "",
   ci_status: "success",
   commits: [],
+  checks: [],
+  checks_truncated: false,
+  comments: [],
+  comments_truncated: false,
+  reviews: [],
+  reviews_truncated: false,
 };
 
 describe("describePrAction", () => {

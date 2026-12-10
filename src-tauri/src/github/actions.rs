@@ -25,6 +25,18 @@ const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// is reported instead of silently looking complete.
 pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
 
+/// Cap on workflow run failure logs returned to the WebView.
+pub const MAX_RUN_LOG_BYTES: usize = 128 * 1024;
+
+/// Bounded, sanitized failure log payload from `gh run view <id> --log-failed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRunLog {
+    pub run_id: u64,
+    pub log: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
     pub id: u64,
@@ -315,6 +327,103 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// The exact argv [`fetch_run_failed_log`] runs (`gh run view <run_id> --log-failed`).
+pub fn run_failed_log_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Strips ANSI CSI/OSC escape sequences so CI terminal color codes do not render
+/// as raw escape characters inside the modal `<pre>` view.
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Sanitizes and bounds raw `gh run view --log-failed` output to at most
+/// [`MAX_RUN_LOG_BYTES`], keeping the tail on a UTF-8 line boundary so the
+/// failure summary at the end of the log stays intact.
+pub fn parse_run_failed_log(run_id: u64, raw: &str) -> WorkflowRunLog {
+    let clean = super::sanitize_gh_body(&strip_ansi_escapes(raw));
+    let total_bytes = clean.len();
+    if total_bytes <= MAX_RUN_LOG_BYTES {
+        return WorkflowRunLog {
+            run_id,
+            log: clean,
+            truncated: false,
+            total_bytes,
+        };
+    }
+    let mut start = total_bytes - MAX_RUN_LOG_BYTES;
+    while start < total_bytes && !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    let line_start = clean[start..]
+        .find('\n')
+        .map(|offset| start + offset + 1)
+        .filter(|&pos| pos < total_bytes)
+        .unwrap_or(start);
+    WorkflowRunLog {
+        run_id,
+        log: clean[line_start..].to_string(),
+        truncated: true,
+        total_bytes,
+    }
+}
+
+/// Fetches bounded failure logs for one workflow run (`gh run view <id> --log-failed`).
+/// Read-only, like `view_pull_request` and `fetch_pull_request_diff`.
+pub fn fetch_run_failed_log(repo_path: &str, run_id: u64) -> Result<WorkflowRunLog, CommandError> {
+    validate_run_id(run_id)?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = run_failed_log_argv(&remote, run_id)?;
+    let raw = run_gh_in(repo_path, &args)?;
+    Ok(parse_run_failed_log(run_id, &raw))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -538,6 +647,7 @@ mod tests {
             trigger_workflow_argv(&r, "ci.yml", "main").unwrap(),
             rerun_run_argv(&r, 1).unwrap(),
             cancel_run_argv(&r, 1).unwrap(),
+            run_failed_log_argv(&r, 1).unwrap(),
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
@@ -562,5 +672,40 @@ mod tests {
         assert_eq!(page2.total_count, Some(75));
         assert!(!page2.has_more);
         assert_eq!(page2.next_cursor, None);
+    }
+
+    #[test]
+    fn run_failed_log_argv_validates_id_and_pins_repo() {
+        let ghes = remote("acme.ghe.com");
+        assert_eq!(
+            run_failed_log_argv(&ghes, 99).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "99",
+                "--log-failed",
+                "--repo",
+                "acme.ghe.com/acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            run_failed_log_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+    }
+
+    #[test]
+    fn parse_run_failed_log_strips_ansi_bidi_and_caps_on_utf8_boundary() {
+        let small = parse_run_failed_log(7, "\x1b[31mFAIL\x1b[0m \u{202E}test\u{0007}\nline2");
+        assert!(!small.truncated);
+        assert_eq!(small.log, "FAIL test\nline2");
+
+        let oversized = format!("header\n{}\nTAIL_ERROR_é", "é".repeat(MAX_RUN_LOG_BYTES));
+        let capped = parse_run_failed_log(8, &oversized);
+        assert!(capped.truncated);
+        assert!(capped.log.len() <= MAX_RUN_LOG_BYTES);
+        assert!(capped.log.ends_with("TAIL_ERROR_é"));
+        assert!(capped.total_bytes > MAX_RUN_LOG_BYTES);
     }
 }

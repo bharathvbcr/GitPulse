@@ -15,7 +15,7 @@
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { harnessStore, verdictLabel } from "../../stores/harnessStore";
-  import { PanelRightOpen, ShieldCheck } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, ExternalLink, FileText, PanelRightOpen, ShieldCheck } from "@lucide/svelte";
   import PreReviewRail from "../PreReviewRail.svelte";
   import {
     promoteFindingToReviewComment,
@@ -34,6 +34,7 @@
   import type {
     PrMergeMethod,
     PrReviewVerdict,
+    PullRequestCheck,
     PullRequestDetail,
     PullRequestDiff,
     PullRequestFilePatch,
@@ -85,6 +86,17 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
+  import { relativeAge } from "../../github/remoteFilter";
+  import {
+    buildDiscussionTimeline,
+    checkStatusClass,
+    reviewStateLabel,
+    reviewStateTone,
+    shouldExpandChecksByDefault,
+    shouldExpandDiscussionByDefault,
+  } from "../../github/prOverview";
+  import RunLogModal from "./RunLogModal.svelte";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -436,6 +448,28 @@
       session.reset();
     };
   });
+  let checksOpen = $state(false);
+  let discussionOpen = $state(false);
+  let disclosureInitKey = $state("");
+  let logModalOpen = $state(false);
+  let logModalTarget = $state<{ runId: number; title: string; url: string } | null>(null);
+
+  const checks = $derived(detail?.checks ?? []);
+  const failedCheckCount = $derived(checks.filter((c) => c.status === "failure").length);
+  const discussion = $derived(buildDiscussionTimeline(detail?.comments, detail?.reviews));
+  const discussionTruncated = $derived(Boolean(detail?.comments_truncated || detail?.reviews_truncated));
+
+  function openCheckLog(check: PullRequestCheck) {
+    if (check.run_id === null) return;
+    logModalTarget = {
+      runId: check.run_id,
+      title: check.workflow_name && check.workflow_name !== check.name
+        ? `${check.workflow_name} / ${check.name}`
+        : check.name,
+      url: check.url,
+    };
+    logModalOpen = true;
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -947,6 +981,11 @@
     loadedThreadsKey = "";
     inlineReviewSummary = "";
     inlineReviewVerdict = "comment";
+    disclosureInitKey = "";
+    checksOpen = false;
+    discussionOpen = false;
+    logModalOpen = false;
+    logModalTarget = null;
     return () => {
       diffGuard?.cancel();
       threadsGuard?.cancel();
@@ -957,6 +996,18 @@
     if (detail?.head_oid) {
       reviewSession.setExpectedHeadOid(detail.head_oid);
     }
+  });
+
+  $effect(() => {
+    if (!detail) return;
+    const key = `${repoPath}:${number}`;
+    if (disclosureInitKey === key) return;
+    disclosureInitKey = key;
+    checksOpen = shouldExpandChecksByDefault(detail.checks);
+    discussionOpen = shouldExpandDiscussionByDefault(
+      buildDiscussionTimeline(detail.comments, detail.reviews).length,
+      Boolean(detail.comments_truncated || detail.reviews_truncated),
+    );
   });
 
   $effect(() => {
@@ -1333,6 +1384,167 @@
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
+    {#if resolvedKind === "git_hub"}
+      <section class="rounded-lg border border-edge bg-surface/50" data-testid="pr-overview-checks">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
+          aria-expanded={checksOpen}
+          aria-controls="pr-checks-{number}"
+          onclick={() => (checksOpen = !checksOpen)}
+        >
+          <span class="flex items-center gap-1.5 min-w-0">
+            {#if checksOpen}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" />
+            {/if}
+            <span>Checks</span>
+            <span class="gp-chip" data-kind="count" data-tone="neutral">{checks.length}</span>
+            {#if failedCheckCount > 0}
+              <span class="gp-chip" data-tone="danger">{failedCheckCount} failed</span>
+            {/if}
+          </span>
+          <span class="font-mono text-micro {checkStatusClass(detail.ci_status)}">{detail.ci_status}</span>
+        </button>
+        {#if checksOpen}
+          <div id="pr-checks-{number}" class="px-2.5 pb-2 pt-1 space-y-1.5">
+            {#if checks.length === 0}
+              <div class="text-meta text-textMuted italic">No checks reported.</div>
+            {:else}
+              <div class="max-h-56 overflow-auto space-y-1">
+                {#each checks as check, i (`${check.name}:${check.url}:${i}`)}
+                  <div class="flex items-center justify-between gap-2 rounded-md border border-edge bg-background/70 px-2 py-1" data-testid="pr-check-row">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="font-mono text-micro shrink-0 {checkStatusClass(check.status)}">{check.status}</span>
+                        <span class="truncate text-textPrimary font-medium">{check.name}</span>
+                        {#if check.workflow_name && check.workflow_name !== check.name}
+                          <span class="truncate text-micro text-textMuted font-mono">· {check.workflow_name}</span>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if check.status === "failure" && check.run_id !== null}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-check-view-log"
+                          onclick={() => openCheckLog(check)}
+                        >
+                          <FileText size={12} />
+                          <span>View failed log</span>
+                        </button>
+                      {:else if check.url}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-check-external-link"
+                          title="Open check on GitHub"
+                          aria-label={`Open check ${check.name}`}
+                          onclick={() => void openExternalUrl(check.url)}
+                        >
+                          <ExternalLink size={12} />
+                          <span>Open</span>
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+              {#if detail.checks_truncated}
+                <div class="flex items-center justify-between gap-2 text-meta text-warn pt-1">
+                  <span>Showing the first {checks.length} checks; more exist on GitHub.</span>
+                  <button type="button" class="text-accent underline shrink-0" onclick={() => detail && void openExternalUrl(`${detail.url}/checks`)}>
+                    View all checks
+                  </button>
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      </section>
+
+      <section class="rounded-lg border border-edge bg-surface/50" data-testid="pr-overview-discussion">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
+          aria-expanded={discussionOpen}
+          aria-controls="pr-discussion-{number}"
+          onclick={() => (discussionOpen = !discussionOpen)}
+        >
+          <span class="flex items-center gap-1.5 min-w-0">
+            {#if discussionOpen}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" />
+            {/if}
+            <span>Recent discussion</span>
+            <span class="gp-chip" data-kind="count" data-tone="neutral">{discussion.length}</span>
+            {#if discussionTruncated}
+              <span class="gp-chip" data-tone="warn">capped</span>
+            {/if}
+          </span>
+        </button>
+        {#if discussionOpen}
+          <div id="pr-discussion-{number}" class="px-2.5 pb-2 pt-1 space-y-2">
+            {#if discussionTruncated}
+              <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-discussion-truncated">
+                <span>Showing the most recent comments and reviews; older discussion exists on GitHub.</span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => detail && void openExternalUrl(detail.url)}
+                >
+                  <ExternalLink size={12} />
+                  <span>View full thread on GitHub</span>
+                </button>
+              </div>
+            {/if}
+            {#if discussion.length === 0}
+              <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
+            {:else}
+              <div class="max-h-64 overflow-auto space-y-2">
+                {#each discussion as entry (entry.key)}
+                  <div class="rounded-md border border-edge bg-background/70 px-2.5 py-2 space-y-1" data-testid="pr-discussion-item">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted font-mono">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="font-medium text-textPrimary">{entry.author}</span>
+                        {#if entry.kind === "review" && entry.state}
+                          <span class="gp-chip" data-tone={reviewStateTone(entry.state)}>{reviewStateLabel(entry.state)}</span>
+                        {/if}
+                        {#if relativeAge(entry.timestamp, Date.now())}
+                          <span>{relativeAge(entry.timestamp, Date.now())}</span>
+                        {/if}
+                      </div>
+                      {#if entry.url}
+                        <button
+                          type="button"
+                          class="gp-icon-btn"
+                          title="Open on GitHub"
+                          aria-label={`Open ${entry.author}'s ${entry.kind} on GitHub`}
+                          onclick={() => void openExternalUrl(entry.url)}
+                        >
+                          <ExternalLink size={12} />
+                        </button>
+                      {/if}
+                    </div>
+                    {#if entry.body.trim()}
+                      <div class="whitespace-pre-wrap break-words font-sans text-xs text-textPrimary/90 leading-relaxed">{entry.body}</div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </section>
+
+    {/if}
+
     {#if caps.checkout || resolvedKind === "git_hub"}
       <div class="flex flex-wrap gap-1.5">
         {#if resolvedKind === "git_hub"}
@@ -1409,3 +1621,11 @@
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>
+
+<RunLogModal
+  bind:open={logModalOpen}
+  {repoPath}
+  runId={logModalTarget?.runId ?? null}
+  title={logModalTarget?.title ?? ""}
+  url={logModalTarget?.url ?? ""}
+/>

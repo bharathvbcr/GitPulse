@@ -774,6 +774,16 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Fetches bounded failure logs for one workflow run (`gh run view <id> --log-failed`).
+/// Read-only and ungated, like [`cmd_github_pr_view`] and [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_log(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::WorkflowRunLog, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_failed_log(&repo_path, run_id)).await
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`

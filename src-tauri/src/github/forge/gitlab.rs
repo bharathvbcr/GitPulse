@@ -702,6 +702,12 @@ pub fn parse_gitlab_mr_detail(bytes: &[u8]) -> Result<PullRequestDetail, Command
         review_decision: String::new(),
         ci_status: mr.detailed_merge_status,
         commits: Vec::new(),
+        checks: Vec::new(),
+        checks_truncated: false,
+        comments: Vec::new(),
+        comments_truncated: false,
+        reviews: Vec::new(),
+        reviews_truncated: false,
     })
 }
 
