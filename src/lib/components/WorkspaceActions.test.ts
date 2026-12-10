@@ -74,7 +74,7 @@ describe("the work-in-progress roll-up panel", () => {
     // component, teardown IS the close — the pairing this used to assert by
     // hand cannot come apart. `popover.test.ts` proves that; what stays this
     // component's own contract is what it declares.
-    expect(source).toContain("use:popover={dismissal}");
+    expect(source).toContain("<PopoverDialog");
     // The trigger has to count as inside, or its own pointerdown would close
     // the panel a beat before its click reopened it.
     expect(source).toContain("[data-workspace-wip], [data-workspace-wip-trigger]");
@@ -172,7 +172,8 @@ describe("a fetch-all sweep", () => {
     expect(fetch).not.toContain("max-[1099px]:sr-only");
   });
 
-  it("keeps the panel on the menu layer", () => {
-    expect(source).toContain('style="z-index: {LAYERS.MENU}"');
+  it("keeps the panel on the menu layer via PopoverDialog", () => {
+    expect(source).toContain("<PopoverDialog");
+    expect(source).toContain("restoreTo={triggerEl}");
   });
 });

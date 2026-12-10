@@ -1,5 +1,6 @@
 <script lang="ts">
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import PopoverDialog from "./PopoverDialog.svelte";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -634,13 +635,6 @@
   let recipesMenuOpen = $state(false);
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
-  const recipesDismissal = $derived({
-    anchor: { kind: "element" as const, element: recipesAnchorEl, gap: 4, place: "below" as const, align: "end" as const },
-    estimate: { width: 272, height: 220 },
-    inset: 8,
-    dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
-    onDismiss: () => (recipesMenuOpen = false),
-  });
   let draggedTabId = $state<string | null>(null);
   let draggedGroupId = $state<string | null>(null);
   let tabDropHint = $state<TabDropZone | null>(null);
@@ -8373,16 +8367,21 @@
     </div>
     </div>
 
-    {#if recipesMenuOpen && mode === "shell"}
-      <div
-        use:portal={"body"}
-        use:popover={recipesDismissal} out:popoverExit
-        data-terminal-recipes-menu
+    {#if mode === "shell"}
+      <PopoverDialog
+        bind:open={recipesMenuOpen}
+        label="Split-pane recipes"
+        anchor={{ kind: "element", element: recipesAnchorEl, gap: 4, place: "below", align: "end" }}
+        estimate={{ width: 272, height: 220 }}
+        inset={8}
+        dismiss={{
+          inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]",
+          pointer: "pointerdown",
+          escape: "capture",
+        }}
+        dataAttrs={{ "data-terminal-recipes-menu": "" }}
         data-testid="terminal-recipes-menu"
         class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-pop p-2 text-meta text-textPrimary space-y-2"
-        style="z-index: {LAYERS.MENU}"
-        role="dialog"
-        aria-label="Split-pane recipes"
       >
         <div class="flex items-center justify-between gap-2">
           <span class="gp-label">Split-pane recipes</span>
@@ -8438,7 +8437,7 @@
             {/each}
           {/if}
         </div>
-      </div>
+      </PopoverDialog>
     {/if}
 
   {#if section === "agents"}
