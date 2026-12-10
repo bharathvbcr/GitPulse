@@ -3,7 +3,8 @@ import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
-import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
+import { chordToTauriAccelerator, resolveKeymapFromKeys } from "../keyboard/keymap";
+import { keymapStore, type UserKeysConfig } from "../stores/keymapStore";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
@@ -533,6 +534,7 @@ export function buildMenuState(
   // this module is also in the status popover's import graph, which may call
   // only the commands it is granted.
   os: HostOS = "macos",
+  keymapKeys: UserKeysConfig = keymapStore.getState().keys,
 ): MenuState {
   const enabled = new Set(
     GLOBAL_ACTIONS.filter((id) => {
@@ -748,10 +750,10 @@ export function buildMenuState(
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
   const accelerators: Record<string, string> = {};
-  // Only overrides the keymap accepts reach the native menu: a refused chord
-  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
-  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
-    if (!binding.nativeMenuId || !binding.overridden) continue;
+  // Only overrides the unified keymap accepts reach the native menu: a refused
+  // chord (a bare key, a reserved chord, a conflict) never becomes an accelerator.
+  for (const binding of resolveKeymapFromKeys(keymapKeys.global ?? {}, os)) {
+    if (!binding.nativeMenuId || !binding.overridden || !binding.chord) continue;
     const accel = chordToTauriAccelerator(binding.chord, os);
     if (accel) accelerators[binding.nativeMenuId] = accel;
   }

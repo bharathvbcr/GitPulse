@@ -16,6 +16,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { hostPlatform } from "../stores/platformStore";
+  import { keymapStore } from "../stores/keymapStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -345,37 +346,38 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey) {
-      const key = event.key.toLowerCase();
-      if (!event.shiftKey && key === "k") {
-        // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
-        if (shellOwnsKey(event)) return;
-        if (modalOccupied()) return;
-        event.preventDefault(); event.stopImmediatePropagation();
-        if (isOpen) close(); else requestOpen();
-        return;
-      }
-      if (!event.shiftKey && key === "p") {
-        // Ctrl+P typed into a terminal is previous history entry, not quick-open.
-        if (shellOwnsKey(event)) return;
-        if (modalOccupied()) return;
-        event.preventDefault(); event.stopImmediatePropagation();
-        if (isOpen && mode === "files") close();
-        else if (isOpen) changeMode("files");
-        else requestOpen("/");
-        return;
-      }
-      // ⌘⇧S / Ctrl+Shift+S, not ⌘⇧O: the native File menu binds
-      // CmdOrCtrl+Shift+O to Clone Repository and would take the chord first.
-      if (event.shiftKey && key === "s") {
-        if (shellOwnsKey(event)) return;
-        if (modalOccupied()) return;
-        event.preventDefault(); event.stopImmediatePropagation();
-        if (isOpen && mode === "symbols") close();
-        else if (isOpen) changeMode("symbols");
-        else requestOpen(":");
-        return;
-      }
+    // Resolve through the unified keymap: exact chords first (so ⌘⇧K stays
+    // Fetch), then the lenient built-in defaults for un-overridden actions.
+    const paletteHit = dropdown ? null : keymapStore.resolveGlobalEvent(event, $hostPlatform.os, { isInput: true });
+    const paletteAction = paletteHit?.kind === "action" ? paletteHit.action : null;
+    if (paletteAction === "palette.open") {
+      // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
+      if (shellOwnsKey(event)) return;
+      if (modalOccupied()) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (isOpen) close(); else requestOpen();
+      return;
+    }
+    if (paletteAction === "palette.quick_open") {
+      // Ctrl+P typed into a terminal is previous history entry, not quick-open.
+      if (shellOwnsKey(event)) return;
+      if (modalOccupied()) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (isOpen && mode === "files") close();
+      else if (isOpen) changeMode("files");
+      else requestOpen("/");
+      return;
+    }
+    // ⌘⇧S / Ctrl+Shift+S, not ⌘⇧O: the native File menu binds
+    // CmdOrCtrl+Shift+O to Clone Repository and would take the chord first.
+    if (paletteAction === "palette.symbols") {
+      if (shellOwnsKey(event)) return;
+      if (modalOccupied()) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (isOpen && mode === "symbols") close();
+      else if (isOpen) changeMode("symbols");
+      else requestOpen(":");
+      return;
     }
     if (!isOpen) return;
     if (event.key === "Escape") {

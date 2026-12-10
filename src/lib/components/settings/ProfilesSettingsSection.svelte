@@ -8,6 +8,7 @@
   import {
     PROFILE_SCHEMA_ID,
     WORKSPACE_PRESETS,
+    applyProfileKeymapOverrides,
     buildSavedProfile,
     describeLayoutErgonomics,
     exportProfileDocument,
@@ -15,6 +16,7 @@
     type ProfileDocument,
   } from "../../settings/profiles";
   import { applySavedProfile, applyWorkspacePreset } from "../../settings/applyWorkspacePreset";
+  import { hostPlatform } from "../../stores/platformStore";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
   import { formatError } from "../../ui/formatError";
   import ErrorNotice from "../ErrorNotice.svelte";
@@ -112,6 +114,7 @@
       profileName,
       $featureStore.disabled,
       currentCrossStoreSnapshot(),
+      $hostPlatform.os,
     );
     exportedJson = JSON.stringify(doc, null, 2);
     statusMsg = "Exported allow-listed waylode-profile/1 JSON below.";
@@ -168,6 +171,9 @@
         if (res.panelModes.dock !== undefined) {
           panelModes.set("dock", res.panelModes.dock);
         }
+      }
+      if (res.patch.keymapOverrides) {
+        applyProfileKeymapOverrides(res.patch.keymapOverrides, $hostPlatform.os);
       }
       interfaceStore.saveProfile(
         buildSavedProfile(

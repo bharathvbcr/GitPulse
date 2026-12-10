@@ -8,6 +8,7 @@
   import { accessibleName } from "../ui/accessibleName";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { keymapStore } from "../stores/keymapStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -4813,7 +4814,11 @@
 
   let terminalFocused = $state(false);
   let tabMovesFocus = $state(false);
-  const focusShortcuts = $derived(terminalFocusShortcuts($hostPlatform.os, $interfaceStore.keymapOverrides));
+  // Terminal focus chords live in the unified keymapStore (Settings Keybindings).
+  const focusShortcuts = $derived.by(() => {
+    void $keymapStore;
+    return terminalFocusShortcuts($hostPlatform.os, keymapStore.getOverrides($hostPlatform.os));
+  });
 
   /** Moves keyboard focus out of the terminal to the active tab button (or dock resize separator) without closing the dock. */
   function exitTerminalFocus() {

@@ -5,9 +5,13 @@ import { interfaceStore } from "../stores/interfaceStore";
 import {
   keymapStore,
   sanitizeUserKeysConfig,
+  validateAndSanitizeKeysConfig,
   type KeymapPresetId,
+  type RejectedKeybinding,
   type UserKeysConfig,
 } from "../stores/keymapStore";
+import { hostPlatform } from "../stores/platformStore";
+import type { HostOS } from "../platform";
 import {
   sanitizeSavedSplitRecipes,
   splitRecipesStore,
@@ -40,6 +44,7 @@ export interface ConfigImportSummary {
   appliedEditor: boolean;
   appliedNotifications: boolean;
   appliedRecipesCount: number;
+  rejectedKeybindings?: readonly RejectedKeybinding[];
 }
 
 /** Captures portable dotfiles config JSON from current stores. */
@@ -152,7 +157,10 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
 }
 
 /** Validates and applies an exported Waylode config JSON to local stores. */
-export function importWaylodeConfig(input: string | unknown): ConfigImportSummary {
+export function importWaylodeConfig(
+  input: string | unknown,
+  os: HostOS = get(hostPlatform).os,
+): ConfigImportSummary {
   const rawObj = parseRawConfigObject(input);
   const parsed = parseWaylodeConfig(rawObj);
 
@@ -161,10 +169,13 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
   const hasNotifications = Boolean(rawObj && typeof rawObj === "object" && "notifications" in rawObj);
   const hasRecipes = Boolean(rawObj && typeof rawObj === "object" && "terminalRecipes" in rawObj);
 
+  let rejectedKeybindings: RejectedKeybinding[] = [];
   if (hasKeybindings) {
     keymapStore.applyPreset(parsed.keybindings.preset);
     keymapStore.setLeaderKey(parsed.keybindings.leaderKey);
-    keymapStore.applyKeys(parsed.keybindings.keys);
+    const validated = validateAndSanitizeKeysConfig(parsed.keybindings.keys, os);
+    rejectedKeybindings = validated.rejected;
+    keymapStore.applyKeys(validated.keys);
   }
   if (hasEditor) {
     interfaceStore.setPreferredEditor(parsed.editor.preferredEditor);
@@ -187,5 +198,6 @@ export function importWaylodeConfig(input: string | unknown): ConfigImportSummar
     appliedEditor: hasEditor,
     appliedNotifications: hasNotifications,
     appliedRecipesCount,
+    ...(rejectedKeybindings.length > 0 ? { rejectedKeybindings } : {}),
   };
 }

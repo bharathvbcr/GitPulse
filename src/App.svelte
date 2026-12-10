@@ -21,7 +21,7 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
-  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { findCanonicalAction } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { symbolNavigationStore } from "./lib/stores/symbolNavigationStore";
@@ -1126,6 +1126,22 @@
         case "terminal.dock":
           if ($repoStore.currentPath) runGatedAction("dock.toggle");
           return true;
+        case "zen.toggle":
+          interfaceStore.toggleZenMode();
+          return true;
+        case "view.work":
+        case "view.code":
+        case "view.history":
+        case "view.insights":
+        case "view.mavi": {
+          const tab = action.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          if ($repoStore.currentPath && !viewDisabled(tab, get(featureStore).disabled)) {
+            interfaceStore.setGlobalSurface("repository");
+            repoStore.setActiveTab(tab);
+            return true;
+          }
+          return false;
+        }
         case "zoom.in":
           interfaceStore.zoomIn();
           return true;
@@ -1175,25 +1191,13 @@
       "theme.toggle",
     ]);
 
-    /**
-     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
-     * gates) answers. `keymapStore` also binds chords for them by default; the
-     * global handler leaves those to the app keymap so there is one owner per
-     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
-     */
-    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
-      "palette.open",
-      "palette.quick_open",
-      "palette.symbols",
-      "shortcuts.open",
-      "settings.open",
-      "terminal.dock",
-      "agents.open",
-      "fleet.open",
-      "zoom.in",
-      "zoom.out",
-      "zoom.reset",
-    ]);
+    // One-time startup migration: merge any legacy interfaceStore.keymapOverrides
+    // into the unified keymapStore without overwriting newer explicit user overrides.
+    const legacyOverrides = get(interfaceStore).keymapOverrides;
+    const migration = keymapStore.migrateLegacyOverrides(legacyOverrides, get(hostPlatform).os);
+    if (migration.migrated.length > 0) {
+      interfaceStore.resetKeymapOverrides();
+    }
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -1206,18 +1210,18 @@
         (e.target as HTMLElement | null)?.isContentEditable;
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
-      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
-        if (!b.allowInInput && isInput) return false;
-        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
-        return eventMatchesBinding(e, b, os);
-      });
 
       // Synchronous focus ownership check: Control chords typed into a focused
       // terminal belong to the shell (Ctrl+C/Z/Y/X/V/A/M/R/F/O//) unless the
       // chord is the terminal dock toggle itself.
       if (shellOwnsKey(e)) {
+        const dockHit = keymapStore.resolveGlobalEvent(e, os, {
+          isInput: true,
+          isFeatureDisabled: (feature) => featureReason(feature, disabledFeatures) !== undefined,
+        });
         if (
-          matched?.id === "dock.toggle" &&
+          dockHit?.kind === "action" &&
+          dockHit.action === "terminal.dock" &&
           $repoStore.currentPath &&
           !keymapStore.isTerminalPassthrough(e, macos)
         ) {
@@ -1232,7 +1236,12 @@
         e.stopPropagation();
         e.stopImmediatePropagation();
         const leaderAction = keymapStore.resolveLeaderStroke(e);
-        if (leaderAction) dispatchKeyAction(leaderAction, true);
+        if (leaderAction) {
+          const leaderSpec = findCanonicalAction(leaderAction);
+          if (!leaderSpec?.feature || featureReason(leaderSpec.feature, disabledFeatures) === undefined) {
+            dispatchKeyAction(leaderAction, true);
+          }
+        }
         return;
       }
 
@@ -1273,32 +1282,21 @@
         appBracketPrefix = null;
       }
 
-      // A chord the reader unbound in the Keybindings editor stays unbound
-      // even where the app keymap below has a default for it.
       // Modified primary chords (Ctrl/Cmd+...) outside a terminal still reach
-      // global menu/workspace shortcuts even when focus is in a text field,
-      // while bare keys stay owned by the input.
-      const hasPrimaryMod = e.ctrlKey || e.metaKey;
-      const keymapHit =
-        inTerminal || (isInput && !hasPrimaryMod)
-          ? null
-          : keymapStore.resolve(e, "global", macos);
+      // global menu/workspace shortcuts marked `allowInInput` even when focus
+      // is in a text field; bare keys stay owned by the input.
+      const keymapHit = keymapStore.resolveGlobalEvent(e, os, {
+        isInput: Boolean(isInput),
+        isFeatureDisabled: (feature) => featureReason(feature, disabledFeatures) !== undefined,
+      });
       if (keymapHit?.kind === "unbound") {
         e.preventDefault();
         e.stopPropagation();
         return;
       }
 
-      if (matched) {
-        switch (matched.id) {
-          case "zoom.in":
-          case "zoom.out":
-          case "zoom.reset":
-            e.preventDefault();
-            if (matched.id === "zoom.in") interfaceStore.zoomIn();
-            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
-            else interfaceStore.resetZoom();
-            return;
+      if (keymapHit?.kind === "action") {
+        switch (keymapHit.action) {
           case "palette.open":
             if (!paletteMounted) {
               e.preventDefault();
@@ -1322,47 +1320,15 @@
               return;
             }
             break;
-          case "shortcuts.open":
-          case "settings.open":
-            e.preventDefault();
-            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
-            else isSettingsModalOpen = true;
-            return;
-          case "dock.toggle":
+          case "terminal.dock":
             if ($repoStore.currentPath) {
               e.preventDefault();
               const opening = !$repoStore.terminalOpen;
-              repoStore.toggleTerminal();
+              runGatedAction("dock.toggle");
               if (opening) requestTerminalDockFocus();
               return;
             }
             break;
-          case "zen.toggle":
-            e.preventDefault();
-            interfaceStore.toggleZenMode();
-            return;
-          case "surface.fleet":
-            e.preventDefault();
-            interfaceStore.toggleFleet();
-            return;
-          case "surface.agents":
-            e.preventDefault();
-            interfaceStore.setAgentsOpen(true);
-            return;
-          case "view.work":
-          case "view.code":
-          case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
-            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
-              e.preventDefault();
-              interfaceStore.setGlobalSurface("repository");
-              repoStore.setActiveTab(tab);
-              return;
-            }
-            break;
-          }
           case "search.find":
             if (
               !isImeComposition(e) &&
@@ -1376,27 +1342,25 @@
               return;
             }
             break;
-        }
-      }
-
-      if (keymapHit?.kind === "action") {
-        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
-          // `resolveKeymap` above owns these chords (Settings overrides and
-          // feature gates, palette toggle included); answering them here too
-          // would bypass a hidden feature or a rebinding.
-        } else if (
-          isTauri() &&
-          macos &&
-          MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
-        ) {
-          // On macOS under Tauri, the native menu owns these chords directly.
-        } else if (dispatchKeyAction(keymapHit.action)) {
-          e.preventDefault();
-          return;
+          default:
+            if (
+              isTauri() &&
+              macos &&
+              MACOS_NATIVE_MENU_KEYMAP_ACTIONS.has(keymapHit.action)
+            ) {
+              // On macOS under Tauri, the native menu owns these chords directly.
+              break;
+            }
+            if (dispatchKeyAction(keymapHit.action)) {
+              e.preventDefault();
+              return;
+            }
+            break;
         }
       }
 
       if (
+        !keymapStore.isActionOverriddenOrUnbound("search.find", os) &&
         isCommitSearchChord(e) &&
         !isImeComposition(e) &&
         fieldOwnsFindChord({

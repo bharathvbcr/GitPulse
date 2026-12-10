@@ -323,6 +323,7 @@
   import { CircleAlert, TriangleAlert, Check, Clipboard, Columns2, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { keymapStore } from "../stores/keymapStore";
   import { harnessStore } from "../stores/harnessStore";
   import { themeStore } from "../stores/themeStore";
   import { describeError } from "../ui/copy/describeFailure";
@@ -1737,7 +1738,7 @@
       const escapeAction = resolveTerminalFocusEscapeAction(event, {
         tabMovesFocus: effectiveTabMovesFocus,
         os: $hostPlatform.os,
-        keymapOverrides: $interfaceStore.keymapOverrides,
+        keymapOverrides: keymapStore.getOverrides($hostPlatform.os),
       });
       if (escapeAction === "toggle-tab-focus") {
         event.preventDefault();
@@ -2551,7 +2552,11 @@
   const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
   const focusHelpId = $derived(`terminal-focus-help-${tabId}`);
-  const focusShortcuts = $derived(terminalFocusShortcuts($hostPlatform.os, $interfaceStore.keymapOverrides));
+  // Terminal focus chords live in the unified keymapStore (Settings Keybindings).
+  const focusShortcuts = $derived.by(() => {
+    void $keymapStore;
+    return terminalFocusShortcuts($hostPlatform.os, keymapStore.getOverrides($hostPlatform.os));
+  });
   const focusHelpText = $derived(
     `Terminal input. Press ${focusShortcuts.exitFocus} to move focus to the terminal tab bar, ${focusShortcuts.toggleTabFocus} to toggle Tab key focus navigation, or ${focusShortcuts.toggleDock} to hide the terminal dock.`,
   );
