@@ -45,9 +45,24 @@ describe("TerminalPanel: unzoom and sash drags", () => {
     expect(body).toContain("createMoveCoalescer");
     expect(body).toContain("moves.push(");
     expect(body.indexOf("moves.flush()")).toBeLessThan(body.indexOf("sashDragging = false"));
+    // Snapshot panesContainerEl geometry once on pointerdown, never inside the coalesced frame or pointermove handler.
+    const beforeCoalescer = body.slice(0, body.indexOf("createMoveCoalescer"));
+    const afterCoalescer = body.slice(body.indexOf("createMoveCoalescer"));
+    expect(beforeCoalescer).toContain("panesContainerEl.getBoundingClientRect()");
+    expect(afterCoalescer).not.toContain("getBoundingClientRect");
     // No measurement in the pointermove handler itself.
     const onMove = body.slice(body.indexOf("const onMove"), body.indexOf("const finish"));
     expect(onMove).not.toContain("getBoundingClientRect");
+  });
+
+  it("tracks .terminal-panes viewport height via ResizeObserver without re-triggering layout passes", () => {
+    expect(panel).toContain("computeConstrainedSplitLayout(splitRoot, activeId, zoomedPaneId, panesViewportHeight)");
+    expect(panel).toContain("bind:this={panesViewportEl}");
+    const observerAt = panel.indexOf("const viewport = panesViewportEl ?? canvas?.parentElement ?? null;");
+    expect(observerAt).toBeGreaterThan(-1);
+    const observerBody = panel.slice(observerAt, observerAt + 750);
+    expect(observerBody).toContain("entry.contentRect.height");
+    expect(observerBody).toContain("untrack(");
   });
 });
 

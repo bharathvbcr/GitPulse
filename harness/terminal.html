@@ -2736,7 +2736,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         });
 
         await section(async (check) => {
-          // Sash drag: pointermove events outrun frames; the canvas is measured once per frame.
+          // Sash drag: geometry is snapshotted once on pointerdown and pointermoves are coalesced onto frames without re-measuring.
           tabs()[0].click(); await wait(250);
           button("Split terminal right").click(); await wait(360);
           const sash = visible(".terminal-split-sash")[0];
@@ -2749,13 +2749,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             try {
               const box = sash.getBoundingClientRect();
               sash.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 41, clientX: box.left + 2, clientY: box.top + 20 }));
+              const onDown = measured;
               measured = 0;
               for (let i = 0; i < 60; i++) window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 41, clientX: box.left + 2 - i, clientY: box.top + 20 }));
               const inBurst = measured;
               await frame(); await frame();
               const afterFrames = measured;
               window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 41 }));
-              check(`60 pointermoves in one task measure the canvas ${inBurst} times before a frame, then ${afterFrames - inBurst} within frames`, () => inBurst === 0 && afterFrames - inBurst >= 1 && afterFrames - inBurst <= 2);
+              const movedBox = sash.getBoundingClientRect();
+              check(`sash drag snapshots canvas once on pointerdown (${onDown}) and measures ${inBurst} times before a frame, ${afterFrames - inBurst} within frames`, () => onDown === 1 && inBurst === 0 && afterFrames - inBurst === 0 && movedBox.left < box.left);
             } finally {
               Element.prototype.getBoundingClientRect = original;
             }
