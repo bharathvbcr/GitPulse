@@ -1432,3 +1432,110 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_org_revocation_list_and_uniffi_verifiers_enforce_sig_org_expiry_and_rollback() {
+    use waylode_protocol::crypto::{issue_org_revocation_list, verify_org_revocation_list};
+    use waylode_protocol::wire::ControlPlaneEvent;
+
+    let org_seed = [0x99u8; 32];
+    let org_pub = ed25519_public_from_secret(&org_seed);
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+
+    let org_v2 = issue_org_revocation_list(
+        &org_seed,
+        "org_acme",
+        "org-key-1",
+        2,
+        NOW - 60,
+        NOW + 3600,
+        vec!["dev_lost_laptop".to_string(), "dev_mobile_01".to_string()],
+    )
+    .expect("issue org srl v2");
+
+    // Valid Org-SRL passes direct and UniFFI verification.
+    verify_org_revocation_list(&org_v2, "org_acme", &org_pub, 1, NOW).expect("org v2 valid");
+    verify_org_revocation_list(&org_v2, "org_acme", &org_pub, 2, NOW).expect("org v2 equal floor");
+
+    let org_v2_json = serde_json::to_string(&org_v2).unwrap();
+    let verified_ver =
+        uniffi_api::verify_org_revocation_list(&org_v2_json, "org_acme", &org_pub, 2, NOW)
+            .expect("uniffi org verify");
+    assert_eq!(verified_ver, 2);
+
+    // Org ID mismatch fails closed.
+    assert!(matches!(
+        verify_org_revocation_list(&org_v2, "org_other", &org_pub, 1, NOW),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+    assert!(matches!(
+        uniffi_api::verify_org_revocation_list(&org_v2_json, "org_other", &org_pub, 1, NOW),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Rollback fails closed.
+    assert!(matches!(
+        verify_org_revocation_list(&org_v2, "org_acme", &org_pub, 3, NOW),
+        Err(ProtocolError::RevocationRollback { got: 2, min: 3 })
+    ));
+    assert!(matches!(
+        uniffi_api::verify_org_revocation_list(&org_v2_json, "org_acme", &org_pub, 3, NOW),
+        Err(ProtocolError::RevocationRollback { got: 2, min: 3 })
+    ));
+
+    // Expiry fails closed.
+    assert!(matches!(
+        verify_org_revocation_list(&org_v2, "org_acme", &org_pub, 1, NOW + 3600),
+        Err(ProtocolError::Expired(_))
+    ));
+
+    // Tampered device list fails signature verification.
+    let mut forged = org_v2.clone();
+    forged.revoked_device_ids.push("dev_injected".to_string());
+    assert!(matches!(
+        verify_org_revocation_list(&forged, "org_acme", &org_pub, 1, NOW),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Wrong verifying key fails signature verification.
+    assert!(matches!(
+        verify_org_revocation_list(&org_v2, "org_acme", &identity_pub, 1, NOW),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // ControlPlaneEvent::OrgRevocationListUpdate JSON roundtrip.
+    let evt = ControlPlaneEvent::OrgRevocationListUpdate {
+        list: org_v2.clone(),
+    };
+    let wire = serde_json::to_string(&evt).unwrap();
+    assert!(wire.contains("\"type\":\"org_revocation_list_update\""));
+    let parsed: ControlPlaneEvent = serde_json::from_str(&wire).unwrap();
+    assert_eq!(parsed, evt);
+
+    // UniFFI Account-SRL verifier enforces sig, expiry, and rollback.
+    let acct_v5 = issue_revocation_list(
+        &IDENTITY_SEED,
+        5,
+        NOW - 60,
+        NOW + 3600,
+        vec!["dev_old".to_string()],
+    )
+    .expect("issue acct srl v5");
+    let acct_v5_json = serde_json::to_string(&acct_v5).unwrap();
+    assert_eq!(
+        uniffi_api::verify_revocation_list(&acct_v5_json, &identity_pub, 5, NOW).unwrap(),
+        5
+    );
+    assert!(matches!(
+        uniffi_api::verify_revocation_list(&acct_v5_json, &identity_pub, 6, NOW),
+        Err(ProtocolError::RevocationRollback { got: 5, min: 6 })
+    ));
+    assert!(matches!(
+        uniffi_api::verify_revocation_list(&acct_v5_json, &identity_pub, 5, NOW + 3600),
+        Err(ProtocolError::Expired(_))
+    ));
+    assert!(matches!(
+        uniffi_api::verify_revocation_list(&acct_v5_json, &org_pub, 5, NOW),
+        Err(ProtocolError::BadSignature(_))
+    ));
+}

@@ -237,6 +237,17 @@ export interface SignedRevocationList {
   readonly identity_sig_b64: string;
 }
 
+/** Matches `OrgSignedRevocationList` in `waylode-protocol/src/wire.rs`. */
+export interface OrgSignedRevocationList {
+  readonly org_id: string;
+  readonly key_id: string;
+  readonly version: number;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly revoked_device_ids: readonly string[];
+  readonly org_sig_b64: string;
+}
+
 export interface PairedDeviceInfo {
   readonly device_id: string;
   readonly name: string;
@@ -366,6 +377,10 @@ export type ControlPlaneEvent =
   | {
       readonly type: "revocation_list_update";
       readonly revocation_list: SignedRevocationList;
+    }
+  | {
+      readonly type: "org_revocation_list_update";
+      readonly list: OrgSignedRevocationList;
     }
   | { readonly type: "ping"; readonly ts_ms: number }
   | { readonly type: "pong"; readonly ts_ms: number };

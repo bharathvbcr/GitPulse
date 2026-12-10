@@ -4,23 +4,31 @@ import {
   RECONNECT_MIN_MS,
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
+import { WaylodeCrypto } from "@waylode/crypto";
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
+  type OrgSignedRevocationList,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  InMemoryRevocationFloorStore,
+  type EnterpriseOrgRevocationPolicy,
+  type RevocationFloorStorage,
+} from "./revocationFloorStore";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
@@ -68,10 +76,20 @@ export interface ControlPlaneTransport {
   revokeDevice?(deviceId: string): Promise<void>;
 }
 
+export type ControlPlaneCryptoVerifier = Pick<
+  typeof WaylodeCrypto,
+  "verifyRevocationList" | "verifyOrgRevocationList"
+>;
+
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
   readonly transport: ControlPlaneTransport;
+  readonly accountId?: string;
+  readonly identityPubEd25519B64?: string;
+  readonly orgPolicy?: EnterpriseOrgRevocationPolicy | null;
+  readonly revocationFloorStore?: RevocationFloorStorage;
+  readonly crypto?: Partial<ControlPlaneCryptoVerifier>;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -152,6 +170,8 @@ export class ControlPlaneClient {
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly revocationFloorStore: RevocationFloorStorage;
+  private readonly cryptoVerifier: Partial<ControlPlaneCryptoVerifier>;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +188,9 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.revocationFloorStore =
+      options.revocationFloorStore ?? new InMemoryRevocationFloorStore();
+    this.cryptoVerifier = options.crypto ?? WaylodeCrypto;
   }
 
   getState(): ControlPlaneState {
@@ -555,18 +578,12 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
-        if (revokedSet.has(this.options.deviceId)) {
-          this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
-          );
-        } else {
-          this.setState({
-            pairedDevices: this.state.pairedDevices.map((d) =>
-              revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
-            ),
-          });
-        }
+        void this.verifyAndApplyRevocationListUpdate(event.revocation_list);
+        break;
+      }
+
+      case "org_revocation_list_update": {
+        void this.verifyAndApplyOrgRevocationListUpdate(event.list);
         break;
       }
 
@@ -577,6 +594,230 @@ export class ControlPlaneClient {
       case "ping":
       case "pong":
         break;
+    }
+  }
+
+  /**
+   * Verifies a pushed `SignedRevocationList` through `waylode-crypto` UniFFI
+   * (checking `identity_sig_b64`, expiry, and monotonic version progression against
+   * the persisted account floor) before mutating state or advancing the floor.
+   */
+  async verifyAndApplyRevocationListUpdate(
+    list: SignedRevocationList,
+  ): Promise<boolean> {
+    const identityPub = this.options.identityPubEd25519B64?.trim();
+    if (!identityPub) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Revocation List Verification Failed",
+        message:
+          "Rejected pushed SignedRevocationList: missing pinned account identity Ed25519 public key.",
+      });
+      return false;
+    }
+
+    if (
+      !list ||
+      typeof list !== "object" ||
+      typeof list.version !== "number" ||
+      !Number.isSafeInteger(list.version) ||
+      typeof list.expires_at !== "number" ||
+      !Array.isArray(list.revoked_device_ids) ||
+      typeof list.identity_sig_b64 !== "string" ||
+      list.identity_sig_b64.trim().length === 0
+    ) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Revocation List Verification Failed",
+        message: "Rejected malformed or unsigned SignedRevocationList update.",
+      });
+      return false;
+    }
+
+    const verifyFn = this.cryptoVerifier.verifyRevocationList;
+    if (typeof verifyFn !== "function") {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Revocation List Verification Failed",
+        message:
+          "Rejected pushed SignedRevocationList: native waylode-crypto verifier unavailable.",
+      });
+      return false;
+    }
+
+    const accountId = this.options.accountId ?? this.options.deviceId;
+    const nowSec = Math.floor(this.now() / 1000);
+    try {
+      const persistedMinVersion =
+        await this.revocationFloorStore.getMinRevocationVersion(accountId);
+      if (list.expires_at <= nowSec) {
+        throw new Error(
+          `SignedRevocationList expired at ${list.expires_at} (now=${nowSec}).`,
+        );
+      }
+      if (list.version < persistedMinVersion) {
+        throw new Error(
+          `SignedRevocationList rollback detected (received v${list.version}, persisted floor v${persistedMinVersion}).`,
+        );
+      }
+
+      const verifiedVersion = await verifyFn({
+        revocations_json: JSON.stringify(list),
+        identity_pub_ed25519_b64: identityPub,
+        min_revocation_version: persistedMinVersion,
+        now_sec: nowSec,
+      });
+      if (verifiedVersion < persistedMinVersion) {
+        throw new Error(
+          `SignedRevocationList rollback detected after verification (v${verifiedVersion} < v${persistedMinVersion}).`,
+        );
+      }
+
+      await this.revocationFloorStore.setMinRevocationVersion(
+        accountId,
+        verifiedVersion,
+      );
+
+      const revokedSet = new Set(list.revoked_device_ids);
+      if (revokedSet.has(this.options.deviceId)) {
+        this.handleRevocationOrDowngrade(
+          `This device was revoked (SignedRevocationList v${verifiedVersion}).`,
+        );
+      } else {
+        this.setState({
+          pairedDevices: this.state.pairedDevices.map((d) =>
+            revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+          ),
+        });
+      }
+      return true;
+    } catch (err) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Revocation List Verification Failed",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Rejected unverified SignedRevocationList update.",
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Verifies a pushed enterprise `OrgSignedRevocationList` through `waylode-crypto` UniFFI
+   * against the pinned organization Ed25519 key and monotonic org floor before mutating state.
+   */
+  async verifyAndApplyOrgRevocationListUpdate(
+    list: OrgSignedRevocationList,
+  ): Promise<boolean> {
+    const orgPolicy = this.options.orgPolicy;
+    if (!orgPolicy || !orgPolicy.orgId.trim() || !orgPolicy.orgPubEd25519B64.trim()) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Org Revocation Verification Failed",
+        message:
+          "Rejected pushed OrgSignedRevocationList: no pinned enterprise org trust anchor configured.",
+      });
+      return false;
+    }
+
+    if (
+      !list ||
+      typeof list !== "object" ||
+      typeof list.org_id !== "string" ||
+      list.org_id !== orgPolicy.orgId ||
+      typeof list.version !== "number" ||
+      !Number.isSafeInteger(list.version) ||
+      typeof list.expires_at !== "number" ||
+      !Array.isArray(list.revoked_device_ids) ||
+      typeof list.org_sig_b64 !== "string" ||
+      list.org_sig_b64.trim().length === 0
+    ) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Org Revocation Verification Failed",
+        message:
+          "Rejected malformed, unsigned, or org_id-mismatched OrgSignedRevocationList update.",
+      });
+      return false;
+    }
+
+    const verifyOrgFn = this.cryptoVerifier.verifyOrgRevocationList;
+    if (typeof verifyOrgFn !== "function") {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Org Revocation Verification Failed",
+        message:
+          "Rejected pushed OrgSignedRevocationList: native waylode-crypto org verifier unavailable.",
+      });
+      return false;
+    }
+
+    const nowSec = Math.floor(this.now() / 1000);
+    try {
+      const persistedOrgMinVersion =
+        await this.revocationFloorStore.getMinOrgRevocationVersion(orgPolicy.orgId);
+      if (list.expires_at <= nowSec) {
+        throw new Error(
+          `OrgSignedRevocationList expired at ${list.expires_at} (now=${nowSec}).`,
+        );
+      }
+      if (list.version < persistedOrgMinVersion) {
+        throw new Error(
+          `OrgSignedRevocationList rollback detected (received v${list.version}, persisted floor v${persistedOrgMinVersion}).`,
+        );
+      }
+
+      const verifiedVersion = await verifyOrgFn({
+        org_revocations_json: JSON.stringify(list),
+        expected_org_id: orgPolicy.orgId,
+        org_pub_ed25519_b64: orgPolicy.orgPubEd25519B64,
+        min_org_revocation_version: persistedOrgMinVersion,
+        now_sec: nowSec,
+      });
+      if (verifiedVersion < persistedOrgMinVersion) {
+        throw new Error(
+          `OrgSignedRevocationList rollback detected after verification (v${verifiedVersion} < v${persistedOrgMinVersion}).`,
+        );
+      }
+
+      await this.revocationFloorStore.setMinOrgRevocationVersion(
+        orgPolicy.orgId,
+        verifiedVersion,
+      );
+
+      const revokedSet = new Set(list.revoked_device_ids);
+      if (revokedSet.has(this.options.deviceId)) {
+        this.handleRevocationOrDowngrade(
+          `This device was revoked org-wide by ${orgPolicy.orgId} (OrgSignedRevocationList v${verifiedVersion}).`,
+        );
+      } else {
+        this.setState({
+          pairedDevices: this.state.pairedDevices.map((d) =>
+            revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+          ),
+        });
+      }
+      return true;
+    } catch (err) {
+      this.pushBanner({
+        severity: "error",
+        kind: "revoked",
+        title: "Org Revocation Verification Failed",
+        message:
+          err instanceof Error
+            ? err.message
+            : "Rejected unverified OrgSignedRevocationList update.",
+      });
+      return false;
     }
   }
 

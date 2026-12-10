@@ -156,6 +156,21 @@ export interface TunnelInitiatorParams {
   readonly host_epoch: number;
 }
 
+export interface VerifyRevocationListParams {
+  readonly revocations_json: string;
+  readonly identity_pub_ed25519_b64: string;
+  readonly min_revocation_version: number;
+  readonly now_sec: number;
+}
+
+export interface VerifyOrgRevocationListParams {
+  readonly org_revocations_json: string;
+  readonly expected_org_id: string;
+  readonly org_pub_ed25519_b64: string;
+  readonly min_org_revocation_version: number;
+  readonly now_sec: number;
+}
+
 export interface BiometricStepUpResult {
   readonly ok: boolean;
   readonly attested_at_ms?: number;
@@ -194,6 +209,8 @@ export interface NativeWaylodeCryptoBinding {
   ): Promise<NativeSteeringSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
+  verifyRevocationList?(params: VerifyRevocationListParams): Promise<number>;
+  verifyOrgRevocationList?(params: VerifyOrgRevocationListParams): Promise<number>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
 }
 

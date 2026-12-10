@@ -200,6 +200,25 @@ impl OrgPolicyBundle {
             .map_err(|_| "enterprise policy bundle signature verification failed".to_string())?;
         Ok(())
     }
+
+    /// Verifies an [`waylode_protocol::wire::OrgSignedRevocationList`] against
+    /// the pinned organization Ed25519 verifying key and this bundle's `org_id`,
+    /// delegating strictly to `waylode_protocol::crypto::verify_org_revocation_list`.
+    pub fn verify_org_revocation_list(
+        &self,
+        list: &waylode_protocol::wire::OrgSignedRevocationList,
+        pinned_org_key: &VerifyingKey,
+        min_version: u64,
+        now_secs: i64,
+    ) -> Result<(), waylode_protocol::ProtocolError> {
+        waylode_protocol::crypto::verify_org_revocation_list(
+            list,
+            &self.org_id,
+            pinned_org_key.as_bytes(),
+            min_version,
+            now_secs,
+        )
+    }
 }
 
 pub const REMOTE_CONFIG_SCHEMA_VERSION: u32 = 1;
@@ -334,6 +353,10 @@ pub struct EffectiveRelayConfig {
     pub pty_input_entitled: bool,
     pub keychain_access_group: String,
     pub org_id: Option<String>,
+    /// Pinned organization Ed25519 verifying key (32 bytes) when running under a
+    /// verified Enterprise [`OrgPolicyBundle`], used to verify Org-SRL overlays.
+    /// `None` for non-enterprise accounts (backward compatible with Account-SRL only).
+    pub org_verifying_key_ed25519: Option<[u8; 32]>,
     pub workspace_roots: Vec<PathBuf>,
 }
 
@@ -395,6 +418,7 @@ pub fn evaluate_relay_gate(
     let mut remote_approval_policy = RemoteApprovalPolicy::Allow;
     let mut pty_input_entitled = cfg.pty_input_entitled;
     let mut org_id = None;
+    let mut org_verifying_key_ed25519 = None;
     let mut relay_url = cfg
         .relay_url
         .clone()
@@ -417,6 +441,7 @@ pub fn evaluate_relay_gate(
             // without explicit local entitlement too.
             pty_input_entitled = cfg.pty_input_entitled && bundle.allow_pty_input;
             org_id = Some(bundle.org_id.clone());
+            org_verifying_key_ed25519 = Some(org_key.to_bytes());
             if let Some(bundle_url) = &bundle.relay_url {
                 if !bundle_url.trim().is_empty() {
                     relay_url = bundle_url.clone();
@@ -453,6 +478,7 @@ pub fn evaluate_relay_gate(
         pty_input_entitled,
         keychain_access_group: cfg.keychain_access_group.clone(),
         org_id,
+        org_verifying_key_ed25519,
         workspace_roots: cfg.workspace_roots.clone(),
     })
 }

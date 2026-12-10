@@ -546,6 +546,29 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+/// Monotonic Organization-signed revocation list (Org-SRL) allowing enterprise
+/// administrators to revoke any member device org-wide without holding the
+/// user's per-account `IdentityKey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgSignedRevocationList {
+    /// Enterprise organization identifier (must match `OrgPolicyBundle.org_id`).
+    pub org_id: String,
+    /// Key identifier for org key rotation (matches `OrgPolicyBundle.key_id`).
+    #[serde(default)]
+    pub key_id: String,
+    /// Strictly monotonic Org-SRL version number.
+    pub version: u64,
+    /// Unix epoch seconds when issued.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which hosts and clients MUST refresh or fail closed.
+    pub expires_at: i64,
+    /// Sorted unique list of revoked `device_id` values across the organization.
+    #[serde(default)]
+    pub revoked_device_ids: Vec<String>,
+    /// Base64-encoded 64-byte Ed25519 signature by the pinned organization Ed25519 key.
+    pub org_sig_b64: String,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -656,6 +679,11 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Updated organization-signed revocation list pushed over the tunnel.
+    OrgRevocationListUpdate {
+        /// Organization-signed revocation list.
+        list: OrgSignedRevocationList,
     },
     /// Application-level keepalive ping.
     Ping {

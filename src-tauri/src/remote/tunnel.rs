@@ -374,6 +374,9 @@ impl HostNoiseManager {
         now_secs: i64,
     ) -> Result<Vec<u8>, ProtocolError> {
         let policy = revocations.enforced_policy(now_secs)?;
+        if revocations.is_revoked(&cert.device_id) {
+            return Err(ProtocolError::Revoked(cert.device_id.clone()));
+        }
         let stream_id = self.stream_id();
         let mut hs = NoiseHandshake::new_responder(
             host_noise_static_x25519,
@@ -403,6 +406,19 @@ impl HostNoiseManager {
             self.sessions.remove(id);
         }
         revoked
+    }
+
+    /// Drops every active Noise session (used when the revocation list goes
+    /// stale past `DEFAULT_REVOCATION_STALE_TTL`).
+    pub fn clear_sessions(&mut self) -> usize {
+        let count = self.sessions.len();
+        self.sessions.clear();
+        count
+    }
+
+    /// Returns the number of currently active Noise sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -447,16 +463,35 @@ impl HostNoiseManager {
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
     /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
+    /// Fails closed and clears all active sessions if `revocations` is stale.
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
         revocations: &RevocationCache,
+    ) -> Result<ControlPlaneEvent, ProtocolError> {
+        self.open_from_mobile_at(frame, revocations, now_unix_secs())
+    }
+
+    /// Deterministic variant of [`Self::open_from_mobile`] with explicit `now_secs`.
+    /// Rejects frames and clears all active Noise sessions whenever
+    /// `revocations.is_stale(now_secs)` is true.
+    pub fn open_from_mobile_at(
+        &mut self,
+        frame: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
                 "unsupported GPTF version {}",
                 frame.v
             )));
+        }
+        if revocations.is_stale(now_secs) {
+            self.sessions.clear();
+            return Err(ProtocolError::Expired(
+                "revocation list missing or stale past TTL; failing closed".into(),
+            ));
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
@@ -642,15 +677,19 @@ pub struct HostTunnelParams {
     pub after_seq: u64,
 }
 
+/// Default periodic interval for checking revocation list staleness inside
+/// an active host tunnel session.
+pub const REVOCATION_STALENESS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Runs one outbound WSS connection to `gitpulse-relay`:
 /// 1. Verifies Keychain is unlocked (non-blocking) and revocation cache is fresh.
 /// 2. Signs WS upgrade headers via `waylode_protocol::crypto::sign_relay_request`.
 /// 3. Connects outbound-only via `tokio-tungstenite`.
 /// 4. Writes `Active` to `remote-approval.state` and emits `inbox_snapshot` to
 ///    all active paired Noise sessions (Opus R6).
-/// 5. Processes inbound frames, `cursor_gap` (re-emitting `inbox_snapshot`),
-///    and WS close `4003` (immediately flipping `remote-approval.state` to
-///    `ReleasedToNative`).
+/// 5. Processes inbound frames, periodic SRL staleness checks, `cursor_gap`
+///    (re-emitting `inbox_snapshot`), and WS close `4003` (immediately flipping
+///    `remote-approval.state` to `ReleasedToNative`).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_host_tunnel_once(
     params: &HostTunnelParams,
@@ -659,8 +698,36 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_check_interval(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+        REVOCATION_STALENESS_CHECK_INTERVAL,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection with an explicit periodic SRL staleness
+/// check interval (used by tests to verify fail-closed eviction without sleep).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_check_interval(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
+    staleness_check_interval: Duration,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
@@ -693,6 +760,10 @@ pub async fn run_host_tunnel_once(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.should_bypass_remote_holds(now_secs) {
             drop(guard);
+            noise_mgr
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear_sessions();
             let _ = write_remote_approval_state(
                 &params.state_dir,
                 &RemoteApprovalState::ReleasedToNative {
@@ -798,8 +869,41 @@ pub async fn run_host_tunnel_once(
         return TunnelSessionEnd::TransportError(err);
     }
 
+    let check_period = staleness_check_interval.max(Duration::from_millis(10));
+    let mut staleness_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + check_period, check_period);
+    staleness_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = staleness_tick.tick() => {
+                let stale = {
+                    let rev = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut mgr = noise_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if rev.should_bypass_remote_holds(now_unix_secs()) {
+                        mgr.clear_sessions();
+                        true
+                    } else {
+                        let _ = mgr.evict_revoked(&rev);
+                        false
+                    }
+                };
+                if stale {
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = write_remote_approval_state(
+                        &params.state_dir,
+                        &RemoteApprovalState::ReleasedToNative {
+                            reason: "revocation_list_stale".into(),
+                            updated_at_ms: now_unix_ms(),
+                        },
+                    );
+                    return TunnelSessionEnd::RevocationStale;
+                }
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     let _ = ws_sink.send(Message::Close(None)).await;
@@ -894,21 +998,35 @@ pub async fn run_host_tunnel_once(
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
-                                    if let Ok(event) = opened {
-                                        if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
-                                            snapshot_seq += 1;
-                                            let _ = emit_inbox_snapshot(
-                                                &mut ws_sink,
-                                                &params.host_device_id,
-                                                snapshot_seq,
-                                                noise_mgr,
-                                                snapshot_provider,
-                                            )
-                                            .await;
+                                    match opened {
+                                        Ok(event) => {
+                                            if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
+                                                snapshot_seq += 1;
+                                                let _ = emit_inbox_snapshot(
+                                                    &mut ws_sink,
+                                                    &params.host_device_id,
+                                                    snapshot_seq,
+                                                    noise_mgr,
+                                                    snapshot_provider,
+                                                )
+                                                .await;
+                                            }
+                                            if let Some(tx) = inbound_tx {
+                                                let _ = tx.send((outer.from_device, event)).await;
+                                            }
                                         }
-                                        if let Some(tx) = inbound_tx {
-                                            let _ = tx.send((outer.from_device, event)).await;
+                                        Err(ProtocolError::Expired(_)) => {
+                                            let _ = ws_sink.send(Message::Close(None)).await;
+                                            let _ = write_remote_approval_state(
+                                                &params.state_dir,
+                                                &RemoteApprovalState::ReleasedToNative {
+                                                    reason: "revocation_list_stale".into(),
+                                                    updated_at_ms: now_unix_ms(),
+                                                },
+                                            );
+                                            return TunnelSessionEnd::RevocationStale;
                                         }
+                                        Err(_) => {}
                                     }
                                 }
                                 RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}

@@ -1891,3 +1891,264 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+// ---------------------------------------------------------------------------
+// 7. Fail-closed SRL staleness, TrustedApprovalKeyStore wiring & Org-SRL overlay
+// ---------------------------------------------------------------------------
+
+#[test]
+fn open_from_mobile_rejects_and_clears_sessions_when_srl_or_org_srl_is_stale() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, mut rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let host_x_secret = [0xD4u8; 32];
+    let mut mgr = HostNoiseManager::new("host-mac-1", 1);
+    let stream_id = mgr.stream_id();
+    let mut mobile_tx = handshake_mobile_and_host(
+        now,
+        &mut mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+    assert_eq!(mgr.active_session_count(), 1);
+
+    // Fresh SRL succeeds.
+    let f1 = mobile_seal_outer(
+        &mut mobile_tx,
+        &stream_id,
+        FrameClass::Control,
+        &ControlPlaneEvent::Ping { ts_ms: 1 },
+    );
+    let opened = mgr
+        .open_from_mobile_at(&f1, &rev_cache, now)
+        .expect("fresh SRL allows frame");
+    assert_eq!(opened, ControlPlaneEvent::Ping { ts_ms: 1 });
+
+    // Once DEFAULT_REVOCATION_STALE_TTL elapses, open_from_mobile_at fails closed
+    // and evicts all active Noise sessions.
+    let stale_now = now + (super::revocations::DEFAULT_REVOCATION_STALE_TTL.as_secs() as i64) + 1;
+    let f2 = mobile_seal_outer(
+        &mut mobile_tx,
+        &stream_id,
+        FrameClass::Control,
+        &ControlPlaneEvent::Ping { ts_ms: 2 },
+    );
+    assert!(matches!(
+        mgr.open_from_mobile_at(&f2, &rev_cache, stale_now),
+        Err(ProtocolError::Expired(_))
+    ));
+    assert_eq!(
+        mgr.active_session_count(),
+        0,
+        "stale SRL must clear active Noise sessions"
+    );
+
+    // Configure enterprise Org-SRL overlay.
+    let org_seed = [0xEEu8; 32];
+    let org_pub = ed25519_public_from_secret(&org_seed);
+    rev_cache.set_org_anchor("org_acme", org_pub);
+    // Without an Org-SRL installed, cache is immediately stale (fail-closed).
+    assert!(rev_cache.is_stale(now));
+
+    let org_v1 = waylode_protocol::crypto::issue_org_revocation_list(
+        &org_seed,
+        "org_acme",
+        "k1",
+        1,
+        now - 30,
+        now + 3600,
+        vec![],
+    )
+    .unwrap();
+    rev_cache.update_org(org_v1, now).unwrap();
+    assert!(!rev_cache.is_stale(now));
+
+    // Re-establish session under fresh Account-SRL + Org-SRL.
+    let mut mobile_tx2 = handshake_mobile_and_host(
+        now,
+        &mut mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+    assert_eq!(mgr.active_session_count(), 1);
+
+    // Org admin revokes mob-iphone-1 without touching Account-SRL.
+    let org_v2 = waylode_protocol::crypto::issue_org_revocation_list(
+        &org_seed,
+        "org_acme",
+        "k1",
+        2,
+        now - 10,
+        now + 3600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+    rev_cache.update_org(org_v2, now).unwrap();
+    assert!(rev_cache.is_revoked("mob-iphone-1"));
+
+    let f3 = mobile_seal_outer(
+        &mut mobile_tx2,
+        &stream_id,
+        FrameClass::Control,
+        &ControlPlaneEvent::Ping { ts_ms: 3 },
+    );
+    assert!(matches!(
+        mgr.open_from_mobile_at(&f3, &rev_cache, now),
+        Err(ProtocolError::Revoked(_))
+    ));
+    assert_eq!(mgr.active_session_count(), 0);
+}
+
+#[tokio::test]
+async fn run_host_tunnel_periodic_staleness_drops_sessions_and_releases_to_native() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _, mob_x_secret, mob_cert, mut rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    // Replace SRL with one that expires in 1 second so the periodic loop catches it.
+    let short_srl = issue_revocation_list(&identity_seed, 6, now - 10, now + 1, vec![]).unwrap();
+    rev_cache.update(short_srl, now).unwrap();
+
+    let host_x_secret = [0xE1u8; 32];
+    let host_ed_seed = [0xE2u8; 32];
+
+    let mut mgr = HostNoiseManager::new("host-mac-1", 1);
+    let _mobile_tx = handshake_mobile_and_host(
+        now,
+        &mut mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+    assert_eq!(mgr.active_session_count(), 1);
+
+    // Local mock WS relay that stays open until the host closes it.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    });
+
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let state_dir = tempfile::tempdir().unwrap();
+    let params = HostTunnelParams {
+        relay_url: format!("http://{}", addr),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::default();
+    let (_tx, shutdown_rx) = watch::channel(false);
+
+    let end = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::tunnel::run_host_tunnel_once_with_check_interval(
+            &params,
+            &trust,
+            &rev_arc,
+            &mgr_arc,
+            &snapshot_provider,
+            None,
+            None,
+            shutdown_rx,
+            Duration::from_millis(50),
+        ),
+    )
+    .await
+    .expect("tunnel must terminate on SRL expiry without hanging");
+
+    assert_eq!(end, TunnelSessionEnd::RevocationStale);
+    assert_eq!(
+        mgr_arc.lock().unwrap().active_session_count(),
+        0,
+        "periodic staleness check must clear active Noise sessions"
+    );
+    let state = read_remote_approval_state(state_dir.path()).expect("state written");
+    assert!(
+        matches!(
+            state,
+            super::tunnel::RemoteApprovalState::ReleasedToNative { ref reason, .. }
+                if reason == "revocation_list_stale"
+        ),
+        "expected ReleasedToNative(revocation_list_stale), got {state:?}"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+}
+
+#[test]
+fn sync_trusted_approval_key_store_wires_srl_and_org_srl_eviction() {
+    let now = now_secs();
+    let (_, _identity_pub, mob_p256_secret, _, mob_cert, mut rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let store = crate::alerts::approval_broker::TrustedApprovalKeyStore::new();
+    // Before sync, remote readiness fails closed (no identity/SRL).
+    assert!(store.check_remote_readiness(now).is_err());
+
+    // Sync Account-SRL + enroll mobile cert.
+    super::sync_trusted_approval_key_store(
+        &store,
+        &rev_cache,
+        std::slice::from_ref(&mob_cert),
+        now,
+    );
+    assert!(store.check_remote_readiness(now).is_ok());
+
+    let decision = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        "req-1",
+        &sha256_hex(b"cmd"),
+        ApprovalDecisionKind::AllowOnce,
+        "nonce-1",
+        now - 5,
+        now + 30,
+    )
+    .unwrap();
+    store
+        .verify_decision(&decision, "host-1", "req-1", &sha256_hex(b"cmd"), now)
+        .expect("decision accepted with fresh account SRL");
+
+    // Configure enterprise Org-SRL revoking mob-iphone-1 without changing Account-SRL.
+    let org_seed = [0xF1u8; 32];
+    let org_pub = ed25519_public_from_secret(&org_seed);
+    rev_cache.set_org_anchor("org_acme", org_pub);
+    let org_v1 = waylode_protocol::crypto::issue_org_revocation_list(
+        &org_seed,
+        "org_acme",
+        "k1",
+        1,
+        now - 5,
+        now + 3600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+    rev_cache.update_org(org_v1, now).unwrap();
+
+    super::sync_trusted_approval_key_store(&store, &rev_cache, &[], now);
+
+    // Decision from org-revoked device is now rejected fail-closed.
+    assert!(matches!(
+        store.verify_decision(&decision, "host-1", "req-1", &sha256_hex(b"cmd"), now),
+        Err(crate::alerts::approval_broker::BrokerError::DeviceRevoked(
+            _
+        ))
+    ));
+}
