@@ -65,7 +65,6 @@ pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
 pub mod markdown;
-#[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
 // Declarative mods are a desktop customization surface: the watcher emits to the
@@ -345,7 +344,6 @@ pub fn run() {
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
-        .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
@@ -376,6 +374,7 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            app.manage(crate::mavi::MaviState::for_app(app.handle().clone()));
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -1153,8 +1152,9 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
                 teardown::run(&app.state::<terminal::TerminalSessions>());
-                // No Mavi agent outlives the app that shows it.
-                mavi::stop_all(&app.state::<mavi::MaviState>());
+                // On Unix, detach from `waylode-mavid` so live Mavi agents keep
+                // running; on non-Unix platforms, stop in-process agents cleanly.
+                mavi::on_app_exit(&app.state::<mavi::MaviState>());
             }
             desktop::handle_run_event(app, &event);
         });

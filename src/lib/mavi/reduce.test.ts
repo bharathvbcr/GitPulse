@@ -463,3 +463,92 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_reconnecting and mavi_reconnected", () => {
+  it("voids open approvals, clears streaming and non-background tools, and records reconnect notices", () => {
+    const state = emptyThread();
+    state.activity = "Writing code";
+    state.items.push(
+      {
+        kind: "assistant",
+        id: "a1",
+        turn: 1,
+        text: "partial",
+        streaming: true,
+        at: 100,
+      },
+      {
+        kind: "thinking",
+        id: "t1",
+        turn: 1,
+        text: "hmm",
+        streaming: true,
+        at: 101,
+      },
+      {
+        kind: "tool",
+        id: "tool-fg",
+        turn: 1,
+        name: "Bash",
+        input: { command: "ls" },
+        summary: "ls",
+        status: "running",
+        output: "",
+        outputBytes: 0,
+        truncated: false,
+        approval: {
+          requestId: "req-1",
+          state: "open",
+        },
+        at: 102,
+      },
+      {
+        kind: "tool",
+        id: "tool-bg",
+        turn: 1,
+        name: "Bash",
+        input: { command: "tail -f" },
+        summary: "tail -f",
+        status: "running",
+        background: true,
+        output: "",
+        outputBytes: 0,
+        truncated: false,
+        at: 103,
+      },
+    );
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_reconnecting",
+        attempt: 2,
+        max: 5,
+        at: 200,
+      }),
+    );
+
+    expect(state.activity).toBeNull();
+    expect(state.items[0]).toMatchObject({ kind: "assistant", streaming: false });
+    expect(state.items[1]).toMatchObject({ kind: "thinking", streaming: false });
+    expect(state.items[2]).toMatchObject({
+      kind: "tool",
+      id: "tool-fg",
+      status: "interrupted",
+      approval: { requestId: "req-1", state: "void" },
+    });
+    expect(state.items[3]).toMatchObject({ kind: "tool", id: "tool-bg", status: "running" });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "SSH connection dropped. Reconnecting (attempt 2 of 5)…",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", at: 300 }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "SSH connection restored.",
+    });
+  });
+});

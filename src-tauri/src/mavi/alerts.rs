@@ -199,6 +199,8 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            reconnecting: false,
+            hosted: false,
         }
     }
 

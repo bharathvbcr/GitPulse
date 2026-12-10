@@ -73,14 +73,14 @@ pub enum MaviBackend {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
     Local { root: String },
     Ssh { host: String, dir: String },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaviPhase {
     /// Launched; no turn has been sent yet.
@@ -95,7 +95,7 @@ pub enum MaviPhase {
 
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
@@ -121,9 +121,16 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// True while a transient SSH transport drop is being reconnected.
+    #[serde(default)]
+    pub reconnecting: bool,
+    /// True when the session is owned by the persistent `waylode-mavid` host
+    /// daemon and survives Waylode quitting.
+    #[serde(default)]
+    pub hosted: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaviEntry {
     pub seq: u64,
     pub line: String,
@@ -223,6 +230,8 @@ pub(crate) struct Session {
     stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Set once the process has been reaped for good.
     exited: Arc<std::sync::atomic::AtomicBool>,
+    /// True when hosted inside the persistent `waylode-mavid` daemon.
+    hosted: std::sync::atomic::AtomicBool,
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
@@ -325,6 +334,7 @@ impl Session {
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hosted: std::sync::atomic::AtomicBool::new(false),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
@@ -466,6 +476,7 @@ impl Session {
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hosted: std::sync::atomic::AtomicBool::new(false),
             resumed,
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
@@ -705,6 +716,15 @@ impl Session {
         }
     }
 
+    pub(crate) fn mark_hosted(&self) {
+        self.hosted
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.hosted.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn summary(&self) -> MaviSummary {
         let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         self.summary_of(&core)
@@ -729,6 +749,8 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            reconnecting: core.reconnecting,
+            hosted: self.is_hosted(),
         }
     }
 
@@ -1413,8 +1435,11 @@ impl Session {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
-        core.reconnecting = false;
         let mut dirty = false;
+        if core.reconnecting {
+            core.reconnecting = false;
+            dirty = true;
+        }
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
@@ -3326,5 +3351,53 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn reconnecting_flag_tracks_reconnect_and_exit_and_hosted_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-reconn-test".into(),
+            MaviTarget::Ssh {
+                host: "gpu".into(),
+                dir: "~/work".into(),
+            },
+            "ask".into(),
+            None,
+            echo_agent(dir.path()),
+            emit,
+            None,
+        )
+        .unwrap();
+
+        assert!(!session.summary().reconnecting);
+        assert!(!session.summary().hosted);
+        session.mark_hosted();
+        assert!(session.summary().hosted);
+
+        {
+            let mut core = session.core.lock().unwrap();
+            core.reconnecting = true;
+        }
+        assert!(session.summary().reconnecting);
+
+        // Sending a normal line clears reconnecting.
+        let outcome =
+            session.take_line(r#"{"type":"system","subtype":"init","session_id":"c1"}"#.into());
+        assert!(outcome.dirty);
+        assert!(!session.summary().reconnecting);
+
+        // Stop marks exited and leaves reconnecting false.
+        {
+            let mut core = session.core.lock().unwrap();
+            core.reconnecting = true;
+        }
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+        assert!(!session.summary().reconnecting);
     }
 }

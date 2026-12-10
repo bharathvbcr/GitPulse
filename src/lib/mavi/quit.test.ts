@@ -34,4 +34,14 @@ describe("maviQuitRisks", () => {
     const [risk] = maviQuitRisks([record("a")], () => ({ phase: "working" }), () => 2);
     expect(risk!.label).toBe("Mavi: T a (2 queued messages, kept as a draft)");
   });
+
+  it("excludes sessions backed by a persistent Mavi host daemon", () => {
+    const risks = maviQuitRisks(
+      [record("hosted"), record("inproc")],
+      (r) => ({ phase: "working", hosted: r.key === "hosted" }),
+    );
+    expect(risks).toEqual([
+      { label: "Mavi: T inproc", repoPath: "/r", resumable: false },
+    ]);
+  });
 });

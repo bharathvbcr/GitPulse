@@ -510,22 +510,20 @@ pub(crate) fn summarize(
 ) -> Result<MaviWorkSummary, CommandError> {
     let engine = parse_engine(request.engine.as_deref(), request.model.as_deref())?;
 
-    let session = request
+    let replay = request
         .session_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|id| state.get(id).ok());
+        .and_then(|id| state.events(id, 0).ok());
 
-    let (session_entries, session_touched, session_repo_key) = match &session {
-        Some(sess) => {
-            let (entries, _) = sess.replay(0);
-            let summary = sess.summary();
-            let repo_key = match &summary.target {
+    let (session_entries, session_touched, session_repo_key) = match replay {
+        Some(replay) => {
+            let repo_key = match &replay.summary.target {
                 session::MaviTarget::Local { root } => Some(root.clone()),
                 session::MaviTarget::Ssh { host, dir } => Some(format!("{host}:{dir}")),
             };
-            (Some(entries), summary.touched, repo_key)
+            (Some(replay.entries), replay.summary.touched, repo_key)
         }
         None => (None, Vec::new(), None),
     };
