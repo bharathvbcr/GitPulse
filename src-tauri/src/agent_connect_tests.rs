@@ -16,6 +16,14 @@ struct FakeRunner {
     plugins: RefCell<(bool, String)>,
     /// Answers `agy plugin validate ...`: (success, output).
     validate: RefCell<(bool, String)>,
+    /// Answers `claude plugin marketplace add ...`: (success, output).
+    plugin_marketplace: RefCell<(bool, String)>,
+    /// Answers `claude plugin install ...`: (success, output).
+    plugin_install: RefCell<(bool, String)>,
+    /// When true, a successful `plugin install` flips `plugins` to `waylode_plugin(true)`.
+    plugin_install_activates: bool,
+    /// When true, a successful `mcp remove waylode` flips `get` for `waylode` to `NOT_FOUND`.
+    remove_clears_waylode: bool,
     add_ok: bool,
     remove_ok: bool,
 }
@@ -32,6 +40,10 @@ impl FakeRunner {
             mcp_list: RefCell::new(Vec::new()),
             plugins: RefCell::new((true, "[]".to_string())),
             validate: RefCell::new((true, r#"{"findings":[]}"#.to_string())),
+            plugin_marketplace: RefCell::new((true, String::new())),
+            plugin_install: RefCell::new((true, String::new())),
+            plugin_install_activates: false,
+            remove_clears_waylode: false,
             add_ok: true,
             remove_ok: true,
         }
@@ -59,6 +71,33 @@ impl FakeRunner {
         *self.validate.borrow_mut() = (success, output.to_string());
         self
     }
+    fn with_plugin_marketplace(self, success: bool, output: &str) -> Self {
+        *self.plugin_marketplace.borrow_mut() = (success, output.to_string());
+        self
+    }
+    fn with_plugin_install(self, success: bool, output: &str) -> Self {
+        *self.plugin_install.borrow_mut() = (success, output.to_string());
+        self
+    }
+    fn with_live_plugin_state(mut self) -> Self {
+        self.plugin_install_activates = true;
+        self.remove_clears_waylode = true;
+        self
+    }
+    fn plugin_actions(&self) -> Vec<Call> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter(|(_, a)| {
+                a.first().map(String::as_str) == Some("plugin")
+                    && matches!(
+                        a.get(1).map(String::as_str),
+                        Some("marketplace") | Some("install")
+                    )
+            })
+            .cloned()
+            .collect()
+    }
     fn adds(&self) -> Vec<Call> {
         self.calls
             .borrow()
@@ -83,12 +122,27 @@ impl CliRunner for FakeRunner {
             .borrow_mut()
             .push((program.to_string(), args.to_vec()));
         if args.first().map(String::as_str) == Some("plugin") {
-            if args.get(1).map(String::as_str) == Some("validate") {
-                let (success, output) = self.validate.borrow().clone();
-                return Ok(CliRun { success, output });
+            match args.get(1).map(String::as_str) {
+                Some("validate") => {
+                    let (success, output) = self.validate.borrow().clone();
+                    return Ok(CliRun { success, output });
+                }
+                Some("marketplace") => {
+                    let (success, output) = self.plugin_marketplace.borrow().clone();
+                    return Ok(CliRun { success, output });
+                }
+                Some("install") => {
+                    let (success, output) = self.plugin_install.borrow().clone();
+                    if success && self.plugin_install_activates {
+                        *self.plugins.borrow_mut() = (true, waylode_plugin(true));
+                    }
+                    return Ok(CliRun { success, output });
+                }
+                _ => {
+                    let (success, output) = self.plugins.borrow().clone();
+                    return Ok(CliRun { success, output });
+                }
             }
-            let (success, output) = self.plugins.borrow().clone();
-            return Ok(CliRun { success, output });
         }
         if args.get(1).map(String::as_str) == Some("list") {
             let answers = self.mcp_list.borrow();
@@ -124,6 +178,17 @@ impl CliRunner for FakeRunner {
             return Err("no answer scripted".into());
         }
         if args.get(1).map(String::as_str) == Some("remove") {
+            if self.remove_ok
+                && self.remove_clears_waylode
+                && args.get(2).map(String::as_str) == Some(SERVER_NAME)
+            {
+                for entry in self.get.borrow_mut().iter_mut() {
+                    if entry.0 == program && entry.1 == SERVER_NAME {
+                        entry.2 = false;
+                        entry.3 = NOT_FOUND.to_string();
+                    }
+                }
+            }
             return Ok(CliRun {
                 success: self.remove_ok,
                 output: if self.remove_ok {
@@ -233,17 +298,24 @@ fn register_argv_is_exact_for_each_agent() {
     let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
     let to_strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
-        runner.adds(),
+        runner.plugin_actions(),
         vec![
             (
                 "/fake/bin/claude".to_string(),
-                to_strings(&["mcp", "add", "--scope", "user", "waylode", "--", &mcp])
+                to_strings(&["plugin", "marketplace", "add", "bharathvbcr/GitPulse"])
             ),
             (
-                "/fake/bin/codex".to_string(),
-                to_strings(&["mcp", "add", "waylode", "--", &mcp])
+                "/fake/bin/claude".to_string(),
+                to_strings(&["plugin", "install", "waylode@waylode"])
             ),
         ]
+    );
+    assert_eq!(
+        runner.adds(),
+        vec![(
+            "/fake/bin/codex".to_string(),
+            to_strings(&["mcp", "add", "waylode", "--", &mcp])
+        ),]
     );
     let gets: Vec<Call> = runner
         .calls
@@ -262,10 +334,12 @@ fn register_argv_is_exact_for_each_agent() {
 #[test]
 fn apply_creates_links_and_legacy_aliases_and_second_apply_is_idempotent() {
     let fx = fixture();
-    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let runner =
+        FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]).with_live_plugin_state();
     let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
     let first = apply(&env(&fx, &runner, &only_claude));
     assert!(first.results.iter().all(|r| r.ok), "{:?}", first.results);
+    assert!(first.plan.claude_hooks_active);
     for (link_name, target_name) in [
         ("waylode-mcp", "waylode-mcp"),
         ("waylode-hook", "waylode-hook"),
@@ -280,13 +354,17 @@ fn apply_creates_links_and_legacy_aliases_and_second_apply_is_idempotent() {
         );
     }
 
-    // Claude now reports the same command registered.
-    let mcp = fx.bundle.join("waylode-mcp");
-    let registered = format!("waylode:\n  Scope: User\n  Command: {}\n", mcp.display());
-    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, registered.as_str())]);
+    // Claude now reports the installed waylode@waylode plugin active.
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
+        .with_plugins(true, &waylode_plugin(true));
     let second = apply(&env(&fx, &runner, &only_claude));
     assert!(!second.plan.has_work());
-    assert!(runner.adds().is_empty(), "idempotent: no second add");
+    assert!(second.plan.claude_hooks_active);
+    assert!(runner.adds().is_empty(), "idempotent: no mcp add");
+    assert!(
+        runner.plugin_actions().is_empty(),
+        "idempotent: no second plugin install"
+    );
     assert!(second.results.iter().all(|r| r.ok));
 }
 
@@ -427,14 +505,14 @@ fn a_check_that_could_not_run_is_not_read_as_not_registered() {
 #[test]
 fn a_refused_add_is_reported_per_action() {
     let fx = fixture();
-    let mut runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let mut runner = FakeRunner::new(vec![("/fake/bin/codex", false, NOT_FOUND)]);
     runner.add_ok = false;
-    let only_claude = |n: &str| (n == "claude").then(|| "/fake/bin/claude".to_string());
-    let out = apply(&env(&fx, &runner, &only_claude));
+    let only_codex = |n: &str| (n == "codex").then(|| "/fake/bin/codex".to_string());
+    let out = apply(&env(&fx, &runner, &only_codex));
     let result = out
         .results
         .iter()
-        .find(|r| r.id == "register:claude")
+        .find(|r| r.id == "register:codex")
         .unwrap();
     assert!(!result.ok);
     assert!(result.message.contains("boom"));
@@ -614,10 +692,10 @@ fn a_disabled_plugin_does_not_count_as_providing_the_server() {
     let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
         .with_plugins(true, &waylode_plugin(false));
     let plan = build_plan(&env(&fx, &runner, &only_claude));
-    assert_eq!(
-        action(&plan, "register:claude").state,
-        ConnectActionState::Todo
-    );
+    assert!(!plan.claude_hooks_active);
+    let plugin_action = action(&plan, "plugin:claude");
+    assert_eq!(plugin_action.kind, ConnectActionKind::Plugin);
+    assert_eq!(plugin_action.state, ConnectActionState::Todo);
 }
 
 #[test]
@@ -808,9 +886,17 @@ fn the_claude_registration_says_which_profile_it_writes() {
     let fx = fixture();
     let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
     let plan = build_plan(&env(&fx, &runner, &only_claude));
-    let reg = action(&plan, "register:claude");
-    assert!(reg.detail.contains("CLAUDE_CONFIG_DIR"), "{}", reg.detail);
-    assert!(reg.detail.contains("Copy setup prompt"), "{}", reg.detail);
+    let plugin = action(&plan, "plugin:claude");
+    assert!(
+        plugin.detail.contains("CLAUDE_CONFIG_DIR"),
+        "{}",
+        plugin.detail
+    );
+    assert!(
+        plugin.detail.contains("Copy setup prompt"),
+        "{}",
+        plugin.detail
+    );
 }
 
 #[test]
@@ -925,38 +1011,23 @@ fn coinstalled_devmap_mcp_auto_injects_waylode_mcp_no_devmap_env() {
     let to_strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
         runner.adds(),
-        vec![
-            (
-                "/fake/bin/claude".to_string(),
-                to_strings(&[
-                    "mcp",
-                    "add",
-                    "--scope",
-                    "user",
-                    "waylode",
-                    "-e",
-                    "WAYLODE_MCP_NO_DEVMAP=1",
-                    "--",
-                    &mcp
-                ])
-            ),
-            (
-                "/fake/bin/codex".to_string(),
-                to_strings(&[
-                    "mcp",
-                    "add",
-                    "waylode",
-                    "--env",
-                    "WAYLODE_MCP_NO_DEVMAP=1",
-                    "--",
-                    &mcp
-                ])
-            ),
-        ]
+        vec![(
+            "/fake/bin/codex".to_string(),
+            to_strings(&[
+                "mcp",
+                "add",
+                "waylode",
+                "--env",
+                "WAYLODE_MCP_NO_DEVMAP=1",
+                "--",
+                &mcp
+            ])
+        ),]
     );
-    assert!(action(&out.plan, "register:claude")
-        .target
-        .contains("WAYLODE_MCP_NO_DEVMAP=1"));
+    assert!(action(&out.plan, "plugin:claude")
+        .commands
+        .iter()
+        .any(|c| c.contains("WAYLODE_MCP_NO_DEVMAP=1")));
     assert!(action(&out.plan, "register:codex")
         .target
         .contains("WAYLODE_MCP_NO_DEVMAP=1"));
@@ -1351,4 +1422,199 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
     );
+}
+
+#[test]
+fn claude_fresh_install_schedules_plugin_with_mcp_fallback_and_activates_hooks() {
+    let fx = fixture();
+    let runner =
+        FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]).with_live_plugin_state();
+    let before = build_plan(&env(&fx, &runner, &only_claude));
+    assert!(!before.claude_hooks_active);
+    let plugin_action = action(&before, "plugin:claude");
+    assert_eq!(plugin_action.kind, ConnectActionKind::Plugin);
+    assert_eq!(plugin_action.state, ConnectActionState::Todo);
+    assert!(
+        plugin_action
+            .commands
+            .iter()
+            .any(|c| c.starts_with("claude mcp add --scope user waylode -- ")),
+        "{:?}",
+        plugin_action.commands
+    );
+
+    let out = apply(&env(&fx, &runner, &only_claude));
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert!(out.plan.claude_hooks_active);
+    assert!(!out.plan.has_work());
+    assert!(
+        runner.adds().is_empty(),
+        "plugin install replaces bare mcp add"
+    );
+    assert_eq!(
+        runner.plugin_actions(),
+        vec![
+            (
+                "/fake/bin/claude".to_string(),
+                vec![
+                    "plugin".into(),
+                    "marketplace".into(),
+                    "add".into(),
+                    "bharathvbcr/GitPulse".into()
+                ]
+            ),
+            (
+                "/fake/bin/claude".to_string(),
+                vec!["plugin".into(), "install".into(), "waylode@waylode".into()]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn claude_mcp_to_plugin_upgrade_installs_plugin_and_dedups_bare_mcp() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp");
+    let registered = format!(
+        "waylode:\n  Scope: User config (available in all your projects)\n  Command: {}\n",
+        mcp.display()
+    );
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, registered.as_str())])
+        .with_live_plugin_state();
+
+    let before = build_plan(&env(&fx, &runner, &only_claude));
+    assert!(!before.claude_hooks_active);
+    assert_eq!(
+        action(&before, "plugin:claude").state,
+        ConnectActionState::Todo
+    );
+    assert_eq!(
+        action(&before, "cleanup-duplicate:claude").state,
+        ConnectActionState::Todo
+    );
+
+    let out = apply(&env(&fx, &runner, &only_claude));
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert!(out.plan.claude_hooks_active);
+    assert!(!out.plan.has_work());
+    assert_eq!(
+        runner.removes(),
+        vec![(
+            "/fake/bin/claude".to_string(),
+            vec![
+                "mcp".into(),
+                "remove".into(),
+                "waylode".into(),
+                "-s".into(),
+                "user".into()
+            ]
+        )]
+    );
+}
+
+#[test]
+fn claude_plugin_plus_current_mcp_schedules_and_applies_duplicate_cleanup() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp");
+    let registered = format!(
+        "waylode:\n  Scope: User config (available in all your projects)\n  Command: {}\n",
+        mcp.display()
+    );
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, registered.as_str())])
+        .with_plugins(true, &waylode_plugin(true))
+        .with_live_plugin_state();
+
+    let before = build_plan(&env(&fx, &runner, &only_claude));
+    assert!(before.claude_hooks_active);
+    assert_eq!(
+        action(&before, "register:claude").state,
+        ConnectActionState::Done
+    );
+    assert_eq!(
+        action(&before, "cleanup-duplicate:claude").state,
+        ConnectActionState::Todo
+    );
+
+    let out = apply(&env(&fx, &runner, &only_claude));
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
+    assert!(out.plan.claude_hooks_active);
+    assert!(!out.plan.has_work());
+    assert!(runner.plugin_actions().is_empty());
+    assert_eq!(runner.removes().len(), 1);
+}
+
+#[test]
+fn claude_plugin_offline_failure_exposes_mcp_fallback_and_preserves_existing_mcp() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp");
+    let registered = format!(
+        "waylode:\n  Scope: User config (available in all your projects)\n  Command: {}\n",
+        mcp.display()
+    );
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, registered.as_str())])
+        .with_plugin_marketplace(false, "network unreachable: github.com");
+
+    let out = apply(&env(&fx, &runner, &only_claude));
+    let plugin_res = out
+        .results
+        .iter()
+        .find(|r| r.id == "plugin:claude")
+        .expect("plugin:claude result");
+    assert!(!plugin_res.ok);
+    assert!(
+        plugin_res.message.contains("network unreachable"),
+        "{}",
+        plugin_res.message
+    );
+    let dedup_res = out
+        .results
+        .iter()
+        .find(|r| r.id == "cleanup-duplicate:claude")
+        .expect("cleanup-duplicate:claude result");
+    assert!(!dedup_res.ok);
+    assert!(
+        runner.removes().is_empty(),
+        "must not remove working bare MCP entry when plugin install fails"
+    );
+    assert!(!out.plan.claude_hooks_active);
+    let plugin_action = action(&out.plan, "plugin:claude");
+    assert!(
+        plugin_action
+            .commands
+            .iter()
+            .any(|c| c.starts_with("claude mcp add --scope user waylode -- ")),
+        "{:?}",
+        plugin_action.commands
+    );
+}
+
+#[test]
+fn claude_plugin_install_failure_after_existing_marketplace_preserves_mcp() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp");
+    let registered = format!(
+        "waylode:\n  Scope: User config (available in all your projects)\n  Command: {}\n",
+        mcp.display()
+    );
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, registered.as_str())])
+        .with_plugin_marketplace(false, "marketplace already exists")
+        .with_plugin_install(false, "timeout fetching waylode@waylode");
+
+    let out = apply(&env(&fx, &runner, &only_claude));
+    let plugin_res = out
+        .results
+        .iter()
+        .find(|r| r.id == "plugin:claude")
+        .expect("plugin:claude result");
+    assert!(!plugin_res.ok);
+    assert!(
+        plugin_res.message.contains("timeout fetching"),
+        "{}",
+        plugin_res.message
+    );
+    assert!(
+        runner.removes().is_empty(),
+        "must not remove bare MCP entry when plugin install fails"
+    );
+    assert_eq!(runner.plugin_actions().len(), 2);
 }

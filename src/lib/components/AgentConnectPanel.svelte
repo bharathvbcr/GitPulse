@@ -125,6 +125,34 @@
     <Skeleton variant="text" count={3} />
   {:else if plan}
     <p class="text-textMuted text-micro leading-snug" data-testid="connect-summary">{connectSummary(plan)}</p>
+    {#if plan.agents_found.includes("claude")}
+      <div
+        class="gp-notice text-micro leading-snug"
+        data-tone={plan.claude_hooks_active ? "ok" : "warn"}
+        data-testid="claude-plugin-status"
+      >
+        {#if plan.claude_hooks_active}
+          <Check size={12} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <span class="block font-medium">Claude Code plugin hooks active (waylode@waylode)</span>
+            <span class="text-textMuted block">
+              PreToolUse guards and worktree hooks call <span class="font-mono">waylode-hook</span> by name; keep
+              <span class="font-mono">~/.local/bin</span> on your shell's PATH.
+            </span>
+          </div>
+        {:else}
+          <AlertTriangle size={12} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <div class="min-w-0 flex-1 space-y-0.5">
+            <span class="block font-medium">Claude Code plugin hooks not active</span>
+            <span class="text-textMuted block">
+              Connect installs <span class="font-mono">waylode@waylode</span> for PreToolUse guards and worktree hooks.
+              Ensure <span class="font-mono">~/.local/bin</span> is on your shell's PATH so
+              <span class="font-mono">waylode-hook</span> can run.
+            </span>
+          </div>
+        {/if}
+      </div>
+    {/if}
     {#if plan.agents_found.length === 0 && plan.available}
       <p class="text-textMuted text-micro leading-snug" data-testid="connect-no-agents">
         No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the setup prompt and give it to your agent instead.

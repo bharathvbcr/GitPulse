@@ -9,7 +9,7 @@
 import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
-export type ConnectActionKind = "link" | "register";
+export type ConnectActionKind = "link" | "register" | "plugin";
 export type ConnectActionState = "todo" | "done" | "blocked";
 
 export interface ConnectAction {
@@ -42,6 +42,7 @@ export interface ConnectPlan {
   reason: string;
   mcp_path: string;
   hook_path: string;
+  claude_hooks_active: boolean;
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
@@ -78,6 +79,11 @@ export function connectSummary(plan: ConnectPlan): string {
   if (todo > 0) return `${todo} change${todo === 1 ? "" : "s"} to make. Nothing is written until you confirm.`;
   const blocked = plan.actions.filter((a) => a.state === "blocked").length;
   if (blocked > 0) return "Nothing to change; some items were left alone (see below).";
+  if (plan.agents_found.includes("claude")) {
+    return plan.claude_hooks_active
+      ? "Connected. Claude Code plugin hooks are active."
+      : "Connected via MCP only; Claude Code plugin hooks are not active.";
+  }
   return "Connected. Nothing to change.";
 }
 
@@ -89,7 +95,7 @@ export function connectConfirmText(plan: ConnectPlan): string {
   }
   lines.push(
     "",
-    "Links go in ~/.local/bin; agents are registered through their own CLI or host config. Nothing else is touched.",
+    "Links go in ~/.local/bin; plugins and agents are configured through their own CLI or host config. Nothing else is touched.",
   );
   return lines.join("\n");
 }
@@ -138,8 +144,11 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
   );
   if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
   lines.push(
-    "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
-    "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
+    "2. Connect each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and configure only what is missing:",
+    "   - Claude Code (plugin-first, installs MCP tools + PreToolUse guards + worktree hooks): run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool. Otherwise install the plugin:",
+    `     ${CLAUDE_PLUGIN_MARKETPLACE_ADD}`,
+    `     ${CLAUDE_PLUGIN_INSTALL}`,
+    "     If a bare `waylode` MCP registration already exists alongside the plugin, remove it (`claude mcp remove waylode -s user`) so there is one server, not two. Only if offline or GitHub is blocked, fall back to the Claude Code MCP add line below.",
     "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
     "   - Cursor: check `~/.cursor/plugins/local/waylode/.cursor-plugin/plugin.json` or `~/.cursor/mcp.json` for a `waylode` entry.",
     "   - Run `<agent> mcp get waylode` (or `agy mcp list`; also check `gitpulse` for an older registration). If waylode is already registered with a different command (for example an older `cargo install` copy in ~/.cargo/bin), stop and ask me before replacing it. To replace it: `claude mcp remove waylode -s <the scope it shows>` or `codex mcp remove waylode`, then the line below.",
@@ -157,13 +166,7 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
     "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
   );
 
-  lines.push(
-    "",
-    "Optional, only if I say yes: Waylode's Claude Code plugin adds its hooks (collision guard, command gate) and skills, and provides the waylode server itself. Install it with Claude Code's own plugin commands:",
-    `   ${CLAUDE_PLUGIN_MARKETPLACE_ADD}`,
-    `   ${CLAUDE_PLUGIN_INSTALL}`,
-    "   If you registered waylode with Claude Code in step 2, remove that registration afterwards (`claude mcp remove waylode -s user`) so there is one server, not two.",
-  );
+  lines.push("");
   const devmap = buildDevcouncilInstallCommand({ preset: "devmap", sourceCheckout: null, windows });
   if (devmap.runnable && devmap.command) {
     lines.push(

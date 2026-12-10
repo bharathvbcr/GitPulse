@@ -33,6 +33,10 @@ use std::time::Duration;
 pub const SERVER_NAME: &str = "waylode";
 /// Legacy server name from earlier GitPulse installs, detected and cleaned on connect.
 pub const LEGACY_SERVER_NAME: &str = "gitpulse";
+/// Marketplace source for Waylode's Claude Code plugin (`.claude-plugin/marketplace.json`).
+pub const CLAUDE_PLUGIN_MARKETPLACE_SOURCE: &str = "bharathvbcr/GitPulse";
+/// Qualified plugin id installed via `claude plugin install`.
+pub const CLAUDE_PLUGIN_ID: &str = "waylode@waylode";
 
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
 const CLI_OUTPUT_CAP: usize = 64 * 1024;
@@ -43,6 +47,7 @@ const MESSAGE_CAP: usize = 600;
 pub enum ConnectActionKind {
     Link,
     Register,
+    Plugin,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +94,9 @@ pub struct ConnectPlan {
     pub reason: String,
     pub mcp_path: String,
     pub hook_path: String,
+    /// True when an enabled Waylode Claude Code plugin (`waylode@waylode`) is
+    /// active, providing PreToolUse guards and worktree hooks in addition to MCP.
+    pub claude_hooks_active: bool,
     /// Agent CLIs found on this machine, by key.
     pub agents_found: Vec<String>,
     /// Registration and verification lines for every supported agent, found
@@ -1570,6 +1578,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         reason: String::new(),
         mcp_path: String::new(),
         hook_path: String::new(),
+        claude_hooks_active: false,
         agents_found: Vec::new(),
         agent_commands: Vec::new(),
         actions: Vec::new(),
@@ -1697,130 +1706,301 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     };
                     devmap_checks.push((agent, program.clone(), claude_plugins));
                     let label = agent.label();
-                    let (state, mut detail, commands) = match (registered, plugin) {
-                        (Registration::Unknown(why), _) => (
-                            ConnectActionState::Blocked,
-                            format!("Could not check {label}'s registry: {why}"),
-                            Vec::new(),
-                        ),
-                        // Registering anyway could add a second waylode server beside
-                        // the plugin's; not knowing is not "no plugin".
-                        (_, PluginServer::Unknown(why)) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Could not check whether Waylode's {label} plugin already provides the \
-                                 server ({why}), so nothing is registered, to avoid a second {SERVER_NAME} \
-                                 server. If the plugin is not installed, run the line below yourself."
+                    let plugin_target = format!(
+                        "claude plugin marketplace add {CLAUDE_PLUGIN_MARKETPLACE_SOURCE} && claude plugin install {CLAUDE_PLUGIN_ID}"
+                    );
+                    if matches!(agent, IntegrationHost::Claude) {
+                        match (registered, plugin) {
+                            (Registration::Unknown(why), _) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Could not check {label}'s registry: {why} {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                            }
+                            // Registering anyway could add a second waylode server beside
+                            // the plugin's; not knowing is not "no plugin".
+                            (_, PluginServer::Unknown(why)) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line.clone(),
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Could not check whether Waylode's {label} plugin already provides the \
+                                         server ({why}), so nothing is registered, to avoid a second {SERVER_NAME} \
+                                         server. If the plugin is not installed, run the line below yourself. \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![add_line],
+                                });
+                            }
+                            (Registration::Absent, PluginServer::Provided(id)) => {
+                                plan.claude_hooks_active = true;
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Plugin,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Done,
+                                    detail: format!(
+                                        "Provided by the {id} plugin (MCP server and hooks active), which starts \
+                                         waylode-mcp and waylode-hook by name, so it needs ~/.local/bin (the link \
+                                         above) on your shell's PATH. Not registered a second time. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                            }
+                            (Registration::Current { scope }, PluginServer::Provided(id)) => {
+                                plan.claude_hooks_active = true;
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Plugin,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Done,
+                                    detail: format!(
+                                        "Provided by the {id} plugin (MCP server and hooks active), which starts \
+                                         waylode-mcp and waylode-hook by name, so it needs ~/.local/bin (the link \
+                                         above) on your shell's PATH. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                                let remove_cmd = agent.remove_line(scope);
+                                plan.actions.push(ConnectAction {
+                                    id: "cleanup-duplicate:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!(
+                                        "Remove duplicate '{SERVER_NAME}' MCP entry from {label}"
+                                    ),
+                                    target: remove_cmd,
+                                    state: ConnectActionState::Todo,
+                                    detail: format!(
+                                        "Removes the bare `{SERVER_NAME}` MCP registration so {label} uses only \
+                                         the `{id}` plugin's server. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                            }
+                            (
+                                Registration::Different {
+                                    command: found,
+                                    scope,
+                                },
+                                PluginServer::Provided(id),
+                            ) => {
+                                plan.claude_hooks_active = true;
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "{label} has two {SERVER_NAME} servers: the {id} plugin's and a \
+                                         `{SERVER_NAME}` registration (`{found}`). Keep one; to keep the plugin's, \
+                                         remove the registration. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![agent.remove_line(scope)],
+                                });
+                            }
+                            (
+                                Registration::Absent,
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: false,
+                                },
+                            ) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line.clone(),
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Migration needed: legacy plugin `{id}` is still enabled and serves the \
+                                         old `{LEGACY_SERVER_NAME}` server instead of `{SERVER_NAME}`. Uninstall \
+                                         the legacy plugin, then install `{CLAUDE_PLUGIN_ID}` (or register directly). \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![
+                                        format!("claude plugin uninstall {id}"),
+                                        format!("claude plugin install {CLAUDE_PLUGIN_ID}"),
+                                        add_line,
+                                    ],
+                                });
+                            }
+                            (
+                                _,
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: true,
+                                },
+                            ) => {
+                                plan.claude_hooks_active = true;
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Migration needed: legacy plugin `{id}` is still enabled alongside \
+                                         `{CLAUDE_PLUGIN_ID}`, leaving duplicate servers. Uninstall `{id}`. \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![format!("claude plugin uninstall {id}")],
+                                });
+                            }
+                            (
+                                Registration::Current { .. } | Registration::Different { .. },
+                                PluginServer::Legacy {
+                                    id,
+                                    has_waylode_plugin: false,
+                                },
+                            ) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line,
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Migration needed: legacy plugin `{id}` is still enabled beside the \
+                                         `{SERVER_NAME}` registration. Uninstall `{id}` to avoid duplicate servers. \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![format!("claude plugin uninstall {id}")],
+                                });
+                            }
+                            (Registration::Absent, PluginServer::None) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "plugin:claude".into(),
+                                    kind: ConnectActionKind::Plugin,
+                                    agent: Some("claude".into()),
+                                    title: format!("Install Waylode plugin for {label}"),
+                                    target: plugin_target,
+                                    state: ConnectActionState::Todo,
+                                    detail: format!(
+                                        "Installs `{CLAUDE_PLUGIN_ID}` for MCP tools, PreToolUse guards, and \
+                                         worktree hooks. If offline or GitHub is blocked, run the MCP fallback \
+                                         command below instead. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![add_line],
+                                });
+                            }
+                            (Registration::Current { scope }, PluginServer::None) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "plugin:claude".into(),
+                                    kind: ConnectActionKind::Plugin,
+                                    agent: Some("claude".into()),
+                                    title: format!("Install Waylode plugin for {label}"),
+                                    target: plugin_target,
+                                    state: ConnectActionState::Todo,
+                                    detail: format!(
+                                        "Upgrades {label} from MCP-only to `{CLAUDE_PLUGIN_ID}` so PreToolUse \
+                                         guards and worktree hooks are active. If offline or GitHub is blocked, \
+                                         your existing MCP registration is kept. {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![add_line],
+                                });
+                                let remove_cmd = agent.remove_line(scope);
+                                plan.actions.push(ConnectAction {
+                                    id: "cleanup-duplicate:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!(
+                                        "Remove duplicate '{SERVER_NAME}' MCP entry from {label}"
+                                    ),
+                                    target: remove_cmd,
+                                    state: ConnectActionState::Todo,
+                                    detail: format!(
+                                        "Removes the bare `{SERVER_NAME}` MCP registration after \
+                                         `{CLAUDE_PLUGIN_ID}` is installed so {label} runs one server, not two. \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: Vec::new(),
+                                });
+                            }
+                            (
+                                Registration::Different {
+                                    command: found,
+                                    scope,
+                                },
+                                PluginServer::None,
+                            ) => {
+                                plan.actions.push(ConnectAction {
+                                    id: "register:claude".into(),
+                                    kind: ConnectActionKind::Register,
+                                    agent: Some("claude".into()),
+                                    title: format!("Register with {label}"),
+                                    target: add_line.clone(),
+                                    state: ConnectActionState::Blocked,
+                                    detail: format!(
+                                        "Left alone: {SERVER_NAME} is already registered with {label} as \
+                                         `{found}`. To use this app's copy instead, run the lines below. \
+                                         {CLAUDE_PROFILE_NOTE}"
+                                    ),
+                                    commands: vec![agent.remove_line(scope), add_line],
+                                });
+                            }
+                        }
+                    } else {
+                        let (state, detail, commands) = match registered {
+                            Registration::Unknown(why) => (
+                                ConnectActionState::Blocked,
+                                format!("Could not check {label}'s registry: {why}"),
+                                Vec::new(),
                             ),
-                            vec![add_line.clone()],
-                        ),
-                        (Registration::Absent, PluginServer::Provided(id)) => (
-                            ConnectActionState::Done,
-                            format!(
-                                "Provided by the {id} plugin, which starts waylode-mcp by name, so it \
-                                 needs ~/.local/bin (the link above) on your shell's PATH. Not registered \
-                                 a second time."
+                            Registration::Absent => (
+                                ConnectActionState::Todo,
+                                format!("Registers {SERVER_NAME} through {label}'s own CLI."),
+                                Vec::new(),
                             ),
-                            Vec::new(),
-                        ),
-                        (
-                            Registration::Absent,
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: false,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled and serves the \
-                                 old `{LEGACY_SERVER_NAME}` server instead of `{SERVER_NAME}`. Uninstall \
-                                 the legacy plugin, then install `waylode@waylode` (or register directly)."
+                            Registration::Current { .. } => (
+                                ConnectActionState::Done,
+                                format!("Already registered with {label}."),
+                                Vec::new(),
                             ),
-                            vec![
-                                format!("claude plugin uninstall {id}"),
-                                "claude plugin install waylode@waylode".into(),
-                                add_line.clone(),
-                            ],
-                        ),
-                        (
-                            _,
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: true,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled alongside \
-                                 `waylode@waylode`, leaving duplicate servers. Uninstall `{id}`."
-                            ),
-                            vec![format!("claude plugin uninstall {id}")],
-                        ),
-                        (
-                            Registration::Current { .. } | Registration::Different { .. },
-                            PluginServer::Legacy {
-                                id,
-                                has_waylode_plugin: false,
-                            },
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Migration needed: legacy plugin `{id}` is still enabled beside the \
-                                 `{SERVER_NAME}` registration. Uninstall `{id}` to avoid duplicate servers."
-                            ),
-                            vec![format!("claude plugin uninstall {id}")],
-                        ),
-                        (
-                            Registration::Current { scope } | Registration::Different { scope, .. },
-                            PluginServer::Provided(id),
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "{label} has two {SERVER_NAME} servers: the {id} plugin's and a \
-                                 `{SERVER_NAME}` registration. Keep one; to keep the plugin's, remove \
-                                 the registration."
-                            ),
-                            vec![agent.remove_line(scope)],
-                        ),
-                        (Registration::Absent, PluginServer::None) => (
-                            ConnectActionState::Todo,
-                            format!("Registers {SERVER_NAME} through {label}'s own CLI."),
-                            Vec::new(),
-                        ),
-                        (Registration::Current { .. }, PluginServer::None) => (
-                            ConnectActionState::Done,
-                            format!("Already registered with {label}."),
-                            Vec::new(),
-                        ),
-                        (
                             Registration::Different {
                                 command: found,
                                 scope,
-                            },
-                            PluginServer::None,
-                        ) => (
-                            ConnectActionState::Blocked,
-                            format!(
-                                "Left alone: {SERVER_NAME} is already registered with {label} as \
-                                 `{found}`. To use this app's copy instead, run the lines below."
+                            } => (
+                                ConnectActionState::Blocked,
+                                format!(
+                                    "Left alone: {SERVER_NAME} is already registered with {label} as \
+                                     `{found}`. To use this app's copy instead, run the lines below."
+                                ),
+                                vec![agent.remove_line(scope), add_line.clone()],
                             ),
-                            vec![agent.remove_line(scope), add_line.clone()],
-                        ),
-                    };
-                    if matches!(agent, IntegrationHost::Claude) {
-                        detail.push(' ');
-                        detail.push_str(CLAUDE_PROFILE_NOTE);
+                        };
+                        plan.actions.push(ConnectAction {
+                            id: format!("register:{}", agent.key()),
+                            kind: ConnectActionKind::Register,
+                            agent: Some(agent.key().to_string()),
+                            title: format!("Register with {}", agent.label()),
+                            target: add_line,
+                            state,
+                            detail,
+                            commands,
+                        });
                     }
-                    plan.actions.push(ConnectAction {
-                        id: format!("register:{}", agent.key()),
-                        kind: ConnectActionKind::Register,
-                        agent: Some(agent.key().to_string()),
-                        title: format!("Register with {}", agent.label()),
-                        target: add_line,
-                        state,
-                        detail,
-                        commands,
-                    });
                     let legacy =
                         registration_for(agent, LEGACY_SERVER_NAME, &program, env.runner, &command);
                     match legacy {
@@ -2299,6 +2479,15 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     " Sets WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
                 );
             }
+            if matches!(agent, IntegrationHost::Claude) {
+                if let Some(action) = plan.actions.iter_mut().find(|a| a.id == "plugin:claude") {
+                    for cmd in &mut action.commands {
+                        if *cmd == plain_add {
+                            *cmd = env_add.clone();
+                        }
+                    }
+                }
+            }
         }
         inspect_antigravity_mcp(env, &mut plan.actions);
         // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
@@ -2400,6 +2589,7 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
 pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     let plan = build_plan(env);
     let mut results = Vec::new();
+    let mut claude_plugin_failed = false;
     for action in &plan.actions {
         let result = match action.state {
             ConnectActionState::Done => ActionResult {
@@ -2426,11 +2616,27 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             Err(e) => Err(e.clone()),
                         }
                     }
+                    ConnectActionKind::Plugin => {
+                        let res = apply_plugin_claude(env);
+                        if res.is_err() {
+                            claude_plugin_failed = true;
+                        }
+                        res
+                    }
                     ConnectActionKind::Register => {
                         if action.id.starts_with("dedup:antigravity:") {
                             apply_antigravity_dedup(env, action)
                         } else if action.id.starts_with("cleanup-legacy:") {
                             apply_cleanup_legacy(env, action)
+                        } else if action.id == "cleanup-duplicate:claude" {
+                            if claude_plugin_failed {
+                                Err(format!(
+                                    "Skipped removing the existing `{SERVER_NAME}` MCP registration \
+                                     because installing `{CLAUDE_PLUGIN_ID}` failed."
+                                ))
+                            } else {
+                                apply_cleanup_duplicate(env, action)
+                            }
                         } else {
                             apply_register(env, action)
                         }
@@ -2455,6 +2661,87 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     ConnectOutcome {
         results,
         plan: build_plan(env),
+    }
+}
+
+/// Installs the Waylode Claude Code plugin (`waylode@waylode`) by adding the
+/// marketplace source and installing the plugin through `claude`.
+fn apply_plugin_claude(env: &ConnectEnv) -> Result<(), String> {
+    let program = crate::devmap::probe_host_cli_with(IntegrationHost::Claude, env.find_tool)
+        .program
+        .ok_or_else(|| "Claude Code is no longer installed".to_string())?;
+    let marketplace_args: Vec<String> = vec![
+        "plugin".into(),
+        "marketplace".into(),
+        "add".into(),
+        CLAUDE_PLUGIN_MARKETPLACE_SOURCE.into(),
+    ];
+    let marketplace_run = env.runner.run(&program, &marketplace_args)?;
+    if !marketplace_run.success {
+        let lower = marketplace_run.output.to_ascii_lowercase();
+        let already_added = lower.contains("already exists") || lower.contains("already added");
+        if !already_added {
+            return Err(format!(
+                "Claude Code could not add the Waylode plugin marketplace: {}",
+                marketplace_run.output.trim()
+            ));
+        }
+    }
+    let install_args: Vec<String> =
+        vec!["plugin".into(), "install".into(), CLAUDE_PLUGIN_ID.into()];
+    let install_run = env.runner.run(&program, &install_args)?;
+    if install_run.success {
+        Ok(())
+    } else {
+        Err(format!(
+            "Claude Code could not install {CLAUDE_PLUGIN_ID}: {}",
+            install_run.output.trim()
+        ))
+    }
+}
+
+/// Removes a duplicate bare `waylode` MCP registration in Claude Code after
+/// re-verifying it points to this app's binary (never removing foreign entries).
+fn apply_cleanup_duplicate(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String> {
+    let key = action.agent.as_deref().unwrap_or_default();
+    let agent = AGENTS
+        .into_iter()
+        .find(|a| a.key() == key)
+        .ok_or_else(|| format!("unknown agent {key}"))?;
+    if !matches!(agent, IntegrationHost::Claude) {
+        return Err(format!(
+            "duplicate cleanup is only supported for Claude Code, got {key}"
+        ));
+    }
+    let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
+        .program
+        .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
+    let command = env
+        .mcp
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let scope = match registration_for(agent, SERVER_NAME, &program, env.runner, &command) {
+        Registration::Current { scope } => scope,
+        Registration::Absent => return Ok(()),
+        Registration::Different { command: found, .. } => {
+            return Err(format!(
+                "refusing to remove foreign `{SERVER_NAME}` registration pointing to `{found}`"
+            ));
+        }
+        Registration::Unknown(why) => {
+            return Err(format!(
+                "could not verify `{SERVER_NAME}` registration: {why}"
+            ));
+        }
+    };
+    let run = env
+        .runner
+        .run(&program, &agent.remove_args_for(SERVER_NAME, scope))?;
+    if run.success {
+        Ok(())
+    } else {
+        Err(format!("{} refused: {}", agent.label(), run.output.trim()))
     }
 }
 

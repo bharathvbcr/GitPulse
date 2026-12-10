@@ -43,6 +43,7 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
     reason: "",
     mcp_path: MCP,
     hook_path: HOOK,
+    claude_hooks_active: false,
     agents_found: ["claude", "codex", "antigravity", "cursor"],
     agent_commands: [
       {
@@ -129,11 +130,20 @@ describe("setup prompt", () => {
     }
   });
 
-  it("offers the Claude Code plugin for hooks through Claude's own plugin commands", () => {
+  it("puts Claude Code plugin install in the primary Claude step before verification", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain(CLAUDE_PLUGIN_MARKETPLACE_ADD);
     expect(text).toContain(CLAUDE_PLUGIN_INSTALL);
     expect(CLAUDE_PLUGIN_INSTALL).toBe("claude plugin install waylode@waylode");
+    const step2 = text.indexOf("2. Connect each agent host");
+    const step3 = text.indexOf("3. Verify it is registered:");
+    const marketplaceIdx = text.indexOf(CLAUDE_PLUGIN_MARKETPLACE_ADD);
+    const installIdx = text.indexOf(CLAUDE_PLUGIN_INSTALL);
+    expect(step2).toBeGreaterThan(-1);
+    expect(marketplaceIdx).toBeGreaterThan(step2);
+    expect(installIdx).toBeGreaterThan(marketplaceIdx);
+    expect(installIdx).toBeLessThan(step3);
+    expect(text).not.toContain("Optional, only if I say yes: Waylode's Claude Code plugin");
   });
 
   it("asks the agent to check ~/.local/bin is on PATH without editing the profile", () => {
@@ -182,24 +192,48 @@ describe("plan wording", () => {
     expect(canConnect(plan({ available: false }))).toBe(false);
   });
 
-  it("does not call a blocked plan connected", () => {
+  it("reports active Claude hooks, warns on MCP-only Claude, and does not call a blocked plan connected", () => {
     expect(connectSummary(plan({ actions: [action({ state: "blocked" })] }))).toContain("left alone");
-    expect(connectSummary(plan({ actions: [action({ state: "done" })] }))).toBe("Connected. Nothing to change.");
+    expect(
+      connectSummary(plan({ claude_hooks_active: true, actions: [action({ state: "done" })] })),
+    ).toBe("Connected. Claude Code plugin hooks are active.");
+    expect(
+      connectSummary(plan({ claude_hooks_active: false, actions: [action({ state: "done" })] })),
+    ).toBe("Connected via MCP only; Claude Code plugin hooks are not active.");
+    expect(
+      connectSummary(
+        plan({ agents_found: ["codex"], claude_hooks_active: false, actions: [action({ state: "done" })] }),
+      ),
+    ).toBe("Connected. Nothing to change.");
     expect(connectSummary(plan({ available: false, reason: "no binary" }))).toBe("no binary");
   });
 
-  it("confirms with every pending action and its path, and skips the ones left alone", () => {
+  it("confirms with every pending action including plugin install and dedup, and skips blocked ones", () => {
     const text = connectConfirmText(
       plan({
         actions: [
           action({}),
-          action({ id: "register:claude", title: "Register with Claude Code", target: "claude mcp add x" }),
+          action({
+            id: "plugin:claude",
+            kind: "plugin",
+            agent: "claude",
+            title: "Install Waylode plugin for Claude Code",
+            target: `${CLAUDE_PLUGIN_MARKETPLACE_ADD} && ${CLAUDE_PLUGIN_INSTALL}`,
+          }),
+          action({
+            id: "cleanup-duplicate:claude",
+            kind: "register",
+            agent: "claude",
+            title: "Remove duplicate 'waylode' MCP entry from Claude Code",
+            target: "claude mcp remove waylode -s user",
+          }),
           action({ id: "link:waylode-hook", title: "Link hook", target: "/h", state: "blocked" }),
         ],
       }),
     );
     expect(text).toContain("/Users/me/.local/bin/waylode-mcp");
-    expect(text).toContain("claude mcp add x");
+    expect(text).toContain(CLAUDE_PLUGIN_INSTALL);
+    expect(text).toContain("claude mcp remove waylode -s user");
     expect(text).not.toContain("Link hook");
   });
 });
@@ -208,12 +242,15 @@ describe("connect UI wiring", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const read = (rel: string) => readFileSync(join(here, "..", rel), "utf8");
 
-  it("asks through the in-app dialog before applying, and offers the prompt", () => {
+  it("asks through the in-app dialog before applying, renders Claude plugin hook status, and offers the prompt", () => {
     const panel = read("components/AgentConnectPanel.svelte");
     expect(panel).toContain("await askConfirm(");
     expect(panel).not.toContain("window.confirm");
     expect(panel).toContain("Copy setup prompt");
     expect(panel).toContain("buildSetupPrompt(plan");
+    expect(panel).toContain('data-testid="claude-plugin-status"');
+    expect(panel).toContain("plan.claude_hooks_active");
+    expect(panel).toContain("waylode-hook");
   });
 
   it("is reachable from Settings, the first-run card and the wizard's done step", () => {
