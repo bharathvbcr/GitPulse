@@ -21,6 +21,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import { discoverRunnerHosts, type DiscoveredHost } from "../../runners/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -133,7 +134,15 @@
   let where = $state<"local" | "ssh">("local");
   let host = $state("");
   let dir = $state("~/");
-  let hosts = $state<string[]>([]);
+  type MaviHostOption = {
+    host: string;
+    label: string;
+    source: "registered" | "ssh_config" | "tailscale";
+    sourceLabel: string;
+    detail: string | null;
+  };
+  let hosts = $state<MaviHostOption[]>([]);
+  let tailscaleNote = $state<string | null>(null);
   let probe = $state<Probe | null>(null);
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
@@ -325,8 +334,70 @@
     caret = promptEl?.selectionStart ?? message.length;
   }
 
+  function buildMaviHostOptions(
+    registered: DiscoveredHost[],
+    sshConfig: DiscoveredHost[],
+    tailscale: DiscoveredHost[],
+  ): MaviHostOption[] {
+    const seen = new Set<string>();
+    const options: MaviHostOption[] = [];
+    const pushUnique = (item: MaviHostOption) => {
+      if (!item.host || seen.has(item.host)) return;
+      seen.add(item.host);
+      options.push(item);
+    };
+    for (const r of registered) {
+      pushUnique({
+        host: r.host,
+        label: r.label,
+        source: "registered",
+        sourceLabel: "Runner",
+        detail: r.label !== r.host ? r.label : r.hostname,
+      });
+    }
+    for (const entry of sshConfig) {
+      pushUnique({
+        host: entry.host,
+        label: entry.label,
+        source: "ssh_config",
+        sourceLabel: entry.registered_runner_id ? "Runner · SSH" : "SSH Config",
+        detail: entry.source_file ?? entry.hostname,
+      });
+    }
+    for (const peer of tailscale) {
+      pushUnique({
+        host: peer.host,
+        label: peer.label,
+        source: "tailscale",
+        sourceLabel: peer.online ? "Tailscale · Online" : "Tailscale",
+        detail: peer.label !== peer.host ? peer.label : null,
+      });
+    }
+    return options;
+  }
+
   onMount(() => {
-    void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    void discoverRunnerHosts()
+      .then((res) => {
+        hosts = buildMaviHostOptions(res.registered ?? [], res.ssh_config ?? [], res.tailscale ?? []);
+        tailscaleNote = res.tailscale_note ?? null;
+      })
+      .catch(() =>
+        maviClient
+          .sshHosts()
+          .then((list) => {
+            hosts = list.map((h) => ({
+              host: h,
+              label: h,
+              source: "ssh_config" as const,
+              sourceLabel: "SSH Config",
+              detail: null,
+            }));
+          })
+          .catch(() => {
+            hosts = [];
+          }),
+      );
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -1158,9 +1229,12 @@
             placeholder="devbox or me@devbox.lan"
             autocomplete="off"
             spellcheck="false"
+            data-testid="mavi-ssh-host-input"
           />
           <datalist id="mavi-ssh-hosts">
-            {#each hosts as h (h)}<option value={h}></option>{/each}
+            {#each hosts as item (item.host)}
+              <option value={item.host}>{item.sourceLabel}{item.detail ? ` · ${item.detail}` : ""}</option>
+            {/each}
           </datalist>
         </label>
         <label class="grid gap-1 min-w-0">
@@ -1168,6 +1242,25 @@
           <input class="gp-field font-mono w-full" bind:value={dir} placeholder="~/code/app" spellcheck="false" />
         </label>
       </div>
+      {#if hosts.length > 0}
+        <div class="flex flex-wrap items-center gap-1.5" data-testid="mavi-discovered-hosts">
+          {#each hosts.slice(0, 12) as item (item.host)}
+            <button
+              type="button"
+              class="gp-chip cursor-pointer hover:border-accent/60"
+              data-tone={host === item.host ? "ok" : "neutral"}
+              onclick={() => (host = item.host)}
+              title={item.detail ? `${item.sourceLabel} (${item.detail})` : item.sourceLabel}
+            >
+              <span class="font-mono">{item.host}</span>
+              <span class="text-textMuted">· {item.sourceLabel}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+      {#if tailscaleNote}
+        <p class="text-micro text-textMuted" data-testid="mavi-tailscale-note">{tailscaleNote}</p>
+      {/if}
       <div class="flex flex-wrap items-center gap-2.5">
         <button type="button" class="gp-btn" disabled={!host.trim() || probing} onclick={check}>
           {#if probing}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if} Check connection

@@ -6,6 +6,8 @@ import { ptyBus } from "../terminal/ptyBus.tauri";
 export type Origin = "user" | "provisioned";
 /** Mirrors `SessionState` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
 export type SessionState = "starting" | "active" | "stop_pending" | "ended";
+/** Mirrors `HostSource` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
+export type HostSource = "ssh_config" | "tailscale" | "registered";
 export type CheckStatus = "pass" | "fail" | "not_run";
 
 export const RUNNER_LAUNCHERS = ["claude", "codex"] as const;
@@ -48,9 +50,35 @@ export interface RunnerView {
   origin: Origin;
   added_at: string;
   target: string;
+  host_key_fingerprint: string | null;
+  aliases: string[];
   last_probe: RunnerProbe | null;
   last_used_at: string | null;
   sessions: number;
+}
+
+export interface DiscoveredHost {
+  host: string;
+  label: string;
+  source: HostSource;
+  hostname: string | null;
+  user: string | null;
+  port: number | null;
+  source_file: string | null;
+  online: boolean | null;
+  ssh_capable: boolean | null;
+  tailscale_ips: string[];
+  registered_runner_id: string | null;
+  registered_runner_label: string | null;
+}
+
+export interface DiscoveredHosts {
+  ssh_config: DiscoveredHost[];
+  tailscale: DiscoveredHost[];
+  registered: DiscoveredHost[];
+  tailscale_available: boolean;
+  tailscale_note: string | null;
+  ssh_config_truncated: boolean;
 }
 
 export interface RunnerSession {
@@ -217,6 +245,10 @@ export function getRunnerStatus(): Promise<RunnerStatus> {
 
 export function listRunners(): Promise<RunnerView[]> {
   return invoke<RunnerView[]>("cmd_runner_list");
+}
+
+export function discoverRunnerHosts(): Promise<DiscoveredHosts> {
+  return invoke<DiscoveredHosts>("cmd_runner_discover_hosts");
 }
 
 export function addRunner(

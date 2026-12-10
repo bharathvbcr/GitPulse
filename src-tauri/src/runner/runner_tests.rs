@@ -2116,6 +2116,8 @@ fn a_registry_entry_is_what_the_view_shows() {
             known_hosts_file: Some("/a/known_hosts".into()),
         },
         target: "me@10.0.0.2:22".into(),
+        host_key_fingerprint: None,
+        aliases: Vec::new(),
         provisioner: None,
         last_probe: None,
         tools: None,
@@ -3309,6 +3311,8 @@ fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
                 .map(str::to_string),
         },
         target: "fake@mini.test:22".into(),
+        host_key_fingerprint: None,
+        aliases: Vec::new(),
         provisioner: None,
         last_probe: None,
         tools: None,
@@ -3471,6 +3475,8 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
                 ),
             },
             target: "runner@10.0.0.9:22".into(),
+            host_key_fingerprint: None,
+            aliases: Vec::new(),
             provisioner: Some(registry::ProvisionerRecord {
                 kind: "ephemeral_cloud".into(),
                 resource_id: "vm-res-1".into(),
@@ -5194,4 +5200,151 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+#[cfg(unix)]
+#[test]
+fn adding_second_alias_with_same_host_key_merges_instead_of_duplicating() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+    w.host_key("mini.local", HOST_KEY);
+    w.machine("mini.ts.net", FAKE_DF);
+    w.host_key("mini.ts.net", HOST_KEY);
+    let first = w
+        .service
+        .add("mini.local", Some("Mac mini"), Some(HOST_KEY))
+        .expect("first alias adds runner");
+    assert_eq!(first.alias, "mini.local");
+    assert_eq!(
+        first.host_key_fingerprint.as_deref(),
+        Some(HOST_KEY_FINGERPRINT)
+    );
+    assert!(first.aliases.is_empty());
+
+    let merged = w
+        .service
+        .add("mini.ts.net", Some("Mac mini TS"), Some(HOST_KEY))
+        .expect("matching host key merges onto existing runner");
+    assert_eq!(merged.id, first.id);
+    assert_eq!(merged.alias, "mini.local");
+    assert_eq!(merged.aliases, vec!["mini.ts.net".to_string()]);
+    assert_eq!(
+        merged.host_key_fingerprint.as_deref(),
+        Some(HOST_KEY_FINGERPRINT)
+    );
+
+    let file = w.registry();
+    assert_eq!(
+        file.runners.len(),
+        1,
+        "no duplicate runner row in runners.json"
+    );
+    assert_eq!(file.runners[0].aliases, vec!["mini.ts.net".to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn different_host_key_for_existing_alias_fails_with_host_key_changed_and_writes_nothing() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+    w.host_key("mini.local", HOST_KEY);
+    let first = w
+        .service
+        .add("mini.local", Some("Mac mini"), Some(HOST_KEY))
+        .expect("first alias adds runner");
+    let before_json = std::fs::read_to_string(w.root().join(registry::FILE_NAME)).unwrap();
+    let before_pins = pinned_files(&w).len();
+
+    let err = w
+        .service
+        .add("mini.local", Some("Mac mini"), Some(OTHER_HOST_KEY));
+    assert_eq!(code_of(err), Code::HostKeyChanged);
+
+    let after_json = std::fs::read_to_string(w.root().join(registry::FILE_NAME)).unwrap();
+    assert_eq!(
+        before_json, after_json,
+        "runners.json must remain unchanged"
+    );
+    assert_eq!(
+        pinned_files(&w).len(),
+        before_pins,
+        "no new known_hosts file written"
+    );
+    assert_eq!(w.registry().runners[0].id, first.id);
+}
+
+#[cfg(unix)]
+#[test]
+fn discover_hosts_combines_ssh_includes_tailscale_and_registered_runners() {
+    let w = World::new();
+    w.machine("mini.local", FAKE_DF);
+    w.host_key("mini.local", HOST_KEY);
+    let added = w
+        .service
+        .add("mini.local", Some("Mac mini"), Some(HOST_KEY))
+        .expect("register runner");
+
+    let home = TempDir::new().unwrap();
+    let ssh_dir = home.path().join(".ssh");
+    let conf_d = ssh_dir.join("config.d");
+    std::fs::create_dir_all(&conf_d).unwrap();
+    std::fs::write(
+        ssh_dir.join("config"),
+        "Include config.d/*.conf\n\nHost mini.local\n  HostName 192.168.1.5\n  User alice\n",
+    )
+    .unwrap();
+    std::fs::write(
+        conf_d.join("work.conf"),
+        "Host included-box\n  HostName 10.10.0.4\n  Port 2222\n",
+    )
+    .unwrap();
+
+    let ts = super::transport::tailscale::TailscaleDiscovery {
+        available: true,
+        peers: vec![super::transport::tailscale::TailscalePeer {
+            host: "mini.ts.net".into(),
+            dns_name: Some("mini.ts.net".into()),
+            tailscale_ips: vec!["100.64.0.5".into()],
+            host_name: "mac-mini".into(),
+            os: Some("macOS".into()),
+            online: true,
+            ssh_capable: true,
+        }],
+        status_note: None,
+    };
+
+    let discovered =
+        w.service
+            .discover_hosts_with(Some(&ssh_dir.join("config")), Some(home.path()), ts);
+    assert!(discovered.tailscale_available);
+    assert_eq!(discovered.tailscale.len(), 1);
+    assert_eq!(discovered.tailscale[0].host, "mini.ts.net");
+    assert_eq!(discovered.ssh_config.len(), 2);
+    assert!(discovered
+        .ssh_config
+        .iter()
+        .any(|h| h.host == "included-box" && h.port == Some(2222)));
+    let reg_ssh = discovered
+        .ssh_config
+        .iter()
+        .find(|h| h.host == "mini.local")
+        .expect("mini.local discovered");
+    assert_eq!(
+        reg_ssh.registered_runner_id.as_deref(),
+        Some(added.id.as_str())
+    );
+    assert_eq!(discovered.registered.len(), 1);
+
+    // Graceful degradation when Tailscale is unavailable
+    let no_ts = super::transport::tailscale::TailscaleDiscovery {
+        available: false,
+        peers: Vec::new(),
+        status_note: Some("Tailscale CLI not found.".into()),
+    };
+    let degraded =
+        w.service
+            .discover_hosts_with(Some(&ssh_dir.join("config")), Some(home.path()), no_ts);
+    assert!(!degraded.tailscale_available);
+    assert!(degraded.tailscale_note.is_some());
+    assert_eq!(degraded.ssh_config.len(), 2);
 }

@@ -19,13 +19,9 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -356,54 +352,11 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
 }
 
 /// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
+/// `!`) are skipped because they name no machine. Delegates to
+/// `runner::transport::config_parse` (single SSH transport owner).
+#[cfg(test)]
 pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
-}
-
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+    crate::runner::transport::config_parse::parse_config_text(text)
 }
 
 /// What a probe of a host and directory found.

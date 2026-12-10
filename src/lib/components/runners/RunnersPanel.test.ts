@@ -14,11 +14,22 @@ describe("RunnersPanel", () => {
     expect(body).toContain('data-testid="runners-panel"');
     expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
     expect(body).not.toContain("zero sign-in");
+    expect(body).toContain('data-testid="runner-discovery-picker"');
+    expect(body).toContain('data-testid="discovery-tab-ssh"');
+    expect(body).toContain('data-testid="discovery-tab-tailscale"');
     expect(body).toContain('data-testid="runner-alias-input"');
     expect(body).toContain('data-testid="runner-hostkey-input"');
     expect(body).toContain("no TOFU");
     expect(body).toContain('data-testid="cloud-profile-input"');
     expect(body).toContain('data-testid="provision-create-btn"');
+  });
+
+  it("wires discovery picker, merged aliases display, and host-key merge notice", () => {
+    expect(source).toContain("discoverRunnerHosts");
+    expect(source).toContain("pickDiscoveredHost");
+    expect(source).toContain('data-testid="runner-aliases"');
+    expect(source).toContain("Merged alias");
+    expect(source).toContain('data-testid="tailscale-status-note"');
   });
 
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {

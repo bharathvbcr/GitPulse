@@ -5,8 +5,8 @@ use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
-    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted,
-    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, DiscoveredHosts, ProvisionBudgetView, RunnerProbe, RunnerSession,
+    RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 
@@ -62,6 +62,13 @@ pub async fn cmd_runner_status() -> Result<RunnerStatus, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
+}
+
+/// Discovers SSH host candidates from `~/.ssh/config` (including `Include`
+/// files), read-only Tailscale peer status, and registered runners.
+#[tauri::command(async)]
+pub async fn cmd_runner_discover_hosts() -> Result<DiscoveredHosts, IpcError> {
+    off_thread(|| Ok(RunnerService::global().discover_hosts())).await
 }
 
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).

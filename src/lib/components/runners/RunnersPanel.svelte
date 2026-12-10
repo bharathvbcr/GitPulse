@@ -27,6 +27,7 @@
     bringBackRunnerSession,
     cleanupRunnerSession,
     createProvisionedVm,
+    discoverRunnerHosts,
     formatCentsUsd,
     formatRunnerBytes,
     getCloudVmsConfig,
@@ -58,6 +59,8 @@
     type CloudVmView,
     type CloudVmsConfigInput,
     type CloudVmsConfigView,
+    type DiscoveredHost,
+    type DiscoveredHosts,
     type ProvisionBudgetView,
     type RunnerLauncher,
     type RunnerPermissionMode,
@@ -89,6 +92,9 @@
   let newAlias = $state("");
   let newLabel = $state("");
   let newHostKey = $state("");
+  let discovered = $state<DiscoveredHosts | null>(null);
+  let discoveryLoading = $state(false);
+  let discoveryTab = $state<"ssh" | "tailscale">("ssh");
 
   // Start session form
   let startRunnerId = $state("");
@@ -152,8 +158,29 @@
     } finally {
       loading = false;
     }
-    // After the rest has rendered: the approvals read asks ssh about every approved host.
+    // After the rest has rendered: approvals and host discovery ask external tools.
     void refreshApprovals();
+    void refreshDiscoveredHosts();
+  }
+
+  async function refreshDiscoveredHosts() {
+    discoveryLoading = true;
+    try {
+      discovered = await discoverRunnerHosts();
+    } catch {
+      discovered = null;
+    } finally {
+      discoveryLoading = false;
+    }
+  }
+
+  function pickDiscoveredHost(candidate: DiscoveredHost) {
+    newAlias = candidate.host;
+    if (!newLabel.trim() || newLabel === newAlias) {
+      newLabel = candidate.label || candidate.host;
+    }
+    error = null;
+    notice = `Selected "${candidate.host}". Confirm its host key when you click Add runner.`;
   }
 
   $effect(() => {
@@ -166,11 +193,13 @@
 
   async function handleAddRunner(event: SubmitEvent) {
     event.preventDefault();
-    if (!newAlias.trim()) {
+    const submittedAlias = newAlias.trim();
+    if (!submittedAlias) {
       error = "Enter an ~/.ssh/config Host alias.";
       return;
     }
-    if (!isValidHostPublicKeyFormat(newHostKey)) {
+    const trimmedKey = newHostKey.trim();
+    if (trimmedKey && !isValidHostPublicKeyFormat(trimmedKey)) {
       error = "A pinned SSH host public key (<type> <base64>) is required — Waylode never trusts on first connection (no TOFU).";
       return;
     }
@@ -178,13 +207,20 @@
     error = null;
     notice = null;
     try {
-      const added = await addRunner(newAlias, newLabel || null, newHostKey);
-      runners = [...runners, added];
+      const added = await addRunner(submittedAlias, newLabel || null, trimmedKey || null);
+      const wasMerged = runners.some((r) => r.id === added.id);
+      if (wasMerged) {
+        runners = runners.map((r) => (r.id === added.id ? added : r));
+        notice = `Merged alias "${submittedAlias}" onto existing runner "${added.label}" (${added.alias}) — verified matching host key.`;
+      } else {
+        runners = [...runners, added];
+        notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      }
       if (!startRunnerId) startRunnerId = added.id;
       newAlias = "";
       newLabel = "";
       newHostKey = "";
-      notice = `Added SSH runner "${added.label}" with pinned host key.`;
+      void refreshDiscoveredHosts();
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -511,6 +547,123 @@
         <span>BYOK SSH Runners ({runners.length})</span>
       </h4>
 
+      <div class="gp-card p-3 flex flex-col gap-2 bg-background/50" data-testid="runner-discovery-picker">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-1" role="tablist" aria-label="Discover SSH hosts">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={discoveryTab === "ssh"}
+              class="gp-btn"
+              data-size="sm"
+              data-variant={discoveryTab === "ssh" ? "primary" : "ghost"}
+              onclick={() => (discoveryTab = "ssh")}
+              data-testid="discovery-tab-ssh"
+            >
+              SSH Config ({discovered?.ssh_config.length ?? 0})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={discoveryTab === "tailscale"}
+              class="gp-btn"
+              data-size="sm"
+              data-variant={discoveryTab === "tailscale" ? "primary" : "ghost"}
+              onclick={() => (discoveryTab = "tailscale")}
+              data-testid="discovery-tab-tailscale"
+            >
+              Tailscale ({discovered?.tailscale.length ?? 0})
+            </button>
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            disabled={discoveryLoading}
+            onclick={() => void refreshDiscoveredHosts()}
+            data-testid="discovery-refresh-btn"
+          >
+            <RefreshCw size={10} class={discoveryLoading ? "animate-spin" : ""} />
+            <span>Scan</span>
+          </button>
+        </div>
+
+        {#if discoveryTab === "ssh"}
+          {#if discovered && discovered.ssh_config.length > 0}
+            <ul class="flex flex-col gap-1 max-h-36 overflow-y-auto" data-testid="discovery-ssh-list">
+              {#each discovered.ssh_config as item (item.host)}
+                <li>
+                  <button
+                    type="button"
+                    class="w-full text-left px-2 py-1.5 rounded border border-border/60 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
+                    onclick={() => pickDiscoveredHost(item)}
+                    data-testid="discovery-host-option"
+                  >
+                    <span class="min-w-0 truncate">
+                      <span class="font-mono font-medium text-textPrimary">{item.host}</span>
+                      {#if item.hostname && item.hostname !== item.host}
+                        <span class="text-textMuted font-mono ml-1.5">
+                          {item.user ? `${item.user}@` : ""}{item.hostname}{item.port && item.port !== 22 ? `:${item.port}` : ""}
+                        </span>
+                      {/if}
+                      {#if item.source_file}
+                        <span class="text-textMuted ml-1.5">· {item.source_file}</span>
+                      {/if}
+                    </span>
+                    {#if item.registered_runner_id}
+                      <span class="gp-chip shrink-0" data-tone="ok">Registered</span>
+                    {/if}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-micro text-textMuted">
+              {discoveryLoading ? "Scanning ~/.ssh/config and Include files…" : "No concrete hosts found in ~/.ssh/config. You can still type an alias below."}
+            </p>
+          {/if}
+        {:else}
+          {#if discovered?.tailscale_note}
+            <p class="text-micro text-textMuted" data-testid="tailscale-status-note">{discovered.tailscale_note}</p>
+          {/if}
+          {#if discovered && discovered.tailscale.length > 0}
+            <ul class="flex flex-col gap-1 max-h-36 overflow-y-auto" data-testid="discovery-tailscale-list">
+              {#each discovered.tailscale as peer (peer.host)}
+                <li>
+                  <button
+                    type="button"
+                    class="w-full text-left px-2 py-1.5 rounded border border-border/60 hover:bg-surface/80 flex items-center justify-between gap-2 text-micro"
+                    onclick={() => pickDiscoveredHost(peer)}
+                    data-testid="discovery-host-option"
+                  >
+                    <span class="min-w-0 truncate">
+                      <span class="font-medium text-textPrimary">{peer.label}</span>
+                      <span class="font-mono text-textMuted ml-1.5">{peer.host}</span>
+                    </span>
+                    <span class="flex items-center gap-1 shrink-0">
+                      <span class="gp-chip" data-tone={peer.online ? "ok" : "neutral"}>
+                        {peer.online ? "Online" : "Offline"}
+                      </span>
+                      {#if peer.ssh_capable}
+                        <span class="gp-chip" data-tone="neutral">SSH</span>
+                      {/if}
+                      {#if peer.registered_runner_id}
+                        <span class="gp-chip" data-tone="ok">Registered</span>
+                      {/if}
+                    </span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {:else if !discovered?.tailscale_note}
+            <p class="text-micro text-textMuted">
+              {discoveryLoading ? "Checking Tailscale peers…" : "No Tailscale peers found."}
+            </p>
+          {/if}
+        {/if}
+      </div>
+
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleAddRunner}>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
           <input
@@ -532,13 +685,13 @@
         <input
           type="text"
           class="gp-field font-mono text-micro"
-          placeholder="Pinned host public key (e.g. ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA…)"
+          placeholder="Pinned host public key (optional if confirmed via native scan, e.g. ssh-ed25519 AAAA…)"
           bind:value={newHostKey}
           aria-label="Pinned SSH host public key"
           data-testid="runner-hostkey-input"
         />
         <div class="flex items-center justify-between gap-2">
-          <span class="text-micro text-textMuted">Out-of-band host key required (no TOFU).</span>
+          <span class="text-micro text-textMuted">Host key fingerprint is always confirmed in a native dialog (no TOFU).</span>
           <button
             type="submit"
             class="gp-btn"
@@ -567,6 +720,14 @@
                     {runner.label} <span class="text-micro font-mono text-textMuted">({runner.alias})</span>
                   </div>
                   <div class="text-micro text-textMuted font-mono truncate">{runner.target} · {runner.origin}</div>
+                  {#if runner.aliases && runner.aliases.length > 0}
+                    <div class="flex flex-wrap items-center gap-1 mt-1" data-testid="runner-aliases">
+                      <span class="text-micro text-textMuted">Also:</span>
+                      {#each runner.aliases as alt (alt)}
+                        <span class="gp-chip font-mono" data-tone="neutral">{alt}</span>
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
                   <button
