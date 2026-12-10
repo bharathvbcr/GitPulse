@@ -1712,6 +1712,7 @@ impl Inner {
                 Request::Hello {
                     protocol: PROTOCOL,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    grant: crate::local_grant::grant_from_env().ok().flatten(),
                 },
                 &[],
                 CALL_DEADLINE,
@@ -2493,6 +2494,7 @@ impl Inner {
                     Request::Hello {
                         protocol: current,
                         build: crate::updates::CURRENT_VERSION.to_owned(),
+                        grant: crate::local_grant::grant_from_env().ok().flatten(),
                     },
                 )
                 .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
@@ -2555,6 +2557,7 @@ impl Inner {
                 Request::Hello {
                     protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
+                    grant: crate::local_grant::grant_from_env().ok().flatten(),
                 },
             )
             .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
@@ -2824,6 +2827,7 @@ mod sweep_tests {
             Request::Hello {
                 protocol: PROTOCOL,
                 build: String::new(),
+                grant: None,
             },
             &[],
             Duration::from_millis(300),

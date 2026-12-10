@@ -27,6 +27,10 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
 /// every `SignedSteeringConfirm` (Opus review #23).
 pub const STEERING_SIGNING_DOMAIN: &[u8] = b"gitpulse-steering/v1\n";
 
+/// Domain prefix prepended to canonical JSON before Ed25519 signing/verification of
+/// every [`crate::wire::LocalCapabilityGrant`].
+pub const LOCAL_GRANT_SIGNING_DOMAIN: &[u8] = b"waylode-local-grant/v1\n";
+
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -425,6 +429,71 @@ pub fn steering_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(STEERING_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(STEERING_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Computes the exact Ed25519 signing payload for a [`crate::wire::LocalCapabilityGrant`]:
+/// `LOCAL_GRANT_SIGNING_DOMAIN || canonical_json({ allowed_ipc_ops, allowed_mcp_profiles, allowed_repos, caller_id, expires_at, grant_id, issued_at, role })`.
+pub fn local_grant_signing_bytes(grant: &crate::wire::LocalCapabilityGrant) -> Result<Vec<u8>> {
+    validate_non_empty_id(&grant.grant_id, "grant_id", 128)?;
+    validate_non_empty_id(&grant.caller_id, "caller_id", 128)?;
+
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "grant_id".to_string(),
+        Value::String(grant.grant_id.clone()),
+    );
+    map.insert(
+        "caller_id".to_string(),
+        Value::String(grant.caller_id.clone()),
+    );
+    map.insert(
+        "role".to_string(),
+        Value::String(grant.role.as_str().to_string()),
+    );
+    map.insert(
+        "allowed_mcp_profiles".to_string(),
+        Value::Array(
+            grant
+                .allowed_mcp_profiles
+                .iter()
+                .map(|s| Value::String(s.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "allowed_repos".to_string(),
+        Value::Array(
+            grant
+                .allowed_repos
+                .iter()
+                .map(|s| Value::String(s.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "allowed_ipc_ops".to_string(),
+        Value::Array(
+            grant
+                .allowed_ipc_ops
+                .iter()
+                .map(|s| Value::String(s.clone()))
+                .collect(),
+        ),
+    );
+    map.insert(
+        "issued_at".to_string(),
+        Value::Number(grant.issued_at.into()),
+    );
+    map.insert(
+        "expires_at".to_string(),
+        Value::Number(grant.expires_at.into()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(LOCAL_GRANT_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(LOCAL_GRANT_SIGNING_DOMAIN);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

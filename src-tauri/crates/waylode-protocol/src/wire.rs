@@ -668,3 +668,130 @@ pub enum ControlPlaneEvent {
         ts_ms: i64,
     },
 }
+
+// ---------------------------------------------------------------------------
+// Unified Local Ed25519 Capability Grants
+// ---------------------------------------------------------------------------
+
+/// Maximum lifetime of a local capability grant (4 hours in seconds).
+pub const MAX_LOCAL_GRANT_TTL_SECS: i64 = 4 * 60 * 60;
+
+/// Default lifetime of a short-lived local capability grant (15 minutes in seconds).
+pub const DEFAULT_LOCAL_GRANT_TTL_SECS: i64 = 15 * 60;
+
+/// Authorization role encoded in a signed [`LocalCapabilityGrant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalGrantRole {
+    /// Full interactive controller (may `SetRole(Controller)`, `Write`, `Resize`, `Spawn`, `Kill`).
+    Controller,
+    /// Read-only observer (may attach/read output only; cannot `SetRole(Controller)`, `Write`, `Resize`, `Spawn`, or `Kill`).
+    Observer,
+    /// Observer explicitly granted `FitToPhone` resize capability (may `SetRole(Controller)` for resize and `Resize`, but cannot `Write`, `Spawn`, or `Kill`).
+    ObserverResize,
+    /// Scoped local coding agent (governed by `allowed_mcp_profiles`, `allowed_repos`, and `allowed_ipc_ops`).
+    Agent,
+}
+
+impl LocalGrantRole {
+    /// Canonical lowercase wire representation of this role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Observer => "observer",
+            Self::ObserverResize => "observer_resize",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Short-lived Ed25519-signed local capability grant issued by the desktop owner
+/// or headless daemon and verified uniformly across `waylode-ptyd`, `waylode-mcp`,
+/// and desktop IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalCapabilityGrant {
+    /// Globally unique grant identifier (UUID/ULID), used for audit logs and immediate revocation.
+    pub grant_id: String,
+    /// Logical caller identity (e.g. `"desktop-owner"`, `"agent:claude:session-1"`, `"mobile-ssh:iphone"`).
+    pub caller_id: String,
+    /// Role governing `waylode-ptyd` elevation and local privileges.
+    pub role: LocalGrantRole,
+    /// Allowed `waylode-mcp` profile names (e.g. `["core"]`, `["core", "git"]`, `["full"]`).
+    #[serde(default)]
+    pub allowed_mcp_profiles: Vec<String>,
+    /// Allowed absolute repository root paths. Empty means no repository-scoped operations are permitted.
+    #[serde(default)]
+    pub allowed_repos: Vec<String>,
+    /// Allowed desktop IPC operations (e.g. `"agent_deliver"`, `"browse"`, `"terminal_orchestrate"`).
+    #[serde(default)]
+    pub allowed_ipc_ops: Vec<String>,
+    /// Unix epoch seconds when the grant was issued.
+    pub issued_at: i64,
+    /// Unix epoch seconds when the grant expires (`expires_at - issued_at <= MAX_LOCAL_GRANT_TTL_SECS`).
+    pub expires_at: i64,
+    /// Standard base64-encoded 64-byte Ed25519 signature over canonical JSON claims.
+    pub signature_b64: String,
+}
+
+impl LocalCapabilityGrant {
+    /// Returns `true` if this grant carries full `waylode-ptyd` controller authority
+    /// (`Write`, `Spawn`, `Kill`, `StopAll`, `Limit`, `Stall`, `Hold`, `Resize`, `SetRole`).
+    pub const fn allows_ptyd_controller(&self) -> bool {
+        matches!(self.role, LocalGrantRole::Controller)
+    }
+
+    /// Returns `true` if this grant carries `waylode-ptyd` resize / `FitToPhone` authority.
+    pub const fn allows_ptyd_resize(&self) -> bool {
+        matches!(
+            self.role,
+            LocalGrantRole::Controller | LocalGrantRole::ObserverResize
+        )
+    }
+
+    /// Returns `true` if `op` (e.g. `"agent_deliver"`, `"browse"`, `"terminal_orchestrate"`)
+    /// is explicitly permitted by `allowed_ipc_ops`.
+    pub fn allows_ipc_op(&self, op: &str) -> bool {
+        self.allowed_ipc_ops
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(op))
+    }
+
+    /// Returns `true` if `candidate` is an absolute path within one of `allowed_repos`,
+    /// rejecting path traversal (`..`) and prefix-collision paths (e.g. `/tmp/repo2` vs `/tmp/repo`).
+    pub fn allows_repo(&self, candidate: &str) -> bool {
+        use std::path::{Component, Path, PathBuf};
+
+        fn normalize(raw: &str) -> Option<PathBuf> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            if !p.is_absolute() {
+                return None;
+            }
+            let mut normalized = PathBuf::new();
+            for comp in p.components() {
+                match comp {
+                    Component::ParentDir => return None,
+                    Component::CurDir => {}
+                    other => normalized.push(other),
+                }
+            }
+            if let Ok(canon) = std::fs::canonicalize(&normalized) {
+                Some(canon)
+            } else {
+                Some(normalized)
+            }
+        }
+
+        let Some(target) = normalize(candidate) else {
+            return false;
+        };
+        self.allowed_repos
+            .iter()
+            .filter_map(|allowed| normalize(allowed))
+            .any(|allowed_root| target.starts_with(&allowed_root))
+    }
+}

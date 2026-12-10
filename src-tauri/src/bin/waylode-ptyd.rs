@@ -129,11 +129,21 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
         eprintln!("waylode-ptyd: the application config directory is unavailable; pass --dir");
         return host::server::exit_code::FAILED;
     };
-    host::server::serve(host::server::ServeConfig {
-        dir,
-        idle_exit: idle_exit.unwrap_or(host::server::DEFAULT_IDLE_EXIT),
-        wakeups: None,
-    })
+    let grant_verifier = match waylode_lib::local_grant::LocalGrantVerifier::from_env() {
+        Ok(verifier) => verifier,
+        Err(error) => {
+            eprintln!("waylode-ptyd: invalid local grant verifier configuration: {error}");
+            return host::server::exit_code::FAILED;
+        }
+    };
+    host::server::serve_with_verifier(
+        host::server::ServeConfig {
+            dir,
+            idle_exit: idle_exit.unwrap_or(host::server::DEFAULT_IDLE_EXIT),
+            wakeups: None,
+        },
+        grant_verifier,
+    )
 }
 
 #[cfg(not(unix))]

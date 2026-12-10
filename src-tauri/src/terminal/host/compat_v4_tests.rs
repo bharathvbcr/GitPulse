@@ -18,6 +18,7 @@ fn the_requests_are_the_bytes_a_v4_host_was_built_to_read() {
             Request::Hello {
                 protocol: 4,
                 build: "1.2.3".into(),
+                grant: None,
             },
             1,
             r#"{"id":1,"op":"hello","protocol":4,"build":"1.2.3"}"#,

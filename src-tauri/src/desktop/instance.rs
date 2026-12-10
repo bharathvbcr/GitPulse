@@ -633,6 +633,8 @@ struct Hello {
 struct Envelope {
     v: u32,
     request: Request,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -969,7 +971,19 @@ impl Secondary {
     /// held while the caller works out what to send, which the owner allows
     /// for up to [`HANDLER_TIMEOUT`].
     pub fn forward(self, request: &Request) -> Result<(), String> {
-        self.exchange(request, HANDLER_TIMEOUT).map(|_| ())
+        self.exchange_with_grant(request, HANDLER_TIMEOUT, None)
+            .map(|_| ())
+    }
+
+    /// Hands the owner `request` accompanied by an explicit signed
+    /// [`waylode_protocol::wire::LocalCapabilityGrant`].
+    pub fn forward_with_grant(
+        self,
+        request: &Request,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    ) -> Result<(), String> {
+        self.exchange_with_grant(request, HANDLER_TIMEOUT, grant)
+            .map(|_| ())
     }
 
     /// Asks the owner for a verdict on a command: the answer is the owner's
@@ -1018,12 +1032,22 @@ impl Secondary {
         id: &str,
         call: crate::terminal::orchestrate::OrchestrateCall,
     ) -> Result<serde_json::Value, String> {
+        self.orchestrate_with_grant(id, call, None)
+    }
+
+    /// Same as [`Self::orchestrate`] with an explicit signed capability grant.
+    pub fn orchestrate_with_grant(
+        self,
+        id: &str,
+        call: crate::terminal::orchestrate::OrchestrateCall,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    ) -> Result<serde_json::Value, String> {
         let within = call.reply_deadline();
         let request = Request::TerminalOrchestrate {
             id: id.to_owned(),
             call,
         };
-        self.answered(&request, within)
+        self.answered_with_grant(&request, within, grant)
     }
 
     /// Asks the owner to deliver an A2A peer message or spawn an unattended
@@ -1034,10 +1058,20 @@ impl Secondary {
         request: &Request,
         within: Duration,
     ) -> Result<serde_json::Value, String> {
+        self.agent_deliver_with_grant(request, within, None)
+    }
+
+    /// Same as [`Self::agent_deliver`] with an explicit signed capability grant.
+    pub fn agent_deliver_with_grant(
+        self,
+        request: &Request,
+        within: Duration,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    ) -> Result<serde_json::Value, String> {
         if !matches!(request, Request::AgentDeliver { .. }) {
             return Err("not an agent deliver request".into());
         }
-        self.answered(request, within)
+        self.answered_with_grant(request, within, grant)
     }
 
     /// Asks the owner to snapshot refs and working-tree changes before a gated
@@ -1106,10 +1140,19 @@ impl Secondary {
     }
 
     fn answered(self, request: &Request, within: Duration) -> Result<serde_json::Value, String> {
+        self.answered_with_grant(request, within, None)
+    }
+
+    fn answered_with_grant(
+        self,
+        request: &Request,
+        within: Duration,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    ) -> Result<serde_json::Value, String> {
         let id = request
             .answered_id()
             .ok_or("this request is not answered on its connection")?;
-        let ack = self.exchange(request, within)?;
+        let ack = self.exchange_with_grant(request, within, grant)?;
         if ack.id.as_deref() != Some(id) {
             return Err("the answer names another request".into());
         }
@@ -1117,27 +1160,55 @@ impl Secondary {
             .ok_or_else(|| "the answer carries no verdict".into())
     }
 
-    fn exchange(self, request: &Request, within: Duration) -> Result<Ack, String> {
-        self.exchange_reaching(request, within, None)
+    fn exchange_with_grant(
+        self,
+        request: &Request,
+        within: Duration,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
+    ) -> Result<Ack, String> {
+        self.exchange_reaching_with_grant(request, within, None, grant)
             .map_err(|failure| failure.why)
     }
 
     /// [`Self::exchange`] saying how far it got when it failed. `sent` is set
     /// right after the request is completely written.
     fn exchange_reaching(
+        self,
+        request: &Request,
+        within: Duration,
+        sent: Option<&AtomicBool>,
+    ) -> Result<Ack, AskFailure> {
+        self.exchange_reaching_with_grant(request, within, sent, None)
+    }
+
+    fn exchange_reaching_with_grant(
         mut self,
         request: &Request,
         within: Duration,
         sent: Option<&AtomicBool>,
+        grant: Option<waylode_protocol::wire::LocalCapabilityGrant>,
     ) -> Result<Ack, AskFailure> {
         request.validate().map_err(AskFailure::not_sent)?;
         self.stream
             .set_read_timeout(Some(within))
             .and_then(|()| self.stream.set_write_timeout(Some(within)))
             .map_err(|error| AskFailure::not_sent(format!("timeouts: {error}")))?;
+        let effective_grant = grant.or_else(|| {
+            if matches!(
+                request,
+                Request::AgentDeliver { .. }
+                    | Request::Browse { .. }
+                    | Request::TerminalOrchestrate { .. }
+            ) {
+                crate::local_grant::grant_from_env().ok().flatten()
+            } else {
+                None
+            }
+        });
         let envelope = Envelope {
             v: PROTOCOL,
             request: request.clone(),
+            grant: effective_grant,
         };
         let encoded = serde_json::to_vec(&envelope)
             .map_err(|error| AskFailure::not_sent(error.to_string()))?;
@@ -1291,6 +1362,8 @@ struct Shared {
     accept_exited: AtomicBool,
     /// Threads started to answer connections.
     handler_threads: AtomicUsize,
+    /// Optional Ed25519 capability grant verifier protecting privileged IPC ops.
+    grant_verifier: Mutex<Option<Arc<crate::local_grant::LocalGrantVerifier>>>,
 }
 
 impl Shared {
@@ -1317,6 +1390,7 @@ impl Shared {
             accept_wakes: AtomicU64::new(0),
             accept_exited: AtomicBool::new(false),
             handler_threads: AtomicUsize::new(0),
+            grant_verifier: Mutex::new(None),
         }
     }
 }
@@ -1502,6 +1576,31 @@ impl Primary {
             .awake_session
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Attaches an Ed25519 capability grant verifier that enforces signed grants
+    /// on privileged desktop IPC requests (`AgentDeliver`, `Browse`, and
+    /// `TerminalOrchestrate`).
+    pub fn attach_grant_verifier(&self, verifier: Arc<crate::local_grant::LocalGrantVerifier>) {
+        *self
+            .shared
+            .grant_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(verifier);
+    }
+
+    /// Immediately revokes an active `grant_id` in the attached desktop IPC
+    /// grant verifier so the very next request bearing it fails closed.
+    pub fn revoke_grant(&self, grant_id: &str, expires_at: i64) {
+        if let Some(verifier) = self
+            .shared
+            .grant_verifier
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            verifier.revoke(grant_id, expires_at);
+        }
     }
 
     /// Stops answering and takes the mailbox down, keeping the lock. A launch
@@ -1831,6 +1930,83 @@ impl From<String> for Ended {
     }
 }
 
+/// Enforce Ed25519 capability grants and repository trust on privileged desktop
+/// IPC operations (`AgentDeliver`, `Browse`, and `TerminalOrchestrate`).
+fn authorize_desktop_ipc_request(
+    shared: &Shared,
+    request: &Request,
+    grant: Option<&waylode_protocol::wire::LocalCapabilityGrant>,
+) -> Result<(), String> {
+    use crate::local_grant::{self, GrantAuthError};
+
+    let (op, repo_path): (&str, Option<&str>) = match request {
+        Request::AgentDeliver { repo, .. } => ("agent_deliver", Some(repo.as_str())),
+        Request::Browse { repo, .. } => ("browse", Some(repo.as_str())),
+        Request::TerminalOrchestrate { .. } => ("terminal_orchestrate", None),
+        _ => return Ok(()),
+    };
+
+    let verifier = shared
+        .grant_verifier
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+
+    let Some(verifier) = verifier else {
+        if local_grant::strict_migration_enabled() {
+            let err = GrantAuthError::denied(
+                "desktop-ipc",
+                "verifier_unconfigured",
+                grant.map(|g| g.grant_id.as_str()),
+                grant.map(|g| g.caller_id.as_str()),
+                "WAYLODE_LOCAL_GRANT_STRICT is enabled, but desktop IPC has no Ed25519 grant verifier attached; upgrade/restart Waylode desktop",
+            );
+            return Err(err.to_wire_message());
+        }
+        return Ok(());
+    };
+
+    let verified = verifier
+        .verify_for("desktop-ipc", grant)
+        .map_err(|e| e.to_wire_message())?;
+
+    if !verified.allows_ipc_op(op) {
+        let err = GrantAuthError::denied(
+            "desktop-ipc",
+            "ipc_op_not_allowed",
+            Some(&verified.grant_id),
+            Some(&verified.caller_id),
+            format!("capability grant does not authorize desktop IPC operation '{op}'"),
+        );
+        return Err(err.to_wire_message());
+    }
+
+    if let Some(repo) = repo_path {
+        if !verified.allowed_repos.is_empty() && !verified.allows_repo(repo) {
+            let err = GrantAuthError::denied(
+                "desktop-ipc",
+                "repo_out_of_scope",
+                Some(&verified.grant_id),
+                Some(&verified.caller_id),
+                format!("repository '{repo}' is outside capability grant allowed_repos"),
+            );
+            return Err(err.to_wire_message());
+        }
+        if let Err(reason) = crate::repository_trust::require(Path::new(repo)) {
+            let err = GrantAuthError::denied(
+                "desktop-ipc",
+                "repo_untrusted",
+                Some(&verified.grant_id),
+                Some(&verified.caller_id),
+                format!("repository '{repo}' is not trusted: {reason:?}"),
+            );
+            return Err(err.to_wire_message());
+        }
+    }
+
+    Ok(())
+}
+
 fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
     // Inherited from the non-blocking listener on the BSDs.
     if let Err(error) = stream
@@ -1886,6 +2062,7 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
                 return Err(format!("protocol {} is not {PROTOCOL}", envelope.v));
             }
             envelope.request.validate()?;
+            authorize_desktop_ipc_request(shared, &envelope.request, envelope.grant.as_ref())?;
             Ok(envelope.request)
         });
     let request = match request {

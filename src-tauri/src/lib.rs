@@ -60,6 +60,7 @@ pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
+pub mod local_grant;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;

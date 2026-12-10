@@ -8907,7 +8907,56 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
 
 /// Execute an accepted request. This is the half that reads git and SQLite, so
 /// the transport runs it under a deadline and a panic guard.
+/// Authorize an MCP `tools/call` against an optional Ed25519 capability grant.
+fn authorize_mcp_tool_call(
+    grant_ctx: Option<&crate::local_grant::McpGrantContext>,
+    tool_name: &str,
+    arguments: &Value,
+) -> Result<(), crate::local_grant::GrantAuthError> {
+    use crate::local_grant::{self, GrantAuthError};
+
+    let Some(ctx) = grant_ctx else {
+        if local_grant::strict_migration_enabled() {
+            return Err(GrantAuthError::denied(
+                "waylode-mcp",
+                "verifier_unconfigured",
+                None,
+                None,
+                "WAYLODE_LOCAL_GRANT_STRICT is enabled, but WAYLODE_LOCAL_GRANT_PUBKEY is not configured; upgrade/restart Waylode desktop to distribute the Ed25519 verifying key",
+            ));
+        }
+        return Ok(());
+    };
+
+    let canonical = canonical_tool_name(tool_name);
+    let mut repo_paths: Vec<&str> = Vec::new();
+    for key in ["repo_path", "repo", "cwd", "path", "worktree_path"] {
+        if let Some(candidate) = arguments.get(key).and_then(Value::as_str) {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                repo_paths.push(trimmed);
+            }
+        }
+    }
+
+    ctx.authorize_tool_call(
+        canonical.as_ref(),
+        &repo_paths,
+        local_grant::default_profile_contains_tool,
+    )?;
+
+    Ok(())
+}
+
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_grant(ready, None)
+}
+
+/// Execute an accepted MCP request with an optional Ed25519 capability grant context.
+pub fn run_with_grant(
+    ready: Ready,
+    grant_ctx: Option<&crate::local_grant::McpGrantContext>,
+) -> JsonRpcResponse {
     let Ready {
         id,
         modern,
@@ -9000,6 +9049,14 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                             "a non-object"
                         }
                     ),
+                );
+            }
+            if let Err(auth_err) = authorize_mcp_tool_call(grant_ctx, name, &arguments) {
+                return err(
+                    id,
+                    -32001,
+                    auth_err.to_wire_message(),
+                    Some(auth_err.to_json_value()),
                 );
             }
             let started = std::time::Instant::now();
