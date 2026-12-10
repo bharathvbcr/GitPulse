@@ -322,9 +322,17 @@ fn vault_slot(repo: &Path) -> Arc<VaultSlot> {
 /// files after every request that queued before it started. A failed build
 /// publishes nothing.
 fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandError> {
-    use std::sync::atomic::Ordering;
     let repo = validate_repo(repo_path)?;
     let slot = vault_slot(&repo);
+    load_vault_in_slot(&repo, &slot, force)
+}
+
+fn load_vault_in_slot(
+    repo: &Path,
+    slot: &Arc<VaultSlot>,
+    force: bool,
+) -> Result<Arc<CachedVault>, CommandError> {
+    use std::sync::atomic::Ordering;
     if !force {
         if let Some(value) = slot.current() {
             return Ok(value);
@@ -347,7 +355,7 @@ fn load_vault(repo_path: &str, force: bool) -> Result<Arc<CachedVault>, CommandE
         }
     }
     let began = REFRESH_TICKETS.load(Ordering::SeqCst);
-    let value = build_vault(&repo, previous.as_ref())?;
+    let value = build_vault(repo, previous.as_ref())?;
     slot.publish(&value);
     *scan_began = began;
     Ok(value)
@@ -362,7 +370,7 @@ pub struct BrokenLink {
 }
 
 /// Summary of the vault currently cached for a repo.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DocsStatus {
     pub note_count: u32,
@@ -381,6 +389,27 @@ pub struct DocsStatus {
 /// Builds (or rebuilds) the vault for `repo_path` from tracked markdown files.
 pub fn refresh(repo_path: &str) -> Result<DocsStatus, CommandError> {
     Ok(load_vault(repo_path, true)?.status.clone())
+}
+
+/// Rebuilds the vault for `repo_path` only if a snapshot is already cached.
+///
+/// Background watcher refreshes use this so uncached or idle-trimmed
+/// repositories stay cold until a Docs view explicitly queries them.
+pub fn refresh_if_cached(repo_path: &str) -> Result<Option<DocsStatus>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let slot = {
+        let cache = vault_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.get(&repo).map(|entry| Arc::clone(&entry.slot))
+    };
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    if slot.current().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(load_vault_in_slot(&repo, &slot, true)?.status.clone()))
 }
 
 /// Drops a cached vault so the next query rebuilds.
@@ -1664,6 +1693,57 @@ mod tests {
         assert!(!active.vault.search("Plan", 10).is_empty());
         // Next query transparently rebuilds into the cache.
         assert!(!search(path, "Plan", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_if_cached_skips_uncached_and_idle_trimmed_repositories() {
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        let repo = validate_repo(path).unwrap();
+        invalidate(path);
+
+        let scans_before = probe::scans_run(&repo);
+        assert_eq!(refresh_if_cached(path).unwrap(), None);
+        assert_eq!(
+            probe::scans_run(&repo),
+            scans_before,
+            "uncached repository must not be scanned"
+        );
+        {
+            let cache = vault_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                !cache.contains_key(&repo),
+                "refresh_if_cached must not insert a VaultSlot for an uncached repository"
+            );
+        }
+
+        // Warm the cache, then evict it via trim_idle_cache.
+        assert_eq!(refresh(path).unwrap().note_count, 4);
+        assert!(trim_idle_cache() >= 1);
+
+        let scans_after_trim = probe::scans_run(&repo);
+        assert_eq!(refresh_if_cached(path).unwrap(), None);
+        assert_eq!(
+            probe::scans_run(&repo),
+            scans_after_trim,
+            "idle-trimmed repository must stay cold on background refresh"
+        );
+    }
+
+    #[test]
+    fn refresh_if_cached_updates_warm_repositories() {
+        let _resident = resident();
+        let dir = fixture_repo();
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(refresh(path).unwrap().note_count, 4);
+
+        write(dir.path(), "docs/Added.md", "# Added\n");
+        git_in(dir.path(), &["add", "docs/Added.md"]);
+
+        let updated = refresh_if_cached(path).unwrap();
+        assert_eq!(updated.map(|status| status.note_count), Some(5));
     }
 }
 

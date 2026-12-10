@@ -35,6 +35,7 @@
   import { takeAnchor } from "../../files/pendingAnchor";
   import { requestReveal, revealRequest } from "../../files/revealRequests";
   import { docsBacklinks, type DocBacklink } from "../../docs/client";
+  import { acquireDocsConsumer } from "../../docs/liveVault";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { debounce } from "../../async/debounce";
@@ -164,6 +165,13 @@
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
+  });
+
+  const docsConsumerActive = $derived(Boolean(repoPath && filePath && !readOnly));
+
+  $effect(() => {
+    if (!docsConsumerActive) return;
+    return acquireDocsConsumer();
   });
 
   $effect(() => {

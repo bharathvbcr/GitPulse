@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { onDocsRepoChanged, resetDocsVaultRefresh, setDocsVaultRefreshScope } from "./liveVault";
+import {
+  acquireDocsConsumer,
+  clearDocsRepoDirty,
+  onDocsRepoChanged,
+  resetDocsVaultRefresh,
+  setDocsVaultRefreshScope,
+} from "./liveVault";
 
 const refresh = vi.hoisted(() => vi.fn<(path: string) => Promise<void>>());
 const warn = vi.hoisted(() => vi.fn());
@@ -13,34 +19,37 @@ function deferred() {
 }
 
 describe("background document refresh", () => {
-  it("production scope defers inactive docs and resumes after visibility changes", async () => {
-    try {
-      setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a", "/b"], visible: false });
-      onDocsRepoChanged("/a");
-      onDocsRepoChanged("/b");
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(refresh).not.toHaveBeenCalled();
-      setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a", "/b"], visible: true });
-      await vi.advanceTimersByTimeAsync(200);
-      expect(refresh).toHaveBeenCalledExactlyOnceWith("/a", { background: true });
-      setDocsVaultRefreshScope({ activeKey: "/b", retainedKeys: ["/b"], visible: true });
-      onDocsRepoChanged("/a");
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(refresh.mock.calls.map(([path]) => path)).toEqual(["/a", "/b"]);
-    } finally {
-      resetDocsVaultRefresh();
-      setDocsVaultRefreshScope(null);
-    }
-  });
+  let releaseConsumer: (() => void) | null = null;
+
   beforeEach(() => {
     vi.useFakeTimers();
     resetDocsVaultRefresh();
+    setDocsVaultRefreshScope(null);
     refresh.mockReset().mockResolvedValue(undefined);
     warn.mockReset();
+    releaseConsumer = acquireDocsConsumer();
   });
   afterEach(() => {
+    releaseConsumer?.();
+    releaseConsumer = null;
     resetDocsVaultRefresh();
+    setDocsVaultRefreshScope(null);
     vi.useRealTimers();
+  });
+
+  it("production scope defers inactive docs and resumes after visibility changes", async () => {
+    setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a", "/b"], visible: false });
+    onDocsRepoChanged("/a");
+    onDocsRepoChanged("/b");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(refresh).not.toHaveBeenCalled();
+    setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a", "/b"], visible: true });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("/a", { background: true });
+    setDocsVaultRefreshScope({ activeKey: "/b", retainedKeys: ["/b"], visible: true });
+    onDocsRepoChanged("/a");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(refresh.mock.calls.map(([path]) => path)).toEqual(["/a", "/b"]);
   });
 
   it("coalesces a burst into one refresh", async () => {
@@ -100,6 +109,7 @@ describe("background document refresh", () => {
     onDocsRepoChanged("/old");
     await vi.advanceTimersByTimeAsync(200);
     resetDocsVaultRefresh();
+    releaseConsumer = acquireDocsConsumer();
     onDocsRepoChanged("/new");
     await vi.advanceTimersByTimeAsync(200);
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -138,5 +148,72 @@ describe("background document refresh", () => {
     resetDocsVaultRefresh();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("defers background refreshes until a Docs consumer acquires", async () => {
+    releaseConsumer?.();
+    releaseConsumer = null;
+
+    for (let i = 0; i < 10; i++) onDocsRepoChanged("/repo");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+
+    releaseConsumer = acquireDocsConsumer();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("/repo", { background: true });
+  });
+
+  it("tracks overlapping consumers and makes release idempotent", async () => {
+    releaseConsumer?.();
+    releaseConsumer = null;
+
+    const first = acquireDocsConsumer();
+    const second = acquireDocsConsumer();
+    // Double-releasing the first handle must not drop the second consumer.
+    first();
+    first();
+
+    onDocsRepoChanged("/repo");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("/repo", { background: true });
+
+    second();
+    onDocsRepoChanged("/repo");
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears a dirty repo after an explicit foreground docsRefresh succeeds", async () => {
+    releaseConsumer?.();
+    releaseConsumer = null;
+
+    onDocsRepoChanged("/a");
+    onDocsRepoChanged("/b");
+    clearDocsRepoDirty("/a");
+
+    releaseConsumer = acquireDocsConsumer();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("/b", { background: true });
+  });
+
+  it("prunes closed repositories from dirtyRepos and re-defers if consumer closes before debounce fires", async () => {
+    releaseConsumer?.();
+    releaseConsumer = null;
+
+    setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a", "/b"], visible: true });
+    onDocsRepoChanged("/a");
+    onDocsRepoChanged("/b");
+    setDocsVaultRefreshScope({ activeKey: "/a", retainedKeys: ["/a"], visible: true });
+
+    const consumer = acquireDocsConsumer();
+    // Closing before the 200ms debounce fires skips the IPC and preserves /a as dirty.
+    consumer();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(refresh).not.toHaveBeenCalled();
+
+    releaseConsumer = acquireDocsConsumer();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(refresh).toHaveBeenCalledExactlyOnceWith("/a", { background: true });
   });
 });

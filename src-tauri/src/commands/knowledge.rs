@@ -29,14 +29,18 @@ pub async fn cmd_markdown_render(
     .await
 }
 
-/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions.
+/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions
+/// and skips repositories without a cached vault.
 #[tauri::command(async)]
 pub async fn cmd_docs_refresh(
     repo_path: String,
     background: Option<bool>,
 ) -> Result<crate::docs::DocsStatus, IpcError> {
     if background.unwrap_or(false) {
-        off_thread_background(move || crate::docs::refresh(&repo_path)).await
+        off_thread_background(move || {
+            Ok::<_, CommandError>(crate::docs::refresh_if_cached(&repo_path)?.unwrap_or_default())
+        })
+        .await
     } else {
         off_thread(move || crate::docs::refresh(&repo_path)).await
     }
