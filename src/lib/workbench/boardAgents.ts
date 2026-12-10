@@ -14,13 +14,14 @@
  */
 
 import { writable, type Readable } from "svelte/store";
-import { explainError, listAllLiveRuns, listPendingDecisions, type TaskRun } from "./client";
+import { explainError, listAllLiveRuns, listPendingDecisions, subscribeWorkbenchChanges, type TaskRun, type WorkbenchSubscriber } from "./client";
 import { createBusyGrace } from "./busyGrace";
+import { createLiveLoader, LIVE_MIN_GAP_MS } from "./liveLoader";
 import { readPendingRequests, type PendingRequests } from "./taskSessions";
 import { runHoldsCheckout } from "./taskHandoff";
-import { TASK_RUN_POLL_MS, nextTaskRunPollDelay } from "./runPoll";
+import { TASK_RUN_FALLBACK_POLL_MS, TASK_RUN_POLL_MS, nextTaskRunPollDelay } from "./runPoll";
 import { readEventLoopDelay } from "../runtime/loadCadence";
-import { readBackgroundDocument } from "../runtime/foreground";
+import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 
 export interface BoardAgents {
   /** Attempts holding a checkout as of `readAt`. */
@@ -43,6 +44,8 @@ export interface BoardAgents {
 export interface BoardAgentsDeps {
   listRuns: () => Promise<{ runs: TaskRun[]; complete: boolean }>;
   listPending: (runId: string) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>;
+  subscribeChanges: (subscriber: WorkbenchSubscriber) => () => void;
+  bindForeground: (onChange: () => void) => () => void;
   clock: () => number;
   background: () => boolean;
   lag: () => number;
@@ -53,6 +56,11 @@ export interface BoardAgentsDeps {
 const DEFAULTS: BoardAgentsDeps = {
   listRuns: listAllLiveRuns,
   listPending: listPendingDecisions,
+  subscribeChanges: subscribeWorkbenchChanges,
+  bindForeground: (onChange) =>
+    typeof document === "undefined"
+      ? () => {}
+      : bindForegroundChanges(document, typeof window === "undefined" ? null : window, onChange),
   clock: () => Date.now(),
   background: readBackgroundDocument,
   lag: readEventLoopDelay,
@@ -61,6 +69,8 @@ const DEFAULTS: BoardAgentsDeps = {
 };
 
 const EMPTY: BoardAgents = Object.freeze({ runs: [], complete: true, pending: new Map(), readAt: null, error: null });
+/** Maximum safe 32-bit signed timeout delay in JS engines. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 export interface BoardAgentsWatch extends Readable<BoardAgents> {
   /** Reads now and keeps reading while anything is live. Idempotent. */
@@ -73,73 +83,116 @@ export interface BoardAgentsWatch extends Readable<BoardAgents> {
   wake(): void;
 }
 
-export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): BoardAgentsWatch {
+function createBoardAgentsInstance(overrides: Partial<BoardAgentsDeps> = {}): BoardAgentsWatch {
   const deps: BoardAgentsDeps = { ...DEFAULTS, ...overrides };
   const store = writable<BoardAgents>(EMPTY);
   let state: BoardAgents = EMPTY;
   let started = false;
-  let reading: Promise<void> | null = null;
-  let readingEpoch = -1;
-  let readingId = 0;
-  let readCount = 0;
-  let again = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  // A stop and a later start must not let the first run's read land.
-  let epoch = 0;
+  let changesUnavailable = false;
+  let unsubChanges: (() => void) | null = null;
+  let unbindForeground: (() => void) | null = null;
+  let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   const grace = createBusyGrace(deps.clock);
 
-  const clear = () => { if (timer !== null) { deps.clearTimer(timer); timer = null; } };
+  const clearFallback = () => {
+    if (fallbackTimer !== null) {
+      deps.clearTimer(fallbackTimer);
+      fallbackTimer = null;
+    }
+  };
 
-  function schedule() {
-    clear();
+  const clearExpiry = () => {
+    if (expiryTimer !== null) {
+      deps.clearTimer(expiryTimer);
+      expiryTimer = null;
+    }
+  };
+
+  function scheduleFallback() {
+    clearFallback();
     if (!started) return;
     const delay = nextTaskRunPollDelay({
-      baseMs: TASK_RUN_POLL_MS,
+      baseMs: changesUnavailable ? TASK_RUN_FALLBACK_POLL_MS : TASK_RUN_POLL_MS,
       lagMs: deps.lag(),
       background: deps.background(),
       live: state.runs.length > 0,
       active: true,
     });
     if (delay === null) return;
-    timer = deps.setTimer(() => { timer = null; void refresh(); }, delay);
+    fallbackTimer = deps.setTimer(() => {
+      fallbackTimer = null;
+      void loader.load();
+    }, delay);
   }
 
-  async function readOnce(ticket: number) {
+  function scheduleExpiry() {
+    clearExpiry();
+    if (!started || deps.background()) return;
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const run of state.runs) {
+      if (run.state !== "prepared") continue;
+      const expiresMs = Number(run.expires_at) * 1000;
+      if (Number.isFinite(expiresMs) && expiresMs < earliestMs) earliestMs = expiresMs;
+    }
+    if (!Number.isFinite(earliestMs)) return;
+    const waitMs = Math.min(MAX_TIMER_MS, Math.max(0, earliestMs - deps.clock()));
+    expiryTimer = deps.setTimer(() => {
+      expiryTimer = null;
+      if (!started) return;
+      const now = deps.clock();
+      const remaining = state.runs.filter((run) => runHoldsCheckout(run, now));
+      if (remaining.length !== state.runs.length) {
+        const liveIds = new Set(remaining.map((run) => run.id));
+        const pending = new Map([...state.pending].filter(([id]) => liveIds.has(id)));
+        state = { ...state, runs: remaining, pending, readAt: now };
+        store.set(state);
+        scheduleFallback();
+      }
+      scheduleExpiry();
+    }, waitMs);
+  }
+
+  async function readOnce(isCurrent: () => boolean): Promise<void> {
     try {
       const { runs, complete } = await deps.listRuns();
       const readAt = deps.clock();
       const live = runs.filter((run) => runHoldsCheckout(run, readAt));
       const pending = await readPendingRequests(live, deps.listPending);
-      if (ticket !== epoch) return;
+      if (!isCurrent()) return;
       state = { runs: live, complete, pending, readAt, error: null };
       grace.succeeded();
     } catch (cause) {
-      if (ticket !== epoch) return;
+      if (!isCurrent()) return;
       if (grace.failed(cause)) return;
       state = { ...EMPTY, error: explainError(cause) };
+    } finally {
+      if (isCurrent() && started) {
+        scheduleFallback();
+        scheduleExpiry();
+      }
     }
     store.set(state);
   }
 
-  async function refresh(): Promise<void> {
+  const loader = createLiveLoader({
+    canRun: () => started,
+    read: async (_mode, isCurrent) => {
+      await readOnce(isCurrent);
+    },
+    onError: () => {},
+    delayMs: 200,
+    minGapMs: LIVE_MIN_GAP_MS,
+  });
+
+  function wake() {
     if (!started) return;
-    if (reading && readingEpoch === epoch) { again = true; return reading; }
-    // A read from before a stop: let it finish (its result is discarded),
-    // then read for this run.
-    if (reading) return reading.then(() => refresh());
-    const ticket = epoch;
-    const id = ++readCount;
-    readingId = id;
-    readingEpoch = ticket;
-    reading = (async () => {
-      try {
-        do { again = false; await readOnce(ticket); } while (again && started && ticket === epoch);
-      } finally {
-        if (readingId === id) reading = null;
-        if (ticket === epoch) schedule();
-      }
-    })();
-    return reading;
+    if (deps.background()) {
+      clearFallback();
+      clearExpiry();
+      return;
+    }
+    void loader.load();
   }
 
   return {
@@ -147,20 +200,100 @@ export function createBoardAgents(overrides: Partial<BoardAgentsDeps> = {}): Boa
     start() {
       if (started) return;
       started = true;
-      void refresh();
+      changesUnavailable = false;
+      unsubChanges = deps.subscribeChanges({
+        changed: () => {
+          if (!started || deps.background()) return;
+          loader.schedule();
+        },
+        unavailable: () => {
+          if (!started) return;
+          changesUnavailable = true;
+          scheduleFallback();
+        },
+      });
+      unbindForeground = deps.bindForeground(wake);
+      void loader.load();
     },
     stop() {
-      started = false;
-      epoch += 1;
-      grace.forget();
-      again = false;
-      clear();
-    },
-    refresh,
-    wake() {
       if (!started) return;
-      if (deps.background()) { clear(); return; }
-      void refresh();
+      started = false;
+      changesUnavailable = false;
+      unsubChanges?.();
+      unsubChanges = null;
+      unbindForeground?.();
+      unbindForeground = null;
+      loader.reset();
+      grace.forget();
+      clearFallback();
+      clearExpiry();
     },
+    refresh() {
+      return loader.load();
+    },
+    wake,
   };
+}
+
+/**
+ * Creates a reference-counted singleton factory over `BoardAgentsWatch`.
+ * Each consumer receives a handle whose `start()` and `stop()` are idempotent;
+ * the underlying watch starts when the first consumer starts and stops only
+ * when the last active consumer stops.
+ */
+export function createSharedBoardAgents(
+  factory: () => BoardAgentsWatch = () => createBoardAgentsInstance(),
+): () => BoardAgentsWatch {
+  let instance: BoardAgentsWatch | null = null;
+  let activeConsumers = 0;
+
+  function ensure(): BoardAgentsWatch {
+    if (!instance) instance = factory();
+    return instance;
+  }
+
+  return function acquire(): BoardAgentsWatch {
+    let consumerActive = false;
+    return {
+      subscribe(run, invalidate) {
+        return ensure().subscribe(run, invalidate);
+      },
+      start() {
+        if (consumerActive) return;
+        consumerActive = true;
+        activeConsumers += 1;
+        if (activeConsumers === 1) ensure().start();
+      },
+      stop() {
+        if (!consumerActive) return;
+        consumerActive = false;
+        activeConsumers = Math.max(0, activeConsumers - 1);
+        if (activeConsumers === 0) instance?.stop();
+      },
+      refresh() {
+        return ensure().refresh();
+      },
+      wake() {
+        ensure().wake();
+      },
+    };
+  };
+}
+
+/**
+ * Shared reference-counted live-runs store used by `TaskBoard.svelte`,
+ * `AgentsView.svelte`, and `TaskAgentPanel.svelte`.
+ */
+export const acquireBoardAgents: () => BoardAgentsWatch = createSharedBoardAgents(() => createBoardAgentsInstance());
+
+/**
+ * Returns a reference-counted handle to the shared live-runs store when called
+ * without overrides, or an isolated instance when custom `overrides` are passed
+ * (e.g. in unit tests).
+ */
+export function createBoardAgents(overrides?: Partial<BoardAgentsDeps>): BoardAgentsWatch {
+  if (!overrides || Object.keys(overrides).length === 0) {
+    return acquireBoardAgents();
+  }
+  return createBoardAgentsInstance(overrides);
 }

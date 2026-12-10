@@ -425,20 +425,41 @@ export function pendingRequests(page: { items: readonly { state: string; actiona
 }
 
 /**
- * Pending requests for every managed attempt with a live session, read in
- * parallel. A run whose read failed is left out — no count is shown for it,
- * which is not the same as showing 0.
+ * Maximum concurrent `decisions.list` IPC calls per refresh, staying well below
+ * the backend's `MAX_IN_FLIGHT = 8` admission gate (`src-tauri/src/workbench.rs`).
+ */
+export const MAX_PENDING_REQUEST_CONCURRENCY = 4;
+
+/**
+ * Pending requests for every managed attempt with a live session, read with
+ * bounded concurrency. A run whose read failed is left out — no count is shown
+ * for it, which is not the same as showing 0.
  */
 export async function readPendingRequests(
   runs: readonly Pick<TaskRun, "id" | "kind" | "session_id">[],
   list: (runId: string) => Promise<{ items: readonly { state: string; actionable: boolean }[]; has_more: boolean }>,
+  concurrency: number = MAX_PENDING_REQUEST_CONCURRENCY,
 ): Promise<Map<string, PendingRequests>> {
   const managed = runs.filter((run) => run.kind === "managed" && run.session_id);
-  const answers = await Promise.all(managed.map(async (run) => {
-    try { return [run.id, pendingRequests(await list(run.id))] as const; }
-    catch { return null; }
-  }));
-  return new Map(answers.filter((answer) => answer !== null));
+  const results = new Map<string, PendingRequests>();
+  if (managed.length === 0) return results;
+  const limit = Math.max(
+    1,
+    Math.min(managed.length, Math.floor(Number.isFinite(concurrency) ? concurrency : MAX_PENDING_REQUEST_CONCURRENCY)),
+  );
+  let nextIndex = 0;
+  async function worker() {
+    while (nextIndex < managed.length) {
+      const run = managed[nextIndex++];
+      try {
+        results.set(run.id, pendingRequests(await list(run.id)));
+      } catch {
+        // Omitted on failure: showing no count is distinct from showing 0.
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
 }
 
 /**

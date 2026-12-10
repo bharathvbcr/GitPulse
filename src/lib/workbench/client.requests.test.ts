@@ -1,10 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const native = vi.hoisted(() => vi.fn());
+const listenMock = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
+vi.mock("../platform", () => ({ isTauri: () => true }));
 
 import {
-  WorkbenchError, bindTerminalRunThread, getNotificationSettings, listPendingDecisions, organizeTasks, suggestTasks, task, taskOrganization,
+  WorkbenchError, bindTerminalRunThread, getNotificationSettings, invalidateWorkbenchReads, listPendingDecisions, listTaskRuns, organizeTasks, request, subscribeWorkbenchChanges, suggestTasks, task, taskOrganization,
 } from "./client";
 
 const SESSION = "6F0A6D1E-1111-4222-8333-444455556661";
@@ -110,5 +113,103 @@ describe("suggest and organize", () => {
     native.mockResolvedValue(JSON.stringify({ ok: false }));
     await expect(suggestTasks({ limit: 3, repository_id: "r1" })).rejects.toThrow(/invalid response/);
     expect(sent()[0]).toMatchObject({ method: "tasks.suggest", input: JSON.stringify({ limit: 3, repository_id: "r1" }) });
+  });
+});
+
+describe("method-scoped read deduplication", () => {
+  it("coalesces identical concurrent runs.list and decisions.list calls within the same generation", async () => {
+    let resolveRuns!: (value: string) => void;
+    let resolveDecisions!: (value: string) => void;
+    native
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveRuns = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveDecisions = resolve; }));
+
+    const r1 = listTaskRuns("task-1");
+    const r2 = listTaskRuns("task-1");
+    const r3 = request("runs.list", { newest: true, limit: 30, task_id: "task-1" });
+    const d1 = listPendingDecisions("run-1");
+    const d2 = listPendingDecisions("run-1");
+
+    expect(native).toHaveBeenCalledTimes(2);
+    resolveRuns(JSON.stringify(emptyPage));
+    resolveDecisions(JSON.stringify(emptyPage));
+    const [a, b, c, p1, p2] = await Promise.all([r1, r2, r3, d1, d2]);
+    expect(a.items).toEqual([]);
+    expect(b.items).toEqual([]);
+    expect(c).toEqual(emptyPage);
+    expect(p1.items).toEqual([]);
+    expect(p2.items).toEqual([]);
+  });
+
+  it("does not coalesce concurrent reads with different inputs", async () => {
+    let resolveA!: (value: string) => void;
+    let resolveB!: (value: string) => void;
+    native
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveA = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveB = resolve; }));
+
+    const a = listPendingDecisions("run-a");
+    const b = listPendingDecisions("run-b");
+    expect(native).toHaveBeenCalledTimes(2);
+    resolveA(JSON.stringify(emptyPage));
+    resolveB(JSON.stringify(emptyPage));
+    await Promise.all([a, b]);
+  });
+
+  it("never joins an in-flight read across a non-read workbench call", async () => {
+    let resolveFirst!: (value: string) => void;
+    let resolveWrite!: (value: string) => void;
+    let resolveSecond!: (value: string) => void;
+    native
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveWrite = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveSecond = resolve; }));
+
+    const first = listPendingDecisions("run-1");
+    const write = bindTerminalRunThread("run-1", "session-1", SESSION);
+    const second = listPendingDecisions("run-1");
+
+    expect(native).toHaveBeenCalledTimes(3);
+    resolveFirst(JSON.stringify(emptyPage));
+    resolveWrite(JSON.stringify({ ok: true }));
+    resolveSecond(JSON.stringify(emptyPage));
+    await Promise.all([first, write, second]);
+  });
+
+  it("never joins an in-flight read after a workbench-changed event", async () => {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    listenMock.mockImplementationOnce(async (_event: string, cb: (event: { payload: unknown }) => void) => {
+      handler = cb;
+      return () => { handler = null; };
+    });
+
+    let resolveFirst!: (value: string) => void;
+    let resolveSecond!: (value: string) => void;
+    native
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveFirst = resolve; }))
+      .mockImplementationOnce(() => new Promise<string>((resolve) => { resolveSecond = resolve; }));
+
+    let subscriberSawSecond!: Promise<unknown>;
+    const unsub = subscribeWorkbenchChanges({
+      changed: () => {
+        // Triggered inside subscriber: must NOT join `first` because onChange invalidated first.
+        subscriberSawSecond = listTaskRuns("task-1");
+      },
+      unavailable: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(handler).not.toBeNull();
+
+    const first = listTaskRuns("task-1");
+    handler!({ payload: { sequence: 42, source: "local" } });
+
+    expect(native).toHaveBeenCalledTimes(2);
+    resolveFirst(JSON.stringify(emptyPage));
+    resolveSecond(JSON.stringify(emptyPage));
+    await Promise.all([first, subscriberSawSecond]);
+    unsub();
+
+    // Direct helper also invalidates generation.
+    invalidateWorkbenchReads();
   });
 });

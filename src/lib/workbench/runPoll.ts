@@ -1,7 +1,13 @@
 import { decideCadence } from "../runtime/loadCadence";
 
-/** Base period for a task run that is still starting, running, or prepared. */
-export const TASK_RUN_POLL_MS = 1_500;
+/**
+ * Base reconciliation period for live task runs while `workbench-changed` is connected.
+ * Push events drive immediate updates; this slow timer reconciles missed events.
+ */
+export const TASK_RUN_POLL_MS = 12_000;
+
+/** Fallback poll period when `workbench-changed` is unavailable. */
+export const TASK_RUN_FALLBACK_POLL_MS = 5_000;
 
 export interface TaskRunPollInput {
   baseMs: number;
