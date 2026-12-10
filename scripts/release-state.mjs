@@ -354,12 +354,12 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   checksumsOutDir?: string, downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, checksumsOutDir, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -861,6 +861,8 @@ export function runReleaseStage(options, run = runCommand) {
     release = record(api(`releases/${releaseId}`));
   }
   release = checkDraft(release);
+  /** @type {{ checksums_name: string, checksums_sha256: string } | undefined} */
+  let checksumsMeta;
   if (stage === "attest") {
     const version = parsed.version;
     const names = supplementNames(version);
@@ -929,6 +931,12 @@ export function runReleaseStage(options, run = runCommand) {
       if (uploaded.get(name) !== `sha256:${hash}`) throw new Error(`Uploaded ${name} does not match its local SHA-256`);
     }
     checkTag();
+    const checksumsSha256 = local.get(names.checksums) ?? "";
+    if (checksumsOutDir) {
+      mkdirSync(checksumsOutDir, { recursive: true });
+      writeFileSync(path.join(checksumsOutDir, names.checksums), sums, "utf8");
+    }
+    checksumsMeta = { checksums_name: names.checksums, checksums_sha256: checksumsSha256 };
   }
   /** @type {string | undefined} */
   let coverage;
@@ -951,7 +959,7 @@ export function runReleaseStage(options, run = runCommand) {
     if (assetSnapshot(confirmed) !== assets) throw new Error("Release assets changed during finalization");
     checkTag();
   }
-  return { release_id: String(release.id), commit, tag, stage, ...(coverage ? { bundles: coverage } : {}) };
+  return { release_id: String(release.id), commit, tag, stage, ...(checksumsMeta ?? {}), ...(coverage ? { bundles: coverage } : {}) };
 }
 
 /**
@@ -1033,8 +1041,12 @@ export function main(argv = process.argv.slice(2)) {
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
-    if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, checksumsOutDir: process.env.RELEASE_CHECKSUMS_DIR, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+    if (process.env.GITHUB_OUTPUT) {
+      if (result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+      if (result.checksums_name) appendFileSync(process.env.GITHUB_OUTPUT, `checksums_name=${result.checksums_name}\n`);
+      if (result.checksums_sha256) appendFileSync(process.env.GITHUB_OUTPUT, `checksums_sha256=${result.checksums_sha256}\n`);
+    }
     console.log(JSON.stringify(result));
     return 0;
   } catch (error) {

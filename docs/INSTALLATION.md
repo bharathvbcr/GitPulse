@@ -365,9 +365,32 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 
 ## Verifying downloads
 
-Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM. Download the checksums file beside your
-installer and verify before opening:
+Every release publishes signed GitHub build provenance attestations for all
+installers, both SBOMs, and `Waylode_<version>_SHA256SUMS.txt`, and attaches
+`Waylode_<version>_SHA256SUMS.txt` listing the SHA-256 digest of every installer
+and SBOM.
+
+### Build provenance attestation (recommended)
+
+With the [GitHub CLI](https://cli.github.com/) (`gh`), verify that a downloaded
+installer (or SBOM, or `Waylode_<version>_SHA256SUMS.txt`) was built by this
+repository's release workflow in one step:
+
+```sh
+gh attestation verify Waylode_<version>_universal.dmg \
+  --repo bharathvbcr/GitPulse \
+  --signer-workflow bharathvbcr/GitPulse/.github/workflows/release.yml
+```
+
+Replace `Waylode_<version>_universal.dmg` with the path to your downloaded
+installer (for example `.msi`, `.exe`, `.deb`, `.rpm`, or `.AppImage`). The
+command checks the Sigstore signature, the repository identity, and the release
+workflow path.
+
+### SHA-256 checksums
+
+Download `Waylode_<version>_SHA256SUMS.txt` beside your installer and verify
+before opening:
 
 - **macOS:**
   ```sh

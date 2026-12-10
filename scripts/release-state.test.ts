@@ -825,12 +825,34 @@ describe("attest stage", () => {
 
   it("uploads both SBOMs and a SHA-256 manifest covering every installer and SBOM", () => {
     const {run, calls} = fixture({release: installersOnly()});
-    expect(runReleaseStage(attest, run).release_id).toBe("42");
+    const outDir = mkdtempSync(path.join(tmpdir(), "waylode-attest-sums-"));
+    try {
+      const result = runReleaseStage({...attest, checksumsOutDir: outDir}, run);
+      expect(result.release_id).toBe("42");
+      expect(result.checksums_name).toBe(names.checksums);
+      const written = readFileSync(path.join(outDir, names.checksums), "utf8");
+      expect(result.checksums_sha256).toBe(sha(written));
+      expect(written).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+      expect(written).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
+    } finally {
+      rmSync(outDir, {recursive: true, force: true});
+    }
     const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
     expect(posted).toEqual([names.spdx, names.cargo, names.checksums]);
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+  });
+
+  it("does not write the checksums file when attest verification fails", () => {
+    const {run} = fixture({release: installersOnly(), uploadStatus: 422});
+    const outDir = mkdtempSync(path.join(tmpdir(), "waylode-attest-fail-"));
+    try {
+      expect(() => runReleaseStage({...attest, checksumsOutDir: outDir}, run)).toThrow(/HTTP 422/);
+      expect(existsSync(path.join(outDir, names.checksums))).toBe(false);
+    } finally {
+      rmSync(outDir, {recursive: true, force: true});
+    }
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
