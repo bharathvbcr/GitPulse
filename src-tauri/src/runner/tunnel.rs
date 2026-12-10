@@ -4,15 +4,16 @@
 
 use crate::codeintel::{CodeintelEdge, CodeintelResponse, CodeintelSymbolHit};
 use crate::daemon::protocol::{
-    DaemonCapabilities, HandshakeResult, PingResult, PtydSessionsResult, RpcError, RpcRequest,
-    RpcResponse, WorktreesResult, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    DaemonCapabilities, HandshakeResult, MaviFileDiffResult, MaviFingerprintResult, PingResult,
+    PtydSessionsResult, RpcError, RpcRequest, RpcResponse, RunnerListSessionsResult,
+    RunnerTmuxLivenessResult, WorktreesResult, MAX_FRAME_BYTES, PROTOCOL_VERSION,
 };
 use crate::engine::process::build_capture_command;
 use crate::insights::InsightsSnapshot;
 use crate::ndjson::{read_frame, FrameError};
 use crate::procguard::{self, Registration};
 use crate::runner::error::Code;
-use crate::runner::ssh::{classify_failure, scrubbed_env_names, sh_quote};
+use crate::runner::ssh::{classify_failure, scrubbed_env_names};
 use crate::runner::transport::via::ViaTransport;
 use crate::runner::transport::{apply_no_window, valid_remote_dir, valid_ssh_destination};
 use crate::supervisor;
@@ -64,17 +65,22 @@ impl ReconnectPolicy {
     }
 }
 
-/// Configuration for connecting to a remote host over strict OpenSSH.
+/// Configuration for connecting to a remote host over strict OpenSSH or any
+/// validated [`ViaTransport`] jump transport.
 #[derive(Debug, Clone)]
 pub struct RemoteTunnelConfig {
-    /// SSH host alias or `user@host` destination (validated strictly).
+    /// SSH host alias or `user@host` destination (validated strictly when `via` is `None`).
     pub destination: String,
     /// Optional explicit OpenSSH config file (`-F`).
     pub config_file: Option<PathBuf>,
     /// Optional pinned `known_hosts` file (`UserKnownHostsFile`).
     pub known_hosts_file: Option<PathBuf>,
-    /// Optional `ssh` binary path override (defaults to `transport::default_ssh_path()`).
+    /// Optional `ssh` binary path override (applies to `ViaTransport::Ssh` only;
+    /// defaults to `transport::default_ssh_path()`).
     pub ssh_binary: Option<PathBuf>,
+    /// Optional explicit `--via` jump transport override. When `None`, defaults
+    /// to strict [`ViaTransport::Ssh`].
+    pub via: Option<ViaTransport>,
     /// Remote `waylode` binary name or path (defaults to `"waylode"`).
     pub remote_binary: String,
     /// Optional remote repository path passed as `--repo <path>`.
@@ -92,6 +98,7 @@ impl RemoteTunnelConfig {
             config_file: None,
             known_hosts_file: None,
             ssh_binary: None,
+            via: None,
             remote_binary: "waylode".to_string(),
             remote_repo: None,
             request_timeout: DEFAULT_RPC_TIMEOUT,
@@ -99,10 +106,30 @@ impl RemoteTunnelConfig {
         }
     }
 
-    /// Validates destination, remote binary/repo strings, and SSH config/known_hosts
+    /// Constructs a tunnel configuration backed by any validated [`ViaTransport`]
+    /// (`ssh`, `fly ssh console`, `wsl.exe`, `kubectl exec`, or `docker exec`).
+    pub fn with_via(via: ViaTransport) -> Self {
+        let destination = match &via {
+            ViaTransport::Ssh { destination, .. } => destination.clone(),
+            other => other.kind_name().to_string(),
+        };
+        Self {
+            destination,
+            config_file: None,
+            known_hosts_file: None,
+            ssh_binary: None,
+            via: Some(via),
+            remote_binary: "waylode".to_string(),
+            remote_repo: None,
+            request_timeout: DEFAULT_RPC_TIMEOUT,
+            reconnect_policy: ReconnectPolicy::default(),
+        }
+    }
+
+    /// Validates destination, remote binary/repo strings, and the active [`ViaTransport`]
     /// before building any command line.
     pub fn validate(&self) -> Result<(), TunnelError> {
-        if !valid_ssh_destination(&self.destination) {
+        if self.via.is_none() && !valid_ssh_destination(&self.destination) {
             return Err(TunnelError::Refused {
                 code: Code::InvalidConfig,
                 message: "invalid SSH destination for remote workspace tunnel".to_string(),
@@ -125,7 +152,7 @@ impl RemoteTunnelConfig {
                 });
             }
         }
-        // Validate strict SSH transport options (known_hosts, config_file, etc.).
+        // Validate transport options (strict SSH known_hosts/config_file or --via variant).
         let via = self.via_transport();
         via.validate().map_err(|r| TunnelError::Refused {
             code: r.code,
@@ -134,7 +161,11 @@ impl RemoteTunnelConfig {
         Ok(())
     }
 
-    fn via_transport(&self) -> ViaTransport {
+    /// Returns the effective [`ViaTransport`], defaulting to strict [`ViaTransport::Ssh`].
+    pub fn via_transport(&self) -> ViaTransport {
+        if let Some(via) = &self.via {
+            return via.clone();
+        }
         ViaTransport::Ssh {
             destination: self.destination.clone(),
             config_file: self.config_file.clone(),
@@ -218,6 +249,18 @@ pub struct TransportStream {
     pub writer: Box<dyn Write + Send>,
     pub reader: Box<dyn BufRead + Send>,
     pub close_hook: Option<Box<dyn FnOnce() + Send>>,
+    /// Captured stderr tail from the underlying transport child process (e.g. OpenSSH)
+    /// used to classify permanent host-key/auth refusals on disconnect.
+    pub stderr_tail: Option<Arc<Mutex<String>>>,
+}
+
+/// Optional lifecycle observer callbacks attached to [`RemoteWorkspaceClient`]
+/// so [`crate::runner::transport::supervisor::MachineSupervisor`] tracks inbound
+/// traffic bytes and disconnect classifications.
+#[derive(Clone, Default)]
+pub struct TunnelObservers {
+    pub on_rx_bytes: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    pub on_disconnect: Option<Arc<dyn Fn(&TunnelError, Option<&str>) + Send + Sync>>,
 }
 
 /// Pluggable transport factory so production uses strict SSH while tests can
@@ -226,7 +269,8 @@ pub trait TunnelTransport: Send + Sync {
     fn open(&self) -> Result<TransportStream, TunnelError>;
 }
 
-/// Strict OpenSSH transport launching `waylode daemon --serve-stdio` over `ViaTransport::Ssh`.
+/// Hardened transport launching `waylode daemon --serve-stdio` over strict
+/// `ViaTransport::Ssh` (default) or any other validated [`ViaTransport`] variant.
 pub struct SshTunnelTransport {
     config: RemoteTunnelConfig,
 }
@@ -237,22 +281,23 @@ impl SshTunnelTransport {
         Ok(Self { config })
     }
 
-    /// Builds the hardened SSH command specification without spawning it.
+    /// Builds the hardened transport command specification without spawning it.
     pub fn command_spec(
         &self,
     ) -> Result<crate::runner::transport::via::TransportCommandSpec, TunnelError> {
         self.config.validate()?;
         let remote_argv = self.config.remote_argv();
-        let mut spec = self
-            .config
-            .via_transport()
+        let via = self.config.via_transport();
+        let mut spec = via
             .build_pipe_command(&remote_argv)
             .map_err(|r| TunnelError::Refused {
                 code: r.code,
                 message: r.message,
             })?;
-        if let Some(ssh) = &self.config.ssh_binary {
-            spec.program = ssh.to_string_lossy().into_owned();
+        if matches!(via, ViaTransport::Ssh { .. }) {
+            if let Some(ssh) = &self.config.ssh_binary {
+                spec.program = ssh.to_string_lossy().into_owned();
+            }
         }
         Ok(spec)
     }
@@ -347,14 +392,11 @@ impl TunnelTransport for SshTunnelTransport {
             }
         });
 
-        // Verify the process didn't fail synchronously (e.g. missing key/host error)
-        // by checking `try_wait` briefly if desired; handshake will also catch immediate EOF.
-        let _ = (stderr_tail, sh_quote);
-
         Ok(TransportStream {
             writer: Box::new(BufWriter::new(stdin)),
             reader: Box::new(BufReader::new(stdout)),
             close_hook: Some(close_hook),
+            stderr_tail: Some(stderr_tail),
         })
     }
 }
@@ -387,14 +429,57 @@ struct ActiveSession {
     pending: PendingMap,
     alive: Arc<AtomicBool>,
     close_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    stderr_tail: Option<Arc<Mutex<String>>>,
+    last_disconnect_error: Mutex<Option<TunnelError>>,
 }
 
 impl ActiveSession {
-    fn close(&self, error: TunnelError) {
-        self.alive.store(false, Ordering::Release);
+    fn run_close_hook(&self) {
         if let Some(hook) = lock(&self.close_hook).take() {
             hook();
         }
+    }
+
+    fn read_stderr_tail(&self) -> Option<String> {
+        let sink = self.stderr_tail.as_ref()?;
+        // Give the background stderr drain thread a brief bounded moment to
+        // finish copying after the child process exits.
+        for _ in 0..5 {
+            let text = lock(sink).clone();
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let text = lock(sink).clone();
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    fn disconnect_error_or(&self, fallback: TunnelError) -> TunnelError {
+        if let Some(existing) = lock(&self.last_disconnect_error).clone() {
+            return existing;
+        }
+        if let Some(tail) = self.read_stderr_tail() {
+            let classified = classify_ssh_disconnect(&tail);
+            *lock(&self.last_disconnect_error) = Some(classified.clone());
+            return classified;
+        }
+        fallback
+    }
+
+    fn close(&self, error: TunnelError) {
+        {
+            let mut slot = lock(&self.last_disconnect_error);
+            if slot.is_none() {
+                *slot = Some(error.clone());
+            }
+        }
+        self.alive.store(false, Ordering::Release);
+        self.run_close_hook();
         let waiters: Vec<_> = lock(&self.pending).drain().collect();
         for (_, tx) in waiters {
             let _ = tx.send(Err(error.clone()));
@@ -415,6 +500,7 @@ pub struct RemoteWorkspaceClient {
     transport: Arc<dyn TunnelTransport>,
     request_timeout: Duration,
     reconnect_policy: ReconnectPolicy,
+    observers: TunnelObservers,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
     session: Mutex<Option<Arc<ActiveSession>>>,
@@ -429,13 +515,27 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl RemoteWorkspaceClient {
-    /// Connects over strict OpenSSH using [`RemoteTunnelConfig`] and completes
-    /// the `waylode-daemon/v1` handshake.
+    /// Connects over strict OpenSSH (or any validated [`ViaTransport`] configured
+    /// on `config.via`) using [`RemoteTunnelConfig`] and completes the
+    /// `waylode-daemon/v1` handshake.
     pub fn connect_ssh(config: RemoteTunnelConfig) -> Result<Self, TunnelError> {
+        Self::connect_ssh_with_observers(config, TunnelObservers::default())
+    }
+
+    /// Connects using [`RemoteTunnelConfig`] with optional supervisor observers.
+    pub fn connect_ssh_with_observers(
+        config: RemoteTunnelConfig,
+        observers: TunnelObservers,
+    ) -> Result<Self, TunnelError> {
         let timeout = config.request_timeout;
         let policy = config.reconnect_policy.clone();
         let transport = Arc::new(SshTunnelTransport::new(config)?);
-        Self::connect_with_transport(transport, timeout, policy)
+        Self::connect_with_transport_and_observers(transport, timeout, policy, observers)
+    }
+
+    /// Connects over any validated [`ViaTransport`] jump transport.
+    pub fn connect_via(config: RemoteTunnelConfig) -> Result<Self, TunnelError> {
+        Self::connect_ssh(config)
     }
 
     /// Connects using an arbitrary [`TunnelTransport`] (used by tests and custom transports).
@@ -444,10 +544,26 @@ impl RemoteWorkspaceClient {
         request_timeout: Duration,
         reconnect_policy: ReconnectPolicy,
     ) -> Result<Self, TunnelError> {
+        Self::connect_with_transport_and_observers(
+            transport,
+            request_timeout,
+            reconnect_policy,
+            TunnelObservers::default(),
+        )
+    }
+
+    /// Connects using an arbitrary [`TunnelTransport`] with RX byte and disconnect observers.
+    pub fn connect_with_transport_and_observers(
+        transport: Arc<dyn TunnelTransport>,
+        request_timeout: Duration,
+        reconnect_policy: ReconnectPolicy,
+        observers: TunnelObservers,
+    ) -> Result<Self, TunnelError> {
         let client = Self {
             transport,
             request_timeout,
             reconnect_policy,
+            observers,
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             session: Mutex::new(None),
@@ -458,6 +574,14 @@ impl RemoteWorkspaceClient {
         };
         client.establish_initial()?;
         Ok(client)
+    }
+
+    /// Force-closes the currently active stream without shutting down the client
+    /// permanently (e.g. when `HeartbeatWatchdog` declares a silent line dead).
+    pub fn drop_active_session(&self, reason: TunnelError) {
+        if let Some(session) = lock(&self.session).take() {
+            session.close(reason);
+        }
     }
 
     fn establish_initial(&self) -> Result<(), TunnelError> {
@@ -478,9 +602,13 @@ impl RemoteWorkspaceClient {
             pending: Arc::clone(&pending),
             alive: Arc::clone(&alive),
             close_hook: Mutex::new(stream.close_hook),
+            stderr_tail: stream.stderr_tail,
+            last_disconnect_error: Mutex::new(None),
         });
 
         let reader_session = Arc::clone(&session);
+        let on_rx_bytes = self.observers.on_rx_bytes.clone();
+        let on_disconnect = self.observers.on_disconnect.clone();
         let mut reader = stream.reader;
         supervisor::spawn_one_of_many(
             "remote-tunnel-reader",
@@ -488,6 +616,9 @@ impl RemoteWorkspaceClient {
             move || loop {
                 match read_frame(&mut reader, MAX_FRAME_BYTES) {
                     Ok(Some(line)) => {
+                        if let Some(cb) = &on_rx_bytes {
+                            cb((line.len() + 1) as u64);
+                        }
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -514,10 +645,19 @@ impl RemoteWorkspaceClient {
                         }
                     }
                     Ok(None) => {
-                        reader_session.close(TunnelError::Transport {
-                            message: "remote daemon closed stdout".to_string(),
-                            transient: true,
-                        });
+                        reader_session.run_close_hook();
+                        let stderr_opt = reader_session.read_stderr_tail();
+                        let disconnect_err = match stderr_opt.as_deref() {
+                            Some(tail) => classify_ssh_disconnect(tail),
+                            None => TunnelError::Transport {
+                                message: "remote daemon closed stdout".to_string(),
+                                transient: true,
+                            },
+                        };
+                        if let Some(cb) = &on_disconnect {
+                            cb(&disconnect_err, stderr_opt.as_deref());
+                        }
+                        reader_session.close(disconnect_err);
                         break;
                     }
                     Err(err @ (FrameError::TooLong(_) | FrameError::NotUtf8)) => {
@@ -525,10 +665,19 @@ impl RemoteWorkspaceClient {
                         continue;
                     }
                     Err(FrameError::Io(io_err)) => {
-                        reader_session.close(TunnelError::Transport {
-                            message: format!("remote daemon stdout read error: {io_err}"),
-                            transient: true,
-                        });
+                        reader_session.run_close_hook();
+                        let stderr_opt = reader_session.read_stderr_tail();
+                        let disconnect_err = match stderr_opt.as_deref() {
+                            Some(tail) => classify_ssh_disconnect(tail),
+                            None => TunnelError::Transport {
+                                message: format!("remote daemon stdout read error: {io_err}"),
+                                transient: true,
+                            },
+                        };
+                        if let Some(cb) = &on_disconnect {
+                            cb(&disconnect_err, stderr_opt.as_deref());
+                        }
+                        reader_session.close(disconnect_err);
                         break;
                     }
                 }
@@ -545,7 +694,7 @@ impl RemoteWorkspaceClient {
             }
         })?;
 
-        let hs_val = self.call_on_session(
+        let hs_val = match self.call_on_session(
             &session,
             "daemon.handshake",
             json!({
@@ -554,15 +703,33 @@ impl RemoteWorkspaceClient {
                 "supported_protocols": [PROTOCOL_VERSION],
             }),
             self.request_timeout,
-        )?;
+        ) {
+            Ok(val) => val,
+            Err(TunnelError::Rpc(rpc)) if rpc.kind == "protocol_mismatch" => {
+                let err = TunnelError::Protocol(rpc.message);
+                if let Some(cb) = &self.observers.on_disconnect {
+                    cb(&err, None);
+                }
+                session.close(err.clone());
+                return Err(err);
+            }
+            Err(err) => {
+                session.close(err.clone());
+                return Err(err);
+            }
+        };
         let hs: HandshakeResult = serde_json::from_value(hs_val)
             .map_err(|e| TunnelError::Protocol(format!("invalid handshake reply: {e}")))?;
         if hs.protocol != PROTOCOL_VERSION || !hs.client_accepted {
-            session.close(TunnelError::Protocol("handshake rejected".to_string()));
-            return Err(TunnelError::Protocol(format!(
+            let err = TunnelError::Protocol(format!(
                 "remote daemon rejected handshake (protocol={})",
                 hs.protocol
-            )));
+            ));
+            if let Some(cb) = &self.observers.on_disconnect {
+                cb(&err, None);
+            }
+            session.close(err.clone());
+            return Err(err);
         }
         *lock(&self.capabilities) = Some(hs.capabilities);
         Ok(session)
@@ -641,10 +808,10 @@ impl RemoteWorkspaceClient {
         timeout: Duration,
     ) -> Result<Value, TunnelError> {
         if !session.alive.load(Ordering::Acquire) {
-            return Err(TunnelError::Transport {
+            return Err(session.disconnect_error_or(TunnelError::Transport {
                 message: "session is disconnected".to_string(),
                 transient: true,
-            });
+            }));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -674,10 +841,10 @@ impl RemoteWorkspaceClient {
         };
         if let Err(err) = write_res {
             lock(&session.pending).remove(&id);
-            let transport_err = TunnelError::Transport {
+            let transport_err = session.disconnect_error_or(TunnelError::Transport {
                 message: format!("write failed: {err}"),
                 transient: true,
-            };
+            });
             session.close(transport_err.clone());
             return Err(transport_err);
         }
@@ -694,10 +861,10 @@ impl RemoteWorkspaceClient {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 lock(&session.pending).remove(&id);
-                Err(TunnelError::Transport {
+                Err(session.disconnect_error_or(TunnelError::Transport {
                     message: "tunnel reader disconnected".to_string(),
                     transient: true,
-                })
+                }))
             }
         }
     }
@@ -813,6 +980,63 @@ impl RemoteWorkspaceClient {
         let val = self.call("ptyd.list_sessions", Value::Null, None)?;
         serde_json::from_value(val)
             .map_err(|e| TunnelError::Protocol(format!("invalid ptyd.list_sessions reply: {e}")))
+    }
+
+    pub fn runner_tmux_liveness(
+        &self,
+        tmux_binary: Option<&str>,
+        socket_name: Option<&str>,
+    ) -> Result<RunnerTmuxLivenessResult, TunnelError> {
+        let val = self.call(
+            "runner.tmux_liveness",
+            json!({
+                "tmux_binary": tmux_binary,
+                "socket_name": socket_name,
+            }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid runner.tmux_liveness reply: {e}")))
+    }
+
+    pub fn runner_list_sessions(
+        &self,
+        tmux_binary: Option<&str>,
+        socket_name: Option<&str>,
+    ) -> Result<RunnerListSessionsResult, TunnelError> {
+        let val = self.call(
+            "runner.list_sessions",
+            json!({
+                "tmux_binary": tmux_binary,
+                "socket_name": socket_name,
+            }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid runner.list_sessions reply: {e}")))
+    }
+
+    pub fn mavi_file_diff(
+        &self,
+        repo_path: &str,
+        path: &str,
+    ) -> Result<MaviFileDiffResult, TunnelError> {
+        let val = self.call(
+            "mavi.file_diff",
+            json!({
+                "repo_path": repo_path,
+                "path": path,
+            }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid mavi.file_diff reply: {e}")))
+    }
+
+    pub fn mavi_fingerprint(&self, repo_path: &str) -> Result<MaviFingerprintResult, TunnelError> {
+        let val = self.call("mavi.fingerprint", json!({ "repo_path": repo_path }), None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid mavi.fingerprint reply: {e}")))
     }
 
     /// Gracefully shuts down the remote daemon and closes the SSH tunnel.
@@ -993,6 +1217,7 @@ mod tests {
                 writer: Box::new(c2s_w),
                 reader: Box::new(BufReader::new(s2c_r)),
                 close_hook: None,
+                stderr_tail: None,
             })
         }
     }
@@ -1139,5 +1364,162 @@ mod tests {
         client.shutdown();
         assert!(!client.stats().connected);
         assert!(matches!(client.ping(), Err(TunnelError::Closed)));
+    }
+
+    #[test]
+    fn ssh_tunnel_transport_accepts_generalized_via_transports_and_keeps_ssh_strict() {
+        // Default config uses strict ViaTransport::Ssh.
+        let ssh_cfg = RemoteTunnelConfig::new("devbox.example.com");
+        let ssh_spec = SshTunnelTransport::new(ssh_cfg)
+            .expect("valid ssh transport")
+            .command_spec()
+            .expect("valid ssh spec");
+        assert!(
+            ssh_spec.program == "ssh" || ssh_spec.program.ends_with("/ssh"),
+            "unexpected ssh program: {}",
+            ssh_spec.program
+        );
+        assert!(ssh_spec
+            .args
+            .contains(&"StrictHostKeyChecking=yes".to_string()));
+        assert!(ssh_spec.args.contains(&"ForwardAgent=no".to_string()));
+
+        // DockerExec variant
+        let docker_cfg = RemoteTunnelConfig::with_via(ViaTransport::DockerExec {
+            container: "dev-container".into(),
+            user: Some("vscode".into()),
+            workdir: None,
+        });
+        let docker_spec = SshTunnelTransport::new(docker_cfg)
+            .expect("valid docker transport")
+            .command_spec()
+            .expect("valid docker spec");
+        assert_eq!(docker_spec.program, "docker");
+        assert_eq!(docker_spec.args[0], "exec");
+
+        // KubectlExec variant
+        let kube_cfg = RemoteTunnelConfig::with_via(ViaTransport::KubectlExec {
+            pod: "api-pod".into(),
+            namespace: Some("staging".into()),
+            container: None,
+            context: None,
+        });
+        let kube_spec = SshTunnelTransport::new(kube_cfg)
+            .expect("valid kubectl transport")
+            .command_spec()
+            .expect("valid kubectl spec");
+        assert_eq!(kube_spec.program, "kubectl");
+        assert!(kube_spec.args.contains(&"exec".to_string()));
+
+        // Wsl variant
+        let wsl_cfg = RemoteTunnelConfig::with_via(ViaTransport::Wsl {
+            distro: "Ubuntu-24.04".into(),
+            user: None,
+        });
+        let wsl_spec = SshTunnelTransport::new(wsl_cfg)
+            .expect("valid wsl transport")
+            .command_spec()
+            .expect("valid wsl spec");
+        assert_eq!(wsl_spec.program, "wsl.exe");
+
+        // FlySshConsole variant
+        let fly_cfg = RemoteTunnelConfig::with_via(ViaTransport::FlySshConsole {
+            app: "my-fly-app".into(),
+            machine_id: None,
+            region: None,
+        });
+        let fly_spec = SshTunnelTransport::new(fly_cfg)
+            .expect("valid fly transport")
+            .command_spec()
+            .expect("valid fly spec");
+        assert_eq!(fly_spec.program, "fly");
+    }
+
+    #[test]
+    fn tunnel_observers_receive_rx_bytes_and_classified_stderr_on_disconnect() {
+        use crate::runner::transport::supervisor::DisconnectCause;
+
+        struct StderrDropTransport {
+            stderr: String,
+            fail_on_second_read: AtomicBool,
+        }
+
+        impl TunnelTransport for StderrDropTransport {
+            fn open(&self) -> Result<TransportStream, TunnelError> {
+                let (c2s_w, c2s_r) = channel_pipe();
+                let (s2c_w, s2c_r) = channel_pipe();
+                let fail = self.fail_on_second_read.swap(false, Ordering::AcqRel);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(c2s_r);
+                    let mut writer = BufWriter::new(s2c_w);
+                    let cfg = DaemonConfig::default();
+                    let started = std::time::Instant::now();
+                    let mut calls = 0usize;
+                    while let Ok(Some(line)) = read_frame(&mut reader, MAX_FRAME_BYTES) {
+                        let req: RpcRequest = match serde_json::from_str(line.trim()) {
+                            Ok(r) => r,
+                            Err(_) => continue,
+                        };
+                        calls += 1;
+                        if fail && calls >= 2 {
+                            break;
+                        }
+                        let out = crate::daemon::handlers::dispatch_request(req, &cfg, started);
+                        let raw = serde_json::to_string(&out.response).unwrap();
+                        let _ = writer.write_all(raw.as_bytes());
+                        let _ = writer.write_all(b"\n");
+                        let _ = writer.flush();
+                    }
+                });
+                Ok(TransportStream {
+                    reader: Box::new(BufReader::new(s2c_r)),
+                    writer: Box::new(BufWriter::new(c2s_w)),
+                    close_hook: None,
+                    stderr_tail: Some(Arc::new(Mutex::new(self.stderr.clone()))),
+                })
+            }
+        }
+
+        let rx_total = Arc::new(AtomicU64::new(0));
+        let rx_cb = Arc::clone(&rx_total);
+        let seen_cause = Arc::new(Mutex::new(None));
+        let cause_cb = Arc::clone(&seen_cause);
+
+        let transport = Arc::new(StderrDropTransport {
+            stderr: "Host key verification failed.\n".into(),
+            fail_on_second_read: AtomicBool::new(true),
+        });
+        let client = RemoteWorkspaceClient::connect_with_transport_and_observers(
+            transport,
+            Duration::from_secs(2),
+            ReconnectPolicy {
+                max_attempts: 0,
+                ..ReconnectPolicy::default()
+            },
+            TunnelObservers {
+                on_rx_bytes: Some(Arc::new(move |n| {
+                    rx_cb.fetch_add(n, Ordering::Relaxed);
+                })),
+                on_disconnect: Some(Arc::new(move |err, stderr| {
+                    let cause =
+                        crate::runner::control_plane::disconnect_cause_from_error(err, stderr);
+                    *cause_cb.lock().unwrap() = Some(cause);
+                })),
+            },
+        )
+        .unwrap();
+
+        assert!(
+            rx_total.load(Ordering::Relaxed) > 0,
+            "handshake reply should report positive RX bytes"
+        );
+        let _ = client.ping();
+        // Give reader thread a moment to fire on_disconnect if needed.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            *seen_cause.lock().unwrap(),
+            Some(DisconnectCause::HostKeyRejected)
+        );
+        client.shutdown();
     }
 }

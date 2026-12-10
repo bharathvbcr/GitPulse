@@ -5,6 +5,7 @@ use crate::procguard::sandbox::SandboxSupport;
 use crate::terminal::TerminalListing;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Wire protocol identifier exchanged during handshake and on every frame.
 pub const PROTOCOL_VERSION: &str = "waylode-daemon/v1";
@@ -32,6 +33,10 @@ pub const SUPPORTED_METHODS: &[&str] = &[
     "codeintel.search",
     "codeintel.impact",
     "ptyd.list_sessions",
+    "runner.list_sessions",
+    "runner.tmux_liveness",
+    "mavi.file_diff",
+    "mavi.fingerprint",
 ];
 
 /// Inbound NDJSON JSON-RPC request frame.
@@ -336,6 +341,74 @@ pub struct PtydSessionsResult {
     pub legacy_hosts: Vec<LegacyPtydSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Optional parameters for `runner.tmux_liveness` and `runner.list_sessions`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunnerTmuxLivenessParams {
+    #[serde(default)]
+    pub tmux_binary: Option<String>,
+    #[serde(default)]
+    pub socket_name: Option<String>,
+}
+
+/// Reply returned by `runner.tmux_liveness`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunnerTmuxLivenessResult {
+    pub live_sessions: Vec<String>,
+    pub tmux_available: bool,
+    pub server_running: bool,
+}
+
+/// Reply returned by `runner.list_sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerListSessionsResult {
+    pub live_sessions: Vec<String>,
+    pub tmux_available: bool,
+    pub server_running: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ptyd_sessions: Vec<TerminalListing>,
+}
+
+/// Parameters for `mavi.file_diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaviFileDiffParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    pub path: String,
+}
+
+/// Reply returned by `mavi.file_diff`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviFileDiffResult {
+    pub patch: String,
+    pub truncated: bool,
+}
+
+/// Parameters for `mavi.fingerprint`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MaviFingerprintParams {
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
+/// Per-path state returned by `mavi.fingerprint`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviPathState {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_ns: Option<u128>,
+}
+
+/// Reply returned by `mavi.fingerprint`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaviFingerprintResult {
+    pub is_git_repo: bool,
+    pub root: String,
+    pub paths: BTreeMap<String, MaviPathState>,
+    pub partial: bool,
 }
 
 /// Clamps caller-supplied `timeout_ms` into `[MIN_TIMEOUT_MS, MAX_TIMEOUT_MS]`.

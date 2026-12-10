@@ -299,15 +299,55 @@ pub(crate) fn remote_fingerprint_or_no_repo_script(dir: &str) -> String {
     )
 }
 
-/// The fingerprint of the worktree at `dir` on `host`, read over ssh. `None`
-/// when the directory is not in a Git repository: a remote thread may run
-/// there, without change tracking, as the probe says.
+/// The fingerprint of the worktree at `dir` on `host`, dispatching through
+/// `RemoteControlPlane` when `host` has an open daemon RPC stream advertising
+/// `mavi.fingerprint`, and falling back to strict SSH otherwise. `None` when
+/// the directory is not in a Git repository.
 pub(crate) fn remote_fingerprint(
+    host: &str,
+    dir: &str,
+) -> Result<Option<super::worktree::Fingerprint>, String> {
+    remote_fingerprint_with_control_plane(
+        crate::runner::control_plane::RemoteControlPlane::global(),
+        host,
+        dir,
+    )
+}
+
+/// Testable variant of [`remote_fingerprint`] parameterized over
+/// [`crate::runner::control_plane::RemoteControlPlane`].
+pub(crate) fn remote_fingerprint_with_control_plane(
+    control_plane: &crate::runner::control_plane::RemoteControlPlane,
     host: &str,
     dir: &str,
 ) -> Result<Option<super::worktree::Fingerprint>, String> {
     if !valid_remote_dir(dir) {
         return Err("Give the remote directory as an absolute or ~/ path.".into());
+    }
+    if let Some(client) = control_plane.client_supporting(host, "mavi.fingerprint") {
+        if let Ok(result) = client.mavi_fingerprint(dir) {
+            if !result.is_git_repo {
+                return Ok(None);
+            }
+            let paths = result
+                .paths
+                .into_iter()
+                .map(|(path, state)| {
+                    (
+                        path,
+                        super::worktree::State {
+                            code: state.code,
+                            len: state.len,
+                            mtime_ns: state.mtime_ns,
+                        },
+                    )
+                })
+                .collect();
+            return Ok(Some(super::worktree::Fingerprint {
+                paths,
+                partial: result.partial,
+            }));
+        }
     }
     let (ok, bytes, cut) = run_remote(
         host,
@@ -316,6 +356,52 @@ pub(crate) fn remote_fingerprint(
         super::worktree::MAX_REMOTE_STATUS_BYTES,
     )?;
     parse_remote_fingerprint_answer(ok, &bytes, cut)
+}
+
+/// Reads one path's diff against `HEAD` on `host`, dispatching through
+/// `RemoteControlPlane` when `host` has an open daemon RPC stream advertising
+/// `mavi.file_diff`, and falling back to strict SSH otherwise.
+pub(crate) fn remote_file_diff(
+    host: &str,
+    dir: &str,
+    path: &str,
+) -> Result<(String, bool), String> {
+    remote_file_diff_with_control_plane(
+        crate::runner::control_plane::RemoteControlPlane::global(),
+        host,
+        dir,
+        path,
+    )
+}
+
+/// Testable variant of [`remote_file_diff`] parameterized over
+/// [`crate::runner::control_plane::RemoteControlPlane`].
+pub(crate) fn remote_file_diff_with_control_plane(
+    control_plane: &crate::runner::control_plane::RemoteControlPlane,
+    host: &str,
+    dir: &str,
+    path: &str,
+) -> Result<(String, bool), String> {
+    if !valid_remote_path(path) {
+        return Err("That path is not inside the remote repository.".into());
+    }
+    if let Some(client) = control_plane.client_supporting(host, "mavi.file_diff") {
+        if let Ok(result) = client.mavi_file_diff(dir, path) {
+            let patch = dc_redact::redact_secrets(&result.patch);
+            return Ok((patch, result.truncated));
+        }
+    }
+    let (ok, bytes, truncated) = run_remote(
+        host,
+        &remote_diff_command(dir, path),
+        Duration::from_secs(30),
+        super::worktree::MAX_DIFF_BYTES,
+    )?;
+    if !ok && bytes.is_empty() {
+        return Err("Couldn't read that file's diff from the host.".into());
+    }
+    let patch = dc_redact::redact_secrets(&String::from_utf8_lossy(&bytes));
+    Ok((patch, truncated))
 }
 
 /// What [`remote_fingerprint`]'s script printed, as its answer: paths
@@ -1400,5 +1486,140 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             resume.err().as_deref(),
             Some("Claude Code saved no conversation with this id on the host.")
         );
+    }
+
+    #[test]
+    fn remote_fingerprint_and_file_diff_dispatch_over_control_plane_without_spawning_ssh() {
+        use crate::daemon::{serve_streams, DaemonConfig};
+        use crate::runner::control_plane::RemoteControlPlane;
+        use crate::runner::tunnel::{TransportStream, TunnelError, TunnelTransport};
+        use std::collections::VecDeque;
+        use std::io::{self, BufReader, BufWriter, Read, Write};
+        use std::sync::{mpsc, Arc};
+
+        struct PipeR {
+            rx: mpsc::Receiver<Vec<u8>>,
+            buf: VecDeque<u8>,
+        }
+        impl Read for PipeR {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.buf.is_empty() {
+                    match self.rx.recv() {
+                        Ok(chunk) if !chunk.is_empty() => self.buf.extend(chunk),
+                        Ok(_) | Err(_) => return Ok(0),
+                    }
+                }
+                let n = out.len().min(self.buf.len());
+                for b in out.iter_mut().take(n) {
+                    *b = self.buf.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+        struct PipeW(mpsc::Sender<Vec<u8>>);
+        impl Write for PipeW {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0
+                    .send(buf.to_vec())
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct InProcessDaemon;
+        impl TunnelTransport for InProcessDaemon {
+            fn open(&self) -> Result<TransportStream, TunnelError> {
+                let (c2s_tx, c2s_rx) = mpsc::channel();
+                let (s2c_tx, s2c_rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = serve_streams(
+                        BufReader::new(PipeR {
+                            rx: c2s_rx,
+                            buf: VecDeque::new(),
+                        }),
+                        BufWriter::new(PipeW(s2c_tx)),
+                        &DaemonConfig::default(),
+                    );
+                });
+                Ok(TransportStream {
+                    reader: Box::new(BufReader::new(PipeR {
+                        rx: s2c_rx,
+                        buf: VecDeque::new(),
+                    })),
+                    writer: Box::new(BufWriter::new(PipeW(c2s_tx))),
+                    close_hook: None,
+                    stderr_tail: None,
+                })
+            }
+        }
+
+        // Create a temporary trusted git repository.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("mavi-cp-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join("alpha.txt"), "line1\n").unwrap();
+        assert!(Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "init",
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let canonical = repo.canonicalize().unwrap();
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&canonical_str).unwrap();
+        crate::repository_trust::grant(&canonical_str, &preview.identity, false).unwrap();
+
+        std::fs::write(canonical.join("alpha.txt"), "line1\nline2\n").unwrap();
+
+        // Pre-populate the control plane with an in-process daemon for a fake host alias
+        // that would fail if SSH were spawned.
+        let cp = RemoteControlPlane::new();
+        let host = "fake-mavi-daemon-host.invalid";
+        let _client = cp
+            .connect_or_get_with_transport(
+                host,
+                Arc::new(InProcessDaemon),
+                Duration::from_secs(5),
+                crate::runner::tunnel::ReconnectPolicy::default(),
+                crate::runner::transport::RemotePosture::default(),
+            )
+            .unwrap();
+
+        let fp = remote_fingerprint_with_control_plane(&cp, host, &canonical_str)
+            .unwrap()
+            .expect("should detect git repo over daemon RPC");
+        let alpha_key = format!("{}/alpha.txt", canonical_str.trim_end_matches('/'));
+        assert!(fp.paths.contains_key(&alpha_key), "paths={:?}", fp.paths);
+
+        let (patch, truncated) =
+            remote_file_diff_with_control_plane(&cp, host, &canonical_str, "alpha.txt").unwrap();
+        assert!(!truncated);
+        assert!(patch.contains("line2"), "patch={patch}");
+
+        cp.shutdown_all();
     }
 }

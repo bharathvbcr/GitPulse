@@ -1891,3 +1891,113 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervised_relay_loop_reconnects_and_handles_ptyd_takeover_within_retry_policy() {
+    use super::{run_supervised_relay_loop, RelayControlCommand};
+    use crate::remote::ptyd_handoff::TakeoverPtydRequest;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir().expect("state dir");
+    let now = now_secs();
+    let (identity_seed, _identity_pub, _mob_p256, _mob_x, _cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x51u8; 32];
+    let host_x_secret = [0x52u8; 32];
+    let trust = InMemoryTrustAnchor::unlocked(identity_seed, host_ed_seed, host_x_secret);
+
+    // Local TCP listener that refuses/closes immediately (causing TransportError
+    // and supervised reconnect attempts) so we exercise reconnect supervision
+    // without needing TLS certs on localhost.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicU32::new(0));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::Relaxed);
+            drop(socket);
+        }
+    });
+
+    let params = HostTunnelParams {
+        relay_url: format!("wss://127.0.0.1:{}", addr.port()),
+        host_device_id: "host-supervised-test".into(),
+        state_dir: tmp.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+    let revocations = Arc::new(Mutex::new(rev_cache));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-supervised-test", 1)));
+    let snapshot_provider = Arc::new(StaticInboxSnapshotProvider::default());
+    let handoff = Arc::new(PtydHandoffCoordinator::new());
+    let (control_tx, control_rx) = mpsc::channel::<RelayControlCommand>(8);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let loop_task = tokio::spawn({
+        let revocations = Arc::clone(&revocations);
+        let noise_mgr = Arc::clone(&noise_mgr);
+        let snapshot_provider = Arc::clone(&snapshot_provider);
+        let handoff = Arc::clone(&handoff);
+        async move {
+            run_supervised_relay_loop(
+                params,
+                &trust,
+                revocations,
+                noise_mgr,
+                snapshot_provider,
+                handoff,
+                Some(control_rx),
+                shutdown_rx,
+                None,
+                None,
+            )
+            .await
+        }
+    });
+
+    // Send a TakeoverPtyd request while the supervised relay loop is actively running
+    // and verify it completes well within HandoffRetryPolicy::default().total_deadline.
+    let started = Instant::now();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    control_tx
+        .send(RelayControlCommand::TakeoverPtyd {
+            request: TakeoverPtydRequest { desktop_pid: 4242 },
+            reply: reply_tx,
+        })
+        .await
+        .unwrap();
+    let ack = tokio::time::timeout(HandoffRetryPolicy::default().total_deadline, reply_rx)
+        .await
+        .expect("takeover ack must arrive within HandoffRetryPolicy deadline")
+        .expect("takeover reply channel must not drop");
+    assert!(started.elapsed() < HandoffRetryPolicy::default().total_deadline);
+    assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
+    assert!(handoff.is_desktop_active());
+
+    // Wait long enough for at least one supervised reconnect backoff cycle (>300ms).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = shutdown_tx.send(true);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), loop_task)
+        .await
+        .expect("supervised relay loop must exit promptly on shutdown")
+        .expect("loop task panicked");
+    srv.abort();
+
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.last_end, TunnelSessionEnd::Shutdown);
+    assert!(
+        outcome.attempts >= 1,
+        "expected >= 1 attempt, got {outcome:?}"
+    );
+    assert!(
+        outcome.reconnects >= 1,
+        "expected >= 1 reconnect, got {outcome:?}"
+    );
+    assert_eq!(outcome.takeovers_handled, 1);
+
+    let persisted = read_remote_approval_state(tmp.path()).unwrap();
+    assert!(persisted.is_released());
+}

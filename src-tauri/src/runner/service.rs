@@ -153,6 +153,7 @@ pub struct StartRequest<'a> {
 
 struct Shared {
     deps: Deps,
+    control_plane: Arc<super::control_plane::RemoteControlPlane>,
     lock: Mutex<()>,
     /// Why the kill-switch tick could not read `runners.json` on its last pass;
     /// `None` when it could (or has not run).
@@ -472,28 +473,42 @@ impl RunnerService {
         }
         SERVICE.get_or_init(|| {
             let (ssh, multiplexing_note) = SshEnv::system();
-            Self::new(Deps {
-                state_path: registry::default_path(),
-                ssh,
-                multiplexing_note,
-                #[cfg(feature = "gui")]
-                confirm: Arc::new(confirm::native),
-                // No window to ask in: every confirmation is refused, so host
-                // key trust, teardown and removal never go ahead unasked.
-                #[cfg(not(feature = "gui"))]
-                confirm: Arc::new(|_: &str, _: &str| false),
-                clock: Arc::new(unix_ms),
-                max_bundle_bytes: MAX_BUNDLE_BYTES,
-                provisioner: None,
-                tokens: mac_signin::system(),
-            })
+            Self::new_with_control_plane(
+                Deps {
+                    state_path: registry::default_path(),
+                    ssh,
+                    multiplexing_note,
+                    #[cfg(feature = "gui")]
+                    confirm: Arc::new(confirm::native),
+                    // No window to ask in: every confirmation is refused, so host
+                    // key trust, teardown and removal never go ahead unasked.
+                    #[cfg(not(feature = "gui"))]
+                    confirm: Arc::new(|_: &str, _: &str| false),
+                    clock: Arc::new(unix_ms),
+                    max_bundle_bytes: MAX_BUNDLE_BYTES,
+                    provisioner: None,
+                    tokens: mac_signin::system(),
+                },
+                Arc::clone(super::control_plane::RemoteControlPlane::global()),
+            )
         })
     }
 
     pub fn new(deps: Deps) -> Self {
+        Self::new_with_control_plane(
+            deps,
+            Arc::new(super::control_plane::RemoteControlPlane::new()),
+        )
+    }
+
+    pub fn new_with_control_plane(
+        deps: Deps,
+        control_plane: Arc<super::control_plane::RemoteControlPlane>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 deps,
+                control_plane,
                 lock: Mutex::new(()),
                 tick_problem: Mutex::new(None),
                 in_flight: Mutex::new(BTreeSet::new()),
@@ -503,6 +518,12 @@ impl RunnerService {
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Returns the shared [`super::control_plane::RemoteControlPlane`] used by
+    /// this runner service for multiplexed daemon RPC dispatch.
+    pub fn control_plane(&self) -> &Arc<super::control_plane::RemoteControlPlane> {
+        &self.shared.control_plane
     }
 
     /// [`platform_supported`] for this service.
@@ -1974,9 +1995,32 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
-            Ok(live) => live,
-            Err(_) => return Ok(None),
+        let live = if let Some(client) = self
+            .shared
+            .control_plane
+            .client_supporting(&runner.id, "runner.tmux_liveness")
+            .or_else(|| {
+                self.shared
+                    .control_plane
+                    .client_supporting(&runner.alias, "runner.tmux_liveness")
+            }) {
+            match client.runner_tmux_liveness(Some(&tools.tmux), Some(wire::TMUX_SOCKET)) {
+                Ok(reply) => reply.live_sessions.into_iter().collect(),
+                Err(_) if self.ssh_usable() => {
+                    match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+                        Ok(live) => live,
+                        Err(_) => return Ok(None),
+                    }
+                }
+                Err(_) => return Ok(None),
+            }
+        } else if self.ssh_usable() {
+            match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+                Ok(live) => live,
+                Err(_) => return Ok(None),
+            }
+        } else {
+            return Ok(None);
         };
         let now = self.now_ms();
         self.update(|file| {
@@ -3482,14 +3526,46 @@ impl RunnerService {
             None => None,
         };
         let mut views = Vec::new();
-        let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
-        for id in ids {
-            let listed = if self.ssh_usable() {
-                self.refresh_liveness(&id).unwrap_or(None)
-            } else {
-                None
-            };
-            let file = self.load()?;
+        let runners_meta: Vec<(String, String)> = self
+            .load()?
+            .runners
+            .iter()
+            .map(|r| (r.id.clone(), r.alias.clone()))
+            .collect();
+        // Query all runners concurrently: daemon-capable hosts multiplex over
+        // their open RemoteWorkspaceClient stream; daemon-less hosts fall back
+        // to parallel strict `runner::ssh` `list_tmux`.
+        let liveness_results: Vec<(String, Option<BTreeSet<String>>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = runners_meta
+                    .iter()
+                    .map(|(id, alias)| {
+                        let id_owned = id.clone();
+                        let alias_owned = alias.clone();
+                        scope.spawn(move || {
+                            let has_daemon = self
+                                .shared
+                                .control_plane
+                                .client_supporting(&id_owned, "runner.tmux_liveness")
+                                .or_else(|| {
+                                    self.shared
+                                        .control_plane
+                                        .client_supporting(&alias_owned, "runner.tmux_liveness")
+                                })
+                                .is_some();
+                            let listed = if has_daemon || self.ssh_usable() {
+                                self.refresh_liveness(&id_owned).unwrap_or(None)
+                            } else {
+                                None
+                            };
+                            (id_owned, listed)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+        let file = self.load()?;
+        for (id, listed) in liveness_results {
             let Ok(runner) = Self::runner_in(&file, &id) else {
                 continue;
             };
@@ -4033,12 +4109,35 @@ impl RunnerService {
     }
 }
 
-/// Starts the kill-switch tick on a supervised thread: a panicking tick is
-/// recorded as a degraded subsystem and the loop carries on. While no session is
-/// tracked it reads one small file and nothing else (not even the service is
-/// built, so no socket directory is made).
+/// Starts the kill-switch and remote control-plane heartbeat tick on a
+/// supervised thread: a panicking tick is recorded as a degraded subsystem and
+/// the loop carries on. While no session or remote daemon tunnel is tracked it
+/// reads one small file and nothing else (not even the service is built, so no
+/// socket directory is made).
 pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::supervisor::spawn_loop("gitpulse-runner-killswitch", TICK_INTERVAL, || {
+        // 1. Run concurrent `daemon.ping` heartbeats and `MachineSupervisor::poll_heartbeat`
+        //    across all tracked remote machines in the shared control plane.
+        let control_plane = super::control_plane::RemoteControlPlane::global();
+        let mut degraded_reasons: Vec<String> = Vec::new();
+        if control_plane.tracked_client_count() > 0 {
+            let sweep = control_plane.heartbeat_sweep(super::control_plane::now_unix_ms());
+            if sweep.needs_update > 0 {
+                degraded_reasons.push(format!(
+                    "{} remote host(s) require a waylode daemon update",
+                    sweep.needs_update
+                ));
+            }
+            if sweep.pings_failed > 0 && sweep.pings_ok == 0 && sweep.reconnects_succeeded == 0 {
+                degraded_reasons.push(format!(
+                    "remote daemon heartbeat failed on {} host(s)",
+                    sweep.pings_failed
+                ));
+            }
+        }
+
+        // 2. Run the kill-switch sweep when any non-ended session is tracked
+        //    (or the registry cannot be read).
         let path = registry::default_path();
         let busy = match registry::load(path.as_deref()) {
             Ok(file) => !file
@@ -4054,15 +4153,19 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
             if let Some(service) = SERVICE.get() {
                 service.set_tick_problem(None);
             }
-            crate::supervisor::note_recovered(KILL_SWITCH_SUBSYSTEM);
-            return;
+        } else {
+            let report = RunnerService::global().tick_once();
+            if let Some(why) = report.unusable {
+                degraded_reasons.push(why);
+            }
         }
-        let report = RunnerService::global().tick_once();
-        match &report.unusable {
+
+        if degraded_reasons.is_empty() {
+            crate::supervisor::note_recovered(KILL_SWITCH_SUBSYSTEM);
+        } else {
             // Listed with the other degraded subsystems, which is what the
             // Health view shows.
-            Some(why) => crate::supervisor::note_degraded(KILL_SWITCH_SUBSYSTEM, why),
-            None => crate::supervisor::note_recovered(KILL_SWITCH_SUBSYSTEM),
+            crate::supervisor::note_degraded(KILL_SWITCH_SUBSYSTEM, &degraded_reasons.join("; "));
         }
     })
 }
