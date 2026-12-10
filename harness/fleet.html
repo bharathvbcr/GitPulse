@@ -52,6 +52,7 @@
       });
       /** The ledger, as cmd_fleet_record_metrics leaves it. */
       const ledger = {};
+      let pulseCommits = false;
       const facet = (path) => ({
         repo_path: path, ok: true, error: "", worktrees_ok: true, worktrees_error: "", worktrees: 1,
         agents: {
@@ -60,7 +61,20 @@
           live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
         },
         last_commit_ok: true, last_commit_epoch: nowEpoch - 3600,
-        commits_ok: false, commits_error: "git log refused", commits: null,
+        commits_ok: pulseCommits,
+        commits_error: pulseCommits ? "" : "git log refused",
+        commits: pulseCommits
+          ? {
+              window_days: 30,
+              commits: path === ALPHA ? 12 : 3,
+              authors: 1,
+              active_days: 3,
+              recent: path === ALPHA ? 5 : 1,
+              prior: 2,
+              daily: [...new Array(29).fill(0), path === ALPHA ? 5 : 1],
+              truncated: false,
+            }
+          : null,
         metrics_ok: true, metrics_error: "", metrics: ledger[path] ?? null,
       });
 
@@ -136,7 +150,7 @@
         transformCallback: (cb) => cb,
       };
 
-      const { mount, tick } = await import("svelte");
+      const { mount, unmount, tick } = await import("svelte");
       const { get } = await import("svelte/store");
       const { createChecks } = await import("./checks.ts");
       const { repoStore } = await import("../src/lib/stores/repoStore.ts");
@@ -181,7 +195,7 @@
           interfaceStore.setGlobalSurface("fleet");
           for (const path of [ALPHA, BETA, DOT, OLD]) await repoStore.openRepo(path, { activate: path === ALPHA });
           await repoStore.closeTab(get(repoStore).openTabs.find((t) => t.path === OLD).id);
-          mount(FleetView, { target: $("#stage") });
+          let mounted = mount(FleetView, { target: $("#stage") });
           await until(() => count("cmd_fleet_snapshot") >= 1 && !!th("Repository"));
           await settle();
 
@@ -396,6 +410,112 @@
 
           check("no expensive scan ever ran except the ones asked for", () =>
             count("cmd_get_language_stats") === 2 && count("cmd_storage_scan") === 1 && count("cmd_scan_deps_health") === 0 && count("cmd_scan_coverage") === 0);
+
+          // ---- Columns menu dismissal, collapsed-band search, FleetPulse jump, and sorted virtualization ----
+          pulseCommits = true;
+          await repoStore.openRepo(BETA, { activate: false });
+          unmount(mounted);
+          mounted = mount(FleetView, { target: $("#stage") });
+          await until(() => !!$('[data-testid="fleet-band"][data-severity="clean"]'));
+          await settle();
+
+          // Columns menu: Escape closes and restores focus to trigger; outside pointerdown closes.
+          const colToggle = () => $('[data-testid="fleet-columns-toggle"]');
+          colToggle().click();
+          await settle();
+          check("Columns menu opens on trigger click", () => !!$('[data-testid="fleet-columns-menu"]'));
+          key($('[data-testid="fleet-columns-menu"]'), { key: "Escape" });
+          await until(() => !$('[data-testid="fleet-columns-menu"]'));
+          await wait(30);
+          check("pressing Escape closes the Columns menu and restores focus to its trigger", () =>
+            !$('[data-testid="fleet-columns-menu"]') && document.activeElement === colToggle());
+          colToggle().click();
+          await settle();
+          $("#outside").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+          await until(() => !$('[data-testid="fleet-columns-menu"]'));
+          check("clicking outside closes the Columns menu", () => !$('[data-testid="fleet-columns-menu"]'));
+
+          // Collapsed-band search:
+          // 1) Default state (Clean collapsed, Uncommitted open): searching "a" matches both alpha and beta.
+          await search("a");
+          check("searching across open and collapsed bands reports total matches and hidden count", () =>
+            words($('[data-testid="fleet-match-count"]')).includes("2 of 2 match") &&
+            words($('[data-testid="fleet-match-count"]')).includes("1 in collapsed bands"));
+          await search("");
+
+          // 2) After touching bands (Clean explicitly collapsed): searching "alpha" hits only the collapsed band.
+          const cleanToggle = () => $('[data-testid="fleet-band"][data-severity="clean"] [data-testid="fleet-band-toggle"]');
+          cleanToggle().click();
+          await settle();
+          cleanToggle().click();
+          await settle();
+          await search("alpha");
+          check("searching inside a collapsed band shows real match count noting collapsed bands", () =>
+            words($('[data-testid="fleet-match-count"]')).includes("1 of 2 match") &&
+            words($('[data-testid="fleet-match-count"]')).includes("1 in collapsed bands"));
+          check("collapsed-band search shows collapsed notice with Expand all instead of Nothing matches that", () =>
+            !words(view()).includes("Nothing matches that") &&
+            words(view()).includes("Matches are in collapsed bands") &&
+            !!button("Expand all"));
+          button("Expand all").click();
+          await settle();
+          check("Expand all reveals the matched repository from the collapsed band", () =>
+            JSON.stringify(rowLabels()) === JSON.stringify(["alpha"]));
+          await search("");
+
+          // Re-collapse Clean band, then click alpha in FleetPulse Movers to expand and focus it.
+          $('[data-testid="fleet-band"][data-severity="clean"] [data-testid="fleet-band-toggle"]').click();
+          await settle();
+          check("Clean band is collapsed before FleetPulse jump", () => !rowOf("alpha"));
+          const pulseAlpha = $$("button", view()).find((el) =>
+            el.getAttribute("title")?.startsWith(`${ALPHA} —`) && words(el).startsWith("alpha"));
+          pulseAlpha.click();
+          await until(() => !!rowOf("alpha") && document.activeElement === $("[data-fleet-row]", rowOf("alpha")));
+          check("clicking a collapsed repository in FleetPulse expands its band and focuses its row", () =>
+            !!rowOf("alpha") && document.activeElement === $("[data-fleet-row]", rowOf("alpha")));
+
+          // Sorted virtualization with > 30 repositories: aligned single native table + bounded DOM + focus.
+          const bulkPaths = Array.from({ length: 36 }, (_, i) => `/fleet/repo-${String(i + 1).padStart(2, "0")}`);
+          await Promise.all(bulkPaths.map((p) => repoStore.openRepo(p, { activate: false })));
+          await settle();
+          headerButton("Repository").click();
+          await until(() => !!$('[data-testid="fleet-spacer-bottom"]') || !!$('[data-testid="fleet-spacer-top"]'));
+          await settle();
+          const allTables = $$("table", view());
+          const headerRects = $$("thead th", view()).map((el) => el.getBoundingClientRect());
+          const firstRowCells = $$("td", rows()[0]).map((el) => el.getBoundingClientRect());
+          const columnsAligned =
+            headerRects.length === firstRowCells.length &&
+            headerRects.every((hr, i) =>
+              Math.abs(hr.left - firstRowCells[i].left) <= 1.5 &&
+              Math.abs(hr.width - firstRowCells[i].width) <= 1.5);
+          const spaciousHeightOk = rows().every((tr) => Math.abs(tr.getBoundingClientRect().height - 44) <= 1.5);
+          check("sorting >30 repositories renders a single native table with bounded DOM count", () =>
+            allTables.length === 1 && rows().length > 0 && rows().length < 38 &&
+            !!$('[data-testid="fleet-spacer-bottom"]'));
+          check("virtualized sorted rows stay aligned with thead columns and match 44px spacious height", () =>
+            columnsAligned && spaciousHeightOk);
+
+          // Keyboard End jumps to the off-screen last row, scrolling the outer container and focusing it.
+          const firstFocusable = $('[data-fleet-row="0"]', view());
+          firstFocusable.focus();
+          key(firstFocusable, { key: "End" });
+          await until(() => {
+            const last = $('[data-fleet-row="37"]', view());
+            return !!last && document.activeElement === last;
+          });
+          check("keyboard End on virtualized table scrolls outer container and focuses off-screen last row", () =>
+            $('[data-testid="fleet-scroll-container"]').scrollTop > 0 &&
+            document.activeElement === $('[data-fleet-row="37"]', view()));
+
+          // Compact mode row height matches 36px.
+          interfaceStore.toggleFleetCompact();
+          await settle();
+          const compactHeightOk = rows().every((tr) => Math.abs(tr.getBoundingClientRect().height - 36) <= 1.5);
+          check("compact virtualized rows match 36px height", () => compactHeightOk);
+          interfaceStore.toggleFleetCompact();
+          await settle();
+
           check("every IPC call had a fixture", () => unexpected.length === 0);
           check("no unhandled runtime errors", () => errors.length === 0);
           report_();
