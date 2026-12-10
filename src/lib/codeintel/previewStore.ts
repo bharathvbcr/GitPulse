@@ -5,7 +5,6 @@
 
 import { writable, derived, get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
-import { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } from "./client";
 import {
   CODEINTEL_FANOUT_CAP,
   capFanout,
@@ -50,11 +49,14 @@ const generation = beginGeneration();
  * stops it before its next file.
  */
 let inflightCancelToken: string | null = null;
+let inflightCancelFn: ((token: string) => Promise<boolean>) | null = null;
 
 function abandonInflightPreview(): void {
   const token = inflightCancelToken;
+  const cancel = inflightCancelFn;
   inflightCancelToken = null;
-  if (token) void Promise.resolve(cancelCodeintelQuery(token)).catch(() => {});
+  inflightCancelFn = null;
+  if (token && cancel) void Promise.resolve(cancel(token)).catch(() => {});
 }
 
 function pathsKey(paths: string[]): string {
@@ -184,12 +186,18 @@ export const previewStore = {
       let outcome: DevmapPreviewOutcome | null = null;
       let fromPreview: DevmapPreviewFileResult[] = [];
       if (pairs.length > 0) {
+        const { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } = await import("./client");
+        if (!generation.isCurrent(token)) return;
         const cancelToken = newCodeintelCancelToken();
         inflightCancelToken = cancelToken;
+        inflightCancelFn = cancelCodeintelQuery;
         try {
           outcome = await previewDevmapEdits(repoPath, pairs, cancelToken);
         } finally {
-          if (inflightCancelToken === cancelToken) inflightCancelToken = null;
+          if (inflightCancelToken === cancelToken) {
+            inflightCancelToken = null;
+            inflightCancelFn = null;
+          }
         }
         if (!generation.isCurrent(token)) return;
         fromPreview = (outcome.files ?? []).map(normalizePreviewFileResult);
