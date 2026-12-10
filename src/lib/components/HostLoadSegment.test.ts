@@ -60,6 +60,10 @@ describe("HostLoadSegment", () => {
     expect(body).toContain("18G");
     expect(body).toContain("54°");
     expect(body).toContain("180G");
+    expect(body).toContain('aria-label="25% 12% 18G 54° 180G, host metrics"');
+    const descId = body.match(/aria-describedby="([^"]+)"/)?.[1];
+    expect(descId).toBeTruthy();
+    expect(body).toContain(`id="${descId}" class="sr-only"`);
   });
 
   it("omits unavailable GPU indicators on hosts without GPU telemetry", () => {

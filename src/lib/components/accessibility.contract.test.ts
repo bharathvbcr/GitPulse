@@ -1,10 +1,173 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { render } from "svelte/server";
+import { get, writable } from "svelte/store";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { dropElements, stripMarkupComments, stripMarkupTags } from "../dom/markupText";
+import { hasLabelInName, startsWithVisibleLabel } from "../ui/accessibleName";
+import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
+import {
+  publishHostLoadPulseForTests,
+  pulseOf,
+  resetHostLoadForTests,
+} from "../stores/hostLoadStore";
+import { harnessStore, type HarnessStatus } from "../stores/harnessStore";
+import type { VisualCommitRow } from "../canvas/GraphRenderer";
+import HostLoadSegment from "./HostLoadSegment.svelte";
+import HarnessBadge from "./HarnessBadge.svelte";
+import CommitRow from "./CommitRow.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
+
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&");
+}
+
+function readAttribute(openTag: string, name: string): string | null {
+  const needle = `${name}="`;
+  const idx = openTag.indexOf(needle);
+  if (idx === -1) return null;
+  const start = idx + needle.length;
+  const end = openTag.indexOf('"', start);
+  if (end === -1) return null;
+  return decodeHtmlEntities(openTag.slice(start, end));
+}
+
+/**
+ * Strips elements whose `class` attribute contains the standalone `sr-only`
+ * utility (never visually rendered), while keeping responsive variants like
+ * `max-[1099px]:sr-only` that are visible at desktop widths.
+ */
+function stripSrOnlySpans(html: string): string {
+  let out = html;
+  let from = 0;
+  for (;;) {
+    const start = out.indexOf("<span", from);
+    if (start === -1) return out;
+    const gt = out.indexOf(">", start + 5);
+    if (gt === -1) return out;
+    const openTag = out.slice(start, gt + 1);
+    const cls = readAttribute(openTag, "class") ?? "";
+    const tokens = cls.split(/\s+/);
+    if (!tokens.includes("sr-only")) {
+      from = gt + 1;
+      continue;
+    }
+    const close = out.indexOf("</span>", gt + 1);
+    if (close === -1) return out.slice(0, start);
+    out = out.slice(0, start) + out.slice(close + "</span>".length);
+    from = start;
+  }
+}
+
+interface RenderedButton {
+  openTag: string;
+  ariaLabel: string | null;
+  ariaDescribedBy: string | null;
+  visibleText: string;
+}
+
+/** Extracts every `<button>...</button>` from SSR HTML using scan-based helpers. */
+function extractRenderedButtons(html: string): RenderedButton[] {
+  const clean = stripMarkupComments(html);
+  const out: RenderedButton[] = [];
+  let i = 0;
+  while (i < clean.length) {
+    const start = clean.indexOf("<button", i);
+    if (start === -1) break;
+    const afterName = clean[start + "<button".length];
+    if (afterName !== undefined && /[A-Za-z0-9-]/.test(afterName)) {
+      i = start + "<button".length;
+      continue;
+    }
+    const gt = clean.indexOf(">", start + "<button".length);
+    if (gt === -1) break;
+    const close = clean.indexOf("</button>", gt + 1);
+    if (close === -1) break;
+    const openTag = clean.slice(start, gt + 1);
+    const inner = clean.slice(gt + 1, close);
+    const withoutSvg = dropElements(inner, "svg");
+    const withoutSrOnly = stripSrOnlySpans(withoutSvg);
+    const visibleText = decodeHtmlEntities(stripMarkupTags(withoutSrOnly, " "))
+      .replace(/\s+/g, " ")
+      .trim();
+    out.push({
+      openTag,
+      ariaLabel: readAttribute(openTag, "aria-label"),
+      ariaDescribedBy: readAttribute(openTag, "aria-describedby"),
+      visibleText,
+    });
+    i = close + "</button>".length;
+  }
+  return out;
+}
+
+function assertRenderedButtonsLabelInName(html: string, label: string): RenderedButton[] {
+  const buttons = extractRenderedButtons(html);
+  expect(buttons.length, `${label} should render at least one button`).toBeGreaterThan(0);
+  for (const btn of buttons) {
+    if (!btn.ariaLabel || !btn.visibleText) continue;
+    expect(
+      hasLabelInName(btn.visibleText, btn.ariaLabel),
+      `${label}: aria-label "${btn.ariaLabel}" omits visible text "${btn.visibleText}"`,
+    ).toBe(true);
+    expect(
+      startsWithVisibleLabel(btn.visibleText, btn.ariaLabel),
+      `${label}: aria-label "${btn.ariaLabel}" must start with visible text "${btn.visibleText}"`,
+    ).toBe(true);
+  }
+  return buttons;
+}
+
+function findSvelteOpenTagEnd(sourceText: string, from: number): number {
+  let i = from;
+  let braceDepth = 0;
+  let quote: '"' | "'" | null = null;
+  while (i < sourceText.length) {
+    const ch = sourceText[i];
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < sourceText.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+    } else if (ch === ">" && braceDepth === 0) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function collectSvelteFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const stat = statSync(full);
+    if (stat.isDirectory()) {
+      out.push(...collectSvelteFiles(full));
+    } else if (entry.endsWith(".svelte")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
 
 describe("modal accessible-name contract", () => {
   it.each([
@@ -69,5 +232,172 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('aria-label="After-image opacity"');
     expect(text).toContain('alt={`Before version of ${filePath}`}');
     expect(text).toContain('alt={`After version of ${filePath}`}');
+  });
+});
+
+function sampleCommitRow(): VisualCommitRow {
+  return {
+    id: "a1b2c3d4e5f678901234567890abcdef12345678",
+    message: "feat: enforce label-in-name parity",
+    author_name: "Ada Lovelace",
+    author_email: "ada@example.com",
+    timestamp: 1_700_000_000,
+    parents: [],
+    lane: 0,
+    color: "#3b82f6",
+    lines: [],
+    isMerge: false,
+    isHead: false,
+    refs: [],
+  } as unknown as VisualCommitRow;
+}
+
+describe("WCAG 2.2 SC 2.5.3 label-in-name guardrail", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetHostLoadForTests();
+  });
+
+  it("enforces label-in-name parity for rendered HostLoadSegment buttons across modes", () => {
+    const basePulse = pulseOf(hostLoadStatusFixture());
+    publishHostLoadPulseForTests(basePulse);
+    for (const detail of ["full", "compact"] as const) {
+      const { body } = render(HostLoadSegment, { props: { detail } });
+      const buttons = assertRenderedButtonsLabelInName(body, `HostLoadSegment(${detail})`);
+      const trigger = buttons.find((b) => b.openTag.includes('data-testid="status-host-load"'));
+      expect(trigger?.ariaDescribedBy).toBeTruthy();
+      expect(body).toContain(`id="${trigger!.ariaDescribedBy}" class="sr-only"`);
+    }
+
+    publishHostLoadPulseForTests({
+      ...basePulse,
+      snapshot_seq: 999,
+      level: "critical",
+      pressure: "critical",
+    });
+    for (const detail of ["full", "minimal"] as const) {
+      const { body } = render(HostLoadSegment, { props: { detail } });
+      assertRenderedButtonsLabelInName(body, `HostLoadSegment(${detail}, critical)`);
+    }
+  });
+
+  it("enforces label-in-name parity for rendered HarnessBadge chips across states and variants", () => {
+    const statuses: Array<HarnessStatus | null> = [
+      { available: true, version: "0.1.0", binary: "/usr/local/bin/manvi", error: null, error_code: null } as unknown as HarnessStatus,
+      { available: false, version: null, binary: null, error: "not installed", error_code: "not_installed" } as unknown as HarnessStatus,
+      { available: false, version: null, binary: null, error: "timeout", error_code: "timeout" } as unknown as HarnessStatus,
+      null,
+    ];
+    for (const harness of statuses) {
+      for (const variant of ["full", "compact"] as const) {
+        vi.restoreAllMocks();
+        const state = writable({ ...get(harnessStore), harness });
+        vi.spyOn(harnessStore, "subscribe").mockImplementation(state.subscribe);
+        const { body } = render(HarnessBadge, { props: { variant, open: false } });
+        assertRenderedButtonsLabelInName(body, `HarnessBadge(${variant})`);
+      }
+    }
+  });
+
+  it("enforces label-in-name parity for rendered CommitRow copy SHA buttons", () => {
+    const row = sampleCommitRow();
+    for (const density of ["spacious", "compact"] as const) {
+      const { body } = render(CommitRow, { props: { row, density } });
+      const buttons = assertRenderedButtonsLabelInName(body, `CommitRow(${density})`);
+      const shaBtn = buttons.find((b) => b.visibleText === row.id.substring(0, 7));
+      expect(shaBtn?.ariaLabel).toBe(`${row.id.substring(0, 7)}, copy full SHA`);
+      expect(shaBtn?.ariaDescribedBy).toBeTruthy();
+      expect(body).toContain(`id="${shaBtn!.ariaDescribedBy}" class="sr-only">Full SHA ${row.id}</span>`);
+    }
+  });
+
+  it("verifies all 8 target components use accessibleName and compliant descriptions", () => {
+    const terminalPill = source("TerminalPill.svelte");
+    expect(terminalPill).toContain('from "../ui/accessibleName"');
+    expect(terminalPill).toContain('accessibleName(');
+    expect(terminalPill).not.toContain("`Dock, ${terminalPill.summary}");
+
+    const terminalPanel = source("TerminalPanel.svelte");
+    expect(terminalPanel).toContain('from "../ui/accessibleName"');
+    expect(terminalPanel).toContain('accessibleName(nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher), "new session type")');
+    expect(terminalPanel).not.toContain('aria-label="New session type"');
+
+    const terminalSession = source("TerminalSession.svelte");
+    expect(terminalSession).toContain('from "../ui/accessibleName"');
+    expect(terminalSession).toContain('aria-label={accessibleName(`${fontSize}px`, "reset terminal text size")}');
+    expect(terminalSession).not.toContain('aria-label="Reset terminal text size"');
+
+    const hostLoad = source("HostLoadSegment.svelte");
+    expect(hostLoad).toContain('from "../ui/accessibleName"');
+    expect(hostLoad).toContain('aria-label={accessibleName(bar.visibleTokens, "host metrics")}');
+    expect(hostLoad).toContain("aria-describedby={summaryId}");
+
+    const harnessBadge = source("HarnessBadge.svelte");
+    expect(harnessBadge).toContain('from "../ui/accessibleName"');
+    expect(harnessBadge).toContain('accessibleName(["Manvi", closedFace], harnessStateWord)');
+    expect(harnessBadge).not.toContain('aria-hidden="true" data-manvi-cloud');
+
+    const fileTree = source("files/FileTreePanel.svelte");
+    expect(fileTree).toContain('from "../../ui/accessibleName"');
+    expect(fileTree).toContain("aria-label={accessibleName([scope.mark, count, scope.label])}");
+    expect(fileTree).not.toContain('<span class="font-semibold" aria-hidden="true">{scope.mark}</span>');
+    expect(fileTree).not.toContain('<span class="font-sans @max-[16rem]:hidden" aria-hidden="true">{scope.label}</span>');
+
+    const commitRow = source("CommitRow.svelte");
+    expect(commitRow).toContain('from "../ui/accessibleName"');
+    expect(commitRow).toContain('aria-label={accessibleName(shortSha, "copy full SHA")}');
+    expect(commitRow).toContain("aria-describedby={shaDescId}");
+
+    const commitDetails = source("CommitDetails.svelte");
+    expect(commitDetails).toContain('from "../ui/accessibleName"');
+    expect(commitDetails).toContain('aria-label={accessibleName(shortHash(selectedCommit.id, 8), "copy full SHA")}');
+    expect(commitDetails).toContain("aria-describedby={shaDescId}");
+  });
+
+  it("flags conflicting static aria-label overrides on buttons with static visible text", () => {
+    const violations: string[] = [];
+    for (const file of collectSvelteFiles(here)) {
+      const rel = file.slice(here.length + 1);
+      const text = stripMarkupComments(readFileSync(file, "utf8"));
+      let i = 0;
+      while (i < text.length) {
+        const start = text.indexOf("<button", i);
+        if (start === -1) break;
+        const after = text[start + "<button".length];
+        if (after !== undefined && /[A-Za-z0-9-]/.test(after)) {
+          i = start + "<button".length;
+          continue;
+        }
+        const gt = findSvelteOpenTagEnd(text, start + "<button".length);
+        if (gt === -1) break;
+        const close = text.indexOf("</button>", gt + 1);
+        if (close === -1) break;
+        const openTag = text.slice(start, gt + 1);
+        const inner = text.slice(gt + 1, close);
+        i = close + "</button>".length;
+
+        const ariaLabel = readAttribute(openTag, "aria-label");
+        // Skip dynamic expressions in aria-label or button body — those are
+        // covered by rendered-component tests above.
+        if (!ariaLabel || ariaLabel.includes("{") || inner.includes("{")) continue;
+        const withoutSvg = dropElements(inner, "svg");
+        const withoutSrOnly = stripSrOnlySpans(withoutSvg);
+        const visibleText = decodeHtmlEntities(stripMarkupTags(withoutSrOnly, " "))
+          .replace(/\s+/g, " ")
+          .trim();
+        if (!visibleText) continue;
+        if (!hasLabelInName(visibleText, ariaLabel)) {
+          violations.push(`${rel}: aria-label="${ariaLabel}" omits visible "${visibleText}"`);
+        }
+      }
+    }
+    // Pre-existing symbolic glyphs / grandfathered controls outside the 8
+    // audited components. Do not add new entries — fix the aria-label instead.
+    const grandfathered = [
+      'TaskEditor.svelte: aria-label="Copy raw logs" omits visible "Copy logs"',
+      'TerminalPanel.svelte: aria-label="Close split view" omits visible "1×"',
+      'TerminalSession.svelte: aria-label="Match case" omits visible "Aa"',
+    ];
+    expect(violations.sort()).toEqual(grandfathered.sort());
   });
 });

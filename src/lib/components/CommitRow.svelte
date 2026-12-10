@@ -32,6 +32,7 @@
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
+  import { accessibleName } from "../ui/accessibleName";
   import { popover, popoverExit } from "../ui/popover";
 
   import { themeStore } from "../stores/themeStore";
@@ -252,6 +253,9 @@
   /** Ref chips the strip moved off its one visible line (see wrappedChildren). */
   let wrappedRefs = $state(0);
   const hiddenRefs = $derived(wrappedRefs > 0 ? refs.slice(Math.max(0, refs.length - wrappedRefs)) : []);
+  const instanceId = $props.id();
+  const shaDescId = `${instanceId}-sha`;
+  let shortSha = $derived(row.id.substring(0, 7));
 </script>
 
 <!-- Justified: handles bubbled Shift+F10 / ContextMenu / Escape keys and right-click context menu for the row's two sibling native buttons; the wrapper itself is not a focus stop and carries no interactive role. -->
@@ -268,15 +272,17 @@
     onclick={handleCopySha}
     class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha cursor-pointer {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
     title="Click to copy full SHA ({row.id})"
-    aria-label="Copy full SHA {row.id}"
+    aria-label={accessibleName(shortSha, "copy full SHA")}
+    aria-describedby={shaDescId}
   >
-    <span>{row.id.substring(0, 7)}</span>
+    <span>{shortSha}</span>
     {#if isCopied}
-      <Check size={11} class="text-ok shrink-0" />
+      <Check size={11} class="text-ok shrink-0" aria-hidden="true" />
     {:else}
-      <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
+      <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" aria-hidden="true" />
     {/if}
   </button>
+  <span id={shaDescId} class="sr-only">Full SHA {row.id}</span>
 
   <!-- Commit Summary, Badges, Ref Pills, Author & Timestamp -->
   <button

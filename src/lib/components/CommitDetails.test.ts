@@ -119,7 +119,8 @@ describe("CommitDetails copy controls keyboard access", () => {
     expect(button).toContain("group-focus-within/msg:opacity-100");
     expect(button).toContain("focus-visible:opacity-100");
     expect(button).toContain('aria-label="Copy commit message"');
-    expect(source).toContain('aria-label="Copy commit SHA"');
+    expect(source).toContain('aria-label={accessibleName(shortHash(selectedCommit.id, 8), "copy full SHA")}');
+    expect(source).toContain("aria-describedby={shaDescId}");
     expect(source).toContain("group-hover/sha:opacity-100 group-focus-within/sha:opacity-100");
   });
 });

@@ -39,6 +39,7 @@
   import MarkdownBody from "./MarkdownBody.svelte";
   import { formatPathParts } from "../files/formatPath";
   import { formatDate, shortHash, signatureLabel } from "../format";
+  import { accessibleName } from "../ui/accessibleName";
   import { summarizeCommitFiles } from "../diff/commitFilesNotice";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { copyText } from "../desktop/clipboard";
@@ -65,6 +66,8 @@
   // the arrow keys, kept in the interface preferences, and capped against the
   // column it shares with the commit list so that list keeps its room. The
   // drag geometry is ui/paneHeight's, shared with the terminal dock.
+  const instanceId = $props.id();
+  const shaDescId = `${instanceId}-sha`;
   let host: HTMLDivElement | undefined = $state();
   let dragging = $state(false);
   /** Height of the column the pane shares with the commit list, for the ceiling. */
@@ -428,15 +431,17 @@
           onclick={() => copySha(selectedCommit.id)}
           class="font-mono text-xs font-semibold text-accent hover:underline flex items-center gap-1 group/sha"
           title="Click to copy full commit SHA ({selectedCommit.id})"
-          aria-label="Copy commit SHA"
+          aria-label={accessibleName(shortHash(selectedCommit.id, 8), "copy full SHA")}
+          aria-describedby={shaDescId}
         >
           <span>{shortHash(selectedCommit.id, 8)}</span>
           {#if copiedSha}
-            <Check size={11} class="text-ok" />
+            <Check size={11} class="text-ok" aria-hidden="true" />
           {:else}
-            <Copy size={10} class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity" />
+            <Copy size={10} class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity" aria-hidden="true" />
           {/if}
         </button>
+        <span id={shaDescId} class="sr-only">Full SHA {selectedCommit.id}</span>
 
         <div class="flex items-center gap-1.5 min-w-0 group/msg">
           <span class="text-xs font-medium text-textPrimary truncate select-text">{headerSummary}</span>

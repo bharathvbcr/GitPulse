@@ -31,6 +31,7 @@
   import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
+  import { accessibleName } from "../ui/accessibleName";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
 
   /**
@@ -45,6 +46,8 @@
     detail?: BottomBarDetail;
   } = $props();
 
+  const instanceId = $props.id();
+  const summaryId = `${instanceId}-summary`;
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
 
@@ -236,7 +239,8 @@
     data-testid="status-host-load"
     aria-haspopup="dialog"
     aria-expanded={open}
-    aria-label={bar.summaryLabel}
+    aria-label={accessibleName(bar.visibleTokens, "host metrics")}
+    aria-describedby={summaryId}
     title={bar.summaryLabel}
     class={bar.items.length === 0 && bar.alertChip
       ? `inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-1.5 py-0.2 font-medium transition-colors ${chipToneClass(bar.alertChip.tone)}`
@@ -266,6 +270,7 @@
       {/each}
     {/if}
   </button>
+  <span id={summaryId} class="sr-only">{bar.summaryLabel}</span>
 {/if}
 
 {#if bar.visible && open && panelModel}

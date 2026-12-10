@@ -5,6 +5,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
+  import { accessibleName } from "../ui/accessibleName";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
@@ -6319,7 +6320,7 @@
             bind:this={launcherTriggerEl}
             type="button"
             class="gp-btn max-w-32 truncate" data-size="sm"
-            aria-label="New session type"
+            aria-label={accessibleName(nextLauncher === "file" ? "Files" : launcherLabel(nextLauncher), "new session type")}
             aria-haspopup="listbox"
             aria-expanded={launcherMenuOpen}
             aria-controls="terminal-launcher-menu"
