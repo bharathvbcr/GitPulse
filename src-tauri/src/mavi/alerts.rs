@@ -58,7 +58,9 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
             // An interrupt is something the person did, not news for them.
             _ => Standing::Quiet,
         },
-        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval => Standing::Quiet,
+        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval | MaviPhase::RateLimited => {
+            Standing::Quiet
+        }
     }
 }
 
@@ -199,6 +201,7 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            rate_limit: None,
         }
     }
 
@@ -392,5 +395,17 @@ mod tests {
 
     fn notice_place(summary: &MaviSummary) -> Option<String> {
         super::notice(summary, "error").and_then(|notice| notice.place)
+    }
+
+    #[test]
+    fn rate_limited_phase_does_not_emit_terminal_error_alert() {
+        let events = run(&[
+            (summary(MaviPhase::Working, 0, None, false), false),
+            (summary(MaviPhase::RateLimited, 0, None, false), false),
+        ]);
+        assert!(
+            !events.contains(&"error"),
+            "rate-limited thread must not emit error alert: {events:?}"
+        );
     }
 }

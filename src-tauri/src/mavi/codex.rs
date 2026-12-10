@@ -309,6 +309,37 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
             let is_error = matches!(status, "failed" | "interrupted" | "cancelled");
+            let error_text = params
+                .pointer("/error/message")
+                .or_else(|| params.get("error"))
+                .or_else(|| params.pointer("/turn/error/message"))
+                .or_else(|| params.pointer("/turn/error"))
+                .or_else(|| params.get("message"))
+                .or_else(|| params.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let rate_limit_hint = if is_error && !error_text.is_empty() {
+                crate::workbench::rate_governor::RateGovernor::detect_usage_limit_reset(error_text)
+            } else {
+                None
+            };
+            if let Some(delay) = rate_limit_hint {
+                let mut info = json!({
+                    "status": "rejected",
+                    "message": error_text,
+                });
+                if !delay.is_zero() {
+                    info["retry_after_seconds"] = json!(delay.as_secs());
+                }
+                out.lines.push(
+                    json!({
+                        "type": "rate_limit_event",
+                        "backend": "codex",
+                        "rate_limit_info": info,
+                    })
+                    .to_string(),
+                );
+            }
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
@@ -318,6 +349,9 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 "is_error": is_error,
                 "backend": "codex",
             });
+            if rate_limit_hint.is_some() {
+                result_obj["rate_limited"] = json!(true);
+            }
             if let Some(c) = cost {
                 result_obj["total_cost_usd"] = json!(c);
             }
@@ -1100,5 +1134,37 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_rate_limit_turn_failure_into_rate_limit_event() {
+        let notif = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "turn": {
+                    "status": "failed",
+                    "error": {
+                        "message": "429 Too Many Requests: usage limit reached, try again in 90 seconds"
+                    }
+                }
+            }),
+        };
+        let out = translate_codex_notification(&notif);
+        assert_eq!(out.lines.len(), 2, "expected rate_limit_event + result");
+        let first = wire::prepare(out.lines[0].clone());
+        match first.signal {
+            Signal::RateLimited {
+                status,
+                retry_after_secs,
+                ..
+            } => {
+                assert_eq!(status, "rejected");
+                assert_eq!(retry_after_secs, Some(90));
+            }
+            other => panic!("expected Signal::RateLimited, got {other:?}"),
+        }
+        let result_val: Value = serde_json::from_str(&out.lines[1]).unwrap();
+        assert_eq!(result_val["type"], "result");
+        assert_eq!(result_val["rate_limited"], true);
     }
 }

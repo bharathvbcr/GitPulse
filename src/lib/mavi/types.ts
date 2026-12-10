@@ -12,7 +12,17 @@ export type MaviTarget =
 export type MaviBackend = "claude" | "codex" | "acp";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+
+/** Active rate-limit auto-resume countdown metadata (`MaviRateLimit` in session.rs). */
+export interface MaviRateLimit {
+  readonly provider: string;
+  readonly resume_at_ms: number;
+  readonly attempt: number;
+  readonly max_attempts: number;
+  readonly active_permits: number;
+  readonly reason?: string | null;
+}
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
@@ -35,6 +45,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Active rate-limit auto-resume countdown, if the thread is waiting to resume. */
+  readonly rate_limit?: MaviRateLimit | null;
 }
 
 export interface MaviEntry {
@@ -278,6 +290,8 @@ export interface ThreadState {
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
   stderr: string[];
+  /** Active rate-limit auto-resume countdown when the thread is paused on a usage limit. */
+  rateLimit: MaviRateLimit | null;
   ended: string | null;
   lastSeq: number;
 }

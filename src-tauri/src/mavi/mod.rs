@@ -759,6 +759,26 @@ pub async fn cmd_mavi_interrupt(
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
 }
 
+/// Cancels a pending rate-limit auto-resume and returns the thread to idle.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_cancel(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_rate_limit_resume()?)).await
+}
+
+/// Clears the rate-limit countdown and immediately continues the thread through `RateGovernor`.
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_resume_now(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.resume_rate_limit_now()?)).await
+}
+
 /// Changes a running thread's permission mode live over the control stream.
 #[tauri::command(async)]
 pub async fn cmd_mavi_set_mode(

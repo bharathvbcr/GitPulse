@@ -39,6 +39,8 @@ describe("maviClient", () => {
     await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
     await maviClient.stop("s");
+    await maviClient.cancelRateLimitResume("s");
+    await maviClient.resumeRateLimitNow("s");
     await maviClient.list();
     await maviClient.events("s", 4);
     await maviClient.fileDiff("s", "a.ts");
@@ -59,6 +61,8 @@ describe("maviClient", () => {
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
       ["cmd_mavi_stop", { id: "s" }],
+      ["cmd_mavi_rate_limit_cancel", { id: "s" }],
+      ["cmd_mavi_rate_limit_resume_now", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],

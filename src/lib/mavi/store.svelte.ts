@@ -907,6 +907,20 @@ class MaviStore {
     if (record?.sessionId) await maviClient.stop(record.sessionId);
   }
 
+  async cancelRateLimitResume(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.cancelRateLimitResume(record.sessionId);
+    this.#onSummary(updated);
+  }
+
+  async resumeRateLimitNow(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.resumeRateLimitNow(record.sessionId);
+    this.#onSummary(updated);
+  }
+
   async summarize(
     key: string,
     options: { engine?: MaviSummaryEngine; model?: string; baseUrl?: string } = {},
