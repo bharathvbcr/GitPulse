@@ -93,6 +93,7 @@
   import TaskEditor from "./TaskEditor.svelte";
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
   import AutomaticEnhancements from "./AutomaticEnhancements.svelte";
+  import RoutinesPopover from "./RoutinesPopover.svelte";
   import AttentionInbox from "./AttentionInbox.svelte";
   import TaskArchive from "./TaskArchive.svelte";
   import TaskContextMenu from "./TaskContextMenu.svelte";
@@ -3104,6 +3105,7 @@
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
           <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
+          {#if initialized}<RoutinesPopover {active} repositories={openTabRefs.map((tab) => ({ name: tab.name, path: tab.path }))} onrun={() => void refresh(false)} />{/if}
           {#if initialized}<AutomaticEnhancements {active} compact />{/if}
         </div>
       {/snippet}

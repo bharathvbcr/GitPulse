@@ -1,8 +1,9 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `routine`).
 
 pub mod daemon;
 pub mod doctor;
 pub mod open;
+pub mod routine;
 pub mod status;
 pub mod worktree;
 
@@ -28,6 +29,14 @@ pub enum CliCommand {
     Daemon {
         serve_stdio: bool,
         repo: Option<String>,
+    },
+    RoutineRun {
+        routine_id: String,
+        json: bool,
+        timeout_secs: Option<u64>,
+    },
+    RoutineList {
+        json: bool,
     },
     Help(&'static str),
 }
@@ -79,6 +88,25 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const ROUTINE_USAGE: &str = "\
+waylode routine — Run or list saved Waylode routines headlessly
+
+USAGE:
+    waylode routine run <routine_id> [--timeout <secs>] [--json]
+    waylode routine list [--json]
+
+OPTIONS:
+    --timeout <secs> Maximum seconds to wait for the managed run to finish (default: 1800)
+    --json           Emit machine-readable JSON
+    -h, --help       Print this help message
+
+EXIT CODES:
+    0  Routine completed successfully
+    1  Routine failed, not found, or timed out
+    2  Invalid CLI usage
+    3  Repository is untrusted (no worktree created)
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -99,6 +127,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
             },
         })),
         "daemon" => Some(parse_daemon(rest)),
+        "routine" => Some(parse_routine(rest)),
         _ => None,
     }
 }
@@ -218,6 +247,100 @@ fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon { serve_stdio, repo })
 }
 
+fn parse_routine(args: &[OsString]) -> Result<CliCommand, String> {
+    let Some(first_os) = args.first() else {
+        return Ok(CliCommand::Help(ROUTINE_USAGE));
+    };
+    let first = first_os
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 argument to `waylode routine`".to_string())?;
+    let rest = &args[1..];
+    match first {
+        "-h" | "--help" => Ok(CliCommand::Help(ROUTINE_USAGE)),
+        "list" => {
+            let mut json = false;
+            for arg_os in rest {
+                let arg = arg_os
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 argument to `waylode routine list`".to_string())?;
+                match arg {
+                    "-h" | "--help" => return Ok(CliCommand::Help(ROUTINE_USAGE)),
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "unknown option `{other}` for `waylode routine list`"
+                        ));
+                    }
+                }
+            }
+            Ok(CliCommand::RoutineList { json })
+        }
+        "run" => {
+            let mut routine_id: Option<String> = None;
+            let mut json = false;
+            let mut timeout_secs: Option<u64> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let arg = rest[i]
+                    .to_str()
+                    .ok_or_else(|| "non-UTF-8 argument to `waylode routine run`".to_string())?;
+                match arg {
+                    "-h" | "--help" => return Ok(CliCommand::Help(ROUTINE_USAGE)),
+                    "--json" => json = true,
+                    "--timeout" => {
+                        let val = rest
+                            .get(i + 1)
+                            .and_then(|v| v.to_str())
+                            .ok_or_else(|| "`--timeout` requires a seconds value".to_string())?;
+                        let secs = val.parse::<u64>().map_err(|_| {
+                            format!("invalid `--timeout` value `{val}`: expected positive integer")
+                        })?;
+                        if secs == 0 {
+                            return Err("`--timeout` must be greater than 0".to_string());
+                        }
+                        timeout_secs = Some(secs);
+                        i += 1;
+                    }
+                    _ if arg.starts_with("--timeout=") => {
+                        let val = &arg["--timeout=".len()..];
+                        let secs = val.parse::<u64>().map_err(|_| {
+                            format!("invalid `--timeout` value `{val}`: expected positive integer")
+                        })?;
+                        if secs == 0 {
+                            return Err("`--timeout` must be greater than 0".to_string());
+                        }
+                        timeout_secs = Some(secs);
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!(
+                            "unknown option `{other}` for `waylode routine run`"
+                        ));
+                    }
+                    other => {
+                        if routine_id.is_some() {
+                            return Err("`waylode routine run` accepts exactly one <routine_id>"
+                                .to_string());
+                        }
+                        routine_id = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let routine_id = routine_id.ok_or_else(|| {
+                "`waylode routine run` requires a <routine_id> argument".to_string()
+            })?;
+            Ok(CliCommand::RoutineRun {
+                routine_id,
+                json,
+                timeout_secs,
+            })
+        }
+        other => Err(format!(
+            "unknown subcommand `{other}` for `waylode routine` (expected `run` or `list`)"
+        )),
+    }
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -231,6 +354,12 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
+        CliCommand::RoutineRun {
+            routine_id,
+            json,
+            timeout_secs,
+        } => routine::run(&routine_id, json, timeout_secs),
+        CliCommand::RoutineList { json } => routine::list(json),
     }
 }
 
@@ -355,6 +484,62 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_routine_options() {
+        assert_eq!(
+            parse_args(&os(&["routine", "run", "nightly-audit"])),
+            Some(Ok(CliCommand::RoutineRun {
+                routine_id: "nightly-audit".into(),
+                json: false,
+                timeout_secs: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&[
+                "routine",
+                "run",
+                "nightly-audit",
+                "--timeout",
+                "600",
+                "--json"
+            ])),
+            Some(Ok(CliCommand::RoutineRun {
+                routine_id: "nightly-audit".into(),
+                json: true,
+                timeout_secs: Some(600),
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["routine", "run", "nightly-audit", "--timeout=120"])),
+            Some(Ok(CliCommand::RoutineRun {
+                routine_id: "nightly-audit".into(),
+                json: false,
+                timeout_secs: Some(120),
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["routine", "list", "--json"])),
+            Some(Ok(CliCommand::RoutineList { json: true }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["routine"])),
+            Some(Ok(CliCommand::Help(_)))
+        ));
+        assert!(matches!(parse_args(&os(&["routine", "run"])), Some(Err(_))));
+        assert!(matches!(
+            parse_args(&os(&["routine", "run", "a", "b"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["routine", "run", "a", "--timeout=0"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["routine", "exec", "rm -rf /"])),
             Some(Err(_))
         ));
     }

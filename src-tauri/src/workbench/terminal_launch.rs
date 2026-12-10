@@ -43,6 +43,9 @@ struct Preparation {
     queue_id: Option<String>,
     #[serde(default)]
     member_id: Option<String>,
+    /// Optional base branch / start point for the newly created attempt worktree.
+    #[serde(default)]
+    branch_target: Option<String>,
 }
 
 fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
@@ -95,6 +98,14 @@ fn parse(input: &str) -> Result<Preparation, WorkbenchError> {
         || !valid_path(&request.repo_path)
     {
         return Err(WorkbenchError::new("invalid_input", "Terminal preparation requires valid identities, exact revisions, a supported mode and an absolute checkout path. Bypass acknowledgment applies only to bypass mode."));
+    }
+    if let Some(ref branch_target) = request.branch_target {
+        if !super::routines::is_valid_branch_target(branch_target) {
+            return Err(WorkbenchError::new(
+                "invalid_input",
+                "branch_target must be a valid Git branch name without leading '-' or '..'.",
+            ));
+        }
     }
     Ok(request)
 }
@@ -436,8 +447,13 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     let task = state
         .with_store(|store| query(store, "items.get", &json!({"id":input.task_id}).to_string()))?;
     let title = task["item"]["title"].as_str().unwrap_or_default();
-    let provisioned =
-        super::agent_worktree::provision(&native_path(&root)?, &input.id, title, false)?;
+    let provisioned = super::agent_worktree::provision_from(
+        &native_path(&root)?,
+        &input.id,
+        title,
+        false,
+        input.branch_target.as_deref(),
+    )?;
     // The same folder, in the new tree: an attempt chosen for a package of a
     // monorepo works in that package of its own worktree. A folder the new
     // branch does not have (untracked here) is refused by `checkout`, and
