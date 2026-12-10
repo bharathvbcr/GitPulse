@@ -21,6 +21,7 @@ android {
 
   sourceSets {
     main {
+      java.srcDirs += ['src/main/generated/java']
       jniLibs.srcDirs = ['src/main/jniLibs']
     }
   }

@@ -1,0 +1,8 @@
+[bindings.swift]
+module_name = "WaylodeProtocol"
+ffi_module_name = "WaylodeProtocolFFI"
+cdylib_name = "waylode_protocol"
+
+[bindings.kotlin]
+package_name = "com.gitpulse.protocol"
+cdylib_name = "waylode_protocol"
