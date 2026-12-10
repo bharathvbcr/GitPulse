@@ -71,6 +71,10 @@ const UNOBSERVABLE_KINDS: &[(&str, &str)] = &[
         "manvi",
         "Manvi keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
+    (
+        "cursor",
+        "Cursor keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
+    ),
 ];
 
 /// What one detector saw, before attribution to any repository.
@@ -958,8 +962,19 @@ pub(crate) fn augment_ide_peers_in(
     augment_ide_peers_with(worktree_paths, agy_homes, &empty, alive_probe, facet);
 }
 
-fn enrich_agy_placeholder(
+fn peer_provider_to_kind(canonical_provider: &str) -> Option<&'static str> {
+    match canonical_provider {
+        "agy" => Some("antigravity"),
+        "codex" => Some("codex"),
+        "cursor" => Some("cursor"),
+        "manvi" => Some("manvi"),
+        _ => None,
+    }
+}
+
+fn enrich_peer_placeholder(
     facet: &mut LiveSessionFacet,
+    kind: &str,
     pid: u32,
     sid: &str,
     entrypoint: &str,
@@ -971,7 +986,7 @@ fn enrich_agy_placeholder(
     }
     for wt in &mut facet.worktrees {
         for s in &mut wt.sessions {
-            if s.kind == "antigravity" && s.pid == pid && s.session_id.is_none() {
+            if s.kind == kind && s.pid == pid && s.session_id.is_none() {
                 s.session_id = Some(sid.to_string());
                 if s.entrypoint.is_empty() && !entrypoint.is_empty() {
                     s.entrypoint = entrypoint.to_string();
@@ -1020,7 +1035,8 @@ pub(crate) fn augment_ide_peers_with(
         }
     }
 
-    let mut added = 0u32;
+    let mut added_by_kind: std::collections::BTreeMap<&'static str, u32> =
+        std::collections::BTreeMap::new();
     let mut touched_worktrees: HashSet<String> = HashSet::new();
 
     for path in worktree_paths {
@@ -1054,7 +1070,11 @@ pub(crate) fn augment_ide_peers_with(
         for peer in parsed.peers {
             let provider = crate::engine::agent_bus::canonical_provider(&peer.provider);
             let surface = crate::engine::agent_bus::canonical_surface(&peer.surface);
-            if provider != "agy" || surface != "ide" {
+            let Some(kind) = peer_provider_to_kind(&provider) else {
+                continue;
+            };
+            let is_agy = provider == "agy";
+            if is_agy && surface != "ide" {
                 continue;
             }
             let owner_wt = (!peer.worktree_path.trim().is_empty())
@@ -1070,24 +1090,20 @@ pub(crate) fn augment_ide_peers_with(
             let Some(owner_wt) = owner_wt else {
                 continue;
             };
-            let sid_lower = peer
-                .provider_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-                .map(|s| s.to_ascii_lowercase());
-            let presence_locked = sid_lower.as_deref().is_some_and(|sid| {
-                crate::engine::agent_bus::is_antigravity_presence_locked(agy_homes, sid)
-                    || agy_snap
-                        .sessions
-                        .iter()
-                        .any(|d| d.session_id == sid && d.presence_locked)
-            });
-            let pid_alive = peer.turn_state != "exited"
-                && crate::engine::agent_bus::ide_recently_active(
-                    peer.updated_at_ms,
-                    crate::engine::agent_bus::now_epoch_ms(),
-                )
+            let sid = if is_agy {
+                peer.provider_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+                    .map(|s| s.to_ascii_lowercase())
+            } else {
+                peer.provider_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            };
+            let recorded_alive = peer.turn_state != "exited"
                 && match (peer.pid, peer.proc_start_ns) {
                     (Some(pid), Some(start_ns)) => matches!(
                         process_birth::recorded_liveness(
@@ -1100,24 +1116,49 @@ pub(crate) fn augment_ide_peers_with(
                     ),
                     _ => false,
                 };
-            if !presence_locked && !pid_alive {
+            let is_live = if is_agy {
+                let presence_locked = sid.as_deref().is_some_and(|s| {
+                    crate::engine::agent_bus::is_antigravity_presence_locked(agy_homes, s)
+                        || agy_snap
+                            .sessions
+                            .iter()
+                            .any(|d| d.session_id == s && d.presence_locked)
+                });
+                let pid_alive = recorded_alive
+                    && crate::engine::agent_bus::ide_recently_active(
+                        peer.updated_at_ms,
+                        crate::engine::agent_bus::now_epoch_ms(),
+                    );
+                presence_locked || pid_alive
+            } else {
+                recorded_alive
+            };
+            if !is_live {
                 continue;
             }
+            let ide_hosted = surface == "ide";
+            let entrypoint = match surface.as_str() {
+                "ide" => "ide".to_string(),
+                "external_cli" => "cli".to_string(),
+                other => other.to_string(),
+            };
             let peer_start_us = peer.proc_start_ns.filter(|&ns| ns > 0).map(|ns| ns / 1_000);
             let reg_cwd = (!peer.worktree_path.trim().is_empty())
                 .then(|| peer.worktree_path.trim().to_string())
                 .or_else(|| peer.workspace_paths.first().cloned());
-            if let Some(ref sid) = sid_lower {
-                if existing_sids.contains(sid) {
+            if let Some(ref sid_val) = sid {
+                let sid_key = sid_val.to_ascii_lowercase();
+                if existing_sids.contains(&sid_key) {
                     continue;
                 }
-                existing_sids.insert(sid.clone());
+                existing_sids.insert(sid_key);
                 if let Some(pid) = peer.pid.filter(|&p| p > 0) {
-                    if enrich_agy_placeholder(
+                    if enrich_peer_placeholder(
                         facet,
+                        kind,
                         pid,
-                        sid,
-                        "ide",
+                        sid_val,
+                        &entrypoint,
                         reg_cwd.as_deref(),
                         peer_start_us,
                     ) {
@@ -1133,9 +1174,9 @@ pub(crate) fn augment_ide_peers_with(
 
             let owner_wt_owned = owner_wt.to_string();
             let session = LiveSession {
-                kind: "antigravity".to_string(),
+                kind: kind.to_string(),
                 pid: peer.pid.unwrap_or(0),
-                entrypoint: "ide".to_string(),
+                entrypoint,
                 status: if peer.turn_state.trim().is_empty() {
                     "idle".to_string()
                 } else {
@@ -1145,12 +1186,12 @@ pub(crate) fn augment_ide_peers_with(
                 tree: None,
                 run_id: peer.run_id.clone(),
                 parent_pid: None,
-                session_id: sid_lower,
+                session_id: sid,
                 proc_start: None,
                 registry_cwd: reg_cwd,
                 start_us: peer_start_us,
                 is_caller: false,
-                ide_hosted: true,
+                ide_hosted,
                 terminal_session_id: None,
             };
             touched_worktrees.insert(owner_wt_owned.clone());
@@ -1167,7 +1208,7 @@ pub(crate) fn augment_ide_peers_with(
                     children_truncated: false,
                 }),
             }
-            added += 1;
+            *added_by_kind.entry(kind).or_insert(0) += 1;
         }
     }
 
@@ -1228,8 +1269,9 @@ pub(crate) fn augment_ide_peers_with(
             .as_deref()
             .or_else(|| discovered.workspace_paths.first().map(String::as_str));
         if let Some(pid) = discovered.pid.filter(|&p| p > 0) {
-            if enrich_agy_placeholder(
+            if enrich_peer_placeholder(
                 facet,
+                "antigravity",
                 pid,
                 &discovered.session_id,
                 &entrypoint,
@@ -1272,10 +1314,10 @@ pub(crate) fn augment_ide_peers_with(
                 children_truncated: false,
             }),
         }
-        added += 1;
+        *added_by_kind.entry("antigravity").or_insert(0) += 1;
     }
 
-    if added > 0 {
+    if !added_by_kind.is_empty() {
         for row in &mut facet.worktrees {
             if touched_worktrees.contains(&row.path) {
                 row.sessions.sort_by_key(|s| s.pid);
@@ -1283,17 +1325,19 @@ pub(crate) fn augment_ide_peers_with(
             }
         }
         facet.worktrees.sort_by(|a, b| a.path.cmp(&b.path));
-        if let Some(kind) = facet.kinds.iter_mut().find(|k| k.kind == "antigravity") {
-            kind.sessions += added;
-        } else {
-            facet.kinds.push(LiveKindStatus {
-                kind: "antigravity".to_string(),
-                ok: true,
-                error: String::new(),
-                sessions: added,
-                unverified: 0,
-                truncated: false,
-            });
+        for (kind_name, count) in added_by_kind {
+            if let Some(kind) = facet.kinds.iter_mut().find(|k| k.kind == kind_name) {
+                kind.sessions += count;
+            } else {
+                facet.kinds.push(LiveKindStatus {
+                    kind: kind_name.to_string(),
+                    ok: true,
+                    error: String::new(),
+                    sessions: count,
+                    unverified: 0,
+                    truncated: false,
+                });
+            }
         }
         facet.sessions = facet.kinds.iter().map(|k| k.sessions).sum();
     }
@@ -3362,6 +3406,230 @@ mod tests {
             .flat_map(|w| w.sessions.iter().map(|s| s.session_id.as_deref()))
             .collect();
         assert_eq!(sids, vec![Some(recent)], "{facet:?}");
+    }
+
+    #[test]
+    fn augment_ide_peers_hydrates_codex_cursor_and_manvi_and_ignores_exited_or_dead() {
+        use crate::sysload::AgentKind;
+
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let agy_home = tempfile::tempdir().unwrap();
+
+        let peers_json = serde_json::json!({
+            "peers": [
+                {
+                    "peer_id": "codex:codex-live-1",
+                    "provider": "codex",
+                    "surface": "external_cli",
+                    "provider_session_id": "codex-live-1",
+                    "pid": 5101,
+                    "proc_start_ns": 10_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "working",
+                    "updated_at_ms": 1000
+                },
+                {
+                    "peer_id": "cursor:cursor-live-1",
+                    "provider": "cursor",
+                    "surface": "ide",
+                    "provider_session_id": "cursor-live-1",
+                    "pid": 5102,
+                    "proc_start_ns": 20_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "idle",
+                    "updated_at_ms": 1000
+                },
+                {
+                    "peer_id": "manvi:manvi-live-1",
+                    "provider": "manvi",
+                    "surface": "terminal",
+                    "provider_session_id": "manvi-live-1",
+                    "pid": 5103,
+                    "proc_start_ns": 30_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "working",
+                    "updated_at_ms": 1000
+                },
+                {
+                    "peer_id": "codex:codex-exited",
+                    "provider": "codex",
+                    "surface": "external_cli",
+                    "provider_session_id": "codex-exited",
+                    "pid": 5104,
+                    "proc_start_ns": 40_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "exited",
+                    "updated_at_ms": 1000
+                },
+                {
+                    "peer_id": "cursor:cursor-dead-pid",
+                    "provider": "cursor",
+                    "surface": "ide",
+                    "provider_session_id": "cursor-dead-pid",
+                    "pid": 5105,
+                    "proc_start_ns": 50_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "working",
+                    "updated_at_ms": 1000
+                },
+                {
+                    "peer_id": "manvi:manvi-dead-pid",
+                    "provider": "manvi",
+                    "surface": "terminal",
+                    "provider_session_id": "manvi-dead-pid",
+                    "pid": 5106,
+                    "proc_start_ns": 60_000_000,
+                    "worktree_path": repo_str,
+                    "turn_state": "idle",
+                    "updated_at_ms": 1000
+                }
+            ]
+        });
+        std::fs::write(
+            lanes_dir.join("peers.json"),
+            serde_json::to_vec_pretty(&peers_json).unwrap(),
+        )
+        .unwrap();
+
+        // Simulate process scan finding codex (5101) and cursor (5102) without session_id,
+        // while manvi (5103) is surfaced directly from peers.json.
+        let scan_sessions = vec![
+            scanned(AgentKind::Codex, 5101, Some(repo.path())),
+            scanned(AgentKind::Cursor, 5102, Some(repo.path())),
+        ];
+        let obs = from_scan(&scan_sessions, &[]);
+        let mut facet = attribute_with(&obs, std::slice::from_ref(&repo_str), &[], &[]);
+        assert!(facet.worktrees[0]
+            .sessions
+            .iter()
+            .all(|s| s.session_id.is_none()));
+
+        let alive_probe = |pid: u32, _start_ns: u128| -> Liveness {
+            if matches!(pid, 5101..=5104) {
+                Liveness::Alive
+            } else {
+                Liveness::Gone
+            }
+        };
+        augment_ide_peers_in(
+            std::slice::from_ref(&repo_str),
+            &[agy_home.path().to_path_buf()],
+            &alive_probe,
+            &mut facet,
+        );
+
+        let sessions = &facet.worktrees[0].sessions;
+        assert_eq!(sessions.len(), 3, "{sessions:?}");
+
+        let codex = sessions.iter().find(|s| s.kind == "codex").unwrap();
+        assert_eq!(codex.session_id.as_deref(), Some("codex-live-1"));
+        assert_eq!(codex.registry_cwd.as_deref(), Some(repo_str.as_str()));
+
+        let cursor = sessions.iter().find(|s| s.kind == "cursor").unwrap();
+        assert_eq!(cursor.session_id.as_deref(), Some("cursor-live-1"));
+        assert_eq!(cursor.registry_cwd.as_deref(), Some(repo_str.as_str()));
+
+        let manvi = sessions.iter().find(|s| s.kind == "manvi").unwrap();
+        assert_eq!(manvi.session_id.as_deref(), Some("manvi-live-1"));
+        assert_eq!(manvi.registry_cwd.as_deref(), Some(repo_str.as_str()));
+
+        // Exited (5104) and dead-PID (5105, 5106) peers must be ignored.
+        for ignored in ["codex-exited", "cursor-dead-pid", "manvi-dead-pid"] {
+            assert!(
+                !sessions
+                    .iter()
+                    .any(|s| s.session_id.as_deref() == Some(ignored)),
+                "stale peer {ignored} should be ignored: {sessions:?}"
+            );
+        }
+
+        // Verify per-kind session counts were updated accurately (not attributed to antigravity).
+        assert_eq!(
+            facet
+                .kinds
+                .iter()
+                .find(|k| k.kind == "manvi")
+                .unwrap()
+                .sessions,
+            1
+        );
+        assert_eq!(
+            facet
+                .kinds
+                .iter()
+                .find(|k| k.kind == "antigravity")
+                .unwrap()
+                .sessions,
+            0
+        );
+        assert_eq!(facet.sessions, 3);
+
+        // Verify downstream owner_of_with_workspaces attributes hydrated sessions via last_claimed_cwd.
+        let wt_other = tempfile::tempdir().unwrap();
+        let wt_other_str = wt_other.path().to_string_lossy().into_owned();
+        let roots = vec![
+            (repo_str.clone(), comparable(&repo_str)),
+            (wt_other_str.clone(), comparable(&wt_other_str)),
+        ];
+        let claims = vec![
+            crate::insights::claims::FileClaim {
+                source: crate::insights::claims::ClaimSource::Observed,
+                session_id: Some("codex-live-1".into()),
+                run_id: None,
+                path: "src/a.rs".into(),
+                worktree: wt_other_str.clone(),
+                ts_ms: 1000,
+                cwd: Some(wt_other_str.clone()),
+            },
+            crate::insights::claims::FileClaim {
+                source: crate::insights::claims::ClaimSource::Observed,
+                session_id: Some("cursor-live-1".into()),
+                run_id: None,
+                path: "src/b.rs".into(),
+                worktree: wt_other_str.clone(),
+                ts_ms: 1000,
+                cwd: Some(wt_other_str.clone()),
+            },
+            crate::insights::claims::FileClaim {
+                source: crate::insights::claims::ClaimSource::Observed,
+                session_id: Some("manvi-live-1".into()),
+                run_id: None,
+                path: "src/c.rs".into(),
+                worktree: wt_other_str.clone(),
+                ts_ms: 1000,
+                cwd: Some(wt_other_str.clone()),
+            },
+        ];
+        for s in sessions {
+            assert_eq!(
+                owner_of_with_workspaces(s, &roots, &[], &claims, &[]),
+                Some(wt_other_str.as_str()),
+                "hydrated {} session should attribute via last_claimed_cwd",
+                s.kind
+            );
+        }
+    }
+
+    #[test]
+    fn registry_fallback_reports_cursor_as_unobservable_not_zero() {
+        let reg = tempfile::tempdir().unwrap();
+        let seen = observe_registries(&[reg.path().to_path_buf()], None, &always(Liveness::Alive));
+        let cursor = seen
+            .iter()
+            .find(|k| k.kind == "cursor")
+            .expect("cursor must be listed in registry fallback");
+        assert!(
+            !cursor.ok,
+            "cursor must be reported unobservable (ok=false), not zero"
+        );
+        assert!(
+            !cursor.error.is_empty(),
+            "cursor fallback must explain why it cannot be observed"
+        );
     }
 
     #[test]
