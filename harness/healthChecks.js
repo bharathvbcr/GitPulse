@@ -376,8 +376,9 @@ export async function runHealthChecks(ctx) {
     // ---- Secrets: a section of Health, with Health's agent bar -------------------
     check("Health scans secrets once per repository, never again on a local rescan or a remount", () =>
       secretsScans(REPO) === 1 && secretsScans("/fixture/Other") === 1);
-    check("a clean secrets scan reads as clear in the summary", () =>
-      has(section("summary"), "Secrets none") && has(section("secrets"), "No secrets reported"));
+    const secretsRailItem = () => root.querySelector('[data-health-nav-item="secrets"]');
+    check("a clean secrets scan reads as clear in the rail", () =>
+      has(secretsRailItem(), "Secrets") && has(secretsRailItem(), "none") && has(section("secrets"), "No secrets reported"));
     // The in-process engine found nothing and Kingfisher never ran: no finding,
     // and nothing corroborated, so the facet is not clear either.
     knobs.secrets = () => secretsReport([], { state: "not_run" });
@@ -385,7 +386,7 @@ export async function runHealthChecks(ctx) {
     await until(() => !button("Rescan secrets").disabled && has(section("secrets"), "No known secret shapes matched"));
     await wait();
     check("an uncorroborated clean secrets scan reads as none matched, never clear", () =>
-      has(section("summary"), "Secrets none matched") && !has(section("secrets"), "No secrets reported"));
+      has(secretsRailItem(), "none matched") && !has(section("secrets"), "No secrets reported"));
     knobs.secrets = () => {
       const findings = Array.from({ length: 12 }, (_, i) => finding(i));
       return { ...secretsReport(findings) };
@@ -394,7 +395,7 @@ export async function runHealthChecks(ctx) {
     await until(() => !button("Rescan secrets").disabled && section("secrets").querySelectorAll("tbody tr").length > 0);
     await wait();
     check("secret findings raise the Health verdict and name the facet", () =>
-      has(section("summary"), "Secrets 12 found"));
+      has(section("summary"), "Secrets 12 found") && has(secretsRailItem(), "12 found"));
     check("secret findings open on the first 5 rows", () =>
       section("secrets").querySelectorAll("tbody tr").length === 5 && has(section("secrets"), "Show all 12 findings"));
     section("secrets").querySelector("[data-list-preview-toggle]").click(); await tick();
@@ -576,8 +577,16 @@ export async function runHostLoadChecks(ctx) {
   const overflows = node => node.scrollWidth > node.clientWidth + 1;
   try {
     await until(() => !!card());
+    // Select Host load in the left rail so the right detail pane renders it
+    // visibly for geometry and layout checks.
+    root.querySelector('[data-health-nav-item="host-load"]')?.click();
+    await tick();
     // A calm host with no previous boot: nothing about a restart at all.
     await show({ ...hostLoadStatusFixture(), previous_boot: null, problems: [] });
+    check("the Host load rail badge reflects live normal host pressure", () => {
+      const item = root.querySelector('[data-health-nav-item="host-load"]');
+      return !!item && has(item, "normal");
+    });
     check("with no previous boot there is no 'Before the last restart' block", () =>
       !previous() && !has(card(), "Before the last restart"));
     check("with no previous boot and no drops the card shows no problem line", () =>

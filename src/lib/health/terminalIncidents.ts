@@ -1,7 +1,22 @@
 import { listen } from "@tauri-apps/api/event";
+import { writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
 import { INCIDENT_EVENT, parseIncident, type TerminalIncident } from "../terminal/incident";
+import type { SectionCount } from "./counts";
+import type { HealthTone } from "./summary";
+
+export interface TerminalIncidentsRailStatus {
+  tone: HealthTone;
+  value: string;
+  count?: SectionCount | null;
+}
+
+/** Live status of terminal incidents and session recovery offers for the Health rail. */
+export const terminalIncidentsRailStatus = writable<TerminalIncidentsRailStatus>({
+  tone: "unknown",
+  value: "checking",
+});
 
 export {
   describeEndState,

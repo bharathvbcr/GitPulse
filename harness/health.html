@@ -255,7 +255,7 @@
       const { repoStore } = await import("../src/lib/stores/repoStore");
       const { interfaceStore } = await import("../src/lib/stores/interfaceStore");
       const { createChecks, CheckFailed } = await import("./checks.ts");
-      const { HEALTH_SECTIONS } = await import("../src/lib/health/sections.ts");
+      const { HEALTH_SECTIONS, HEALTH_DOMAINS, HEALTH_NAV_SECTIONS } = await import("../src/lib/health/sections.ts");
       const { get } = await import("svelte/store");
       at.repo = () => get(repoStore.currentPath);
       const { diagnostics } = await import("../src/lib/diagnostics/diagnostics.ts");
@@ -290,9 +290,14 @@
         while (!test() && Date.now() < end) await wait(40);
         if (!test()) throw new Error("Fixture condition timed out");
       };
-      const button = name => [...root.querySelectorAll("button")]
+      const button = name => [...root.querySelectorAll("button:not([data-health-nav-item])")]
         .find(node => (node.getAttribute("aria-label") || node.textContent.trim()).includes(name));
       const section = id => root.querySelector(`[data-health-section="${id}"]`);
+      const rail = () => root.querySelector("[data-health-rail]");
+      const narrowSelector = () => root.querySelector("[data-health-narrow-selector]");
+      const detailPane = () => root.querySelector("[data-health-detail-pane]");
+      const navItem = id => root.querySelector(`[data-health-nav-item="${id}"]`);
+      const selectSection = async id => { navItem(id)?.click(); await tick(); };
       const scroller = () => root.querySelector("[data-page-body]");
       const header = () => root.querySelector(".gp-header");
       const agentBar = () => root.querySelector('[aria-label="Send a health task to a coding agent"]');
@@ -328,9 +333,7 @@
           // Geometry is judged once it has left, as it is in a painted window.
           await until(() => !root.querySelector("[data-skeleton-shown]"));
 
-          // ---- Information architecture -------------------------------------
-          // The complaint this panel was rewritten for: the verdict was nowhere
-          // and the inventory outranked the findings.
+          // ---- Information architecture (split pane & domain rail) -----------
           check("the verdict is the first thing in the scroll", () => {
             const summary = section("summary").getBoundingClientRect();
             const box = scroller().getBoundingClientRect();
@@ -338,20 +341,31 @@
           });
           check("the verdict is above the fold", () =>
             section("summary").getBoundingClientRect().bottom < scroller().getBoundingClientRect().bottom);
-          check("findings come before inventory", () =>
-            section("vulnerabilities").getBoundingClientRect().top
-              < section("packages").getBoundingClientRect().top);
-          check("the high-severity finding is reachable without a long scroll", () => {
-            const box = scroller().getBoundingClientRect();
-            return section("vulnerabilities").getBoundingClientRect().top - box.top < box.height;
+          check("the left rail shows all 4 domains and all 11 navigable sections above the 800px fold without scrolling", () => {
+            const r = rail();
+            if (!r) return false;
+            const domains = HEALTH_DOMAINS.map(d => r.querySelector(`[data-health-domain="${d.id}"]`));
+            const items = HEALTH_NAV_SECTIONS.map(s => navItem(s.id));
+            return domains.every(d => !!d && d.getBoundingClientRect().bottom <= 800)
+              && items.every(i => !!i && i.getBoundingClientRect().bottom <= 800)
+              && r.scrollHeight <= r.clientHeight + 1;
+          });
+          check("findings come before inventory in the rail", () =>
+            navItem("vulnerabilities").getBoundingClientRect().top
+              < navItem("packages").getBoundingClientRect().top);
+          check("the high-severity finding is visible immediately in the right detail pane", () => {
+            const box = detailPane().getBoundingClientRect();
+            const rect = section("vulnerabilities").getBoundingClientRect();
+            return rect.height > 0 && rect.top - box.top < 80;
           });
           check("every catalog section renders", () =>
             HEALTH_SECTIONS.filter(s => s.id !== "plan").every(s => !!section(s.id)));
-          check("sections render in catalog order", () => {
-            const tops = HEALTH_SECTIONS.filter(s => s.id !== "plan" && section(s.id))
-              .map(s => section(s.id).getBoundingClientRect().top);
+          check("rail items render in catalog order", () => {
+            const tops = HEALTH_NAV_SECTIONS.map(s => navItem(s.id).getBoundingClientRect().top);
             return tops.every((top, i) => i === 0 || top >= tops[i - 1]);
           });
+          check("initial selection defaults to the first critical/warn section with aria-current", () =>
+            navItem("vulnerabilities").getAttribute("aria-current") === "page");
 
           // ---- The header stopped clipping its own summary -------------------
           check("the header does not clip its contents", () =>
@@ -387,14 +401,14 @@
           });
 
           // ---- One measure, no ragged edge ----------------------------------
-          check("every section shares one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id))
-              .filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
+          check("active detail section fills the right pane cleanly", () => {
+            const pane = detailPane().getBoundingClientRect();
+            const active = section("vulnerabilities").getBoundingClientRect();
+            return active.width > 0 && Math.abs(pane.right - active.right) <= 16;
           });
           check("the page does not scroll sideways", () =>
-            scroller().scrollWidth <= scroller().clientWidth + 1);
+            scroller().scrollWidth <= scroller().clientWidth + 1
+              && detailPane().scrollWidth <= detailPane().clientWidth + 1);
 
           // ---- Coding-agent prompt bar --------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
@@ -431,38 +445,41 @@
             has(root, "Vulnerabilities facet"));
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
+          await selectSection("dead-code");
           check("the dead-code caveat renders above its table", () => {
             const caveat = [...section("dead-code").querySelectorAll("p")]
               .find(p => has(p, "floor"));
             return !!caveat && caveat.getBoundingClientRect().top
               < section("dead-code").querySelector("table").getBoundingClientRect().top;
           });
+          await selectSection("vulnerabilities");
 
-          // ---- Navigation ---------------------------------------------------
-          check("facet chips are controls when their section is present", () => {
-            const chips = root.querySelectorAll('[aria-label="Health summary by area"] button');
-            return chips.length >= 6;
-          });
-          check("every facet chip has readable text", () => {
-            const chips = [...root.querySelectorAll('[aria-label="Health summary by area"] li')];
-            return chips.length > 0 && chips.every(chip => chip.textContent.trim().length > 3);
+          // ---- Navigation (rail click + keyboard) ---------------------------
+          check("every rail item has readable label and status text", () => {
+            const items = HEALTH_NAV_SECTIONS.map(s => navItem(s.id));
+            return items.length === 11 && items.every(item => !!item && item.textContent.trim().length > 3);
           });
           {
-            // An in-page jump that the viewport follows but keyboard focus
-            // does not is unusable without a mouse: the next Tab resumes from
-            // the top of the page. Both halves are asserted.
-            const chip = [...root.querySelectorAll('[aria-label="Health summary by area"] button')]
-              .find(node => has(node, "Outdated"));
-            const before = scroller().scrollTop;
-            chip.click();
-            // A smooth scroll takes as long as the engine makes it. Chrome was
-            // done inside a fixed 400 ms and WebKit was not, so this failed on
-            // the WKWebView leg only; it waits for movement, bounded.
-            const settleBy = Date.now() + 2500;
-            while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
-            check("the jump moves keyboard focus to the section", () =>
-              document.activeElement === section("outdated"));
+            await selectSection("outdated");
+            check("clicking a rail item renders its section at the top of the right pane with zero scroll offset", () =>
+              detailPane().scrollTop === 0 && section("outdated").getBoundingClientRect().height > 0);
+            check("clicking a rail item moves aria-current to the selected item", () =>
+              navItem("outdated").getAttribute("aria-current") === "page"
+                && navItem("vulnerabilities").getAttribute("aria-current") === null);
+
+            // Keyboard navigation: ArrowDown + Enter moves focus and selects next item.
+            navItem("outdated").focus();
+            navItem("outdated").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+            await tick();
+            const focusedAfterDown = document.activeElement;
+            focusedAfterDown.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            await tick();
+            check("keyboard ArrowDown and Enter navigates and activates the next rail item", () =>
+              focusedAfterDown === navItem("packages")
+                && navItem("packages").getAttribute("aria-current") === "page"
+                && section("packages").getBoundingClientRect().height > 0);
+
+            await selectSection("vulnerabilities");
           }
 
           // ---- Accessibility -------------------------------------------------
@@ -512,11 +529,12 @@
             !!section("vulnerabilities").querySelector("table")
               && !!section("outdated").querySelector("table"));
           check("a large report still does not scroll sideways", () =>
-            scroller().scrollWidth <= scroller().clientWidth + 1);
-          check("a large report keeps one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id)).filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
+            scroller().scrollWidth <= scroller().clientWidth + 1
+              && detailPane().scrollWidth <= detailPane().clientWidth + 1);
+          check("a large report keeps clean detail pane alignment", () => {
+            const pane = detailPane().getBoundingClientRect();
+            const active = section("vulnerabilities").getBoundingClientRect();
+            return active.width > 0 && Math.abs(pane.right - active.right) <= 16;
           });
           check("a capped total is headlined, not the surviving rows", () =>
             has(section("vulnerabilities").querySelector("h3"), "showing"));
@@ -560,6 +578,7 @@
           // Equal shares gave the severity badge the same width as the package
           // name. The short columns are pinned; the name columns have to be
           // wider than they are, at the stage width, or the pin was dropped.
+          await selectSection("vulnerabilities");
           check("short columns leave the spare width to the name", () => {
             const th = [...section("vulnerabilities").querySelectorAll("th")];
             const w = th.map((el) => el.getBoundingClientRect().width);
@@ -568,21 +587,21 @@
             if (!(w[0] + 8 < w[1] && w[3] + 8 < w[1])) {
               throw new Error(w.map((n) => Math.round(n)).join(","));
             }
-            const td = section("outdated").querySelector("tbody td");
+            const td = section("vulnerabilities").querySelector("tbody td");
             if (getComputedStyle(td).verticalAlign !== "top") throw new Error("row is not top-aligned");
             return true;
           });
-          // The harness stage is 1280px wide, which hides this: `overflow-wrap:
-          // anywhere` on the table lets a header word's minimum fall to one
-          // character, and a pane the width of the real window beside the
-          // sidebar splits SEVERITY into SEVER/ITY. Measure at that width,
-          // then put the stage back before the checks that follow.
-          check("column headers stay whole on a narrow pane", () => {
+          // Below @2xl (480px), the rail collapses into the top selector and
+          // column headers still stay whole without horizontal clipping.
+          check("narrow pane (< @2xl) collapses the rail and keeps column headers whole without clipping", () => {
             const stage = document.querySelector("#app");
             const previous = stage.style.width;
             stage.style.width = "480px";
+            const railHidden = getComputedStyle(rail()).display === "none";
+            const selectorVisible = getComputedStyle(narrowSelector()).display !== "none"
+              && narrowSelector().getBoundingClientRect().height > 0;
             const broken = [];
-            for (const th of root.querySelectorAll("table th")) {
+            for (const th of section("vulnerabilities").querySelectorAll("table th")) {
               const text = [...th.childNodes].find((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
               if (!text) continue;
               const range = document.createRange();
@@ -593,18 +612,23 @@
             const wrapper = section("vulnerabilities").querySelector("table").parentElement;
             const clipped = wrapper.scrollWidth > wrapper.clientWidth + 1;
             stage.style.width = previous;
-            if (broken.length > 0 || clipped) {
-              throw new Error(clipped ? "vulnerabilities table wider than the pane" : broken.join(", "));
+            if (!railHidden || !selectorVisible || broken.length > 0 || clipped) {
+              throw new Error(
+                !railHidden ? "rail not hidden at 480px"
+                  : !selectorVisible ? "narrow selector not visible at 480px"
+                    : clipped ? "vulnerabilities table wider than the pane"
+                      : broken.join(", "),
+              );
             }
             return true;
           });
           check("markup in a field is text, not markup", () =>
             has(root, "<script>alert(1)<\/script>")
               && !root.querySelector("#app script"));
-          check("hostile content keeps one right edge", () => {
-            const rights = HEALTH_SECTIONS.map(s => section(s.id)).filter(Boolean)
-              .map(node => Math.round(node.getBoundingClientRect().right));
-            return new Set(rights).size === 1;
+          check("hostile content keeps clean detail pane alignment", () => {
+            const pane = detailPane().getBoundingClientRect();
+            const active = section("vulnerabilities").getBoundingClientRect();
+            return active.width > 0 && Math.abs(pane.right - active.right) <= 16;
           });
           check("an incomplete walk is reported as incomplete", () =>
             has(section("dead-code"), "Dead-code analysis is incomplete"));
