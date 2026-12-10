@@ -105,6 +105,8 @@ sha2 = "0.10"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
+# Generated schema-first SDK for Manvi's `manvi serve` OpenRPC IDL.
+manvi-serve-sdk = { path = "crates/manvi-serve-sdk" }
 rayon = "1.12"
 # The async runtime `pools::install_async_runtime` builds and hands to tauri.
 # Pinned to the version already resolved in Cargo.lock (the framework's own

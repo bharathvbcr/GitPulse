@@ -16,6 +16,7 @@ fn status(owner: &str, pid: u32, protocol: i64) -> ServeStatus {
         process_id: pid,
         controller: true,
         jobs: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -115,12 +116,14 @@ fn a_job_list_at_the_cap_may_have_been_cut() {
         .map(|n| ServeJob {
             id: n.to_string(),
             phase: "running".into(),
+            ..Default::default()
         })
         .collect();
     assert!(status.jobs_complete());
     status.jobs.push(ServeJob {
         id: "last".into(),
         phase: "running".into(),
+        ..Default::default()
     });
     assert!(!status.jobs_complete());
 }
@@ -262,7 +265,7 @@ fn support_is_what_the_installed_manvi_says_about_serving_and_is_remembered_per_
         tmp.path(),
         "new",
         &format!(
-            "echo ask >> {}\necho 'manvi serve --listen /abs/serve.sock'",
+            "echo ask >> {}\necho '{{\"name\":\"manvi\",\"serve_protocol\":1,\"serve_socket\":true}}'",
             counter.display()
         ),
     );
@@ -274,7 +277,11 @@ fn support_is_what_the_installed_manvi_says_about_serving_and_is_remembered_per_
         "the second answer comes from memory"
     );
 
-    let old = fake_manvi(tmp.path(), "old", "echo 'manvi serve [--posture host]'");
+    let old = fake_manvi(
+        tmp.path(),
+        "old",
+        "echo '{\"name\":\"manvi\",\"version\":\"0.1.0\"}'",
+    );
     match probe_support(&old) {
         Support::Unsupported(why) => assert!(why.contains("cannot serve on a socket"), "{why}"),
         other => panic!("{other:?}"),
@@ -283,6 +290,8 @@ fn support_is_what_the_installed_manvi_says_about_serving_and_is_remembered_per_
     // A binary that cannot be asked is unknown, not unsupported, and is asked again.
     let broken = fake_manvi(tmp.path(), "broken", "exit 3");
     assert!(matches!(probe_support(&broken), Support::Unknown(_)));
+    let bad_json = fake_manvi(tmp.path(), "bad_json", "echo 'not json'");
+    assert!(matches!(probe_support(&bad_json), Support::Unknown(_)));
     assert!(matches!(
         probe_support(&tmp.path().join("missing").display().to_string()),
         Support::Unknown(_)

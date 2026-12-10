@@ -35,7 +35,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::claude_key::CLAUDE_KEY_ENV;
-use super::hosted;
+use super::hosted::{self, ServeStatusExt};
 use super::protocol::*;
 use super::scratch::{self, ScratchDir};
 
@@ -2187,38 +2187,44 @@ fn handshake_sidecar(
 
 // ----- the hosted server --------------------------------------------------------
 
-/// What `binary serve --help` prints, for the capability probe: run bounded,
-/// from the temp directory, under the same environment allowlist every other
-/// call of `manvi` gets. Starting nothing and creating nothing.
+/// Queries `binary version --json` and decodes its structured
+/// [`VersionCapabilities`], run bounded from the temp directory under the same
+/// environment allowlist every other call of `manvi` gets. Starting nothing
+/// and creating nothing.
 #[cfg(unix)]
-pub(crate) fn serve_usage(binary: &str, deadline: Duration) -> Result<String, String> {
+pub(crate) fn version_capabilities(
+    binary: &str,
+    deadline: Duration,
+) -> Result<VersionCapabilities, String> {
     let mut command = Command::new(binary);
-    command.args(["serve", "--help"]).env_clear();
+    command.args(["version", "--json"]).env_clear();
     for (name, value) in sidecar_ambient_env(std::env::vars_os()) {
         command.env(name, value);
     }
     command.current_dir(std::env::temp_dir());
     let run = crate::engine::process::run_bounded_capped(
         command,
-        "manvi serve --help",
+        "manvi version --json",
         deadline,
         None,
         64 * 1024,
     )
-    .and_then(|run| run.require_complete("manvi serve --help"))
+    .and_then(|run| run.require_complete("manvi version --json"))
     .map_err(|error| {
         format!(
-            "could not ask `{binary}` how it serves: {}",
+            "could not ask `{binary}` for its capabilities: {}",
             error.message()
         )
     })?;
     if !run.success {
         return Err(format!(
-            "`{binary} serve --help` exited with status {}",
+            "`{binary} version --json` exited with status {}",
             run.status_code
         ));
     }
-    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+    serde_json::from_slice::<VersionCapabilities>(&run.stdout).map_err(|error| {
+        format!("`{binary} version --json` returned invalid capability JSON: {error}")
+    })
 }
 
 /// Ops a hosted server must serve for a connection to it to be usable.

@@ -742,7 +742,11 @@ export function contractFiles(dir) {
  * delete them nor report them as local edits; `scripts/serve-ops-contract.test.ts`
  * holds this copy to Manvi's instead.
  */
-export const MANVI_OWNED_CONTRACTS = new Set(["serve.ops.schema.json"]);
+export const MANVI_OWNED_CONTRACTS = new Set([
+  "serve.openrpc.json",
+  "serve.ops.schema.json",
+  "serve.conformance.ndjson",
+]);
 
 /**
  * The vendored contract files, without the ones Manvi owns.
