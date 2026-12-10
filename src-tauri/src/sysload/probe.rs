@@ -1131,19 +1131,22 @@ mod imp {
         hid_had_services: bool,
     }
 
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+
     impl Drop for HostProbe {
         fn drop(&mut self) {
             if self.host != 0 {
-                extern "C" {
-                    fn mach_port_deallocate(
-                        task: libc::mach_port_t,
-                        name: libc::mach_port_t,
-                    ) -> libc::kern_return_t;
-                }
-                // SAFETY: `self.host` is the send right owned by this `HostProbe`.
-                #[allow(deprecated)]
+                // SAFETY: `self.host` is the send right owned by this `HostProbe`,
+                // and `mach_task_self_` is initialized by `libSystem` before `main`.
                 unsafe {
-                    mach_port_deallocate(libc::mach_task_self(), self.host);
+                    mach_port_deallocate(mach_task_self_, self.host);
                 }
             }
         }
@@ -1152,10 +1155,9 @@ mod imp {
     impl HostProbe {
         pub(crate) fn new(disk_path: &std::path::Path) -> Self {
             use std::os::unix::ffi::OsStrExt;
-            // SAFETY: no preconditions. Deprecated in `libc` in favour of the
-            // `mach2` crate, which this build does not depend on.
-            #[allow(deprecated)]
-            let host = unsafe { libc::mach_host_self() };
+            // SAFETY: `mach_host_self` has no preconditions and returns a send
+            // right released in `HostProbe::drop`.
+            let host = unsafe { mach_host_self() };
             // SAFETY: sysconf has no memory preconditions.
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             Self {
