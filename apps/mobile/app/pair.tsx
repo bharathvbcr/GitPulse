@@ -9,16 +9,20 @@ import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, pairedHost, pairWithBundle, reconnect, unpairHost, revokeDevice } =
+    useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
   const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
+  const [pairingInFlight, setPairingInFlight] = useState(false);
+  const [unpairingInFlight, setUnpairingInFlight] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const handleParsedQr = (raw: string) => {
     setError(null);
+    setStatusMessage(null);
     try {
       const parsed = parsePairingQrPayload(raw);
       setPendingPair(parsed);
@@ -28,8 +32,96 @@ export default function PairAndDevicesScreen() {
     }
   };
 
+  const handleConfirmPairing = async () => {
+    if (!pendingPair || pairingInFlight) return;
+    setError(null);
+    setStatusMessage(null);
+    setPairingInFlight(true);
+    try {
+      const host = await pairWithBundle(pendingPair, pendingPair.safety_code);
+      setStatusMessage(
+        `Paired with ${host.hostLabel ?? host.hostId} (safety code ${pendingPair.safety_code}). Opening encrypted Noise IK relay tunnel…`,
+      );
+      setPendingPair(null);
+      setManualInput("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPairingInFlight(false);
+    }
+  };
+
+  const handleUnpair = async () => {
+    if (unpairingInFlight) return;
+    setError(null);
+    setStatusMessage(null);
+    setUnpairingInFlight(true);
+    try {
+      await unpairHost();
+      setPendingPair(null);
+      setStatusMessage("Unpaired desktop host and cleared native pinned account key.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUnpairingInFlight(false);
+    }
+  };
+
+  const connectionTone =
+    state.connectionState === "connected"
+      ? styles.statusBadgeConnected
+      : state.connectionState === "revoked"
+        ? styles.statusBadgeDanger
+        : styles.statusBadgeMuted;
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      {/* Active Paired Host Status & Controls */}
+      <View style={styles.card}>
+        <View style={styles.headerRow}>
+          <Text style={styles.sectionTitle}>Paired Desktop Host</Text>
+          <View style={[styles.statusBadge, connectionTone]}>
+            <Text style={styles.statusBadgeText}>{state.connectionState.toUpperCase()}</Text>
+          </View>
+        </View>
+        {pairedHost ? (
+          <>
+            <Text style={styles.deviceName}>{pairedHost.hostLabel ?? pairedHost.hostId}</Text>
+            <Text style={styles.mono}>Host ID: {pairedHost.hostId}</Text>
+            {pairedHost.relayUrl && (
+              <Text style={styles.mono}>Relay: {pairedHost.relayUrl}</Text>
+            )}
+            <View style={styles.actionRow}>
+              <Pressable
+                style={[styles.secondaryBtn, styles.actionBtn]}
+                onPress={reconnect}
+                disabled={
+                  !deviceKeys ||
+                  state.connectionState === "connecting" ||
+                  state.connectionState === "handshaking" ||
+                  unpairingInFlight
+                }
+              >
+                <Text style={styles.btnText}>Reconnect</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.revokeBtn, styles.actionBtn]}
+                onPress={() => void handleUnpair()}
+                disabled={unpairingInFlight}
+              >
+                <Text style={styles.revokeText}>
+                  {unpairingInFlight ? "Unpairing…" : "Unpair"}
+                </Text>
+              </Pressable>
+            </View>
+          </>
+        ) : (
+          <Text style={styles.hint}>
+            Not paired with a desktop host yet. Scan a v2 QR code from Waylode Desktop below.
+          </Text>
+        )}
+      </View>
+
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
@@ -90,7 +182,7 @@ export default function PairAndDevicesScreen() {
           style={styles.input}
           value={manualInput}
           onChangeText={setManualInput}
-          placeholder="Or paste pairing JSON payload..."
+          placeholder="Or paste v2 pairing JSON bundle..."
           placeholderTextColor={colors.textDim}
         />
         <Pressable
@@ -103,20 +195,33 @@ export default function PairAndDevicesScreen() {
 
         {pendingPair && (
           <View style={styles.safetyBox}>
-            <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
+            <Text style={styles.safetyTitle}>Confirm Locally Derived Safety Code</Text>
             <Text style={styles.safetyCode}>{pendingPair.safety_code}</Text>
-            <Text style={styles.mono}>Host: {pendingPair.host_id}</Text>
+            <Text style={styles.mono}>
+              Host: {pendingPair.host_label ?? pendingPair.host_id}
+            </Text>
             <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
+            <Text style={styles.mono}>
+              Account Key: {pendingPair.account_identity_pub_ed25519_b64.slice(0, 20)}…
+            </Text>
+            <Text style={styles.hint}>
+              Derived locally from the host X25519 key and account Ed25519 identity key.
+            </Text>
+            {pairedHost && (
+              <Text style={styles.error}>
+                Unpair your current desktop host before pairing a new host.
+              </Text>
+            )}
             <Pressable
               style={styles.confirmBtn}
-              onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
-              }}
+              disabled={pairingInFlight || !deviceKeys || Boolean(pairedHost)}
+              onPress={() => void handleConfirmPairing()}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnText}>
+                {pairingInFlight
+                  ? "Completing Pairing…"
+                  : "Safety Code Matches — Complete Pairing"}
+              </Text>
             </Pressable>
           </View>
         )}
@@ -258,6 +363,47 @@ const styles = StyleSheet.create({
     borderRadius: radii.sm,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs + 2,
+    alignItems: "center",
+    justifyContent: "center",
   },
   revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
+  headerRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: spacing.xs,
+  },
+  statusBadge: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 2,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+  },
+  statusBadgeConnected: {
+    backgroundColor: colors.successBg,
+    borderColor: colors.success,
+  },
+  statusBadgeDanger: {
+    backgroundColor: colors.dangerBg,
+    borderColor: colors.danger,
+  },
+  statusBadgeMuted: {
+    backgroundColor: colors.surfaceElevated,
+    borderColor: colors.border,
+  },
+  statusBadgeText: {
+    color: colors.text,
+    fontSize: 10,
+    fontWeight: "800",
+    letterSpacing: 0.6,
+  },
+  actionRow: {
+    flexDirection: "row",
+    gap: spacing.sm,
+    marginTop: spacing.sm,
+  },
+  actionBtn: {
+    flex: 1,
+    marginTop: 0,
+  },
 });

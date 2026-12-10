@@ -46,6 +46,8 @@ export function __setWaylodeCryptoBindingForTests(
   injectedBindingForTests = binding;
 }
 
+const CANONICAL_32_BYTE_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
 /**
  * Hardened TypeScript facade over the native `WaylodeCrypto` Expo Module (Opus M1–M4).
  *
@@ -59,6 +61,39 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
     return result;
+  },
+
+  /**
+   * Pins the 32-byte Ed25519 Account IdentityKey public key in native Keychain / Keystore.
+   * Rejects non-32-byte values and refuses to overwrite an already-pinned key until
+   * `clearPinnedAccountIdentityPub()` is called explicitly.
+   */
+  async setPinnedAccountIdentityPub(identityPubB64: string): Promise<void> {
+    if (typeof identityPubB64 !== "string" || !CANONICAL_32_BYTE_B64_RE.test(identityPubB64)) {
+      throw new Error(
+        "Pinned account identity public key must be canonical base64 of exactly 32 bytes.",
+      );
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.setPinnedAccountIdentityPub !== "function") {
+      throw new Error(
+        "Fail-closed: Native setPinnedAccountIdentityPub unavailable in this build.",
+      );
+    }
+    await binding.setPinnedAccountIdentityPub(identityPubB64);
+  },
+
+  /**
+   * Deletes the natively pinned Account IdentityKey public key (required before re-pairing).
+   */
+  async clearPinnedAccountIdentityPub(): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.clearPinnedAccountIdentityPub !== "function") {
+      throw new Error(
+        "Fail-closed: Native clearPinnedAccountIdentityPub unavailable in this build.",
+      );
+    }
+    await binding.clearPinnedAccountIdentityPub();
   },
 
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {

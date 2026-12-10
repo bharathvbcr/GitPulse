@@ -129,20 +129,55 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
 
   describe("parsePairingQrPayload hardening", () => {
     const NOW = 1_800_000_000_000;
+    const hostX25519Pub = Buffer.alloc(32, 7).toString("base64");
+    const accountIdentityPub = Buffer.alloc(32, 3).toString("base64");
+    const hostEd25519Pub = Buffer.alloc(32, 5).toString("base64");
+    const hostCertJson = JSON.stringify({
+      version: 2,
+      device_id: "mac-1",
+      kind: "desktop",
+      name: "MacBook Pro",
+      ed25519_pub_b64: hostEd25519Pub,
+      x25519_pub_b64: hostX25519Pub,
+      created_at: Math.floor(NOW / 1000) - 60,
+      expires_at: Math.floor(NOW / 1000) + 7 * 24 * 3600,
+      identity_sig_b64: Buffer.alloc(64, 11).toString("base64"),
+    });
     const good = {
-      v: 1,
+      v: 2,
       host_id: "mac-1",
       relay_url: "wss://relay.example.dev/v1/tunnel/ws",
-      host_x25519_pub_b64: Buffer.alloc(32, 7).toString("base64"),
+      host_x25519_pub_b64: hostX25519Pub,
+      account_identity_pub_ed25519_b64: accountIdentityPub,
+      host_cert_json: hostCertJson,
       pairing_token: Buffer.alloc(16, 9).toString("base64url"),
-      safety_code: "482-910",
       expires_at_ms: NOW + 5 * 60_000,
     };
     const parse = (over: Record<string, unknown>) =>
       parsePairingQrPayload(JSON.stringify({ ...good, ...over }), NOW);
 
-    it("accepts a well-formed payload", () => {
-      expect(parse({}).safety_code).toBe("482-910");
+    it("accepts a well-formed v2 bundle and derives safety_code locally", () => {
+      const accepted = parse({});
+      expect(accepted.v).toBe(2);
+      expect(accepted.safety_code).toMatch(/^\d{3}-\d{3}$/);
+      expect(accepted.host_label).toBe("MacBook Pro");
+    });
+
+    it("rejects v1 payloads that lack cryptographic safety-code verification", () => {
+      expect(() =>
+        parsePairingQrPayload(
+          JSON.stringify({
+            v: 1,
+            host_id: "mac-1",
+            relay_url: "wss://relay.example.dev/v1/tunnel/ws",
+            host_x25519_pub_b64: hostX25519Pub,
+            pairing_token: Buffer.alloc(16, 9).toString("base64url"),
+            safety_code: "482-910",
+            expires_at_ms: NOW + 5 * 60_000,
+          }),
+          NOW,
+        ),
+      ).toThrow(/Unsupported pairing QR version: 1/i);
     });
 
     it.each([
@@ -158,7 +193,14 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       ["oversized token", { pairing_token: "a".repeat(129) }, /pairing_token/],
       ["16-byte host key", { host_x25519_pub_b64: Buffer.alloc(16).toString("base64") }, /32 bytes/],
       ["33-byte host key", { host_x25519_pub_b64: Buffer.alloc(33).toString("base64") }, /32 bytes/],
+      [
+        "16-byte account key",
+        { account_identity_pub_ed25519_b64: Buffer.alloc(16).toString("base64") },
+        /32 bytes/,
+      ],
       ["bad safety code", { safety_code: "hello" }, /safety_code/],
+      ["tampered safety code", { safety_code: "000-000" }, /locally derived/],
+      ["invalid host_cert_json", { host_cert_json: "not-json" }, /host_cert_json/],
     ])("rejects %s", (_name, over, re) => {
       expect(() => parse(over)).toThrow(re);
     });
@@ -197,21 +239,35 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
   });
 
   it("validates pairing QR payloads and rejects malformed input", () => {
+    const hostX25519 = Buffer.alloc(32, 1).toString("base64");
+    const accountId = Buffer.alloc(32, 4).toString("base64");
+    const hostCertJson = JSON.stringify({
+      version: 2,
+      device_id: "mac-1",
+      kind: "desktop",
+      name: "Work Mac",
+      ed25519_pub_b64: Buffer.alloc(32, 8).toString("base64"),
+      x25519_pub_b64: hostX25519,
+      created_at: 0,
+      expires_at: 3600,
+      identity_sig_b64: Buffer.alloc(64, 9).toString("base64"),
+    });
     const valid = parsePairingQrPayload(
       JSON.stringify({
-        v: 1,
+        v: 2,
         host_id: "mac-1",
         relay_url: "wss://relay.gitpulse.dev/v1/tunnel/ws",
-        host_x25519_pub_b64: Buffer.alloc(32, 1).toString("base64"),
+        host_x25519_pub_b64: hostX25519,
+        account_identity_pub_ed25519_b64: accountId,
+        host_cert_json: hostCertJson,
         pairing_token: Buffer.alloc(16, 2).toString("base64url"),
-        safety_code: "482-910",
         expires_at_ms: 1_000 + 60_000,
       }),
       1_000,
     );
-    expect(valid.safety_code).toBe("482-910");
+    expect(valid.safety_code).toMatch(/^\d{3}-\d{3}$/);
 
     expect(() => parsePairingQrPayload("not-json")).toThrow(/not valid JSON/i);
-    expect(() => parsePairingQrPayload(JSON.stringify({ v: 2 }))).toThrow(/Unsupported/i);
+    expect(() => parsePairingQrPayload(JSON.stringify({ v: 3 }))).toThrow(/Unsupported/i);
   });
 });
