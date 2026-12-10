@@ -100,6 +100,10 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local hooks and verification
+
+`bun install` (or `bun install --frozen-lockfile`) runs the `prepare` script (`scripts/setup-githooks.mjs`), which sets `core.hooksPath` to `.githooks` automatically in local clones and worktrees (skipped when `CI` is set or `--ignore-scripts` is passed). `.githooks/pre-commit` validates commit author/committer identities first, then runs `scripts/pre-commit-checks.mjs` to execute path-scoped checks (`bun run check`, `bun run design:gate`, `bun run check:workflows`, `bun run check:ipc`, `bun run check:types`, `bun run check:release`, and `cargo fmt --manifest-path <manifest> --all -- --check`) against staged files in one pass without short-circuiting. Run `bun run ci:local` for the full local CI suite before opening a pull request. Use `git commit --no-verify` only for an intentional exception.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
