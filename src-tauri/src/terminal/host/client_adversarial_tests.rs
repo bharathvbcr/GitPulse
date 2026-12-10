@@ -34,6 +34,7 @@ struct Shared {
     /// The sessions the host lists: id and run.
     sessions: Mutex<Held>,
     writers: Mutex<Vec<Writer>>,
+    output_writers: Mutex<Vec<Writer>>,
     /// Connections accepted.
     accepts: AtomicUsize,
     /// Lists and receipts answered (or begun), across connections.
@@ -108,7 +109,6 @@ impl FakeHost {
                     continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                accepting.accepts.fetch_add(1, Ordering::AcqRel);
                 let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
                 accepting.writers.lock().unwrap().push(writer.clone());
                 let shared = accepting.clone();
@@ -154,6 +154,10 @@ impl FakeHost {
         for writer in writers {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
+        let output_writers = std::mem::take(&mut *self.shared.output_writers.lock().unwrap());
+        for writer in output_writers {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// The host is gone for good: nothing answers a new connection.
@@ -184,7 +188,15 @@ impl FakeHost {
                 run_id: None,
             },
         };
-        for writer in self.shared.writers.lock().unwrap().iter() {
+        let targets = {
+            let out = self.shared.output_writers.lock().unwrap();
+            if !out.is_empty() {
+                out.clone()
+            } else {
+                self.shared.writers.lock().unwrap().clone()
+            }
+        };
+        for writer in targets.iter() {
             let _ = write_frame(&mut *writer.lock().unwrap(), &frame, &[]);
         }
     }
@@ -202,8 +214,16 @@ fn flood(shared: &Shared, session: &str, frames: usize) {
     let frame = HostFrame::Output {
         session: session.to_owned(),
     };
+    let targets = {
+        let out = shared.output_writers.lock().unwrap();
+        if !out.is_empty() {
+            out.clone()
+        } else {
+            shared.writers.lock().unwrap().clone()
+        }
+    };
     for _ in 0..frames {
-        for writer in shared.writers.lock().unwrap().iter() {
+        for writer in targets.iter() {
             let _ = write_frame(&mut *writer.lock().unwrap(), &frame, b"x");
         }
     }
@@ -221,7 +241,12 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                 shared.forgets.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
+            Request::BindOutput { .. } => {
+                shared.output_writers.lock().unwrap().push(writer.clone());
+                Ok(serde_json::Value::Null)
+            }
             Request::Hello { .. } => {
+                shared.accepts.fetch_add(1, Ordering::AcqRel);
                 let delay = shared.hello_delay_ms.load(Ordering::Acquire);
                 if delay > 0 {
                     std::thread::sleep(Duration::from_millis(delay));
@@ -231,6 +256,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: shared.sessions.lock().unwrap().len(),
+                    output_token: Some("fake-adv-output-token".to_owned()),
                 })
                 .unwrap())
             }
@@ -1049,7 +1075,7 @@ fn a_spawn_confirmed_between_the_two_reads_of_an_adoption_is_not_ended() {
     app.sessions.connect_host().unwrap();
 
     assert!(
-        lock(&host.inner.proxies).contains_key("term-9-race"),
+        read_lock(&host.inner.proxies).contains_key("term-9-race"),
         "the spawn the host confirmed during the adoption lost its proxy"
     );
     assert!(
@@ -1374,7 +1400,7 @@ fn vouched_and_proxies_name_the_same_sessions_after_a_clean_restart() {
     });
     std::thread::sleep(Duration::from_millis(500));
 
-    let mut proxies: Vec<String> = lock(&client.inner.proxies).keys().cloned().collect();
+    let mut proxies: Vec<String> = read_lock(&client.inner.proxies).keys().cloned().collect();
     proxies.sort();
     let mut vouched: Vec<String> = lock(&client.inner.vouched).held.iter().cloned().collect();
     vouched.sort();
@@ -1405,7 +1431,7 @@ fn proxies_do_not_keep_a_session_vouched_does_not_hold() {
     std::thread::sleep(Duration::from_millis(500));
 
     assert!(!app.host.knows("term-old"), "the answer `knows` gives");
-    let mut proxies: Vec<String> = lock(&client.inner.proxies).keys().cloned().collect();
+    let mut proxies: Vec<String> = read_lock(&client.inner.proxies).keys().cloned().collect();
     proxies.sort();
     assert_eq!(
         proxies,

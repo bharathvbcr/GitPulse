@@ -40,6 +40,7 @@ fn spawn_mock_host(
                                 build: build.to_owned(),
                                 pid: std::process::id(),
                                 sessions,
+                                output_token: None,
                             })
                             .unwrap(),
                         ),

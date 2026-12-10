@@ -33,6 +33,7 @@ struct FakeHost {
     listed: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     writers: Arc<Mutex<Vec<Writer>>>,
+    output_writers: Arc<Mutex<Vec<Writer>>>,
 }
 
 impl FakeHost {
@@ -65,8 +66,9 @@ impl FakeHost {
             listed: Arc::new(Mutex::new(vec!["term-live".to_owned()])),
             stop: Arc::default(),
             writers: Arc::default(),
+            output_writers: Arc::default(),
         };
-        let (accepts, calls, hung, garbage, listed, stop, writers) = (
+        let (accepts, calls, hung, garbage, listed, stop, writers, output_writers) = (
             fake.accepts.clone(),
             fake.calls.clone(),
             fake.hung.clone(),
@@ -74,6 +76,7 @@ impl FakeHost {
             fake.listed.clone(),
             fake.stop.clone(),
             fake.writers.clone(),
+            fake.output_writers.clone(),
         );
         std::thread::spawn(move || {
             while !stop.load(Ordering::Acquire) {
@@ -82,13 +85,28 @@ impl FakeHost {
                     continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                accepts.fetch_add(1, Ordering::AcqRel);
                 let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
                 writers.lock().unwrap().push(writer.clone());
-                let (calls, hung, garbage, listed) =
-                    (calls.clone(), hung.clone(), garbage.clone(), listed.clone());
+                let (accepts, calls, hung, garbage, listed, output_writers) = (
+                    accepts.clone(),
+                    calls.clone(),
+                    hung.clone(),
+                    garbage.clone(),
+                    listed.clone(),
+                    output_writers.clone(),
+                );
                 std::thread::spawn(move || {
-                    serve(protocol, stream, writer, &calls, &hung, &garbage, &listed)
+                    serve(
+                        protocol,
+                        stream,
+                        writer,
+                        &accepts,
+                        &calls,
+                        &hung,
+                        &garbage,
+                        &listed,
+                        &output_writers,
+                    )
                 });
             }
         });
@@ -135,7 +153,15 @@ impl FakeHost {
                 run_id: None,
             },
         };
-        for writer in self.writers.lock().unwrap().iter() {
+        let targets = {
+            let out = self.output_writers.lock().unwrap();
+            if !out.is_empty() {
+                out.clone()
+            } else {
+                self.writers.lock().unwrap().clone()
+            }
+        };
+        for writer in targets.iter() {
             write_frame(&mut *writer.lock().unwrap(), &frame, &[]).unwrap();
         }
     }
@@ -147,17 +173,23 @@ impl Drop for FakeHost {
         for writer in self.writers.lock().unwrap().iter() {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
         }
+        for writer in self.output_writers.lock().unwrap().iter() {
+            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     protocol: u32,
     stream: UnixStream,
     writer: Writer,
+    accepts: &AtomicUsize,
     calls: &AtomicUsize,
     hung: &AtomicBool,
     garbage: &AtomicUsize,
     listed: &Mutex<Vec<String>>,
+    output_writers: &Mutex<Vec<Writer>>,
 ) {
     let mut input = BufReader::new(stream);
     while let Ok(Some((header, _))) = read_frame(&mut input) {
@@ -166,13 +198,19 @@ fn serve(
         };
         let ok = match request {
             Request::Limit { .. } | Request::Stall { .. } | Request::Forget { .. } => continue,
+            Request::BindOutput { .. } => {
+                output_writers.lock().unwrap().push(writer.clone());
+                Ok(serde_json::Value::Null)
+            }
             Request::Hello { .. } => {
+                accepts.fetch_add(1, Ordering::AcqRel);
                 calls.fetch_add(1, Ordering::AcqRel);
                 serde_json::to_value(Hello {
                     protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: 1,
+                    output_token: (protocol == PROTOCOL).then(|| "fake-output-token".to_owned()),
                 })
             }
             Request::List => {
@@ -413,13 +451,13 @@ fn delivered_exits_are_not_vouched_for_while_their_recording_is_pending() {
     app.sessions.connect_host().unwrap();
     let client = app.sessions.host.clone();
     let conn = client.inner.current().unwrap();
-    let before = *lock(&conn.delivered);
+    let before = conn.delivered.load(Ordering::Acquire);
 
     for id in &ids {
         fake.end(id);
     }
     let deadline = Instant::now() + Duration::from_secs(10);
-    while *lock(&conn.delivered) < before + ids.len() as u64 {
+    while conn.delivered.load(Ordering::Acquire) < before + ids.len() as u64 {
         assert!(Instant::now() < deadline, "the exits were not delivered");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -850,6 +888,7 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
                                     build: "0.1.9-legacy".to_owned(),
                                     pid: std::process::id(),
                                     sessions: 1,
+                                    output_token: None,
                                 })
                                 .unwrap(),
                             ),
@@ -973,19 +1012,27 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
             )
             .map_err(|e| e.to_string())?;
             std::thread::spawn(move || {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
-                serve(
-                    PROTOCOL,
-                    stream,
-                    writer,
-                    &AtomicUsize::new(0),
-                    &AtomicBool::new(false),
-                    &AtomicUsize::new(0),
-                    &Mutex::new(Vec::new()),
-                );
+                let output_writers = Arc::new(Mutex::new(Vec::new()));
+                for _ in 0..2 {
+                    let Ok((stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                    let output_writers = output_writers.clone();
+                    std::thread::spawn(move || {
+                        serve(
+                            PROTOCOL,
+                            stream,
+                            writer,
+                            &AtomicUsize::new(0),
+                            &AtomicUsize::new(0),
+                            &AtomicBool::new(false),
+                            &AtomicUsize::new(0),
+                            &Mutex::new(Vec::new()),
+                            &output_writers,
+                        );
+                    });
+                }
             });
             Ok(())
         }

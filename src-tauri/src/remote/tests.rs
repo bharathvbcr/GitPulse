@@ -934,6 +934,7 @@ fn ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds() {
                                 build: "test".into(),
                                 pid: std::process::id(),
                                 sessions: 1,
+                                output_token: None,
                             };
                             let _ = proto::write_frame(
                                 &mut stream,
