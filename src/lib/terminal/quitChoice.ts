@@ -308,7 +308,7 @@ export async function decideQuitManagedRuns(deps: {
     try {
       hosted = await deps.hosted();
     } catch (error) {
-      report("whether a hosted Manvi keeps the managed runs", error);
+      report("whether a hosted policy service keeps the managed runs", error);
     }
   }
   if (hosted && deps.askHosted) {

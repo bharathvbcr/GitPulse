@@ -94,7 +94,7 @@
 <section class="gp-card p-4 space-y-2">
   <div class="flex items-center gap-2">
     <BrandMark mark="manvi" size={15} class="shrink-0" />
-    <h3 class="gp-label">Manvi's model</h3>
+    <h3 class="gp-label">Policy &amp; AI model</h3>
   </div>
   <div class="flex flex-wrap gap-3 text-meta">
     <label class="inline-flex items-center gap-1">
@@ -145,10 +145,10 @@
       </select>
     </label>
     <p class="text-meta text-textMuted">
-      Task suggestions and Manvi's own model calls are billed to {account ? "this account" : "this key"}.
+      Task suggestions and AI assistant model calls are billed to {account ? "this account" : "this key"}.
       Waylode's own AI features (commit messages, commit explanations, branch names, health and
-      coverage plans) use this model too, so their diffs are sent to the Claude API through Manvi.
-      Claude Code agents Manvi launches keep their own login. Manvi keeps the key from every program it
+      coverage plans) use this model too, so their diffs are sent to the Claude API through the local policy service.
+      Claude Code agents launched from Waylode keep their own login. The policy service keeps the key from every program it
       starts.
     </p>
   {/if}
@@ -185,7 +185,7 @@
       </div>
     {:else if accountError}
       <p class="text-danger" data-testid="manvi-claude-account-error">
-        ~/.anthropic-accounts exists but couldn't be read, so Manvi will not start on Claude: {accountError}
+        ~/.anthropic-accounts exists but couldn't be read, so the policy service will not start on Claude: {accountError}
       </p>
     {:else if keySaved}
       <div class="flex items-center gap-2">
@@ -200,7 +200,7 @@
       </div>
     {:else if choice && status}
       <span class="text-warn">
-        No Claude API key saved and no ~/.anthropic-accounts registry: Manvi cannot run until you add one.
+        No Claude API key saved and no ~/.anthropic-accounts registry: cloud AI calls cannot run until you add one.
       </span>
     {/if}
     {#if status && !registryInUse}

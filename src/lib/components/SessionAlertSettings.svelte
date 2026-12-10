@@ -266,7 +266,7 @@
       </button>
     </div>
     <p class="text-textMuted leading-snug">
-      Routes Mavi alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
+      Routes thread alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
     </p>
     <Checkbox
       label="Allow Blocking Permission/Conflict alerts during Focus / DND and quiet hours"

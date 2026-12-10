@@ -1282,9 +1282,9 @@
                     </div>
                     <div data-setting="harness-badges" hidden={!shown("harness-badges")}>
                       <SettingToggle
-                        label="Manvi status"
+                        label="Policy status"
                         description="Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks."
-                        ariaLabel="Show Manvi status"
+                        ariaLabel="Show policy status"
                         checked={$interfaceStore.showHarnessBadges}
                         onchange={(next) => interfaceStore.setShowHarnessBadges(next)}
                       />

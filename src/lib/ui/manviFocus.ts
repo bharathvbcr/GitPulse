@@ -56,7 +56,7 @@ export interface ManviFocusTarget {
 export const MANVI_FOCUS_TARGETS: Readonly<Record<ManviFocusId, ManviFocusTarget>> = {
   harness: { id: "harness", destination: SETTINGS_AGENTS, label: "Manvi policy" },
   model: { id: "model", destination: SETTINGS_AGENTS, label: "Local model servers" },
-  steward: { id: "steward", destination: SETTINGS_AGENTS, label: "Manvi system steward" },
+  steward: { id: "steward", destination: SETTINGS_AGENTS, label: "System steward" },
   activity: { id: "activity", destination: WORK_OVERVIEW, label: "Policy activity" },
   cleanup: { id: "cleanup", destination: WORK_OVERVIEW, label: "Branch and tag cleanup" },
 };

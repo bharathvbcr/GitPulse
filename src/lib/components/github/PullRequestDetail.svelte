@@ -350,7 +350,7 @@
               data-testid="pr-send-review-comments-mavi"
               onclick={() => void sendPrCommentsToAgent("mavi")}
             >
-              Send to Mavi
+              Send to Threads
             </button>
             <button
               type="button"

@@ -48,7 +48,7 @@
         <option value={String(level)}>{level === 0 ? `${label} only` : `${label} or above`}</option>
       {/each}
     </select>
-    <button type="button" class="gp-btn" data-size="sm" onclick={onRefresh} disabled={loading}>{loading ? "Asking Manvi…" : "Refresh"}</button>
+    <button type="button" class="gp-btn" data-size="sm" onclick={onRefresh} disabled={loading}>{loading ? "Asking AI assistant…" : "Refresh"}</button>
     <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Close suggestions" onclick={onClose}><X size={14} /></button>
   </div>
   {#if error}

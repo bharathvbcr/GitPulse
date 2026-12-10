@@ -150,8 +150,8 @@
             <p class="mt-1.5 text-textMuted">
               Waylode talks to a model server on this machine only: the transport refuses
               any address that is not loopback, so a diff cannot reach one through a
-              mistyped setting. Only choosing Claude in Manvi's model sends a diff
-              elsewhere: to the Claude API, through Manvi.
+              mistyped setting. Only choosing Claude in the AI model settings sends a diff
+              elsewhere: to the Claude API, through the local policy service.
             </p>
           </div>
         </div>

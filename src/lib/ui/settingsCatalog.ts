@@ -468,7 +468,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "harness-badges",
     section: "layout",
-    label: "Manvi status",
+    label: "Policy status",
     keywords: "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
   },
   {
@@ -694,13 +694,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "manvi-steward",
     section: "agents",
-    label: "Manvi system steward",
+    label: "System steward",
     keywords: "manvi steward monitor system stats periodic interval cloud local message agents slow critical throttle pace clean storage cargo cache disk memory pressure global repository override",
   },
   {
     id: "external-tools",
     section: "agents",
-    label: "DevMap and Manvi",
+    label: "Code map and policy tools",
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {

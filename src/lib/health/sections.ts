@@ -63,7 +63,7 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
   {
     id: "plan",
     label: "Plan",
-    heading: "Manvi remediation plan",
+    heading: "AI remediation plan",
     summary: "The remediation plan generated for this report, and its steps.",
   },
   {

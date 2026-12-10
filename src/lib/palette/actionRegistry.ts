@@ -45,7 +45,7 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "view.code": { id: "view.code", label: "Open Code", feature: "view:code", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("code"); } },
   "view.history": { id: "view.history", label: "Open History", feature: "view:history", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("history"); } },
   "view.insights": { id: "view.insights", label: "Open Insights", feature: "view:insights", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("insights"); } },
-  "view.mavi": { id: "view.mavi", label: "Open Mavi", feature: "view:mavi", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("mavi"); } },
+  "view.mavi": { id: "view.mavi", label: "Open Threads", feature: "view:mavi", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("mavi"); } },
   "surface.repository": { id: "surface.repository", label: "Show Repository Surface", run: () => interfaceStore.setGlobalSurface("repository") },
   "surface.fleet": { id: "surface.fleet", label: "Open Fleet", feature: "surface:fleet", run: () => interfaceStore.setGlobalSurface("fleet") },
   "surface.agents": { id: "surface.agents", label: "Open Agents", feature: "surface:agents", run: () => interfaceStore.setGlobalSurface("agents") },

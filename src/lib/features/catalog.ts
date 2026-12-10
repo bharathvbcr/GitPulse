@@ -80,9 +80,9 @@ export const HIDE_FEATURES: readonly NamedFeature[] = [
   },
   {
     id: "hide:manvi",
-    label: "Hide the Manvi badge",
+    label: "Hide the policy status badge",
     summary:
-      "Removes the Manvi status badge. The policy gate is not turned off: it keeps judging every agent command.",
+      "Removes the policy status badge. The policy gate is not turned off: it keeps judging every agent command.",
   },
   {
     id: "hide:host-load",

@@ -150,7 +150,7 @@ describe("command catalog and context", () => {
     });
     const commands = buildCommands(ready(), () => {});
     expect(commands.find(command => command.id === "manvi:activity")?.disabledReason)
-      .toBe("Manvi is not installed and nothing has been recorded.");
+      .toBe("Policy checks are not installed and nothing has been recorded.");
     // Settings opens without a repository or Manvi, so its cards stay offered.
     expect(commands.find(command => command.id === "manvi:harness")?.disabledReason).toBeUndefined();
     expect(commands.find(command => command.id === "manvi:cleanup")?.disabledReason).toBeUndefined();

@@ -542,7 +542,7 @@
                 {/each}
               </div>
               <p class="text-micro text-textMuted">
-                Current Manvi CLI has no grant-revocation command. A grant stops applying after it is consumed or expires.
+                Current policy CLI has no grant-revocation command. A grant stops applying after it is consumed or expires.
                 Waylode only reads the ledger at <code class="font-mono break-all">{grants.path}</code>.
               </p>
             {/if}

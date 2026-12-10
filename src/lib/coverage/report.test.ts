@@ -468,7 +468,7 @@ describe("buildCoverageIssueDraft", () => {
     expect(draft.title).toBe("test(coverage): address 82.0% line coverage");
     expect(draft.body).toContain("<!-- gitpulse:coverage-report:v1 -->");
     expect(draft.body).toContain("## Coverage snapshot");
-    expect(draft.body).toContain("## Manvi analysis");
+    expect(draft.body).toContain("## AI analysis");
     expect(draft.body).toContain("<repository>/src/main.py");
     expect(draft.body).not.toContain(repo);
     expect(new TextEncoder().encode(draft.body).byteLength).toBeLessThanOrEqual(60 * 1024);

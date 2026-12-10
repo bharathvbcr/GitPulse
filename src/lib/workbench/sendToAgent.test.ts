@@ -113,7 +113,7 @@ describe("what a send says it did", () => {
 
   it("says only what is known when no hook was waiting, and names no cause it did not see", () => {
     const text = describeSend({ ...base, status: "queued", listening: false }).text;
-    expect(text).toContain("No GitPulse hook was waiting");
+    expect(text).toContain("No Waylode hook was waiting");
     expect(text).toContain("only if a hook on the session picks it up");
     expect(text).not.toContain("the next time its turn ends");
   });

@@ -1103,7 +1103,7 @@ function isCodeOperand(src, body, s) {
 const CONSOLE_ARG = /console\.\w+\(\s*[`'"]?$/;
 const DENY_COLOR_ATTRS = /^(?:href|xlink:href|id|for|name|src|action|form|list|target|popovertarget|aria-controls|aria-labelledby|aria-describedby|aria-owns|aria-activedescendant|style)$/;
 const DISPLAY_ATTRS = /^(?:title|placeholder|alt|label|aria-label|aria-description|aria-placeholder|aria-valuetext|aria-roledescription|data-tip|data-tip-guide|data-tooltip|tooltip|text|message|hint|description|heading|subtitle|caption|summary|legend)$/i;
-const NON_DISPLAY_PROPS = /^(?:id|href|src|name|key|type|role|rel|target|d|viewBox|for|pattern|autocomplete|inputmode|value|icon|variant|size|tone|kind|mode)$/;
+const NON_DISPLAY_PROPS = /^(?:id|href|src|name|key|type|role|rel|target|d|viewBox|for|pattern|autocomplete|inputmode|value|icon|mark|variant|size|tone|kind|mode)$/;
 
 // ---------------------------------------------------------------------------
 // Rule helpers.

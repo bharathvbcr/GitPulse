@@ -312,7 +312,7 @@
     {:else}
       <ShieldAlert size={12} />
     {/if}
-    <span class={variant === "full" ? "font-medium max-[1099px]:sr-only" : "sr-only"}>Manvi</span>
+    <span class={variant === "full" ? "font-medium max-[1099px]:sr-only" : "sr-only"}>Policy</span>
     {#if modelAttention}
       <CircleAlert size={12} class="shrink-0 text-danger" aria-hidden="true" />
     {/if}
@@ -347,11 +347,11 @@
       class="fixed gp-menu gp-pop w-72 shadow-float text-xs"
       style="z-index: {LAYERS.MENU}"
       role="menu"
-      aria-label="Manvi and local model"
+      aria-label="Policy checks and local model"
     >
       <div role="none" class="flex flex-col gap-1.5 p-1.5">
         {#if cloudChoice}
-          <p class="gp-label px-1">Manvi's model</p>
+          <p class="gp-label px-1">AI model</p>
           <div role="none" class="flex items-start gap-2 px-1" data-manvi-cloud-row title={cloudStatus}>
             <Cloud size={12} class="mt-0.5 shrink-0 {cloudProblem ? "text-danger" : "text-accent"}" aria-hidden="true" />
             <div role="none" class="min-w-0">
@@ -378,7 +378,7 @@
             class="gp-menu-item disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
           >
             <Sparkles size={12} class="text-textMuted" />
-            <span>Change Manvi's model</span>
+            <span>Change AI model</span>
           </button>
           <span class="gp-menu-sep" role="separator"></span>
         {/if}

@@ -89,7 +89,7 @@
   }
 </script>
 
-<section bind:this={container} class="automation" class:compact aria-label="Automatic Manvi suggestions">
+<section bind:this={container} class="automation" class:compact aria-label="Automatic AI suggestions">
   <div class="summary">
     <button bind:this={trigger} type="button" class="gp-btn" data-size={compact ? "sm" : "md"} aria-expanded={opened} aria-controls={settingsID} disabled={saving || pending !== null} onclick={toggle}>{compact ? "Auto" : "Automatic suggestions"} <span>{$automaticUpdates.error ? "Unavailable" : status ? labels[status.state] : "Checking…"}</span></button>
     {#if $automaticUpdates.error || status?.state === "paused" || status?.state === "stopped"}<button type="button" class="gp-btn" data-size="sm" onclick={() => wakeAutomatic()}>Resume</button>{/if}
@@ -108,11 +108,11 @@
           <Checkbox label="Suggest clearer task titles and descriptions automatically" checked={enabled} onchange={(next) => { enabled = next; }} />
           <Checkbox label="Use a provider and model for this profile" checked={override} onchange={(next) => { override = next; }} />
           {#if override}<div class="pair"><label>Automatic provider<input class="gp-field" bind:value={provider} maxlength="128" placeholder="Provider name" /></label><label>Automatic model<input class="gp-field" bind:value={model} maxlength="512" placeholder="Model name" /></label></div>
-          {:else if configured}<p>Manvi selection: {configured}</p>{:else}<div class="my-2 w-48"><Skeleton variant="text" height="0.75rem" /></div>{/if}
+          {:else if configured}<p>AI model selection: {configured}</p>{:else}<div class="my-2 w-48"><Skeleton variant="text" height="0.75rem" /></div>{/if}
           <div class="actions"><button class="gp-btn" data-variant="primary" type="button" onclick={() => save()} disabled={override && (!provider.trim() || !model.trim())}>Save automatic settings</button><button class="gp-btn" data-variant="secondary" type="button" onclick={() => save(true)} disabled={!settings.enabled}>Stop automatic suggestions</button></div>
         </fieldset>
         <p>{queued === null ? "Queue count unavailable" : `${queued} saved tasks waiting`} · One generation at a time · Up to 20 automatic suggestions per hour</p>
-        <p>Only unlocked fields are proposed. Review suggestions in each task’s Manvi enhancements panel. No automatic acceptance or provider fallback.</p>
+        <p>Only unlocked fields are proposed. Review suggestions in each task’s AI enhancements panel. No automatic acceptance or provider fallback.</p>
       {/if}
       {#if error}<p role="alert">{error}</p>{/if}
       {#if note}<p role="status">{note}</p>{/if}

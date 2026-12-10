@@ -141,7 +141,7 @@
 <nav
   bind:this={navEl}
   class="mavi-rail flex flex-col min-h-0 h-full"
-  aria-label="Mavi threads"
+  aria-label="Agent threads"
   onkeydown={handleRailKeydown}
 >
   <div class="mavi-rail-head flex items-center gap-2">

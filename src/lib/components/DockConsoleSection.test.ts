@@ -185,7 +185,7 @@ describe("DockConsoleSection SSR & contracts", () => {
 
     // Exact execution card copy contracts
     expect(body).toContain("Running…");
-    expect(body).toContain("Manvi: allowed");
+    expect(body).toContain("Policy: allowed");
     expect(body).toContain("not gate-checked");
     expect(body).toContain("exit 0");
     expect(body).toContain("exit 2");
@@ -205,7 +205,7 @@ describe("DockConsoleSection SSR & contracts", () => {
     expect(body).toContain('data-testid="dock-console-file-ref"');
     expect(body).toContain("src/lib/demo.ts:14");
     expect(body).toContain('data-testid="dock-console-ask-mavi"');
-    expect(body).toContain("Ask Mavi");
+    expect(body).toContain("Ask Threads");
     expect(body).toContain('data-testid="dock-console-retry-longer"');
     expect(body).toContain("Try again (15m)");
     expect(body).toContain('data-testid="dock-console-followup"');

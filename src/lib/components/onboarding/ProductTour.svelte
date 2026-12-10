@@ -487,6 +487,14 @@
               </div>
             {/each}
           </div>
+          <details class="text-xs text-textMuted" data-testid="tour-technical-details">
+            <summary class="cursor-pointer select-none py-1 text-textMuted hover:text-textPrimary">
+              Technical details: local CLI binaries (optional)
+            </summary>
+            <p class="mt-1 pl-4 text-meta leading-relaxed">
+              Code analysis tools install <code class="font-mono">devmap</code>, <code class="font-mono">dcstore</code>, <code class="font-mono">dcverify</code>, and <code class="font-mono">dcgrep</code>. Policy checks use <code class="font-mono">manvi</code>, and external secret scanning uses <code class="font-mono">kingfisher</code>.
+            </p>
+          </details>
           <p class="text-xs">
             Every step is optional. Replay anytime from {READY_REPLAY_PATH}.
           </p>
@@ -621,7 +629,7 @@
             </p>
           {/if}
           <p class="text-xs">
-            The code map adds code intelligence; Manvi provides policy and agent workflows. Configure either when you need it.
+            The code map adds code intelligence; policy checks guard Git actions and AI workflows. Configure either when you need it.
           </p>
         {:else if step === "agents-setup"}
           <p>
@@ -630,20 +638,20 @@
           </p>
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <span class="text-xs font-semibold text-textPrimary">Install optional local tools</span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevCouncil {analysisReadyCount}/4
+                    Code analysis {analysisReadyCount}/4
                   </span>
                 {:else if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    DevMap {devcouncilReady ? "Ready" : "Missing"}
+                    Code map {devcouncilReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
                 {#if $toolStatus}
                   <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"}>
-                    manvi {manviReady ? "Ready" : "Missing"}
+                    Policy checks {manviReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
               </div>
@@ -660,7 +668,7 @@
               {/if}
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
+                <Check size={15} /> Code analysis tools and policy checks are installed and ready.
               </p>
             {:else}
               <div class="flex flex-wrap items-center gap-2">
@@ -670,7 +678,7 @@
                   disabled={!anyInstallable}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
-                  <Download size={14} /> Install DevCouncil &amp; Manvi
+                  <Download size={14} /> Install optional tools
                 </button>
                 <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
               </div>

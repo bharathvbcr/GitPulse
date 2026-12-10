@@ -242,7 +242,7 @@
             {#if $wizard.tool === "manvi"}
               <BrandMark mark="manvi" size={14} class="shrink-0" />
             {/if}
-            <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
+            <span><span class="font-medium text-textSecondary">{$wizard.tool === "devmap" ? "Code analysis tools" : "Policy checks & AI assistant"}</span> — {t("setup.subtitle")}</span>
           </p>
         </div>
         <button
@@ -288,9 +288,9 @@
               {#if t === "manvi"}
                 <BrandMark mark="manvi" size={14} class="shrink-0" />
               {/if}
-              <span class="font-mono font-medium">{t}</span>
+              <span class="font-medium">{t === "devmap" ? "Code analysis tools" : "Policy checks"}</span>
               <span class="text-micro font-sans opacity-75">
-                {t === "devmap" ? "DevCouncil" : "Agent & Policy"}
+                {t === "devmap" ? "Code map" : "AI assistant"}
               </span>
               {#if rowStatus}
                 <span
@@ -309,7 +309,7 @@
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
-            <p class="gp-label">DevCouncil components</p>
+            <p class="gp-label">Code analysis components</p>
             <div class="grid gap-2 sm:grid-cols-3">
               {#each DEVCOUNCIL_PRESETS as p (p.id)}
                 <button
@@ -331,9 +331,9 @@
           <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
+                <div class="text-meta font-semibold text-textPrimary">Quick install — Optional local tools</div>
                 <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                  Install the Code analysis tools and policy checks in one click.
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
@@ -344,7 +344,7 @@
                 {/if}
                 {#if $status}
                   <span class="gp-chip text-micro" data-tone={$status.manvi.installed ? "ok" : "warn"} data-kind="label">
-                    manvi {$status.manvi.installed ? "Ready" : "Missing"}
+                    Policy {$status.manvi.installed ? "Ready" : "Missing"}
                   </span>
                 {/if}
               </div>
@@ -368,7 +368,7 @@
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-ok text-meta inline-flex items-center gap-1.5">
                   <Check size={13} />
-                  DevCouncil Analysis suite and Manvi are ready.
+                  Code analysis tools and policy checks are ready.
                 </span>
                 <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("connect")}>
                   Connect agent
@@ -384,7 +384,7 @@
                 >
                   <Download size={12} />
                   {!$status?.devmap?.installed && !$status?.manvi?.installed
-                    ? "Install DevCouncil & Manvi"
+                    ? "Install optional tools"
                     : "Install missing components"}
                 </button>
                 <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
@@ -416,7 +416,7 @@
           <div class="grid gap-2.5">
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
-                <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
+                <div class="font-medium text-textPrimary">Code analysis tools</div>
                 <div class="flex items-center gap-1.5">
                   <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
                     {$status?.devmap?.installed ? "Installed" : "Code map"}
@@ -436,14 +436,14 @@
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
                 Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
-                Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
+                Choose <strong>Analysis suite</strong> to also install the local store, verification, and search helpers for policy checks.
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="font-medium text-textPrimary flex items-center gap-1.5">
                   <BrandMark mark="manvi" size={13} class="shrink-0" />
-                  <span>Manvi (<span class="font-mono">manvi</span>)</span>
+                  <span>Policy checks &amp; AI assistant</span>
                 </div>
                 <div class="flex items-center gap-1.5">
                   <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
@@ -463,8 +463,8 @@
                 </div>
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Provides commit/push/merge policy gates, managed agent runs, and local/cloud model orchestration via <span class="font-mono">manvi use local</span> or <span class="font-mono">manvi use cloud</span>.
-                Manvi resolves <span class="font-mono">dcstore</span> from <span class="font-mono">PATH</span> for workbench runs.
+                Provides commit/push/merge policy gates, managed agent runs, and local or cloud model orchestration.
+                Uses the local analysis store on <span class="font-mono">PATH</span> for workbench runs.
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
@@ -474,13 +474,23 @@
               </p>
             </div>
           </div>
-          <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
-            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
-            {#if bundleInstallTip($hostPlatform.os)}
-              <p>{bundleInstallTip($hostPlatform.os)}</p>
-            {/if}
-          </div>
+          <details class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 text-meta text-textMuted" data-testid="setup-technical-details">
+            <summary class="cursor-pointer select-none font-medium text-textSecondary hover:text-textPrimary">
+              Technical details: CLI binaries and PATH
+            </summary>
+            <div class="mt-2 space-y-1">
+              <p>
+                Code analysis binaries: <span class="font-mono">devmap</span>, <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, <span class="font-mono">dcgrep</span>.
+                Policy &amp; AI binary: <span class="font-mono">manvi</span> (<span class="font-mono">manvi use local</span> / <span class="font-mono">manvi use cloud</span>).
+                External secret scanner: <span class="font-mono">kingfisher</span>.
+              </p>
+              <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
+              <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
+              {#if bundleInstallTip($hostPlatform.os)}
+                <p>{bundleInstallTip($hostPlatform.os)}</p>
+              {/if}
+            </div>
+          </details>
 
         {:else if $wizard.step === "source"}
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
@@ -493,8 +503,8 @@
             {:else}
               <div class="text-meta font-medium text-textPrimary">No sibling checkout detected</div>
               <p class="text-meta text-textMuted leading-relaxed">
-                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
-                Clone below only if you want a local checkout (or the full DevCouncil Go host with Gusset beside it).
+                You do not need a clone for the standalone code map, the Analysis suite, or policy checks — Cargo and Go can build from Git directly in the Install step.
+                Clone below only if you want a local checkout (or the full code analysis Go host with its local tool host beside it).
               </p>
             {/if}
           </div>
@@ -662,7 +672,7 @@
           {#if $wizard.tool === "manvi"}
             <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
               <span>
-                Manvi's profile workbench and verification gates also use <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from DevCouncil's Analysis suite.
+                The policy workbench and verification gates also use the local store, verification, and search binaries from the Analysis suite.
               </span>
               <button
                 type="button"
@@ -683,7 +693,7 @@
               <div class="flex items-center justify-between gap-2">
                 <span class="font-medium text-textPrimary text-meta">
                   {#if $wizard.tool === "devmap" && $wizard.preset === "all"}
-                    Terminal install (Full DevCouncil)
+                    Terminal install (Full code analysis suite)
                   {:else}
                     Shell / terminal alternative
                   {/if}
@@ -849,7 +859,7 @@
                 {@const st = toolId === "devmap" ? $status.devmap : $status.manvi}
                 <div class="rounded-xl border border-edge bg-background/50 px-3 py-2 flex items-center justify-between gap-2">
                   <div class="min-w-0">
-                    <div class="font-mono text-meta text-textPrimary font-medium">{toolId}</div>
+                    <div class="text-meta text-textPrimary font-medium">{toolId === "devmap" ? "Code analysis tools" : "Policy checks & AI assistant"}</div>
                     <div class="text-micro text-textMuted truncate">{st.installed ? (st.version ?? "Installed") : "Not installed"}</div>
                   </div>
                   <span class="gp-chip text-micro" data-tone={st.installed ? "ok" : "warn"} data-kind="label">

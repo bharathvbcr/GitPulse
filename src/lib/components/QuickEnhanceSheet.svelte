@@ -135,7 +135,7 @@
         <p class="text-meta text-textMuted mt-1 leading-relaxed">
           {startRequest > 0
             ? "Task saved. A title and description are being drafted for you to accept or reject."
-            : "Review hidden fields, then let Manvi rewrite title and description."}
+            : "Review hidden fields, then let the AI assistant rewrite title and description."}
         </p>
       </div>
       <button type="button" class="gp-icon-btn" aria-label="Close Quick Enhance" onclick={() => void requestClose()} disabled={busy && !editing}><X size={14} /></button>

@@ -371,15 +371,15 @@ export async function runInstallStack(
     if (needDevcouncil) {
       const label =
         preset === "analysis"
-          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
-          : "Installing DevMap…";
+          ? "Installing Code analysis tools…"
+          : "Installing code map…";
       if (!(await installOne("devmap", label, preset))) {
         return false;
       }
     }
 
     if (needManvi) {
-      if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
+      if (!(await installOne("manvi", "Installing policy checks…"))) {
         return false;
       }
     }

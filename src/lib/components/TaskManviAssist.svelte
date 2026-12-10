@@ -719,7 +719,7 @@
   }
 </script>
 
-<section class="manvi-assist" class:quick aria-label="Manvi task assist">
+<section class="manvi-assist" class:quick aria-label="AI task assist">
   {#if !quick}
     <div class="assist-head">
       <Sparkles size={13} class="text-accent shrink-0" />
@@ -816,7 +816,7 @@
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if proposal && liveEnhancement(proposal, now)}
     <p class="meta" role="status">
-      {proposal.state === "running" ? "Manvi is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
+      {proposal.state === "running" ? "AI assistant is drafting…" : proposal.state === "cancel_requested" ? "Waiting for cancellation…" : "Waiting to start."}
       {#if expiredLive} The deadline passed; termination is unconfirmed.{/if}
     </p>
   {/if}

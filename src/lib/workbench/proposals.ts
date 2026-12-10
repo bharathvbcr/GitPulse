@@ -26,7 +26,7 @@ export type ProposalMethod =
 // ---------------------------------------------------------------------------
 
 function invalid(what: string): never {
-  throw new WorkbenchError("protocol_error", `Manvi returned an invalid ${what}.`);
+  throw new WorkbenchError("protocol_error", `The AI assistant returned an invalid ${what}.`);
 }
 function obj(value: unknown, what: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid(what);

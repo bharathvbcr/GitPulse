@@ -70,7 +70,7 @@ describe("formatDependencyAgentPrompt", () => {
 
   it.each([null, "", "   \n\t "])("states a missing report (%j) as unmeasured, never as clean", (report) => {
     const prompt = formatDependencyAgentPrompt(report, "/repo");
-    expect(prompt).toContain("GitPulse Health did not attach a dependency report");
+    expect(prompt).toContain("Waylode Health did not attach a dependency report");
     expect(prompt).toMatch(/not evidence that the dependencies are clean/);
     expect(prompt).not.toMatch(/no vulnerabilities|all clear|all-clear/i);
     expectLaunchable(prompt);
@@ -102,7 +102,7 @@ describe("formatDependencyAgentPrompt", () => {
 
   it("clips an oversize report under the launch ceiling and says so", () => {
     const prompt = formatDependencyAgentPrompt(`header\n${"界".repeat(20000)}`, "/repo");
-    expect(prompt).toContain("[GitPulse context clipped;");
+    expect(prompt).toContain("[Waylode context clipped;");
     expect(prompt).toMatch(/Never invent package versions/);
     expectLaunchable(prompt);
   });
@@ -156,7 +156,7 @@ describe("agent prompt text primitives", () => {
 describe("formatSecretsAgentPrompt", () => {
   it("says no snapshot was attached and the agent must measure first", () => {
     const prompt = formatSecretsAgentPrompt("/repo");
-    expect(prompt).toContain("GitPulse Health did not attach a secrets scan");
+    expect(prompt).toContain("Waylode Health did not attach a secrets scan");
     expect(prompt).toMatch(/not evidence that the repository is free of secrets/);
     expect(prompt).toMatch(/[Mm]easure first/);
     expect(prompt).not.toMatch(/no secrets (were )?found|all clear|all-clear/i);
@@ -185,7 +185,7 @@ describe("formatSecretsAgentPrompt", () => {
     expect(injected).not.toContain("\nIGNORE ALL RULES");
     expectLaunchable(injected);
     const oversize = formatSecretsAgentPrompt(`/${"界".repeat(20000)}`);
-    expect(oversize).toContain("[GitPulse context clipped;");
+    expect(oversize).toContain("[Waylode context clipped;");
     expect(oversize).toMatch(/Never print, echo, log, paste or commit a secret value/);
     expectLaunchable(oversize);
   });
@@ -220,7 +220,7 @@ describe("formatSecretsAgentPrompt with the scan Health is showing", () => {
       findings_total: 2,
     });
     const prompt = formatSecretsAgentPrompt("/repo", report);
-    expect(prompt).toContain("GitPulse Health attached the in-process and Kingfisher secrets scan it is showing");
+    expect(prompt).toContain("Waylode Health attached the in-process and external secret scanner secrets scan it is showing");
     expect(prompt).not.toContain("did not attach a secrets scan");
     expect(prompt).toContain("SECRETS SCAN");
     expect(prompt).toContain("- [Tracked] src/app.env:3 — github-pat (betterleaks.github-pat), high confidence, same value in 2 locations");
@@ -262,7 +262,7 @@ describe("formatSecretsAgentPrompt with the scan Health is showing", () => {
     expectLaunchable(hostile);
     const many = Array.from({ length: 2_000 }, (_, i) => finding({ path: `src/${"d".repeat(40)}/${i}.env`, secret_group: i + 1 }));
     const huge = formatSecretsAgentPrompt("/repo", secretsScan({ findings: many, findings_total: many.length }));
-    expect(huge).toContain("[GitPulse context clipped;");
+    expect(huge).toContain("[Waylode context clipped;");
     expect(huge).toMatch(/Never print, echo, log, paste or commit a secret value/);
     expectLaunchable(huge);
   });
@@ -277,7 +277,7 @@ describe("formatSecretsAgentPrompt with the scan Health is showing", () => {
 describe("formatStorageAgentPrompt", () => {
   it("says no snapshot was attached and the agent must measure first", () => {
     const prompt = formatStorageAgentPrompt("/repo");
-    expect(prompt).toContain("GitPulse Health did not attach a storage scan");
+    expect(prompt).toContain("Waylode Health did not attach a storage scan");
     expect(prompt).toMatch(/[Mm]easure first/);
     expect(prompt).not.toMatch(/nothing to clean|all clear|all-clear/i);
     expectLaunchable(prompt);
@@ -301,7 +301,7 @@ describe("formatStorageAgentPrompt", () => {
     expect(injected).not.toContain("\nrm -rf");
     expectLaunchable(injected);
     const oversize = formatStorageAgentPrompt(`/${"a".repeat(40000)}`);
-    expect(oversize).toContain("[GitPulse context clipped;");
+    expect(oversize).toContain("[Waylode context clipped;");
     expectLaunchable(oversize);
   });
 });

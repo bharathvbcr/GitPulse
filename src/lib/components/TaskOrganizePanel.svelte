@@ -48,7 +48,7 @@
   <div class="head">
     <h2 class="text-xs font-semibold">Organize by priority</h2>
     <button type="button" class="gp-btn" data-size="sm" data-testid="task-organize-accept-all" onclick={() => onAcceptAll(pending.map((change) => change.id))} disabled={loading || applying || pending.length === 0}>Accept all</button>
-    <button type="button" class="gp-btn" data-size="sm" onclick={onRefresh} disabled={loading || applying}>{loading ? "Asking Manvi…" : "Refresh"}</button>
+    <button type="button" class="gp-btn" data-size="sm" onclick={onRefresh} disabled={loading || applying}>{loading ? "Asking AI assistant…" : "Refresh"}</button>
     <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Close the priority proposal" onclick={onClose} disabled={applying}><X size={14} /></button>
   </div>
   {#if error}

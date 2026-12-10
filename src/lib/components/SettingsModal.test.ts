@@ -148,7 +148,7 @@ describe("SettingsModal", () => {
 
     expect(body).toContain('role="switch"');
     expect(body).toContain('aria-label="Show the language mix in the status bar"');
-    expect(body).toContain('aria-label="Show Manvi status"');
+    expect(body).toContain('aria-label="Show policy status"');
     // Defaults are on, so both switches render checked.
     expect(body).toContain('aria-checked="true"');
   });
@@ -211,7 +211,7 @@ describe("SettingsModal layout options", () => {
       'aria-label="Hide the repository tab strip while a single repository is open"',
     );
     expect(layout).toContain('aria-label="Show the language mix in the status bar"');
-    expect(layout).toContain('aria-label="Show Manvi status"');
+    expect(layout).toContain('aria-label="Show policy status"');
     expect(prose(layout)).toContain("Policy and local-model status: in the status bar on a repository, in the title bar on Fleet, Agents and Tasks.");
   });
 
@@ -602,7 +602,7 @@ describe("SettingsModal Manvi cards in Agents", () => {
       "Manvi policy",
       "Capability boundary",
       "Local model servers",
-      "Manvi system steward",
+      "System steward",
     ]) {
       expect(agents, heading).toContain(heading);
     }

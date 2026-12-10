@@ -1463,7 +1463,7 @@
       type="button"
       class="gp-btn min-w-0 max-w-full truncate font-mono"
       data-size="sm"
-      title="Run with Manvi: {cmd}"
+      title="Run with policy checks: {cmd}"
       disabled={runControlsDisabled}
       onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
     >{cmd}</button>
@@ -1548,8 +1548,8 @@
         type="button"
         class="gp-icon-btn" data-size="sm"
         class:text-accent={aiOpen}
-        title="Manvi: analyze coverage with the selected model"
-        aria-label="Manvi: analyze coverage with the selected model"
+        title="AI assistant: analyze coverage with the selected model"
+        aria-label="AI assistant: analyze coverage with the selected model"
         onclick={() => (aiOpen = !aiOpen)}
         disabled={!report}
       >
@@ -1575,7 +1575,7 @@
           class="gp-btn"
           data-variant="primary"
           data-size="sm"
-          title="Generate each missing language with Manvi. Rust needs cargo-llvm-cov; a full run can take several minutes."
+          title="Generate each missing language with policy checks. Rust needs cargo-llvm-cov; a full run can take several minutes."
           onclick={() => void runMissingCoverage()}
           disabled={runControlsDisabled}
         >
@@ -1584,7 +1584,7 @@
             Running…
           {:else}
             <Play size={11} />
-            Run with Manvi
+            Run with policy checks
           {/if}
         </button>
       {/if}
@@ -1684,7 +1684,7 @@
                 type="button"
                 class="gp-btn shrink-0"
                 data-size="sm"
-                title={view.durationHint || "Generate coverage artifacts with Manvi"}
+                title={view.durationHint || "Generate coverage artifacts with policy checks"}
                 disabled={runControlsDisabled}
                 onclick={() => void runCoverageFamily(view.family)}
               >Run {view.label} coverage</button>
@@ -2032,7 +2032,7 @@
                     class="gp-btn ml-auto"
                     data-variant="primary"
                     data-size="sm"
-                    title={view.durationHint || "Generate missing coverage artifacts with Manvi"}
+                    title={view.durationHint || "Generate missing coverage artifacts with policy checks"}
                     onclick={() => void runCoverageFamily(view.family)}
                     disabled={runControlsDisabled}
                   >
@@ -2142,7 +2142,7 @@
         <div class="px-3 py-2 space-y-2 shrink-0">
           <h3 class="gp-label flex items-center gap-1.5">
             <Sparkles size={11} class="text-accent" />
-            Manvi coverage analysis
+            AI coverage analysis
           </h3>
           <button
             type="button"

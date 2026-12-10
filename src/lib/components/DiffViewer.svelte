@@ -3166,7 +3166,7 @@
             data-testid="diff-send-review-comments-mavi"
             onclick={() => void sendReviewComments("mavi")}
           >
-            Send to Mavi
+            Send to Threads
           </button>
           <button
             type="button"

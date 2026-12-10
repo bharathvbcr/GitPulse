@@ -168,6 +168,6 @@ describe("needLabel", () => {
   });
 
   it("says a host-resolved component is the host's, not GitPulse's", () => {
-    expect(needLabel("host_resolved")).toContain("Manvi");
+    expect(needLabel("host_resolved")).toContain("policy host");
   });
 });

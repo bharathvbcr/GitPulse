@@ -43,6 +43,6 @@ describe("ProductTour scroll edge", () => {
   it("offers direct DevCouncil & Manvi quick install in the Agents & Tools walkthrough step", () => {
     expect(source).toContain('data-testid="tour-tools-install"');
     expect(source).toContain("runInstallStack");
-    expect(source).toContain("Install DevCouncil &amp; Manvi");
+    expect(source).toContain("Install optional tools");
   });
 });
