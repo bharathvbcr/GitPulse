@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import {
+  ACCENT_TINT_ALPHAS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_LADDER,
@@ -198,6 +199,38 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     const { tokens } = derive(appearance);
     const seen = new Set(["--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) => tokens[key as TokenKey]));
     expect(seen.size).toBe(5);
+  });
+
+  it("keeps muted and faint text at 4.5:1 on 10% and 12% accent-tinted surfaces across preset and extreme accents", () => {
+    const accents = [
+      ...ACCENTS.map((preset) => formatHex(preset.rgb[appearance])),
+      appearance === "dark" ? "#ffffff" : "#000000",
+      appearance === "dark" ? "#ffff00" : "#aa8800",
+      "#ff00ff",
+      "#00ff00",
+      "#ff4400",
+      "#00ffff",
+    ];
+    for (const accent of accents) {
+      const result = deriveTokens(inputsFor(appearance, { accent }), appearance);
+      expect(result.ok, `${appearance} ${accent}`).toBe(true);
+      if (!result.ok) continue;
+      const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(result.tokens[key as TokenKey]));
+      const accentRgb = triplet(result.tokens["--c-accent"]);
+      const muted = triplet(result.tokens["--c-text-muted"]);
+      const faint = triplet(result.tokens["--c-text-faint"]);
+      for (const surface of surfaces) {
+        for (const alpha of ACCENT_TINT_ALPHAS) {
+          const tinted: Rgb = [
+            accentRgb[0] * alpha + surface[0] * (1 - alpha),
+            accentRgb[1] * alpha + surface[1] * (1 - alpha),
+            accentRgb[2] * alpha + surface[2] * (1 - alpha),
+          ];
+          expect(contrastRatio(muted, tinted), `${appearance} ${accent} muted @ ${alpha}`).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(contrastRatio(faint, tinted), `${appearance} ${accent} faint @ ${alpha}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
+      }
+    }
   });
 
   it("orders faint between muted and the surface", () => {
