@@ -641,6 +641,145 @@ pub struct GitReader;
 /// that must not race the machine sets its own with [`with_deadline`].
 const OWNERSHIP_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Upper bound on concurrent `git blame` workers for one ownership report.
+/// Kept well below the process spawn gate's ceiling (16) and burst (192) so
+/// parallel blames finish inside [`OWNERSHIP_DEADLINE`] without starving
+/// interactive git commands.
+const OWNERSHIP_BLAME_WORKERS: usize = 8;
+
+fn ownership_blame_workers(file_count: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, OWNERSHIP_BLAME_WORKERS)
+        .min(file_count)
+}
+
+/// Outcome of blaming and parsing one file in [`GitReader::measure_ownership`].
+enum BlameFileOutcome {
+    /// Blame ran and parsed cleanly (`lines` may be empty for empty files).
+    Lines {
+        lines: Vec<BlameLine>,
+        cut_short: bool,
+    },
+    /// Either the `git blame` subprocess failed or porcelain parsing refused
+    /// the output. `cut_short` preserves whether the subprocess output had
+    /// already been capped at `blame_cap`.
+    Failed { cut_short: bool },
+}
+
+/// Runs `git blame --porcelain -w` for one file at `head` and parses its output.
+fn blame_ownership_file(
+    repo: &Path,
+    head: &str,
+    file_path: &str,
+    blame_cap: usize,
+) -> BlameFileOutcome {
+    let mut args = vec!["blame", "--porcelain", "-w"];
+    args.extend(mailmap_flag("blame"));
+    args.extend([head, "--", file_path]);
+
+    let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
+        Ok((out, incomplete)) => (out, incomplete.is_some()),
+        Err(_) => return BlameFileOutcome::Failed { cut_short: false },
+    };
+
+    // A prefix is kept as a lower bound (flagged via `cut_short`); anything
+    // else the parser refuses is a failed blame, never a partial one.
+    match parse_blame_porcelain(&stdout, cut) {
+        Ok(lines) => BlameFileOutcome::Lines {
+            lines,
+            cut_short: cut,
+        },
+        Err(_) => BlameFileOutcome::Failed { cut_short: cut },
+    }
+}
+
+/// Runs `blame_one` across `selected_files` using up to `max_workers` scoped
+/// worker threads, carrying the calling thread's process-gate admission class.
+///
+/// Returns per-file outcomes aligned by original `selected_files` index
+/// (`None` for files not started because `deadline` expired) and whether the
+/// deadline cut the scan short.
+fn run_ownership_blames<F>(
+    selected_files: &[String],
+    deadline: Instant,
+    max_workers: usize,
+    blame_one: F,
+) -> (Vec<Option<BlameFileOutcome>>, bool)
+where
+    F: Fn(&str) -> BlameFileOutcome + Sync,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if selected_files.is_empty() {
+        return (Vec::new(), false);
+    }
+    if Instant::now() > deadline {
+        let outcomes = std::iter::repeat_with(|| None)
+            .take(selected_files.len())
+            .collect();
+        return (outcomes, true);
+    }
+
+    let workers = max_workers
+        .clamp(1, OWNERSHIP_BLAME_WORKERS)
+        .min(selected_files.len());
+    let next = AtomicUsize::new(0);
+    let deadline_hit = AtomicBool::new(false);
+
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file_path) = selected_files.get(index) else {
+                break;
+            };
+            if deadline_hit.load(Ordering::Relaxed) || Instant::now() > deadline {
+                deadline_hit.store(true, Ordering::Relaxed);
+                break;
+            }
+            done.push((index, blame_one(file_path.as_str())));
+        }
+        done
+    };
+
+    let batches: Vec<Vec<(usize, BlameFileOutcome)>> = if workers <= 1 {
+        vec![work()]
+    } else {
+        std::thread::scope(|scope| {
+            // The caller is one of the workers. Each helper inherits the
+            // caller's process-gate admission class via `carry_admission`.
+            // A helper the host refuses to start only means fewer workers:
+            // the shared counter hands its share to the threads that started.
+            let helpers: Vec<_> = (1..workers)
+                .filter_map(|_| {
+                    std::thread::Builder::new()
+                        .name("gitpulse-ownership-blame".into())
+                        .spawn_scoped(scope, crate::engine::process::carry_admission(&work))
+                        .ok()
+                })
+                .collect();
+            let mut batches = vec![work()];
+            for helper in helpers {
+                batches.push(
+                    helper
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            batches
+        })
+    };
+
+    let mut outcomes: Vec<Option<BlameFileOutcome>> = std::iter::repeat_with(|| None)
+        .take(selected_files.len())
+        .collect();
+    for (index, outcome) in batches.into_iter().flatten() {
+        outcomes[index] = Some(outcome);
+    }
+    (outcomes, deadline_hit.load(Ordering::Relaxed))
+}
+
 fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
 }
@@ -2613,6 +2752,25 @@ impl GitReader {
         max_files: Option<usize>,
         blame_cap: usize,
     ) -> Result<KnowledgeReport, CommandError> {
+        Self::knowledge_report_inner(
+            repo_path,
+            max_files,
+            blame_cap,
+            OWNERSHIP_BLAME_WORKERS,
+            blame_ownership_file,
+        )
+    }
+
+    fn knowledge_report_inner<F>(
+        repo_path: &str,
+        max_files: Option<usize>,
+        blame_cap: usize,
+        max_workers: usize,
+        blame_one: F,
+    ) -> Result<KnowledgeReport, CommandError>
+    where
+        F: Fn(&Path, &str, &str, usize) -> BlameFileOutcome + Sync,
+    {
         let started = Instant::now();
         let repo = validate_repo_git_safe(repo_path)?;
         let cap = max_files.unwrap_or(128).clamp(1, 512);
@@ -2659,8 +2817,15 @@ impl GitReader {
         ];
         let stamp = ref_cache::stamp(&repo, &[]);
         let answered = ref_cache::through_stamped_coalesced(&repo, &key, stamp.as_ref(), || {
-            let (report, complete) =
-                Self::measure_ownership(&repo, &head, cap, blame_cap, started)?;
+            let (report, complete) = Self::measure_ownership_with(
+                &repo,
+                &head,
+                cap,
+                blame_cap,
+                started,
+                max_workers,
+                &blame_one,
+            )?;
             let text = serde_json::to_string(&report)
                 .map_err(|e| format!("could not encode the ownership report: {e}"))?;
             Ok((text, complete && mailmap.is_some()))
@@ -2672,6 +2837,7 @@ impl GitReader {
     /// Blames the sample of `head`'s files and folds it into the report. The
     /// flag is true when nothing was cut short or failed, so the answer is the
     /// same one a later call would measure.
+    #[cfg(test)]
     fn measure_ownership(
         repo: &Path,
         head: &str,
@@ -2679,6 +2845,32 @@ impl GitReader {
         blame_cap: usize,
         started: Instant,
     ) -> Result<(KnowledgeReport, bool), CommandError> {
+        Self::measure_ownership_with(
+            repo,
+            head,
+            cap,
+            blame_cap,
+            started,
+            OWNERSHIP_BLAME_WORKERS,
+            blame_ownership_file,
+        )
+    }
+
+    /// Blames the sample of `head`'s files using up to `max_workers` bounded
+    /// scoped worker threads and folds per-file outcomes in original index
+    /// order on the calling thread.
+    fn measure_ownership_with<F>(
+        repo: &Path,
+        head: &str,
+        cap: usize,
+        blame_cap: usize,
+        started: Instant,
+        max_workers: usize,
+        blame_one: F,
+    ) -> Result<(KnowledgeReport, bool), CommandError>
+    where
+        F: Fn(&Path, &str, &str, usize) -> BlameFileOutcome + Sync,
+    {
         let stdout = git_text(repo, &["ls-tree", "-r", "-z", head])?;
         let entries = parse_ls_tree_z(stdout.as_bytes())?;
         // A gitlink is a pointer into another repository: blame cannot read
@@ -2734,6 +2926,12 @@ impl GitReader {
             .unwrap_or(0);
 
         let deadline = started + ownership_deadline();
+        let workers = ownership_blame_workers(selected_files.len()).min(max_workers);
+        let (outcomes, deadline_hit) =
+            run_ownership_blames(&selected_files, deadline, workers, |file_path| {
+                blame_one(repo, head, file_path, blame_cap)
+            });
+
         let mut author_lines: HashMap<(String, String), usize> = HashMap::new();
         let mut author_last_seen: HashMap<String, i64> = HashMap::new();
         let mut line_ages_days: Vec<u32> = Vec::new();
@@ -2744,35 +2942,22 @@ impl GitReader {
         // file, so every count built from it is a lower bound.
         let mut blame_cut_short = false;
         let mut scanned_lines = 0;
-        let mut deadline_hit = false;
         let mut blame_failed = false;
 
-        for file_path in selected_files {
-            if Instant::now() > deadline {
-                deadline_hit = true;
-                break;
-            }
-
-            let mut args = vec!["blame", "--porcelain", "-w"];
-            args.extend(mailmap_flag("blame"));
-            args.extend([head, "--", file_path.as_str()]);
-
-            let (stdout, cut) = match git_text_capped(repo, &args, blame_cap) {
-                Ok((out, incomplete)) => {
-                    blame_cut_short |= incomplete.is_some();
-                    (out, incomplete.is_some())
+        for (file_path, outcome) in selected_files.into_iter().zip(outcomes) {
+            let Some(outcome) = outcome else {
+                continue;
+            };
+            let lines = match outcome {
+                BlameFileOutcome::Lines { lines, cut_short } => {
+                    blame_cut_short |= cut_short;
+                    lines
                 }
-                Err(_) => {
+                BlameFileOutcome::Failed { cut_short } => {
+                    blame_cut_short |= cut_short;
                     blame_failed = true;
                     continue;
                 }
-            };
-
-            // A prefix is kept as a lower bound (flagged above); anything else
-            // the parser refuses is a failed blame, never a partial one.
-            let Ok(lines) = parse_blame_porcelain(&stdout, cut) else {
-                blame_failed = true;
-                continue;
             };
             if lines.is_empty() {
                 continue;
@@ -18724,6 +18909,180 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
                 assert!(spawned >= 5, "{spawned} blames for 5 files");
                 GitReader::knowledge_report(path, None).expect("kept");
                 assert_eq!(blame_spawns(&root), spawned, "the complete report is kept");
+            });
+        }
+
+        /// Parallel ownership blame workers must produce the exact same report
+        /// (modulo `duration_ms`) and completeness flag as 1-worker execution.
+        #[test]
+        fn parallel_ownership_blames_match_single_worker_output() {
+            let _kept = ref_cache::retention();
+            eager_unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..12 {
+                    let body = format!("fn a{n}_1() {{}}\nfn a{n}_2() {{}}\nfn a{n}_3() {{}}\n");
+                    write(dir.path(), &format!("src/alpha/f{n:02}.rs"), &body);
+                }
+                commit_as(dir.path(), "feat: alpha", "Alice <alice@example.com>");
+
+                for n in 0..8 {
+                    let body = format!("fn b{n}_1() {{}}\nfn b{n}_2() {{}}\n");
+                    write(dir.path(), &format!("src/beta/f{n:02}.rs"), &body);
+                }
+                // Include an empty file so empty-blame skipping is exercised too.
+                write(dir.path(), "src/beta/empty.rs", "");
+                commit_as(dir.path(), "feat: beta", "Bob <bob@example.com>");
+
+                let root = dir.path().canonicalize().unwrap();
+                let head = git_text(&root, &["log", "-n1", "--format=%H"])
+                    .expect("head")
+                    .trim()
+                    .to_string();
+
+                let (mut seq, seq_complete) = GitReader::measure_ownership_with(
+                    &root,
+                    &head,
+                    128,
+                    budget::MAX_BLAME_BYTES,
+                    Instant::now(),
+                    1,
+                    blame_ownership_file,
+                )
+                .expect("sequential");
+                let (mut par, par_complete) = GitReader::measure_ownership(
+                    &root,
+                    &head,
+                    128,
+                    budget::MAX_BLAME_BYTES,
+                    Instant::now(),
+                )
+                .expect("parallel");
+
+                assert!(seq_complete);
+                assert_eq!(par_complete, seq_complete);
+                seq.duration_ms = 0;
+                par.duration_ms = 0;
+                assert_eq!(
+                    serde_json::to_value(&par).expect("par json"),
+                    serde_json::to_value(&seq).expect("seq json"),
+                    "parallel report must match 1-worker report field for field"
+                );
+            });
+        }
+
+        /// Scoped ownership blame workers must actually overlap in parallel
+        /// (`peak_active >= 2`) and inherit the calling thread's admission
+        /// class via `carry_admission`. Fails if reverted to sequential blame.
+        #[test]
+        fn ownership_blame_workers_overlap_in_parallel_and_carry_admission() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let files: Vec<String> = (0..8).map(|i| format!("src/f{i}.rs")).collect();
+            let active = AtomicUsize::new(0);
+            let peak_active = AtomicUsize::new(0);
+            let saw_interactive = AtomicUsize::new(0);
+
+            let (outcomes, deadline_hit) = crate::engine::process::run_as_user_action(|| {
+                run_ownership_blames(
+                    &files,
+                    Instant::now() + Duration::from_secs(30),
+                    4,
+                    |_path| {
+                        if crate::engine::process::current_admission_name() == "interactive" {
+                            saw_interactive.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+                        peak_active.fetch_max(cur, Ordering::AcqRel);
+                        let wait_until = Instant::now() + Duration::from_millis(250);
+                        while peak_active.load(Ordering::Acquire) < 2 && Instant::now() < wait_until
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        BlameFileOutcome::Lines {
+                            lines: Vec::new(),
+                            cut_short: false,
+                        }
+                    },
+                )
+            });
+
+            assert!(!deadline_hit, "workers should finish well before deadline");
+            assert_eq!(outcomes.len(), files.len());
+            assert!(
+                outcomes.iter().all(Option::is_some),
+                "every file should have an outcome"
+            );
+            assert!(
+                peak_active.load(Ordering::Acquire) >= 2,
+                "expected parallel overlap (peak_active >= 2), got {}",
+                peak_active.load(Ordering::Acquire)
+            );
+            assert_eq!(
+                saw_interactive.load(Ordering::Relaxed),
+                files.len(),
+                "every worker must inherit the calling thread's admission class"
+            );
+        }
+
+        /// A mid-scan deadline cutoff stops workers from claiming remaining
+        /// files, marks the report partial, and skips `ref_cache` so the next
+        /// call measures the full sample and caches it.
+        #[test]
+        fn mid_scan_deadline_cutoff_is_partial_and_skips_ref_cache() {
+            let _kept = ref_cache::retention();
+            eager_unhurried(|| {
+                let dir = init_repo_with_remotes(&[], "main");
+                for n in 0..16 {
+                    write(dir.path(), &format!("src/f{n:02}.rs"), "fn f() {}\n");
+                }
+                commit_as(dir.path(), "feat: seed", "A <a@example.com>");
+                let root = dir.path().canonicalize().unwrap();
+                let path = root.to_str().unwrap();
+
+                let partial = with_deadline(Bound::Ownership, Duration::from_millis(250), || {
+                    GitReader::knowledge_report_inner(
+                        path,
+                        None,
+                        budget::MAX_BLAME_BYTES,
+                        2,
+                        |repo, head, file_path, blame_cap| {
+                            // First wave of files finishes, but takes longer
+                            // than the 250ms ownership deadline so workers stop
+                            // claiming remaining files mid-scan.
+                            let outcome = blame_ownership_file(repo, head, file_path, blame_cap);
+                            std::thread::sleep(Duration::from_millis(350));
+                            outcome
+                        },
+                    )
+                    .expect("partial")
+                });
+                assert!(
+                    partial.truncated,
+                    "mid-scan cutoff must be truncated: {partial:?}"
+                );
+                assert!(
+                    partial.scanned_files > 0 && partial.scanned_files < 16,
+                    "expected mid-scan partial count (1..16), got {}: {partial:?}",
+                    partial.scanned_files
+                );
+
+                // The partial report must not have been stored in ref_cache:
+                // the next unhurried call measures all 16 files and caches it.
+                let full = GitReader::knowledge_report(path, None).expect("full");
+                assert_eq!(full.scanned_files, 16, "{full:?}");
+                assert!(!full.truncated, "{full:?}");
+                let after_full = blame_spawns(&root);
+                assert!(
+                    after_full >= partial.scanned_files + 16,
+                    "expected full re-measure after uncached partial ({after_full} blames)"
+                );
+                GitReader::knowledge_report(path, None).expect("cached");
+                assert_eq!(
+                    blame_spawns(&root),
+                    after_full,
+                    "the complete report after a partial cutoff must be kept in ref_cache"
+                );
             });
         }
 
