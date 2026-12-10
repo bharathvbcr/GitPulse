@@ -1,6 +1,6 @@
 /**
- * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp`, `wayloded`
- * and `waylode-ptyd` build with `--no-default-features`, which only holds while every
+ * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp`, `wayloded`,
+ * `waylode-ptyd`, and `waylode-collisions` build with `--no-default-features`, which only holds while every
  * GUI-only crate is optional and reachable solely through the `gui` feature.
  *
  * One non-optional `tauri` line, or one plugin that drifts out of the `gui`
@@ -114,8 +114,8 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
+  it("leaves the headless binaries free of required-features", () => {
+    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "waylode-collisions"]) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");

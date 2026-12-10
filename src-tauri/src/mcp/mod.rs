@@ -7195,8 +7195,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
+            let ok = !report.truncated
+                && report.worktrees_unscanned == 0
+                && report.scan_errors.is_empty();
             Ok(json!({
-                "ok": true,
+                "ok": ok,
                 "repo_path": a.repo_path,
                 "worktrees_scanned": report.worktrees_scanned,
                 "worktrees_unscanned": report.worktrees_unscanned,
@@ -16842,6 +16845,21 @@ mod tests {
         assert!(radar_after["scan_errors"].is_array(), "{radar_after}");
         assert_eq!(radar_after["lanes_registered"], 1);
         assert_eq!(radar_after["claim_conflicts"].as_array().unwrap().len(), 0);
+        assert_eq!(radar_after["ok"], true, "{radar_after}");
+
+        // Removing a registered worktree's directory leaves it unscanned -> ok must be false.
+        std::fs::remove_dir_all(&wt_path).expect("remove sibling worktree dir");
+        let (err, radar_partial) =
+            tool_json("waylode_worktree_radar", json!({ "repo_path": anchor }));
+        assert!(!err, "{radar_partial}");
+        assert!(
+            radar_partial["worktrees_unscanned"].as_u64().unwrap() >= 1,
+            "expected unscanned worktree: {radar_partial}"
+        );
+        assert_eq!(
+            radar_partial["ok"], false,
+            "partial radar scan must report ok: false: {radar_partial}"
+        );
     }
 
     /// A trusted one-commit repository for the worktree-tool honesty tests.

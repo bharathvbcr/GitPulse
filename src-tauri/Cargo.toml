@@ -12,10 +12,11 @@ categories = ["development-tools", "gui"]
 default-run = "waylode"
 
 # The desktop shell (Tauri, its plugins, native dialogs) lives behind `gui`, which is on
-# by default so the app builds unchanged. `waylode-hook`, `waylode-mcp`, `wayloded` and
-# `waylode-ptyd` need none of it: `--no-default-features` builds them with no Tauri, GTK
-# or WebKit in the graph (spec 004 T-25). `scripts/headless-build-contract.test.ts` pins
-# that every GUI-only crate is optional and enabled only here.
+# by default so the app builds unchanged. `waylode-hook`, `waylode-mcp`, `wayloded`,
+# `waylode-ptyd`, and `waylode-collisions` need none of it: `--no-default-features` builds
+# them with no Tauri, GTK or WebKit in the graph (spec 004 T-25).
+# `scripts/headless-build-contract.test.ts` pins that every GUI-only crate is optional and
+# enabled only here.
 [features]
 default = ["gui"]
 gui = [
@@ -67,6 +68,10 @@ path = "src/bin/waylode-hook.rs"
 [[bin]]
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
+
+[[bin]]
+name = "waylode-collisions"
+path = "src/bin/waylode-collisions.rs"
 
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,

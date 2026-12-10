@@ -54,6 +54,8 @@ export const CARGO_ARGS = [
   "headless_wiring_process",
   "--test",
   "mcp_stdio",
+  "--test",
+  "collisions_cli_process",
   "--",
   "--test-threads=2",
 ];

@@ -406,15 +406,22 @@ describe("declared binaries", () => {
     expect(declaredBinaryNames('[dependencies]\nbin = "1"\n[[bin]]\nname = "alpha"\n')).toEqual(["alpha"]);
   });
 
-  it("finds the five executables this crate builds, so a sixth would be required automatically", () => {
+  it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
-    expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect(declaredBinaryNames(cargo).sort()).toEqual([
+      "waylode",
+      "waylode-collisions",
+      "waylode-hook",
+      "waylode-mcp",
+      "waylode-ptyd",
+      "wayloded",
+    ]);
   });
 });
 
 /** Builders for the installer layouts the bundle check opens. */
 const VERSION = "1.2.3";
-const BINS = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const BINS = ["waylode", "waylode-collisions", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
 const ARM64 = 0x0100000c;
 const X86_64 = 0x01000007;
 

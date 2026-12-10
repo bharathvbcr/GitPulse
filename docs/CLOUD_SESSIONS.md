@@ -140,7 +140,7 @@ sessions run as:
 
 1. Build from a checkout of this repository, on the host or on one of the same
    architecture:
-   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
+   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd --bin waylode-collisions`.
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
    Tauri, GTK or WebKit is built. `bun run check:headless` compiles all four of them and runs in CI on
    Linux. The last end-to-end run was on
