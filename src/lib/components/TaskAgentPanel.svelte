@@ -19,7 +19,7 @@
    * the only thing this pane is for, and the form is open.
    */
   import { onDestroy, untrack } from "svelte";
-  import { ChevronDown, ChevronRight, RotateCw, SquareTerminal } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, MessagesSquare, RotateCw, SquareTerminal } from "@lucide/svelte";
   import AttemptReview from "./AttemptReview.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -71,6 +71,7 @@
   import { canAct, slotHeldNote } from "../workbench/attemptActions";
   import { readEventLoopDelay } from "../runtime/loadCadence";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
+  import { handoffTaskToMavi } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let { task, repositories, openTabs = [], disabled = false, dirty = false, active = true, onCount, onAttention }: {
@@ -116,8 +117,26 @@
   let settings = $state<HandoffSettings>(untrack(() => sanitizeHandoff($interfaceStore.taskHandoff)));
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let launching = $state(false);
+  let sendingToMavi = $state(false);
   let preparePending = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  let form = $state<{ launch: () => Promise<void>; currentCheckout: () => string }>();
+
+  async function sendToMavi() {
+    if (disabled || dirty || sendingToMavi) return;
+    sendingToMavi = true;
+    try {
+      await handoffTaskToMavi({
+        taskId: task.id,
+        revision: task.revision,
+        title: task.title,
+        description: task.description,
+        acceptanceCriteria: task.acceptance_criteria,
+        repoPath: form?.currentCheckout() || undefined,
+      });
+    } finally {
+      sendingToMavi = false;
+    }
+  }
 
   let detail = $state<TaskRun | null>(null);
   /**
@@ -788,6 +807,19 @@
     <div class="launch-row">
       <button class="gp-btn" data-variant="primary" data-size="md" type="button" onclick={() => void form?.launch()} disabled={!gate.ok}>
         {launching ? "Preparing…" : preparePending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
+      </button>
+      <button
+        class="gp-btn"
+        data-variant="secondary"
+        data-size="md"
+        type="button"
+        data-testid="task-send-to-mavi"
+        disabled={disabled || dirty || sendingToMavi}
+        title={dirty ? "Save changes before sending to Mavi" : "Open this task in Mavi with its brief and a suggested worktree branch"}
+        onclick={() => void sendToMavi()}
+      >
+        <MessagesSquare size={13} aria-hidden="true" />
+        <span>{sendingToMavi ? "Opening Mavi…" : "Send to Mavi"}</span>
       </button>
       {#if !gate.ok && gate.reason}<span class="meta gate">{gate.reason}</span>{/if}
     </div>

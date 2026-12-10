@@ -13,7 +13,7 @@
    * which directory, under which permission mode, and waits.
    */
   import { onMount, untrack } from "svelte";
-  import { Bot, X } from "@lucide/svelte";
+  import { Bot, MessagesSquare, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
@@ -31,6 +31,7 @@
     type HandoffGate,
     type HandoffSettings,
   } from "../workbench/taskHandoff";
+  import { handoffTaskToMavi } from "../workbench/maviTaskHandoff";
   import type { OpenTabRef } from "../workbench/openMembership";
 
   let {
@@ -69,7 +70,8 @@
    * intention, so the sheet stops offering it and says where the attempt is.
    */
   let prepared = $state(false);
-  let form = $state<{ launch: () => Promise<void> }>();
+  let sendingToMavi = $state(false);
+  let form = $state<{ launch: () => Promise<void>; currentCheckout: () => string }>();
   /**
    * Closing is refused only while a preparation is in flight. Once the store
    * accepted it, its start belongs to `startPreparedAttempt`, which finishes
@@ -88,6 +90,22 @@
   function launch() {
     if (prepared || busy || !gate.ok) return;
     void form?.launch();
+  }
+
+  async function sendToMavi() {
+    if (prepared || busy || sendingToMavi) return;
+    sendingToMavi = true;
+    try {
+      await handoffTaskToMavi({
+        taskId: card.id,
+        revision: card.revision,
+        title: card.title,
+        repoPath: form?.currentCheckout() || undefined,
+      });
+      onClose();
+    } finally {
+      sendingToMavi = false;
+    }
   }
 
   function onKey(event: KeyboardEvent) {
@@ -144,6 +162,18 @@
       {:else}
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="secondary"
+          data-testid="task-handoff-send-to-mavi"
+          disabled={busy || sendingToMavi}
+          title="Open this task in Mavi with its brief and a suggested worktree branch"
+          onclick={() => void sendToMavi()}
+        >
+          <MessagesSquare size={13} aria-hidden="true" />
+          <span>{sendingToMavi ? "Opening…" : "Send to Mavi"}</span>
+        </button>
         <button type="button" class="gp-btn" data-variant="primary" disabled={!gate.ok} onclick={launch}>
           {busy ? "Preparing…" : pending ? "Try preparing again" : settings.kind === "managed" ? `Start managed ${PROVIDER_LABELS[settings.provider]}` : `Run in ${PROVIDER_LABELS[settings.provider]}`}
         </button>

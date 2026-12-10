@@ -43,7 +43,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { MAX_MAVI_PANES, maviStore, type MaviComposeRequest } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -144,16 +144,22 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
+  let initialRepoPath = $state<string | undefined>(undefined);
+  let initialBaseBranch = $state<string | undefined>(undefined);
+  let initialBranchName = $state<string | undefined>(undefined);
   let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
 
   /** Shows the new-thread form prefilled; the page routes compose requests to the focused pane. */
-  export function compose(request: { id: number; message: string; newWorktree: boolean }) {
+  export function compose(request: MaviComposeRequest) {
     composeId = Math.max(composeId + 1, request.id);
     prefill = request.message;
     preferWorktree = request.newWorktree;
+    initialRepoPath = request.repoPath;
+    initialBaseBranch = request.baseBranch;
+    initialBranchName = request.branchName;
     initialAgent = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
@@ -165,6 +171,9 @@
     composeId += 1;
     prefill = "";
     preferWorktree = false;
+    initialRepoPath = undefined;
+    initialBaseBranch = undefined;
+    initialBranchName = undefined;
     initialAgent = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
@@ -292,6 +301,9 @@
     composeId += 1;
     prefill = draft;
     preferWorktree = false;
+    initialRepoPath = undefined;
+    initialBaseBranch = undefined;
+    initialBranchName = undefined;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
@@ -726,6 +738,9 @@
               bind:this={newThreadRef}
               {prefill}
               {preferWorktree}
+              {initialRepoPath}
+              {initialBaseBranch}
+              {initialBranchName}
               {initialAgent}
               {initialModel}
               initialAttachments={handoffAttachments}
