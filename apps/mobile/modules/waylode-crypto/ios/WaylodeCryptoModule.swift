@@ -21,13 +21,19 @@ import UIKit
 public final class WaylodeCryptoModule: Module {
     static let appGroup = "group.com.gitpulse.mobile"
     static let approvalP256Tag = "com.gitpulse.mobile.approval.p256.v1"
+    static let denyP256Account = "gitpulse.deny.p256.v1"
     static let ed25519KeyAccount = "gitpulse.identity.ed25519.v1"
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
+    static let relayBaseUrlAccount = "gitpulse.relay.base_url.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
 
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
+
+        OnCreate {
+            WaylodeBackgroundNotificationDelegate.shared.install()
+        }
 
         AsyncFunction("ensureDeviceKeys") { () throws -> [String: Any] in
             return try self.ensureOrCreateDeviceKeys()
@@ -198,6 +204,9 @@ public final class WaylodeCryptoModule: Module {
         }
 
         // Opus M1: Notification quick-action signing ONLY supports deny and deny_and_interrupt.
+        // Uses the dedicated non-biometric AfterFirstUnlockThisDeviceOnly deny-only P-256 key
+        // (NEVER invokes signWithSecureEnclaveP256) so lock-screen background deny works without
+        // foregrounding or biometric prompt.
         AsyncFunction("signDenyDecision") { (request: [String: Any]) throws -> [String: Any] in
             guard
                 let decision = request["decision"] as? String,
@@ -205,37 +214,44 @@ public final class WaylodeCryptoModule: Module {
                 let hostId = request["host_id"] as? String,
                 let ticketId = request["ticket_id"] as? String,
                 let inputSha256 = request["input_sha256"] as? String,
-                let expiresAt = request["expires_at"] as? Int64
+                let expiresAt = (request["expires_at"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1003, userInfo: [
-                    NSLocalizedDescriptionKey: "Opus M1: signDenyDecision accepts ONLY deny or deny_and_interrupt.",
+                    NSLocalizedDescriptionKey: "Opus M1: signDenyDecision accepts ONLY deny or deny_and_interrupt with valid fields.",
                 ])
             }
 
-            let deviceId = try self.ensureDeviceId()
-            let nonce = UUID().uuidString.lowercased()
-            let issuedAt = Int64(Date().timeIntervalSince1970)
-            let signingBytes = try WaylodeRustBridge.shared.buildApprovalSigningBytes(
+            return try Self.signBackgroundDenyDecision(
                 hostId: hostId,
                 ticketId: ticketId,
                 inputSha256: inputSha256,
                 decision: decision,
-                nonce: nonce,
-                issuedAt: issuedAt,
                 expiresAt: expiresAt
             )
-            let sigDer = try self.signWithSecureEnclaveP256(signingBytes: signingBytes)
-            return [
-                "host_id": hostId,
-                "ticket_id": ticketId,
-                "input_sha256": inputSha256,
-                "decision": decision,
-                "nonce": nonce,
-                "issued_at": issuedAt,
-                "expires_at": expiresAt,
-                "device_id": deviceId,
-                "sig_p256_der_b64": sigDer.base64EncodedString(),
-            ]
+        }
+
+        AsyncFunction("pinHostConfig") { (config: [String: Any]) throws in
+            guard
+                let hostId = config["host_id"] as? String,
+                !hostId.isEmpty,
+                let ed25519PubB64 = config["ed25519_pub_b64"] as? String,
+                let ed25519Pub = Data(base64Encoded: ed25519PubB64),
+                ed25519Pub.count == 32,
+                let relayBaseUrl = config["relay_base_url"] as? String,
+                !relayBaseUrl.isEmpty
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "pinHostConfig requires valid host_id, 32-byte base64 ed25519_pub_b64, and relay_base_url.",
+                ])
+            }
+            try Self.storeSharedKeychainData(
+                account: "gitpulse.host.\(hostId).ed25519_pub",
+                data: ed25519Pub
+            )
+            try Self.storeSharedKeychainData(
+                account: Self.relayBaseUrlAccount,
+                data: Data(relayBaseUrl.utf8)
+            )
         }
 
         AsyncFunction("verifyApprovalDecision") { (params: [String: Any]) throws -> String in
@@ -314,6 +330,7 @@ public final class WaylodeCryptoModule: Module {
 
         let edPub = try ensureIdentityKeyPair(account: Self.ed25519KeyAccount, kind: .ed25519)
         let xPub = try ensureIdentityKeyPair(account: Self.x25519KeyAccount, kind: .x25519)
+        let denyP256Pub = try Self.ensureBackgroundDenyP256PublicKey()
 
         // Return ONLY public keys — raw private keys NEVER leave native Swift.
         return [
@@ -321,6 +338,7 @@ public final class WaylodeCryptoModule: Module {
             "ed25519_pub_b64": edPub.base64EncodedString(),
             "x25519_pub_b64": xPub.base64EncodedString(),
             "approval_pub_p256_b64": sec1P256Pub.base64EncodedString(),
+            "deny_pub_p256_b64": denyP256Pub.base64EncodedString(),
             "hardware_backed": true,
             "key_storage_backend": "ios_secure_enclave",
         ]
@@ -379,6 +397,130 @@ public final class WaylodeCryptoModule: Module {
             throw signErr?.takeRetainedValue() ?? NSError(domain: "WaylodeCrypto", code: 2005)
         }
         return signature
+    }
+
+    // MARK: - Background Non-Biometric Deny-Only Key (Opus M1 & M2)
+
+    /// Returns uncompressed 65-byte SEC1 P-256 public key for the dedicated non-biometric
+    /// deny-only key stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`.
+    static func ensureBackgroundDenyP256PublicKey() throws -> Data {
+        if var rawPriv = try? loadSharedKeychainData(account: Self.denyP256Account) {
+            defer { rawPriv.resetBytes(in: 0..<rawPriv.count) }
+            let key = try P256.Signing.PrivateKey(rawRepresentation: rawPriv)
+            return key.publicKey.x963Representation
+        }
+        let key = P256.Signing.PrivateKey()
+        var rawPriv = key.rawRepresentation
+        defer { rawPriv.resetBytes(in: 0..<rawPriv.count) }
+        try storeSharedKeychainData(account: Self.denyP256Account, data: rawPriv)
+        return key.publicKey.x963Representation
+    }
+
+    /// Signs a `deny` or `deny_and_interrupt` decision using the dedicated non-biometric
+    /// `AfterFirstUnlockThisDeviceOnly` P-256 key. Strictly rejects `allow_once`.
+    static func signBackgroundDenyDecision(
+        hostId: String,
+        ticketId: String,
+        inputSha256: String,
+        decision: String,
+        expiresAt: Int64
+    ) throws -> [String: Any] {
+        guard decision == "deny" || decision == "deny_and_interrupt" else {
+            throw NSError(domain: "WaylodeCrypto", code: 1003, userInfo: [
+                NSLocalizedDescriptionKey: "Opus M1: background deny-only key forbids \(decision).",
+            ])
+        }
+        let deviceId = try loadSharedDeviceId()
+        let nonce = UUID().uuidString.lowercased()
+        let issuedAt = Int64(Date().timeIntervalSince1970)
+        let effectiveExpiresAt = expiresAt > issuedAt ? expiresAt : issuedAt + 300
+        let signingBytes = try WaylodeRustBridge.shared.buildApprovalSigningBytes(
+            hostId: hostId,
+            ticketId: ticketId,
+            inputSha256: inputSha256,
+            decision: decision,
+            nonce: nonce,
+            issuedAt: issuedAt,
+            expiresAt: effectiveExpiresAt
+        )
+        _ = try ensureBackgroundDenyP256PublicKey()
+        var rawPriv = try loadSharedKeychainData(account: Self.denyP256Account)
+        defer { rawPriv.resetBytes(in: 0..<rawPriv.count) }
+        let denyKey = try P256.Signing.PrivateKey(rawRepresentation: rawPriv)
+        let signature = try denyKey.signature(for: signingBytes)
+        let sigDer = signature.derRepresentation
+        return [
+            "host_id": hostId,
+            "ticket_id": ticketId,
+            "input_sha256": inputSha256,
+            "decision": decision,
+            "nonce": nonce,
+            "issued_at": issuedAt,
+            "expires_at": effectiveExpiresAt,
+            "device_id": deviceId,
+            "sig_p256_der_b64": sigDer.base64EncodedString(),
+            "key_scope": "background_deny_only",
+        ]
+    }
+
+    static func loadRelayBaseUrl() -> String? {
+        guard let data = try? loadSharedKeychainData(account: Self.relayBaseUrlAccount),
+              let str = String(data: data, encoding: .utf8),
+              !str.isEmpty else {
+            return nil
+        }
+        return str
+    }
+
+    static func loadSharedDeviceId() throws -> String {
+        let data = try loadSharedKeychainData(account: Self.deviceIdAccount)
+        guard let str = String(data: data, encoding: .utf8), !str.isEmpty else {
+            throw NSError(domain: "WaylodeCrypto", code: 2006, userInfo: [
+                NSLocalizedDescriptionKey: "Device ID unavailable in shared Keychain",
+            ])
+        }
+        return str
+    }
+
+    static func storeSharedKeychainData(account: String, data: Data) throws {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: data,
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status))
+        }
+    }
+
+    static func loadSharedKeychainData(account: String) throws -> Data {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Shared Keychain item missing for \(account)",
+            ])
+        }
+        return data
     }
 
     private enum IdentityKeyKind {

@@ -21,6 +21,13 @@ export const ALLOWED_APPROVAL_DECISIONS = [
 
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";
+export type ApprovalKeyScope = "biometric_approval" | "background_deny_only";
+
+export interface PinnedHostConfig {
+  readonly host_id: string;
+  readonly ed25519_pub_b64: string;
+  readonly relay_base_url: string;
+}
 
 /**
  * Public-only device key material returned by native Keychain/Keystore + Secure Enclave/StrongBox.
@@ -32,6 +39,8 @@ export interface DevicePublicKeys {
   readonly x25519_pub_b64: string;
   /** Uncompressed SEC1 P-256 public key (base64) enrolled in DeviceCertificate v2. */
   readonly approval_pub_p256_b64: string;
+  /** Non-biometric SEC1 P-256 public key (base64) strictly for background deny/deny_and_interrupt (Opus M1). */
+  readonly deny_pub_p256_b64?: string;
   /** True if backed by iOS Secure Enclave or Android StrongBox; false if TEE fallback. */
   readonly hardware_backed: boolean;
   readonly key_storage_backend: "ios_secure_enclave" | "android_strongbox" | "android_tee";
@@ -78,6 +87,7 @@ export interface SignedApprovalDecision {
   readonly expires_at: number;
   readonly device_id: string;
   readonly sig_p256_der_b64: string;
+  readonly key_scope?: ApprovalKeyScope;
 }
 
 export interface NativeApprovalSheetOutcome {
@@ -195,6 +205,7 @@ export interface NativeWaylodeCryptoBinding {
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
+  pinHostConfig?(config: PinnedHostConfig): Promise<void>;
 }
 
 const FORBIDDEN_KEY_FIELD_PATTERNS = [
@@ -227,6 +238,7 @@ const ALLOWED_SIGNED_DECISION_KEYS = new Set([
   "expires_at",
   "device_id",
   "sig_p256_der_b64",
+  "key_scope",
 ]);
 
 /**
@@ -308,6 +320,19 @@ export function assertValidSignedApprovalDecision(
 
   if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
     throw new Error("Invalid SignedApprovalDecision: issued_at and expires_at must be numbers.");
+  }
+
+  if (record.key_scope !== undefined) {
+    if (record.key_scope !== "biometric_approval" && record.key_scope !== "background_deny_only") {
+      throw new Error(
+        `SECURITY VIOLATION (Opus M1): Invalid key_scope "${String(record.key_scope)}".`,
+      );
+    }
+    if (decision === "allow_once" && record.key_scope === "background_deny_only") {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M1): background_deny_only key is forbidden for allow_once decisions.",
+      );
+    }
   }
 
   assertNoRawKeyMaterial(record, "SignedApprovalDecision");

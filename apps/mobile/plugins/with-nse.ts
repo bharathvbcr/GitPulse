@@ -159,6 +159,10 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         cfg: ExpoConfig,
         params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],
       ) => ExpoConfig;
+      withXcodeProject?: (
+        cfg: ExpoConfig,
+        mod: (c: { modResults: XcodeProjectLike }) => unknown,
+      ) => ExpoConfig;
       withAndroidManifest?: (
         cfg: ExpoConfig,
         mod: (c: { modResults: { manifest: { application?: Array<Record<string, unknown>> } } }) => unknown,
@@ -210,6 +214,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           for (const filename of [
             "WaylodeMessagingService.kt",
             "WaylodeNotificationActionReceiver.kt",
+            "WaylodeBackgroundDenyWorker.kt",
           ]) {
             const src = path.join(templateDir, filename);
             if (fs.existsSync(src)) {
@@ -219,6 +224,13 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
           return modConfig;
         },
       ]);
+    }
+
+    if (configPlugins.withXcodeProject) {
+      nextConfig = configPlugins.withXcodeProject(nextConfig, (modConfig) => {
+        wireNseXcodeTarget(modConfig.modResults, plan);
+        return modConfig;
+      });
     }
 
     if (configPlugins.withAndroidManifest) {
@@ -270,6 +282,102 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
   }
 
   return nextConfig as T;
+}
+
+export interface XcodeProjectLike {
+  pbxTargetByName?: (name: string) => { uuid: string } | null | undefined;
+  addTarget?: (
+    name: string,
+    type: string,
+    subfolder: string,
+    bundleId?: string,
+  ) => { uuid: string; pbxNativeTarget?: Record<string, unknown> } | null | undefined;
+  addPbxGroup?: (
+    files: string[],
+    name: string,
+    path: string,
+  ) => { uuid: string };
+  getFirstProject?: () => { firstProject: { mainGroup: string } };
+  addToPbxGroup?: (groupKey: string, mainGroupKey: string) => void;
+  addBuildPhase?: (
+    files: string[],
+    buildPhaseType: string,
+    comment: string,
+    targetUuid?: string,
+    folderType?: string,
+    subfolderPath?: string,
+  ) => unknown;
+  pbxXCBuildConfigurationSection?: () => Record<string, Record<string, unknown>>;
+}
+
+/**
+ * Wires the `WaylodeNotificationService` `.appex` target into the Xcode project during
+ * `expo prebuild` (idempotent when the target already exists).
+ *
+ * Security & platform invariants:
+ * - Zero Hermes or React Native linkage (24 MB NSE memory budget).
+ * - Configures App Group entitlements (`WaylodeNotificationService.entitlements`),
+ *   `APPLICATION_EXTENSION_API_ONLY = YES`, and `PRODUCT_BUNDLE_IDENTIFIER`.
+ */
+export function wireNseXcodeTarget(
+  xcodeProject: XcodeProjectLike,
+  plan: ConfigPluginManifestResult,
+): boolean {
+  const existing = xcodeProject.pbxTargetByName?.(plan.iosExtensionName);
+  if (existing) {
+    return false;
+  }
+
+  const target = xcodeProject.addTarget?.(
+    plan.iosExtensionName,
+    "app_extension",
+    plan.iosExtensionName,
+    plan.iosBundleIdentifier,
+  );
+  if (!target?.uuid) {
+    return false;
+  }
+
+  const files = [
+    "NotificationService.swift",
+    "Info.plist",
+    "WaylodeNotificationService.entitlements",
+  ];
+  const group = xcodeProject.addPbxGroup?.(files, plan.iosExtensionName, plan.iosExtensionName);
+  const mainGroup = xcodeProject.getFirstProject?.()?.firstProject?.mainGroup;
+  if (group?.uuid && mainGroup) {
+    xcodeProject.addToPbxGroup?.(group.uuid, mainGroup);
+  }
+
+  xcodeProject.addBuildPhase?.(
+    [`${plan.iosExtensionName}/NotificationService.swift`],
+    "PBXSourcesBuildPhase",
+    "Sources",
+    target.uuid,
+  );
+
+  const configs = xcodeProject.pbxXCBuildConfigurationSection?.();
+  if (configs) {
+    for (const entry of Object.values(configs)) {
+      if (!entry || typeof entry !== "object") continue;
+      const buildSettings = entry.buildSettings as Record<string, unknown> | undefined;
+      if (!buildSettings) continue;
+      const productName = String(buildSettings.PRODUCT_NAME ?? "").replaceAll('"', "");
+      const bundleId = String(buildSettings.PRODUCT_BUNDLE_IDENTIFIER ?? "").replaceAll('"', "");
+      if (productName === plan.iosExtensionName || bundleId === plan.iosBundleIdentifier) {
+        buildSettings.PRODUCT_BUNDLE_IDENTIFIER = `"${plan.iosBundleIdentifier}"`;
+        buildSettings.INFOPLIST_FILE = `"${plan.iosExtensionName}/Info.plist"`;
+        buildSettings.CODE_SIGN_ENTITLEMENTS = `"${plan.iosExtensionName}/WaylodeNotificationService.entitlements"`;
+        buildSettings.SWIFT_VERSION = "5.9";
+        buildSettings.IPHONEOS_DEPLOYMENT_TARGET = "16.4";
+        buildSettings.TARGETED_DEVICE_FAMILY = '"1,2"';
+        buildSettings.SKIP_INSTALL = "YES";
+        buildSettings.APPLICATION_EXTENSION_API_ONLY = "YES";
+      }
+    }
+  }
+
+  return true;
 }
 
 export default withWaylodePushExtensions;

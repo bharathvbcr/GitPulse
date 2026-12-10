@@ -37,6 +37,7 @@ export interface ControlPlaneState {
   readonly hostEpoch: number;
   readonly lastSeq: number;
   readonly resyncing: boolean;
+  readonly hasReceivedSnapshot: boolean;
   readonly sessions: readonly SessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
@@ -132,6 +133,7 @@ export class ControlPlaneClient {
     hostEpoch: 0,
     lastSeq: 0,
     resyncing: false,
+    hasReceivedSnapshot: false,
     sessions: [],
     openTickets: [],
     probeGaps: [],
@@ -141,6 +143,7 @@ export class ControlPlaneClient {
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
+  private pendingApprovalDecisions: SignedApprovalDecision[] = [];
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
@@ -211,6 +214,8 @@ export class ControlPlaneClient {
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
+      // Flush any foreground-initiated approval decisions buffered while disconnected.
+      this.flushPendingApprovalDecisions();
     };
 
     socket.onmessage = (event) => {
@@ -258,13 +263,50 @@ export class ControlPlaneClient {
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Buffers the decision when disconnected so foreground-initiated decisions are never dropped.
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      const filtered = this.pendingApprovalDecisions.filter(
+        (d) => d.ticket_id !== signedDecision.ticket_id,
+      );
+      filtered.push(signedDecision);
+      this.pendingApprovalDecisions = filtered.slice(-64);
+      return;
+    }
     this.sendControlFrame({
       type: "approval_decide",
       decision: signedDecision,
     });
+  }
+
+  private flushPendingApprovalDecisions(): void {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      return;
+    }
+    if (this.pendingApprovalDecisions.length === 0) {
+      return;
+    }
+    const nowSec = Math.floor(this.now() / 1000);
+    const queued = this.pendingApprovalDecisions;
+    this.pendingApprovalDecisions = [];
+    for (const decision of queued) {
+      if (decision.expires_at <= nowSec) {
+        this.pushBanner({
+          severity: "warning",
+          kind: "not_applied",
+          title: "Buffered Decision Expired",
+          message: `Decision for ticket ${decision.ticket_id} expired while disconnected and was not sent.`,
+          ticket_id: decision.ticket_id,
+        });
+        continue;
+      }
+      this.sendControlFrame({
+        type: "approval_decide",
+        decision,
+      });
+    }
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
@@ -422,6 +464,7 @@ export class ControlPlaneClient {
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
+          hasReceivedSnapshot: true,
           sessions: [...event.sessions],
           openTickets: [...event.open_tickets],
           probeGaps: [...event.probe_gaps],
@@ -595,6 +638,7 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.pendingApprovalDecisions = [];
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
     this.setState({

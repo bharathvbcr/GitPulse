@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
 import { useControlPlane } from "@/state/ControlPlaneContext";
@@ -18,13 +18,28 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function ApprovalTicketScreen() {
   const { ticketId } = useLocalSearchParams<{ ticketId: string }>();
   const router = useRouter();
-  const { state, launchNativeApprovalSheet } = useControlPlane();
+  const { state, launchNativeApprovalSheet, resyncNow } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
 
   if (!ticket) {
+    if (!state.hasReceivedSnapshot || state.resyncing) {
+      return (
+        <View style={styles.emptyWrap}>
+          <ActivityIndicator size="large" color={colors.accent} style={styles.spinner} />
+          <Text style={styles.emptyTitle}>Syncing Approval Request…</Text>
+          <Text style={styles.emptyBody}>
+            Connecting to your paired desktop host and loading pending approval tickets.
+          </Text>
+          <Pressable style={styles.backBtn} onPress={() => resyncNow()}>
+            <Text style={styles.btnText}>Retry Sync</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
     return (
       <View style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
@@ -127,6 +142,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: spacing.xl,
   },
+  spinner: { marginBottom: spacing.md },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
   backBtn: {

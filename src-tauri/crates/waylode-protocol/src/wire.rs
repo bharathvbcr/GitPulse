@@ -281,6 +281,23 @@ impl ApprovalDecisionKind {
     }
 }
 
+/// Identifies which device P-256 key produced a [`SignedApprovalDecision`] (Opus M1).
+///
+/// - [`ApprovalKeyScope::BiometricApproval`]: Hardware biometric P-256 key (`approval_pub_p256_b64`).
+///   Required for `allow_once`; also accepted for `deny` and `deny_and_interrupt`.
+/// - [`ApprovalKeyScope::BackgroundDenyOnly`]: Non-biometric deny-only P-256 key
+///   (`deny_pub_p256_b64`, accessible `AfterFirstUnlockThisDeviceOnly` on iOS and
+///   Keystore-backed on Android). Accepted STRICTLY for `deny` and `deny_and_interrupt`,
+///   and ALWAYS rejected for `allow_once`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKeyScope {
+    /// Hardware biometric P-256 key (Secure Enclave / StrongBox).
+    BiometricApproval,
+    /// Non-biometric background deny-only P-256 key (NEVER valid for `allow_once`).
+    BackgroundDenyOnly,
+}
+
 /// Cryptographically signed mobile approval verdict (Opus P0-4, P0-5, R2).
 ///
 /// Uses `#[serde(deny_unknown_fields)]` so any attempt to inject `updatedInput`,
@@ -306,6 +323,9 @@ pub struct SignedApprovalDecision {
     pub device_id: String,
     /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
     pub sig_p256_der_b64: String,
+    /// Optional key scope selector (`biometric_approval` default when omitted, or `background_deny_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_scope: Option<ApprovalKeyScope>,
 }
 
 /// Terminal disposition of an [`ApprovalTicket`].
@@ -518,6 +538,11 @@ pub struct DeviceCertificate {
     /// public key for hardware-backed approval signing (REQUIRED for mobile approvers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_pub_p256_b64: Option<String>,
+    /// Optional base64-encoded SEC1 (33B compressed or 65B uncompressed) NIST P-256
+    /// public key for non-biometric background lock-screen `deny` / `deny_and_interrupt`
+    /// signing ONLY (Opus M1: NEVER accepted for `allow_once`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_pub_p256_b64: Option<String>,
     /// Unix epoch seconds when issued.
     pub created_at: i64,
     /// Unix epoch seconds when expired (`expires_at - created_at <= 30 days`).

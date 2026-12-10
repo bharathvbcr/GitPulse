@@ -751,3 +751,138 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
   });
 });
+
+describe("Background native Deny delivery & non-biometric deny-only key invariants", () => {
+  it("accepts background_deny_only key_scope strictly for deny/deny_and_interrupt and rejects allow_once (Opus M1)", () => {
+    expect(() =>
+      assertValidSignedApprovalDecision(
+        makeValidDecision({ decision: "deny", key_scope: "background_deny_only" }),
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidSignedApprovalDecision(
+        makeValidDecision({ decision: "deny_and_interrupt", key_scope: "background_deny_only" }),
+      ),
+    ).not.toThrow();
+
+    expect(() =>
+      assertValidSignedApprovalDecision(
+        makeValidDecision({ decision: "allow_once", key_scope: "background_deny_only" }),
+      ),
+    ).toThrow(/Opus M1/i);
+  });
+
+  it("keeps opensAppToForeground: false on APPROVAL_NOTIFICATION_ACTIONS and copies WaylodeBackgroundDenyWorker.kt", async () => {
+    for (const action of APPROVAL_NOTIFICATION_ACTIONS) {
+      expect(action.options.opensAppToForeground).toBe(false);
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gitpulse-worker-test-"));
+    const androidRoot = path.join(tmpRoot, "android");
+    fs.mkdirSync(androidRoot, { recursive: true });
+    try {
+      const base = buildMobileAppConfig({});
+      const modded = withWaylodePushExtensions(base, {
+        appGroup: WAYLODE_IOS_APP_GROUP,
+        nseBundleIdentifier: "com.gitpulse.mobile.NotificationService",
+        androidPackage: "com.gitpulse.mobile",
+      }) as unknown as {
+        mods?: {
+          ios?: { xcodeproj?: unknown };
+          android?: {
+            dangerous?: (cfg: {
+              modRequest: { projectRoot: string; platformProjectRoot: string };
+            }) => Promise<unknown>;
+          };
+        };
+      };
+
+      expect(typeof modded.mods?.ios?.xcodeproj).toBe("function");
+      await modded.mods!.android!.dangerous!({
+        modRequest: { projectRoot: tmpRoot, platformProjectRoot: androidRoot },
+      });
+      const pushDir = path.join(androidRoot, "app/src/main/java/com/gitpulse/mobile/push");
+      expect(fs.existsSync(path.join(pushDir, "WaylodeBackgroundDenyWorker.kt"))).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("iOS NotificationService, WaylodeCryptoModule, and WaylodeBackgroundNotificationDelegate satisfy background Deny invariants", () => {
+    const nseSwift = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
+      "utf8",
+    );
+    expect(nseSwift).toContain('userInfo["host_id"]');
+    expect(nseSwift).toContain('userInfo["input_sha256"]');
+    expect(nseSwift).toContain('userInfo["expires_at"]');
+
+    const cryptoSwift = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeCryptoModule.swift"),
+      "utf8",
+    );
+    expect(cryptoSwift).toContain("gitpulse.deny.p256.v1");
+    expect(cryptoSwift).toContain("deny_pub_p256_b64");
+    expect(cryptoSwift).toContain("signBackgroundDenyDecision");
+    expect(cryptoSwift).toContain("pinHostConfig");
+    expect(cryptoSwift).toContain("NSNumber");
+    expect(cryptoSwift).toContain("WaylodeBackgroundNotificationDelegate.shared.install()");
+
+    const bgDelegateSwift = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/ios/WaylodeBackgroundNotificationDelegate.swift",
+      ),
+      "utf8",
+    );
+    expect(bgDelegateSwift).toContain("UNUserNotificationCenterDelegate");
+    expect(bgDelegateSwift).toContain("signBackgroundDenyDecision");
+    expect(bgDelegateSwift).toContain("/v1/approvals/deny");
+    expect(bgDelegateSwift).toContain("postFailureNotification");
+    expect(bgDelegateSwift).not.toMatch(/allow_once/i);
+  });
+
+  it("Android FCM service, receiver, worker, and bridge satisfy background Deny and 8s cancellable timeout invariants", () => {
+    const ktService = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeMessagingService.kt"),
+      "utf8",
+    );
+    expect(ktService).toContain("override fun onNewToken");
+    expect(ktService).toContain("/v1/devices/me/push-token");
+    expect(ktService).toContain("Executors.newSingleThreadExecutor");
+    expect(ktService).toContain("future.cancel(true)");
+    expect(ktService).toContain("EXTRA_EXPIRES_AT");
+    expect(ktService).not.toContain("runBlocking");
+
+    const ktReceiver = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeNotificationActionReceiver.kt"),
+      "utf8",
+    );
+    expect(ktReceiver).toContain("WorkManager.getInstance");
+    expect(ktReceiver).toContain("WaylodeBackgroundDenyWorker");
+    expect(ktReceiver).toContain("OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST");
+    expect(ktReceiver).not.toContain("gitpulse_pending_denials");
+
+    const ktWorker = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/android/WaylodeBackgroundDenyWorker.kt"),
+      "utf8",
+    );
+    expect(ktWorker).toContain("WaylodeRustBridge.signBackgroundDenyDecision");
+    expect(ktWorker).toContain("/v1/approvals/deny");
+    expect(ktWorker).toContain("postFailureNotification");
+    expect(ktWorker).not.toMatch(/allow_once/i);
+
+    const ktModule = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeCryptoModule.kt",
+      ),
+      "utf8",
+    );
+    expect(ktModule).toContain("deny_pub_p256_b64");
+    expect(ktModule).toContain("pinHostConfig");
+    expect(ktModule).toContain("gitpulse_pinned_hosts");
+    expect(ktModule).toContain("WaylodeRustBridge.signBackgroundDenyDecision");
+  });
+});

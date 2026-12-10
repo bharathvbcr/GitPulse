@@ -38,6 +38,17 @@ final class NotificationService: UNNotificationServiceExtension {
         // Register category identifier with Deny / Deny & Stop ONLY (never Approve).
         mutableContent.categoryIdentifier = Self.approvalCategoryIdentifier
 
+        // Always propagate host_id and expires_at from outer APNs payload so lock-screen Deny
+        // has required metadata even if preview decryption falls back.
+        if let outerHostId = (mutableContent.userInfo["host_id"] as? String)
+            ?? (mutableContent.userInfo["host_device"] as? String),
+           !outerHostId.isEmpty {
+            mutableContent.userInfo["host_id"] = outerHostId
+        }
+        if let outerExpiresAt = (mutableContent.userInfo["expires_at"] as? NSNumber)?.int64Value {
+            mutableContent.userInfo["expires_at"] = NSNumber(value: outerExpiresAt)
+        }
+
         guard
             let previewCtB64 = (mutableContent.userInfo["preview_ct_b64"] as? String)
                 ?? (mutableContent.userInfo["preview_ct"] as? String),
@@ -61,9 +72,16 @@ final class NotificationService: UNNotificationServiceExtension {
             mutableContent.body = preview.body
             mutableContent.sound = .default
             mutableContent.interruptionLevel = .timeSensitive
-            if let ticketId = preview.ticketId {
+            if let ticketId = preview.ticketId, !ticketId.isEmpty {
                 mutableContent.userInfo["ticket_id"] = ticketId
                 mutableContent.userInfo["deep_link"] = "gitpulse://approvals/\(ticketId)"
+            }
+            mutableContent.userInfo["host_id"] = preview.hostId ?? hostDevice
+            if let inputSha256 = preview.inputSha256, !inputSha256.isEmpty {
+                mutableContent.userInfo["input_sha256"] = inputSha256
+            }
+            if let expiresAt = preview.expiresAt {
+                mutableContent.userInfo["expires_at"] = NSNumber(value: expiresAt)
             }
         } catch {
             applyGenericFallback(to: mutableContent)
@@ -89,12 +107,18 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private struct DecryptedPreview: Decodable {
         let ticketId: String?
+        let hostId: String?
+        let inputSha256: String?
+        let expiresAt: Int64?
         let title: String
         let subtitle: String
         let body: String
 
         enum CodingKeys: String, CodingKey {
             case ticketId = "ticket_id"
+            case hostId = "host_id"
+            case inputSha256 = "input_sha256"
+            case expiresAt = "expires_at"
             case title
             case subtitle
             case body

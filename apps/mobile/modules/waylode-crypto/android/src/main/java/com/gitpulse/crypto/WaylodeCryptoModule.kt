@@ -180,6 +180,8 @@ class WaylodeCryptoModule : Module() {
         }
 
         // Opus M1: Notification quick-action signing ONLY permits deny and deny_and_interrupt.
+        // Uses the dedicated non-biometric Keystore deny-only P-256 key so background deny
+        // works without requiring a FragmentActivity or BiometricPrompt.
         AsyncFunction("signDenyDecision") { request: Map<String, Any?>, promise: Promise ->
             val decision = request["decision"] as? String
             if (decision != "deny" && decision != "deny_and_interrupt") {
@@ -191,73 +193,56 @@ class WaylodeCryptoModule : Module() {
                 return@AsyncFunction
             }
 
-            val activity = appContext.currentActivity as? FragmentActivity
-            if (activity == null) {
-                promise.reject("ERR_NO_ACTIVITY", "FragmentActivity required for StrongBox biometric signing", null)
-                return@AsyncFunction
-            }
-
-            val hostId = request["host_id"] as? String ?: ""
-            val ticketId = request["ticket_id"] as? String ?: ""
-            val inputSha256 = request["input_sha256"] as? String ?: ""
-            val expiresAt = (request["expires_at"] as? Number)?.toLong() ?: 0L
-            val nonce = UUID.randomUUID().toString()
-            val issuedAt = System.currentTimeMillis() / 1000L
-            val deviceId = ensureDeviceId()
-
-            val signingBytes = WaylodeRustBridge.nativeBuildApprovalSigningBytes(
-                hostId = hostId,
-                ticketId = ticketId,
-                inputSha256 = inputSha256,
-                decision = decision,
-                nonce = nonce,
-                issuedAt = issuedAt,
-                expiresAt = expiresAt,
-            )
-
-            activity.runOnUiThread {
-                val signature = prepareP256Signature()
-                val executor = ContextCompat.getMainExecutor(activity)
-                val prompt = BiometricPrompt(
-                    activity,
-                    executor,
-                    object : BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                            try {
-                                val unlockedSig = requireNotNull(result.cryptoObject?.signature)
-                                unlockedSig.update(signingBytes)
-                                val sigDer = unlockedSig.sign()
-                                promise.resolve(
-                                    mapOf(
-                                        "host_id" to hostId,
-                                        "ticket_id" to ticketId,
-                                        "input_sha256" to inputSha256,
-                                        "decision" to decision,
-                                        "nonce" to nonce,
-                                        "issued_at" to issuedAt,
-                                        "expires_at" to expiresAt,
-                                        "device_id" to deviceId,
-                                        "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
-                                    ),
-                                )
-                            } catch (e: Throwable) {
-                                promise.reject("ERR_SIGN_FAILED", e.message, e)
-                            }
-                        }
-
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                            promise.reject("ERR_BIOMETRIC", errString.toString(), null)
-                        }
-                    },
+            try {
+                val hostId = request["host_id"] as? String ?: ""
+                val ticketId = request["ticket_id"] as? String ?: ""
+                val inputSha256 = request["input_sha256"] as? String ?: ""
+                val expiresAt = (request["expires_at"] as? Number)?.toLong() ?: 0L
+                val signed = WaylodeRustBridge.signBackgroundDenyDecision(
+                    context = reactContext,
+                    hostId = hostId,
+                    ticketId = ticketId,
+                    inputSha256 = inputSha256,
+                    decision = decision,
+                    expiresAt = expiresAt,
                 )
-                val info = BiometricPrompt.PromptInfo.Builder()
-                    .setTitle("Confirm Deny Decision")
-                    .setSubtitle("Sign $decision with hardware P-256 key")
-                    .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                    .setNegativeButtonText("Cancel")
-                    .build()
-                prompt.authenticate(info, BiometricPrompt.CryptoObject(signature))
+                promise.resolve(
+                    mapOf(
+                        "host_id" to signed.getString("host_id"),
+                        "ticket_id" to signed.getString("ticket_id"),
+                        "input_sha256" to signed.getString("input_sha256"),
+                        "decision" to signed.getString("decision"),
+                        "nonce" to signed.getString("nonce"),
+                        "issued_at" to signed.getLong("issued_at"),
+                        "expires_at" to signed.getLong("expires_at"),
+                        "device_id" to signed.getString("device_id"),
+                        "sig_p256_der_b64" to signed.getString("sig_p256_der_b64"),
+                        "key_scope" to signed.getString("key_scope"),
+                    ),
+                )
+            } catch (e: Throwable) {
+                promise.reject("ERR_SIGN_FAILED", e.message, e)
             }
+        }
+
+        AsyncFunction("pinHostConfig") { config: Map<String, Any?> ->
+            val hostId = config["host_id"] as? String ?: ""
+            val ed25519PubB64 = config["ed25519_pub_b64"] as? String ?: ""
+            val relayBaseUrl = config["relay_base_url"] as? String ?: ""
+            require(hostId.isNotEmpty() && ed25519PubB64.isNotEmpty() && relayBaseUrl.isNotEmpty()) {
+                "pinHostConfig requires non-empty host_id, ed25519_pub_b64, and relay_base_url."
+            }
+            val decoded = Base64.decode(ed25519PubB64, Base64.DEFAULT)
+            require(decoded.size == 32) { "ed25519_pub_b64 must decode to 32 bytes." }
+
+            val prefs = reactContext.getSharedPreferences(
+                "gitpulse_pinned_hosts",
+                Context.MODE_PRIVATE,
+            )
+            prefs.edit()
+                .putString("ed25519_pub_$hostId", Base64.encodeToString(decoded, Base64.NO_WRAP))
+                .putString("relay_base_url", relayBaseUrl)
+                .apply()
         }
 
         AsyncFunction("verifyApprovalDecision") { params: Map<String, Any?> ->
@@ -340,11 +325,14 @@ class WaylodeCryptoModule : Module() {
             Arrays.fill(xSecret, 0.toByte())
         }
 
+        val denyPubP256 = WaylodeRustBridge.ensureBackgroundDenyP256PublicKey()
+
         return mapOf(
             "device_id" to deviceId,
             "ed25519_pub_b64" to Base64.encodeToString(edPub, Base64.NO_WRAP),
             "x25519_pub_b64" to Base64.encodeToString(xPub, Base64.NO_WRAP),
             "approval_pub_p256_b64" to Base64.encodeToString(sec1P256, Base64.NO_WRAP),
+            "deny_pub_p256_b64" to Base64.encodeToString(denyPubP256, Base64.NO_WRAP),
             "hardware_backed" to strongBoxBacked,
             "key_storage_backend" to if (strongBoxBacked) "android_strongbox" else "android_tee",
         )

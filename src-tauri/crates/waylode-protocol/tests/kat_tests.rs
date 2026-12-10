@@ -14,21 +14,22 @@ use waylode_protocol::canonical::{
     steering_text_sha256_hex,
 };
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, issue_device_certificate, issue_revocation_list, open_preview,
-    relay_signing_message, revocation_signing_bytes, seal_preview_with_ephemeral,
-    sign_approval_decision_software, sign_relay_request, sign_steering_confirm_software,
-    verify_approval_decision, verify_device_certificate, verify_relay_request,
-    verify_revocation_list, verify_steering_confirm, x25519_public_from_secret,
-    EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy, REPLAY_WINDOW_SIZE,
+    ed25519_public_from_secret, issue_device_certificate, issue_device_certificate_with_deny_key,
+    issue_revocation_list, open_preview, relay_signing_message, revocation_signing_bytes,
+    seal_preview_with_ephemeral, sign_approval_decision_software, sign_deny_decision_software,
+    sign_relay_request, sign_steering_confirm_software, verify_approval_decision,
+    verify_device_certificate, verify_relay_request, verify_revocation_list,
+    verify_steering_confirm, x25519_public_from_secret, EpochHandshakeReplayGuard, NoiseHandshake,
+    RevocationPolicy, REPLAY_WINDOW_SIZE,
 };
 use waylode_protocol::uniffi_api;
 use waylode_protocol::wire::{
-    ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceKind, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedRevocationList, SignedSteeringConfirm, SteeringConfirmReq,
-    SteeringConfirmResp, SteeringDeliveryMode, SteeringPreviewReq, SteeringPreviewResp,
-    SteeringStatus, SubagentSummary, WakePushFrame, WakePushKind, GPTF_VERSION, MAX_CERT_TTL_SECS,
-    MAX_PREVIEW_CT_BYTES,
+    ApprovalChannel, ApprovalDecisionKind, ApprovalKeyScope, ApprovalOutcome,
+    ApprovalResolvedEvent, ApprovalTicket, CapabilitySet, ControlPlaneEvent, DeviceKind,
+    FrameClass, OuterFrame, SessionSnapshot, SignedApprovalDecision, SignedRevocationList,
+    SignedSteeringConfirm, SteeringConfirmReq, SteeringConfirmResp, SteeringDeliveryMode,
+    SteeringPreviewReq, SteeringPreviewResp, SteeringStatus, SubagentSummary, WakePushFrame,
+    WakePushKind, GPTF_VERSION, MAX_CERT_TTL_SECS, MAX_PREVIEW_CT_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -1431,4 +1432,148 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_background_deny_only_key_accepts_deny_and_rejects_allow_once_unconditionally() {
+    const MOBILE_DENY_P256_SECRET: [u8; 32] = [0x88; 32];
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_cert = issue_device_certificate_with_deny_key(
+        &IDENTITY_SEED,
+        "dev_mobile_01",
+        DeviceKind::Mobile,
+        "iPhone 17 Pro",
+        &ed25519_public_from_secret(&MOBILE_ED_SEED),
+        &x25519_public_from_secret(&MOBILE_X_SECRET),
+        Some(&p256_compressed_pub(&MOBILE_P256_SECRET)),
+        Some(&p256_compressed_pub(&MOBILE_DENY_P256_SECRET)),
+        NOW - 60,
+        NOW + 14 * 86_400,
+    )
+    .expect("mobile cert with deny key");
+
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 30, NOW + 3600, vec![])
+        .expect("revocation list");
+    let policy = RevocationPolicy::Enforced {
+        list: &rev_list,
+        min_version: 1,
+    };
+
+    let input_hash =
+        input_sha256_hex("Bash", &json!({ "command": "rm -rf /tmp/test" }), "/repo").unwrap();
+
+    // 1. Background deny-only key signs `deny` and `deny_and_interrupt` -> accepted.
+    for kind in [
+        ApprovalDecisionKind::Deny,
+        ApprovalDecisionKind::DenyAndInterrupt,
+    ] {
+        let signed = sign_deny_decision_software(
+            &MOBILE_DENY_P256_SECRET,
+            "dev_mobile_01",
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            kind,
+            "nonce_bg_1",
+            NOW - 5,
+            NOW + 120,
+        )
+        .expect("sign deny");
+        assert_eq!(signed.key_scope, Some(ApprovalKeyScope::BackgroundDenyOnly));
+        let verified = verify_approval_decision(
+            &signed,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            policy,
+            NOW,
+        )
+        .expect("deny-only signature must verify for deny decisions");
+        assert_eq!(verified, kind);
+    }
+
+    // 2. Opus M1: `sign_deny_decision_software` refuses `allow_once` up front.
+    assert!(matches!(
+        sign_deny_decision_software(
+            &MOBILE_DENY_P256_SECRET,
+            "dev_mobile_01",
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            ApprovalDecisionKind::AllowOnce,
+            "nonce_bad",
+            NOW - 5,
+            NOW + 120,
+        ),
+        Err(ProtocolError::InvalidInput(_))
+    ));
+
+    // 3. Opus M1: Forged `allow_once` signed with deny-only key MUST fail closed with
+    //    `key_scope = Some(BackgroundDenyOnly)`...
+    let mut forged_allow = sign_approval_decision_software(
+        &MOBILE_DENY_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_bg_1",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_forged_1",
+        NOW - 5,
+        NOW + 120,
+    )
+    .expect("raw software sig");
+    forged_allow.key_scope = Some(ApprovalKeyScope::BackgroundDenyOnly);
+    assert!(matches!(
+        verify_approval_decision(
+            &forged_allow,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            policy,
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // 4. ...AND MUST fail closed if attacker strips `key_scope` or claims `BiometricApproval`.
+    forged_allow.key_scope = None;
+    assert!(matches!(
+        verify_approval_decision(
+            &forged_allow,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+    forged_allow.key_scope = Some(ApprovalKeyScope::BiometricApproval);
+    assert!(matches!(
+        verify_approval_decision(
+            &forged_allow,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_bg_1",
+            &input_hash,
+            policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // 5. Tampering with `deny_pub_p256_b64` on a signed DeviceCertificate invalidates its IdentityKey signature.
+    let mut tampered_cert = mobile_cert.clone();
+    tampered_cert.deny_pub_p256_b64 = Some(STANDARD.encode(p256_compressed_pub(&[0x99; 32])));
+    assert!(matches!(
+        verify_device_certificate(&tampered_cert, &identity_pub, policy, NOW),
+        Err(ProtocolError::BadSignature(_))
+    ));
 }
