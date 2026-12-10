@@ -237,7 +237,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
   });
 
   it("wires expanded EditorChoice presets and Custom command template UI in SettingsModal", () => {
-    const source = readFileSync(new URL("./SettingsModal.svelte", import.meta.url), "utf8");
+    const source = readFileSync(new URL("./settings/GitSettingsPanel.svelte", import.meta.url), "utf8");
     expect(source).toContain('data-testid="preferred-editor-select"');
     expect(source).toContain('data-testid="preferred-editor-custom-input"');
     expect(source).toContain("EDITOR_SEGMENT_OPTIONS");

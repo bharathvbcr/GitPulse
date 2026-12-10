@@ -544,12 +544,12 @@
           const { SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
           const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
           check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_SECTION_IDS.join(","));
-          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
+          check("Power & Privacy tab and panel exist", Boolean(tab("privacy")) && Boolean(panel("privacy")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
-          tab("permissions").click();
+          tab("privacy").click();
           await wait(60);
-          check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
+          check("selecting Power & Privacy shows its panel and all four cards", !panel("privacy").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
           tab("agents").click();
@@ -711,6 +711,10 @@
             await wait(100);
           };
 
+          const hostLoadDetails = document.querySelector('[data-host-load-advanced]');
+          check("Host load Advanced card starts collapsed by default", Boolean(hostLoadDetails) && !hostLoadDetails.open);
+          hostLoadDetails.open = true;
+          await wait(60);
           check("Host load is a card on the Agents panel", await until(() => hostCard() && input("swap") && input("disk")));
           // Every input, at its starting value, with the unit and wording a reader sees.
           const EXPECT = [
@@ -851,9 +855,11 @@
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
           inner.getElementById("settings-tab-agents").click();
+          await until(() => inner.querySelector('[data-host-load-advanced]'), 8000);
+          inner.querySelector('[data-host-load-advanced]').open = true;
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
-          const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
+          const hostSection = inner.querySelector('[data-host-load-advanced]');
           const pokesOut = () => {
             const box = hostSection.getBoundingClientRect();
             return [...hostSection.querySelectorAll("*")].filter((el) => {
@@ -955,7 +961,7 @@
           check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
-          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          check("a rail tab's hover text lists the page's groups and settings", tab("git").title.includes("Commit graph: Graph width, Refs drawn, Author avatars, GitHub profile pictures"));
           body().scrollTop = 0;
           pill("Host load").click();
           await wait(400);
@@ -990,21 +996,21 @@
           check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
           await typeSearch("");
           check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
-          await wait(60);
-          check("a page that is one group has no bar", !pillBar());
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering|Keybindings");
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
-          check("a search for one Terminal card shows only that card", !panel("terminal").hidden
-            && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
+          check("a search for VoiceOver shows the terminal screen-reader controls", !panel("terminal").hidden
+            && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).includes("terminal-screen-reader"));
           await typeSearch("");
-          tab("profiles").click();
+          tab("system").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("System & Sync has a pill per group", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import|Diagnostics & support|Installed mods & Safe Mode|Releases");
+          window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "hygiene" } }));
+          await wait(400);
+          check("legacy alias 'hygiene' resolves to Git & Code and highlights Repository hygiene", !panel("git").hidden && currentPill()?.textContent.includes("Repository hygiene"));
           tab("agents").click();
           await wait(60);
           await wait(1500);

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "settings", "AgentsSettingsPanel.svelte"),
   "utf8",
 );
 

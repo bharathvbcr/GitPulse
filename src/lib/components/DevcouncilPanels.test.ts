@@ -7,7 +7,7 @@ import { compile } from "svelte/compiler";
 const here = dirname(fileURLToPath(import.meta.url));
 const suite = readFileSync(join(here, "DevcouncilSuitePanel.svelte"), "utf8");
 const integration = readFileSync(join(here, "AgentIntegrationPanel.svelte"), "utf8");
-const settings = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+const settings = readFileSync(join(here, "settings", "AgentsSettingsPanel.svelte"), "utf8");
 const externalTools = readFileSync(join(here, "ExternalToolsPanel.svelte"), "utf8");
 
 describe("DevcouncilSuitePanel", () => {
@@ -110,8 +110,11 @@ describe("Settings → Agents", () => {
   it("scopes both panels to the agents section so they do not probe on every open", () => {
     // Probing spawns child processes; doing it because Settings opened on the
     // Appearance tab would cost a user who never looks at this section.
+    const modalSource = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+    expect(modalSource).toContain('active={isOpen && activeSection === "agents"}');
     const mount = settings.slice(settings.indexOf("<DevcouncilSuitePanel"));
-    expect(mount).toContain('activeSection === "agents"');
+    expect(mount).toContain("{active}");
+    expect(mount).toContain("repoPath={active ? $repoStore.currentPath : null}");
   });
 
   it("displays Manvi's BrandMark on the manvi CLI row", () => {

@@ -17,7 +17,7 @@ import { listedModel, type AgentModelCatalog, type CatalogState } from "../termi
 
 const here = dirname(fileURLToPath(import.meta.url));
 const row = readFileSync(join(here, "AgentModelSettings.svelte"), "utf8");
-const modal = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+const modal = readFileSync(join(here, "settings", "AgentsSettingsPanel.svelte"), "utf8");
 const markup = row.slice(row.indexOf("</script>"));
 
 describe("agent models", () => {

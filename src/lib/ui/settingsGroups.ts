@@ -6,7 +6,7 @@ import type { SettingsSectionId } from "./settingsSections";
  *
  * The catalog answers "which controls exist" and the rail answers "which
  * pages exist". Neither says what a page holds until it is scrolled through,
- * and the long pages (Appearance, Agents, Keep Awake) run to two dozen
+ * and the long pages (Appearance, Agents, Power & Privacy) run to two dozen
  * controls. These groups are the pills across the top of each page and the
  * lines of the rail's hover tooltip.
  *
@@ -29,6 +29,7 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
+  // 1. Appearance
   { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
   { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
   { section: "appearance", label: "Colors", settings: ["accent"] },
@@ -41,10 +42,65 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
+  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+
+  // 2. Workspace & Views
   {
-    section: "appearance",
-    label: "Terminal",
+    section: "workspace",
+    label: "Background and startup",
+    settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
+  },
+  {
+    section: "workspace",
+    label: "Header and views",
+    settings: ["header-labels", "diagnostics-button", "view-visibility", "view-sections"],
+  },
+  {
+    section: "workspace",
+    label: "Status bar",
+    settings: ["status-bar", "language-bar", "harness-badges", "workspace-chrome"],
+  },
+  {
+    section: "workspace",
+    label: "Repository tabs",
+    settings: ["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"],
+  },
+  {
+    section: "workspace",
+    label: "Feature toggles",
+    settings: ["features-views", "features-sections", "features-surfaces", "features-hide", "features-background"],
+  },
+
+  // 3. Git & Code
+  {
+    section: "git",
+    label: "Commit graph",
+    settings: ["graph-width", "ref-scope", "graph-avatars", "github-avatars"],
+  },
+  {
+    section: "git",
+    label: "Diff and code",
+    settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace", "tab-width", "preferred-editor"],
+  },
+  {
+    section: "git",
+    label: "Repository analysis",
+    settings: ["auto-github-alerts", "auto-coverage"],
+  },
+  {
+    section: "git",
+    label: "Repository hygiene",
+    settings: ["hygiene-defaults", "global-cleaner"],
+  },
+
+  // 4. Terminal & Shortcuts
+  { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
+  { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
+  {
+    section: "terminal",
+    label: "Input & rendering",
     settings: [
+      "terminal-input",
       "terminal-screen-reader",
       "terminal-gpu",
       "terminal-option-as-meta",
@@ -54,49 +110,9 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-scrollback",
     ],
   },
-  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+  { section: "terminal", label: "Keybindings", settings: ["keybindings-editor"] },
 
-  {
-    section: "layout",
-    label: "Background and startup",
-    settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
-  },
-  { section: "layout", label: "Header", settings: ["header-labels", "diagnostics-button"] },
-  { section: "layout", label: "Status bar", settings: ["status-bar", "language-bar", "harness-badges"] },
-  {
-    section: "layout",
-    label: "Repository tabs",
-    settings: ["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"],
-  },
-  { section: "layout", label: "Workspace frame & widgets", settings: ["workspace-chrome"] },
-
-  { section: "views", label: "Views in the header", settings: ["view-visibility"] },
-  { section: "views", label: "Order, sections & surfaces", settings: ["view-sections"] },
-
-  { section: "features", label: "Views", settings: ["features-views"] },
-  { section: "features", label: "Sections", settings: ["features-sections"] },
-  { section: "features", label: "Surfaces", settings: ["features-surfaces"] },
-  { section: "features", label: "Interface elements", settings: ["features-hide"] },
-  { section: "features", label: "Background work", settings: ["features-background"] },
-
-  { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
-  { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
-  { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
-  { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
-  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
-  { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
-
-  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
-  { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
-
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
-  { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
-
-  { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
-  { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
-
-  { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
-
+  // 5. Agents & AI
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
     section: "agents",
@@ -106,7 +122,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
@@ -129,23 +144,20 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
-  { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
-  { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
-  { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
-  { section: "permissions", label: "Never requested", settings: ["permissions-privacy-label"] },
-
-  { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
-  { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
-
-  { section: "awake", label: "Session status", settings: ["awake-session-control"] },
-  { section: "awake", label: "Lid-closed setup", settings: ["awake-setup"] },
+  // 6. Power & Privacy
+  { section: "privacy", label: "Install & signing", settings: ["permissions-environment"] },
+  { section: "privacy", label: "System permissions", settings: ["permissions-macos"] },
+  { section: "privacy", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
+  { section: "privacy", label: "Never requested", settings: ["permissions-privacy-label"] },
+  { section: "privacy", label: "Session status", settings: ["awake-session-control"] },
+  { section: "privacy", label: "Lid-closed setup", settings: ["awake-setup"] },
   {
-    section: "awake",
+    section: "privacy",
     label: "Session and screen",
     settings: ["awake-default-duration", "awake-auto-agents", "awake-keep-screen", "awake-tray-countdown"],
   },
   {
-    section: "awake",
+    section: "privacy",
     label: "When the lid closes",
     settings: [
       "awake-darken-display",
@@ -157,11 +169,24 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "awake-app-nap",
     ],
   },
-  { section: "awake", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
-  { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
-  { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
+  { section: "privacy", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
+  { section: "privacy", label: "Browser throttling", settings: ["awake-browser-throttling"] },
+  { section: "privacy", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
 
-  { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  // 7. System & Sync
+  { section: "system", label: "Workspace presets", settings: ["profiles-presets"] },
+  {
+    section: "system",
+    label: "Export & import",
+    settings: ["profiles-portable", "config-portability", "workspace-importer"],
+  },
+  {
+    section: "system",
+    label: "Diagnostics & support",
+    settings: ["diagnostics-bundle", "crash-reports"],
+  },
+  { section: "system", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
+  { section: "system", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

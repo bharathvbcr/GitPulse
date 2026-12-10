@@ -109,7 +109,7 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
   });
 
   it("the Agents plugin copy names the integrations, uses <code> not backticks, and has a pending state", () => {
-    const settings = read("SettingsModal.svelte");
+    const settings = read("settings/AgentsSettingsPanel.svelte");
     expect(settings).not.toContain("native Codex plugin package");
     // The host list is hard-coded in SettingsModal.svelte, not derived from the
     // plugin's manifests, so a host added or dropped in plugins/waylode has to be
@@ -134,7 +134,7 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
 });
 
 describe("Launch at login row (SO-5)", () => {
-  const settings = read("SettingsModal.svelte");
+  const settings = read("settings/WorkspaceSettingsPanel.svelte");
 
   it("is seeded as loading, not as an unreadable plugin", () => {
     expect(settings).toContain('$state<LaunchAtLogin>({ state: "loading" })');
@@ -159,8 +159,10 @@ describe("Run setup from Settings (SO-3)", () => {
   });
 
   it("points the Run setup button at that function, not a bare dispatch", () => {
-    expect(settings).toContain("onclick={runToolsSetup}");
-    expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
+    const agentsPanel = read("settings/AgentsSettingsPanel.svelte");
+    expect(settings).toContain("onRunToolsSetup={runToolsSetup}");
+    expect(agentsPanel).toContain("onclick={onRunToolsSetup}");
+    expect(agentsPanel).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {

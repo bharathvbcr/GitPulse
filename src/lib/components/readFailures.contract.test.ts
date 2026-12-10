@@ -27,7 +27,7 @@ describe("ft-038e6ba5 wiring", () => {
   });
 
   it("Launch at login renders unknown distinctly from Off", () => {
-    const modal = read("SettingsModal.svelte");
+    const modal = read("settings/WorkspaceSettingsPanel.svelte");
     // The unknown/off distinction moved out of the template into
     // describeLaunchAtLogin (pinned in launchAtLogin.test.ts); the modal must
     // render through it and still never collapse an unreadable setting to off.
