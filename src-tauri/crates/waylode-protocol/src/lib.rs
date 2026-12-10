@@ -13,3 +13,6 @@ pub mod uniffi_api;
 pub mod wire;
 
 pub use error::{ProtocolError, Result};
+
+#[cfg(feature = "uniffi")]
+uniffi::setup_scaffolding!();

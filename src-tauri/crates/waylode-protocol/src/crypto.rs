@@ -107,6 +107,7 @@ pub enum RevocationPolicy<'a> {
 
 /// Relay HTTP/WS authentication headers produced by [`sign_relay_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct RelayAuthHeaders {
     /// Device identifier (`X-GitPulse-Device`).
     pub device_id: String,

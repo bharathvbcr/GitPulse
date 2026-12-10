@@ -1000,7 +1000,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
 
     let host_cert_json = serde_json::to_string(&host_cert).unwrap();
     let mobile_cert_json = serde_json::to_string(&mobile_cert).unwrap();
-    let mut init = uniffi_api::tunnel_initiator_new(
+    let init = uniffi_api::tunnel_initiator_new(
         &MOBILE_X_SECRET,
         &host_cert_json,
         &identity_pub,
@@ -1011,7 +1011,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         9,
     )
     .unwrap();
-    let mut resp = uniffi_api::tunnel_responder_new(
+    let resp = uniffi_api::tunnel_responder_new(
         &HOST_X_SECRET,
         &mobile_cert_json,
         &identity_pub,
@@ -1026,8 +1026,8 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
     resp.read_message(&m1).unwrap();
     let m2 = resp.write_message(&[]).unwrap();
     init.read_message(&m2).unwrap();
-    let mut client = init.into_transport().unwrap();
-    let mut host = resp.into_transport().unwrap();
+    let client = init.into_transport().unwrap();
+    let host = resp.into_transport().unwrap();
 
     let events = vec![
         ControlPlaneEvent::InboxSnapshot {
@@ -1146,8 +1146,8 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
 
     for event in events {
         let encoded = serde_json::to_vec(&event).unwrap();
-        let ct = uniffi_api::tunnel_encrypt(&mut host, &encoded).unwrap();
-        let pt = uniffi_api::tunnel_decrypt(&mut client, &ct).unwrap();
+        let ct = uniffi_api::tunnel_encrypt(&host, &encoded).unwrap();
+        let pt = uniffi_api::tunnel_decrypt(&client, &ct).unwrap();
         let decoded: ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
         assert_eq!(decoded, event);
     }
