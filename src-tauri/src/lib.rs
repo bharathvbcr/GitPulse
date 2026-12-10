@@ -226,6 +226,9 @@ fn install_lease_links() {
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
+    if let Err(error) = hooks::guard_wrapper::ensure_guard_links(&config, &hook) {
+        log::warn!(target: "hooks", "command guard links not installed: {error}");
+    }
 }
 
 #[cfg(feature = "gui")]
