@@ -3015,12 +3015,7 @@ impl RunnerService {
         // Everything that would be sent is built and checked for secrets before
         // the first ssh call: a refused send has opened no connection.
         let now = self.now_ms();
-        let built = local_bundle::build_snapshot_into(
-            &repo,
-            &hidden,
-            u64::try_from(now).unwrap_or(0),
-            true,
-        )?;
+        let built = local_bundle::build_snapshot_into(&repo, &hidden, true)?;
         let session = Session {
             id: sid.clone(),
             repo_path: repo.to_string_lossy().into_owned(),
