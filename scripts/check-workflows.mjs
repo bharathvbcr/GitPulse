@@ -756,6 +756,38 @@ export const RELEASE_GATE_ALLOWLIST = [
     reason:
       "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts. The job itself is dispatch-only.",
   },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Publish Linux E2E Summary",
+    key: "if",
+    reason:
+      "Post-test diagnostics step that writes the step summary even when an earlier E2E step failed; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-linux",
+    step: "Upload Linux E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Post-test artifact upload step that preserves screenshots and logs on failure; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Publish Windows E2E Summary",
+    key: "if",
+    reason:
+      "Post-test diagnostics step that writes the step summary even when an earlier E2E step failed; it never skips a test or masks a failed job status.",
+  },
+  {
+    workflow: "e2e-desktop.yml",
+    job: "e2e-windows",
+    step: "Upload Windows E2E Screenshots And Summaries",
+    key: "if",
+    reason:
+      "Post-test artifact upload step that preserves screenshots and logs on failure; it never skips a test or masks a failed job status.",
+  },
 ];
 
 const ALLOW_KEYS = new Set(["if", "continue-on-error", "needs", "matrix.exclude", "uses"]);
@@ -794,10 +826,17 @@ export function trustedWorkflowNames(source) {
       }),
     );
   }
+  for (const match of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+Object\.keys\(\s*REQUIRED_WORKFLOW_JOBS\s*\)\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
+    const block = /export\s+const\s+REQUIRED_WORKFLOW_JOBS\s*=\s*Object\.freeze\(\s*\{([\s\S]*?)\n\}\s*\)\s*;/.exec(code)?.[1];
+    if (!block) throw new Error("REQUIRED_WORKFLOW_JOBS definition could not be read");
+    const keys = [...block.matchAll(/^\s*(["'])([^"']+)\1\s*:/gm)].map((m) => checked(m[2]));
+    if (keys.length === 0) throw new Error("REQUIRED_WORKFLOW_JOBS defines no workflow keys");
+    sites.push(keys);
+  }
   for (const match of code.matchAll(/(?<!function\s)\brequireSuccessfulPushRun\(\s*(["'])([^"']+)\1\s*\)/g)) sites.push([checked(match[2])]);
   if (mentions - definitions === 0) throw new Error("no call site of requireSuccessfulPushRun was found");
   if (sites.length !== mentions - definitions) {
-    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call or a `for (const w of [\"a.yml\", ...])` loop");
+    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call, a `for (const w of [\"a.yml\", ...])` loop, or a `for (const w of Object.keys(REQUIRED_WORKFLOW_JOBS))` loop");
   }
   return { workflows: [...new Set(sites.flat())].sort(), sites };
 }

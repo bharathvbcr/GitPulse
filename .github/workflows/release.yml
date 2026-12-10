@@ -97,29 +97,48 @@ jobs:
       - name: Changelog Has Notes For This Tag
         run: bun run release:notes -- --tag "$RELEASE_TAG"
 
-  # Every repository gate and the full test suites, on the tagged commit. This
-  # job runs beside the platform builds, not in front of them: nothing it checks
-  # is an input to a build, the build jobs hold no token and can write nowhere,
-  # and `prepare`, the first job that can write to the release, needs this job.
-  # So a failure here still stops the release before anything is uploaded; what
-  # it no longer does is hold the builds back. In release run 47635513607 this
-  # work took 86 minutes and the macOS build 189, one after the other.
-  tests:
-    name: Pre-flight Tests
+  # Fail fast before any build or sharded test job starts if the tagged commit
+  # lacks green push runs for ci.yml, coverage.yml, and e2e-desktop.yml.
+  # Read-only: holds no write token and creates no draft.
+  provenance:
+    name: Verify CI & E2E Provenance
     needs: [preflight]
     runs-on: ubuntu-latest
-    # Measured while these steps were part of preflight: 99m57s in run
-    # 47562712800 (2026-12-05), with the Rust Unit & Integration Tests step at
-    # 68m38s, and 85m48s in run 47635513607 (2026-12-06), with that step at
-    # 66m18s. 120 minutes left 17% headroom over the slower run; 180 leaves 80%.
-    # The limit is a ceiling, not a target.
-    timeout-minutes: 180
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
     steps:
-      # Checked out by tag name, exactly as these steps were when they were part
-      # of preflight, and then compared with the commit preflight identified, so
-      # a tag moved in between stops the job. (Checking out the commit output
-      # itself reads as an untrusted checkout to CodeQL's cache-poisoning query,
-      # the rule of alert 269; what runs here is what preflight ran before.)
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Require Green CI, Coverage, And Desktop E2E
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-state.mjs ready
+
+  # Fast frontend checks and repository contract gates on the tagged commit,
+  # running in parallel with the sharded Rust tests and platform builds once
+  # provenance passes. Holds no token and can write nowhere.
+  tests-frontend:
+    name: Pre-flight Tests (Frontend & Contracts)
+    needs: [preflight, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Checked out by tag name and then compared with the commit preflight
+      # identified, so a tag moved in between stops the job.
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -152,40 +171,11 @@ jobs:
         with:
           bun-version-file: package.json
 
-      - name: Install System Dependencies (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
-
-      - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: '1.100.0'
-          components: clippy, rustfmt
-
-      - name: Key the Rust cache to this runner image
-        shell: bash
-        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
-          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
-          save-if: ${{ github.event_name == 'push' }}
-          cache-on-failure: true
-
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
 
       # Hosted runners build the embedded reader; validate the vendored schema
-      # before building the pinned external devmap CLI below.
+      # before the Rust jobs build the pinned external devmap CLI.
       - name: Vendored Schema Gate
         run: bun run check:vendor-schema -- --allow-missing-cli
 
@@ -201,8 +191,8 @@ jobs:
       - name: Brand Assets Parity Check
         run: bun run check:brand-assets
 
-      # Repeat local build checks on the tag; prepare also requires successful
-      # cross-platform CI and coverage runs for this exact commit.
+      # Repeat local build checks on the tag; provenance and prepare also require
+      # successful cross-platform CI, coverage, and desktop E2E runs for this commit.
       - name: Frontend Svelte Check
         run: bun run check
 
@@ -211,6 +201,89 @@ jobs:
 
       - name: Frontend Timezone & DST Tests (Vitest)
         run: bun run test:tz
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+  # Sharded Linux Rust tests on the tagged commit, matching ci.yml's 3-shard
+  # nextest partitioning (`--profile ci` keeps `test-threads = 1` so sidecar
+  # and shebang fixtures do not starve on shared runners).
+  tests-rust:
+    name: Pre-flight Tests (Rust, shard ${{ matrix.shard }}/3)
+    needs: [preflight, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: release-tests-${{ runner.os }}
+          # A manual dispatch runs in the default branch's cache scope while building
+          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
 
       - name: Frontend Vite Build
         run: bun run build
@@ -245,8 +318,8 @@ jobs:
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
       # Two lib tests drive a real `manvi` under its default gate; build from
-      # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail
-      # with "No MANVI harness is installed".
+      # pinned MANVI_REV (reusing ci.yml's cache key) so the tag-time shards do
+      # not fail with "No MANVI harness is installed".
       - name: Check out Manvi at MANVI_REV
         shell: bash
         run: |
@@ -287,6 +360,121 @@ jobs:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
+      - name: Rust Unit & Integration Tests (nextest shard)
+        shell: bash
+        run: xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
+
+      - name: Upload this shard's report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-junit-linux-shard-${{ matrix.shard }}
+          path: src-tauri/target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  # Rust lint, companion crate suites, doctests, and the unpartitioned nextest
+  # list used by tests-complete to prove every listed test ran exactly once.
+  tests-rust-extras:
+    name: Pre-flight Tests (Rust lint, companion crates, doctests & list)
+    needs: [preflight, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to test a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: release-tests-${{ runner.os }}
+          save-if: ${{ github.event_name == 'push' }}
+          cache-on-failure: true
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.150
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/devmap" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       - name: Rust Cargo Format Check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
@@ -320,20 +508,76 @@ jobs:
       - name: Terminal State Crate Tests
         run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
-      - name: Rust Unit & Integration Tests
-        # Match ci.yml: --locked refuses a lockfile the tree would rewrite,
-        # --no-fail-fast reports every failing binary rather than stopping at
-        # the first, --nocapture keeps panic text on the job log, and
-        # --test-threads=1 keeps sidecar hello and shebang fixtures inside
-        # their deadlines. Four-way fan-out still starves them locally.
-        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1
+      - name: Rust Doctests
+        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+
+      - name: List the whole Rust suite
+        shell: bash
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+
+      - name: Upload the suite list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-nextest-list-linux
+          path: nextest-list.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Completeness gate for the sharded tag-time tests: fails unless the 3 Rust
+  # shards between them ran every listed test exactly once. Carries no job-level
+  # `if` so a skipped gate can never appear green.
+  tests-complete:
+    name: Pre-flight Tests (All Shards Complete)
+    needs: [preflight, provenance, tests-frontend, tests-rust, tests-rust-extras]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Confirm Checkout Is The Preflight Commit
+        env:
+          PREFLIGHT_COMMIT: ${{ needs.preflight.outputs.commit }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          echo "Preflight commit : $PREFLIGHT_COMMIT"
+          echo "Checked out      : $head"
+          if [ "$head" != "$PREFLIGHT_COMMIT" ]; then
+            echo "::error::The tag moved after preflight — refusing to verify a different commit."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download the Linux suite list
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-nextest-list-linux
+          path: shards/list-linux
+
+      - name: Download the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-junit-linux-shard-*
+          path: shards
+
+      - name: Every listed Linux test ran in exactly one shard
+        run: node scripts/check-shard-coverage.mjs --list shards/list-linux/nextest-list.json --shards 3 shards/release-junit-linux-shard-1/junit.xml shards/release-junit-linux-shard-2/junit.xml shards/release-junit-linux-shard-3/junit.xml
 
   prepare:
     name: Prepare Verified Draft
-    # The first job that can write to the release. It waits for the tests, and it
-    # is what every later write job needs, so nothing reaches the draft from a
-    # commit whose tests failed.
-    needs: [preflight, tests]
+    # The first job that can write to the release. It waits for provenance and
+    # the sharded test completeness gate, and it is what every later write job
+    # needs, so nothing reaches the draft from a commit whose tests or E2E failed.
+    needs: [preflight, provenance, tests-complete]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -362,11 +606,10 @@ jobs:
     name: Build (${{ matrix.platform }})
     permissions:
       contents: read
-    # Starts as soon as the tag is identified, beside the tests. It needs
-    # neither them nor the draft: it holds no token, reads only the tagged
-    # commit, and leaves its installers as workflow artifacts. `publish` is
-    # the job that needs both this one and the tests.
-    needs: [preflight]
+    # Starts as soon as preflight and provenance pass, beside the sharded tests.
+    # It holds no token, reads only the tagged commit, and leaves its installers
+    # as workflow artifacts. `publish` waits for both this one and tests-complete.
+    needs: [preflight, provenance]
     strategy:
       fail-fast: false
       matrix:
@@ -557,8 +800,10 @@ jobs:
     name: Build Frontend (macOS)
     permissions:
       contents: read
-    needs: [preflight]
-    runs-on: macos-latest
+    needs: [preflight, provenance]
+    # Pure Node/Bun Vite bundling: running on ubuntu-latest avoids macOS runner
+    # queue waits before the two macOS compile jobs can start.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
       dist_sha256: ${{ steps.stage.outputs.sha256 }}
@@ -633,9 +878,9 @@ jobs:
         triple: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-latest
     # Cold, with the release profile's single codegen unit. The slowest of the
-    # four compile jobs in the two probe runs took 116.6 minutes; 150 is 29% above
-    # it. A ceiling, not a target.
-    timeout-minutes: 150
+    # four compile jobs in the two probe runs took 116.6 minutes; 210 leaves
+    # generous headroom against runner variance. A ceiling, not a target.
+    timeout-minutes: 210
     steps:
       # By tag, then compared with the commit preflight identified: see the
       # tests job for why the commit output is not checked out directly.
@@ -910,7 +1155,7 @@ jobs:
 
   publish:
     name: Publish Draft Installers
-    needs: [preflight, tests, prepare, release, macos-bundle]
+    needs: [preflight, provenance, tests-complete, prepare, release, macos-bundle]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Holds contents: write solely to verify the prepared draft identity and
@@ -1012,7 +1257,7 @@ jobs:
   # uploads on a rerun and never touches an installer.
   attest:
     name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+    needs: [preflight, provenance, tests-complete, prepare, release, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -1084,7 +1329,7 @@ jobs:
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, provenance, tests-frontend, tests-rust, tests-rust-extras, tests-complete, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1111,7 +1356,11 @@ jobs:
         run: |
           set -euo pipefail
           echo "preflight job result: ${{ needs.preflight.result }}"
-          echo "tests job result: ${{ needs.tests.result }}"
+          echo "provenance job result: ${{ needs.provenance.result }}"
+          echo "tests-frontend job result: ${{ needs.tests-frontend.result }}"
+          echo "tests-rust job aggregate result: ${{ needs.tests-rust.result }}"
+          echo "tests-rust-extras job result: ${{ needs.tests-rust-extras.result }}"
+          echo "tests-complete job result: ${{ needs.tests-complete.result }}"
           echo "prepare job result: ${{ needs.prepare.result }}"
           echo "release job aggregate result: ${{ needs.release.result }}"
           echo "macOS frontend job result: ${{ needs.macos-frontend.result }}"
@@ -1123,8 +1372,12 @@ jobs:
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
             exit 1
           fi
-          if [ "${{ needs.tests.result }}" != "success" ]; then
-            echo "::error::Pre-flight tests concluded ${{ needs.tests.result }}. This run uploaded nothing for $RELEASE_TAG — do not publish it."
+          if [ "${{ needs.provenance.result }}" != "success" ]; then
+            echo "::error::Provenance check concluded ${{ needs.provenance.result }} (missing green CI, coverage, or desktop E2E push run). No release was built for $RELEASE_TAG — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.tests-frontend.result }}" != "success" ] || [ "${{ needs.tests-rust.result }}" != "success" ] || [ "${{ needs.tests-rust-extras.result }}" != "success" ] || [ "${{ needs.tests-complete.result }}" != "success" ]; then
+            echo "::error::Tag-time tests did not finish (frontend ${{ needs.tests-frontend.result }}, rust ${{ needs.tests-rust.result }}, extras ${{ needs.tests-rust-extras.result }}, complete ${{ needs.tests-complete.result }}). This run uploaded nothing for $RELEASE_TAG — do not publish it."
             exit 1
           fi
           if [ "${{ needs.prepare.result }}" != "success" ]; then
