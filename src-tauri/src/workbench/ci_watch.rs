@@ -77,6 +77,7 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
+const RELAXED_SWEEP_PERIOD: Duration = Duration::from_secs(30);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
 
 /// A run the watcher is following: where it works and what CI should say about it.
@@ -308,6 +309,16 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// True when the last cached watch set has no candidate runs to track
+    /// (or no watch set has been loaded yet) and no finished results are queued
+    /// for retry.
+    pub(crate) fn watch_set_is_empty(&self) -> bool {
+        self.watch
+            .as_ref()
+            .is_none_or(|set| set.candidates.is_empty())
+            && self.retry.is_empty()
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -1051,6 +1062,37 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Opens (or reuses) the watcher's profile store only when CI watch is enabled.
+/// When disabled, drops any held handle immediately and skips `watcher_store()`.
+pub(crate) fn watcher_store_if_enabled<'a>(
+    enabled: bool,
+    host: &WorkbenchState,
+    held: &'a mut Option<(Store, super::store_probe::FileId)>,
+) -> Option<&'a Store> {
+    if !enabled {
+        *held = None;
+        return None;
+    }
+    watcher_store(host, held)
+}
+
+/// Selects the sleep duration between CI watch sweeps.
+///
+/// Stretches from 5 seconds to 30 seconds when disabled, or when the app is
+/// hibernated/hidden and the watch set has no runs to follow.
+pub(crate) fn sweep_sleep_period(
+    enabled: bool,
+    hibernated: bool,
+    on_screen: bool,
+    watch_set_empty: bool,
+) -> Duration {
+    if !enabled || ((hibernated || !on_screen) && watch_set_empty) {
+        RELAXED_SWEEP_PERIOD
+    } else {
+        SWEEP_PERIOD
+    }
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
@@ -1062,12 +1104,18 @@ pub(crate) fn install(host: WorkbenchState) {
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
+            let open = watcher_store_if_enabled(enabled, &host, &mut held);
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            let sleep_for = sweep_sleep_period(
+                enabled,
+                crate::sysload::sampler::is_app_hibernated(),
+                super::external_changes::is_main_window_on_screen(),
+                watcher.watch_set_is_empty(),
+            );
+            std::thread::sleep(sleep_for);
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
@@ -1128,5 +1176,92 @@ mod watcher_store_tests {
             assert!(watcher_store(&host, &mut held).is_none());
             assert!(held.is_none());
         }
+    }
+
+    #[test]
+    fn disabled_ci_watch_skips_watcher_store_and_drops_held_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+
+        // While disabled from the start, watcher_store is skipped and nothing is opened.
+        let mut held = None;
+        assert!(watcher_store_if_enabled(false, &host, &mut held).is_none());
+        assert!(held.is_none());
+
+        // Enabling opens and caches the store.
+        assert!(watcher_store_if_enabled(true, &host, &mut held).is_some());
+        assert!(held.is_some());
+
+        // Disabling drops the held handle immediately and skips watcher_store.
+        assert!(watcher_store_if_enabled(false, &host, &mut held).is_none());
+        assert!(held.is_none());
+    }
+
+    #[test]
+    fn sweep_sleep_period_relaxes_when_disabled_or_hibernated_with_empty_watch_set() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = Reset;
+
+        let watcher = Watcher::default();
+        assert!(watcher.watch_set_is_empty());
+
+        // Disabled always stretches to 30s, even while active and on-screen.
+        assert_eq!(
+            sweep_sleep_period(false, false, true, false),
+            RELAXED_SWEEP_PERIOD
+        );
+
+        // Active & on-screen uses normal 5s cadence.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            sweep_sleep_period(
+                true,
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                watcher.watch_set_is_empty(),
+            ),
+            SWEEP_PERIOD
+        );
+
+        // Hibernated with empty watch_set stretches to 30s.
+        crate::sysload::sampler::set_app_hibernated(true);
+        assert_eq!(
+            sweep_sleep_period(
+                true,
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                watcher.watch_set_is_empty(),
+            ),
+            RELAXED_SWEEP_PERIOD
+        );
+
+        // Hidden (off-screen) with empty watch_set stretches to 30s.
+        assert_eq!(
+            sweep_sleep_period(true, false, false, true),
+            RELAXED_SWEEP_PERIOD
+        );
+
+        // Hibernated/hidden with non-empty watch_set keeps normal 5s cadence.
+        assert_eq!(sweep_sleep_period(true, true, false, false), SWEEP_PERIOD);
+
+        // Waking from hibernation restores normal 5s cadence.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            sweep_sleep_period(
+                true,
+                crate::sysload::sampler::is_app_hibernated(),
+                true,
+                watcher.watch_set_is_empty(),
+            ),
+            SWEEP_PERIOD
+        );
     }
 }

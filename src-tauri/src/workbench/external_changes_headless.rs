@@ -6,3 +6,8 @@
 
 /// Nothing waits on a window here.
 pub(crate) fn wake() {}
+
+/// A headless build has no main window on screen.
+pub(crate) fn is_main_window_on_screen() -> bool {
+    false
+}
