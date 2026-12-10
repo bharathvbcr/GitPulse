@@ -10,6 +10,7 @@
     "ios": "expo run:ios",
     "prebuild": "expo prebuild",
     "build:ffi": "bash ./scripts/build-rust-ffi.sh",
+    "verify:ffi": "bash ./scripts/verify-rust-ffi.sh",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"

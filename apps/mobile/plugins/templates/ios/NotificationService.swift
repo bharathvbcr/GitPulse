@@ -132,12 +132,59 @@ final class NotificationService: UNNotificationServiceExtension {
         #endif
     }
 
+    private func resolvedKeychainAccessGroup() throws -> String {
+        if let rawPrefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String {
+            let trimmed = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && !trimmed.contains("$(") {
+                let normalized = trimmed.hasSuffix(".") ? trimmed : "\(trimmed)."
+                return "\(normalized)\(Self.appGroup)"
+            }
+        }
+        if let probedPrefix = Self.probeAppIdentifierPrefixFromKeychain() {
+            return "\(probedPrefix)\(Self.appGroup)"
+        }
+        throw NseError.missingIdentityKey
+    }
+
+    private static func probeAppIdentifierPrefixFromKeychain() -> String? {
+        let probeAccount = "gitpulse.nse.keychain.prefix.probe"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: probeAccount,
+            kSecReturnAttributes as String: true,
+        ]
+        var result: CFTypeRef?
+        var status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: probeAccount,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: Data([0x01]),
+            ]
+            SecItemAdd(addQuery as CFDictionary, nil)
+            status = SecItemCopyMatching(query as CFDictionary, &result)
+            SecItemDelete(addQuery as CFDictionary)
+        }
+        guard status == errSecSuccess,
+              let attrs = result as? [String: Any],
+              let group = attrs[kSecAttrAccessGroup as String] as? String,
+              let dotIndex = group.firstIndex(of: ".")
+        else {
+            return nil
+        }
+        return String(group[...dotIndex])
+    }
+
     private func loadSharedKeychainItem(account: String) throws -> Data {
+        let accessGroup = try resolvedKeychainAccessGroup()
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.appGroup,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]

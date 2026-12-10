@@ -13,3 +13,5 @@ pub mod uniffi_api;
 pub mod wire;
 
 pub use error::{ProtocolError, Result};
+
+uniffi::setup_scaffolding!();

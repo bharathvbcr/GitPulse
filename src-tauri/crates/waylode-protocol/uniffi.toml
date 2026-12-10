@@ -1,0 +1,9 @@
+[bindings.swift]
+module_name = "WaylodeProtocol"
+ffi_module_name = "WaylodeProtocolFFI"
+ffi_module_filename = "WaylodeProtocolFFI"
+cdylib_name = "waylode_protocol"
+
+[bindings.kotlin]
+package_name = "uniffi.waylode_protocol"
+cdylib_name = "waylode_protocol"

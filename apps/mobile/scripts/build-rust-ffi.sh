@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Build Rust FFI native libraries (`src-tauri/crates/waylode-protocol`) for Waylode Mobile:
-#   - host:    macOS/Linux host `staticlib` + `cdylib` verification build
-#   - ios:     `WaylodeProtocol.xcframework` -> modules/waylode-crypto/ios/Frameworks/
+#   - host:    macOS/Linux host `staticlib` + `cdylib` verification build + UniFFI bindgen check
+#   - ios:     `WaylodeProtocol.xcframework` + Swift bindings -> modules/waylode-crypto/ios/
 #   - android: `libwaylode_protocol.so` (arm64-v8a, armeabi-v7a, x86_64) via `cargo ndk`
-#              -> modules/waylode-crypto/android/src/main/jniLibs/
+#              + Kotlin JNA bindings -> modules/waylode-crypto/android/src/main/
 #
 # Usage:
 #   ./scripts/build-rust-ffi.sh [--platform host|ios|android|all] [--debug|--release] [--check]
@@ -15,12 +15,20 @@ MOBILE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${MOBILE_ROOT}/../.." && pwd)"
 CRATE_DIR="${REPO_ROOT}/src-tauri/crates/waylode-protocol"
 CRATE_MANIFEST="${CRATE_DIR}/Cargo.toml"
+UNIFFI_CONFIG="${CRATE_DIR}/uniffi.toml"
 TARGET_DIR="${CRATE_DIR}/target"
 
-IOS_FRAMEWORKS_DIR="${MOBILE_ROOT}/modules/waylode-crypto/ios/Frameworks"
+IOS_MODULE_DIR="${MOBILE_ROOT}/modules/waylode-crypto/ios"
+IOS_FRAMEWORKS_DIR="${IOS_MODULE_DIR}/Frameworks"
+IOS_GENERATED_SWIFT_DIR="${IOS_MODULE_DIR}/Generated"
 IOS_XCFRAMEWORK_OUT="${IOS_FRAMEWORKS_DIR}/WaylodeProtocol.xcframework"
+IOS_BINDGEN_STAGE="${TARGET_DIR}/uniffi-swift-stage"
 IOS_HEADERS_STAGE="${TARGET_DIR}/xcframework-headers"
-ANDROID_JNILIBS_OUT="${MOBILE_ROOT}/modules/waylode-crypto/android/src/main/jniLibs"
+HOST_BINDGEN_STAGE="${TARGET_DIR}/uniffi-host-stage"
+
+ANDROID_MAIN_DIR="${MOBILE_ROOT}/modules/waylode-crypto/android/src/main"
+ANDROID_JNILIBS_OUT="${ANDROID_MAIN_DIR}/jniLibs"
+ANDROID_KOTLIN_OUT="${ANDROID_MAIN_DIR}/java"
 
 PLATFORM="all"
 PROFILE="release"
@@ -101,13 +109,81 @@ ensure_rust_targets() {
   fi
 }
 
+# Build and run the pinned in-crate `uniffi-bindgen` binary from `waylode-protocol`.
+# Fails closed if compilation or code generation fails.
+run_uniffi_bindgen() {
+  local bindgen_bin="${TARGET_DIR}/debug/uniffi-bindgen"
+  if [[ ! -x "${bindgen_bin}" ]]; then
+    echo "Building pinned in-crate uniffi-bindgen binary..."
+    cargo build --manifest-path "${CRATE_MANIFEST}" --features bindgen-cli --bin uniffi-bindgen --locked
+  fi
+  if [[ ! -x "${bindgen_bin}" ]]; then
+    echo "FAIL-CLOSED: pinned uniffi-bindgen binary missing at ${bindgen_bin}" >&2
+    exit 1
+  fi
+  (cd "${CRATE_DIR}" && "${bindgen_bin}" "$@")
+}
+
+verify_uniffi_symbols() {
+  local lib_path="$1"
+  if ! command -v nm >/dev/null 2>&1; then
+    echo "FAIL-CLOSED: 'nm' is required to verify exported UniFFI FFI symbols." >&2
+    exit 1
+  fi
+
+  local symbols
+  if [[ "${lib_path}" == *.so ]]; then
+    symbols="$(nm -D --defined-only "${lib_path}")"
+  else
+    symbols="$(nm -gU "${lib_path}")"
+  fi
+
+  local required_symbols=(
+    "uniffi_waylode_protocol_fn_func_hash_canonical"
+    "uniffi_waylode_protocol_fn_func_render_canonical_tool_input"
+    "uniffi_waylode_protocol_fn_func_build_approval_signing_bytes"
+    "uniffi_waylode_protocol_fn_func_verify_approval_decision"
+    "uniffi_waylode_protocol_fn_func_hash_steering_text"
+    "uniffi_waylode_protocol_fn_func_build_steering_signing_bytes"
+    "uniffi_waylode_protocol_fn_func_verify_steering_confirm"
+    "uniffi_waylode_protocol_fn_func_seal_preview"
+    "uniffi_waylode_protocol_fn_func_open_preview"
+    "uniffi_waylode_protocol_fn_func_sign_relay_request"
+    "uniffi_waylode_protocol_fn_func_derive_ed25519_public"
+    "uniffi_waylode_protocol_fn_func_derive_x25519_public"
+    "uniffi_waylode_protocol_fn_func_tunnel_initiator_new"
+    "uniffi_waylode_protocol_fn_func_tunnel_responder_new"
+    "uniffi_waylode_protocol_fn_func_tunnel_encrypt"
+    "uniffi_waylode_protocol_fn_func_tunnel_decrypt"
+    "uniffi_waylode_protocol_fn_method_noisehandshake_write_message"
+    "uniffi_waylode_protocol_fn_method_noisehandshake_read_message"
+    "uniffi_waylode_protocol_fn_method_noisehandshake_into_transport"
+    "uniffi_waylode_protocol_fn_method_tunnelsession_handshake_hash"
+  )
+
+  local missing=()
+  for sym in "${required_symbols[@]}"; do
+    if ! grep -q "${sym}" <<< "${symbols}"; then
+      missing+=("${sym}")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "FAIL-CLOSED: missing exported UniFFI symbol(s) in ${lib_path}:" >&2
+    printf '  - %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+  echo "Verified ${#required_symbols[@]} exported UniFFI FFI symbols in ${lib_path}"
+}
+
 print_toolchain_inventory() {
   echo "=== Waylode Rust FFI Toolchain Inventory ==="
   echo "Repo root:        ${REPO_ROOT}"
   echo "Crate manifest:   ${CRATE_MANIFEST}"
+  echo "UniFFI config:    ${UNIFFI_CONFIG}"
   echo "Cargo:            $(cargo --version 2>/dev/null || echo 'missing')"
   echo "Xcodebuild:       $(xcodebuild -version 2>/dev/null | head -n 1 || echo 'missing')"
-  echo "uniffi-bindgen:   $(command -v uniffi-bindgen 2>/dev/null || echo 'not installed')"
+  echo "uniffi-bindgen:   in-crate pinned binary (--features bindgen-cli --bin uniffi-bindgen)"
   echo "cargo-ndk:        $(command -v cargo-ndk 2>/dev/null || echo 'not installed')"
   echo "ANDROID_HOME:     ${ANDROID_HOME:-unset}"
   echo "ANDROID_NDK_HOME: ${ANDROID_NDK_HOME:-unset}"
@@ -136,40 +212,72 @@ build_host() {
   fi
 
   if [[ ! -f "${static_lib}" || -z "${dyn_lib}" ]]; then
-    echo "Expected both staticlib (.a) and cdylib (.dylib/.so) in ${out_dir}" >&2
+    echo "FAIL-CLOSED: Expected both staticlib (.a) and cdylib (.dylib/.so) in ${out_dir}" >&2
     exit 1
   fi
 
-  echo "Built host artifacts:"
-  ls -lh "${static_lib}" "${dyn_lib}"
-}
+  verify_uniffi_symbols "${dyn_lib}"
 
-prepare_ios_headers() {
-  rm -rf "${IOS_HEADERS_STAGE}"
-  mkdir -p "${IOS_HEADERS_STAGE}"
+  echo "=== Verifying Swift & Kotlin UniFFI bindgen from host library ==="
+  rm -rf "${HOST_BINDGEN_STAGE}"
+  mkdir -p "${HOST_BINDGEN_STAGE}/swift" "${HOST_BINDGEN_STAGE}/kotlin"
 
-  if command -v uniffi-bindgen >/dev/null 2>&1; then
-    local sample_lib="$1"
-    echo "Generating Swift UniFFI bindings via uniffi-bindgen..."
-    uniffi-bindgen generate \
-      --library "${sample_lib}" \
-      --language swift \
-      --out-dir "${IOS_HEADERS_STAGE}"
-  else
-    # Minimal modulemap so xcodebuild -create-xcframework produces a linkable C/Swift module
-    # even before uniffi-bindgen codegen is added to the toolchain.
-    cat > "${IOS_HEADERS_STAGE}/module.modulemap" <<'EOF'
-module WaylodeProtocolFFI {
-    header "waylode_protocol.h"
-    export *
-}
-EOF
-    cat > "${IOS_HEADERS_STAGE}/waylode_protocol.h" <<'EOF'
-#pragma once
-/* Placeholder header for src-tauri/crates/waylode-protocol staticlib XCFramework packaging.
- * Install uniffi-bindgen to emit full UniFFI Swift/C headers automatically. */
-EOF
+  run_uniffi_bindgen generate \
+    --library "${dyn_lib}" \
+    --language swift \
+    --config "${UNIFFI_CONFIG}" \
+    --out-dir "${HOST_BINDGEN_STAGE}/swift"
+
+  run_uniffi_bindgen generate \
+    --library "${dyn_lib}" \
+    --language kotlin \
+    --config "${UNIFFI_CONFIG}" \
+    --out-dir "${HOST_BINDGEN_STAGE}/kotlin"
+
+  if [[ ! -s "${HOST_BINDGEN_STAGE}/swift/WaylodeProtocol.swift" || \
+        ! -s "${HOST_BINDGEN_STAGE}/swift/WaylodeProtocolFFI.h" || \
+        ! -s "${HOST_BINDGEN_STAGE}/swift/WaylodeProtocolFFI.modulemap" ]]; then
+    echo "FAIL-CLOSED: Swift UniFFI bindgen did not produce WaylodeProtocol.swift, WaylodeProtocolFFI.h, and WaylodeProtocolFFI.modulemap" >&2
+    exit 1
   fi
+
+  if [[ ! -s "${HOST_BINDGEN_STAGE}/kotlin/uniffi/waylode_protocol/waylode_protocol.kt" ]]; then
+    echo "FAIL-CLOSED: Kotlin UniFFI bindgen did not produce uniffi/waylode_protocol/waylode_protocol.kt" >&2
+    exit 1
+  fi
+
+  echo "Built host artifacts and verified Swift + Kotlin UniFFI bindings:"
+  ls -lh "${static_lib}" "${dyn_lib}" \
+    "${HOST_BINDGEN_STAGE}/swift/WaylodeProtocol.swift" \
+    "${HOST_BINDGEN_STAGE}/swift/WaylodeProtocolFFI.h" \
+    "${HOST_BINDGEN_STAGE}/kotlin/uniffi/waylode_protocol/waylode_protocol.kt"
+}
+
+prepare_ios_bindings() {
+  local sample_lib="$1"
+  rm -rf "${IOS_BINDGEN_STAGE}" "${IOS_HEADERS_STAGE}"
+  mkdir -p "${IOS_BINDGEN_STAGE}" "${IOS_HEADERS_STAGE}" "${IOS_GENERATED_SWIFT_DIR}" "${IOS_FRAMEWORKS_DIR}"
+
+  echo "Generating Swift UniFFI bindings via pinned in-crate uniffi-bindgen..."
+  run_uniffi_bindgen generate \
+    --library "${sample_lib}" \
+    --language swift \
+    --config "${UNIFFI_CONFIG}" \
+    --out-dir "${IOS_BINDGEN_STAGE}"
+
+  local swift_file="${IOS_BINDGEN_STAGE}/WaylodeProtocol.swift"
+  local header_file="${IOS_BINDGEN_STAGE}/WaylodeProtocolFFI.h"
+  local modulemap_file="${IOS_BINDGEN_STAGE}/WaylodeProtocolFFI.modulemap"
+
+  if [[ ! -s "${swift_file}" || ! -s "${header_file}" || ! -s "${modulemap_file}" ]]; then
+    echo "FAIL-CLOSED: uniffi-bindgen failed to emit non-empty WaylodeProtocol.swift, WaylodeProtocolFFI.h, and WaylodeProtocolFFI.modulemap" >&2
+    exit 1
+  fi
+
+  cp "${header_file}" "${IOS_HEADERS_STAGE}/WaylodeProtocolFFI.h"
+  cp "${modulemap_file}" "${IOS_HEADERS_STAGE}/module.modulemap"
+  cp "${swift_file}" "${IOS_GENERATED_SWIFT_DIR}/WaylodeProtocol.swift"
+  cp "${swift_file}" "${IOS_FRAMEWORKS_DIR}/WaylodeProtocol.swift"
 }
 
 build_ios() {
@@ -204,7 +312,7 @@ build_ios() {
     lipo -create "${ios_sim_arm64}" "${ios_sim_x64}" -output "${ios_sim_lib}"
   fi
 
-  prepare_ios_headers "${ios_device_lib}"
+  prepare_ios_bindings "${ios_device_lib}"
 
   xcframework_args+=(
     -library "${ios_device_lib}" -headers "${IOS_HEADERS_STAGE}"
@@ -215,6 +323,7 @@ build_ios() {
   rm -rf "${IOS_XCFRAMEWORK_OUT}"
   xcodebuild -create-xcframework "${xcframework_args[@]}" -output "${IOS_XCFRAMEWORK_OUT}"
   echo "Built iOS XCFramework: ${IOS_XCFRAMEWORK_OUT}"
+  echo "Generated Swift bindings: ${IOS_GENERATED_SWIFT_DIR}/WaylodeProtocol.swift"
 }
 
 build_android() {
@@ -239,7 +348,7 @@ build_android() {
     exit 1
   fi
 
-  mkdir -p "${ANDROID_JNILIBS_OUT}"
+  mkdir -p "${ANDROID_JNILIBS_OUT}" "${ANDROID_KOTLIN_OUT}"
   cargo ndk \
     --manifest-path "${CRATE_MANIFEST}" \
     -t arm64-v8a \
@@ -248,8 +357,28 @@ build_android() {
     -o "${ANDROID_JNILIBS_OUT}" \
     build --lib --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 
+  local android_arm64_so="${ANDROID_JNILIBS_OUT}/arm64-v8a/libwaylode_protocol.so"
+  if [[ ! -f "${android_arm64_so}" ]]; then
+    echo "FAIL-CLOSED: expected ${android_arm64_so} after cargo-ndk build" >&2
+    exit 1
+  fi
+
+  echo "Generating Kotlin JNA UniFFI bindings via pinned in-crate uniffi-bindgen..."
+  run_uniffi_bindgen generate \
+    --library "${android_arm64_so}" \
+    --language kotlin \
+    --config "${UNIFFI_CONFIG}" \
+    --out-dir "${ANDROID_KOTLIN_OUT}"
+
+  local kotlin_out="${ANDROID_KOTLIN_OUT}/uniffi/waylode_protocol/waylode_protocol.kt"
+  if [[ ! -s "${kotlin_out}" ]]; then
+    echo "FAIL-CLOSED: Kotlin UniFFI bindgen did not produce ${kotlin_out}" >&2
+    exit 1
+  fi
+
   echo "Built Android jniLibs in: ${ANDROID_JNILIBS_OUT}"
   find "${ANDROID_JNILIBS_OUT}" -name 'libwaylode_protocol.so' -exec ls -lh {} +
+  echo "Generated Kotlin JNA bindings: ${kotlin_out}"
 }
 
 if [[ "${CHECK_ONLY}" -eq 1 ]]; then

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";
@@ -67,6 +69,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
         "keychain-access-groups": [`$(AppIdentifierPrefix)${WAYLODE_IOS_APP_GROUP}`],
       },
       infoPlist: {
+        AppIdentifierPrefix: "$(AppIdentifierPrefix)",
         NSFaceIDUsageDescription:
           "Waylode uses Face ID to authorize hardware-signed P-256 tool approval decisions and step-up terminal input.",
         NSCameraUsageDescription:
@@ -151,6 +154,32 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
     throw new Error(
       "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
     );
+  }
+
+  const resolvedCertPath = path.resolve(__dirname, updates.codeSigningCertificate);
+  const allowMissingInDev =
+    process.env.WAYLODE_ALLOW_MISSING_OTA_CERT === "1" &&
+    process.env.NODE_ENV !== "production" &&
+    process.env.EAS_BUILD_PROFILE !== "production";
+
+  if (!fs.existsSync(resolvedCertPath)) {
+    if (!allowMissingInDev) {
+      throw new Error(
+        `SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate not found on disk at "${updates.codeSigningCertificate}" (resolved: ${resolvedCertPath}).`,
+      );
+    }
+  } else {
+    const certPem = fs.readFileSync(resolvedCertPath, "utf8");
+    if (certPem.includes("PRIVATE KEY")) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be stored in codeSigningCertificate.",
+      );
+    }
+    if (!certPem.includes("-----BEGIN CERTIFICATE-----")) {
+      throw new Error(
+        `SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate at "${updates.codeSigningCertificate}" is not a valid PEM X.509 certificate.`,
+      );
+    }
   }
 
   if (

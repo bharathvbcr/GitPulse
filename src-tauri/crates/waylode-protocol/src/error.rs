@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 /// Canonical error type returned by every fallible protocol and crypto operation.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Error, Clone, PartialEq, Eq, uniffi::Error)]
 pub enum ProtocolError {
     /// Input failed boundary, syntax, or invariant validation.
     #[error("invalid input: {0}")]

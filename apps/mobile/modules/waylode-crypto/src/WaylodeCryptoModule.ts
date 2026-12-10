@@ -12,11 +12,23 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PinAccountIdentityKeyOptions,
+  type PinAccountIdentityKeyResult,
+  type PinHostEd25519PubResult,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
 } from "./WaylodeCrypto.types";
+
+/** Canonical standard base64 of exactly 32 bytes (43 chars + `=`, low 2 bits zero). */
+const CANONICAL_32_BYTE_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+function assertCanonical32ByteBase64(value: string, label: string): void {
+  if (typeof value !== "string" || !CANONICAL_32_BYTE_B64_RE.test(value)) {
+    throw new Error(`${label} must be canonical base64 of exactly 32 bytes.`);
+  }
+}
 
 let injectedBindingForTests: NativeWaylodeCryptoBinding | null = null;
 
@@ -58,6 +70,41 @@ export const WaylodeCrypto = {
   async ensureDeviceKeys(): Promise<DevicePublicKeys> {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
+    return result;
+  },
+
+  /**
+   * Pins the 32-byte Ed25519 account IdentityKey public key in native shared storage.
+   * Rejects silent overwrites unless `options.allowOverwrite === true` (explicit unpair/reset).
+   */
+  async pinAccountIdentityKey(
+    identityPubEd25519B64: string,
+    options?: PinAccountIdentityKeyOptions,
+  ): Promise<PinAccountIdentityKeyResult> {
+    assertCanonical32ByteBase64(identityPubEd25519B64, "identityPubEd25519B64");
+    const result = await resolveNativeBinding().pinAccountIdentityKey(
+      identityPubEd25519B64,
+      options,
+    );
+    assertNoRawKeyMaterial(result, "pinAccountIdentityKey");
+    return result;
+  },
+
+  /**
+   * Pins a desktop host's 32-byte Ed25519 public key in native shared storage so the
+   * iOS Notification Service Extension and Android FCM service can verify push previews.
+   */
+  async pinHostEd25519Pub(
+    hostDeviceId: string,
+    hostEd25519PubB64: string,
+  ): Promise<PinHostEd25519PubResult> {
+    const trimmedId = typeof hostDeviceId === "string" ? hostDeviceId.trim() : "";
+    if (trimmedId.length === 0 || trimmedId.length > 64 || /[\x00-\x1f\x7f]/.test(trimmedId)) {
+      throw new Error("hostDeviceId must be 1..=64 printable characters.");
+    }
+    assertCanonical32ByteBase64(hostEd25519PubB64, "hostEd25519PubB64");
+    const result = await resolveNativeBinding().pinHostEd25519Pub(trimmedId, hostEd25519PubB64);
+    assertNoRawKeyMaterial(result, "pinHostEd25519Pub");
     return result;
   },
 

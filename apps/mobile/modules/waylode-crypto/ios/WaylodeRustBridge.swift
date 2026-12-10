@@ -12,6 +12,7 @@ final class WaylodeRustBridge {
     enum BridgeError: Error, LocalizedError {
         case frameworkUnavailable(String)
         case tunnelSessionNotFound(String)
+        case invalidApprovalDecision(String)
 
         var errorDescription: String? {
             switch self {
@@ -19,9 +20,37 @@ final class WaylodeRustBridge {
                 return "WaylodeProtocol XCFramework not linked for \(fn)"
             case .tunnelSessionNotFound(let id):
                 return "Noise IK tunnel session not found: \(id)"
+            case .invalidApprovalDecision(let raw):
+                return "Invalid ApprovalDecisionKind wire value: \(raw)"
             }
         }
     }
+
+    #if canImport(WaylodeProtocol)
+    private static func toUniFFIDecision(_ raw: String) throws -> ApprovalDecisionKind {
+        switch raw {
+        case "allow_once":
+            return .allowOnce
+        case "deny":
+            return .deny
+        case "deny_and_interrupt":
+            return .denyAndInterrupt
+        default:
+            throw BridgeError.invalidApprovalDecision(raw)
+        }
+    }
+
+    private static func fromUniFFIDecision(_ kind: ApprovalDecisionKind) -> String {
+        switch kind {
+        case .allowOnce:
+            return "allow_once"
+        case .deny:
+            return "deny"
+        case .denyAndInterrupt:
+            return "deny_and_interrupt"
+        }
+    }
+    #endif
 
     private let lock = NSLock()
     private var pendingHandshakes: [String: AnyObject] = [:]
@@ -61,11 +90,12 @@ final class WaylodeRustBridge {
         expiresAt: Int64
     ) throws -> Data {
         #if canImport(WaylodeProtocol)
+        let decisionKind = try Self.toUniFFIDecision(decision)
         return try WaylodeProtocol.buildApprovalSigningBytes(
             hostId: hostId,
             ticketId: ticketId,
             inputSha256: inputSha256,
-            decision: decision,
+            decision: decisionKind,
             nonce: nonce,
             issuedAt: issuedAt,
             expiresAt: expiresAt
@@ -132,7 +162,7 @@ final class WaylodeRustBridge {
             minRevocationVersion: minRevocationVersion,
             nowSec: nowSec
         )
-        return kind.rawValue
+        return Self.fromUniFFIDecision(kind)
         #else
         throw BridgeError.frameworkUnavailable("verify_approval_decision")
         #endif
@@ -156,6 +186,22 @@ final class WaylodeRustBridge {
         #endif
     }
 
+    func deriveEd25519Public(ed25519Seed: Data) throws -> Data {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.deriveEd25519Public(ed25519Seed: ed25519Seed)
+        #else
+        throw BridgeError.frameworkUnavailable("derive_ed25519_public")
+        #endif
+    }
+
+    func deriveX25519Public(x25519Secret: Data) throws -> Data {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.deriveX25519Public(x25519Secret: x25519Secret)
+        #else
+        throw BridgeError.frameworkUnavailable("derive_x25519_public")
+        #endif
+    }
+
     func signRelayRequest(
         deviceId: String,
         ed25519Seed: Data,
@@ -174,9 +220,9 @@ final class WaylodeRustBridge {
             body: body
         )
         return [
-            "X-GitPulse-Device": headers.device,
-            "X-GitPulse-Timestamp": headers.timestamp,
-            "X-GitPulse-Signature": headers.signature,
+            "X-GitPulse-Device": headers.deviceId,
+            "X-GitPulse-Timestamp": String(headers.timestampMs),
+            "X-GitPulse-Signature": headers.signatureB64,
         ]
         #else
         throw BridgeError.frameworkUnavailable("sign_relay_request")
@@ -194,11 +240,14 @@ final class WaylodeRustBridge {
         hostEpoch: UInt64
     ) throws -> (sessionId: String, handshakeInitB64: String) {
         #if canImport(WaylodeProtocol)
+        let optionalRevocations: String? = revocationsJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : revocationsJson
         let handshake = try WaylodeProtocol.tunnelInitiatorNew(
             localX25519Secret: localX25519Secret,
             remoteCertJson: remoteCertJson,
             identityPubEd25519: identityPubEd25519,
-            revocationsJson: revocationsJson,
+            revocationsJson: optionalRevocations,
             minRevocationVersion: minRevocationVersion,
             nowSec: nowSec,
             streamId: streamId,

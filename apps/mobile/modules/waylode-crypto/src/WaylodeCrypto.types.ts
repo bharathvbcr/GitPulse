@@ -162,8 +162,31 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+export interface PinAccountIdentityKeyOptions {
+  /** Must be true only during an explicit user-confirmed unpair/reset flow. */
+  readonly allowOverwrite?: boolean;
+}
+
+export interface PinAccountIdentityKeyResult {
+  readonly pinned: boolean;
+  readonly fingerprint_hex: string;
+}
+
+export interface PinHostEd25519PubResult {
+  readonly pinned: boolean;
+  readonly host_device_id: string;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  pinAccountIdentityKey(
+    identityPubEd25519B64: string,
+    options?: PinAccountIdentityKeyOptions,
+  ): Promise<PinAccountIdentityKeyResult>;
+  pinHostEd25519Pub(
+    hostDeviceId: string,
+    hostEd25519PubB64: string,
+  ): Promise<PinHostEd25519PubResult>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(
