@@ -447,6 +447,7 @@
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
+  let isRemote = $derived(record?.target.kind === "ssh");
   let moved = $derived(!!record?.movedToTerminalAt);
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
@@ -745,6 +746,8 @@
           {thread}
           {root}
           {working}
+          mode={record.mode as MaviModeId}
+          remote={isRemote}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
@@ -761,6 +764,7 @@
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onSwitchMode={running ? (next) => maviStore.setMode(record.key, next, false) : undefined}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}

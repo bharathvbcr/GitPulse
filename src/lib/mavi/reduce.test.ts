@@ -463,3 +463,61 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("control_request permission_suggestions", () => {
+  it("extracts read-only setMode hints from real fixtures and ignores non-setMode or malformed entries", () => {
+    const allowed = applyAll(emptyThread(), fixture("allow-edit.jsonl"));
+    const edit = tools(allowed).find((t) => t.name === "Edit")!;
+    expect(edit.approval?.suggestedModes).toEqual(["edit"]);
+
+    const denied = applyAll(emptyThread(), fixture("deny-interrupt.jsonl"));
+    const write = tools(denied).find((t) => t.name === "Write")!;
+    expect(write.approval?.suggestedModes).toEqual(["edit"]);
+
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r-mix",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Edit",
+          tool_use_id: "t-mix",
+          input: { file_path: "/repo/a.ts" },
+          permission_suggestions: [
+            { type: "addRules", rules: [] },
+            { type: "setMode", mode: "acceptEdits", destination: "session" },
+            { type: "setMode", mode: "edit", destination: "session" },
+            { type: "setMode", mode: "unknownMode" },
+            { type: "setMode", mode: 42 },
+            null,
+          ],
+        },
+      }),
+    );
+    const [open] = openApprovals(state);
+    expect(open!.approval?.suggestedModes).toEqual(["edit"]);
+  });
+
+  it("omits suggestedModes when no valid setMode suggestion is present", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r-none",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "WebFetch",
+          tool_use_id: "t-none",
+          input: { url: "https://example.com" },
+          permission_suggestions: [{ type: "addRules", behavior: "allow" }],
+        },
+      }),
+    );
+    const [open] = openApprovals(state);
+    expect(open!.approval?.suggestedModes).toBeUndefined();
+  });
+});
+

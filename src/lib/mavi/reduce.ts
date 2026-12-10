@@ -15,7 +15,7 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
-import { MAVI_MODES } from "./client";
+import { MAVI_MODES, type MaviModeId } from "./client";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -384,6 +384,41 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+/** Maps Claude Code's wire mode names in `permission_suggestions` to Mavi mode ids. */
+const SUGGESTED_MODE_MAP: Readonly<Record<string, MaviModeId>> = {
+  plan: "inspect",
+  inspect: "inspect",
+  default: "ask",
+  ask: "ask",
+  acceptEdits: "edit",
+  edit: "edit",
+  auto: "auto_review",
+  auto_review: "auto_review",
+  dontAsk: "preapproved",
+  preapproved: "preapproved",
+  bypassPermissions: "bypass",
+  bypass: "bypass",
+};
+
+/**
+ * Extracts read-only `setMode` hints from a `can_use_tool` request's
+ * `permission_suggestions`. Other suggestion kinds (such as `addRules`) and
+ * malformed entries are ignored; filtering against thread placement happens at
+ * the UI boundary via `maviModesFor(remote)`.
+ */
+function parseSuggestedModes(raw: unknown): MaviModeId[] {
+  const out: MaviModeId[] = [];
+  for (const entry of arr(raw)) {
+    const suggestion = obj(entry);
+    if (!suggestion || suggestion.type !== "setMode") continue;
+    const rawMode = str(suggestion.mode);
+    if (!rawMode) continue;
+    const mapped = SUGGESTED_MODE_MAP[rawMode];
+    if (mapped && !out.includes(mapped)) out.push(mapped);
+  }
+  return out;
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -396,11 +431,13 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const suggestedModes = parseSuggestedModes(request.permission_suggestions);
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(suggestedModes.length > 0 ? { suggestedModes } : {}),
   };
 }
 
