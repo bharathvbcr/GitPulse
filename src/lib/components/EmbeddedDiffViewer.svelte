@@ -287,8 +287,8 @@
     const cached =
       lastBoundsBlock &&
       lastBoundsBlock.source === lines &&
-      index >= lastBoundsBlock.delStart &&
-      index < lastBoundsBlock.addEnd;
+      index >= lastBoundsBlock.start &&
+      index < lastBoundsBlock.end;
     const block = cached ? lastBoundsBlock : replacementBlock(lines, index);
     if (!block) return;
     if (!cached) lastBoundsBlock = { source: lines, ...block };
@@ -541,17 +541,22 @@
 
   {#if searchOpen}
     <div class="bg-surface/80 px-2 py-1">
+      <!-- Mounted only while open: the toolbar's Search button opens it, so
+           the closed pill and its shortcut label are never shown here. -->
       <FindField
+        bind:open={searchOpen}
         bind:query={searchQuery}
         bind:caseSensitive={searchCase}
         bind:regex={searchRegex}
-        bind:inputEl={searchInput}
+        bind:input={searchInput}
+        label="Find in this diff"
         placeholder="Find in diff…"
-        statusText={matchLabel(search, searchIndex)}
+        shortcut=""
+        status={matchLabel(search, searchIndex)}
         invalid={search.invalid}
         hasMatches={search.matches.length > 0}
-        onStep={stepSearch}
-        onClose={closeSearch}
+        onstep={stepSearch}
+        onclose={closeSearch}
       />
     </div>
   {/if}

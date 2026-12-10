@@ -63,6 +63,7 @@
   import { symbolNavigationStore, type SymbolNavigationOrigin } from "../stores/symbolNavigationStore";
   import { toastStore } from "../stores/toastStore";
   import { refreshDevmap } from "../codeintel/client";
+  import { buildFailureReason } from "../codeintel/types";
   import { isStaleSourceFreshness } from "../codeintel/inlineNavigation";
   import {
     armDiffReturnRestore,
@@ -579,7 +580,7 @@
         symbolNavigationStore.markFresh();
         toastStore.success("DevMap index refreshed.");
       } else {
-        toastStore.error(outcome.error || "Failed to refresh DevMap index.");
+        toastStore.error(buildFailureReason(outcome, "Failed to refresh DevMap index."));
       }
     } catch (err) {
       toastStore.error(err instanceof Error ? err.message : "Failed to refresh DevMap index.");

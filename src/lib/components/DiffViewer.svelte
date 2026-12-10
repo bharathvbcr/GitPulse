@@ -1,6 +1,10 @@
 <script lang="ts" module>
   import { type AnnotatedDiffLine } from "../diff/wordDiff";
-  import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
+  import {
+    CONTEXT_EXPAND_STEP,
+    expandDiffLinesWithContext,
+    type HunkExpansionMeta,
+  } from "../diff/contextExpand";
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -251,7 +255,7 @@
   import { hedgedCount } from "../codeintel/blastGlance";
   import { rungParam } from "../codeintel/rungFilter";
   import { boundText, summarizeWalkIncomplete, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
-  import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
+  import { buildFailureReason, type CodeintelRung, type CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
@@ -633,9 +637,6 @@
     activeDiffCoverage !== null &&
       activeDiffCoverage.files.some((file) => (file.changed_lines?.length ?? 0) > 0),
   );
-  const currentFileDiffCoverage = $derived(
-    diffFileForPath(currentFilePath ?? singleSection?.path ?? null),
-  );
 
   /**
    * Refresh signals for the codeintel answers below, which no longer re-run
@@ -898,6 +899,9 @@
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
+  const currentFileDiffCoverage = $derived(
+    diffFileForPath(currentFilePath ?? singleSection?.path ?? null),
+  );
 
   const splitModel = $derived(hasContextExpansion ? buildSplitRows(lines) : parsedDoc.splitModel);
   const splitRows = $derived(splitModel.rows);
@@ -1341,10 +1345,6 @@
   let activeReviewBatchIndex = $state(0);
   let pendingJumpComment = $state<ReviewComment | null>(null);
 
-  const reviewCommentBatches = $derived(
-    partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }),
-  );
-
   $effect(() => {
     if (reviewCommentBatches.length === 0) {
       activeReviewBatchIndex = 0;
@@ -1603,7 +1603,7 @@
     if (!currentCommitId && !compareBase) {
       return { kind: "working_tree" };
     }
-    return { kind: "raw_patch", patch: $repoStore.selectedDiff };
+    return { kind: "raw_patch", patch: $repoStore.selectedDiff ?? "" };
   }
 
   async function runDiffPreReview(): Promise<void> {
@@ -1949,6 +1949,10 @@
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
 
+  const reviewCommentBatches = $derived(
+    partitionReviewCommentsForAgent(reviewComments, { label: changeLabel }),
+  );
+
   const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
 
   // A3: layered blast over the files in this change set (no min_rung).
@@ -2035,21 +2039,22 @@
   async function runDevmapIndexAction(mode: "build" | "refresh"): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !devmapJumpNotice || devmapJumpNotice.busy) return;
-    devmapJumpNotice = { ...devmapJumpNotice, busy: true };
+    const notice = { ...devmapJumpNotice, busy: true };
+    devmapJumpNotice = notice;
     try {
       const outcome = mode === "build" ? await buildDevmap(repo) : await refreshDevmap(repo);
       if (outcome.ok) {
         toastStore.success(mode === "build" ? "DevMap index built." : "DevMap index refreshed.");
         devmapJumpNotice = null;
       } else {
-        const msg = outcome.error || `Failed to ${mode} DevMap index.`;
+        const msg = buildFailureReason(outcome, `Failed to ${mode} DevMap index.`);
         toastStore.error(msg);
-        devmapJumpNotice = { ...devmapJumpNotice, busy: false, reason: msg };
+        devmapJumpNotice = { ...notice, busy: false, reason: msg };
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : `Failed to ${mode} DevMap index.`;
       toastStore.error(msg);
-      devmapJumpNotice = { ...devmapJumpNotice, busy: false, reason: msg };
+      devmapJumpNotice = { ...notice, busy: false, reason: msg };
     }
   }
 
@@ -3757,7 +3762,7 @@
     <div class="flex min-w-0 flex-1 flex-col">
       {#if rewindBanner && rewindBanner.repoPath === $repoStore.currentPath}
         <div
-          class="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-surface/85 px-3 py-1.5 font-sans text-micro"
+          class="flex shrink-0 items-center justify-between gap-2 bg-surface/85 px-3 py-1.5 font-sans text-micro"
           role="status"
           data-testid="turn-rewind-undo-banner"
         >

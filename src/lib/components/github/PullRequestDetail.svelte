@@ -77,6 +77,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { symbolNavigationStore } from "../../stores/symbolNavigationStore";
   import { buildDevmap, refreshDevmap } from "../../codeintel/client";
+  import { buildFailureReason } from "../../codeintel/types";
   import { isStaleSourceFreshness, resolveSymbolDefinitionResult } from "../../codeintel/inlineNavigation";
   import { requestReveal } from "../../files/revealRequests";
   import { untrack } from "svelte";
@@ -283,21 +284,22 @@
 
   async function runPrDevmapAction(mode: "build" | "refresh") {
     if (!devmapNotice || devmapNotice.busy) return;
-    devmapNotice = { ...devmapNotice, busy: true };
+    const notice = { ...devmapNotice, busy: true };
+    devmapNotice = notice;
     try {
       const outcome = mode === "build" ? await buildDevmap(repoPath) : await refreshDevmap(repoPath);
       if (outcome.ok) {
         toastStore.success(mode === "build" ? "DevMap index built." : "DevMap index refreshed.");
         devmapNotice = null;
       } else {
-        const msg = outcome.error || `Failed to ${mode} DevMap index.`;
+        const msg = buildFailureReason(outcome, `Failed to ${mode} DevMap index.`);
         toastStore.error(msg);
-        devmapNotice = { ...devmapNotice, busy: false, reason: msg };
+        devmapNotice = { ...notice, busy: false, reason: msg };
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : `Failed to ${mode} DevMap index.`;
       toastStore.error(msg);
-      devmapNotice = { ...devmapNotice, busy: false, reason: msg };
+      devmapNotice = { ...notice, busy: false, reason: msg };
     }
   }
 
@@ -365,8 +367,10 @@
       return;
     }
     const { nonce, origin } = pending;
-    const targetScroll = origin.prContext.scrollTop;
-    const targetTab = origin.prContext.prTab ?? "files";
+    const prContext = origin.prContext;
+    if (!prContext) return;
+    const targetScroll = prContext.scrollTop;
+    const targetTab = prContext.prTab ?? "files";
     untrack(() => {
       if (activeTab !== targetTab) {
         selectTab(targetTab);
