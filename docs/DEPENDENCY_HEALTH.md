@@ -246,7 +246,27 @@ before `verify`. It adds three assets, which the exact-asset manifest
   lines are hashed locally and must equal GitHub's digest after upload, or the
   stage fails. A rerun replaces only these three files.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+After `release-state.mjs attest` completes, `attest` stages the three verified
+supplements as a `release-supplements` workflow artifact (distinct from
+`release-assets-*`) and hands off to an isolated `provenance` job that runs
+before `verify`:
+
+- `provenance` requests only `contents: read`, `id-token: write`, and
+  `attestations: write` — no `contents: write`, no repository checkout, and no
+  package manager commands — keeping OIDC token minting isolated from jobs that
+  run `bun install`, `anchore/sbom-action`, or `cargo cyclonedx`.
+- It downloads `release-assets-*` and `release-supplements`, verifies every
+  downloaded installer and SBOM against `Waylode_<v>_SHA256SUMS.txt` with
+  `sha256sum -c --ignore-missing`, and then publishes Sigstore-backed SLSA
+  Build Provenance v1 attestations (`actions/attest-build-provenance`) for all
+  installers and `Waylode_<v>_SHA256SUMS.txt`, plus signed SPDX and CycloneDX
+  SBOM attestations (`actions/attest-sbom`) referencing the verified installers.
+- `verify` requires `provenance` to conclude `success` before finalizing the
+  draft release.
+
+Verify a download cryptographically with
+`gh attestation verify <installer-file> --repo bharathvbcr/GitPulse`, or check
+offline hashes with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
 
 ### ARM release targets — decided yes
 

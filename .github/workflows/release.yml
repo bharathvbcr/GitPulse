@@ -1082,9 +1082,156 @@ jobs:
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
         run: node scripts/release-state.mjs attest
 
+      - name: Stage Verified Release Supplements
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUPPLEMENTS_DIR: ${{ runner.temp }}/release-supplements
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { mkdirSync, writeFileSync } from "node:fs";
+          import path from "node:path";
+          import { parseTag } from "./scripts/check-release-version.mjs";
+          import { supplementNames } from "./scripts/check-release-assets.mjs";
+
+          const repo = process.env.GH_REPO;
+          const releaseId = process.env.RELEASE_ID;
+          const supplementsDir = process.env.SUPPLEMENTS_DIR;
+          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
+          if (!parsed.ok) throw new Error(parsed.reason);
+
+          const names = supplementNames(parsed.version);
+          const wanted = [names.checksums, names.spdx, names.cargo];
+          const res = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" });
+          if (res.status !== 0) throw new Error(`Failed to fetch draft release ${releaseId}: ${res.stderr}`);
+          const release = JSON.parse(res.stdout);
+          if (release.draft !== true) throw new Error(`Refusing supplement staging: draft=${String(release.draft)}`);
+
+          mkdirSync(supplementsDir, { recursive: true });
+          for (const name of wanted) {
+            const asset = (release.assets ?? []).find((entry) => entry.name === name);
+            if (!asset || typeof asset.id !== "number") {
+              throw new Error(`Missing verified supplement asset ${name} on draft release ${releaseId}`);
+            }
+            if (typeof asset.digest !== "string" || !asset.digest.startsWith("sha256:")) {
+              throw new Error(`Missing sha256 digest metadata for ${name}`);
+            }
+            const download = spawnSync(
+              "gh",
+              ["api", "-H", "Accept: application/octet-stream", `repos/${repo}/releases/assets/${asset.id}`],
+              { encoding: null, maxBuffer: 64 * 1024 * 1024 },
+            );
+            if (download.status !== 0) {
+              throw new Error(`Failed to download ${name}: ${download.stderr?.toString("utf8") ?? ""}`);
+            }
+            const actualDigest = `sha256:${createHash("sha256").update(download.stdout).digest("hex")}`;
+            if (actualDigest !== asset.digest) {
+              throw new Error(`Digest mismatch staging ${name}: expected ${asset.digest}, got ${actualDigest}`);
+            }
+            writeFileSync(path.join(supplementsDir, name), download.stdout);
+            console.log(`Staged ${name} (${actualDigest})`);
+          }
+          NODE
+
+      # Distinct from release-assets-* so `publish` never treats supplements as installers on a rerun.
+      - name: Upload Verified Supplements Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-supplements
+          path: ${{ runner.temp }}/release-supplements
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated OIDC signing job: no repository checkout, no package manager, and
+  # no contents: write. Verifies every downloaded installer against the
+  # canonical SHA256SUMS.txt before publishing SLSA Build Provenance v1 and
+  # signed SPDX/CycloneDX SBOM attestations to GitHub Attestations.
+  provenance:
+    name: Sign Build Provenance & SBOM Attestations
+    needs: [preflight, tests, prepare, release, macos-bundle, publish, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Download Verified Supplements
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supplements
+          path: ${{ runner.temp }}/release-supplements
+
+      - name: Verify Downloaded Installers And Supplements Against SHA256SUMS
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          if [ -z "$version" ] || [ "$version" = "$RELEASE_TAG" ]; then
+            echo "::error::RELEASE_TAG '$RELEASE_TAG' does not start with 'v'."
+            exit 1
+          fi
+          sums="$RUNNER_TEMP/release-supplements/Waylode_${version}_SHA256SUMS.txt"
+          spdx="$RUNNER_TEMP/release-supplements/Waylode_${version}_sbom.spdx.json"
+          cargo="$RUNNER_TEMP/release-supplements/Waylode_${version}_sbom.cargo.cdx.json"
+          for required in "$sums" "$spdx" "$cargo"; do
+            if [ ! -s "$required" ]; then
+              echo "::error::Missing or empty supplement file: $required"
+              exit 1
+            fi
+          done
+          expected_count=$(wc -l < "$sums" | tr -d '[:space:]')
+          installer_count=$(find "$RUNNER_TEMP/release-assets" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')
+          if [ "$installer_count" -eq 0 ] || [ $((installer_count + 2)) -ne "$expected_count" ]; then
+            echo "::error::Downloaded installer count ($installer_count) + 2 SBOMs does not match $sums line count ($expected_count)."
+            exit 1
+          fi
+          for file in "$RUNNER_TEMP/release-assets"/*; do
+            name=$(basename "$file")
+            if ! grep -F -q -- "  $name" "$sums"; then
+              echo "::error::Downloaded installer $name is not listed in $sums."
+              exit 1
+            fi
+          done
+          (cd "$RUNNER_TEMP/release-assets" && sha256sum -c --ignore-missing "$sums")
+          (cd "$RUNNER_TEMP/release-supplements" && sha256sum -c --ignore-missing "$sums")
+          {
+            echo "checksums=$sums"
+            echo "spdx=$spdx"
+            echo "cargo=$cargo"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest Build Provenance For Installers And Checksums
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release-assets/*
+            ${{ steps.verify.outputs.checksums }}
+
+      - name: Attest SPDX SBOM For Installers
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+          sbom-path: ${{ steps.verify.outputs.spdx }}
+
+      - name: Attest CycloneDX SBOM For Installers
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*
+          sbom-path: ${{ steps.verify.outputs.cargo }}
+
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest, provenance]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1119,6 +1266,7 @@ jobs:
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
+          echo "provenance job result: ${{ needs.provenance.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
             exit 1
@@ -1145,6 +1293,10 @@ jobs:
           fi
           if [ "${{ needs.attest.result }}" != "success" ]; then
             echo "::error::Checksums or SBOMs were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.provenance.result }}" != "success" ]; then
+            echo "::error::Build provenance or SBOM attestations were not published. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
 
@@ -1191,6 +1343,7 @@ jobs:
             echo "### Release $RELEASE_TAG — draft verified"
             echo
             echo "$installers, both SBOMs and the canonical SHA-256 manifest have uploaded with matching SHA-256 metadata; SHA256SUMS.txt was downloaded and verified against every asset digest, and the tag, commit, draft ID, and changelog notes agree."
+            echo "SLSA Build Provenance v1 attestations (for all installers and SHA256SUMS.txt) and signed SPDX and CycloneDX SBOM attestations were published via GitHub Attestations (\`gh attestation verify\`)."
             echo "Seven installers were downloaded, matched to GitHub's SHA-256 and SHA256SUMS.txt, and opened: the macOS app archive, both debs, both MSIs and both NSIS installers each hold every [[bin]] in src-tauri/Cargo.toml for their architecture and carry no source maps. $unopened"
             echo "The release remains a **draft** for manual publication."
           } >> "$GITHUB_STEP_SUMMARY"

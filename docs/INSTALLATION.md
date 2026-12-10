@@ -365,9 +365,42 @@ bundler has no separate RPM version override; `.rpm` installers ship on stable
 
 ## Verifying downloads
 
-Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
-digest of every installer and SBOM. Download the checksums file beside your
-installer and verify before opening:
+Every release publishes Sigstore-backed SLSA Build Provenance v1 attestations and
+signed SPDX and CycloneDX SBOM attestations via GitHub Attestations, and also
+attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256 digest of every
+installer and SBOM.
+
+### Build provenance verification (recommended)
+
+With the [GitHub CLI](https://cli.github.com/) (`gh` v2.49.0 or newer), verify
+cryptographically that a downloaded installer (or `Waylode_<version>_SHA256SUMS.txt`)
+was built by the official `bharathvbcr/GitPulse` release workflow and has not
+been modified after publication:
+
+- **macOS:**
+  ```sh
+  gh attestation verify Waylode_<version>_universal.dmg --repo bharathvbcr/GitPulse
+  ```
+- **Linux:**
+  ```sh
+  gh attestation verify Waylode_<version>_amd64.deb --repo bharathvbcr/GitPulse
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  gh attestation verify Waylode_<version>_x64_en-US.msi --repo bharathvbcr/GitPulse
+  ```
+
+To verify the signed SBOM attestations attached to an installer:
+
+```sh
+gh attestation verify <installer-file> --repo bharathvbcr/GitPulse --predicate-type https://spdx.dev/Document
+gh attestation verify <installer-file> --repo bharathvbcr/GitPulse --predicate-type https://cyclonedx.org/bom
+```
+
+### Offline SHA-256 checksum verification
+
+Download `Waylode_<version>_SHA256SUMS.txt` beside your installer and verify
+before opening:
 
 - **macOS:**
   ```sh
