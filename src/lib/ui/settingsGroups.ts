@@ -137,6 +137,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
   { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
 
+  { section: "scripts", label: "Worktree scripts", settings: ["worktree-scripts-editor"] },
+
   { section: "awake", label: "Session status", settings: ["awake-session-control"] },
   { section: "awake", label: "Lid-closed setup", settings: ["awake-setup"] },
   {

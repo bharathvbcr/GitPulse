@@ -43,11 +43,13 @@
     ArrowDown,
     EyeOff,
     Moon,
+    FileTerminal,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
   const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
+  const loadWorktreeScriptsSection = () => import("./settings/WorktreeScriptsSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -810,6 +812,7 @@
     agents: Plug,
     permissions: Lock,
     hygiene: ShieldCheck,
+    scripts: FileTerminal,
     awake: Moon,
     updates: RefreshCw,
   };
@@ -2136,6 +2139,12 @@
                     {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
+                </div>
+              {:else if entry.id === "scripts"}
+                <div data-setting="worktree-scripts-editor" hidden={!shown("worktree-scripts-editor")}>
+                  {#if isOpen && activeSection === "scripts"}
+                    <LazyMount load={loadWorktreeScriptsSection} name="Worktree scripts" />
+                  {/if}
                 </div>
               {:else if entry.id === "awake"}
                 <AwakeSettings

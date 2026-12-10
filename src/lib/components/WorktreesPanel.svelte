@@ -111,6 +111,13 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let forceRemoveFallback = $state<{ path: string; target: MutationTarget; error: string } | null>(null);
+
+  function showWorktreeScriptsSettings() {
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", { detail: { section: "scripts" } }),
+    );
+  }
 
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
@@ -553,6 +560,7 @@
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
     const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
+    forceRemoveFallback = null;
     // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
     let trusted: string | null;
     try {
@@ -569,7 +577,16 @@
       return;
     }
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+    if (!outcome.ok) {
+      if (!force) {
+        forceRemoveFallback = {
+          path: targetPath,
+          target,
+          error: outcome.error ?? "Couldn't remove the worktree",
+        };
+      }
+      return showFailure(outcome, "Couldn't remove the worktree", epoch);
+    }
     // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
     for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
     // T-F09: a tab on the removed directory is stranded on a deleted path,
@@ -584,6 +601,25 @@
 
   function open(wt: WorktreeInfo) {
     void repoStore.openRepo(wt.path);
+  }
+
+  async function forceRemoveFailedWorktree() {
+    const pending = forceRemoveFallback;
+    if (!pending) return;
+    const epoch = tabScope.epoch;
+    if (!repoStore.targetIsActive(pending.target)) {
+      forceRemoveFallback = null;
+      return;
+    }
+    forceRemoveFallback = null;
+    error = null;
+    const outcome = await repoStore.removeWorktree(pending.path, true, pending.target, true);
+    if (!outcome.ok) return showFailure(outcome, "Couldn't force-remove the worktree", epoch);
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+    const stranded = $repoStore.openTabs.find((tab) => tab.path === pending.path);
+    if (stranded) await repoStore.closeTab(stranded.id);
+    if (!repoStore.targetIsActive(pending.target)) return;
+    await load();
   }
 
   async function forkLane(wt: WorktreeInfo) {
@@ -1061,7 +1097,7 @@
         onchange={(next) => (zeroCopyDevmap = next)}
       />
       <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
+        label={hooksPreview ? `Run repository hooks (${hooksPreview.file})` : "Run repository hooks"}
         checked={runHooks}
         onchange={(next) => {
           runHooks = next;
@@ -1072,14 +1108,46 @@
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
             <p class="text-danger">{hooksError}</p>
+            <button
+              type="button"
+              class="gp-btn mt-1"
+              data-size="sm"
+              onclick={showWorktreeScriptsSettings}
+              data-testid="worktree-hooks-edit-settings"
+            >
+              Edit in Settings
+            </button>
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
+            <div class="flex items-center justify-between gap-2">
+              <p>This repository has no hooks file.</p>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={showWorktreeScriptsSettings}
+                data-testid="worktree-hooks-edit-settings"
+              >
+                Edit in Settings
+              </button>
+            </div>
           {:else}
-            <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
-            </p>
+            <div class="flex items-center justify-between gap-2">
+              <p>
+                <span class="font-mono text-textPrimary" data-testid="worktree-hooks-file">{hooksPreview.file}</span>
+                runs these as shell commands in the worktree lifecycle:
+              </p>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={showWorktreeScriptsSettings}
+                data-testid="worktree-hooks-edit-settings"
+              >
+                Edit in Settings
+              </button>
+            </div>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}
               <p class="mt-1">Approved. Editing the file asks again.</p>
@@ -1102,7 +1170,20 @@
   {/if}
 
   {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+    <div class="gp-notice mx-1 mb-1 flex items-center justify-between gap-2" data-tone="danger" title={error}>
+      <span class="min-w-0 truncate">{error}</span>
+      {#if forceRemoveFallback}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          onclick={forceRemoveFailedWorktree}
+          data-testid="worktree-force-remove-fallback"
+        >
+          Force remove
+        </button>
+      {/if}
+    </div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}

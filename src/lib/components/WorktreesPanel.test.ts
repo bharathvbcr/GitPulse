@@ -455,4 +455,13 @@ describe("WorktreesPanel fork lane flow", () => {
       expect(block).toContain("forkingPath = null;");
     }
   });
+
+  it("displays detected hooks source file, links to Settings Worktree Scripts, preserves byte-for-byte approval, and offers force-remove fallback", () => {
+    expect(source).toContain('data-testid="worktree-hooks-file"');
+    expect(source).toContain('data-testid="worktree-hooks-edit-settings"');
+    expect(source).toContain('new CustomEvent("waylode:open-settings", { detail: { section: "scripts" } })');
+    expect(source).toContain("cmd_approve_worktree_hooks");
+    expect(source).toContain("shown.content");
+    expect(source).toContain('data-testid="worktree-force-remove-fallback"');
+  });
 });

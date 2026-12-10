@@ -23,6 +23,7 @@ export const SETTINGS_SECTION_IDS = [
   "agents",
   "permissions",
   "hygiene",
+  "scripts",
   "awake",
   "updates",
 ] as const;
@@ -109,6 +110,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Repository hygiene",
     summary:
       "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+  },
+  {
+    id: "scripts",
+    label: "Worktree Scripts",
+    summary:
+      "Setup, merge, and archive shell scripts for the active repository, saved to .waylode/hooks.json.",
   },
   {
     id: "awake",
