@@ -1,6 +1,8 @@
 import {
   assertNoRawKeyMaterial,
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
+  assertValidSignedGitActionConfirm,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
@@ -9,6 +11,10 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativeGitActionSheetOutcome,
+  type NativeGitActionSheetRequest,
+  type NativeLifecycleSheetOutcome,
+  type NativeLifecycleSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
@@ -212,6 +218,94 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native hardware-biometric confirmation sheet for an agent lifecycle action
+   * (`interrupt | stop | pause | resume`) on a parent session or sub-agent.
+   * Signs `gitpulse-lifecycle/v1\n` + canonical JSON using the hardware P-256 key.
+   */
+  async presentLifecycleConfirmSheet(
+    request: NativeLifecycleSheetRequest,
+  ): Promise<NativeLifecycleSheetOutcome> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentLifecycleConfirmSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native lifecycle confirmation sheet is unavailable in this build. Refusing unsigned lifecycle action.",
+      };
+    }
+    const outcome = await binding.presentLifecycleConfirmSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentLifecycleConfirmSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_lifecycle) {
+        throw new Error(
+          "Native lifecycle sheet returned status='signed' without signed_lifecycle.",
+        );
+      }
+      assertValidSignedAgentLifecycle(outcome.signed_lifecycle);
+      const sl = outcome.signed_lifecycle;
+      if (
+        sl.host_id !== request.host_id ||
+        sl.session_key !== request.session_key ||
+        sl.request_id !== request.request_id ||
+        sl.action !== request.action ||
+        (sl.subagent_id ?? undefined) !== (request.subagent_id ?? undefined)
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedAgentLifecycle metadata does not match requested lifecycle action.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native hardware-biometric confirmation sheet for a curated host Git action
+   * (`stash_save | quick_commit | branch_checkout | branch_create`).
+   * Signs `gitpulse-git-action/v1\n` + canonical JSON binding `params_sha256`.
+   */
+  async presentGitActionConfirmSheet(
+    request: NativeGitActionSheetRequest,
+  ): Promise<NativeGitActionSheetOutcome> {
+    if (!/^[0-9a-f]{64}$/.test(request.params_sha256)) {
+      return {
+        status: "error",
+        error_message: "Git action preview params_sha256 is missing or malformed.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentGitActionConfirmSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Native Git action confirmation sheet is unavailable in this build. Refusing unsigned Git mutation.",
+      };
+    }
+    const outcome = await binding.presentGitActionConfirmSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentGitActionConfirmSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_confirm) {
+        throw new Error(
+          "Native Git action sheet returned status='signed' without signed_confirm.",
+        );
+      }
+      assertValidSignedGitActionConfirm(outcome.signed_confirm);
+      const sg = outcome.signed_confirm;
+      if (
+        sg.host_id !== request.host_id ||
+        sg.session_key !== request.session_key ||
+        sg.request_id !== request.request_id ||
+        sg.action !== request.action ||
+        sg.params_sha256 !== request.params_sha256
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedGitActionConfirm metadata does not match previewed Git action.",
         );
       }
     }

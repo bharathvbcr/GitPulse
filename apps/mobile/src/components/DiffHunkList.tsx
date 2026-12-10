@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { useMemo, type ReactElement } from "react";
+import { Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import {
   parseUnifiedDiffToFlatLines,
@@ -8,36 +8,101 @@ import {
 import type { DiffHunkFile } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
-export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
+export interface DiffHunkListProps {
+  readonly files: readonly DiffHunkFile[];
+  readonly totalFiles?: number;
+  readonly loading?: boolean;
+  readonly truncated?: boolean;
+  readonly truncationReason?: string;
+  readonly hasMore?: boolean;
+  readonly onLoadMore?: () => void;
+  readonly ListHeaderComponent?: ReactElement | null;
+  readonly ListFooterComponent?: ReactElement | null;
+  readonly contentContainerStyle?: ViewStyle;
+}
+
+/**
+ * Single-scroll virtualized diff hunk list backed directly by `FlashList`.
+ * Never wraps `FlashList` inside a fixed-height container or nested vertical `ScrollView`;
+ * callers pass `ListHeaderComponent` and `ListFooterComponent` to compose a unified scroll surface.
+ */
+export function DiffHunkList({
+  files,
+  totalFiles,
+  loading = false,
+  truncated = false,
+  truncationReason,
+  hasMore = false,
+  onLoadMore,
+  ListHeaderComponent,
+  ListFooterComponent,
+  contentContainerStyle,
+}: DiffHunkListProps) {
   const rows = useMemo<AnnotatedDiffLine[]>(() => {
     const flattened: AnnotatedDiffLine[] = [];
     for (const file of files) {
+      const statusTag = file.status ? `[${file.status}] ` : "";
+      const truncTag = file.truncated ? " [truncated]" : "";
+      const binTag = file.binary ? " [binary]" : "";
       flattened.push({
         id: `file-header:${file.path}`,
         type: "meta",
-        content: `${file.path}  (+${file.additions} / -${file.deletions})`,
+        content: `${statusTag}${file.path}  (+${file.additions} / -${file.deletions})${binTag}${truncTag}`,
       });
-      flattened.push(...parseUnifiedDiffToFlatLines(file.path, file.unified_diff));
+      if (file.binary) {
+        flattened.push({
+          id: `file-binary:${file.path}`,
+          type: "meta",
+          content: "Binary file diff omitted on mobile.",
+        });
+      } else if (file.hunk) {
+        flattened.push(...parseUnifiedDiffToFlatLines(file.path, file.hunk));
+      }
     }
     return flattened;
   }, [files]);
 
-  if (rows.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText}>No uncommitted diff hunks in this session.</Text>
-      </View>
-    );
-  }
+  const footer = (
+    <View>
+      {(truncated || truncationReason) && (
+        <View style={styles.truncationBanner}>
+          <Text style={styles.truncationText}>
+            {truncationReason ??
+              `Diff truncated to stay within 64 KiB control-plane frame budget (${files.length}/${totalFiles ?? files.length} files loaded).`}
+          </Text>
+        </View>
+      )}
+      {hasMore && onLoadMore && (
+        <Pressable style={styles.loadMoreBtn} onPress={onLoadMore} disabled={loading}>
+          <Text style={styles.loadMoreText}>
+            {loading ? "Loading next page…" : "Load More Diff Files"}
+          </Text>
+        </Pressable>
+      )}
+      {ListFooterComponent}
+    </View>
+  );
+
+  const empty = (
+    <View style={styles.empty}>
+      <Text style={styles.emptyText}>
+        {loading
+          ? "Loading uncommitted diff hunks from host…"
+          : "No uncommitted diff hunks in this session."}
+      </Text>
+    </View>
+  );
 
   return (
-    <View style={styles.container}>
-      <FlashList
-        data={rows}
-        keyExtractor={(item: AnnotatedDiffLine) => item.id}
-        renderItem={({ item }: { item: AnnotatedDiffLine }) => <DiffLineRow line={item} />}
-      />
-    </View>
+    <FlashList
+      data={rows}
+      keyExtractor={(item: AnnotatedDiffLine) => item.id}
+      renderItem={({ item }: { item: AnnotatedDiffLine }) => <DiffLineRow line={item} />}
+      ListHeaderComponent={ListHeaderComponent}
+      ListEmptyComponent={empty}
+      ListFooterComponent={footer}
+      contentContainerStyle={contentContainerStyle}
+    />
   );
 }
 
@@ -49,7 +114,9 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
         ? colors.diffDelBg
         : line.type === "hdr"
           ? colors.diffHdrBg
-          : "transparent";
+          : line.type === "meta"
+            ? colors.surface
+            : "transparent";
 
   const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
 
@@ -82,24 +149,46 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    height: 360,
-    backgroundColor: colors.bg,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: "hidden",
-  },
   empty: {
     padding: spacing.lg,
     backgroundColor: colors.surface,
     borderRadius: radii.md,
     borderWidth: 1,
     borderColor: colors.border,
+    marginBottom: spacing.md,
   },
   emptyText: {
     color: colors.textMuted,
     fontSize: 13,
+  },
+  truncationBanner: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderRadius: radii.sm,
+    padding: spacing.sm,
+    marginTop: spacing.sm,
+    marginBottom: spacing.sm,
+  },
+  truncationText: {
+    color: colors.warning,
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  loadMoreBtn: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingVertical: spacing.sm + 2,
+    alignItems: "center",
+    marginTop: spacing.xs,
+    marginBottom: spacing.md,
+  },
+  loadMoreText: {
+    color: colors.accent,
+    fontSize: 13,
+    fontWeight: "700",
   },
   row: {
     flexDirection: "row",

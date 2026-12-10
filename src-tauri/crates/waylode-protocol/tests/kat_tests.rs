@@ -1056,6 +1056,11 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                     ungated: true,
                     queued_steering_ttl_sec: Some(7200),
                     pty_input_enabled: false,
+                    supports_interrupt: false,
+                    supports_stop: true,
+                    supports_pause: false,
+                    supports_resume: false,
+                    supports_git_actions: true,
                 },
                 active_subagents: vec![SubagentSummary {
                     agent_id: "sub_1".to_string(),
@@ -1065,6 +1070,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
                     label: Some("protocol-builder".to_string()),
                     started_at_ms: 1_800_000_000_000,
                     updated_at_ms: 1_800_000_005_000,
+                    attention_observed: Some(false),
                 }],
                 pending_approval_ids: vec![],
                 dirty_files: Some(3),
@@ -1431,4 +1437,349 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_diff_blast_radius_lifecycle_and_git_action_events_roundtrip_and_verify() {
+    use waylode_protocol::crypto::{
+        sign_agent_lifecycle_software, sign_git_action_confirm_software, verify_agent_lifecycle,
+        verify_git_action_confirm,
+    };
+    use waylode_protocol::wire::{
+        AgentLifecycleAction, AgentLifecycleReq, AgentLifecycleResp, AgentLifecycleStatus,
+        BlastRadiusReq, BlastRadiusResp, BlastRadiusSummary, DiffHunkFile, GitActionConfirmReq,
+        GitActionConfirmResp, GitActionKind, GitActionPreviewReq, GitActionPreviewResp,
+        GitActionStatus, SignedAgentLifecycle, SignedGitActionConfirm, WorkspaceDiffReq,
+        WorkspaceDiffResp,
+    };
+
+    let identity_pub = ed25519_public_from_secret(&IDENTITY_SEED);
+    let mobile_ed_pub = ed25519_public_from_secret(&MOBILE_ED_SEED);
+    let mobile_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let mobile_p256_pub = p256_compressed_pub(&MOBILE_P256_SECRET);
+
+    let mobile_cert = issue_device_certificate(
+        &IDENTITY_SEED,
+        "dev_mobile_01",
+        DeviceKind::Mobile,
+        "iPhone",
+        &mobile_ed_pub,
+        &mobile_x_pub,
+        Some(&mobile_p256_pub),
+        NOW - 60,
+        NOW + 3600,
+    )
+    .unwrap();
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 60, NOW + 3600, vec![]).unwrap();
+    let revoked_list = issue_revocation_list(
+        &IDENTITY_SEED,
+        2,
+        NOW - 60,
+        NOW + 3600,
+        vec!["dev_mobile_01".to_string()],
+    )
+    .unwrap();
+
+    // 1. SignedAgentLifecycle verify + fail-closed checks
+    let signed_lc = sign_agent_lifecycle_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "sess_1",
+        Some("sub_1"),
+        "lc_req_1",
+        AgentLifecycleAction::Stop,
+        "nonce_lc_1",
+        NOW - 5,
+        NOW + 300,
+    )
+    .unwrap();
+
+    verify_agent_lifecycle(
+        &signed_lc,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_01",
+        "sess_1",
+        Some("sub_1"),
+        "lc_req_1",
+        AgentLifecycleAction::Stop,
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("valid signed agent lifecycle must verify");
+
+    // Wrong action fails closed
+    assert!(matches!(
+        verify_agent_lifecycle(
+            &signed_lc,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "sess_1",
+            Some("sub_1"),
+            "lc_req_1",
+            AgentLifecycleAction::Resume,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Revoked device fails closed
+    assert!(matches!(
+        verify_agent_lifecycle(
+            &signed_lc,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "sess_1",
+            Some("sub_1"),
+            "lc_req_1",
+            AgentLifecycleAction::Stop,
+            RevocationPolicy::Enforced {
+                list: &revoked_list,
+                min_version: 2,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::Revoked(_))
+    ));
+
+    // Unknown field smuggling fails closed on SignedAgentLifecycle
+    let mut smuggled_lc = serde_json::to_value(&signed_lc).unwrap();
+    smuggled_lc
+        .as_object_mut()
+        .unwrap()
+        .insert("extra".to_string(), json!(1));
+    assert!(serde_json::from_value::<SignedAgentLifecycle>(smuggled_lc).is_err());
+
+    // 2. SignedGitActionConfirm verify + fail-closed checks
+    let signed_git = sign_git_action_confirm_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "sess_1",
+        "git_req_1",
+        GitActionKind::QuickCommit,
+        "tok_git_1",
+        Some("wip: checkpoint"),
+        None,
+        None,
+        "nonce_git_1",
+        NOW - 5,
+        NOW + 300,
+    )
+    .unwrap();
+
+    verify_git_action_confirm(
+        &signed_git,
+        Some("wip: checkpoint"),
+        None,
+        None,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_01",
+        "sess_1",
+        "git_req_1",
+        GitActionKind::QuickCommit,
+        "tok_git_1",
+        RevocationPolicy::Enforced {
+            list: &rev_list,
+            min_version: 1,
+        },
+        NOW,
+    )
+    .expect("valid signed git action confirm must verify");
+
+    // Tampered commit message fails closed
+    assert!(matches!(
+        verify_git_action_confirm(
+            &signed_git,
+            Some("malicious message"),
+            None,
+            None,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "sess_1",
+            "git_req_1",
+            GitActionKind::QuickCommit,
+            "tok_git_1",
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BindingMismatch(_))
+    ));
+
+    // Expired signature fails closed
+    assert!(matches!(
+        verify_git_action_confirm(
+            &signed_git,
+            Some("wip: checkpoint"),
+            None,
+            None,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "sess_1",
+            "git_req_1",
+            GitActionKind::QuickCommit,
+            "tok_git_1",
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW + 301,
+        ),
+        Err(ProtocolError::Expired(_))
+    ));
+
+    // Unknown field smuggling fails closed on SignedGitActionConfirm
+    let mut smuggled_git = serde_json::to_value(&signed_git).unwrap();
+    smuggled_git
+        .as_object_mut()
+        .unwrap()
+        .insert("force".to_string(), json!(true));
+    assert!(serde_json::from_value::<SignedGitActionConfirm>(smuggled_git).is_err());
+
+    // 3. Round-trip all 10 new ControlPlaneEvent variants
+    let new_events = vec![
+        ControlPlaneEvent::WorkspaceDiffReq {
+            req: WorkspaceDiffReq {
+                request_id: "diff_1".into(),
+                session_key: "sess_1".into(),
+                cursor: None,
+                max_bytes: Some(40_000),
+            },
+        },
+        ControlPlaneEvent::WorkspaceDiffResp {
+            resp: WorkspaceDiffResp {
+                request_id: "diff_1".into(),
+                session_key: "sess_1".into(),
+                files: vec![DiffHunkFile {
+                    path: "src/lib.rs".into(),
+                    additions: 2,
+                    deletions: 1,
+                    unified_diff: "@@ -1,1 +1,2 @@\n-old\n+new\n+more".into(),
+                    truncated: false,
+                }],
+                total_files: 2,
+                next_cursor: Some("1".into()),
+                truncated: false,
+                truncation_reason: None,
+            },
+        },
+        ControlPlaneEvent::BlastRadiusReq {
+            req: BlastRadiusReq {
+                request_id: "br_1".into(),
+                session_key: "sess_1".into(),
+                target_symbol: Some("src/lib.rs".into()),
+            },
+        },
+        ControlPlaneEvent::BlastRadiusResp {
+            resp: BlastRadiusResp {
+                request_id: "br_1".into(),
+                session_key: "sess_1".into(),
+                available: true,
+                summary: Some(BlastRadiusSummary {
+                    target_symbol: "src/lib.rs".into(),
+                    impacted_files: vec!["src/main.rs".into()],
+                    direct_callers: 3,
+                    affected_tests: vec!["tests/lib_test.rs".into()],
+                    unattributed_count: 0,
+                    walk_incomplete: false,
+                    truncated: false,
+                }),
+                reason: None,
+            },
+        },
+        ControlPlaneEvent::AgentLifecycleReq {
+            req: AgentLifecycleReq {
+                request_id: "lc_req_1".into(),
+                session_key: "sess_1".into(),
+                subagent_id: Some("sub_1".into()),
+                action: AgentLifecycleAction::Stop,
+                signed: Some(signed_lc),
+            },
+        },
+        ControlPlaneEvent::AgentLifecycleResp {
+            resp: AgentLifecycleResp {
+                request_id: "lc_req_1".into(),
+                session_key: "sess_1".into(),
+                subagent_id: Some("sub_1".into()),
+                action: AgentLifecycleAction::Stop,
+                status: AgentLifecycleStatus::Applied,
+                presence: Some("exited".into()),
+                reason: None,
+            },
+        },
+        ControlPlaneEvent::GitActionPreviewReq {
+            req: GitActionPreviewReq {
+                request_id: "git_prev_1".into(),
+                session_key: "sess_1".into(),
+                action: GitActionKind::QuickCommit,
+                message: Some("wip: checkpoint".into()),
+                branch_name: None,
+                start_point: None,
+            },
+        },
+        ControlPlaneEvent::GitActionPreviewResp {
+            resp: GitActionPreviewResp {
+                request_id: "git_prev_1".into(),
+                session_key: "sess_1".into(),
+                action: GitActionKind::QuickCommit,
+                allowed: true,
+                current_branch: Some("main".into()),
+                target_branch: None,
+                affected_files: vec!["src/lib.rs".into()],
+                dirty_files: 1,
+                confirm_token: Some("tok_git_1".into()),
+                params_sha256: Some(signed_git.params_sha256.clone()),
+                expires_at: Some(NOW + 300),
+                warning: None,
+                reason: None,
+            },
+        },
+        ControlPlaneEvent::GitActionConfirmReq {
+            req: GitActionConfirmReq {
+                request_id: "git_req_1".into(),
+                session_key: "sess_1".into(),
+                action: GitActionKind::QuickCommit,
+                message: Some("wip: checkpoint".into()),
+                branch_name: None,
+                start_point: None,
+                confirm_token: "tok_git_1".into(),
+                signed: Some(signed_git),
+            },
+        },
+        ControlPlaneEvent::GitActionConfirmResp {
+            resp: GitActionConfirmResp {
+                request_id: "git_req_1".into(),
+                session_key: "sess_1".into(),
+                action: GitActionKind::QuickCommit,
+                status: GitActionStatus::Applied,
+                branch: Some("main".into()),
+                dirty_files: Some(0),
+                output: Some("[main abc1234] wip: checkpoint".into()),
+                reason: None,
+            },
+        },
+    ];
+
+    for event in new_events {
+        let json = serde_json::to_vec(&event).unwrap();
+        assert!(json.len() < waylode_protocol::crypto::MAX_TUNNEL_PLAINTEXT_BYTES);
+        let decoded: ControlPlaneEvent = serde_json::from_slice(&json).unwrap();
+        assert_eq!(decoded, event);
+    }
 }

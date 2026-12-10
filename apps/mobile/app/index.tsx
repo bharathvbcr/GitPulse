@@ -6,13 +6,15 @@ import { ProbeGapCard } from "@/components/ProbeGapCard";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
-  type HarnessKind,
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
+import {
+  filterInboxSessions,
+  formatDirtyFilesLabel,
+  type InboxFilter,
+} from "@/state/inboxFilters";
 import { colors, radii, spacing } from "@/theme/tokens";
-
-type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
 
 const FILTERS: ReadonlyArray<{ id: InboxFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -30,18 +32,10 @@ export default function UnifiedInboxScreen() {
   const { state, dismissBanner, resyncNow } = useControlPlane();
   const [filter, setFilter] = useState<InboxFilter>("all");
 
-  const filteredSessions = useMemo<readonly SessionSnapshot[]>(() => {
-    if (filter === "all" || filter === "gaps") return state.sessions;
-    if (filter === "approvals") {
-      return state.sessions.filter((s) => s.pending_approval_ids.length > 0);
-    }
-    if (filter === "attention") {
-      return state.sessions.filter(
-        (s) => Boolean(s.attention) || s.pending_approval_ids.length > 0,
-      );
-    }
-    return state.sessions.filter((s) => s.harness === filter);
-  }, [state.sessions, filter]);
+  const filteredSessions = useMemo<readonly SessionSnapshot[]>(
+    () => filterInboxSessions(state.sessions, state.probeGaps, filter),
+    [state.sessions, state.probeGaps, filter],
+  );
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -170,6 +164,7 @@ export default function UnifiedInboxScreen() {
         ) : (
           filteredSessions.map((session) => {
             const badges = deriveCapabilityBadges(session);
+            const dirtyLabel = formatDirtyFilesLabel(session.dirty_files);
             return (
               <Pressable
                 key={session.session_key}
@@ -190,7 +185,8 @@ export default function UnifiedInboxScreen() {
 
                 <Text style={styles.sessionTitle}>{session.title}</Text>
                 <Text style={styles.branchText}>
-                  {session.branch ?? "detached"} • {session.worktree_path}
+                  {session.branch ?? "detached"}
+                  {dirtyLabel ? ` • ${dirtyLabel}` : ""} • {session.worktree_path}
                 </Text>
 
                 <View style={styles.badgesWrap}>

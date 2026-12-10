@@ -15,7 +15,7 @@
 //!   mobile than the harness executes.
 
 use crate::error::{ProtocolError, Result};
-use crate::wire::ApprovalDecisionKind;
+use crate::wire::{AgentLifecycleAction, ApprovalDecisionKind, GitActionKind};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,6 +26,14 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
 /// Domain prefix prepended to canonical JSON before P-256 signing/verification of
 /// every `SignedSteeringConfirm` (Opus review #23).
 pub const STEERING_SIGNING_DOMAIN: &[u8] = b"gitpulse-steering/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedAgentLifecycle`.
+pub const AGENT_LIFECYCLE_SIGNING_DOMAIN: &[u8] = b"gitpulse-lifecycle/v1\n";
+
+/// Domain prefix prepended to canonical JSON before P-256 signing/verification of
+/// every `SignedGitActionConfirm`.
+pub const GIT_ACTION_SIGNING_DOMAIN: &[u8] = b"gitpulse-git-action/v1\n";
 
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
@@ -425,6 +433,169 @@ pub fn steering_signing_bytes(
     let canonical = canonical_json_bytes(&Value::Object(map))?;
     let mut out = Vec::with_capacity(STEERING_SIGNING_DOMAIN.len() + canonical.len());
     out.extend_from_slice(STEERING_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedAgentLifecycle`]:
+///
+/// ```text
+/// gitpulse-lifecycle/v1\n{"action":...,"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"request_id":...,"session_key":...,"subagent_id":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn agent_lifecycle_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    subagent_id: Option<&str>,
+    request_id: &str,
+    action: AgentLifecycleAction,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    if let Some(sub) = subagent_id {
+        validate_non_empty_id(sub, "subagent_id", 128)?;
+    }
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(8);
+    map.insert(
+        "action".to_string(),
+        Value::String(action.as_wire_str().to_string()),
+    );
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+    map.insert(
+        "subagent_id".to_string(),
+        match subagent_id {
+            Some(sub) => Value::String(sub.to_string()),
+            None => Value::Null,
+        },
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(AGENT_LIFECYCLE_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(AGENT_LIFECYCLE_SIGNING_DOMAIN);
+    out.extend_from_slice(&canonical);
+    Ok(out)
+}
+
+/// Computes lowercase hex `SHA-256` of canonical curated host Git action parameters:
+/// `{"action":...,"branch_name":...,"message":...,"start_point":...}`.
+pub fn git_action_params_sha256_hex(
+    action: GitActionKind,
+    message: Option<&str>,
+    branch_name: Option<&str>,
+    start_point: Option<&str>,
+) -> Result<String> {
+    let mut map = serde_json::Map::with_capacity(4);
+    map.insert(
+        "action".to_string(),
+        Value::String(action.as_wire_str().to_string()),
+    );
+    map.insert(
+        "branch_name".to_string(),
+        match branch_name {
+            Some(v) => Value::String(v.to_string()),
+            None => Value::Null,
+        },
+    );
+    map.insert(
+        "message".to_string(),
+        match message {
+            Some(v) => Value::String(v.to_string()),
+            None => Value::Null,
+        },
+    );
+    map.insert(
+        "start_point".to_string(),
+        match start_point {
+            Some(v) => Value::String(v.to_string()),
+            None => Value::Null,
+        },
+    );
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    Ok(hex_encode(&Sha256::digest(&canonical)))
+}
+
+/// Builds the exact domain-separated bytes signed by the mobile hardware P-256 key
+/// for a [`crate::wire::SignedGitActionConfirm`]:
+///
+/// ```text
+/// gitpulse-git-action/v1\n{"action":...,"confirm_token":...,"expires_at":...,"host_id":...,"issued_at":...,"nonce":...,"params_sha256":...,"request_id":...,"session_key":...}
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub fn git_action_signing_bytes(
+    host_id: &str,
+    session_key: &str,
+    request_id: &str,
+    action: GitActionKind,
+    confirm_token: &str,
+    params_sha256_hex_str: &str,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    validate_non_empty_id(host_id, "host_id", 128)?;
+    validate_non_empty_id(session_key, "session_key", 128)?;
+    validate_non_empty_id(request_id, "request_id", 128)?;
+    validate_non_empty_id(confirm_token, "confirm_token", 128)?;
+    validate_sha256_hex(params_sha256_hex_str)?;
+    validate_non_empty_id(nonce, "nonce", 128)?;
+    if expires_at <= issued_at {
+        return Err(ProtocolError::InvalidInput(
+            "expires_at must be strictly greater than issued_at".to_string(),
+        ));
+    }
+
+    let mut map = serde_json::Map::with_capacity(9);
+    map.insert(
+        "action".to_string(),
+        Value::String(action.as_wire_str().to_string()),
+    );
+    map.insert(
+        "confirm_token".to_string(),
+        Value::String(confirm_token.to_string()),
+    );
+    map.insert("expires_at".to_string(), Value::from(expires_at));
+    map.insert("host_id".to_string(), Value::String(host_id.to_string()));
+    map.insert("issued_at".to_string(), Value::from(issued_at));
+    map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "params_sha256".to_string(),
+        Value::String(params_sha256_hex_str.to_string()),
+    );
+    map.insert(
+        "request_id".to_string(),
+        Value::String(request_id.to_string()),
+    );
+    map.insert(
+        "session_key".to_string(),
+        Value::String(session_key.to_string()),
+    );
+
+    let canonical = canonical_json_bytes(&Value::Object(map))?;
+    let mut out = Vec::with_capacity(GIT_ACTION_SIGNING_DOMAIN.len() + canonical.len());
+    out.extend_from_slice(GIT_ACTION_SIGNING_DOMAIN);
     out.extend_from_slice(&canonical);
     Ok(out)
 }

@@ -13,11 +13,21 @@
  */
 
 import {
+  assertCleanSignedAgentLifecycle,
   assertCleanSignedApprovalDecision,
+  assertCleanSignedGitActionConfirm,
   assertCleanSignedSteeringConfirm,
+  type AgentLifecycleReq,
+  type AgentLifecycleResp,
   type ApprovalResolvedEvent,
   type ApprovalTicket,
+  type BlastRadiusReq,
+  type BlastRadiusResp,
   type ControlPlaneEvent,
+  type GitActionConfirmReq,
+  type GitActionConfirmResp,
+  type GitActionPreviewReq,
+  type GitActionPreviewResp,
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
@@ -25,6 +35,8 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
   type SteeringStatus,
+  type WorkspaceDiffReq,
+  type WorkspaceDiffResp,
 } from "../protocol/types";
 
 export const RECONNECT_MIN_MS = 250;
@@ -103,6 +115,11 @@ export interface ControlPlaneClientCallbacks {
     session_key: string;
     expired_at: number;
   }) => void;
+  onWorkspaceDiff?: (resp: WorkspaceDiffResp) => void;
+  onBlastRadius?: (resp: BlastRadiusResp) => void;
+  onAgentLifecycle?: (resp: AgentLifecycleResp) => void;
+  onGitActionPreview?: (resp: GitActionPreviewResp) => void;
+  onGitActionConfirm?: (resp: GitActionConfirmResp) => void;
   onRevoked?: (reason: string) => void;
 }
 
@@ -276,6 +293,12 @@ export class ControlPlaneClient {
     if (event.type === "steering_confirm_req" && event.req.signed !== undefined) {
       assertCleanSignedSteeringConfirm(event.req.signed);
     }
+    if (event.type === "agent_lifecycle_req") {
+      assertCleanSignedAgentLifecycle(event.req.signed);
+    }
+    if (event.type === "git_action_confirm_req") {
+      assertCleanSignedGitActionConfirm(event.req.signed);
+    }
     this.ws.send(JSON.stringify(event));
   }
 
@@ -293,6 +316,33 @@ export class ControlPlaneClient {
   /** Step 2 of two-step confirm steering. */
   public sendSteeringConfirm(req: SteeringConfirmReq): void {
     this.sendEvent({ type: "steering_confirm_req", req });
+  }
+
+  /** Requests paginated on-demand uncommitted diff hunks for a session's worktree. */
+  public sendWorkspaceDiffReq(req: WorkspaceDiffReq): void {
+    this.sendEvent({ type: "workspace_diff_req", req });
+  }
+
+  /** Requests an on-demand host DevMap blast-radius summary for a session. */
+  public sendBlastRadiusReq(req: BlastRadiusReq): void {
+    this.sendEvent({ type: "blast_radius_req", req });
+  }
+
+  /** Submits a hardware-signed agent lifecycle action (`interrupt | stop | pause | resume`). */
+  public sendAgentLifecycleReq(req: AgentLifecycleReq): void {
+    assertCleanSignedAgentLifecycle(req.signed);
+    this.sendEvent({ type: "agent_lifecycle_req", req });
+  }
+
+  /** Step 1 of two-step host Git action: preview effect & receive `params_sha256` + `confirm_token`. */
+  public sendGitActionPreviewReq(req: GitActionPreviewReq): void {
+    this.sendEvent({ type: "git_action_preview_req", req });
+  }
+
+  /** Step 2 of two-step host Git action: execute with hardware P-256 signature. */
+  public sendGitActionConfirmReq(req: GitActionConfirmReq): void {
+    assertCleanSignedGitActionConfirm(req.signed);
+    this.sendEvent({ type: "git_action_confirm_req", req });
   }
 
   /** Requests a fresh authoritative `inbox_snapshot` from the host. */
@@ -372,6 +422,45 @@ export class ControlPlaneClient {
           session_key: event.session_key,
           expired_at: event.expired_at,
         });
+        break;
+      }
+      case "workspace_diff_resp": {
+        this.callbacks.onWorkspaceDiff?.(event.resp);
+        break;
+      }
+      case "blast_radius_resp": {
+        this.callbacks.onBlastRadius?.(event.resp);
+        break;
+      }
+      case "agent_lifecycle_resp": {
+        if (event.resp.status === "applied" && event.resp.presence && !event.resp.subagent_id) {
+          const existing = this.sessions.get(event.resp.session_key);
+          if (existing) {
+            this.sessions.set(event.resp.session_key, {
+              ...existing,
+              presence: event.resp.presence,
+            });
+          }
+        }
+        this.callbacks.onAgentLifecycle?.(event.resp);
+        break;
+      }
+      case "git_action_preview_resp": {
+        this.callbacks.onGitActionPreview?.(event.resp);
+        break;
+      }
+      case "git_action_confirm_resp": {
+        if (event.resp.status === "applied") {
+          const existing = this.sessions.get(event.resp.session_key);
+          if (existing) {
+            this.sessions.set(event.resp.session_key, {
+              ...existing,
+              branch: event.resp.branch ?? existing.branch,
+              dirty_files: event.resp.dirty_files ?? existing.dirty_files,
+            });
+          }
+        }
+        this.callbacks.onGitActionConfirm?.(event.resp);
         break;
       }
       case "cursor_gap": {
@@ -486,4 +575,17 @@ export class ControlPlaneClient {
   }
 }
 
-export type { SteeringPreviewResp, SteeringConfirmResp };
+export type {
+  AgentLifecycleReq,
+  AgentLifecycleResp,
+  BlastRadiusReq,
+  BlastRadiusResp,
+  GitActionConfirmReq,
+  GitActionConfirmResp,
+  GitActionPreviewReq,
+  GitActionPreviewResp,
+  SteeringConfirmResp,
+  SteeringPreviewResp,
+  WorkspaceDiffReq,
+  WorkspaceDiffResp,
+};

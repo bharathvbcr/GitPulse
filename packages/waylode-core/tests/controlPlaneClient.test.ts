@@ -393,4 +393,215 @@ describe("packages/waylode-core ControlPlaneClient", () => {
       }),
     ).toThrow(/text_sha256/);
   });
+
+  it("handles workspace_diff, blast_radius, signed agent_lifecycle, and two-step git_action RPCs", () => {
+    const ws = new FakeSocket();
+    const diffResponses: string[] = [];
+    const blastResponses: boolean[] = [];
+    const lifecycleResponses: string[] = [];
+    const gitPreviews: string[] = [];
+    const gitConfirms: string[] = [];
+
+    const client = new ControlPlaneClient({
+      transport: {
+        async fetchJson() {
+          throw new Error("unused");
+        },
+        openWebSocket() {
+          return ws;
+        },
+      },
+      callbacks: {
+        onWorkspaceDiff: (r) => diffResponses.push(`${r.request_id}:${r.files.length}`),
+        onBlastRadius: (r) => blastResponses.push(r.available),
+        onAgentLifecycle: (r) => lifecycleResponses.push(`${r.action}:${r.status}`),
+        onGitActionPreview: (r) => gitPreviews.push(r.params_sha256),
+        onGitActionConfirm: (r) => gitConfirms.push(`${r.action}:${r.status}`),
+      },
+    });
+    client.connect();
+    ws.emitOpen();
+    ws.emitEvent({
+      type: "session_delta",
+      host_id: "host-1",
+      session: sampleSession("sess-1"),
+    });
+
+    client.sendWorkspaceDiffReq({
+      request_id: "diff-1",
+      session_key: "sess-1",
+      max_files: 10,
+      max_bytes: 32_768,
+    });
+    client.sendBlastRadiusReq({
+      request_id: "br-1",
+      session_key: "sess-1",
+      target_files: ["src/main.rs"],
+    });
+    client.sendAgentLifecycleReq({
+      request_id: "lc-1",
+      session_key: "sess-1",
+      action: "interrupt",
+      signed: {
+        host_id: "host-1",
+        session_key: "sess-1",
+        request_id: "lc-1",
+        action: "interrupt",
+        issued_at: 1000,
+        expires_at: 1120,
+        nonce: "n-lc-1",
+        device_id: "mob-1",
+        sig_p256_der_b64: "AAAA",
+      },
+    });
+    client.sendGitActionPreviewReq({
+      request_id: "git-1",
+      session_key: "sess-1",
+      action: "branch_create",
+      branch_name: "feat/remote",
+    });
+    client.sendGitActionConfirmReq({
+      request_id: "git-1",
+      session_key: "sess-1",
+      action: "branch_create",
+      branch_name: "feat/remote",
+      confirm_token: "tok-1",
+      signed: {
+        host_id: "host-1",
+        session_key: "sess-1",
+        request_id: "git-1",
+        action: "branch_create",
+        params_sha256: "d".repeat(64),
+        issued_at: 1000,
+        expires_at: 1120,
+        nonce: "n-git-1",
+        device_id: "mob-1",
+        sig_p256_der_b64: "AAAA",
+      },
+    });
+    expect(ws.sent).toHaveLength(5);
+
+    // Reject unknown field on SignedAgentLifecycle & bad params_sha256 on SignedGitActionConfirm.
+    expect(() =>
+      client.sendAgentLifecycleReq({
+        request_id: "lc-bad",
+        session_key: "sess-1",
+        action: "stop",
+        signed: {
+          host_id: "host-1",
+          session_key: "sess-1",
+          request_id: "lc-bad",
+          action: "stop",
+          issued_at: 1000,
+          expires_at: 1120,
+          nonce: "n-lc-2",
+          device_id: "mob-1",
+          sig_p256_der_b64: "AAAA",
+          extra: true,
+        } as never,
+      }),
+    ).toThrow(/Forbidden field/);
+
+    expect(() =>
+      client.sendGitActionConfirmReq({
+        request_id: "git-bad",
+        session_key: "sess-1",
+        action: "stash_save",
+        signed: {
+          host_id: "host-1",
+          session_key: "sess-1",
+          request_id: "git-bad",
+          action: "stash_save",
+          params_sha256: "bad",
+          issued_at: 1000,
+          expires_at: 1120,
+          nonce: "n-git-2",
+          device_id: "mob-1",
+          sig_p256_der_b64: "AAAA",
+        },
+      }),
+    ).toThrow(/params_sha256/);
+
+    // Feed responses back and verify callbacks + session state updates.
+    ws.emitEvent({
+      type: "workspace_diff_resp",
+      resp: {
+        request_id: "diff-1",
+        session_key: "sess-1",
+        files: [
+          {
+            path: "src/main.rs",
+            status: "M",
+            additions: 2,
+            deletions: 1,
+            hunk: "@@ -1 +1 @@\n-old\n+new\n",
+            truncated: false,
+            binary: false,
+          },
+        ],
+        total_files: 1,
+        truncated: false,
+      },
+    });
+    ws.emitEvent({
+      type: "blast_radius_resp",
+      resp: {
+        request_id: "br-1",
+        session_key: "sess-1",
+        available: true,
+        summary: {
+          target_files: ["src/main.rs"],
+          impacted_files: ["src/lib.rs"],
+          impacted_count: 1,
+          high_risk_files: [],
+          summary_text: "1 file impacted",
+        },
+      },
+    });
+    ws.emitEvent({
+      type: "agent_lifecycle_resp",
+      resp: {
+        request_id: "lc-1",
+        session_key: "sess-1",
+        action: "interrupt",
+        status: "applied",
+        presence: "idle",
+      },
+    });
+    ws.emitEvent({
+      type: "git_action_preview_resp",
+      resp: {
+        request_id: "git-1",
+        session_key: "sess-1",
+        action: "branch_create",
+        allowed: true,
+        confirm_token: "tok-1",
+        params_sha256: "d".repeat(64),
+        current_branch: "main",
+        dirty_files: 0,
+        affected_files: [],
+      },
+    });
+    ws.emitEvent({
+      type: "git_action_confirm_resp",
+      resp: {
+        request_id: "git-1",
+        session_key: "sess-1",
+        action: "branch_create",
+        status: "applied",
+        branch: "feat/remote",
+        dirty_files: 0,
+      },
+    });
+
+    expect(diffResponses).toEqual(["diff-1:1"]);
+    expect(blastResponses).toEqual([true]);
+    expect(lifecycleResponses).toEqual(["interrupt:applied"]);
+    expect(gitPreviews).toEqual(["d".repeat(64)]);
+    expect(gitConfirms).toEqual(["branch_create:applied"]);
+    const updated = client.getState().sessions.get("sess-1");
+    expect(updated?.presence).toBe("idle");
+    expect(updated?.branch).toBe("feat/remote");
+    expect(updated?.dirty_files).toBe(0);
+  });
 });

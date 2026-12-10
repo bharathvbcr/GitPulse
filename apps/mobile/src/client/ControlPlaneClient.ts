@@ -5,11 +5,21 @@ import {
   WS_CLOSE_REVOKED,
 } from "@waylode/core/client";
 import {
+  assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
+  assertValidSignedGitActionConfirm,
   assertValidSignedSteeringConfirm,
+  type AgentLifecycleReq,
+  type AgentLifecycleResp,
   type ApprovalTicket,
   type BannerAlert,
+  type BlastRadiusReq,
+  type BlastRadiusResp,
   type ControlPlaneEvent,
+  type GitActionConfirmReq,
+  type GitActionConfirmResp,
+  type GitActionPreviewReq,
+  type GitActionPreviewResp,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
@@ -19,6 +29,8 @@ import {
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
+  type WorkspaceDiffReq,
+  type WorkspaceDiffResp,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
@@ -65,6 +77,11 @@ export interface ControlPlaneTransport {
   ): Promise<TResponse>;
   previewSteering?(req: SteeringPreviewReq): Promise<SteeringPreviewResp>;
   confirmSteering?(req: SteeringConfirmReq): Promise<SteeringConfirmResp>;
+  requestWorkspaceDiff?(req: WorkspaceDiffReq): Promise<WorkspaceDiffResp>;
+  requestBlastRadius?(req: BlastRadiusReq): Promise<BlastRadiusResp>;
+  sendAgentLifecycle?(req: AgentLifecycleReq): Promise<AgentLifecycleResp>;
+  previewGitAction?(req: GitActionPreviewReq): Promise<GitActionPreviewResp>;
+  confirmGitAction?(req: GitActionConfirmReq): Promise<GitActionConfirmResp>;
   revokeDevice?(deviceId: string): Promise<void>;
 }
 
@@ -147,6 +164,14 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private pendingRpcRequests = new Map<
+    string,
+    {
+      resolve: (resp: unknown) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -241,6 +266,7 @@ export class ControlPlaneClient {
     this.clearReconnectTimer();
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
+    this.rejectPendingRpcs("Control-plane tunnel disconnected.");
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
@@ -354,6 +380,107 @@ export class ControlPlaneClient {
     };
   }
 
+  /** Fetches paginated uncommitted diff hunks on demand from the host worktree. */
+  async requestWorkspaceDiff(req: WorkspaceDiffReq): Promise<WorkspaceDiffResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("WorkspaceDiffReq requires a non-empty request_id.");
+    }
+    if (this.options.transport.requestWorkspaceDiff) {
+      return this.options.transport.requestWorkspaceDiff(req);
+    }
+    return this.sendCorrelatedRpc<WorkspaceDiffResp>(req.request_id, {
+      type: "workspace_diff_req",
+      req,
+    });
+  }
+
+  /** Fetches an on-demand host DevMap blast-radius summary for a session. */
+  async requestBlastRadius(req: BlastRadiusReq): Promise<BlastRadiusResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("BlastRadiusReq requires a non-empty request_id.");
+    }
+    if (this.options.transport.requestBlastRadius) {
+      return this.options.transport.requestBlastRadius(req);
+    }
+    return this.sendCorrelatedRpc<BlastRadiusResp>(req.request_id, {
+      type: "blast_radius_req",
+      req,
+    });
+  }
+
+  /**
+   * Sends a hardware P-256 signed agent lifecycle action (`interrupt | stop | pause | resume`)
+   * for a parent session or individual sub-agent. Fails closed if unsigned or mismatched.
+   */
+  async sendAgentLifecycle(req: AgentLifecycleReq): Promise<AgentLifecycleResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("AgentLifecycleReq requires an idempotent request_id.");
+    }
+    assertValidSignedAgentLifecycle(req.signed);
+    if (
+      req.signed.request_id !== req.request_id ||
+      req.signed.session_key !== req.session_key ||
+      req.signed.action !== req.action ||
+      (req.signed.subagent_id ?? undefined) !== (req.subagent_id ?? undefined)
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: AgentLifecycleReq fields do not match SignedAgentLifecycle envelope.",
+      );
+    }
+    if (this.options.transport.sendAgentLifecycle) {
+      const resp = await this.options.transport.sendAgentLifecycle(req);
+      this.applyLifecycleStateUpdate(resp);
+      return resp;
+    }
+    return this.sendCorrelatedRpc<AgentLifecycleResp>(req.request_id, {
+      type: "agent_lifecycle_req",
+      req,
+    });
+  }
+
+  /** Step 1 of two-step curated host Git actions: preview effect & obtain `params_sha256`. */
+  async previewGitAction(req: GitActionPreviewReq): Promise<GitActionPreviewResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("GitActionPreviewReq requires a non-empty request_id.");
+    }
+    if (this.options.transport.previewGitAction) {
+      return this.options.transport.previewGitAction(req);
+    }
+    return this.sendCorrelatedRpc<GitActionPreviewResp>(req.request_id, {
+      type: "git_action_preview_req",
+      req,
+    });
+  }
+
+  /**
+   * Step 2 of two-step curated host Git actions: confirm with hardware P-256 signature.
+   * Fails closed if unsigned, malformed, or envelope-mismatched.
+   */
+  async confirmGitAction(req: GitActionConfirmReq): Promise<GitActionConfirmResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("GitActionConfirmReq requires an idempotent request_id.");
+    }
+    assertValidSignedGitActionConfirm(req.signed);
+    if (
+      req.signed.request_id !== req.request_id ||
+      req.signed.session_key !== req.session_key ||
+      req.signed.action !== req.action
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: GitActionConfirmReq fields do not match SignedGitActionConfirm envelope.",
+      );
+    }
+    if (this.options.transport.confirmGitAction) {
+      const resp = await this.options.transport.confirmGitAction(req);
+      this.applyGitActionStateUpdate(resp);
+      return resp;
+    }
+    return this.sendCorrelatedRpc<GitActionConfirmResp>(req.request_id, {
+      type: "git_action_confirm_req",
+      req,
+    });
+  }
+
   /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
    * are both valid. Fails closed otherwise.
@@ -418,19 +545,31 @@ export class ControlPlaneClient {
   applyEvent(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        const tickets =
+          "open_tickets" in event && event.open_tickets
+            ? event.open_tickets
+            : "open_approvals" in event && event.open_approvals
+              ? event.open_approvals
+              : [];
+        const probeGaps =
+          "probe_gaps" in event && event.probe_gaps ? [...event.probe_gaps] : [];
+        const ptyGrants =
+          "pty_grants" in event && event.pty_grants
+            ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
+            : this.state.ptyGrants;
+        const pairedDevices =
+          "paired_devices" in event && event.paired_devices
+            ? [...event.paired_devices]
+            : this.state.pairedDevices;
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
           sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
-          ptyGrants: event.pty_grants
-            ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
-            : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
-            : this.state.pairedDevices,
+          openTickets: [...tickets],
+          probeGaps,
+          ptyGrants,
+          pairedDevices,
         });
         break;
       }
@@ -445,9 +584,17 @@ export class ControlPlaneClient {
         } else {
           nextSessions.push(event.session);
         }
+        const hostEpoch =
+          "host_epoch" in event && typeof event.host_epoch === "number"
+            ? event.host_epoch
+            : this.state.hostEpoch;
+        const lastSeq =
+          "seq" in event && typeof event.seq === "number"
+            ? Math.max(this.state.lastSeq, event.seq)
+            : this.state.lastSeq;
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostEpoch,
+          lastSeq,
           sessions: nextSessions,
         });
         break;
@@ -457,47 +604,105 @@ export class ControlPlaneClient {
         const filtered = this.state.openTickets.filter(
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
+        const hostEpoch =
+          "host_epoch" in event && typeof event.host_epoch === "number"
+            ? event.host_epoch
+            : this.state.hostEpoch;
+        const lastSeq =
+          "seq" in event && typeof event.seq === "number"
+            ? Math.max(this.state.lastSeq, event.seq)
+            : this.state.lastSeq;
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostEpoch,
+          lastSeq,
           openTickets: [event.ticket, ...filtered],
         });
         break;
       }
 
       case "approval_resolved": {
-        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const resolved = "resolved" in event ? event.resolved : event;
+        const remaining = this.state.openTickets.filter(
+          (t) => t.ticket_id !== resolved.ticket_id,
+        );
+        const hostEpoch =
+          "host_epoch" in event && typeof event.host_epoch === "number"
+            ? event.host_epoch
+            : this.state.hostEpoch;
+        const lastSeq =
+          "seq" in event && typeof event.seq === "number"
+            ? Math.max(this.state.lastSeq, event.seq)
+            : this.state.lastSeq;
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          hostEpoch,
+          lastSeq,
           openTickets: remaining,
         });
-        if (event.outcome === "not_applied") {
+        if (resolved.outcome === "not_applied") {
           this.pushBanner({
             severity: "warning",
             kind: "not_applied",
             title: "Decision Not Applied",
             message:
-              event.reason ??
-              `Ticket ${event.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-            ticket_id: event.ticket_id,
+              resolved.reason ??
+              `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
+            ticket_id: resolved.ticket_id,
           });
         }
         break;
       }
 
       case "steering_expired": {
+        const hostEpoch =
+          "host_epoch" in event && typeof event.host_epoch === "number"
+            ? event.host_epoch
+            : this.state.hostEpoch;
+        const lastSeq =
+          "seq" in event && typeof event.seq === "number"
+            ? Math.max(this.state.lastSeq, event.seq)
+            : this.state.lastSeq;
+        const message =
+          "message" in event && typeof event.message === "string"
+            ? event.message
+            : "Queued steering message expired before the next turn.";
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostEpoch,
+          lastSeq,
         });
         this.pushBanner({
           severity: "warning",
           kind: "steering_expired",
           title: "Queued Steering Expired",
-          message: event.message,
+          message,
           session_key: event.session_key,
         });
+        break;
+      }
+
+      case "workspace_diff_resp": {
+        this.resolvePendingRpc(event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "blast_radius_resp": {
+        this.resolvePendingRpc(event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "agent_lifecycle_resp": {
+        this.applyLifecycleStateUpdate(event.resp);
+        this.resolvePendingRpc(event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "git_action_preview_resp": {
+        this.resolvePendingRpc(event.resp.request_id, event.resp);
+        break;
+      }
+
+      case "git_action_confirm_resp": {
+        this.applyGitActionStateUpdate(event.resp);
+        this.resolvePendingRpc(event.resp.request_id, event.resp);
         break;
       }
 
@@ -532,8 +737,16 @@ export class ControlPlaneClient {
       }
 
       case "pty_output": {
-        for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+        const chunk =
+          "chunk_b64" in event && typeof event.chunk_b64 === "string"
+            ? event.chunk_b64
+            : "data_b64" in event && typeof event.data_b64 === "string"
+              ? event.data_b64
+              : "";
+        if (chunk) {
+          for (const listener of this.ptyOutputListeners) {
+            listener(event.session_key, chunk);
+          }
         }
         break;
       }
@@ -555,10 +768,11 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
+        const revList = "revocation_list" in event ? event.revocation_list : event.list;
+        const revokedSet = new Set(revList.revoked_device_ids);
         if (revokedSet.has(this.options.deviceId)) {
           this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
+            `This device was revoked (SignedRevocationList v${revList.version}).`,
           );
         } else {
           this.setState({
@@ -571,8 +785,16 @@ export class ControlPlaneClient {
       }
 
       case "approval_decide":
+      case "steering_preview_req":
       case "steering_preview_resp":
+      case "steering_confirm_req":
       case "steering_confirm_resp":
+      case "workspace_diff_req":
+      case "blast_radius_req":
+      case "agent_lifecycle_req":
+      case "git_action_preview_req":
+      case "git_action_confirm_req":
+      case "pty_input":
       case "snapshot_resync_req":
       case "ping":
       case "pong":
@@ -616,6 +838,71 @@ export class ControlPlaneClient {
       return;
     }
     this.tunnel.sendEncryptedEvent(payload);
+  }
+
+  private sendCorrelatedRpc<TResponse>(
+    requestId: string,
+    payload: Record<string, unknown>,
+    timeoutMs = 15_000,
+  ): Promise<TResponse> {
+    if (!this.tunnel) {
+      return Promise.reject(new Error("Control-plane tunnel is not connected."));
+    }
+    return new Promise<TResponse>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        this.pendingRpcRequests.delete(requestId);
+        reject(new Error(`RPC request ${requestId} timed out after ${timeoutMs}ms.`));
+      }, timeoutMs);
+      this.pendingRpcRequests.set(requestId, {
+        resolve: (resp) => resolve(resp as TResponse),
+        reject,
+        timer,
+      });
+      this.sendControlFrame(payload);
+    });
+  }
+
+  private resolvePendingRpc(requestId: string, resp: unknown): void {
+    const entry = this.pendingRpcRequests.get(requestId);
+    if (!entry) return;
+    this.pendingRpcRequests.delete(requestId);
+    this.clearTimer(entry.timer);
+    entry.resolve(resp);
+  }
+
+  private rejectPendingRpcs(reason: string): void {
+    for (const [requestId, entry] of this.pendingRpcRequests.entries()) {
+      this.clearTimer(entry.timer);
+      entry.reject(new Error(reason));
+      this.pendingRpcRequests.delete(requestId);
+    }
+  }
+
+  private applyLifecycleStateUpdate(resp: AgentLifecycleResp): void {
+    if (resp.status !== "applied" || !resp.presence || resp.subagent_id) {
+      return;
+    }
+    const idx = this.state.sessions.findIndex((s) => s.session_key === resp.session_key);
+    if (idx < 0) return;
+    const nextSessions = [...this.state.sessions];
+    nextSessions[idx] = {
+      ...nextSessions[idx],
+      presence: resp.presence,
+    };
+    this.setState({ sessions: nextSessions });
+  }
+
+  private applyGitActionStateUpdate(resp: GitActionConfirmResp): void {
+    if (resp.status !== "applied") return;
+    const idx = this.state.sessions.findIndex((s) => s.session_key === resp.session_key);
+    if (idx < 0) return;
+    const nextSessions = [...this.state.sessions];
+    nextSessions[idx] = {
+      ...nextSessions[idx],
+      branch: resp.branch ?? nextSessions[idx].branch,
+      dirty_files: resp.dirty_files ?? nextSessions[idx].dirty_files,
+    };
+    this.setState({ sessions: nextSessions });
   }
 
   private scheduleReconnect(): void {

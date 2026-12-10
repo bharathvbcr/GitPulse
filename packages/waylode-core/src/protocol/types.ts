@@ -50,6 +50,16 @@ export interface CapabilitySet {
   supports_remote_approval: boolean;
   supports_active_steering: boolean;
   supports_idle_wake: boolean;
+  /** True when the host can interrupt an active turn for this session. */
+  supports_interrupt?: boolean;
+  /** True when the host can stop this session or its sub-agents. */
+  supports_stop?: boolean;
+  /** True when the host can pause this session. */
+  supports_pause?: boolean;
+  /** True when the host can resume a paused session. */
+  supports_resume?: boolean;
+  /** True when curated host Git actions are available for this session's worktree. */
+  supports_git_actions?: boolean;
   /** True when tool calls are not remotely gated (must show `"ungated"` badge on mobile). */
   ungated: boolean;
   queued_steering_ttl_sec?: number;
@@ -65,6 +75,8 @@ export interface SubagentSummary {
   kind: string;
   status: string;
   label?: string;
+  /** False when the sub-agent runs without live attention telemetry (surfaces under "Gaps"). */
+  attention_observed?: boolean;
   started_at_ms: number;
   updated_at_ms: number;
 }
@@ -285,6 +297,290 @@ export interface SteeringConfirmResp {
   reason?: string;
 }
 
+export interface DiffHunkFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunk: string;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface WorkspaceDiffReq {
+  request_id: string;
+  session_key: string;
+  cursor?: string;
+  max_files?: number;
+  max_bytes?: number;
+}
+
+export interface WorkspaceDiffResp {
+  request_id: string;
+  session_key: string;
+  files: DiffHunkFile[];
+  total_files: number;
+  next_cursor?: string;
+  truncated: boolean;
+  truncation_reason?: string;
+}
+
+export interface BlastRadiusSummary {
+  target_files: string[];
+  impacted_files: string[];
+  impacted_count: number;
+  high_risk_files: string[];
+  summary_text: string;
+}
+
+export interface BlastRadiusReq {
+  request_id: string;
+  session_key: string;
+  target_files?: string[];
+}
+
+export interface BlastRadiusResp {
+  request_id: string;
+  session_key: string;
+  available: boolean;
+  summary?: BlastRadiusSummary;
+  reason?: string;
+}
+
+export const AGENT_LIFECYCLE_ACTIONS = [
+  "interrupt",
+  "stop",
+  "pause",
+  "resume",
+] as const;
+
+export type AgentLifecycleAction = (typeof AGENT_LIFECYCLE_ACTIONS)[number];
+
+export type AgentLifecycleStatus =
+  | "applied"
+  | "rejected"
+  | "unsupported"
+  | "expired"
+  | "revoked";
+
+export interface SignedAgentLifecycle {
+  host_id: string;
+  session_key: string;
+  subagent_id?: string;
+  request_id: string;
+  action: AgentLifecycleAction;
+  issued_at: number;
+  expires_at: number;
+  nonce: string;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+const ALLOWED_LIFECYCLE_SIGN_KEYS = new Set<string>([
+  "host_id",
+  "session_key",
+  "subagent_id",
+  "request_id",
+  "action",
+  "issued_at",
+  "expires_at",
+  "nonce",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+export function isValidAgentLifecycleAction(
+  value: unknown,
+): value is AgentLifecycleAction {
+  return (
+    value === "interrupt" ||
+    value === "stop" ||
+    value === "pause" ||
+    value === "resume"
+  );
+}
+
+/**
+ * Defense-in-depth boundary check rejecting unexpected keys or invalid actions
+ * on `SignedAgentLifecycle` before transmission.
+ */
+export function assertCleanSignedAgentLifecycle(
+  candidate: unknown,
+): asserts candidate is SignedAgentLifecycle {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedAgentLifecycle must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_LIFECYCLE_SIGN_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedAgentLifecycle: ${key}`);
+    }
+  }
+  if (!isValidAgentLifecycleAction(obj.action)) {
+    throw new Error(`Invalid AgentLifecycleAction: ${String(obj.action)}`);
+  }
+  if (typeof obj.nonce !== "string" || obj.nonce.length === 0) {
+    throw new Error("SignedAgentLifecycle.nonce must be a non-empty string");
+  }
+  if (
+    typeof obj.sig_p256_der_b64 !== "string" ||
+    obj.sig_p256_der_b64.length === 0
+  ) {
+    throw new Error(
+      "SignedAgentLifecycle.sig_p256_der_b64 must be a non-empty string",
+    );
+  }
+}
+
+export interface AgentLifecycleReq {
+  request_id: string;
+  session_key: string;
+  subagent_id?: string;
+  action: AgentLifecycleAction;
+  signed: SignedAgentLifecycle;
+}
+
+export interface AgentLifecycleResp {
+  request_id: string;
+  session_key: string;
+  subagent_id?: string;
+  action: AgentLifecycleAction;
+  status: AgentLifecycleStatus;
+  presence?: string;
+  reason?: string;
+}
+
+export const GIT_ACTION_KINDS = [
+  "stash_save",
+  "quick_commit",
+  "branch_checkout",
+  "branch_create",
+] as const;
+
+export type GitActionKind = (typeof GIT_ACTION_KINDS)[number];
+
+export type GitActionStatus = "applied" | "rejected" | "expired" | "revoked";
+
+export interface GitActionPreviewReq {
+  request_id: string;
+  session_key: string;
+  action: GitActionKind;
+  message?: string;
+  branch_name?: string;
+  start_point?: string;
+}
+
+export interface GitActionPreviewResp {
+  request_id: string;
+  session_key: string;
+  action: GitActionKind;
+  allowed: boolean;
+  confirm_token?: string;
+  params_sha256: string;
+  current_branch?: string;
+  dirty_files: number;
+  affected_files: string[];
+  warning?: string;
+  reason?: string;
+}
+
+export interface SignedGitActionConfirm {
+  host_id: string;
+  session_key: string;
+  request_id: string;
+  action: GitActionKind;
+  params_sha256: string;
+  issued_at: number;
+  expires_at: number;
+  nonce: string;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+const ALLOWED_GIT_ACTION_SIGN_KEYS = new Set<string>([
+  "host_id",
+  "session_key",
+  "request_id",
+  "action",
+  "params_sha256",
+  "issued_at",
+  "expires_at",
+  "nonce",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+export function isValidGitActionKind(value: unknown): value is GitActionKind {
+  return (
+    value === "stash_save" ||
+    value === "quick_commit" ||
+    value === "branch_checkout" ||
+    value === "branch_create"
+  );
+}
+
+/**
+ * Defense-in-depth boundary check rejecting unexpected keys, invalid actions,
+ * or malformed `params_sha256` on `SignedGitActionConfirm` before transmission.
+ */
+export function assertCleanSignedGitActionConfirm(
+  candidate: unknown,
+): asserts candidate is SignedGitActionConfirm {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SignedGitActionConfirm must be a plain object");
+  }
+  const obj = candidate as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_GIT_ACTION_SIGN_KEYS.has(key)) {
+      throw new Error(`Forbidden field on SignedGitActionConfirm: ${key}`);
+    }
+  }
+  if (!isValidGitActionKind(obj.action)) {
+    throw new Error(`Invalid GitActionKind: ${String(obj.action)}`);
+  }
+  if (
+    typeof obj.params_sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(obj.params_sha256)
+  ) {
+    throw new Error(
+      "SignedGitActionConfirm.params_sha256 must be 64 lowercase hex chars",
+    );
+  }
+  if (typeof obj.nonce !== "string" || obj.nonce.length === 0) {
+    throw new Error("SignedGitActionConfirm.nonce must be a non-empty string");
+  }
+  if (
+    typeof obj.sig_p256_der_b64 !== "string" ||
+    obj.sig_p256_der_b64.length === 0
+  ) {
+    throw new Error(
+      "SignedGitActionConfirm.sig_p256_der_b64 must be a non-empty string",
+    );
+  }
+}
+
+export interface GitActionConfirmReq {
+  request_id: string;
+  session_key: string;
+  action: GitActionKind;
+  message?: string;
+  branch_name?: string;
+  start_point?: string;
+  confirm_token?: string;
+  signed: SignedGitActionConfirm;
+}
+
+export interface GitActionConfirmResp {
+  request_id: string;
+  session_key: string;
+  action: GitActionKind;
+  status: GitActionStatus;
+  branch?: string;
+  dirty_files?: number;
+  output?: string;
+  reason?: string;
+}
+
 export type DeviceKind = "desktop" | "mobile";
 
 export interface DeviceCertificate {
@@ -356,6 +652,46 @@ export type ControlPlaneEvent =
       request_id: string;
       session_key: string;
       expired_at: number;
+    }
+  | {
+      type: "workspace_diff_req";
+      req: WorkspaceDiffReq;
+    }
+  | {
+      type: "workspace_diff_resp";
+      resp: WorkspaceDiffResp;
+    }
+  | {
+      type: "blast_radius_req";
+      req: BlastRadiusReq;
+    }
+  | {
+      type: "blast_radius_resp";
+      resp: BlastRadiusResp;
+    }
+  | {
+      type: "agent_lifecycle_req";
+      req: AgentLifecycleReq;
+    }
+  | {
+      type: "agent_lifecycle_resp";
+      resp: AgentLifecycleResp;
+    }
+  | {
+      type: "git_action_preview_req";
+      req: GitActionPreviewReq;
+    }
+  | {
+      type: "git_action_preview_resp";
+      resp: GitActionPreviewResp;
+    }
+  | {
+      type: "git_action_confirm_req";
+      req: GitActionConfirmReq;
+    }
+  | {
+      type: "git_action_confirm_resp";
+      resp: GitActionConfirmResp;
     }
   | {
       type: "cursor_gap";
