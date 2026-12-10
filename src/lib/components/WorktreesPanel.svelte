@@ -1,12 +1,7 @@
 <script module lang="ts">
-  import type { ViewLoader } from "./LazyView.svelte";
-  /**
-   * The branch-name helper beside the new-branch field loads as its own chunk:
-   * it is a convenience inside a panel, and imported eagerly it was one of the
-   * modules that took `main` over the 640 KB production limit. Module scope,
-   * because LazyView keys its cache on the loader's identity.
-   */
-  const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  import type { MountLoader } from "./LazyMount.svelte";
+  const loadCreateWorktreeModal: MountLoader = () => import("./CreateWorktreeModal.svelte");
+  const loadWorktreeLandReportModal: MountLoader = () => import("./WorktreeLandReportModal.svelte");
 </script>
 
 <script lang="ts">
@@ -14,7 +9,8 @@
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
+  import LazyMount from "./LazyMount.svelte";
+  import { worktreeSetupNotices, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
@@ -42,18 +38,20 @@
     ChevronLeft,
     ChevronRight,
     Layers,
+    Loader2,
+    X,
   } from "@lucide/svelte";
   import {
     buildBatchMergeLanes,
     dirtyReviewQueue,
     eligibleLandWorktrees,
     stepReviewQueue,
+    summarizeBatchResult,
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
-  import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
@@ -90,63 +88,22 @@
   let scopes = $state<Record<string, TaskScope>>({});
   let isLoading = $state(false);
   let error = $state<string | null>(null);
-  let isCreating = $state(false);
+  let isPruning = $state(false);
   let removingPath = $state<string | null>(null);
-  let showAddForm = $state(false);
-  let newPath = $state("");
-  let newBranch = $state("");
-  let startPoint = $state("");
-  let cowCaches = $state(true);
-  // The new worktree's DevMap index: a copy-on-write clone of the main
-  // checkout's, then built for this worktree's own tree. The zero-copy pointer
-  // is opt-in: only GitPulse reads it; the `devmap` agents run does not, and
-  // DevMap's own hook cold-builds a full index beside it.
-  let seedDevmap = $state(true);
-  let zeroCopyDevmap = $state(false);
-  let sparsePathsInput = $state("");
-  // Repository hooks run shell commands from a file the working tree
-  // controls, so they are off until asked for and, even then, run only when the
-  // exact file text was approved here.
-  let runHooks = $state(false);
-  let hooksPreview = $state<WorktreeHooksPreview | null>(null);
-  let hooksError = $state<string | null>(null);
-  let hooksBusy = $state(false);
+  let removingBusyPaths = $state<Record<string, boolean>>({});
+  let showCreateModal = $state(false);
+  let createModalMounted = $state(false);
+  let showLandReport = $state(false);
+  let landReportMounted = $state(false);
 
-  async function readHooksPreview() {
-    const repo = $repoStore.currentPath;
-    // A tab switch ends this read's claim on the consent state: its finally
-    // must not clear the busy flag of whatever the next repository started.
-    const epoch = tabScope.epoch;
-    hooksPreview = null;
-    hooksError = null;
-    if (!repo || !runHooks) return;
-    hooksBusy = true;
-    try {
-      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
-    } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
-    } finally {
-      if (tabScope.isCurrent(epoch)) hooksBusy = false;
-    }
+  function launchCreateModal() {
+    createModalMounted = true;
+    showCreateModal = true;
   }
 
-  async function approveHooks() {
-    const repo = $repoStore.currentPath;
-    const shown = hooksPreview;
-    if (!repo || !shown) return;
-    const epoch = tabScope.epoch;
-    hooksBusy = true;
-    hooksError = null;
-    try {
-      await invoke("cmd_approve_worktree_hooks", { repoPath: repo, content: shown.content });
-    } catch (err: unknown) {
-      const message = reportPanelError("worktrees", err);
-      if (tabScope.isCurrent(epoch)) hooksError = message;
-    } finally {
-      if (tabScope.isCurrent(epoch)) hooksBusy = false;
-    }
-    if (tabScope.isCurrent(epoch)) await readHooksPreview();
+  function launchLandReport() {
+    landReportMounted = true;
+    showLandReport = true;
   }
   let mergeConfirmPath = $state<string | null>(null);
   let mergingPath = $state<string | null>(null);
@@ -163,8 +120,10 @@
   let forkingPath = $state<string | null>(null);
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
-  const locking = new Set<string>();
+  /** Rows with a lock or unlock in flight: reactive so the button disables with a spinner. */
+  let lockingPaths = $state<Record<string, boolean>>({});
+  /** Rows with a CoW build-cache sync in flight. */
+  let syncingPaths = $state<Record<string, boolean>>({});
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
   let aiSummaries = $state<Record<string, string>>({});
   let loadingSummaries = $state<Record<string, boolean>>({});
@@ -172,9 +131,35 @@
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
+  let batchActiveCount = $state(0);
   let batchConfirm = $state(false);
-  let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let batchConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Latest Land Queue result per repository path, preserved even when `eligibleLand` clears. */
+  let batchResultsByRepo = $state<Record<string, WorktreeMergeBatchResult>>({});
   let inflight: AsyncGuard | null = null;
+
+  const activeBatchResult = $derived(
+    $currentRepoPath ? (batchResultsByRepo[$currentRepoPath] ?? null) : null,
+  );
+  const activeBatchSummary = $derived(
+    activeBatchResult ? summarizeBatchResult(activeBatchResult) : null,
+  );
+
+  function disarmBatchConfirm() {
+    if (batchConfirmTimer !== null) {
+      clearTimeout(batchConfirmTimer);
+      batchConfirmTimer = null;
+    }
+    batchConfirm = false;
+  }
+
+  function dismissBatchResult() {
+    const repo = $currentRepoPath;
+    showLandReport = false;
+    if (!repo || !(repo in batchResultsByRepo)) return;
+    const { [repo]: _, ...rest } = batchResultsByRepo;
+    batchResultsByRepo = rest;
+  }
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
   const dirtyQueueIndex = $derived(
@@ -224,6 +209,7 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      disarmBatchConfirm();
     };
   });
 
@@ -232,9 +218,9 @@
    * else. The list above is the previous repository's until `load()` answers,
    * and the effect that starts it deliberately leaves the list alone on a
    * same-repository reload (a refresh must not blank it) — so the repository
-   * change itself is what clears the rows, the task bindings, summaries, the
-   * add-worktree form and any error. It runs before the DOM updates, so the
-   * old repository's worktrees are never painted under the new one's name.
+   * change itself is what clears the rows, the task bindings, summaries, modal
+   * visibility and any error. It runs before the DOM updates, so the old
+   * repository's worktrees are never painted under the new one's name.
    */
   const tabScope = repoScope(
     () => $currentRepoPath,
@@ -251,31 +237,21 @@
       loadingSummaries = {};
       error = null;
       isLoading = path !== null;
-      isCreating = false;
-      showAddForm = false;
-      newPath = "";
-      newBranch = "";
-      startPoint = "";
-      cowCaches = true;
-      seedDevmap = true;
-      zeroCopyDevmap = false;
-      sparsePathsInput = "";
-      // The hooks consent belongs to the repository it was read for: a ticked
-      // box and a preview of that repository's `.gitpulse/hooks` must not be
-      // offered for approval under the next one.
-      runHooks = false;
-      hooksPreview = null;
-      hooksError = null;
-      hooksBusy = false;
+      isPruning = false;
+      removingBusyPaths = {};
+      lockingPaths = {};
+      syncingPaths = {};
+      showCreateModal = false;
+      showLandReport = false;
       forkTarget = null;
       if (forkTimer !== null) clearTimeout(forkTimer);
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
       batchSelected = new Set();
-      batchConfirm = false;
+      disarmBatchConfirm();
       batchBusy = false;
-      batchResult = null;
+      batchActiveCount = 0;
     },
   );
 
@@ -439,9 +415,9 @@
 
   async function toggleLock(wt: WorktreeInfo) {
     const target = repoStore.captureTarget();
-    if (!target || locking.has(wt.path)) return;
+    if (!target || lockingPaths[wt.path]) return;
     const epoch = tabScope.epoch;
-    locking.add(wt.path);
+    lockingPaths = { ...lockingPaths, [wt.path]: true };
     try {
       const outcome = wt.is_locked
         ? await repoStore.unlockWorktree(wt.path, target, true)
@@ -452,72 +428,35 @@
       if (!tabScope.isCurrent(epoch)) return;
       await load();
     } finally {
-      locking.delete(wt.path);
+      if (tabScope.isCurrent(epoch)) {
+        const { [wt.path]: _, ...rest } = lockingPaths;
+        lockingPaths = rest;
+      }
     }
   }
 
   async function prune() {
     // The repository the click was made in, held across the queue.
     const target = repoStore.captureTarget();
-    if (!target) return;
+    if (!target || isPruning) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.pruneWorktrees(target);
-    if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
-    // `load()` reads the ACTIVE repository; after a switch that is not the
-    // one this prune was for.
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
-  }
-
-  async function create() {
-    const target = repoStore.captureTarget();
-    const targetPath = newPath.trim();
-    const branch = newBranch.trim();
-    const base = startPoint.trim();
-    const sparsePaths = sparsePathsInput
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!target || !targetPath) return;
-    const epoch = tabScope.epoch;
-    isCreating = true;
-    error = null;
+    isPruning = true;
     try {
-      const outcome = await repoStore.addWorktree(
-        {
-          targetPath,
-          newBranch: branch || null,
-          startPoint: base || null,
-          detach: !branch,
-          cowCaches,
-          runHooks,
-          seedDevmap,
-          zeroCopyDevmap,
-          sparsePaths: sparsePaths.length > 0 ? sparsePaths : null,
-        },
-        target,
-        true,
-      );
-      if (!outcome.ok) return showFailure(outcome, "Couldn't create the worktree", epoch);
-      // Created, but not everything it was asked to do happened. Said now,
-      // while the reader still knows which worktree they just made.
-      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
-      if (!repoStore.targetIsActive(target)) return;
-      newPath = "";
-      newBranch = "";
-      startPoint = "";
-      sparsePathsInput = "";
-      showAddForm = false;
+      const outcome = await repoStore.pruneWorktrees(target);
+      if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
+      toastStore.success("Pruned stale worktree metadata.");
+      // `load()` reads the ACTIVE repository; after a switch that is not the
+      // one this prune was for.
+      if (!tabScope.isCurrent(epoch)) return;
       await load();
     } finally {
-      // A create started in the repository left behind has no say over the
-      // new one's button; the switch already cleared the flag.
-      if (tabScope.isCurrent(epoch)) isCreating = false;
+      if (tabScope.isCurrent(epoch)) isPruning = false;
     }
   }
 
   /** Armed-confirm label; names the discard cost when changes would be lost. */
   function removeArmTitle(wt: WorktreeInfo): string {
+    if (removingBusyPaths[wt.path]) return "Removing worktree…";
     if (removingPath !== wt.path) return "Remove this worktree";
     if (wt.dirty_files === null || wt.dirty_files === undefined) {
       return "Not scanned for changes — click again to try a clean remove";
@@ -529,6 +468,7 @@
 
   async function remove(wt: WorktreeInfo) {
     const targetPath = wt.path;
+    if (removingBusyPaths[targetPath]) return;
     // Two-step confirm: the first click arms, the second removes. No native
     // dialog, so the flow stays keyboard-reachable and testable. The arming
     // timer is tracked so destroy (effect cleanup above) can clear it.
@@ -553,33 +493,41 @@
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
     const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
-    // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
-    let trusted: string | null;
+    removingBusyPaths = { ...removingBusyPaths, [targetPath]: true };
     try {
-      trusted = await repoStore.trustRepo(targetPath);
-    } catch (cause) {
-      return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
+      let trusted: string | null;
+      try {
+        trusted = await repoStore.trustRepo(targetPath);
+      } catch (cause) {
+        return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      }
+      if (!trusted) return;
+      // The trust prompt can sit open while the reader goes elsewhere: the
+      // removal runs only in the repository whose row was confirmed, and says so
+      // when that is no longer in front.
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
+        return;
+      }
+      const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
+      if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+      // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
+      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+      // T-F09: a tab on the removed directory is stranded on a deleted path,
+      // active or not. Only the active one used to close; a background tab
+      // stayed open, held a tab slot, and was re-reported by every workspace
+      // sync. Closing the active one activates a surviving neighbor.
+      const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
+      if (stranded) await repoStore.closeTab(stranded.id);
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) {
+        const { [targetPath]: _, ...rest } = removingBusyPaths;
+        removingBusyPaths = rest;
+      }
     }
-    if (!trusted) return;
-    // The trust prompt can sit open while the reader goes elsewhere: the
-    // removal runs only in the repository whose row was confirmed, and says so
-    // when that is no longer in front.
-    if (!repoStore.targetIsActive(target)) {
-      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
-      return;
-    }
-    const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
-    // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
-    // T-F09: a tab on the removed directory is stranded on a deleted path,
-    // active or not. Only the active one used to close; a background tab
-    // stayed open, held a tab slot, and was re-reported by every workspace
-    // sync. Closing the active one activates a surviving neighbor.
-    const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
-    if (stranded) await repoStore.closeTab(stranded.id);
-    if (!repoStore.targetIsActive(target)) return;
-    await load();
   }
 
   function open(wt: WorktreeInfo) {
@@ -632,10 +580,10 @@
           newBranch: null,
           startPoint: null,
           detach: false,
-          cowCaches,
-          runHooks,
-          seedDevmap,
-          zeroCopyDevmap,
+          cowCaches: true,
+          runHooks: false,
+          seedDevmap: true,
+          zeroCopyDevmap: false,
           forkFrom: wt.path,
         },
         target,
@@ -819,12 +767,21 @@
 
   async function syncCowCaches(wt: WorktreeInfo) {
     const target = repoStore.captureTarget();
-    if (!target) return;
+    if (!target || syncingPaths[wt.path]) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.worktreeCowSync(wt.path, target);
-    if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
+    syncingPaths = { ...syncingPaths, [wt.path]: true };
+    try {
+      const outcome = await repoStore.worktreeCowSync(wt.path, target);
+      if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
+      toastStore.success(`Synced build caches for ${wt.name}.`);
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) {
+        const { [wt.path]: _, ...rest } = syncingPaths;
+        syncingPaths = rest;
+      }
+    }
   }
 
   async function refreshRoutes(wt: WorktreeInfo) {
@@ -865,25 +822,30 @@
     if (checked) next.add(path);
     else next.delete(path);
     batchSelected = next;
-    batchConfirm = false;
+    disarmBatchConfirm();
   }
 
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
+      if (batchConfirmTimer !== null) clearTimeout(batchConfirmTimer);
+      batchConfirmTimer = setTimeout(() => {
+        batchConfirmTimer = null;
+        batchConfirm = false;
+      }, 6000);
       return;
     }
-    batchConfirm = false;
+    disarmBatchConfirm();
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
+    const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+    if (lanes.length === 0) return;
     batchBusy = true;
+    batchActiveCount = lanes.length;
     error = null;
-    batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
-      if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
         const trusted = await repoStore.trustRepo(lane.worktree_path);
@@ -899,22 +861,26 @@
         lanes,
         removeWorktrees: batchRemoveWorktrees,
       });
-      if (tabScope.isCurrent(epoch)) batchResult = res;
-      const landedCount = res.outcomes.filter((o) => o.ok).length;
-      const failedCount = res.outcomes.length - landedCount;
+      batchResultsByRepo = { ...batchResultsByRepo, [target.path]: res };
+      const summary = summarizeBatchResult(res);
       for (const outcome of res.outcomes) {
         if (outcome.worktree_removed && outcome.worktree_path) {
           const stranded = $openTabsStore.find((t) => t.path === outcome.worktree_path);
           if (stranded) await repoStore.closeTab(stranded.id);
         }
       }
-      if (failedCount === 0) {
-        toastStore.success(`Landed ${landedCount} worktree${landedCount === 1 ? "" : "s"} into ${res.target_branch}.`);
+      if (!summary.hasIssues) {
+        toastStore.success(`Landed ${summary.landed} worktree${summary.landed === 1 ? "" : "s"} into ${res.target_branch}.`);
+      } else if (summary.failed === 0) {
+        toastStore.warning(
+          `Land Queue: ${summary.landed} landed into ${res.target_branch} with ${summary.noticeCount} teardown notice${summary.noticeCount === 1 ? "" : "s"}.`,
+        );
       } else {
-        toastStore.warning(`Land Queue: ${landedCount} landed, ${failedCount} held/failed.`);
+        toastStore.warning(`Land Queue: ${summary.landed} landed, ${summary.failed} held/failed.`);
       }
       if (tabScope.isCurrent(epoch)) {
         batchSelected = new Set();
+        if (summary.hasIssues) launchLandReport();
         await load();
       }
     } catch (err: unknown) {
@@ -922,7 +888,10 @@
       if (tabScope.isCurrent(epoch)) error = msg;
       else toastStore.error(`Land Queue failed: ${msg}`);
     } finally {
-      if (tabScope.isCurrent(epoch)) batchBusy = false;
+      if (tabScope.isCurrent(epoch)) {
+        batchBusy = false;
+        batchActiveCount = 0;
+      }
     }
   }
 
@@ -997,15 +966,20 @@
     </span>
     <div class="flex items-center gap-1">
       <button
-        onclick={prune}
-        title="Prune stale worktree metadata"
+        onclick={() => void prune()}
+        disabled={isPruning}
+        title={isPruning ? "Pruning stale worktree metadata…" : "Prune stale worktree metadata"}
         aria-label="Prune stale worktree metadata"
-        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+        class="p-0.5 rounded-full transition-colors {isPruning ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
       >
-        <Eraser size={11} />
+        {#if isPruning}
+          <Loader2 size={11} class="animate-spin" />
+        {:else}
+          <Eraser size={11} />
+        {/if}
       </button>
       <button
-        onclick={() => (showAddForm = !showAddForm)}
+        onclick={launchCreateModal}
         title="Create a linked worktree for a parallel task"
         aria-label="Create worktree"
         class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
@@ -1015,98 +989,47 @@
     </div>
   </div>
 
-  {#if showAddForm}
-    <form
-      class="gp-card mx-1 mb-1 p-2.5 space-y-1.5"
-      onsubmit={(e) => {
-        e.preventDefault();
-        void create();
-      }}
-    >
-      <input
-        bind:value={newPath}
-        placeholder="/absolute/path for the worktree"
-        required
-        class="gp-field w-full font-mono"
-      />
-      <div class="flex gap-1.5">
-        <input
-          bind:value={newBranch}
-          placeholder="new branch (optional)"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-        <input
-          bind:value={startPoint}
-          placeholder="start point"
-          class="gp-field flex-1 min-w-0 font-mono"
-        />
-      </div>
-      <LazyView
-        load={loadBranchNameSuggestion}
-        name="branch name suggestions"
-        props={{ onUse: (name: string) => (newBranch = name) }}
-      />
-      <input
-        bind:value={sparsePathsInput}
-        placeholder="sparse paths, comma-separated (optional, e.g. src/auth)"
-        aria-label="Sparse checkout paths"
-        class="gp-field w-full font-mono"
-      />
-      <Checkbox label="Share build caches (reflink / clonefile)" checked={cowCaches} onchange={(next) => (cowCaches = next)} />
-      <Checkbox label="Seed the code map index (copy-on-write clone, then built here)" checked={seedDevmap} onchange={(next) => (seedDevmap = next)} />
-      <Checkbox
-        label="Link to the main code map instead of copying it (Waylode only)"
-        description="Only Waylode reads the link; the code map tool that agents run does not, and builds a full index beside it."
-        checked={zeroCopyDevmap}
-        onchange={(next) => (zeroCopyDevmap = next)}
-      />
-      <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
-        checked={runHooks}
-        onchange={(next) => {
-          runHooks = next;
-          readHooksPreview();
-        }}
-      />
-      {#if runHooks}
-        <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
-          {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
-          {:else if hooksBusy && !hooksPreview}
-            <p>Reading the hooks file…</p>
-          {:else if !hooksPreview}
-            <p>This repository has no hooks file.</p>
-          {:else}
-            <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
-            </p>
-            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
-            {#if hooksPreview.approved}
-              <p class="mt-1">Approved. Editing the file asks again.</p>
-            {:else}
-              <p class="mt-1">Not approved: nothing runs until you approve exactly this text.</p>
-              <button type="button" class="gp-btn mt-1" data-variant="primary" data-size="sm" disabled={hooksBusy} onclick={approveHooks}>
-                Approve these hooks
-              </button>
-            {/if}
-          {/if}
-        </div>
-      {/if}
-      <div class="flex items-center justify-between">
-        <span class="text-micro text-textMuted">No branch name creates a detached checkout.</span>
-        <button type="submit" disabled={isCreating || !newPath.trim()} class="gp-btn" data-variant="primary" data-size="sm">
-          {isCreating ? "Adding…" : "Add"}
-        </button>
-      </div>
-    </form>
-  {/if}
-
   {#if error}
     <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
+  {#if activeBatchResult && activeBatchSummary}
+    <div
+      class="mx-1 mb-1.5 rounded-xl border px-2 py-1 flex items-center justify-between gap-1.5 text-micro
+        {activeBatchSummary.failed > 0
+          ? 'bg-danger/10 border-danger/35 text-danger'
+          : activeBatchSummary.noticeCount > 0
+            ? 'bg-warn/10 border-warn/35 text-warn'
+            : 'bg-ok/10 border-ok/35 text-ok'}"
+      data-testid="worktrees-land-summary-pill"
+    >
+      <button
+        type="button"
+        class="flex-1 min-w-0 flex items-center gap-1.5 text-left hover:underline"
+        onclick={launchLandReport}
+        data-testid="worktrees-land-summary-open"
+        title="Open full Land Queue report"
+      >
+        <Layers size={11} class="shrink-0" />
+        <span class="truncate">
+          Land Queue: {activeBatchSummary.landed} landed{#if activeBatchSummary.failed > 0}, {activeBatchSummary.failed} failed{/if}{#if activeBatchSummary.noticeCount > 0} · {activeBatchSummary.noticeCount} notice{activeBatchSummary.noticeCount === 1 ? "" : "s"}{/if}
+        </span>
+      </button>
+      <button
+        type="button"
+        onclick={dismissBatchResult}
+        aria-label="Dismiss Land Queue summary"
+        title="Dismiss Land Queue summary"
+        data-testid="worktrees-land-summary-dismiss"
+        class="p-0.5 rounded-full hover:bg-surfaceHover shrink-0"
+      >
+        <X size={10} />
+      </button>
+    </div>
+  {/if}
+
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
-    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
+    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edgeSoft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
       {#if dirtyQueue.length > 0}
         <div class="flex items-center justify-between gap-1.5">
           <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
@@ -1145,42 +1068,63 @@
             class="gp-btn px-1.5! text-micro"
             data-size="sm"
             data-variant="ghost"
+            disabled={batchBusy}
             onclick={() => {
               if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
               else batchSelected = new Set(eligibleLand.map((w) => w.path));
-              batchConfirm = false;
+              disarmBatchConfirm();
             }}
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1">
+            {#if batchConfirm && !batchBusy}
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="worktrees-land-queue-cancel"
+                onclick={disarmBatchConfirm}
+              >
+                Cancel
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              {#if batchBusy}
+                <Loader2 size={11} class="animate-spin" />
+              {:else}
+                <Layers size={11} />
+              {/if}
+              <span>
+                {batchBusy
+                  ? `Landing ${batchActiveCount} worktree${batchActiveCount === 1 ? "" : "s"}…`
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
             label="Verify in scratch"
             checked={batchVerifyInScratch}
+            disabled={batchBusy}
             onchange={(next) => (batchVerifyInScratch = next)}
           />
           <Checkbox
             label="Remove worktrees after land"
             checked={batchRemoveWorktrees}
+            disabled={batchBusy}
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
         </div>
@@ -1190,32 +1134,20 @@
           </p>
         {/if}
       {/if}
-      {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
-          {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
-            </div>
-          {/each}
-        </div>
-      {/if}
     </div>
   {/if}
 
   {#if isLoading && worktrees.length === 0}
     <div class="px-2 py-1"><Skeleton variant="tree-row" count={2} /></div>
   {:else}
-    {#if onlyMain && !showAddForm}
+    {#if onlyMain}
       <div class="mx-1 mb-1 px-2 py-1.5 rounded-xl bg-surface/50 text-micro text-textMuted" data-testid="worktrees-empty">
         <p>No linked worktrees yet. A worktree checks out another branch in its own folder, so you can work on two things without stashing.</p>
         <button
           type="button"
           class="gp-btn mt-1"
           data-size="sm"
-          onclick={() => (showAddForm = true)}
+          onclick={launchCreateModal}
         >
           <Plus size={10} /> Create worktree
         </button>
@@ -1305,19 +1237,23 @@
               </button>
               <button
                 onclick={() => void syncCowCaches(wt)}
-                title="Sync build cache via CoW reflink"
+                disabled={Boolean(syncingPaths[wt.path])}
+                title={syncingPaths[wt.path] ? "Syncing build cache…" : "Sync build cache via CoW reflink"}
                 aria-label="Sync build cache"
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full {syncingPaths[wt.path] ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
-                <RefreshCw size={10} />
+                <RefreshCw size={10} class={syncingPaths[wt.path] ? "animate-spin" : ""} />
               </button>
               <button
                 onclick={() => void toggleLock(wt)}
-                title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
+                disabled={Boolean(lockingPaths[wt.path])}
+                title={lockingPaths[wt.path] ? (wt.is_locked ? "Unlocking…" : "Locking…") : wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
                 aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full {lockingPaths[wt.path] ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
-                {#if wt.is_locked}
+                {#if lockingPaths[wt.path]}
+                  <Loader2 size={11} class="animate-spin" />
+                {:else if wt.is_locked}
                   <Unlock size={11} />
                 {:else}
                   <Lock size={11} />
@@ -1325,11 +1261,16 @@
               </button>
               <button
                 onclick={() => void remove(wt)}
+                disabled={Boolean(removingBusyPaths[wt.path])}
                 title={removeArmTitle(wt)}
                 aria-label={removeArmTitle(wt)}
-                class="p-0.5 rounded-full {removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
+                class="p-0.5 rounded-full {removingBusyPaths[wt.path] ? 'opacity-50 cursor-not-allowed' : removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
               >
-                <Trash2 size={11} />
+                {#if removingBusyPaths[wt.path]}
+                  <Loader2 size={11} class="animate-spin" />
+                {:else}
+                  <Trash2 size={11} />
+                {/if}
               </button>
             {/if}
             <button
@@ -1573,5 +1514,30 @@
         </div>
       {/each}
     </div>
+  {/if}
+
+  {#if createModalMounted}
+    <LazyMount
+      load={loadCreateWorktreeModal}
+      name="Create worktree dialog"
+      props={{
+        isOpen: showCreateModal,
+        onClose: () => (showCreateModal = false),
+        onCreated: load,
+      }}
+    />
+  {/if}
+
+  {#if landReportMounted}
+    <LazyMount
+      load={loadWorktreeLandReportModal}
+      name="Land Queue report"
+      props={{
+        isOpen: showLandReport,
+        result: activeBatchResult,
+        onClose: () => (showLandReport = false),
+        onOpenWorktree: (path: string) => void repoStore.openRepo(path),
+      }}
+    />
   {/if}
 </div>

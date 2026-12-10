@@ -127,14 +127,19 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
   await until(() => sentTo("cmd_prune_worktree").length === 1, "prune sent");
   check("a pending prune is counted by the quit guard", () => busy() === 1);
   check("and it names the repository the click was made in", () => sentTo("cmd_prune_worktree")[0].repoPath === A);
-  button("Prune stale worktree metadata").click();
-  await wait(150);
-  check("a second click queues behind the first instead of running beside it", () => sentTo("cmd_prune_worktree").length === 1 && busy() === 2);
+  check("the prune button disables while running so a second click sends nothing more", () => {
+    const btn = button("Prune stale worktree metadata");
+    btn.click();
+    return btn.disabled === true && sentTo("cmd_prune_worktree").length === 1 && busy() === 1;
+  });
   releaseAll("cmd_prune_worktree");
-  await until(() => sentTo("cmd_prune_worktree").length === 2, "queued prune runs after the first");
   await until(() => busy() === 0, "prune settled");
-  check("both prunes ran, one at a time, and the quit guard is idle again", () => sentTo("cmd_prune_worktree").length === 2 && busy() === 0);
-  check("each prune is in the policy journal for its repository", () => journal().filter(a => /prune/.test(a.kind) && a.ok && ownedBy(a, A)).length === 2);
+  check("prune finished, re-enabled its button, emitted a success toast, and the quit guard is idle again", () =>
+    sentTo("cmd_prune_worktree").length === 1 &&
+    button("Prune stale worktree metadata").disabled === false &&
+    toasts().some(t => t.startsWith("success") && /Pruned stale worktree metadata/.test(t)) &&
+    busy() === 0);
+  check("prune is in the policy journal for its repository", () => journal().filter(a => /prune/.test(a.kind) && a.ok && ownedBy(a, A)).length === 1);
 
   // --- cache sync: a failure is said once and journalled ---------------------------
   failNext.cmd_worktree_cow_sync = true;
@@ -147,22 +152,25 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
   button("Sync build cache").click();
   await until(() => sentTo("cmd_worktree_cow_sync").length === 2, "second cow sync sent");
   await until(() => busy() === 0, "second cow sync settled");
-  check("a successful cache sync is journalled as done", () => journal().some(a => /cow/.test(a.kind) && a.ok === true && ownedBy(a, A)));
+  check("a successful cache sync is journalled as done and toasts success", () =>
+    journal().some(a => /cow/.test(a.kind) && a.ok === true && ownedBy(a, A)) &&
+    toasts().some(t => t.startsWith("success") && /Synced build caches/.test(t)));
 
-  // --- a pending cache sync, and a tab switch while one is queued ---------------------
+  // --- a pending cache sync, and a tab switch while another mutation is queued -------
   hold("cmd_worktree_cow_sync");
   button("Sync build cache").click();
   await until(() => sentTo("cmd_worktree_cow_sync").length === 3, "held cow sync sent");
   check("a pending cache sync is counted by the quit guard", () => busy() === 1);
   check("and it names the worktree's own repository and the worktree", () => sentTo("cmd_worktree_cow_sync")[2].repoPath === A && sentTo("cmd_worktree_cow_sync")[2].targetPath === `${A}/.claude/worktrees/lane`);
-  button("Sync build cache").click();
+  check("the cache-sync button disables while running", () => button("Sync build cache").disabled === true);
   hold("cmd_prune_worktree");
   button("Prune stale worktree metadata").click();
-  await wait(100);
+  await wait(150);
+  check("a second repo mutation queues behind the held cache sync instead of running beside it", () => sentTo("cmd_prune_worktree").length === 1 && busy() === 2);
   await repoStore.activateTab(tabId(B));
   harnessStore.activateRepository(B);
   releaseAll("cmd_worktree_cow_sync");
-  await until(() => sentTo("cmd_worktree_cow_sync").length === 4 && sentTo("cmd_prune_worktree").length === 3, "queued work drained");
+  await until(() => sentTo("cmd_prune_worktree").length === 2, "queued prune drained after cache sync");
   check("work queued in A and released after switching to B still runs in A, never B", () => sent.filter(s => s.repoPath === B).length === 0);
   releaseAll("cmd_prune_worktree");
   await until(() => busy() === 0, "queued work settled");
