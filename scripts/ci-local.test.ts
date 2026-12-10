@@ -107,14 +107,11 @@ function gateScripts(): Set<string> {
   return found;
 }
 
-/** Every inline `bun --cwd` / `bun x vitest run` command this runner invokes or covers. */
+/** Every inline `bun --cwd` / `bun x vitest run` command this runner actually invokes. */
 function gateCommands(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
     for (const command of inlineBunCommands(commandLine(gate))) found.add(command);
-    for (const covered of gate.covers ?? []) {
-      for (const command of inlineBunCommands(covered)) found.add(command);
-    }
   }
   return found;
 }
@@ -192,6 +189,20 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(claimedInline.size).toBeGreaterThanOrEqual(5);
     const staleInline = [...claimedInline].filter((command) => !everywhereInline.has(command)).sort();
     expect(staleInline).toEqual([]);
+
+    // Inline covers must also match the command that gate actually invokes, so
+    // a gate whose args drift cannot pass parity via an outdated covers string.
+    for (const gate of GATES) {
+      const invokedInline = inlineBunCommands(commandLine(gate));
+      for (const covered of gate.covers ?? []) {
+        for (const command of inlineBunCommands(covered)) {
+          expect(
+            invokedInline.has(command),
+            `gate ${gate.id} claims to cover "${command}" but invokes "${commandLine(gate)}"`,
+          ).toBe(true);
+        }
+      }
+    }
 
     // Every verbatim command declared in gate.covers (including non-npm commands
     // such as actionlint, cargo fmt/clippy/nextest/test, and multi-line vitest

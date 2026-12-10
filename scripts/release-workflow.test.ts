@@ -158,18 +158,52 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("bun install --frozen-lockfile --cwd packages/waylode-core");
-    expect(tests).toContain("bun --cwd packages/waylode-core typecheck");
-    expect(tests).toContain("bun --cwd packages/waylode-core test");
-    expect(tests).toContain("bun install --frozen-lockfile --cwd apps/mobile");
-    expect(tests).toContain("bun --cwd apps/mobile typecheck");
-    expect(tests).toContain("bun --cwd apps/mobile test");
-    expect(tests).toContain("bun x vitest run --config vitest.e2e.config.ts");
-    expect(tests).toContain("tests/e2e/tier2-boundary-corner.test.ts");
-    expect(tests).toContain("tests/e2e/tier3-cross-feature.test.ts");
-    expect(tests).toContain("tests/e2e/tier4-application-scenarios.test.ts");
-    expect(tests).toContain("tests/e2e/tier5-adversarial-hardening.test.ts");
-    expect(tests).not.toContain("tests/e2e/tier1-feature-coverage.test.ts");
+    // Verify the inline suites appear in executable `run` commands of their
+    // steps (ignoring comments and non-run fields) so removing a command while
+    // leaving a path in a comment cannot satisfy this test.
+    const executableRunLines = (step: string): string[] => {
+      const match = /^ {8}run:[ \t]*(.*)$/m.exec(step);
+      if (!match) return [];
+      const rest = match[1].trim();
+      if (rest !== "" && !rest.startsWith("|") && !rest.startsWith(">")) return [rest];
+      const after = step.slice(match.index + match[0].length + 1).split("\n");
+      const block: string[] = [];
+      for (const line of after) {
+        if (line.trim() !== "" && !line.startsWith("          ")) break;
+        block.push(line);
+      }
+      return block
+        .join("\n")
+        .replace(/[ \t]*\\\r?\n[ \t]*/g, " ")
+        .split("\n")
+        .map((line) => line.replace(/[ \t]+/g, " ").trim())
+        .filter((line) => line !== "" && !line.startsWith("#"));
+    };
+    const testSteps = steps(tests);
+    const stepByName = (name: string) => testSteps.find((step) => step.includes(`- name: ${name}`));
+    const coreStep = stepByName("Core Package Typecheck & Tests (waylode-core)");
+    const mobileStep = stepByName("Mobile App Typecheck & Tests (apps/mobile)");
+    const e2eStep = stepByName("E2E Portable Suites (Vitest)");
+    expect(coreStep).toBeDefined();
+    expect(mobileStep).toBeDefined();
+    expect(e2eStep).toBeDefined();
+    expect(coreStep).toContain("shell: bash");
+    expect(mobileStep).toContain("shell: bash");
+    expect(e2eStep).toContain("shell: bash");
+    expect(executableRunLines(coreStep!)).toEqual([
+      "bun install --frozen-lockfile --cwd packages/waylode-core",
+      "bun --cwd packages/waylode-core typecheck",
+      "bun --cwd packages/waylode-core test",
+    ]);
+    expect(executableRunLines(mobileStep!)).toEqual([
+      "bun install --frozen-lockfile --cwd apps/mobile",
+      "bun --cwd apps/mobile typecheck",
+      "bun --cwd apps/mobile test",
+    ]);
+    expect(executableRunLines(e2eStep!)).toEqual([
+      "bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts",
+    ]);
+    expect(testSteps.flatMap(executableRunLines).join("\n")).not.toContain("tests/e2e/tier1-feature-coverage.test.ts");
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
