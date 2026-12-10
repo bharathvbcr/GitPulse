@@ -1,6 +1,7 @@
 import {
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
@@ -9,6 +10,8 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativeStopSheetOutcome,
+  type NativeStopSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
@@ -212,6 +215,52 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for a standalone remote
+   * session interrupt or stop (`SignedSessionStop`).
+   * Fails closed if the native signer is unavailable or returns mismatched metadata.
+   */
+  async presentStopConfirmSheet(
+    request: NativeStopSheetRequest,
+  ): Promise<NativeStopSheetOutcome> {
+    if (!request.session_key || !request.request_id || !request.host_id) {
+      return {
+        status: "error",
+        error_message: "Stop request requires host_id, session_key, and request_id.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentStopConfirmSheet !== "function") {
+      return {
+        status: "error",
+        error_message:
+          "Hardware P-256 stop signing is unavailable in this build. Update the native client.",
+      };
+    }
+    const outcome = await binding.presentStopConfirmSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentStopConfirmSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_stop) {
+        throw new Error(
+          "Native stop confirmation sheet returned status='signed' without signed_stop.",
+        );
+      }
+      assertValidSignedSessionStop(outcome.signed_stop);
+      const ss = outcome.signed_stop;
+      if (
+        ss.host_id !== request.host_id ||
+        ss.session_key !== request.session_key ||
+        ss.request_id !== request.request_id ||
+        ss.mode !== request.mode
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedSessionStop metadata does not match requested stop envelope.",
         );
       }
     }

@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
+import { SessionSpendBadge } from "@/components/SessionSpendBadge";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
@@ -89,6 +90,19 @@ export default function UnifiedInboxScreen() {
             </Pressable>
           </View>
           <Text style={styles.bannerMsg}>{banner.message}</Text>
+          {banner.session_key && (
+            <Pressable
+              style={styles.bannerLink}
+              onPress={() =>
+                router.push({
+                  pathname: "/sessions/[key]",
+                  params: { key: encodeURIComponent(banner.session_key!) },
+                })
+              }
+            >
+              <Text style={styles.bannerLinkText}>Inspect Session →</Text>
+            </Pressable>
+          )}
         </View>
       ))}
 
@@ -199,6 +213,8 @@ export default function UnifiedInboxScreen() {
                   ))}
                 </View>
 
+                <SessionSpendBadge spend={session.spend} />
+
                 {session.attention && (
                   <Text style={styles.attentionLine}>
                     Attention: {session.attention}
@@ -251,6 +267,8 @@ const styles = StyleSheet.create({
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   dismiss: { color: colors.textMuted, fontSize: 12 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
+  bannerLink: { marginTop: spacing.xs + 2, alignSelf: "flex-start" },
+  bannerLinkText: { color: colors.accent, fontSize: 12, fontWeight: "700" },
   section: { marginTop: spacing.md },
   sectionTitle: {
     fontSize: 12,

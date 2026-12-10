@@ -127,6 +127,18 @@ pub enum ApprovalChannel {
     ObserveOnly,
 }
 
+/// Concrete host-side channel used to interrupt or stop a session remotely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopChannel {
+    /// Codex `codex app-server` `turn/interrupt` RPC.
+    CodexTurnInterrupt,
+    /// Mavi hosted session `interrupt` / `stop` control stream.
+    MaviControl,
+    /// No desktop control handle available (observe-only or ungated external session).
+    Unsupported,
+}
+
 /// Runtime capability matrix advertised per session (Opus §4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySet {
@@ -148,6 +160,61 @@ pub struct CapabilitySet {
     /// True ONLY when Desktop has granted time-boxed `pty.input` RCE consent (Opus P0-7; default false).
     #[serde(default)]
     pub pty_input_enabled: bool,
+    /// True when desktop has a control handle capable of remotely interrupting or stopping this session.
+    #[serde(default)]
+    pub supports_remote_stop: bool,
+    /// Optional remote stop channel indicator so mobile renders honest stop availability per session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_channel: Option<StopChannel>,
+}
+
+/// Circuit-breaker status advertised for a session's observed spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpendBreakerState {
+    /// Observed spend is safely below configured caps (or breakers are disarmed).
+    Ok,
+    /// Observed spend is approaching a configured session or daily cap.
+    Warning,
+    /// Observed session spend reached or exceeded the configured per-session cap.
+    TrippedSession,
+    /// Observed daily spend reached or exceeded the configured daily cap.
+    TrippedDaily,
+}
+
+/// Optional per-session spend, token usage, and circuit-breaker telemetry carried in [`SessionSnapshot`].
+///
+/// Monetary figures use integer nano-USD (`USD * 1e9`) for lossless, canonical wire serialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpendSnapshot {
+    /// Cumulative session cost in nano-USD (`USD * 1e9`).
+    pub cost_nano_usd: u64,
+    /// Cumulative input tokens recorded for this session.
+    pub input_tokens: u64,
+    /// Cumulative output tokens recorded for this session.
+    pub output_tokens: u64,
+    /// Cumulative prompt-cache read tokens recorded for this session.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    /// Cumulative prompt-cache creation/write tokens recorded for this session.
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
+    /// Cumulative host/repository daily cost in nano-USD (`USD * 1e9`).
+    pub daily_cost_nano_usd: u64,
+    /// Configured daily cap in nano-USD when armed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cap_nano_usd: Option<u64>,
+    /// Configured per-session cap in nano-USD when armed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cap_nano_usd: Option<u64>,
+    /// Derived circuit-breaker status (`ok`, `warning`, `tripped_session`, `tripped_daily`).
+    pub breaker_state: SpendBreakerState,
+    /// Optional human-readable breaker detail when warning or tripped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_reason: Option<String>,
+    /// Optional primary model identifier observed for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Active sub-agent or swarm worker summary promoted from `alerts::bridge` into session snapshots.
@@ -213,6 +280,9 @@ pub struct SessionSnapshot {
     /// Dirty file count if measured (`None` = unmeasured, never treated as 0).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty_files: Option<u32>,
+    /// Optional observed spend, token totals, and circuit-breaker status for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<SessionSpendSnapshot>,
     /// Unix epoch milliseconds of the snapshot/update.
     pub updated_at_ms: i64,
 }
@@ -484,6 +554,106 @@ pub struct SteeringConfirmResp {
     pub reason: Option<String>,
 }
 
+/// Requested standalone stop action for a remote controllable session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStopMode {
+    /// Cancel only the currently running turn while leaving the session alive.
+    InterruptTurn,
+    /// Stop/terminate the agent session completely.
+    StopSession,
+}
+
+impl SessionStopMode {
+    /// Canonical lowercase snake_case wire representation used in signing bytes.
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::InterruptTurn => "interrupt_turn",
+            Self::StopSession => "stop_session",
+        }
+    }
+}
+
+/// Cryptographically signed mobile session stop envelope.
+///
+/// Uses `#[serde(deny_unknown_fields)]` so smuggling extra keys fails closed at
+/// deserialization. Signed by the mobile hardware P-256 key over
+/// `b"gitpulse-session-stop/v1\n" || canonical_json({expires_at, host_id,
+/// issued_at, mode, nonce, request_id, session_key})`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSessionStop {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Idempotent request identifier matching [`SessionStopReq::request_id`].
+    pub request_id: String,
+    /// Stop action (`interrupt_turn` or `stop_session`).
+    pub mode: SessionStopMode,
+    /// Fresh single-use nonce to prevent replay across retries.
+    pub nonce: String,
+    /// Unix epoch seconds when the stop request was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the stop request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Standalone remote stop/interrupt request sent from mobile to host without
+/// requiring an open approval ticket or Desktop `pty.input` consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStopReq {
+    /// Client-generated idempotent request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Requested stop mode (`interrupt_turn` or `stop_session`).
+    pub mode: SessionStopMode,
+    /// Hardware P-256 signed stop envelope. Absent or invalid envelopes fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<SignedSessionStop>,
+}
+
+/// Disposition returned by the host for a [`SessionStopReq`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStopOutcome {
+    /// In-flight turn was interrupted.
+    Interrupted,
+    /// Agent session was stopped.
+    Stopped,
+    /// Session was already idle or exited when the stop arrived.
+    AlreadyIdle,
+    /// Host has no control handle for this session (observe-only or ungated).
+    Unsupported,
+    /// Request failed cryptographic, binding, freshness, or replay verification.
+    Rejected,
+    /// Signer device certificate was revoked.
+    Revoked,
+}
+
+/// Host acknowledgment emitted in response to [`SessionStopReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStopAck {
+    /// Echoed request identifier.
+    pub request_id: String,
+    /// Target session key.
+    pub session_key: String,
+    /// Requested stop mode.
+    pub mode: SessionStopMode,
+    /// Resulting stop outcome.
+    pub outcome: SessionStopOutcome,
+    /// Optional human-readable detail or rejection reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch seconds when the host resolved the request.
+    pub resolved_at: i64,
+}
+
 /// Device category enrolled in a [`DeviceCertificate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -615,6 +785,16 @@ pub enum ControlPlaneEvent {
         session_key: String,
         /// Unix epoch seconds when expired.
         expired_at: i64,
+    },
+    /// Standalone hardware-signed request to interrupt or stop a remote session.
+    SessionStopReq {
+        /// Stop request payload.
+        req: SessionStopReq,
+    },
+    /// Host acknowledgment for a [`SessionStopReq`].
+    SessionStopAck {
+        /// Stop acknowledgment payload.
+        ack: SessionStopAck,
     },
     /// Relay/host signal that requested `(after_epoch, after_seq)` fell outside the ring buffer.
     CursorGap {

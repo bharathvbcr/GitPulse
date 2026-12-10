@@ -6,6 +6,7 @@ import {
 } from "@waylode/core/client";
 import {
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   type ApprovalTicket,
   type BannerAlert,
@@ -14,12 +15,16 @@ import {
   type ProbeGap,
   type PtyConsentGrant,
   type SessionSnapshot,
+  type SessionStopAck,
+  type SessionStopReq,
   type SignedApprovalDecision,
+  type SpendBreakerState,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
+import { isBreakerTripped } from "../protocol/spend";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
@@ -43,6 +48,7 @@ export interface ControlPlaneState {
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  readonly lastStopAcks: Readonly<Record<string, SessionStopAck>>;
 }
 
 export interface EncryptedTunnelSocket {
@@ -138,11 +144,13 @@ export class ControlPlaneClient {
     ptyGrants: {},
     pairedDevices: [],
     banners: [],
+    lastStopAcks: {},
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private lastBreakerStateBySession = new Map<string, SpendBreakerState>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -264,6 +272,30 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "approval_decide",
       decision: signedDecision,
+    });
+  }
+
+  /**
+   * Sends a hardware P-256 signed standalone `session_stop_req` over the encrypted tunnel.
+   * Requires zero open approval tickets and zero Desktop `pty.input` consent.
+   */
+  requestSessionStop(req: SessionStopReq): void {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("Session stop request requires an idempotent request_id.");
+    }
+    assertValidSignedSessionStop(req.signed);
+    if (
+      req.signed.request_id !== req.request_id ||
+      req.signed.session_key !== req.session_key ||
+      req.signed.mode !== req.mode
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: SessionStopReq fields do not match SignedSessionStop envelope.",
+      );
+    }
+    this.sendControlFrame({
+      type: "session_stop_req",
+      req,
     });
   }
 
@@ -432,6 +464,9 @@ export class ControlPlaneClient {
             ? [...event.paired_devices]
             : this.state.pairedDevices,
         });
+        for (const session of event.sessions) {
+          this.trackBreakerTransition(session);
+        }
         break;
       }
 
@@ -450,6 +485,7 @@ export class ControlPlaneClient {
           lastSeq: Math.max(this.state.lastSeq, event.seq),
           sessions: nextSessions,
         });
+        this.trackBreakerTransition(event.session);
         break;
       }
 
@@ -570,6 +606,48 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "session_stop_ack": {
+        const { ack } = event;
+        this.setState({
+          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
+          lastSeq:
+            event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastStopAcks: {
+            ...this.state.lastStopAcks,
+            [ack.session_key]: ack,
+          },
+        });
+        const severity =
+          ack.outcome === "rejected" || ack.outcome === "revoked"
+            ? "error"
+            : ack.outcome === "unsupported"
+              ? "warning"
+              : "info";
+        const title =
+          ack.outcome === "interrupted"
+            ? "Turn Interrupted"
+            : ack.outcome === "stopped"
+              ? "Session Stopped"
+              : ack.outcome === "already_idle"
+                ? "Session Already Idle"
+                : ack.outcome === "unsupported"
+                  ? "Remote Stop Unsupported"
+                  : ack.outcome === "revoked"
+                    ? "Stop Revoked"
+                    : "Stop Rejected";
+        this.pushBanner({
+          severity,
+          kind: "session_stop",
+          title,
+          message:
+            ack.reason ??
+            `Session ${ack.session_key} (${ack.mode}) resolved with outcome "${ack.outcome}".`,
+          session_key: ack.session_key,
+        });
+        break;
+      }
+
+      case "session_stop_req":
       case "approval_decide":
       case "steering_preview_resp":
       case "steering_confirm_resp":
@@ -577,6 +655,29 @@ export class ControlPlaneClient {
       case "ping":
       case "pong":
         break;
+    }
+  }
+
+  private trackBreakerTransition(session: SessionSnapshot): void {
+    const nextState = session.spend?.breaker_state;
+    if (!nextState) {
+      return;
+    }
+    const prevState = this.lastBreakerStateBySession.get(session.session_key);
+    this.lastBreakerStateBySession.set(session.session_key, nextState);
+    if (isBreakerTripped(nextState) && prevState !== nextState) {
+      this.pushBanner({
+        severity: "warning",
+        kind: "spend_breaker",
+        title:
+          nextState === "tripped_daily"
+            ? "Daily Spend Cap Tripped"
+            : "Session Spend Cap Tripped",
+        message:
+          session.spend?.breaker_reason ??
+          `${session.repo_label} (${session.title}) triggered the spend circuit breaker.`,
+        session_key: session.session_key,
+      });
     }
   }
 

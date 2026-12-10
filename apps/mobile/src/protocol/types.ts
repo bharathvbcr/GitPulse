@@ -1,18 +1,24 @@
 import {
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type SessionStopMode,
   type SignedApprovalDecision,
+  type SignedSessionStop,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
 
 export {
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
+  type SessionStopMode,
   type SignedApprovalDecision,
+  type SignedSessionStop,
   type SignedSteeringConfirm,
 };
 
@@ -28,6 +34,9 @@ export type ApprovalChannel =
   | "pty_human"
   | "observe_only";
 
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `StopChannel`. */
+export type StopChannel = "codex_turn_interrupt" | "mavi_control" | "unsupported";
+
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `CapabilitySet` (board #18). */
 export interface CapabilitySet {
   readonly harness: HarnessKind;
@@ -38,6 +47,26 @@ export interface CapabilitySet {
   readonly ungated: boolean;
   readonly queued_steering_ttl_sec?: number;
   readonly pty_input_enabled: boolean;
+  readonly supports_remote_stop?: boolean;
+  readonly stop_channel?: StopChannel;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SpendBreakerState`. */
+export type SpendBreakerState = "ok" | "warning" | "tripped_session" | "tripped_daily";
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionSpendSnapshot`. */
+export interface SessionSpendSnapshot {
+  readonly cost_nano_usd: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens?: number;
+  readonly cache_creation_tokens?: number;
+  readonly daily_cost_nano_usd: number;
+  readonly daily_cap_nano_usd?: number;
+  readonly session_cap_nano_usd?: number;
+  readonly breaker_state: SpendBreakerState;
+  readonly breaker_reason?: string;
+  readonly model?: string;
 }
 
 export type CapabilityBadgeLabel =
@@ -114,6 +143,7 @@ export interface SessionSnapshot {
   readonly active_subagents: readonly SubagentSummary[];
   readonly pending_approval_ids: readonly string[];
   readonly dirty_files?: number;
+  readonly spend?: SessionSpendSnapshot;
   readonly updated_at_ms: number;
   // Optional mobile detail enrichments hydrated on session detail view
   readonly blast_radius?: BlastRadiusSummary;
@@ -202,6 +232,33 @@ export interface SteeringConfirmResp {
   readonly route_used?: string;
   readonly expires_at?: number;
   readonly reason?: string;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopOutcome`. */
+export type SessionStopOutcome =
+  | "interrupted"
+  | "stopped"
+  | "already_idle"
+  | "unsupported"
+  | "rejected"
+  | "revoked";
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopReq`. */
+export interface SessionStopReq {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly mode: SessionStopMode;
+  readonly signed: SignedSessionStop;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopAck`. */
+export interface SessionStopAck {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly mode: SessionStopMode;
+  readonly outcome: SessionStopOutcome;
+  readonly reason?: string;
+  readonly resolved_at: number;
 }
 
 export interface PtyConsentGrant {
@@ -333,6 +390,16 @@ export type ControlPlaneEvent =
       readonly message: string;
     }
   | {
+      readonly type: "session_stop_req";
+      readonly req: SessionStopReq;
+    }
+  | {
+      readonly type: "session_stop_ack";
+      readonly host_epoch?: number;
+      readonly seq?: number;
+      readonly ack: SessionStopAck;
+    }
+  | {
       readonly type: "cursor_gap";
       readonly current_epoch: number;
       readonly oldest_available_seq: number;
@@ -378,7 +445,9 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "spend_breaker"
+    | "session_stop";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;
