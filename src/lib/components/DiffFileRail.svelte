@@ -42,6 +42,8 @@
     activeRowIndex,
     buildRailRows,
     filterNote,
+    flattenPreparedRailTree,
+    prepareRailTree,
     type RailMode,
     type RailRow,
   } from "../diff/railRows";
@@ -146,13 +148,19 @@
       ? rail.entries.filter((entry) => !viewedPaths.has(entry.path))
       : rail.entries,
   );
+  // Keep tree construction independent of `collapsed` so toggling a folder
+  // only re-flattens rows without rebuilding the tree.
+  const preparedTree = $derived(
+    mode === "tree" ? prepareRailTree(visibleEntries, query) : null,
+  );
   const result = $derived(
-    buildRailRows({
-      entries: visibleEntries,
-      mode,
-      query,
-      isCollapsed: (dir) => collapsed.has(dir),
-    }),
+    preparedTree
+      ? flattenPreparedRailTree(preparedTree, (dir) => collapsed.has(dir))
+      : buildRailRows({
+          entries: visibleEntries,
+          mode,
+          query,
+        }),
   );
   const rows = $derived(result.rows);
   const activeIndex = $derived(

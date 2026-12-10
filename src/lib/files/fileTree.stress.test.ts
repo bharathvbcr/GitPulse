@@ -68,6 +68,14 @@ describe("buildFileTree + flattenFileTree stress: 100k synthetic paths", () => {
     // Determinism: a second full pipeline run deep-equals the first.
     const secondRows = flattenFileTree(buildFileTree(corpus), () => false);
     expect(JSON.stringify(secondRows)).toBe(JSON.stringify(rows));
+
+    // Repeated folder toggles reuse the cached order without mutating the tree.
+    const collapsed = flattenFileTree(tree, (p) => p === "t02" || p === "t03/mid-0");
+    expect(collapsed.length).toBeLessThan(rows.length);
+    const reExpanded = flattenFileTree(tree, () => false);
+    expect(reExpanded).toHaveLength(rows.length);
+    expect(reExpanded[0]).toEqual(rows[0]);
+    expect(reExpanded[reExpanded.length - 1]).toEqual(rows[rows.length - 1]);
   }, STRESS_TIMEOUT_MS);
 
   it("keeps unicode and spaced names sorted via the shared collator", () => {
