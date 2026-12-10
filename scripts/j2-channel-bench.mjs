@@ -31,6 +31,10 @@ export const DEFAULT_RATES = [
   { name: "burst", fps: 500 },
 ];
 
+/**
+ * @typedef {{ sizes: number[], rates: Array<{ name: string, fps: number }>, frames: number, sets: number }} BenchConfig
+ */
+
 /** @param {string[]} argv @param {string} name @param {string} fallback */
 export function parseArg(argv, name, fallback) {
   const idx = argv.indexOf(`--${name}`);
@@ -43,7 +47,7 @@ export function computeStats(values) {
     return { n: 0, min: 0, p50: 0, p99: 0, max: 0, mean: 0 };
   }
   const sorted = [...values].sort((a, b) => a - b);
-  const pick = (q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))];
+  const pick = (/** @type {number} */ q) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1))];
   const mean = sorted.reduce((acc, v) => acc + v, 0) / sorted.length;
   return {
     n: sorted.length,
@@ -169,6 +173,10 @@ function buildBenchPageHtml() {
  * Runs the J2 benchmark inside headless Chrome via Chrome DevTools Protocol (CDP)
  * so the harness can be verified end-to-end on Linux where WKWebView is unavailable.
  */
+/**
+ * @param {string} baseUrl
+ * @param {BenchConfig} config
+ */
 async function runChromeEngine(baseUrl, config) {
   const chromeBin = process.env.CHROME_BIN || "/usr/bin/google-chrome";
   const debugPort = 9222 + Math.floor(Math.random() * 1000);
@@ -191,7 +199,7 @@ async function runChromeEngine(baseUrl, config) {
       try {
         const res = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
         const targets = await res.json();
-        const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
+        const page = targets.find((/** @type {any} */ t) => t.type === "page" && t.webSocketDebuggerUrl);
         if (page) {
           wsUrl = page.webSocketDebuggerUrl;
           break;
@@ -216,14 +224,20 @@ async function runChromeEngine(baseUrl, config) {
     const pending = new Map();
     ws.addEventListener("message", (event) => {
       const msg = JSON.parse(String(event.data));
-      if (msg.id && pending.has(msg.id)) {
-        const { resolve, reject } = pending.get(msg.id);
+      const entry = msg.id ? pending.get(msg.id) : undefined;
+      if (entry) {
+        const { resolve, reject } = entry;
         pending.delete(msg.id);
         if (msg.error) reject(new Error(msg.error.message));
         else resolve(msg.result);
       }
     });
 
+    /**
+     * @param {string} method
+     * @param {Record<string, unknown>} [params]
+     * @returns {Promise<any>}
+     */
     const cdp = (method, params = {}) =>
       new Promise((resolve, reject) => {
         const id = nextId++;
@@ -290,6 +304,11 @@ async function runChromeEngine(baseUrl, config) {
   }
 }
 
+/**
+ * @param {string} baseUrl
+ * @param {BenchConfig} config
+ * @param {Promise<unknown>} donePromise
+ */
 async function runWkWebViewEngine(baseUrl, config, donePromise) {
   if (process.platform !== "darwin") {
     throw new Error("WKWebView engine requires macOS (use --engine chrome on Linux)");
@@ -334,6 +353,7 @@ async function main() {
     payloadBuffers.set(size, buf);
   }
 
+  /** @type {(report: unknown) => void} */
   let resolveReport = () => {};
   const reportPromise = new Promise((resolve) => {
     resolveReport = resolve;
@@ -375,7 +395,7 @@ async function main() {
     res.end("not found");
   });
 
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
   const address = server.address();
   if (!address || typeof address === "string") {
     server.close();
