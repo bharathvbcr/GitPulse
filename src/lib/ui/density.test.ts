@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
+import {
+  DENSITY_SURFACES,
+  INTERACTIVE_ROW_SURFACES,
+  MIN_INTERACTIVE_ROW_HEIGHT,
+  rowHeight,
+  rowHeightFor,
+  type DensitySurface,
+} from "./density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
@@ -15,6 +22,17 @@ describe("rowHeight", () => {
     // Below about 16px monospace text starts clipping descenders.
     expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(16);
   });
+
+  it.each([...INTERACTIVE_ROW_SURFACES])(
+    "enforces the 24px WCAG 2.5.8 floor on interactive surface %s in all density modes",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(MIN_INTERACTIVE_ROW_HEIGHT);
+      expect(rowHeight(surface, "spacious")).toBeGreaterThanOrEqual(MIN_INTERACTIVE_ROW_HEIGHT);
+      expect(rowHeightFor(surface, "compact")).toBeGreaterThanOrEqual(MIN_INTERACTIVE_ROW_HEIGHT);
+      expect(rowHeightFor(surface, "comfortable")).toBeGreaterThanOrEqual(MIN_INTERACTIVE_ROW_HEIGHT);
+      expect(rowHeightFor(surface, "spacious")).toBeGreaterThanOrEqual(MIN_INTERACTIVE_ROW_HEIGHT);
+    },
+  );
 
   it("falls back to spacious rather than returning a NaN height", () => {
     // A NaN row height collapses a virtual list to an empty window, which
@@ -36,6 +54,7 @@ describe("rowHeight", () => {
       blame: 24,
       coverageFile: 26,
       coverageSource: 24,
+      diffFileRail: 26,
     };
     for (const [surface, height] of Object.entries(previous)) {
       expect(rowHeight(surface as DensitySurface, "spacious")).toBe(height);
@@ -46,6 +65,7 @@ describe("rowHeight", () => {
 describe("the density setting reaches every fixed-row surface", () => {
   const PANES: Array<[string, string]> = [
     ["DiffViewer.svelte", "diff"],
+    ["DiffFileRail.svelte", "diffFileRail"],
     ["files/CodeViewer.svelte", "code"],
     ["files/FileTreePanel.svelte", "fileTree"],
     ["BlameViewer.svelte", "blame"],
