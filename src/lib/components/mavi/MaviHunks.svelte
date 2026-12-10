@@ -52,32 +52,49 @@
     }
     return { out, hidden };
   });
+  let colCount = $derived(numbered ? 4 : 2);
 </script>
 
-<div class="mavi-hunks font-mono text-meta select-text" role="table" aria-label="Changes">
-  {#each blocks.out as block, b (b)}
-    <div class="mavi-hunk-head px-2.5 py-1 text-micro text-textMuted" role="row">{block.header}</div>
-    {#each block.lines as line, i (i)}
-      <div
-        class="mavi-line flex"
-        class:bg-ok-tint={line.sign === "+"}
-        class:bg-danger-tint={line.sign === "-"}
-        role="row"
-      >
+<div class="mavi-hunks font-mono text-meta select-text">
+  <div role="table" aria-label="Changes" aria-colcount={colCount}>
+    <div role="rowgroup" class="sr-only">
+      <div role="row">
         {#if numbered}
-          <span class="mavi-num text-faint tabular-nums" aria-hidden="true">{line.old ?? ""}</span>
-          <span class="mavi-num text-faint tabular-nums" aria-hidden="true">{line.new ?? ""}</span>
+          <span role="columnheader">Old line</span>
+          <span role="columnheader">New line</span>
         {/if}
-        <span
-          class="mavi-sign"
-          class:text-ok={line.sign === "+"}
-          class:text-danger={line.sign === "-"}
-          aria-label={line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}
-        >{line.sign}</span>
-        <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary">{line.text || " "}</span>
+        <span role="columnheader">Change</span>
+        <span role="columnheader">Code</span>
       </div>
-    {/each}
-  {/each}
+    </div>
+    <div role="rowgroup">
+      {#each blocks.out as block, b (b)}
+        <div class="mavi-hunk-head px-2.5 py-1 text-micro text-textMuted" role="row">
+          <span role="rowheader" aria-colspan={colCount}>{block.header}</span>
+        </div>
+        {#each block.lines as line, i (i)}
+          <div
+            class="mavi-line flex"
+            class:bg-ok-tint={line.sign === "+"}
+            class:bg-danger-tint={line.sign === "-"}
+            role="row"
+          >
+            {#if numbered}
+              <span class="mavi-num text-faint tabular-nums" role="cell">{line.old ?? ""}</span>
+              <span class="mavi-num text-faint tabular-nums" role="cell">{line.new ?? ""}</span>
+            {/if}
+            <span
+              class="mavi-sign"
+              class:text-ok={line.sign === "+"}
+              class:text-danger={line.sign === "-"}
+              role="cell"
+            ><span aria-hidden="true">{line.sign}</span><span class="sr-only">{line.sign === "+" ? "Added" : line.sign === "-" ? "Removed" : "Context"}</span></span>
+            <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary" role="cell">{line.text || " "}</span>
+          </div>
+        {/each}
+      {/each}
+    </div>
+  </div>
   {#if blocks.hidden > 0}
     <div class="px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden} more lines not shown</div>
   {/if}
