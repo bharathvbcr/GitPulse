@@ -31,6 +31,7 @@ object WaylodeRustBridge {
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
+    private val vt100Handles = ConcurrentHashMap<String, Long>()
 
     init {
         try {
@@ -112,6 +113,12 @@ object WaylodeRustBridge {
     external fun nativeTunnelFree(handle: Long)
     external fun nativeDeriveEd25519Public(secret: ByteArray): ByteArray
     external fun nativeDeriveX25519Public(secret: ByteArray): ByteArray
+    external fun nativeVt100SessionNew(rows: Int, cols: Int, scrollbackLen: Int): Long
+    external fun nativeVt100FeedBytes(handle: Long, bytes: ByteArray)
+    external fun nativeVt100Resize(handle: Long, rows: Int, cols: Int)
+    external fun nativeVt100SnapshotVisibleRows(handle: Long): String
+    external fun nativeVt100SnapshotScrollback(handle: Long, offset: Int, limit: Int): String
+    external fun nativeVt100SessionFree(handle: Long)
 
     fun openPreviewWithStoredIdentityKey(
         context: Context,
@@ -217,6 +224,42 @@ object WaylodeRustBridge {
         pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
         val handle = tunnelHandles.remove(sessionId) ?: return
         nativeTunnelFree(handle)
+    }
+
+    fun vt100CreateSession(rows: Int, cols: Int, scrollbackLen: Int): String {
+        val handle = nativeVt100SessionNew(rows.coerceAtLeast(1), cols.coerceAtLeast(1), scrollbackLen.coerceAtLeast(0))
+        val id = UUID.randomUUID().toString()
+        vt100Handles[id] = handle
+        return id
+    }
+
+    fun vt100FeedBytes(handleId: String, bytes: ByteArray) {
+        val handle = vt100Handles[handleId]
+            ?: throw IllegalStateException("VT100 terminal grid session not found: $handleId")
+        nativeVt100FeedBytes(handle, bytes)
+    }
+
+    fun vt100Resize(handleId: String, rows: Int, cols: Int) {
+        val handle = vt100Handles[handleId]
+            ?: throw IllegalStateException("VT100 terminal grid session not found: $handleId")
+        nativeVt100Resize(handle, rows.coerceAtLeast(1), cols.coerceAtLeast(1))
+    }
+
+    fun vt100SnapshotVisibleRows(handleId: String): String {
+        val handle = vt100Handles[handleId]
+            ?: throw IllegalStateException("VT100 terminal grid session not found: $handleId")
+        return nativeVt100SnapshotVisibleRows(handle)
+    }
+
+    fun vt100SnapshotScrollback(handleId: String, offset: Int, limit: Int): String {
+        val handle = vt100Handles[handleId]
+            ?: throw IllegalStateException("VT100 terminal grid session not found: $handleId")
+        return nativeVt100SnapshotScrollback(handle, offset.coerceAtLeast(0), limit.coerceAtLeast(0))
+    }
+
+    fun vt100CloseSession(handleId: String) {
+        val handle = vt100Handles.remove(handleId) ?: return
+        nativeVt100SessionFree(handle)
     }
 
     fun ensureWrappedIdentitySecret(context: Context, keyName: String): ByteArray {

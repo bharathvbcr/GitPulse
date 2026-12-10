@@ -12,6 +12,7 @@ final class WaylodeRustBridge {
     enum BridgeError: Error, LocalizedError {
         case frameworkUnavailable(String)
         case tunnelSessionNotFound(String)
+        case vt100SessionNotFound(String)
 
         var errorDescription: String? {
             switch self {
@@ -19,6 +20,8 @@ final class WaylodeRustBridge {
                 return "WaylodeProtocol XCFramework not linked for \(fn)"
             case .tunnelSessionNotFound(let id):
                 return "Noise IK tunnel session not found: \(id)"
+            case .vt100SessionNotFound(let id):
+                return "VT100 terminal grid session not found: \(id)"
             }
         }
     }
@@ -26,6 +29,7 @@ final class WaylodeRustBridge {
     private let lock = NSLock()
     private var pendingHandshakes: [String: AnyObject] = [:]
     private var tunnelHandles: [String: AnyObject] = [:]
+    private var vt100Handles: [String: AnyObject] = [:]
 
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
@@ -267,6 +271,81 @@ final class WaylodeRustBridge {
         lock.lock()
         pendingHandshakes.removeValue(forKey: sessionId)
         tunnelHandles.removeValue(forKey: sessionId)
+        lock.unlock()
+    }
+
+    func vt100CreateSession(rows: UInt16, cols: UInt16, scrollbackLen: UInt64) throws -> String {
+        #if canImport(WaylodeProtocol)
+        let grid = WaylodeProtocol.vt100SessionNew(rows: rows, cols: cols, scrollbackLen: scrollbackLen)
+        let handleId = UUID().uuidString.lowercased()
+        lock.lock()
+        vt100Handles[handleId] = grid as AnyObject
+        lock.unlock()
+        return handleId
+        #else
+        throw BridgeError.frameworkUnavailable("vt100_session_new")
+        #endif
+    }
+
+    func vt100FeedBytes(handleId: String, bytes: Data) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = vt100Handles[handleId]
+        lock.unlock()
+        guard let grid = handle as? TerminalGrid else {
+            throw BridgeError.vt100SessionNotFound(handleId)
+        }
+        WaylodeProtocol.vt100FeedBytes(grid: grid, bytes: bytes)
+        #else
+        throw BridgeError.frameworkUnavailable("vt100_feed_bytes")
+        #endif
+    }
+
+    func vt100Resize(handleId: String, rows: UInt16, cols: UInt16) throws {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = vt100Handles[handleId]
+        lock.unlock()
+        guard let grid = handle as? TerminalGrid else {
+            throw BridgeError.vt100SessionNotFound(handleId)
+        }
+        WaylodeProtocol.vt100Resize(grid: grid, rows: rows, cols: cols)
+        #else
+        throw BridgeError.frameworkUnavailable("vt100_resize")
+        #endif
+    }
+
+    func vt100SnapshotVisibleRows(handleId: String) throws -> String {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = vt100Handles[handleId]
+        lock.unlock()
+        guard let grid = handle as? TerminalGrid else {
+            throw BridgeError.vt100SessionNotFound(handleId)
+        }
+        return try WaylodeProtocol.vt100SnapshotVisibleRows(grid: grid)
+        #else
+        throw BridgeError.frameworkUnavailable("vt100_snapshot_visible_rows")
+        #endif
+    }
+
+    func vt100SnapshotScrollback(handleId: String, offset: UInt64, limit: UInt64) throws -> String {
+        #if canImport(WaylodeProtocol)
+        lock.lock()
+        let handle = vt100Handles[handleId]
+        lock.unlock()
+        guard let grid = handle as? TerminalGrid else {
+            throw BridgeError.vt100SessionNotFound(handleId)
+        }
+        return try WaylodeProtocol.vt100SnapshotScrollback(grid: grid, offset: offset, limit: limit)
+        #else
+        throw BridgeError.frameworkUnavailable("vt100_snapshot_scrollback")
+        #endif
+    }
+
+    func vt100CloseSession(handleId: String) {
+        lock.lock()
+        vt100Handles.removeValue(forKey: handleId)
         lock.unlock()
     }
 }

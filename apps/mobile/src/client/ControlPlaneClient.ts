@@ -143,6 +143,10 @@ export class ControlPlaneClient {
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private attachedPtySessions = new Map<
+    string,
+    { rows: number; cols: number; replayBytes?: number }
+  >();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
@@ -211,6 +215,8 @@ export class ControlPlaneClient {
       this.setState({ connectionState: "connected" });
       // Opus R6: Host is source of truth; request full inbox_snapshot on connect/reconnect.
       this.requestInboxSnapshot();
+      // Re-attach any active PTY drawers so transcript replay + live stream resume seamlessly.
+      this.reattachActivePtySessions();
     };
 
     socket.onmessage = (event) => {
@@ -355,6 +361,80 @@ export class ControlPlaneClient {
   }
 
   /**
+   * Attaches to a host PTY session (triggering bounded transcript replay + live stream).
+   * Remembered across reconnects and `cursor_gap` resyncs until `detachPty` is called.
+   */
+  attachPty(sessionKey: string, rows: number, cols: number, replayBytes?: number): void {
+    const safeRows = Math.max(1, Math.floor(rows));
+    const safeCols = Math.max(1, Math.floor(cols));
+    this.attachedPtySessions.set(sessionKey, {
+      rows: safeRows,
+      cols: safeCols,
+      replayBytes,
+    });
+    this.sendControlFrame({
+      type: "pty_attach",
+      session_key: sessionKey,
+      rows: safeRows,
+      cols: safeCols,
+      ...(replayBytes !== undefined ? { replay_bytes: replayBytes } : {}),
+    });
+  }
+
+  /**
+   * Detaches from a host PTY session and stops auto-reattaching on reconnect.
+   */
+  detachPty(sessionKey: string): void {
+    this.attachedPtySessions.delete(sessionKey);
+    this.sendControlFrame({
+      type: "pty_detach",
+      session_key: sessionKey,
+    });
+  }
+
+  /**
+   * Notifies the host PTY of a viewport dimension change and updates the stored size
+   * used for subsequent reconnect re-attaches.
+   */
+  resizePty(sessionKey: string, rows: number, cols: number): void {
+    const safeRows = Math.max(1, Math.floor(rows));
+    const safeCols = Math.max(1, Math.floor(cols));
+    const existing = this.attachedPtySessions.get(sessionKey);
+    if (existing) {
+      this.attachedPtySessions.set(sessionKey, {
+        ...existing,
+        rows: safeRows,
+        cols: safeCols,
+      });
+    }
+    this.sendControlFrame({
+      type: "pty_resize",
+      session_key: sessionKey,
+      rows: safeRows,
+      cols: safeCols,
+    });
+  }
+
+  /**
+   * Submits a single hardware P-256 signed unlock proof (`pty_input_unlock`) for an active
+   * Desktop-granted `PtyConsentGrant`, enabling subsequent Noise IK `pty_input` frames
+   * within the grant's time-boxed window.
+   */
+  unlockPtyInput(
+    sessionKey: string,
+    consentGrantId: string,
+    signedUnlock: SignedApprovalDecision,
+  ): void {
+    assertValidSignedApprovalDecision(signedUnlock);
+    this.sendControlFrame({
+      type: "pty_input_unlock",
+      session_key: sessionKey,
+      consent_grant_id: consentGrantId,
+      step_up: signedUnlock,
+    });
+  }
+
+  /**
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
    * are both valid. Fails closed otherwise.
    */
@@ -387,6 +467,7 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
+      consent_grant_id: grant.audit_id,
       audit_id: grant.audit_id,
       data_b64: dataB64,
     });
@@ -532,8 +613,11 @@ export class ControlPlaneClient {
       }
 
       case "pty_output": {
-        for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+        const payloadB64 = event.data_b64 ?? event.chunk_b64;
+        if (typeof payloadB64 === "string" && payloadB64.length > 0) {
+          for (const listener of this.ptyOutputListeners) {
+            listener(event.session_key, payloadB64);
+          }
         }
         break;
       }
@@ -551,6 +635,7 @@ export class ControlPlaneClient {
           message: `Cursor gap detected (oldest available seq ${event.oldest_available_seq}, latest ${event.latest_seq}); requesting full inbox_snapshot from host.`,
         });
         this.requestInboxSnapshot();
+        this.reattachActivePtySessions();
         break;
       }
 
@@ -574,9 +659,26 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_input":
+      case "pty_attach":
+      case "pty_detach":
+      case "pty_resize":
+      case "pty_input_unlock":
       case "ping":
       case "pong":
         break;
+    }
+  }
+
+  private reattachActivePtySessions(): void {
+    for (const [sessionKey, info] of this.attachedPtySessions.entries()) {
+      this.sendControlFrame({
+        type: "pty_attach",
+        session_key: sessionKey,
+        rows: info.rows,
+        cols: info.cols,
+        ...(info.replayBytes !== undefined ? { replay_bytes: info.replayBytes } : {}),
+      });
     }
   }
 

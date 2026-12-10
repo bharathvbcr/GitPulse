@@ -630,6 +630,44 @@ pub enum ControlPlaneEvent {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    /// Attach mobile viewer to a live PTY session, requesting transcript replay and initial size.
+    PtyAttach {
+        /// Target session key.
+        session_key: String,
+        /// Initial mobile terminal viewport height in rows.
+        rows: u16,
+        /// Initial mobile terminal viewport width in columns.
+        cols: u16,
+        /// Optional maximum transcript history bytes to replay before live output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_bytes: Option<usize>,
+    },
+    /// Detach mobile viewer from a PTY session.
+    PtyDetach {
+        /// Target session key.
+        session_key: String,
+    },
+    /// Synchronize mobile terminal viewport dimensions with `waylode-ptyd`.
+    PtyResize {
+        /// Target session key.
+        session_key: String,
+        /// Updated terminal viewport height in rows.
+        rows: u16,
+        /// Updated terminal viewport width in columns.
+        cols: u16,
+    },
+    /// One-time hardware P-256 biometric step-up unlock per Desktop consent grant.
+    ///
+    /// Verified once by `PtyInputGate::unlock_session`; subsequent `PtyInput` frames within
+    /// the active time-boxed consent window are authenticated by the Noise `IK` tunnel.
+    PtyInputUnlock {
+        /// Target session key.
+        session_key: String,
+        /// Consent grant identifier issued by Desktop.
+        consent_grant_id: String,
+        /// Hardware P-256 signed step-up decision (`ticket_id == consent_grant_id`).
+        step_up: SignedApprovalDecision,
+    },
     /// Read-only PTY output chunk (`FrameClass::Pty`, never buffered).
     PtyOutput {
         /// Target session key.

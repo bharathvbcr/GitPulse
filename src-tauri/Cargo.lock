@@ -6997,6 +6997,7 @@ dependencies = [
  "sha2 0.11.1",
  "snow",
  "thiserror 2.0.20",
+ "vt100",
  "x25519-dalek",
  "zeroize",
 ]

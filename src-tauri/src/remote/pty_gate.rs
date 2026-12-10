@@ -163,6 +163,34 @@ pub struct PtyInputConsentToken {
     pub expires_at: i64,
 }
 
+/// Mobile request to unlock interactive `pty.input` once per Desktop consent grant,
+/// carrying a hardware P-256 [`SignedApprovalDecision`] (`ticket_id == consent_token_id`,
+/// `input_sha256 == pty_unlock_binding_sha256(session_id, consent_token_id)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyInputUnlockRequest {
+    pub session_id: String,
+    pub consent_token_id: String,
+    /// Hardware P-256 step-up authorization verified once via `waylode-protocol`.
+    pub step_up: SignedApprovalDecision,
+}
+
+/// Subsequent interactive PTY input frame authenticated by the Noise `IK` tunnel
+/// after [`PtyInputGate::unlock_session`] has succeeded for `consent_token_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyInputFrameRequest {
+    pub session_id: String,
+    pub consent_token_id: String,
+    /// Authenticated peer `from_device` from the verified Noise `IK` tunnel frame.
+    pub mobile_device_id: String,
+    /// Base64-encoded raw bytes to write (`<= 16 KiB` decoded).
+    pub payload_b64: String,
+}
+
+/// Computes the deterministic SHA-256 hex binding signed in [`PtyInputUnlockRequest::step_up`].
+pub fn pty_unlock_binding_sha256(session_id: &str, consent_token_id: &str) -> String {
+    sha256_hex(format!("pty-unlock:{session_id}:{consent_token_id}").as_bytes())
+}
+
 /// Mobile request to inject keystrokes into a PTY session, carrying a hardware
 /// P-256 [`SignedApprovalDecision`] (`ticket_id == consent_token_id`,
 /// `input_sha256 == sha256(payload)`).
@@ -186,6 +214,8 @@ pub enum PtyGateDenial {
     ConsentExpired,
     ConsentSessionMismatch,
     ConsentDeviceMismatch,
+    /// Consent grant exists but mobile has not completed its hardware P-256 unlock handshake.
+    UnlockRequired,
     PayloadInvalidBase64,
     PayloadEmpty,
     PayloadTooLarge,
@@ -214,6 +244,12 @@ impl std::fmt::Display for PtyGateDenial {
             }
             PtyGateDenial::ConsentDeviceMismatch => {
                 write!(f, "consent token is bound to a different mobile device")
+            }
+            PtyGateDenial::UnlockRequired => {
+                write!(
+                    f,
+                    "pty.input requires hardware P-256 unlock for this consent grant"
+                )
             }
             PtyGateDenial::PayloadInvalidBase64 => write!(f, "payload_b64 is invalid base64"),
             PtyGateDenial::PayloadEmpty => write!(f, "pty.input payload is empty"),
@@ -289,6 +325,14 @@ pub struct PtyAuditEntry {
     pub denial_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnlockedPtyConsent {
+    session_id: String,
+    mobile_device_id: String,
+    unlocked_at: i64,
+    expires_at: i64,
+}
+
 /// Policy and state enforcing Opus P0-7 for `pty.input`.
 pub struct PtyInputGate {
     host_id: String,
@@ -296,6 +340,7 @@ pub struct PtyInputGate {
     pty_input_entitled: bool,
     enterprise_policy: RemoteApprovalPolicy,
     consents: Mutex<HashMap<String, PtyInputConsentToken>>,
+    unlocked_consents: Mutex<HashMap<String, UnlockedPtyConsent>>,
     used_nonces: Mutex<BoundedNonceSet>,
     audit_log: Mutex<VecDeque<PtyAuditEntry>>,
 }
@@ -311,6 +356,7 @@ impl PtyInputGate {
             pty_input_entitled,
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
+            unlocked_consents: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
             audit_log: Mutex::new(VecDeque::new()),
         }
@@ -368,13 +414,284 @@ impl PtyInputGate {
         Ok(token)
     }
 
-    /// Immediately revokes a Desktop consent token.
+    /// Immediately revokes a Desktop consent token and clears any active unlock state.
     pub fn revoke_consent(&self, token_id: &str) -> bool {
+        let _ = self
+            .unlocked_consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(token_id);
         self.consents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(token_id)
             .is_some()
+    }
+
+    /// Relocks an unlocked consent grant back to read-only without revoking Desktop's grant.
+    pub fn lock_session(&self, consent_token_id: &str) -> bool {
+        self.unlocked_consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(consent_token_id)
+            .is_some()
+    }
+
+    /// Returns true when `consent_token_id` has an active, unexpired hardware P-256 unlock.
+    pub fn is_session_unlocked(
+        &self,
+        consent_token_id: &str,
+        session_id: &str,
+        mobile_device_id: &str,
+        now_secs: i64,
+    ) -> bool {
+        let consents = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(consent) = consents.get(consent_token_id) else {
+            return false;
+        };
+        if now_secs >= consent.expires_at
+            || consent.session_id != session_id
+            || consent.mobile_device_id != mobile_device_id
+        {
+            return false;
+        }
+        let unlocked = self
+            .unlocked_consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unlocked.get(consent_token_id).is_some_and(|u| {
+            now_secs < u.expires_at
+                && u.session_id == session_id
+                && u.mobile_device_id == mobile_device_id
+        })
+    }
+
+    /// Verifies a single hardware P-256 [`SignedApprovalDecision`] on `PtyInputUnlock`
+    /// per Desktop consent grant, unlocking subsequent Noise `IK` `PtyInput` frames for
+    /// the remainder of the time-boxed consent window.
+    pub fn unlock_session(
+        &self,
+        req: &PtyInputUnlockRequest,
+        device_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<(), PtyGateDenial> {
+        let result = self.evaluate_unlock(req, device_cert, revocations, now_secs);
+        let (allowed, denial_reason) = match &result {
+            Ok(()) => (true, None),
+            Err(denial) => (false, Some(denial.to_string())),
+        };
+        self.record_audit(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: req.session_id.clone(),
+            device_id: req.step_up.device_id.clone(),
+            consent_token_id: req.consent_token_id.clone(),
+            payload_sha256: pty_unlock_binding_sha256(&req.session_id, &req.consent_token_id),
+            payload_bytes: 0,
+            allowed,
+            denial_reason,
+        });
+        result
+    }
+
+    fn evaluate_unlock(
+        &self,
+        req: &PtyInputUnlockRequest,
+        device_cert: &DeviceCertificate,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<(), PtyGateDenial> {
+        if !self.pty_input_entitled {
+            return Err(PtyGateDenial::EntitlementDisabled);
+        }
+        if self.enterprise_policy == RemoteApprovalPolicy::Deny {
+            return Err(PtyGateDenial::EnterprisePolicyDenied);
+        }
+
+        let consent = {
+            let guard = self
+                .consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(&req.consent_token_id)
+                .cloned()
+                .ok_or(PtyGateDenial::ConsentMissing)?
+        };
+        if now_secs >= consent.expires_at {
+            return Err(PtyGateDenial::ConsentExpired);
+        }
+        if consent.session_id != req.session_id {
+            return Err(PtyGateDenial::ConsentSessionMismatch);
+        }
+        if consent.mobile_device_id != req.step_up.device_id
+            || device_cert.device_id != req.step_up.device_id
+        {
+            return Err(PtyGateDenial::ConsentDeviceMismatch);
+        }
+
+        let expected_binding = pty_unlock_binding_sha256(&req.session_id, &req.consent_token_id);
+        let policy = revocations
+            .enforced_policy(now_secs)
+            .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+        let kind = verify_approval_decision(
+            &req.step_up,
+            device_cert,
+            revocations.identity_pub_ed25519(),
+            &self.host_id,
+            &req.consent_token_id,
+            &expected_binding,
+            policy,
+            now_secs,
+        )
+        .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+
+        if kind != ApprovalDecisionKind::AllowOnce {
+            return Err(PtyGateDenial::StepUpMustAllowOnce);
+        }
+
+        let mut nonces = self
+            .used_nonces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !nonces.insert(req.step_up.nonce.clone()) {
+            return Err(PtyGateDenial::NonceReplayed);
+        }
+        drop(nonces);
+
+        let mut unlocked = self
+            .unlocked_consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        unlocked.retain(|_, existing| now_secs < existing.expires_at);
+        unlocked.insert(
+            req.consent_token_id.clone(),
+            UnlockedPtyConsent {
+                session_id: consent.session_id,
+                mobile_device_id: consent.mobile_device_id,
+                unlocked_at: now_secs,
+                expires_at: consent.expires_at,
+            },
+        );
+        Ok(())
+    }
+
+    /// Authorizes a Noise `IK` authenticated `PtyInput` frame within an active,
+    /// hardware-unlocked time-boxed consent window, enforcing live revocation checks,
+    /// `<= 16 KiB` chunk bounds, and full SHA-256 digest auditing.
+    pub fn authorize_unlocked_input(
+        &self,
+        req: &PtyInputFrameRequest,
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<Vec<u8>, PtyGateDenial> {
+        let mut computed_digest = String::new();
+        let result = self.evaluate_unlocked_frame(req, revocations, now_secs, &mut computed_digest);
+        let (allowed, payload_bytes, denial_reason) = match &result {
+            Ok(bytes) => (true, bytes.len(), None),
+            Err(denial) => (false, 0, Some(denial.to_string())),
+        };
+        self.record_audit(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: req.session_id.clone(),
+            device_id: req.mobile_device_id.clone(),
+            consent_token_id: req.consent_token_id.clone(),
+            payload_sha256: computed_digest,
+            payload_bytes,
+            allowed,
+            denial_reason,
+        });
+        result
+    }
+
+    fn evaluate_unlocked_frame(
+        &self,
+        req: &PtyInputFrameRequest,
+        revocations: &RevocationCache,
+        now_secs: i64,
+        computed_digest: &mut String,
+    ) -> Result<Vec<u8>, PtyGateDenial> {
+        if !self.pty_input_entitled {
+            return Err(PtyGateDenial::EntitlementDisabled);
+        }
+        if self.enterprise_policy == RemoteApprovalPolicy::Deny {
+            return Err(PtyGateDenial::EnterprisePolicyDenied);
+        }
+
+        let consent = {
+            let guard = self
+                .consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .get(&req.consent_token_id)
+                .cloned()
+                .ok_or(PtyGateDenial::ConsentMissing)?
+        };
+        if now_secs >= consent.expires_at {
+            return Err(PtyGateDenial::ConsentExpired);
+        }
+        if consent.session_id != req.session_id {
+            return Err(PtyGateDenial::ConsentSessionMismatch);
+        }
+        if consent.mobile_device_id != req.mobile_device_id {
+            return Err(PtyGateDenial::ConsentDeviceMismatch);
+        }
+
+        // Fail closed if revocation list became stale or device was revoked after unlock.
+        revocations
+            .enforced_policy(now_secs)
+            .map_err(|e| PtyGateDenial::ProtocolVerificationFailed(e.to_string()))?;
+        if revocations.is_revoked(&req.mobile_device_id) {
+            return Err(PtyGateDenial::ProtocolVerificationFailed(
+                "mobile device has been revoked".into(),
+            ));
+        }
+
+        let unlocked = {
+            let guard = self
+                .unlocked_consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&req.consent_token_id).cloned()
+        };
+        let Some(unlocked) = unlocked else {
+            return Err(PtyGateDenial::UnlockRequired);
+        };
+        if now_secs >= unlocked.expires_at
+            || unlocked.session_id != req.session_id
+            || unlocked.mobile_device_id != req.mobile_device_id
+        {
+            return Err(PtyGateDenial::UnlockRequired);
+        }
+
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(req.payload_b64.trim())
+            .map_err(|_| PtyGateDenial::PayloadInvalidBase64)?;
+        if payload.is_empty() {
+            return Err(PtyGateDenial::PayloadEmpty);
+        }
+        if payload.len() > MAX_PTY_CHUNK_BYTES {
+            return Err(PtyGateDenial::PayloadTooLarge);
+        }
+        *computed_digest = sha256_hex(&payload);
+        Ok(payload)
+    }
+
+    fn record_audit(&self, entry: PtyAuditEntry) {
+        let mut log = self
+            .audit_log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while log.len() >= MAX_PTY_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(entry);
     }
 
     /// Validates a mobile `pty.input` request against all Opus P0-7 gates via

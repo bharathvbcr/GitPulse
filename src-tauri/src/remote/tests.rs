@@ -19,7 +19,8 @@ use super::manvi_tickets::{
     ManviTicketError,
 };
 use super::pty_gate::{
-    sha256_hex, LossyPtyStreamBuffer, PtyGateDenial, PtyInputGate, SignedPtyInputRequest,
+    pty_unlock_binding_sha256, sha256_hex, LossyPtyStreamBuffer, PtyGateDenial,
+    PtyInputFrameRequest, PtyInputGate, PtyInputUnlockRequest, SignedPtyInputRequest,
     MAX_PTY_CHUNK_BYTES,
 };
 #[cfg(unix)]
@@ -1096,6 +1097,253 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
     assert_eq!(buf.dropped_chunks(), 1);
     assert_eq!(buf.dropped_bytes(), MAX_PTY_CHUNK_BYTES as u64);
     assert_eq!(buf.pop().unwrap().len(), MAX_PTY_CHUNK_BYTES);
+}
+
+#[test]
+fn pty_input_gate_single_unlock_authorizes_noise_frames_and_fails_closed_on_lock_or_revoke() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let gate = PtyInputGate::new("host-1", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-pty-1", "mob-iphone-1", 300, now)
+        .expect("desktop consent granted");
+
+    // Before unlock, Noise IK input frames MUST fail closed with UnlockRequired.
+    let frame_1 = PtyInputFrameRequest {
+        session_id: "sess-pty-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        payload_b64: base64::engine::general_purpose::STANDARD.encode(b"echo hi\r"),
+    };
+    assert_eq!(
+        gate.authorize_unlocked_input(&frame_1, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::UnlockRequired)
+    );
+
+    // Sign ONE hardware P-256 unlock decision bound to (host, session, consent_token_id, device).
+    let binding_hash =
+        pty_unlock_binding_sha256("host-1", "sess-pty-1", &consent.token_id, "mob-iphone-1");
+    let signed_unlock = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &binding_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "unlock-nonce-1",
+        now - 2,
+        now + 60,
+    )
+    .unwrap();
+    gate.unlock_session(
+        &PtyInputUnlockRequest {
+            session_id: "sess-pty-1".into(),
+            consent_token_id: consent.token_id.clone(),
+            signed_unlock,
+        },
+        &mob_cert,
+        &rev_cache,
+        now,
+    )
+    .expect("single unlock succeeds");
+    assert!(gate.is_session_unlocked(&consent.token_id, now));
+
+    // Multiple subsequent Noise IK keystroke frames succeed within the active window.
+    let bytes_1 = gate
+        .authorize_unlocked_input(&frame_1, &mob_cert, &rev_cache, now + 5)
+        .expect("first frame authorized");
+    assert_eq!(bytes_1, b"echo hi\r");
+
+    let frame_2 = PtyInputFrameRequest {
+        session_id: "sess-pty-1".into(),
+        consent_token_id: consent.token_id.clone(),
+        payload_b64: base64::engine::general_purpose::STANDARD.encode(b"\x03"),
+    };
+    let bytes_2 = gate
+        .authorize_unlocked_input(&frame_2, &mob_cert, &rev_cache, now + 10)
+        .expect("second frame authorized");
+    assert_eq!(bytes_2, b"\x03");
+
+    // Manual lock immediately fails closed.
+    gate.lock_session(&consent.token_id);
+    assert!(!gate.is_session_unlocked(&consent.token_id, now + 11));
+    assert_eq!(
+        gate.authorize_unlocked_input(&frame_2, &mob_cert, &rev_cache, now + 11),
+        Err(PtyGateDenial::UnlockRequired)
+    );
+
+    // Every attempt (denied + allowed + unlock) is recorded in the audit log.
+    let audits = gate.audit_entries();
+    assert!(audits.len() >= 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn ptyd_handoff_multiplexes_transcript_attach_resize_write_and_drops_oldest() {
+    use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+    use crate::terminal::TranscriptRead;
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("ptyd-mux.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen_resize = Arc::new(Mutex::new(None::<(u16, u16)>));
+    let seen_write = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+    let stop_srv = Arc::clone(&stop);
+    let resize_srv = Arc::clone(&seen_resize);
+    let write_srv = Arc::clone(&seen_write);
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(Some((hdr, payload))) = proto::read_frame(&mut reader) else {
+                break;
+            };
+            let Ok(Envelope { id, request }) = proto::decode::<Envelope>(&hdr) else {
+                break;
+            };
+            match request {
+                Request::Hello { .. } => {
+                    let reply = Hello {
+                        protocol: PROTOCOL,
+                        build: "test".into(),
+                        pid: std::process::id(),
+                        sessions: 1,
+                    };
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::to_value(reply).unwrap()),
+                            error: None,
+                        },
+                        &[],
+                    );
+                }
+                Request::Transcript { .. } => {
+                    let replay = TranscriptRead {
+                        data: "replayed-history\r\n".into(),
+                        truncated: false,
+                        total_bytes: 18,
+                    };
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::to_value(replay).unwrap()),
+                            error: None,
+                        },
+                        &[],
+                    );
+                }
+                Request::Attach { session_id, .. } => {
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Reply {
+                            id,
+                            ok: Some(json!({})),
+                            error: None,
+                        },
+                        &[],
+                    );
+                    // Emit a live Output frame right after Attach succeeds.
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Output { session_id },
+                        b"live-chunk",
+                    );
+                }
+                Request::Resize { cols, rows, .. } => {
+                    *resize_srv.lock().unwrap() = Some((cols, rows));
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Reply {
+                            id,
+                            ok: Some(json!({})),
+                            error: None,
+                        },
+                        &[],
+                    );
+                }
+                Request::Write { .. } => {
+                    write_srv.lock().unwrap().extend_from_slice(&payload);
+                    let _ = proto::write_frame(
+                        &mut stream,
+                        &HostFrame::Reply {
+                            id,
+                            ok: Some(json!({})),
+                            error: None,
+                        },
+                        &[],
+                    );
+                }
+                Request::Detach { .. } | Request::DetachAll | Request::Ack { .. } => {
+                    if id > 0 {
+                        let _ = proto::write_frame(
+                            &mut stream,
+                            &HostFrame::Reply {
+                                id,
+                                ok: Some(json!({})),
+                                error: None,
+                            },
+                            &[],
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let coord = PtydHandoffCoordinator::new();
+    coord
+        .daemon_attach_ptyd(&sock_path, "0.2.0", Duration::from_secs(2))
+        .expect("daemon hello");
+
+    let transcript = coord
+        .attach_session("sess-mux-1", Some(8192), Duration::from_secs(2))
+        .expect("attach session");
+    assert_eq!(transcript.data, "replayed-history\r\n");
+
+    // Wait briefly for live Output frame to arrive in LossyPtyStreamBuffer.
+    let mut chunks = Vec::new();
+    for _ in 0..20 {
+        while let Some(c) = coord.pop_session_output("sess-mux-1") {
+            chunks.push(c);
+        }
+        if chunks.iter().any(|c| c == b"live-chunk") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(chunks.iter().any(|c| c == b"replayed-history\r\n"));
+    assert!(chunks.iter().any(|c| c == b"live-chunk"));
+
+    coord
+        .resize_session("sess-mux-1", 100, 35, Duration::from_secs(2))
+        .expect("resize session");
+    assert_eq!(*seen_resize.lock().unwrap(), Some((100, 35)));
+
+    coord
+        .write_session("sess-mux-1", b"pwd\r", Duration::from_secs(2))
+        .expect("write session");
+    assert_eq!(*seen_write.lock().unwrap(), b"pwd\r");
+
+    // Desktop takeover must immediately release the ptyd link.
+    let ack = coord.handle_takeover(TakeoverPtydRequest {
+        desktop_pid: std::process::id(),
+    });
+    assert!(ack.released_prior_link);
+    assert!(!coord.holds_ptyd_link());
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------

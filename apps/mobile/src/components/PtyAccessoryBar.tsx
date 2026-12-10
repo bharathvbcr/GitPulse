@@ -1,46 +1,69 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
-import { colors, radii, spacing } from "../theme/tokens";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { applyCtrlModifier, PTY_ACCESSORY_KEYS } from "../terminal/ptyInput";
+import { radii, spacing } from "../theme/tokens";
+
+export { applyCtrlModifier, PTY_ACCESSORY_KEYS };
 
 export interface PtyAccessoryBarProps {
   readonly enabled: boolean;
   readonly onSendSequence: (bytes: string) => void;
+  readonly ctrlArmed?: boolean;
+  readonly onCtrlArmedChange?: (armed: boolean) => void;
 }
 
-const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
-  { label: "Esc", seq: "\x1b" },
-  { label: "Tab", seq: "\t" },
-  { label: "Ctrl-C", seq: "\x03" },
-  { label: "↑", seq: "\x1b[A" },
-  { label: "↓", seq: "\x1b[B" },
-  { label: "←", seq: "\x1b[D" },
-  { label: "→", seq: "\x1b[C" },
-];
+const MONO_FONT = Platform.select({
+  ios: "Menlo",
+  android: "monospace",
+  default: "Courier",
+});
 
-export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
-  const [ctrlArmed, setCtrlArmed] = useState(false);
+export function PtyAccessoryBar({
+  enabled,
+  onSendSequence,
+  ctrlArmed: controlledCtrlArmed,
+  onCtrlArmedChange,
+}: PtyAccessoryBarProps) {
+  const [internalCtrlArmed, setInternalCtrlArmed] = useState(false);
+  const ctrlArmed = controlledCtrlArmed ?? internalCtrlArmed;
+
+  const setCtrlArmed = (next: boolean) => {
+    if (controlledCtrlArmed === undefined) {
+      setInternalCtrlArmed(next);
+    }
+    onCtrlArmedChange?.(next);
+  };
 
   return (
     <View style={[styles.bar, !enabled && styles.barDisabled]}>
       <Pressable
         style={[styles.key, ctrlArmed && styles.keyArmed]}
         disabled={!enabled}
-        onPress={() => setCtrlArmed((prev) => !prev)}
+        accessibilityRole="button"
+        accessibilityState={{ selected: ctrlArmed, disabled: !enabled }}
+        onPress={() => setCtrlArmed(!ctrlArmed)}
       >
-        <Text style={styles.keyText}>Ctrl</Text>
+        <Text style={[styles.keyText, ctrlArmed && styles.keyTextArmed]}>Ctrl</Text>
       </Pressable>
 
-      {KEYS.map((item) => (
+      {PTY_ACCESSORY_KEYS.map((item) => (
         <Pressable
           key={item.label}
-          style={styles.key}
+          style={[styles.key, item.tone === "danger" && styles.keyDanger]}
           disabled={!enabled}
+          accessibilityRole="button"
+          accessibilityState={{ disabled: !enabled }}
           onPress={() => {
-            setCtrlArmed(false);
-            onSendSequence(item.seq);
+            const outbound = ctrlArmed ? (applyCtrlModifier(item.seq) ?? item.seq) : item.seq;
+            if (ctrlArmed) {
+              setCtrlArmed(false);
+            }
+            onSendSequence(outbound);
           }}
         >
-          <Text style={styles.keyText}>{item.label}</Text>
+          <Text style={[styles.keyText, item.tone === "danger" && styles.keyTextDanger]}>
+            {item.label}
+          </Text>
         </Pressable>
       ))}
     </View>
@@ -51,31 +74,45 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: spacing.xs,
-    padding: spacing.sm,
-    backgroundColor: colors.surface,
+    gap: 6,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    backgroundColor: "#111c2d",
     borderTopWidth: 1,
-    borderTopColor: colors.border,
+    borderTopColor: "rgba(62, 72, 79, 0.4)",
   },
   barDisabled: {
-    opacity: 0.35,
+    opacity: 0.4,
   },
   key: {
-    backgroundColor: colors.surfaceElevated,
+    backgroundColor: "#152031",
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: "rgba(62, 72, 79, 0.55)",
     borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    minWidth: 34,
+    alignItems: "center",
+    justifyContent: "center",
   },
   keyArmed: {
-    borderColor: colors.accent,
-    backgroundColor: colors.infoBg,
+    borderColor: "#38bdf8",
+    backgroundColor: "#38bdf8",
+  },
+  keyDanger: {
+    borderColor: "rgba(255, 185, 95, 0.4)",
+    backgroundColor: "rgba(255, 185, 95, 0.1)",
   },
   keyText: {
-    color: colors.text,
-    fontFamily: "Courier",
-    fontSize: 12,
+    color: "#d9e3fd",
+    fontFamily: MONO_FONT,
+    fontSize: 11,
     fontWeight: "700",
+  },
+  keyTextArmed: {
+    color: "#003549",
+  },
+  keyTextDanger: {
+    color: "#ffb95f",
   },
 });
