@@ -339,6 +339,14 @@
             window.__gpHostLoadCalls.push("status");
             return structuredClone(hostLoadStatus);
           }
+          if (cmd === "cmd_turn_checkpoint_settings") {
+            window.__gpTurnCheckpoints = window.__gpTurnCheckpoints ?? { enabled: false };
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
+          if (cmd === "cmd_turn_checkpoint_settings_save") {
+            window.__gpTurnCheckpoints = { enabled: Boolean(args?.settings?.enabled) };
+            return structuredClone(window.__gpTurnCheckpoints);
+          }
           if (cmd === "cmd_host_relief_status") return { state: "absent" };
           if (cmd === "cmd_lappi_settings") {
             return {

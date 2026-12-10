@@ -8,13 +8,18 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
   diffTurnCheckpoint,
+  executeTurnCheckpointRestore,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -80,6 +85,181 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls get and save turn checkpoint settings commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+    ]);
+  });
+});
+
+describe("turnCheckpoint restore workflow", () => {
+  function sampleRestore(overrides: Partial<TurnCheckpointRestore> = {}): TurnCheckpointRestore {
+    return {
+      checkpoint_ref: "refs/gitpulse/turns/repo/turn-001",
+      commit: "abcdef123456",
+      tree: "123456abcdef",
+      branch: "refs/heads/feat/auth",
+      head_before: "1111111",
+      head_after: "1111111",
+      op_snapshot_ref: "refs/gitpulse/ops/00042",
+      op_snapshot_seq: 42,
+      forced: false,
+      ...overrides,
+    };
+  }
+
+  it("detects dirty-worktree refusals and ignores other backend errors", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree became dirty before restore; pass force=true to overwrite"),
+      ),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError("cannot restore checkpoint into a bare repository")).toBe(false);
+    expect(isDirtyWorktreeRestoreError("rebase in progress; finish or abort it first")).toBe(false);
+  });
+
+  it("stops cleanly when the initial confirmation is cancelled", async () => {
+    const confirm = vi.fn().mockResolvedValue(false);
+    const restore = vi.fn();
+    const refreshRepo = vi.fn();
+    const refreshTurns = vi.fn();
+    const notifySuccess = vi.fn();
+
+    const outcome = await executeTurnCheckpointRestore("/tmp/repo", sampleTurn(), {
+      confirm,
+      restore,
+      refreshRepo,
+      refreshTurns,
+      notifySuccess,
+    });
+
+    expect(outcome).toEqual({ status: "cancelled" });
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm.mock.calls[0][0].message).toContain("undoable pre-restore snapshot");
+    expect(restore).not.toHaveBeenCalled();
+    expect(refreshRepo).not.toHaveBeenCalled();
+    expect(refreshTurns).not.toHaveBeenCalled();
+    expect(notifySuccess).not.toHaveBeenCalled();
+  });
+
+  it("restores cleanly with force=false, refreshes repo and turns, and notifies with snapshot seq", async () => {
+    const result = sampleRestore({ op_snapshot_seq: 17 });
+    const confirm = vi.fn().mockResolvedValue(true);
+    const restore = vi.fn().mockResolvedValue(result);
+    const refreshRepo = vi.fn().mockResolvedValue(undefined);
+    const refreshTurns = vi.fn().mockResolvedValue(undefined);
+    const notifySuccess = vi.fn();
+
+    const outcome = await executeTurnCheckpointRestore("/tmp/repo", sampleTurn(), {
+      confirm,
+      restore,
+      refreshRepo,
+      refreshTurns,
+      notifySuccess,
+    });
+
+    expect(outcome).toEqual({ status: "restored", result });
+    expect(restore).toHaveBeenCalledWith("/tmp/repo", "refs/gitpulse/turns/repo/turn-001", {
+      force: false,
+    });
+    expect(refreshRepo).toHaveBeenCalledWith("/tmp/repo");
+    expect(refreshTurns).toHaveBeenCalledTimes(1);
+    expect(notifySuccess).toHaveBeenCalledWith('Restored "Fix auth retry" (snapshot #17).');
+  });
+
+  it("prompts with a destructive confirmation and retries with force=true on dirty worktree", async () => {
+    const forcedResult = sampleRestore({ op_snapshot_seq: 99, forced: true });
+    const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      )
+      .mockResolvedValueOnce(forcedResult);
+    const refreshRepo = vi.fn().mockResolvedValue(undefined);
+    const refreshTurns = vi.fn().mockResolvedValue(undefined);
+    const notifySuccess = vi.fn();
+
+    const outcome = await executeTurnCheckpointRestore(
+      "/tmp/repo",
+      sampleTurn({ label: "" }),
+      {
+        confirm,
+        restore,
+        refreshRepo,
+        refreshTurns,
+        notifySuccess,
+      },
+    );
+
+    expect(outcome).toEqual({ status: "restored", result: forcedResult });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm.mock.calls[1][0].destructive).toBe(true);
+    expect(restore).toHaveBeenNthCalledWith(1, "/tmp/repo", "refs/gitpulse/turns/repo/turn-001", {
+      force: false,
+    });
+    expect(restore).toHaveBeenNthCalledWith(2, "/tmp/repo", "refs/gitpulse/turns/repo/turn-001", {
+      force: true,
+    });
+    expect(notifySuccess).toHaveBeenCalledWith('Restored "turn-001" (snapshot #99).');
+  });
+
+  it("cancels without force-overwriting when the destructive dirty-tree prompt is declined", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce("working tree has uncommitted changes; pass force=true to overwrite them");
+    const refreshRepo = vi.fn();
+    const refreshTurns = vi.fn();
+    const notifySuccess = vi.fn();
+
+    const outcome = await executeTurnCheckpointRestore("/tmp/repo", sampleTurn(), {
+      confirm,
+      restore,
+      refreshRepo,
+      refreshTurns,
+      notifySuccess,
+    });
+
+    expect(outcome).toEqual({ status: "cancelled" });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(refreshRepo).not.toHaveBeenCalled();
+    expect(notifySuccess).not.toHaveBeenCalled();
+  });
+
+  it("rethrows non-dirty backend refusals without prompting a destructive retry", async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(true);
+    const restore = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("cannot restore checkpoint into a bare repository"));
+    const refreshRepo = vi.fn();
+    const refreshTurns = vi.fn();
+    const notifySuccess = vi.fn();
+
+    await expect(
+      executeTurnCheckpointRestore("/tmp/repo", sampleTurn(), {
+        confirm,
+        restore,
+        refreshRepo,
+        refreshTurns,
+        notifySuccess,
+      }),
+    ).rejects.toThrow("cannot restore checkpoint into a bare repository");
+
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(refreshRepo).not.toHaveBeenCalled();
   });
 });
 

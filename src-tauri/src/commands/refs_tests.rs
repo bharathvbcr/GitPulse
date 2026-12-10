@@ -121,3 +121,44 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }
+
+#[test]
+fn turn_checkpoint_settings_commands_persist_toggle() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("tools.json");
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path);
+
+    let initial = tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+        .expect("read default turn checkpoint settings");
+    assert!(!initial.enabled);
+
+    let enabled =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: true },
+        ))
+        .expect("save enabled=true");
+    assert!(enabled.enabled);
+
+    let reloaded = tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+        .expect("reload enabled=true");
+    assert!(reloaded.enabled);
+    assert!(
+        crate::tool_config::turn_checkpoint_settings_in(dir.path()).enabled,
+        "tools.json should persist enabled=true"
+    );
+
+    let disabled =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings_save(
+            crate::tool_config::TurnCheckpointSettings { enabled: false },
+        ))
+        .expect("save enabled=false");
+    assert!(!disabled.enabled);
+
+    let reloaded_off =
+        tauri::async_runtime::block_on(crate::commands::cmd_turn_checkpoint_settings())
+            .expect("reload enabled=false");
+    assert!(!reloaded_off.enabled);
+    assert!(!crate::tool_config::turn_checkpoint_settings_in(dir.path()).enabled);
+}
