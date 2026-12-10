@@ -76,6 +76,27 @@ describe("focus is visible when the system paints the colours", () => {
   it("thickens the ring for a stated contrast preference", () => {
     expect(block("@media (prefers-contrast: more)")).toContain("--ring-focus");
   });
+
+  it("defines shared gp-focus-ring and gp-focus-within-field primitives with two-color ring and transparent outline fallback", () => {
+    const ring = block("@utility gp-focus-ring {");
+    expect(ring).toContain("outline: 2px solid transparent;");
+    expect(ring).toContain("rgb(var(--c-surface))");
+    expect(ring).toContain("var(--ring-focus)");
+
+    const field = block("@utility gp-focus-within-field {");
+    expect(field).toContain("&:focus-within");
+    expect(field).toContain("outline: 2px solid transparent;");
+    expect(field).toContain("rgb(var(--c-surface))");
+    expect(field).toContain("var(--ring-focus)");
+
+    const forced = block("@media (forced-colors: active)");
+    expect(forced).toContain(".gp-focus-ring:focus-visible");
+    expect(forced).toContain(".gp-focus-within-field:focus-within");
+  });
+
+  it("does not globally suppress user-agent outlines on unwrapped text inputs and textareas", () => {
+    expect(css).not.toMatch(/input:not\(\[type="checkbox"\]/);
+  });
 });
 
 describe("native fields keep theme ink in WKWebView", () => {

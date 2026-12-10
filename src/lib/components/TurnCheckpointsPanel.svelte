@@ -245,14 +245,16 @@
     </div>
   {:else}
     <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
-      <Filter size={11} class="shrink-0 text-textMuted" />
-      <input
-        bind:value={query}
-        type="text"
-        placeholder="Filter turns…"
-        aria-label="Filter turn checkpoints"
-        class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
-      />
+      <div class="flex-1 min-w-0 flex items-center gap-1 rounded-sm border border-transparent px-1.5 py-0.5 gp-focus-within-field">
+        <Filter size={11} class="shrink-0 text-textMuted" />
+        <input
+          bind:value={query}
+          type="text"
+          placeholder="Filter turns…"
+          aria-label="Filter turn checkpoints"
+          class="flex-1 min-w-0 bg-transparent text-micro text-text placeholder:text-textMuted"
+        />
+      </div>
       <button
         type="button"
         class="gp-icon-btn"

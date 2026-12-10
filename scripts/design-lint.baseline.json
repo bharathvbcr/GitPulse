@@ -107,6 +107,21 @@
       "name": "page-width-cap",
       "total": 0,
       "files": {}
+    },
+    "20": {
+      "name": "focus-outline-suppression",
+      "total": 12,
+      "files": {
+        "src/app.css": 1,
+        "src/lib/components/BranchCleanupModal.svelte": 1,
+        "src/lib/components/BranchList.svelte": 4,
+        "src/lib/components/CommitRow.svelte": 1,
+        "src/lib/components/DockConsoleSection.svelte": 1,
+        "src/lib/components/SettingsModal.svelte": 1,
+        "src/lib/components/ViewSectionPanel.svelte": 1,
+        "src/lib/components/health/HealthSection.svelte": 1,
+        "src/lib/components/onboarding/ProductTour.svelte": 1
+      }
     }
   }
 }

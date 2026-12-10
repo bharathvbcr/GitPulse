@@ -1094,7 +1094,7 @@
     <div
       bind:this={stageEl}
       tabindex="-1"
-      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 focus:outline-none {isPanning
+      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 gp-focus-ring {isPanning
         ? 'cursor-grabbing select-none'
         : canPan
           ? 'cursor-grab'
