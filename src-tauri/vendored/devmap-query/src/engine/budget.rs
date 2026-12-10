@@ -1,7 +1,7 @@
 use super::EXPLORE_DEFINITION_OVERHEAD_TOKENS;
 use crate::model::{
-    AffectedTest, BlastLayer, ExploreBudget, ExploreDefinition, ResolutionAvailability, Response,
-    SourceFreshness,
+    AffectedTest, BlastLayer, ExploreBudget, ExploreDefinition, IndexState, RecoveryAction,
+    ResolutionAvailability, Response, SourceFreshness,
 };
 use devmap_extract::model::Span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,6 +117,8 @@ pub(super) fn record_test_hit(
 /// is the one its answers already carry.
 pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Response<T> {
     Response {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         source_freshness: SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -127,6 +129,37 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         truncated: false,
         tokens_used: 0,
         resolution,
+        walk_incomplete: None,
+        rungs: None,
+        dead_clusters: None,
+        dead_clusters_truncated: 0,
+        dead_clusters_incomplete: None,
+        excluded: None,
+        unresolved_namesakes: None,
+        note: None,
+        scope: None,
+    }
+}
+
+/// A refusal produced by the pre-query readiness gate when the store has 0
+/// persisted generations.
+pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
+    Response {
+        index_state: IndexState::Unbuilt,
+        recovery_action: Some(recovery),
+        source_freshness: SourceFreshness::unverified(
+            "no persisted generation is available to verify against the working tree",
+        ),
+        items: Vec::new(),
+        shown: 0,
+        hidden: 0,
+        total: 0,
+        truncated: false,
+        tokens_used: 0,
+        resolution: ResolutionAvailability::Unavailable {
+            reason: "no persisted generation is available; the code index has not been built yet"
+                .to_string(),
+        },
         walk_incomplete: None,
         rungs: None,
         dead_clusters: None,
@@ -294,6 +327,8 @@ where
     }
 
     Response {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -326,6 +361,8 @@ where
         .fold(0u32, |sum, item| sum.saturating_add(cost_of(item)));
     if required > token_budget {
         return Response {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             source_freshness: crate::model::SourceFreshness::unverified(
                 "whole-tree source freshness was not checked for this answer",
             ),
@@ -348,6 +385,8 @@ where
         };
     }
     Response {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),

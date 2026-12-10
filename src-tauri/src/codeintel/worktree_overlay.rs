@@ -1774,7 +1774,8 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         // If `StackedStore::sync_worktree` auto-rebased (>250 dirty files or >16 MiB)
         // into a standalone CoW `devmap.sqlite`, report the standalone DB cleanly.
         if !devmap_extract::paths::stack_lease_path(&repo).is_file() {
-            let local = super::open_local_indexed_store(&repo).map_err(CommandError::from)?;
+            let local = super::open_local_indexed_store(&repo)
+                .map_err(|e| CommandError::from(e.to_string()))?;
             let gen_id = local.latest_generation_id().ok().flatten().unwrap_or(0);
             let head_sha = local.latest_generation_head_sha().ok().flatten();
             return Ok(WorktreeOverlayReport {

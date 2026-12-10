@@ -11,6 +11,7 @@ use devmap_query::{
     ScopeReport, SourceFreshness, StoreQueryEngine,
 };
 use devmap_resolve::model::ResolvedEdge;
+pub use devmap_store::{IndexError, IndexState, RecoveryAction};
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -171,6 +172,13 @@ impl From<RungHistogram> for CodeintelRungHistogram {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelResponse<T> {
+    /// Machine-readable health state of the index backing this answer.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery command when `index_state` is not `Ready`.
+    /// Omitted from serialized JSON when `Ready`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     /// Whole-tree freshness for the generation behind this answer. Always an
     /// object: `fresh: null` plus a reason means the check did not run — never
     /// confuse that with a verified stale/fresh bool.
@@ -206,7 +214,22 @@ impl<T> CodeintelResponse<T> {
     }
 
     pub fn unavailable(reason: impl Into<String>) -> Self {
+        Self::unavailable_with_state(IndexState::Degraded, reason, None)
+    }
+
+    pub fn unavailable_with_state(
+        index_state: IndexState,
+        reason: impl Into<String>,
+        recovery_action: Option<RecoveryAction>,
+    ) -> Self {
+        let recovery_action = if index_state.is_ready() {
+            None
+        } else {
+            recovery_action
+        };
         Self {
+            index_state,
+            recovery_action,
             source_freshness: Self::unverified_freshness(),
             available: false,
             reason: Some(reason.into()),
@@ -221,8 +244,18 @@ impl<T> CodeintelResponse<T> {
         }
     }
 
+    pub fn from_index_error(err: &IndexError) -> Self {
+        Self::unavailable_with_state(
+            err.index_state,
+            err.message.clone(),
+            err.recovery_action.clone(),
+        )
+    }
+
     pub fn ok(items: Vec<T>, total: u32, shown: u32, truncated: bool) -> Self {
         Self {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             source_freshness: Self::unverified_freshness(),
             available: true,
             reason: None,
@@ -251,6 +284,10 @@ fn merge_source_freshness(left: SourceFreshness, right: SourceFreshness) -> Sour
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelStatus {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     #[serde(default)]
     pub is_fresh: Option<bool>,
@@ -358,41 +395,52 @@ impl OpenedRepoStore {
     }
 }
 
-fn open_local_store(repo: &Path) -> Result<Store, String> {
+fn open_local_store(repo: &Path) -> Result<Store, IndexError> {
     let db_path = map_path(repo);
     if !db_path.exists() {
-        return Err(format!(
-            "No devmap database at {}",
-            db_path.to_string_lossy()
-        ));
+        return Err(IndexError::missing_store(repo, &db_path));
     }
     let store = Store::open_read_only(&db_path).map_err(|e| {
+        if let rusqlite::Error::ToSqlConversionFailure(boxed) = &e {
+            if let Some(typed) = boxed.downcast_ref::<devmap_store::UnsupportedSchema>() {
+                return IndexError::schema_mismatch(typed);
+            }
+        }
         let raw = e.to_string();
         if let Some(friendly) = rewrite_schema_mismatch(&raw) {
-            return friendly;
+            return IndexError::new(
+                IndexState::SchemaMismatch,
+                friendly,
+                Some(RecoveryAction::upgrade_devmap(0, SUPPORTED_STORE_SCHEMA)),
+            );
         }
-        format!("Failed to open devmap database: {raw}")
+        IndexError::degraded(
+            format!("Failed to open devmap database: {raw}"),
+            Some(RecoveryAction::for_repo_root(repo)),
+        )
     })?;
-    store
-        .validate_repo_root(repo)
-        .map_err(|error| error.to_string())?;
+    store.validate_repo_root(repo).map_err(|error| {
+        IndexError::degraded(error.to_string(), Some(RecoveryAction::for_repo_root(repo)))
+    })?;
     Ok(store)
 }
 
-pub(super) fn open_local_indexed_store(repo: &Path) -> Result<Store, String> {
+pub(super) fn open_local_indexed_store(repo: &Path) -> Result<Store, IndexError> {
     let store = open_local_store(repo)?;
     match store.latest_generation_id() {
         Ok(Some(_)) => Ok(store),
-        Ok(None) => Err(format!(
-            "No generation indexed in {}; the code map has not been built yet",
-            map_path(repo).to_string_lossy()
+        Ok(None) => Err(IndexError::unbuilt(repo, &map_path(repo))),
+        Err(e) => Err(IndexError::degraded(
+            format!("Failed to read devmap generation: {e}"),
+            Some(RecoveryAction::for_repo_root(repo)),
         )),
-        Err(e) => Err(format!("Failed to read devmap generation: {e}")),
     }
 }
 
-fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
-    worktree_overlay::refuse_legacy_base_store_ref(repo).map_err(CommandError::into_message)?;
+fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, IndexError> {
+    worktree_overlay::refuse_legacy_base_store_ref(repo).map_err(|e| {
+        IndexError::degraded(e.into_message(), Some(RecoveryAction::for_repo_root(repo)))
+    })?;
     let has_stacked = worktree_overlay::has_stack_lease_or_legacy_ref(repo);
     let prefer_stacked = has_stacked && worktree_overlay::is_sparse_worktree(repo);
     if prefer_stacked {
@@ -405,7 +453,12 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
                 });
             }
             Ok(None) => {}
-            Err(e) => return Err(e.into_message()),
+            Err(e) => {
+                return Err(IndexError::degraded(
+                    e.into_message(),
+                    Some(RecoveryAction::for_repo_root(repo)),
+                ))
+            }
         }
     }
     if map_path(repo).exists() {
@@ -421,18 +474,22 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
                 });
             }
             Ok(None) => {}
-            Err(e) => return Err(e.into_message()),
+            Err(e) => {
+                return Err(IndexError::degraded(
+                    e.into_message(),
+                    Some(RecoveryAction::for_repo_root(repo)),
+                ))
+            }
         }
     }
-    Err(format!(
-        "No devmap database at {}",
-        map_path(repo).to_string_lossy()
-    ))
+    Err(IndexError::missing_store(repo, &map_path(repo)))
 }
 
 #[cfg(test)]
 fn open_store(repo: &Path) -> Result<Store, String> {
-    open_store_any(repo).map(OpenedRepoStore::into_store)
+    open_store_any(repo)
+        .map(OpenedRepoStore::into_store)
+        .map_err(|e| e.to_string())
 }
 
 /// Opens the store AND requires that it actually hold an indexed generation.
@@ -447,41 +504,49 @@ fn open_store(repo: &Path) -> Result<Store, String> {
 /// `status` deliberately does NOT use this. It has to tell "no database",
 /// "no generation yet" and "database unreadable" apart, because those call for
 /// three different actions, and collapsing them here would lose that.
-fn open_indexed_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
+fn open_indexed_store_any(repo: &Path) -> Result<OpenedRepoStore, IndexError> {
     let opened = open_store_any(repo)?;
     match opened.store().latest_generation_id() {
         Ok(Some(_)) => Ok(opened),
-        Ok(None) => Err(format!(
-            "No generation indexed in {}; the code map has not been built yet",
-            map_path(repo).to_string_lossy()
+        Ok(None) => Err(IndexError::unbuilt(repo, &map_path(repo))),
+        Err(e) => Err(IndexError::degraded(
+            format!("Failed to read devmap generation: {e}"),
+            Some(RecoveryAction::for_repo_root(repo)),
         )),
-        Err(e) => Err(format!("Failed to read devmap generation: {e}")),
     }
 }
 
-fn open_indexed_store(repo: &Path) -> Result<Store, String> {
+fn open_indexed_store(repo: &Path) -> Result<Store, IndexError> {
     open_indexed_store_any(repo).map(OpenedRepoStore::into_store)
 }
 
 /// Validates the repository and opens its built map — the whole preamble every
 /// query surface shares.
 pub(crate) fn open_repo_map(repo_path: &str) -> Result<Store, CommandError> {
-    open_indexed_store(&resolve_repo(repo_path)?).map_err(CommandError::from)
+    open_indexed_store(&resolve_repo(repo_path)?).map_err(|e| CommandError::from(e.to_string()))
+}
+
+fn enable_bounded_freshness(store: &Store) {
+    store.enable_lazy_source_verification_with_budget(
+        devmap_store::db::CLI_SOURCE_FRESHNESS_WALK_BUDGET,
+    );
 }
 
 fn open_repo_map_with_stacked(
     repo_path: &str,
-) -> Result<(Store, Option<devmap_query::StackedStore>), CommandError> {
-    open_indexed_store_any(&resolve_repo(repo_path)?)
-        .map(OpenedRepoStore::into_store_and_stacked)
-        .map_err(CommandError::from)
+) -> Result<(Store, Option<devmap_query::StackedStore>), IndexError> {
+    let repo = resolve_repo(repo_path).map_err(|e| IndexError::degraded(e.into_message(), None))?;
+    let (store, stacked) = open_indexed_store_any(&repo)?.into_store_and_stacked();
+    enable_bounded_freshness(&store);
+    Ok((store, stacked))
 }
 
 /// Opens a zero-copy [`devmap_store::CsrGraphReader`] for the repository's latest
 /// DevMap generation (using `<db_path>.csr` via `mmap` when present and matching,
 /// or materialising from `generation_edges`).
 pub fn open_repo_csr_graph(repo_path: &str) -> Result<devmap_store::CsrGraphReader, CommandError> {
-    let opened = open_indexed_store_any(&resolve_repo(repo_path)?).map_err(CommandError::from)?;
+    let opened = open_indexed_store_any(&resolve_repo(repo_path)?)
+        .map_err(|e| CommandError::from(e.to_string()))?;
     let reader_opt = match opened {
         OpenedRepoStore::Local(store) => store
             .open_latest_csr_sidecar()
@@ -536,6 +601,8 @@ fn require_argument(label: &str, value: &str) -> Result<(), String> {
 /// what crosses the boundary.
 fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelResponse<T> {
     let Response {
+        index_state,
+        recovery_action,
         items,
         total,
         shown,
@@ -547,14 +614,36 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
         scope,
         ..
     } = response;
-    let mut out = match resolution {
-        ResolutionAvailability::Unavailable { reason } => CodeintelResponse::unavailable(reason),
-        ResolutionAvailability::Available => CodeintelResponse::ok(
-            items.into_iter().map(map).collect(),
-            total,
-            shown,
-            truncated,
-        ),
+    let mut out = if index_state.is_mcp_error() {
+        let reason = match resolution {
+            ResolutionAvailability::Unavailable { reason } => reason,
+            ResolutionAvailability::Available => recovery_action
+                .as_ref()
+                .map(|r| r.summary.clone())
+                .unwrap_or_else(|| format!("index is {index_state}")),
+        };
+        CodeintelResponse::unavailable_with_state(index_state, reason, recovery_action)
+    } else {
+        match resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                CodeintelResponse::unavailable_with_state(index_state, reason, recovery_action)
+            }
+            ResolutionAvailability::Available => {
+                let mut ok = CodeintelResponse::ok(
+                    items.into_iter().map(map).collect(),
+                    total,
+                    shown,
+                    truncated,
+                );
+                ok.index_state = index_state;
+                ok.recovery_action = if index_state.is_ready() {
+                    None
+                } else {
+                    recovery_action
+                };
+                ok
+            }
+        }
     };
     out.walk_incomplete = walk_incomplete.and_then(|reason| {
         fold_qualification_reason(std::iter::once(reason), QUALIFICATION_MAX_CHARS)
@@ -1140,7 +1229,23 @@ pub fn finish_cancellable_query(token: Option<&str>) {
 
 /// An unavailable status, carrying the path we looked at and why we stopped.
 fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
+    status_unavailable_with_state(db_path, IndexState::Degraded, reason, None)
+}
+
+fn status_unavailable_with_state(
+    db_path: String,
+    index_state: IndexState,
+    reason: String,
+    recovery_action: Option<RecoveryAction>,
+) -> CodeintelStatus {
+    let recovery_action = if index_state.is_ready() {
+        None
+    } else {
+        recovery_action
+    };
     CodeintelStatus {
+        index_state,
+        recovery_action,
         available: false,
         is_fresh: None,
         freshness_reason: Some(reason.clone()),
@@ -1154,6 +1259,15 @@ fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
         total_edges: None,
         reason: Some(reason),
     }
+}
+
+fn status_from_index_error(db_path: String, err: &IndexError) -> CodeintelStatus {
+    status_unavailable_with_state(
+        db_path,
+        err.index_state,
+        err.message.clone(),
+        err.recovery_action.clone(),
+    )
 }
 
 fn evaluate_zero_copy_status(
@@ -1213,7 +1327,7 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
 
     let opened = match open_store_any(&repo) {
         Ok(s) => s,
-        Err(e) => return status_unavailable(default_db_str, e),
+        Err(e) => return status_from_index_error(default_db_str, &e),
     };
 
     match opened {
@@ -1225,15 +1339,29 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 }
             };
             let Some(gen_id) = summary.latest_generation else {
-                return status_unavailable(
-                    default_db_str,
-                    "No generation indexed in database".into(),
-                );
+                let err = IndexError::unbuilt(&repo, &map_path(&repo));
+                return status_from_index_error(default_db_str, &err);
+            };
+            let is_fresh = summary.is_fresh();
+            let (index_state, recovery_action) = if is_fresh {
+                (IndexState::Ready, None)
+            } else if summary.pending_count > 0 || summary.source_freshness == Some(false) {
+                (
+                    IndexState::Stale,
+                    Some(RecoveryAction::for_repo_root(&repo)),
+                )
+            } else {
+                (
+                    IndexState::Degraded,
+                    Some(RecoveryAction::for_repo_root(&repo)),
+                )
             };
 
             CodeintelStatus {
+                index_state,
+                recovery_action,
                 available: true,
-                is_fresh: Some(summary.is_fresh()),
+                is_fresh: Some(is_fresh),
                 freshness_reason: summary.freshness_reason(),
                 source_freshness: summary.source_freshness,
                 analyzer_freshness: summary.analyzer_freshness,
@@ -1257,7 +1385,8 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 Err(e) => return status_unavailable(db_str, format!("Database error: {e}")),
             };
             let Some(gen_id) = summary.latest_generation else {
-                return status_unavailable(db_str, "No generation indexed in database".into());
+                let err = IndexError::unbuilt(&repo, Path::new(&db_str));
+                return status_from_index_error(db_str, &err);
             };
             let (wt_fresh, combined_reason) = evaluate_zero_copy_status(
                 &repo,
@@ -1270,8 +1399,23 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 && summary.analyzer_freshness == Some(true)
                 && wt_fresh == Some(true)
                 && combined_reason.is_none();
+            let (index_state, recovery_action) = if is_fresh {
+                (IndexState::Ready, None)
+            } else if summary.pending_count > 0 || wt_fresh == Some(false) {
+                (
+                    IndexState::Stale,
+                    Some(RecoveryAction::for_repo_root(&repo)),
+                )
+            } else {
+                (
+                    IndexState::Degraded,
+                    Some(RecoveryAction::for_repo_root(&repo)),
+                )
+            };
 
             CodeintelStatus {
+                index_state,
+                recovery_action,
                 available: true,
                 is_fresh: Some(is_fresh),
                 freshness_reason: combined_reason,
@@ -1356,14 +1500,12 @@ struct OpenedCheckedStore {
 
 /// Opens the built map and, when `verify` is set, runs the whole-tree check on
 /// that store so the engine's answers carry its verdict.
-fn open_repo_map_checked(
-    repo_path: &str,
-    verify: bool,
-) -> Result<OpenedCheckedStore, CommandError> {
-    let repo = resolve_repo(repo_path)?;
-    let opened = open_indexed_store_any(&repo).map_err(CommandError::from)?;
+fn open_repo_map_checked(repo_path: &str, verify: bool) -> Result<OpenedCheckedStore, IndexError> {
+    let repo = resolve_repo(repo_path).map_err(|e| IndexError::degraded(e.into_message(), None))?;
+    let opened = open_indexed_store_any(&repo)?;
     match opened {
         OpenedRepoStore::Local(store) => {
+            enable_bounded_freshness(&store);
             let unrun = if verify {
                 match store.status(&map_path(&repo).to_string_lossy()) {
                     Err(e) => Some(format!("whole-tree freshness check failed: {e}")),
@@ -1593,7 +1735,7 @@ pub fn search_with(
     };
     let opened = match open_repo_map_checked(repo_path, options.verify_freshness) {
         Ok(opened) => opened,
-        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+        Err(e) => return CodeintelResponse::from_index_error(&e),
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
@@ -1670,7 +1812,7 @@ pub fn symbols_for_file(repo_path: &str, file_path: &str, head_sha: &str) -> Cod
     }
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
-        Err(e) => return CodeintelFileSymbols::unavailable(file_path, head_sha, e.into_message()),
+        Err(e) => return CodeintelFileSymbols::unavailable(file_path, head_sha, e.message),
     };
     let page = match store.latest_symbols_for_file(file_path) {
         Ok(Some(page)) => page,
@@ -1973,7 +2115,7 @@ fn at_rung_query<E: std::fmt::Display>(
     };
     let (store, stacked) = match open_repo_map_with_stacked(q.repo_path) {
         Ok(pair) => pair,
-        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+        Err(e) => return CodeintelResponse::from_index_error(&e),
     };
     let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     if let Some(cancel) = q.cancel {
@@ -1999,7 +2141,7 @@ pub fn dead_symbols(
 ) -> CodeintelResponse<CodeintelDeadSymbol> {
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
-        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+        Err(e) => return CodeintelResponse::from_index_error(&e),
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
@@ -2057,7 +2199,7 @@ pub fn trace_between_at_rung(
     };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(pair) => pair,
-        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+        Err(e) => return CodeintelResponse::from_index_error(&e),
     };
     let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     if let Some(cancel) = cancel {
@@ -2150,7 +2292,8 @@ pub fn neighbors(
     }
     let (min_confidence, max_depth) = bounds.resolve()?;
     let rung = parse_min_rung(min_rung)?;
-    let (store, stacked) = open_repo_map_with_stacked(repo_path)?;
+    let (store, stacked) =
+        open_repo_map_with_stacked(repo_path).map_err(|e| CommandError::from(e.to_string()))?;
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
     let mut out = Vec::new();
@@ -2215,8 +2358,22 @@ pub fn neighbors_envelope(
         .reduce(merge_source_freshness)
         .unwrap_or_else(CodeintelResponse::<CodeintelNeighbors>::unverified_freshness);
     let count = items.len() as u32;
+    let first_unhealthy = items
+        .iter()
+        .flat_map(|entry| [&entry.callers, &entry.callees])
+        .find(|facet| !facet.index_state.is_ready());
+    let index_state = first_unhealthy
+        .map(|facet| facet.index_state)
+        .unwrap_or(IndexState::Ready);
+    let recovery_action = if index_state.is_ready() {
+        None
+    } else {
+        first_unhealthy.and_then(|facet| facet.recovery_action.clone())
+    };
     let mut out = CodeintelResponse::ok(items, count, count, truncated);
-    out.available = reason.is_none();
+    out.index_state = index_state;
+    out.recovery_action = recovery_action;
+    out.available = reason.is_none() && !index_state.is_mcp_error();
     out.reason = reason;
     out.walk_incomplete = walk_incomplete;
     out.source_freshness = source_freshness;
@@ -2242,6 +2399,10 @@ pub struct CodeintelBlastRadius {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelLayeredImpact {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub edges: CodeintelResponse<CodeintelEdge>,
@@ -2282,6 +2443,8 @@ pub fn impact_layered_with_cancel(
 ) -> CodeintelLayeredImpact {
     if let Err(e) = require_argument("target", target) {
         return CodeintelLayeredImpact {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(e),
             edges: CodeintelResponse::unavailable("target must not be blank"),
@@ -2297,13 +2460,15 @@ pub fn impact_layered_with_cancel(
         Ok(pair) => pair,
         Err(e) => {
             return CodeintelLayeredImpact {
+                index_state: e.index_state,
+                recovery_action: e.recovery_action.clone(),
                 available: false,
-                reason: Some(e.message().to_string()),
-                edges: CodeintelResponse::unavailable(e.message().to_string()),
+                reason: Some(e.message.clone()),
+                edges: CodeintelResponse::from_index_error(&e),
                 blast_radius: CodeintelBlastRadius {
                     seeds: Vec::new(),
                     unmatched_targets: vec![target.to_string()],
-                    layers: CodeintelResponse::unavailable(e.into_message()),
+                    layers: CodeintelResponse::from_index_error(&e),
                     total_impacted: 0,
                 },
             }
@@ -2324,7 +2489,11 @@ pub fn impact_layered_with_cancel(
             let edges = from_engine(layered.edges, map_edge);
             let available = edges.available;
             let reason = edges.reason.clone();
+            let index_state = edges.index_state;
+            let recovery_action = edges.recovery_action.clone();
             CodeintelLayeredImpact {
+                index_state,
+                recovery_action,
                 available,
                 reason,
                 blast_radius: map_blast_radius(layered.blast_radius),
@@ -2332,6 +2501,8 @@ pub fn impact_layered_with_cancel(
             }
         }
         Err(e) => CodeintelLayeredImpact {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(format!("layered impact failed: {e}")),
             edges: CodeintelResponse::unavailable(format!("layered impact failed: {e}")),
@@ -2392,6 +2563,10 @@ pub struct CodeintelAffectedTest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelAffectedTests {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub targets: Vec<String>,
@@ -2412,6 +2587,8 @@ pub fn affected_tests(
 ) -> CodeintelAffectedTests {
     if targets.is_empty() {
         return CodeintelAffectedTests {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some("affected_tests requires at least one target".into()),
             targets: Vec::new(),
@@ -2432,54 +2609,38 @@ pub fn affected_tests(
     };
     let repo = match resolve_repo(repo_path) {
         Ok(r) => r,
-        Err(e) => {
-            return CodeintelAffectedTests {
-                available: false,
-                reason: Some(e.message().to_string()),
-                targets: targets.to_vec(),
-                tests: CodeintelResponse::unavailable(e.message().to_string()),
-                blast_radius: CodeintelBlastRadius {
-                    seeds: Vec::new(),
-                    unmatched_targets: targets.to_vec(),
-                    layers: CodeintelResponse::unavailable(e.message().to_string()),
-                    total_impacted: 0,
-                },
-                fail_closed: true,
-                fail_closed_reason: Some(e.into_message()),
-            }
-        }
+        Err(e) => return affected_tests_unavailable(targets, e.into_message()),
     };
     let opened = match open_indexed_store_any(&repo) {
         Ok(s) => s,
-        Err(e) => {
-            return CodeintelAffectedTests {
-                available: false,
-                reason: Some(e.clone()),
-                targets: targets.to_vec(),
-                tests: CodeintelResponse::unavailable(e.clone()),
-                blast_radius: CodeintelBlastRadius {
-                    seeds: Vec::new(),
-                    unmatched_targets: targets.to_vec(),
-                    layers: CodeintelResponse::unavailable(e.clone()),
-                    total_impacted: 0,
-                },
-                fail_closed: true,
-                fail_closed_reason: Some(e),
-            }
-        }
+        Err(e) => return affected_tests_from_index_error(targets, &e),
     };
     // A map with pending paths or unindexed worktree edits is not a complete
     // picture of this checkout. Querying it and treating the answer as "these
     // are the tests to run" is the exact failure mode fail_closed prevents.
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    let freshness_failure = match &opened {
+    let freshness_failure: Option<(IndexState, Option<RecoveryAction>, String)> = match &opened {
         OpenedRepoStore::Local(store) => {
             let db_str = map_path(&repo).to_string_lossy().into_owned();
             match store.status(&db_str) {
-                Ok(summary) => summary
-                    .freshness_reason()
-                    .map(|reason| (true, format!("code map is stale or degraded: {reason}"))),
-                Err(error) => Some((false, format!("code map freshness check failed: {error}"))),
+                Ok(summary) => summary.freshness_reason().map(|reason| {
+                    let state =
+                        if summary.pending_count > 0 || summary.source_freshness == Some(false) {
+                            IndexState::Stale
+                        } else {
+                            IndexState::Degraded
+                        };
+                    (
+                        state,
+                        Some(RecoveryAction::for_repo_root(&repo)),
+                        format!("code map is stale or degraded: {reason}"),
+                    )
+                }),
+                Err(error) => Some((
+                    IndexState::Degraded,
+                    Some(RecoveryAction::for_repo_root(&repo)),
+                    format!("code map freshness check failed: {error}"),
+                )),
             }
         }
         OpenedRepoStore::Stacked {
@@ -2530,10 +2691,20 @@ pub fn affected_tests(
                     }
                 }
                 if let Some(reason) = combined_reason {
-                    Some((true, format!("code map is stale or degraded: {reason}")))
+                    let state = if summary.pending_count > 0 || wt_fresh == Some(false) {
+                        IndexState::Stale
+                    } else {
+                        IndexState::Degraded
+                    };
+                    Some((
+                        state,
+                        Some(RecoveryAction::for_repo_root(&repo)),
+                        format!("code map is stale or degraded: {reason}"),
+                    ))
                 } else if wt_fresh != Some(true) || summary.analyzer_freshness != Some(true) {
                     Some((
-                        true,
+                        IndexState::Stale,
+                        Some(RecoveryAction::for_repo_root(&repo)),
                         "code map is stale or degraded: worktree source freshness could not be verified"
                             .to_string(),
                     ))
@@ -2541,22 +2712,38 @@ pub fn affected_tests(
                     None
                 }
             }
-            Err(error) => Some((false, format!("code map freshness check failed: {error}"))),
+            Err(error) => Some((
+                IndexState::Degraded,
+                Some(RecoveryAction::for_repo_root(&repo)),
+                format!("code map freshness check failed: {error}"),
+            )),
         },
     };
-    if let Some((available, reason)) = freshness_failure {
+    if let Some((index_state, recovery_action, reason)) = freshness_failure {
+        let fail_closed = true;
+        let available = index_state == IndexState::Ready && !fail_closed;
         return CodeintelAffectedTests {
+            index_state,
+            recovery_action: recovery_action.clone(),
             available,
             reason: Some(reason.clone()),
             targets: targets.to_vec(),
-            tests: CodeintelResponse::unavailable(reason.clone()),
+            tests: CodeintelResponse::unavailable_with_state(
+                index_state,
+                reason.clone(),
+                recovery_action.clone(),
+            ),
             blast_radius: CodeintelBlastRadius {
                 seeds: Vec::new(),
                 unmatched_targets: targets.to_vec(),
-                layers: CodeintelResponse::unavailable(reason.clone()),
+                layers: CodeintelResponse::unavailable_with_state(
+                    index_state,
+                    reason.clone(),
+                    recovery_action,
+                ),
                 total_impacted: 0,
             },
-            fail_closed: true,
+            fail_closed,
             fail_closed_reason: Some(reason),
         };
     }
@@ -2574,6 +2761,8 @@ pub fn affected_tests(
 /// fall back to the full suite and is told why.
 fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAffectedTests {
     CodeintelAffectedTests {
+        index_state: IndexState::Degraded,
+        recovery_action: None,
         available: false,
         reason: Some(reason.clone()),
         targets: targets.to_vec(),
@@ -2586,6 +2775,27 @@ fn affected_tests_unavailable(targets: &[String], reason: String) -> CodeintelAf
         },
         fail_closed: true,
         fail_closed_reason: Some(reason),
+    }
+}
+
+fn affected_tests_from_index_error(targets: &[String], err: &IndexError) -> CodeintelAffectedTests {
+    let fail_closed = true;
+    let available = err.index_state == IndexState::Ready && !fail_closed;
+    CodeintelAffectedTests {
+        index_state: err.index_state,
+        recovery_action: err.recovery_action.clone(),
+        available,
+        reason: Some(err.message.clone()),
+        targets: targets.to_vec(),
+        tests: CodeintelResponse::from_index_error(err),
+        blast_radius: CodeintelBlastRadius {
+            seeds: Vec::new(),
+            unmatched_targets: targets.to_vec(),
+            layers: CodeintelResponse::from_index_error(err),
+            total_impacted: 0,
+        },
+        fail_closed,
+        fail_closed_reason: Some(err.message.clone()),
     }
 }
 
@@ -2636,6 +2846,8 @@ fn affected_tests_from_store(
             }
             Err(e) => {
                 return CodeintelAffectedTests {
+                    index_state: IndexState::Degraded,
+                    recovery_action: None,
                     available: false,
                     reason: Some(format!("affected_tests failed: {e}")),
                     targets: targets.to_vec(),
@@ -2663,7 +2875,20 @@ fn affected_tests_from_store(
         append_affected_reason(&mut tests.walk_incomplete, Some(scope.clone()));
         append_affected_reason(&mut layers.walk_incomplete, Some(scope));
     }
-    let available = tests.available && layers.available;
+    let index_state = if !tests.index_state.is_ready() {
+        tests.index_state
+    } else {
+        layers.index_state
+    };
+    let recovery_action = if index_state.is_ready() {
+        None
+    } else {
+        tests
+            .recovery_action
+            .clone()
+            .or_else(|| layers.recovery_action.clone())
+    };
+    let facets_available = tests.available && layers.available;
     let mut reason = tests.reason.clone();
     append_affected_reason(&mut reason, layers.reason.clone());
     let mut fail_closed_reason = reason.clone();
@@ -2684,10 +2909,14 @@ fn affected_tests_from_store(
             )),
         );
     }
-    if !available && fail_closed_reason.is_none() {
+    if !facets_available && fail_closed_reason.is_none() {
         fail_closed_reason = Some("query unavailable".into());
     }
+    let fail_closed = fail_closed_reason.is_some();
+    let available = index_state == IndexState::Ready && !fail_closed;
     CodeintelAffectedTests {
+        index_state,
+        recovery_action,
         available,
         reason,
         targets: targets.to_vec(),
@@ -2698,7 +2927,7 @@ fn affected_tests_from_store(
             layers,
             total_impacted,
         },
-        fail_closed: fail_closed_reason.is_some(),
+        fail_closed,
         fail_closed_reason,
     }
 }
@@ -2710,6 +2939,8 @@ const FANOUT_OMITTED_REASON: &str = "layered-impact fan-out capped; this seed wa
 
 fn cancelled_layered_impact(target: &str) -> CodeintelLayeredImpact {
     CodeintelLayeredImpact {
+        index_state: IndexState::Degraded,
+        recovery_action: None,
         available: false,
         reason: Some(QUERY_CANCELLED_REASON.into()),
         edges: CodeintelResponse::unavailable(QUERY_CANCELLED_REASON),
@@ -2724,6 +2955,8 @@ fn cancelled_layered_impact(target: &str) -> CodeintelLayeredImpact {
 
 fn omitted_layered_impact(target: &str) -> CodeintelLayeredImpact {
     CodeintelLayeredImpact {
+        index_state: IndexState::Degraded,
+        recovery_action: None,
         available: false,
         reason: Some(FANOUT_OMITTED_REASON.into()),
         edges: CodeintelResponse::unavailable(FANOUT_OMITTED_REASON),
@@ -3134,6 +3367,10 @@ pub struct CodeintelExploreNeighborhood {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelExplore {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub definitions: CodeintelResponse<CodeintelExploreDefinition>,
@@ -3163,6 +3400,8 @@ pub fn explore(
 /// why. The one shape for every refusal before the engine answers.
 fn explore_unavailable(query: &str, reason: String) -> CodeintelExplore {
     CodeintelExplore {
+        index_state: IndexState::Degraded,
+        recovery_action: None,
         available: false,
         reason: Some(reason.clone()),
         definitions: CodeintelResponse::unavailable(reason.clone()),
@@ -3170,6 +3409,23 @@ fn explore_unavailable(query: &str, reason: String) -> CodeintelExplore {
             seeds: Vec::new(),
             unmatched_targets: vec![query.to_string()],
             layers: CodeintelResponse::unavailable(reason),
+            total_impacted: 0,
+        },
+        limit: 0,
+    }
+}
+
+fn explore_from_index_error(query: &str, err: &IndexError) -> CodeintelExplore {
+    CodeintelExplore {
+        index_state: err.index_state,
+        recovery_action: err.recovery_action.clone(),
+        available: false,
+        reason: Some(err.message.clone()),
+        definitions: CodeintelResponse::from_index_error(err),
+        blast_radius: CodeintelBlastRadius {
+            seeds: Vec::new(),
+            unmatched_targets: vec![query.to_string()],
+            layers: CodeintelResponse::from_index_error(err),
             total_impacted: 0,
         },
         limit: 0,
@@ -3196,6 +3452,8 @@ pub fn explore_with(
     };
     if let Err(e) = require_argument("query", query) {
         return CodeintelExplore {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(e),
             definitions: CodeintelResponse::unavailable("query must not be blank"),
@@ -3210,7 +3468,7 @@ pub fn explore_with(
     }
     let opened = match open_repo_map_checked(repo_path, options.verify_freshness) {
         Ok(opened) => opened,
-        Err(e) => return explore_unavailable(query, e.into_message()),
+        Err(e) => return explore_from_index_error(query, &e),
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
@@ -3288,6 +3546,8 @@ pub fn explore_with(
                 unrun,
             );
             CodeintelExplore {
+                index_state: definitions.index_state,
+                recovery_action: definitions.recovery_action.clone(),
                 available: definitions.available,
                 reason: definitions.reason.clone(),
                 blast_radius,
@@ -3296,6 +3556,8 @@ pub fn explore_with(
             }
         }
         Err(e) => CodeintelExplore {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(format!("explore failed: {e}")),
             definitions: CodeintelResponse::unavailable(format!("explore failed: {e}")),
@@ -3318,6 +3580,10 @@ pub struct CodeintelCloneGroup {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelClones {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub groups: CodeintelResponse<CodeintelCloneGroup>,
@@ -3331,9 +3597,11 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
         Ok(s) => s,
         Err(e) => {
             return CodeintelClones {
+                index_state: e.index_state,
+                recovery_action: e.recovery_action.clone(),
                 available: false,
-                reason: Some(e.message().to_string()),
-                groups: CodeintelResponse::unavailable(e.into_message()),
+                reason: Some(e.message.clone()),
+                groups: CodeintelResponse::from_index_error(&e),
                 signed_symbols: 0,
                 unsigned_symbols: 0,
             }
@@ -3352,6 +3620,8 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
                     .collect(),
             });
             CodeintelClones {
+                index_state: groups.index_state,
+                recovery_action: groups.recovery_action.clone(),
                 available: groups.available,
                 reason: groups.reason.clone(),
                 groups,
@@ -3360,6 +3630,8 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
             }
         }
         Err(e) => CodeintelClones {
+            index_state: IndexState::Degraded,
+            recovery_action: None,
             available: false,
             reason: Some(format!("clones failed: {e}")),
             groups: CodeintelResponse::unavailable(format!("clones failed: {e}")),
@@ -3378,6 +3650,10 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
 /// "the edit is safe" when the check could not run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelPreview {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub file_path: String,
@@ -3391,13 +3667,12 @@ pub fn preview(
     _token_budget: Option<u32>,
 ) -> CodeintelPreview {
     let _ = (repo_path, content);
+    let recovery = RecoveryAction::preview_via_cli(file);
     CodeintelPreview {
+        index_state: IndexState::Degraded,
+        reason: Some(recovery.summary.clone()),
+        recovery_action: Some(recovery),
         available: false,
-        reason: Some(
-            "preview requires the parse frontend; gitpulse-mcp is parser-free. \
-             Use `devmap preview` or the global `devmap mcp` server."
-                .into(),
-        ),
         file_path: file.to_string(),
         delta_available: false,
     }
@@ -3427,6 +3702,10 @@ pub struct CodeintelEvidenceFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelEvidencePack {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     pub reason: Option<String>,
     pub source_freshness: SourceFreshness,
@@ -3448,13 +3727,32 @@ pub struct CodeintelEvidencePack {
 
 impl CodeintelEvidencePack {
     fn unavailable(reason: impl Into<String>) -> Self {
+        Self::unavailable_with_state(IndexState::Degraded, reason, None)
+    }
+
+    fn unavailable_with_state(
+        index_state: IndexState,
+        reason: impl Into<String>,
+        recovery_action: Option<RecoveryAction>,
+    ) -> Self {
         let reason = reason.into();
+        let recovery_action = if index_state.is_ready() {
+            None
+        } else {
+            recovery_action
+        };
         Self {
+            index_state,
+            recovery_action: recovery_action.clone(),
             available: false,
             reason: Some(reason.clone()),
             source_freshness: CodeintelResponse::<()>::unverified_freshness(),
             files: Vec::new(),
-            related_tests: CodeintelResponse::unavailable(reason.clone()),
+            related_tests: CodeintelResponse::unavailable_with_state(
+                index_state,
+                reason.clone(),
+                recovery_action,
+            ),
             coverage_gap: None,
             shown: 0,
             hidden: 0,
@@ -3465,6 +3763,14 @@ impl CodeintelEvidencePack {
             walk_incomplete: None,
             scope: None,
         }
+    }
+
+    fn from_index_error(err: &IndexError) -> Self {
+        Self::unavailable_with_state(
+            err.index_state,
+            err.message.clone(),
+            err.recovery_action.clone(),
+        )
     }
 }
 
@@ -3494,7 +3800,7 @@ pub fn ask_evidence_with(
     };
     let opened = match open_repo_map_checked(repo_path, verify_freshness) {
         Ok(opened) => opened,
-        Err(e) => return CodeintelEvidencePack::unavailable(e.into_message()),
+        Err(e) => return CodeintelEvidencePack::from_index_error(&e),
     };
     let hit_ctx = WorktreeHitContext::load(&opened);
     let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
@@ -3576,7 +3882,11 @@ pub fn ask_evidence_with(
 
             let shown = pack.shown.saturating_sub(removed_units);
             let total = pack.total.saturating_sub(removed_units);
+            let index_state = related_tests.index_state;
+            let recovery_action = related_tests.recovery_action.clone();
             CodeintelEvidencePack {
+                index_state,
+                recovery_action,
                 available,
                 reason,
                 source_freshness,
@@ -3760,18 +4070,29 @@ pub(crate) mod tests {
         let unmapped = git_repo();
         let missing = status(&unmapped.path().to_string_lossy());
         assert!(!missing.available);
+        assert_eq!(missing.index_state, IndexState::MissingStore);
+        assert_eq!(
+            missing.recovery_action.as_ref().map(|a| a.command.as_str()),
+            Some("devmap build --manifest")
+        );
         let missing_reason = missing.reason.expect("missing map states a reason");
         assert!(
-            missing_reason.contains("No devmap database"),
+            missing_reason.contains("no readable DevMap store"),
             "{missing_reason}"
         );
 
         let empty = repo_with_empty_store();
         let indexed = status(&empty.path().to_string_lossy());
         assert!(!indexed.available, "an empty store is not available");
+        assert_eq!(indexed.index_state, IndexState::Unbuilt);
+        assert_eq!(
+            indexed.recovery_action.as_ref().map(|a| a.command.as_str()),
+            Some("devmap build --manifest")
+        );
         let indexed_reason = indexed.reason.expect("empty store states a reason");
         assert!(
-            indexed_reason.contains("No generation indexed"),
+            indexed_reason.contains("No generation indexed")
+                || indexed_reason.contains("no indexed generation"),
             "{indexed_reason}"
         );
         assert_ne!(
@@ -3834,38 +4155,90 @@ pub(crate) mod tests {
         let repo = git_repo();
         let root = repo.path().to_string_lossy().to_string();
 
-        let surfaces: Vec<(&str, bool, Option<String>)> = vec![
+        let surfaces: Vec<(
+            &str,
+            bool,
+            IndexState,
+            Option<RecoveryAction>,
+            Option<String>,
+        )> = vec![
             {
                 let r = search(&root, "anything", None);
-                ("search", r.available, r.reason)
+                (
+                    "search",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
             {
                 let r = impact(&root, "anything", None);
-                ("impact", r.available, r.reason)
+                (
+                    "impact",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
             {
                 let r = dependencies(&root, "anything", None);
-                ("dependencies", r.available, r.reason)
+                (
+                    "dependencies",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
             {
                 let r = dead_symbols(&root, None);
-                ("dead_symbols", r.available, r.reason)
+                (
+                    "dead_symbols",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
             {
                 let r = trace_between(&root, "a", "b", None);
-                ("trace_between", r.available, r.reason)
+                (
+                    "trace_between",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
             {
                 let r = symbols_for_file(&root, "src/caller.rs", "abc");
-                ("symbols_for_file", r.available, r.reason)
+                (
+                    "symbols_for_file",
+                    r.available,
+                    r.index_state,
+                    r.recovery_action,
+                    r.reason,
+                )
             },
         ];
         assert_eq!(surfaces.len(), 6, "all read surfaces must be covered");
-        for (name, available, reason) in surfaces {
+        for (name, available, index_state, recovery_action, reason) in surfaces {
             assert!(!available, "{name} claimed availability with no map");
+            assert_eq!(
+                index_state,
+                IndexState::MissingStore,
+                "{name} did not report missing_store"
+            );
+            assert_eq!(
+                recovery_action.as_ref().map(|a| a.command.as_str()),
+                Some("devmap build --manifest"),
+                "{name} did not attach a build recovery action"
+            );
             let reason = reason.unwrap_or_else(|| panic!("{name} gave no reason"));
             assert!(
-                reason.contains("No devmap database"),
+                reason.contains("no readable DevMap store"),
                 "{name} reason does not name the missing map: {reason}"
             );
         }

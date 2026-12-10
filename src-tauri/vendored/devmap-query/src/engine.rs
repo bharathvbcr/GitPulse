@@ -26,7 +26,7 @@ mod workspace;
 use self::budget::{
     affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
     edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
-    search_page_size, search_rank_pool_size, unavailable_response,
+    search_page_size, search_rank_pool_size, unavailable_response, unbuilt_response,
 };
 pub use self::budget::{budget_take, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX};
 pub(crate) use self::budget::{
@@ -299,6 +299,25 @@ impl<'a> StoreQueryEngine<'a> {
     /// next to a real verdict. [`StoreVerdict`] has no blanket impl: a new
     /// return type does not compile through here until it says where its
     /// `Response`s are.
+    /// Pre-query readiness gate: returns `Ok(Some(gen_id))` when the store has
+    /// at least one persisted generation, or `Ok(None)` when it is unbuilt.
+    fn require_built_generation(&self) -> anyhow::Result<Option<u32>> {
+        Ok(self.store.latest_generation_id()?)
+    }
+
+    /// Standard recovery action for an unbuilt or stale store backing this
+    /// query engine (`devmap seed` in a linked worktree, `devmap build --manifest`
+    /// otherwise).
+    fn index_recovery_action(&self) -> RecoveryAction {
+        if let Some(stacked) = self.stacked {
+            return RecoveryAction::for_repo_root(stacked.worktree_root());
+        }
+        if let Ok(Some(root)) = self.store.latest_repo_root() {
+            return RecoveryAction::for_repo_root(Path::new(&root));
+        }
+        RecoveryAction::build_index()
+    }
+
     fn exit<R: StoreVerdict>(
         &self,
         answer: impl FnOnce() -> anyhow::Result<R>,
@@ -313,11 +332,21 @@ impl<'a> StoreQueryEngine<'a> {
         if let Some(hook) = &self.interleave {
             hook();
         }
-        if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            answer.stamp(&stacked.delta_source_freshness());
+        let verdict = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+            stacked.delta_source_freshness()
         } else {
-            let verdict = SourceFreshness::from_store(self.store.query_source_freshness());
-            answer.stamp(&pin_verdict(before, verdict));
+            let v = SourceFreshness::from_store(self.store.query_source_freshness());
+            pin_verdict(before, v)
+        };
+        answer.stamp(&verdict);
+        if before.is_none() {
+            let recovery = self.index_recovery_action();
+            answer.stamp_index_health(IndexState::Unbuilt, Some(&recovery));
+        } else if verdict.fresh == Some(false) {
+            let recovery = self.index_recovery_action();
+            answer.stamp_index_health(IndexState::Stale, Some(&recovery));
+        } else {
+            answer.stamp_index_health(IndexState::Ready, None);
         }
         Ok(answer)
     }
@@ -531,6 +560,9 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         self.exit(|| {
             self.cancel.check()?;
+            if self.require_built_generation()?.is_none() {
+                return Ok(unbuilt_response(self.index_recovery_action()));
+            }
             // An indexed file path is read first and wins a spelling collision with
             // a symbol. Anything else is a symbol query and goes through the same
             // resolution `impact` uses.
@@ -632,13 +664,16 @@ impl<'a> StoreQueryEngine<'a> {
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
         let min_confidence = devmap_store::checked_min_confidence(req.min_confidence)?;
+        if self.require_built_generation()?.is_none() {
+            return Ok(unbuilt_response(self.index_recovery_action()));
+        }
         let not_indexed = || {
             unavailable_response(ResolutionAvailability::Unavailable {
                 reason: format!("{} is not indexed", req.query),
             })
         };
         let Some(index) = self.generation_edges()? else {
-            return Ok(not_indexed());
+            return Ok(unbuilt_response(self.index_recovery_action()));
         };
         let target = req.query.trim();
         let outbound_starts =
@@ -2772,25 +2807,28 @@ impl<'a> StoreQueryEngine<'a> {
             } else {
                 SourceFreshness::from_store(self.store.query_source_freshness())
             };
-            let Some(extraction) = self.latest_extraction_for_path(&path)? else {
-                // Distinguish "no generation at all" from "this path is absent".
-                // Both look like an empty list; only the latter is a finding about
-                // the path the caller named.
-                if self.store.latest_generation_id()?.is_none() {
-                    return Ok(SkeletonReport {
-                        file: path,
-                        presence: SkeletonPresence::NotInIndex,
-                        items: Vec::new(),
-                        shown: 0,
-                        total: 0,
-                        truncated: false,
-                        source_freshness: freshness,
-                        resolution: ResolutionAvailability::Unavailable {
-                            reason: "no persisted generation is available".to_string(),
-                        },
-                    });
-                }
+            // Pre-query readiness gate: short-circuit before any path lookup
+            // when no generation has been built yet.
+            if self.require_built_generation()?.is_none() {
                 return Ok(SkeletonReport {
+                    index_state: IndexState::Unbuilt,
+                    recovery_action: Some(self.index_recovery_action()),
+                    file: path,
+                    presence: SkeletonPresence::NotInIndex,
+                    items: Vec::new(),
+                    shown: 0,
+                    total: 0,
+                    truncated: false,
+                    source_freshness: freshness,
+                    resolution: ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    },
+                });
+            }
+            let Some(extraction) = self.latest_extraction_for_path(&path)? else {
+                return Ok(SkeletonReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     file: path,
                     presence: SkeletonPresence::NotInIndex,
                     items: Vec::new(),
@@ -2804,6 +2842,8 @@ impl<'a> StoreQueryEngine<'a> {
 
             if extraction.symbols.is_empty() {
                 return Ok(SkeletonReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     file: path,
                     presence: SkeletonPresence::Empty,
                     items: Vec::new(),
@@ -2882,6 +2922,8 @@ impl<'a> StoreQueryEngine<'a> {
             packed.truncated = packed.hidden > 0;
 
             Ok(SkeletonReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 file: path,
                 presence: SkeletonPresence::Indexed,
                 items: packed.items,
@@ -3039,69 +3081,91 @@ impl<'a> StoreQueryEngine<'a> {
         if query.trim().is_empty() {
             anyhow::bail!("literals requires a non-empty query");
         }
-        let page = if let Some(stacked) = self.stacked {
-            stacked.search_literals(query, exact, LITERAL_PAGE_CAP)?
-        } else {
-            self.store.search_literals(query, exact, LITERAL_PAGE_CAP)?
-        };
-        let Some(page) = page else {
-            return Ok(LiteralReport {
+        self.exit(|| {
+            if self.require_built_generation()?.is_none() {
+                return Ok(LiteralReport {
+                    index_state: IndexState::Unbuilt,
+                    recovery_action: Some(self.index_recovery_action()),
+                    query: query.to_string(),
+                    exact,
+                    items: Vec::new(),
+                    shown: 0,
+                    hidden: 0,
+                    total: 0,
+                    truncated: false,
+                    tokens_used: 0,
+                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                });
+            }
+            let page = if let Some(stacked) = self.stacked {
+                stacked.search_literals(query, exact, LITERAL_PAGE_CAP)?
+            } else {
+                self.store.search_literals(query, exact, LITERAL_PAGE_CAP)?
+            };
+            let Some(page) = page else {
+                return Ok(LiteralReport {
+                    index_state: IndexState::Unbuilt,
+                    recovery_action: Some(self.index_recovery_action()),
+                    query: query.to_string(),
+                    exact,
+                    items: Vec::new(),
+                    shown: 0,
+                    hidden: 0,
+                    total: 0,
+                    truncated: false,
+                    tokens_used: 0,
+                    walk_incomplete: Some("no persisted generation is available".to_string()),
+                });
+            };
+            let fetched = page.rows.len();
+            let mut items = Vec::new();
+            let mut tokens_used = 0u32;
+            for row in page.rows {
+                // The extractor stores what `literal_value_for` keeps; asked again
+                // here because a store written before that rule still holds the
+                // values until it is rebuilt.
+                let withheld = devmap_extract::secret::is_secret_path(&row.file_path)
+                    .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
+                let value =
+                    devmap_extract::secret::literal_value_for(&row.file_path, &row.value)
+                        .into_owned();
+                let site = LiteralSite {
+                    file_path: row.file_path,
+                    line: row.line,
+                    value,
+                    qualified_name: row.qualified_name,
+                    symbol_name: row.symbol_name,
+                    withheld,
+                };
+                let cost = literal_site_tokens(&site);
+                if cost > token_budget.saturating_sub(tokens_used) {
+                    break;
+                }
+                tokens_used += cost;
+                items.push(site);
+            }
+            let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            let total = page.total;
+            let hidden = total.saturating_sub(shown);
+            let walk_incomplete =
+                (shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown).then(|| {
+                    format!(
+                        "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
+                    )
+                });
+            Ok(LiteralReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 query: query.to_string(),
                 exact,
-                items: Vec::new(),
-                shown: 0,
-                hidden: 0,
-                total: 0,
-                truncated: false,
-                tokens_used: 0,
-                walk_incomplete: Some("no persisted generation is available".to_string()),
-            });
-        };
-        let fetched = page.rows.len();
-        let mut items = Vec::new();
-        let mut tokens_used = 0u32;
-        for row in page.rows {
-            // The extractor stores what `literal_value_for` keeps; asked again
-            // here because a store written before that rule still holds the
-            // values until it is rebuilt.
-            let withheld = devmap_extract::secret::is_secret_path(&row.file_path)
-                .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
-            let value =
-                devmap_extract::secret::literal_value_for(&row.file_path, &row.value).into_owned();
-            let site = LiteralSite {
-                file_path: row.file_path,
-                line: row.line,
-                value,
-                qualified_name: row.qualified_name,
-                symbol_name: row.symbol_name,
-                withheld,
-            };
-            let cost = literal_site_tokens(&site);
-            if cost > token_budget.saturating_sub(tokens_used) {
-                break;
-            }
-            tokens_used += cost;
-            items.push(site);
-        }
-        let shown = u32::try_from(items.len()).unwrap_or(u32::MAX);
-        let total = page.total;
-        let hidden = total.saturating_sub(shown);
-        let walk_incomplete = (shown == u32::try_from(fetched).unwrap_or(u32::MAX) && total > shown)
-            .then(|| {
-                format!(
-                    "literal page cap of {LITERAL_PAGE_CAP} cut the read; {total} sites match and {fetched} were loaded"
-                )
-            });
-        Ok(LiteralReport {
-            query: query.to_string(),
-            exact,
-            items,
-            shown,
-            hidden,
-            total,
-            truncated: hidden > 0,
-            tokens_used,
-            walk_incomplete,
+                items,
+                shown,
+                hidden,
+                total,
+                truncated: hidden > 0,
+                tokens_used,
+                walk_incomplete,
+            })
         })
     }
 
@@ -3879,6 +3943,8 @@ impl<'a> StoreQueryEngine<'a> {
             let parse_status = parse_status_name(&candidate.parse_outcome).to_string();
 
             let empty_callers = || Response {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 source_freshness: crate::model::SourceFreshness::unverified(
                     "whole-tree source freshness was not checked for this answer",
                 ),

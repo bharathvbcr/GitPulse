@@ -240,6 +240,8 @@ fn envelope_schema(item: Value) -> Value {
     json!({
         "type": "object",
         "properties": {
+            "index_state": { "type": "string" },
+            "recovery_action": { "type": "object" },
             "source_freshness": { "type": "object" },
             "available": { "type": "boolean" },
             "reason": { "type": ["string", "null"] },
@@ -251,7 +253,7 @@ fn envelope_schema(item: Value) -> Value {
             "rungs": { "type": "object" },
             "scope": { "type": "object" }
         },
-        "required": ["source_freshness", "available", "items", "total", "shown", "truncated"]
+        "required": ["index_state", "source_freshness", "available", "items", "total", "shown", "truncated"]
     })
 }
 
@@ -273,9 +275,12 @@ fn edge_schema() -> Value {
 /// fields it requires beyond them.
 fn composite_schema(mut properties: Value, required: &[&str]) -> Value {
     let base = properties.as_object_mut().expect("properties object");
+    base.insert("index_state".into(), json!({ "type": "string" }));
+    base.insert("recovery_action".into(), json!({ "type": "object" }));
     base.insert("available".into(), json!({ "type": "boolean" }));
     base.insert("reason".into(), json!({ "type": ["string", "null"] }));
     let mut required: Vec<&str> = required.to_vec();
+    required.push("index_state");
     required.push("available");
     json!({ "type": "object", "properties": properties, "required": required })
 }
@@ -311,11 +316,13 @@ fn status_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "index_state": { "type": "string" },
+            "recovery_action": { "type": "object" },
             "available": { "type": "boolean" },
             "db_path": { "type": "string" },
             "reason": { "type": ["string", "null"] }
         },
-        "required": ["available", "db_path"]
+        "required": ["index_state", "available", "db_path"]
     })
 }
 
@@ -764,6 +771,8 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
 
 fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
     json!({
+        "index_state": crate::codeintel::IndexState::Degraded,
+        "recovery_action": crate::codeintel::RecoveryAction::preview_via_cli(file),
         "available": false,
         "reason": reason.into(),
         "file_path": file,
@@ -895,6 +904,7 @@ where
     if let Some(err) = obj.get("error").and_then(Value::as_str) {
         return preview_unavailable(file, err);
     }
+    obj.entry("index_state").or_insert_with(|| json!("ready"));
     obj.insert("available".into(), json!(true));
     obj.insert("reason".into(), Value::Null);
     obj.entry("file_path").or_insert_with(|| json!(file));
@@ -1602,10 +1612,21 @@ mod tests {
         let fallback = json!(crate::codeintel::preview(&repo, "src/lib.rs", "x", None));
         assert_eq!(fallback["available"], false);
         assert_eq!(fallback["delta_available"], false);
-        assert!(fallback["reason"]
-            .as_str()
-            .unwrap()
-            .contains("devmap preview"));
+        assert_eq!(fallback["index_state"], "degraded");
+        assert_eq!(
+            fallback["recovery_action"]["command"],
+            "devmap preview src/lib.rs"
+        );
+        let fallback_reason = fallback["reason"].as_str().unwrap();
+        assert!(fallback_reason.contains("waylode-mcp"), "{fallback_reason}");
+        assert!(
+            !fallback_reason.contains("gitpulse-mcp"),
+            "{fallback_reason}"
+        );
+        assert!(
+            fallback_reason.contains("devmap preview"),
+            "{fallback_reason}"
+        );
 
         // Untrusted repo is refused before spawning devmap.
         let untrusted = tempfile::tempdir().unwrap();
@@ -1619,6 +1640,11 @@ mod tests {
         );
         assert_eq!(refused["available"], false);
         assert_eq!(refused["delta_available"], false);
+        assert_eq!(refused["index_state"], "degraded");
+        assert_eq!(
+            refused["recovery_action"]["command"],
+            "devmap preview src/lib.rs"
+        );
     }
 
     #[test]

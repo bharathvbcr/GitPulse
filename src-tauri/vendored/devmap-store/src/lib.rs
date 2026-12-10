@@ -3,6 +3,7 @@ pub mod csr;
 pub mod db;
 pub mod delta;
 pub mod edge_index;
+pub mod index_state;
 // The extraction cache belongs to the *build* path: it needs the parsing
 // frontend to produce what it caches. A read-only consumer never touches it.
 #[cfg(feature = "parse")]
@@ -48,4 +49,5 @@ pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
     extract_tree_cached, extract_tree_cached_with_report,
 };
+pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;

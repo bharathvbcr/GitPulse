@@ -5242,12 +5242,40 @@ fn list_result(
 /// pretty-printing cost a third again, and bounded in the modern era because
 /// carrying every large payload twice at full size did the rest. A payload too
 /// large to cut is a tool execution error that says so.
+fn payload_has_error_index_state(value: &Value) -> bool {
+    let is_err_state = |v: &Value| {
+        v.get("index_state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"))
+    };
+    if is_err_state(value) {
+        return true;
+    }
+    for key in [
+        "tests",
+        "groups",
+        "definitions",
+        "edges",
+        "callers",
+        "callees",
+        "related_tests",
+    ] {
+        if let Some(child) = value.get(key) {
+            if is_err_state(child) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
+    let is_error = payload_has_error_index_state(&payload);
     match budget::fit(modern, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
-                "isError": false
+                "isError": is_error
             });
             if let Some(structured) = fitted.structured {
                 body["structuredContent"] = structured;
