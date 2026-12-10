@@ -26,12 +26,14 @@ use crate::engine::git_cli::{git_captured, validate_repo};
 use crate::engine::process::BoundedRun;
 use crate::ipc_error::CommandError;
 use devmap_query::WorktreeOverlay;
-use devmap_store::{IncrementalDigestEngine, Store};
+use devmap_store::{IncrementalDigestEngine, Store, StoredSymbol};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -47,6 +49,73 @@ pub const MAX_OVERLAY_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Maximum number of dirty/untracked paths inspected in one delta scan pass.
 pub const MAX_OVERLAY_DIRTY_FILES: usize = 10_000;
+
+/// Minimum number of unique dirty paths at which [`load_symbols_for_paths`]
+/// switches from per-file `Store::latest_symbols_for_file` lookups to a single
+/// `Store::all_symbols` snapshot scan filtered to the requested paths.
+///
+/// Validated via `bench_symbol_load_crossover_small_and_large_repo`: on a
+/// 500-file (2,000-symbol) repo the crossover is ~23 dirty files, while keeping
+/// small-to-medium edits (1–31 files) off full-corpus scans on large repos.
+const FULL_CORPUS_BATCH_THRESHOLD: usize = 32;
+
+#[cfg(test)]
+static TEST_PER_FILE_SYMBOL_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_FULL_CORPUS_SYMBOL_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Loads indexed generation symbols for `paths`, deduplicating path lookups and
+/// switching from per-file queries to a single `Store::all_symbols()` scan at or
+/// above [`FULL_CORPUS_BATCH_THRESHOLD`].
+///
+/// Symbols for paths outside `paths` are discarded during iteration so the
+/// returned map retains only symbols belonging to the requested dirty set.
+fn load_symbols_for_paths(
+    store: &Store,
+    paths: &[String],
+) -> Result<HashMap<String, Vec<StoredSymbol>>, rusqlite::Error> {
+    load_symbols_for_paths_with_threshold(store, paths, FULL_CORPUS_BATCH_THRESHOLD)
+}
+
+fn load_symbols_for_paths_with_threshold(
+    store: &Store,
+    paths: &[String],
+    threshold: usize,
+) -> Result<HashMap<String, Vec<StoredSymbol>>, rusqlite::Error> {
+    let unique_paths: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    if unique_paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut by_path: HashMap<String, Vec<StoredSymbol>> =
+        HashMap::with_capacity(unique_paths.len());
+    if unique_paths.len() < threshold {
+        for path in unique_paths {
+            #[cfg(test)]
+            TEST_PER_FILE_SYMBOL_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            match store.latest_symbols_for_file(path)? {
+                Some(page) => {
+                    if !page.rows.is_empty() {
+                        by_path.insert(path.to_string(), page.rows);
+                    }
+                }
+                // `None` means the store holds no persisted generation at all;
+                // subsequent per-file queries would also return `None`.
+                None => break,
+            }
+        }
+        return Ok(by_path);
+    }
+
+    #[cfg(test)]
+    TEST_FULL_CORPUS_SYMBOL_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    for sym in store.all_symbols()? {
+        if unique_paths.contains(sym.path.as_str()) {
+            by_path.entry(sym.path.clone()).or_default().push(sym);
+        }
+    }
+    Ok(by_path)
+}
 
 /// Verified metadata for a worktree opened over a canonical `StackedStore` lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1193,16 +1262,41 @@ fn file_scoped_symbol_id(rel_path: &str, sym: &str) -> String {
 
 /// Replaces `StackedStore::overlay().dirty_nodes` (which carries ordinal delta file
 /// indices) with true CSR node IDs from `csr_reader`, and ensures file-scoped
-/// symbol tombstones are populated from `base_store.latest_symbols_for_file`.
+/// symbol tombstones are populated from `base_store` via [`load_symbols_for_paths`].
 fn enrich_stacked_overlay_with_csr(
     overlay: &mut WorktreeOverlay,
     base_store: &Store,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
 ) {
-    overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
     let csr_lookup = csr_reader
         .filter(|r| r.generation() == overlay.generation)
         .map(CsrDigestLookup::from_reader);
+
+    let mut all_paths: Vec<String> =
+        Vec::with_capacity(overlay.tombstoned_files.len() + overlay.modified_files.len());
+    all_paths.extend(
+        overlay
+            .tombstoned_files
+            .iter()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+    all_paths.extend(
+        overlay
+            .modified_files
+            .keys()
+            .filter_map(|p| p.to_str().map(str::to_owned)),
+    );
+
+    let symbols_by_path = load_symbols_for_paths(base_store, &all_paths).unwrap_or_default();
+    enrich_stacked_overlay_with_lookup(overlay, &symbols_by_path, csr_lookup.as_ref());
+}
+
+fn enrich_stacked_overlay_with_lookup(
+    overlay: &mut WorktreeOverlay,
+    symbols_by_path: &HashMap<String, Vec<StoredSymbol>>,
+    csr_lookup: Option<&CsrDigestLookup>,
+) {
+    overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1216,14 +1310,12 @@ fn enrich_stacked_overlay_with_csr(
         .collect();
 
     for rel_path in &tombstoned_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows: &[StoredSymbol] = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
-        for row in &rows {
+        for row in rows {
             if !row.kind.eq_ignore_ascii_case("file") {
                 overlay.mark_symbol_tombstone(file_scoped_symbol_id(rel_path, &row.name), None);
                 overlay.mark_symbol_tombstone(
@@ -1236,7 +1328,7 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1244,12 +1336,10 @@ fn enrich_stacked_overlay_with_csr(
     }
 
     for rel_path in &modified_paths {
-        let rows = base_store
-            .latest_symbols_for_file(rel_path)
-            .ok()
-            .flatten()
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let rows: &[StoredSymbol] = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(rows.len() * 2);
         let missing_tombstones: Vec<String> = if let Some(ext) =
             overlay.added_extractions.get(rel_path.as_str())
@@ -1261,7 +1351,7 @@ fn enrich_stacked_overlay_with_csr(
                 .map(|s| s.name.as_str())
                 .collect();
             let mut missing = Vec::new();
-            for row in &rows {
+            for row in rows {
                 if !row.kind.eq_ignore_ascii_case("file") && !live_names.contains(row.name.as_str())
                 {
                     missing.push(file_scoped_symbol_id(rel_path, &row.name));
@@ -1275,13 +1365,13 @@ fn enrich_stacked_overlay_with_csr(
         for tomb in missing_tombstones {
             overlay.mark_symbol_tombstone(tomb, None);
         }
-        for row in &rows {
+        for row in rows {
             qnames.push(row.name.clone());
             if row.qualified_name != row.name {
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
+        if let Some(lookup) = csr_lookup {
             for nid in lookup.matching_nodes(rel_path, &qnames) {
                 overlay.dirty_nodes.insert(nid);
             }
@@ -1581,22 +1671,27 @@ pub(super) fn verify_zero_copy_affected_tests_disjoint_from_deltas(
         return false;
     }
 
+    if modified_paths
+        .iter()
+        .any(|rel_path| cone_paths.contains(rel_path.as_str()))
+    {
+        return false;
+    }
+
+    // Fail closed if the anchor store cannot be read.
+    let Ok(symbols_by_path) = load_symbols_for_paths(anchor_store, &modified_paths) else {
+        return false;
+    };
+
     for rel_path in &modified_paths {
-        if cone_paths.contains(rel_path.as_str()) {
-            return false;
-        }
-        match anchor_store.latest_symbols_for_file(rel_path) {
-            Ok(Some(page)) => {
-                if page.rows.iter().any(|row| {
-                    cone_symbols.contains(row.name.as_str())
-                        || cone_symbols.contains(row.qualified_name.as_str())
-                        || cone_identifiers.contains(row.name.as_str())
-                }) {
-                    return false;
-                }
+        if let Some(rows) = symbols_by_path.get(rel_path.as_str()) {
+            if rows.iter().any(|row| {
+                cone_symbols.contains(row.name.as_str())
+                    || cone_symbols.contains(row.qualified_name.as_str())
+                    || cone_identifiers.contains(row.name.as_str())
+            }) {
+                return false;
             }
-            Ok(None) => {}
-            Err(_) => return false,
         }
         let lang = devmap_extract::detect_language(Path::new(rel_path));
         if devmap_extract::fallback::applies_to(lang) {
@@ -1841,14 +1936,22 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
     let mut dirty_nodes = devmap_query::RoaringBitmap::new();
     let mut skipped_large_files = 0usize;
 
+    let delta_paths: Vec<String> = deltas
+        .iter()
+        .map(|(rel_path, _)| rel_path.clone())
+        .collect();
+    let symbols_by_path = local_store
+        .as_ref()
+        .and_then(|s| load_symbols_for_paths(s, &delta_paths).ok())
+        .unwrap_or_default();
+
     for (rel_path, kind) in deltas {
-        let indexed_rows = local_store
-            .as_ref()
-            .and_then(|s| s.latest_symbols_for_file(&rel_path).ok().flatten())
-            .map(|p| p.rows)
-            .unwrap_or_default();
+        let indexed_rows: &[StoredSymbol] = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let mut qnames = Vec::with_capacity(indexed_rows.len() * 2);
-        for r in &indexed_rows {
+        for r in indexed_rows {
             qnames.push(r.name.clone());
             if r.qualified_name != r.name {
                 qnames.push(r.qualified_name.clone());
@@ -1862,7 +1965,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         match kind {
             DeltaKind::Deleted => {
                 tombstoned_files += 1;
-                for row in &indexed_rows {
+                for row in indexed_rows {
                     if !row.kind.eq_ignore_ascii_case("file") {
                         tombstoned_symbols.insert(file_scoped_symbol_id(&rel_path, &row.name));
                         tombstoned_symbols
@@ -1876,7 +1979,7 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
                     Some(_) => modified_files += 1,
                     None if !full_path.exists() => {
                         tombstoned_files += 1;
-                        for row in &indexed_rows {
+                        for row in indexed_rows {
                             if !row.kind.eq_ignore_ascii_case("file") {
                                 tombstoned_symbols
                                     .insert(file_scoped_symbol_id(&rel_path, &row.name));
@@ -1981,19 +2084,6 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         return Ok(DirtyNodeScan::default());
     };
 
-    let mut dirty = devmap_query::RoaringBitmap::new();
-    if let Some((ref base_store, _, ref stacked)) = stacked_open {
-        if stacked.delta_present() {
-            let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
-                for nid in ov.dirty_nodes.to_vec() {
-                    dirty.insert(nid);
-                }
-            }
-        }
-    }
-
     let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     let base_head_sha = store
         .latest_generation_head_sha()
@@ -2006,22 +2096,58 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         });
 
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+
+    let mut stacked_ov = stacked_open.as_ref().and_then(|(_, _, stacked)| {
+        if stacked.delta_present() {
+            let ov = stacked.overlay();
+            (ov.generation == csr_reader.generation()).then(|| ov.clone())
+        } else {
+            None
+        }
+    });
+
+    // Deduplicate stacked overlay paths and live worktree delta paths into a
+    // single symbol-loading pass against `store`.
+    let stacked_path_count = stacked_ov
+        .as_ref()
+        .map_or(0, |ov| ov.tombstoned_files.len() + ov.modified_files.len());
+    let mut all_paths: Vec<String> = Vec::with_capacity(stacked_path_count + deltas.len());
+    if let Some(ref ov) = stacked_ov {
+        all_paths.extend(
+            ov.tombstoned_files
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+        all_paths.extend(
+            ov.modified_files
+                .keys()
+                .filter_map(|p| p.to_str().map(str::to_owned)),
+        );
+    }
+    all_paths.extend(deltas.iter().map(|(rel_path, _)| rel_path.clone()));
+
+    let symbols_by_path = load_symbols_for_paths(store, &all_paths).unwrap_or_default();
+
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    if let Some(ref mut ov) = stacked_ov {
+        enrich_stacked_overlay_with_lookup(ov, &symbols_by_path, Some(&csr_lookup));
+        for nid in ov.dirty_nodes.to_vec() {
+            dirty.insert(nid);
+        }
+    }
+
     for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
-            .latest_symbols_for_file(&rel_path)
-            .ok()
-            .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
-                    if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
-                    }
-                    names.push(r.name);
-                }
-                names
-            })
-            .unwrap_or_default();
+        let indexed_rows: &[StoredSymbol] = symbols_by_path
+            .get(rel_path.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut indexed_symbols = Vec::with_capacity(indexed_rows.len() * 2);
+        for r in indexed_rows {
+            if r.qualified_name != r.name {
+                indexed_symbols.push(r.qualified_name.clone());
+            }
+            indexed_symbols.push(r.name.clone());
+        }
         for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
             dirty.insert(nid);
         }
@@ -3716,5 +3842,407 @@ mod tests {
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
         );
+    }
+
+    /// Seeds a DevMap store at `db_path` with `file_count` indexed Rust files
+    /// (`src/f00000.rs` ..), each containing `syms_per_file` symbols.
+    fn seed_indexed_store_with_files(
+        db_path: &Path,
+        repo_root: &Path,
+        head_sha: &str,
+        file_count: usize,
+        syms_per_file: usize,
+    ) {
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(db_path).unwrap();
+        store.bind_repo_root(repo_root).unwrap();
+        drop(store);
+
+        let root_str = repo_root.to_string_lossy().into_owned();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        let mut conn = Connection::open(db_path).unwrap();
+        let tx = conn.transaction().unwrap();
+        let total_symbols = file_count * syms_per_file;
+        let total_edges = if syms_per_file >= 2 { file_count } else { 0 };
+        let analysis_json = format!(
+            r#"{{"total_files":{file_count},"total_symbols":{total_symbols},"total_edges":{total_edges},"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#
+        );
+        tx.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (head_sha, &analysis_json, &root_str),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&tx);
+        {
+            let mut ins_path = tx
+                .prepare("INSERT INTO paths (id, path) VALUES (?1, ?2)")
+                .unwrap();
+            let mut ins_payload = tx
+                .prepare(
+                    "INSERT INTO file_payloads
+                       (payload_id, file_id, content_hash, language,
+                        parse_outcome_json, engine_json, extraction_json,
+                        entry_wiring_json, grammar_version, analyzer_version)
+                     VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, '{}', '[]', ?4, ?5)",
+                )
+                .unwrap();
+            let mut ins_file_row = tx
+                .prepare(
+                    "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                     VALUES (?1, ?1, 1, NULL)",
+                )
+                .unwrap();
+            let mut ins_node = tx
+                .prepare(
+                    "INSERT INTO payload_nodes
+                       (payload_id, ord_in_file, name, qualified_name, kind,
+                        span_start, span_end, is_exported)
+                     VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+                )
+                .unwrap();
+            let mut ins_edge = tx
+                .prepare(
+                    "INSERT INTO edge_rows
+                       (edge_id, source_file_id, target_file_id,
+                        source_symbol, target_symbol, edge_kind, confidence,
+                        valid_from, valid_to)
+                     VALUES (?1, ?2, ?2, ?3, ?4, 'Calls', 0.95, 1, NULL)",
+                )
+                .unwrap();
+
+            for i in 0..file_count {
+                let id = (i + 1) as i64;
+                let path = format!("src/f{i:05}.rs");
+                ins_path.execute((id, &path)).unwrap();
+                ins_payload
+                    .execute((id, id * 31, &engine_json, &grammar_ver, &analyzer_ver))
+                    .unwrap();
+                ins_file_row.execute([id]).unwrap();
+                for s in 0..syms_per_file {
+                    let sym = format!("sym_{i}_{s}");
+                    let qname = format!("{path}::{sym}");
+                    let span_start = (s * 32) as i64;
+                    let span_end = span_start + 20;
+                    ins_node
+                        .execute((id, s as i64, &sym, &qname, span_start, span_end))
+                        .unwrap();
+                }
+                if syms_per_file >= 2 {
+                    let src_sym = format!("sym_{i}_0");
+                    let dst_sym = format!("sym_{i}_1");
+                    ins_edge
+                        .execute((i as i64, id, &src_sym, &dst_sym))
+                        .unwrap();
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, ?2, ?3, ?4, 0, 0, 0, 1, NULL, 0)",
+            (
+                head_sha,
+                file_count as i64,
+                total_symbols as i64,
+                total_edges as i64,
+            ),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn canonical_symbol_tuples(
+        map: &HashMap<String, Vec<StoredSymbol>>,
+    ) -> std::collections::BTreeMap<String, Vec<(String, String, String, usize, usize, bool, u64)>>
+    {
+        map.iter()
+            .map(|(path, rows)| {
+                let mut entries: Vec<_> = rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.name.clone(),
+                            r.qualified_name.clone(),
+                            r.kind.clone(),
+                            r.span_start,
+                            r.span_end,
+                            r.is_exported,
+                            r.content_hash,
+                        )
+                    })
+                    .collect();
+                entries.sort();
+                (path.clone(), entries)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn load_symbols_for_paths_matches_below_and_above_threshold_including_empty_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // 1. Empty store (no persisted generation): both paths return an empty map.
+        let empty_db = root.join("empty.sqlite");
+        let empty_store = Store::open(&empty_db).unwrap();
+        let req_paths: Vec<String> = (0..(FULL_CORPUS_BATCH_THRESHOLD + 4))
+            .map(|i| format!("src/f{i:05}.rs"))
+            .collect();
+        let empty_below =
+            load_symbols_for_paths_with_threshold(&empty_store, &req_paths, usize::MAX).unwrap();
+        let empty_above =
+            load_symbols_for_paths_with_threshold(&empty_store, &req_paths, 1).unwrap();
+        assert!(empty_below.is_empty());
+        assert!(empty_above.is_empty());
+
+        // 2. Populated store: compare below-threshold vs above-threshold with duplicates
+        //    and missing paths mixed in.
+        let db = root.join("populated.sqlite");
+        let total_files = FULL_CORPUS_BATCH_THRESHOLD + 20;
+        seed_indexed_store_with_files(&db, root, "deadbeef", total_files, 3);
+        let store = Store::open(&db).unwrap();
+
+        // Empty request slice produces an empty map with zero SQLite queries.
+        TEST_PER_FILE_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        TEST_FULL_CORPUS_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        assert!(load_symbols_for_paths(&store, &[]).unwrap().is_empty());
+        assert_eq!(TEST_PER_FILE_SYMBOL_LOOKUPS.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_FULL_CORPUS_SYMBOL_LOOKUPS.load(Ordering::Relaxed), 0);
+
+        // Below threshold (with duplicates that would otherwise exceed threshold).
+        let below_paths = vec![
+            "src/f00000.rs".to_string(),
+            "src/f00000.rs".to_string(),
+            "src/f00001.rs".to_string(),
+            "src/f00001.rs".to_string(),
+            "src/missing.rs".to_string(),
+            "src/missing.rs".to_string(),
+            "src/f00000.rs".to_string(),
+            "src/f00001.rs".to_string(),
+            "src/missing.rs".to_string(),
+        ];
+        TEST_PER_FILE_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        TEST_FULL_CORPUS_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        let below = load_symbols_for_paths(&store, &below_paths).unwrap();
+        assert_eq!(
+            TEST_PER_FILE_SYMBOL_LOOKUPS.load(Ordering::Relaxed),
+            3,
+            "deduplicated 3 unique paths should stay below threshold and query per file"
+        );
+        assert_eq!(TEST_FULL_CORPUS_SYMBOL_LOOKUPS.load(Ordering::Relaxed), 0);
+        let below_as_batch =
+            load_symbols_for_paths_with_threshold(&store, &below_paths, 1).unwrap();
+        assert_eq!(
+            canonical_symbol_tuples(&below),
+            canonical_symbol_tuples(&below_as_batch)
+        );
+        assert!(!below.contains_key("src/missing.rs"));
+        assert_eq!(below.len(), 2);
+
+        // Above threshold: includes existing + missing + duplicate paths.
+        let mut above_paths: Vec<String> = (0..(FULL_CORPUS_BATCH_THRESHOLD + 4))
+            .map(|i| format!("src/f{i:05}.rs"))
+            .collect();
+        above_paths.push("src/f00000.rs".to_string());
+        above_paths.push("src/does_not_exist.rs".to_string());
+
+        TEST_PER_FILE_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        TEST_FULL_CORPUS_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+        let above = load_symbols_for_paths(&store, &above_paths).unwrap();
+        assert_eq!(TEST_PER_FILE_SYMBOL_LOOKUPS.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_FULL_CORPUS_SYMBOL_LOOKUPS.load(Ordering::Relaxed), 1);
+
+        let above_as_per_file =
+            load_symbols_for_paths_with_threshold(&store, &above_paths, usize::MAX).unwrap();
+        assert_eq!(
+            canonical_symbol_tuples(&above),
+            canonical_symbol_tuples(&above_as_per_file)
+        );
+        // Verify non-requested files were discarded during iteration.
+        assert_eq!(above.len(), FULL_CORPUS_BATCH_THRESHOLD + 4);
+        assert!(!above.contains_key("src/does_not_exist.rs"));
+        assert!(!above.contains_key(&format!("src/f{:05}.rs", total_files - 1)));
+    }
+
+    #[test]
+    fn dirty_nodes_and_overlay_sync_use_constant_symbol_queries_above_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let total_files = FULL_CORPUS_BATCH_THRESHOLD + 48;
+        for i in 0..total_files {
+            fs::write(
+                repo.join(format!("src/f{i:05}.rs")),
+                format!("pub fn sym_{i}_0() {{}}\npub fn sym_{i}_1() {{}}\n"),
+            )
+            .unwrap();
+        }
+        git(repo, &["add", "."]);
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "seed multi-file repo",
+            ],
+        );
+
+        let canon = crate::engine::process::canonicalize_plain(repo).unwrap();
+        let head_sha = head_sha_of(&canon).expect("HEAD sha");
+        crate::test_support::trust_repo(&canon);
+        crate::devmap::ensure_state_dir_excluded(&canon);
+
+        let db = devmap_query::paths::store_path(&canon);
+        seed_indexed_store_with_files(&db, &canon, &head_sha, total_files, 2);
+        let _csr = crate::codeintel::open_repo_csr_graph(canon.to_str().unwrap()).unwrap();
+
+        let repo_str = canon.to_str().unwrap();
+        for dirty_count in [
+            FULL_CORPUS_BATCH_THRESHOLD + 4,
+            FULL_CORPUS_BATCH_THRESHOLD + 36,
+        ] {
+            for i in 0..dirty_count {
+                fs::write(
+                    canon.join(format!("src/f{i:05}.rs")),
+                    format!("pub fn sym_{i}_0() {{ /* dirty {dirty_count} */ }}\npub fn sym_{i}_1() {{}}\n"),
+                )
+                .unwrap();
+            }
+
+            // 1. compute_worktree_dirty_nodes_readonly
+            TEST_PER_FILE_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+            TEST_FULL_CORPUS_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+            let scan = compute_worktree_dirty_nodes_readonly(repo_str, None).unwrap();
+            assert_eq!(
+                TEST_PER_FILE_SYMBOL_LOOKUPS.load(Ordering::Relaxed),
+                0,
+                "dirty_count={dirty_count} should not run per-file symbol queries"
+            );
+            assert_eq!(
+                TEST_FULL_CORPUS_SYMBOL_LOOKUPS.load(Ordering::Relaxed),
+                1,
+                "dirty_count={dirty_count} should execute exactly one full-corpus symbol query"
+            );
+            assert!(
+                scan.dirty_nodes.len() >= dirty_count,
+                "expected at least {dirty_count} dirty CSR nodes, got {}",
+                scan.dirty_nodes.len()
+            );
+
+            // 2. sync_worktree_overlay
+            TEST_PER_FILE_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+            TEST_FULL_CORPUS_SYMBOL_LOOKUPS.store(0, Ordering::Relaxed);
+            let report = sync_worktree_overlay(repo_str).unwrap();
+            assert_eq!(
+                TEST_PER_FILE_SYMBOL_LOOKUPS.load(Ordering::Relaxed),
+                0,
+                "sync_worktree_overlay dirty_count={dirty_count} should not run per-file queries"
+            );
+            assert_eq!(
+                TEST_FULL_CORPUS_SYMBOL_LOOKUPS.load(Ordering::Relaxed),
+                1,
+                "sync_worktree_overlay dirty_count={dirty_count} should execute exactly one full-corpus query"
+            );
+            assert_eq!(report.modified_files, dirty_count);
+            assert!(
+                report.dirty_nodes >= dirty_count,
+                "expected at least {dirty_count} dirty CSR nodes in report, got {}",
+                report.dirty_nodes
+            );
+        }
+
+        // Verify fail-closed behavior when `load_symbols_for_paths` returns `Err`
+        // (e.g., against a corrupt store missing `generations`).
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        let corrupt_db = corrupt_dir.path().join("corrupt.sqlite");
+        let corrupt_store = Store::open(&corrupt_db).unwrap();
+        {
+            let c = Connection::open(&corrupt_db).unwrap();
+            c.execute("DROP TABLE generations", []).unwrap();
+        }
+        let err_paths: Vec<String> = (0..(FULL_CORPUS_BATCH_THRESHOLD + 2))
+            .map(|i| format!("src/f{i:05}.rs"))
+            .collect();
+        assert!(
+            load_symbols_for_paths(&corrupt_store, &err_paths).is_err(),
+            "corrupt store above threshold must propagate rusqlite::Error"
+        );
+        assert!(
+            load_symbols_for_paths(&corrupt_store, &err_paths[..1]).is_err(),
+            "corrupt store below threshold must propagate rusqlite::Error"
+        );
+    }
+
+    #[test]
+    #[ignore = "crossover benchmark: run with --ignored --nocapture"]
+    fn bench_symbol_load_crossover_small_and_large_repo() {
+        for &(label, file_count, syms_per_file, dirty_counts) in &[
+            (
+                "small_repo_500_files",
+                500usize,
+                4usize,
+                &[1usize, 2, 4, 8, 10, 16, 32, 100][..],
+            ),
+            (
+                "large_repo_10000_files",
+                10_000usize,
+                4usize,
+                &[1usize, 4, 8, 10, 16, 32, 64, 100, 1000][..],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("bench.sqlite");
+            seed_indexed_store_with_files(&db, dir.path(), "deadbeef", file_count, syms_per_file);
+            let store = Store::open(&db).unwrap();
+            eprintln!(
+                "\n=== {label} ({file_count} files, {} symbols) ===",
+                file_count * syms_per_file
+            );
+            for &dirty in dirty_counts {
+                let paths: Vec<String> = (0..dirty).map(|i| format!("src/f{i:05}.rs")).collect();
+                // Warm up page cache
+                let _ = load_symbols_for_paths_with_threshold(&store, &paths, 1).unwrap();
+
+                let iters = if dirty >= 1000 { 3 } else { 5 };
+                let mut per_file_times = Vec::with_capacity(iters);
+                let mut batch_times = Vec::with_capacity(iters);
+                for _ in 0..iters {
+                    let t0 = Instant::now();
+                    let m1 =
+                        load_symbols_for_paths_with_threshold(&store, &paths, usize::MAX).unwrap();
+                    per_file_times.push(t0.elapsed().as_micros());
+                    assert_eq!(m1.len(), dirty);
+
+                    let t1 = Instant::now();
+                    let m2 = load_symbols_for_paths_with_threshold(&store, &paths, 1).unwrap();
+                    batch_times.push(t1.elapsed().as_micros());
+                    assert_eq!(m2.len(), dirty);
+                }
+                per_file_times.sort();
+                batch_times.sort();
+                let pf_med = per_file_times[iters / 2];
+                let bt_med = batch_times[iters / 2];
+                let speedup = pf_med as f64 / bt_med.max(1) as f64;
+                eprintln!(
+                    "  dirty={dirty:>4}: per_file={pf_med:>8} us | all_symbols={bt_med:>8} us | ratio={speedup:.2}x"
+                );
+            }
+        }
     }
 }
