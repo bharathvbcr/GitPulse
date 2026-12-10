@@ -151,7 +151,7 @@ export const SHIPPED_LADDER = {
     surfaceHover: [236, 238, 248],
     border: [96, 104, 136],
     text: [34, 40, 62],
-    textMuted: [99, 108, 134],
+    textMuted: [85, 93, 117],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 
@@ -354,7 +354,15 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     against: readonly Rgb[],
     minimum: number,
   ): Rgb => {
-    const result = ensureContrast(requested, worstSurface(requested, against), minimum);
+    let result = ensureContrast(requested, worstSurface(requested, against), minimum);
+    let adjusted = result.ok ? result.adjusted : false;
+    if (result.ok) {
+      const nextWorst = worstSurface(result.color, against);
+      if (contrastRatio(result.color, nextWorst) < minimum) {
+        result = ensureContrast(result.color, nextWorst, minimum);
+        adjusted = true;
+      }
+    }
     if (!result.ok) {
       failures.push({
         key,
@@ -374,21 +382,10 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
         minimum,
       });
     }
-    report.push({ key, requested, minimum, ratio: weakest, adjusted: result.adjusted });
+    report.push({ key, requested, minimum, ratio: weakest, adjusted });
     resolved.set(key, result.color);
     return result.color;
   };
-
-  // Ink.
-  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
-  const faintDirection = appearance === "dark" ? -1 : 1;
-  const faintPlaced: Oklch = {
-    ...mutedPlaced,
-    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
-  };
-  guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
-  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
-  guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);
 
   // Accent, and the ink that sits on an accent fill.
   const accentColor = guard("--c-accent", accent, surfaces, TEXT_MIN);
@@ -405,6 +402,32 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     resolved.set(key, ink);
   };
   inkOn("--c-on-accent", accentColor);
+
+  // Ink. In light mode, muted and faint text also sit on 10%/12% accent tints
+  // (selected rows, active metric tiles), so guard them against the 12% tint
+  // over every surface in addition to the bare surfaces.
+  const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
+  const faintDirection = appearance === "dark" ? -1 : 1;
+  const faintPlaced: Oklch = {
+    ...mutedPlaced,
+    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
+  };
+  const mutedSurfaces: readonly Rgb[] =
+    appearance === "light"
+      ? [
+          ...surfaces,
+          ...surfaces.map(
+            (surfaceRgb): Rgb => [
+              accentColor[0] * 0.12 + surfaceRgb[0] * 0.88,
+              accentColor[1] * 0.12 + surfaceRgb[1] * 0.88,
+              accentColor[2] * 0.12 + surfaceRgb[2] * 0.88,
+            ],
+          ),
+        ]
+      : surfaces;
+  guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
+  guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), mutedSurfaces, TEXT_MIN);
+  guard("--c-text-faint", oklchToRgb(faintPlaced), mutedSurfaces, TEXT_MIN);
 
   // Status. Hues are fixed; lightness and chroma adapt to the appearance.
   const start = STATUS_START[appearance];
