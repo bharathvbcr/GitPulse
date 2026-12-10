@@ -7,16 +7,19 @@
 //! - All external text is sanitized (control/bidi/tag chars stripped +
 //!   `dc_redact::redact_secrets`) and URLs pass SSRF validation (`https://` only).
 
+pub mod commands;
 pub mod github;
 pub mod jira;
 pub mod linear;
+pub mod outbox_worker;
 pub mod trello;
 
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use url::{Host, Url};
@@ -171,11 +174,98 @@ pub trait TaskSource {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExternalSourcesConfigFile {
     #[serde(default)]
+    pub github: Option<github::GitHubSourceConfig>,
+    #[serde(default)]
     pub jira: Option<jira::JiraSourceConfig>,
     #[serde(default)]
     pub linear: Option<linear::LinearSourceConfig>,
     #[serde(default)]
     pub trello: Option<trello::TrelloSourceConfig>,
+    #[serde(default)]
+    pub cursors: BTreeMap<String, SourceCursor>,
+}
+
+impl ExternalSourcesConfigFile {
+    pub fn validate(&self) -> Result<(), TaskSourceError> {
+        if let Some(ref jira) = self.jira {
+            if jira.configured || !jira.base_url.trim().is_empty() {
+                jira.validate()?;
+            }
+        }
+        if let Some(ref linear) = self.linear {
+            if linear.configured || !linear.account_id.trim().is_empty() {
+                linear.validate()?;
+            }
+        }
+        if let Some(ref trello) = self.trello {
+            if trello.configured || !trello.board_id.trim().is_empty() {
+                trello.validate()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Atomically writes `external-sources.json` (non-secret metadata + incremental
+/// sync cursors only — API tokens MUST NEVER be stored here).
+pub(crate) fn save_external_sources_config(
+    config_dir: &Path,
+    cfg: &ExternalSourcesConfigFile,
+) -> Result<(), TaskSourceError> {
+    cfg.validate()?;
+    std::fs::create_dir_all(config_dir).map_err(|err| {
+        TaskSourceError::InvalidConfig(format!(
+            "could not create config dir {}: {err}",
+            config_dir.display()
+        ))
+    })?;
+    let serialized = serde_json::to_vec_pretty(cfg).map_err(|err| {
+        TaskSourceError::InvalidConfig(format!("could not serialize external sources: {err}"))
+    })?;
+    if serialized.len() as u64 > MAX_EXTERNAL_SOURCES_BYTES {
+        return Err(TaskSourceError::InvalidConfig(format!(
+            "external-sources.json exceeds {MAX_EXTERNAL_SOURCES_BYTES} bytes"
+        )));
+    }
+    let target = config_dir.join(EXTERNAL_SOURCES_CONFIG_FILE);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = config_dir.join(format!(
+        ".{EXTERNAL_SOURCES_CONFIG_FILE}.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp).map_err(|err| {
+            TaskSourceError::InvalidConfig(format!(
+                "could not create temp config {}: {err}",
+                tmp.display()
+            ))
+        })?
+    };
+    if let Err(err) = file.write_all(&serialized).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(TaskSourceError::InvalidConfig(format!(
+            "could not write {}: {err}",
+            tmp.display()
+        )));
+    }
+    drop(file);
+    std::fs::rename(&tmp, &target).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        TaskSourceError::InvalidConfig(format!(
+            "could not atomically replace {}: {err}",
+            target.display()
+        ))
+    })
 }
 
 pub(crate) fn load_external_sources_config(
@@ -475,5 +565,54 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[test]
+    fn save_external_sources_config_persists_atomically_with_cursors_and_rejects_unsafe_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ExternalSourcesConfigFile {
+            jira: Some(jira::JiraSourceConfig {
+                base_url: "https://example.atlassian.net".into(),
+                project_key: "ENG".into(),
+                email: Some("dev@example.com".into()),
+                account_id: "jira-eng".into(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }),
+            ..Default::default()
+        };
+        cfg.cursors.insert(
+            "jira:jira-eng".into(),
+            SourceCursor {
+                source_kind: "jira".into(),
+                account_id: "jira-eng".into(),
+                cursor: "2026-12-01T10:00:00Z".into(),
+                updated_at: 1_700_000_123,
+            },
+        );
+        save_external_sources_config(dir.path(), &cfg).unwrap();
+        let loaded = load_external_sources_config(Some(dir.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.jira.unwrap().project_key, "ENG");
+        assert_eq!(
+            loaded.cursors.get("jira:jira-eng").unwrap().cursor,
+            "2026-12-01T10:00:00Z"
+        );
+
+        let unsafe_cfg = ExternalSourcesConfigFile {
+            jira: Some(jira::JiraSourceConfig {
+                base_url: "http://127.0.0.1:8080".into(),
+                project_key: "ENG".into(),
+                email: None,
+                account_id: "jira-bad".into(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }),
+            ..Default::default()
+        };
+        assert!(save_external_sources_config(dir.path(), &unsafe_cfg).is_err());
     }
 }

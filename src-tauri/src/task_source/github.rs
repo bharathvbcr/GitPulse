@@ -11,12 +11,30 @@ use crate::github::{
     discover_github_remote, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef, IssueInfo,
 };
 use crate::ipc_error::CommandError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
 const GH_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubSourceConfig {
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub consent_at: Option<i64>,
+}
+
+impl GitHubSourceConfig {
+    pub fn is_ready_to_connect(&self) -> bool {
+        self.enabled && self.configured && self.consent_at.is_some()
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueListFilter {
@@ -84,6 +102,54 @@ struct GhIssueRaw {
     author: Option<GhAuthor>,
 }
 
+pub(crate) fn build_gh_issue_list_args(
+    slug: &str,
+    filter: &IssueListFilter,
+) -> (Vec<String>, usize) {
+    let state = filter.state.as_deref().unwrap_or("open").trim();
+    let limit = filter.limit.unwrap_or(30).clamp(1, 100);
+    let limit_s = limit.to_string();
+
+    let mut owned_args: Vec<String> = vec![
+        "issue".into(),
+        "list".into(),
+        "--repo".into(),
+        slug.to_string(),
+        "--state".into(),
+        state.to_string(),
+        "--limit".into(),
+        limit_s,
+        "--json".into(),
+        "number,title,state,url,labels,updatedAt,author".into(),
+    ];
+    for label in &filter.labels {
+        let trimmed = label.trim();
+        if !trimmed.is_empty() {
+            owned_args.push("--label".into());
+            owned_args.push(trimmed.to_string());
+        }
+    }
+    if let Some(assignee) = filter
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        owned_args.push("--assignee".into());
+        owned_args.push(assignee.to_string());
+    }
+    if let Some(since) = filter
+        .updated_since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+    {
+        owned_args.push("--search".into());
+        owned_args.push(format!("updated:>={since}"));
+    }
+    (owned_args, limit)
+}
+
 impl IssueTransport for GhCliIssueTransport {
     fn resolve_remote(&self, repo_path: &str) -> Result<GitHubRepoRef, IssueTransportError> {
         let remote = discover_github_remote(repo_path)
@@ -107,38 +173,7 @@ impl IssueTransport for GhCliIssueTransport {
             return Err(IssueTransportError::new("github_unavailable", reason));
         }
         let slug = format!("{}/{}", remote.owner, remote.name);
-        let state = filter.state.as_deref().unwrap_or("open").trim();
-        let limit = filter.limit.unwrap_or(30).clamp(1, 100);
-        let limit_s = limit.to_string();
-
-        let mut owned_args: Vec<String> = vec![
-            "issue".into(),
-            "list".into(),
-            "--repo".into(),
-            slug,
-            "--state".into(),
-            state.to_string(),
-            "--limit".into(),
-            limit_s,
-            "--json".into(),
-            "number,title,state,url,labels,updatedAt,author".into(),
-        ];
-        for label in &filter.labels {
-            let trimmed = label.trim();
-            if !trimmed.is_empty() {
-                owned_args.push("--label".into());
-                owned_args.push(trimmed.to_string());
-            }
-        }
-        if let Some(assignee) = filter
-            .assignee
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            owned_args.push("--assignee".into());
-            owned_args.push(assignee.to_string());
-        }
+        let (owned_args, limit) = build_gh_issue_list_args(&slug, filter);
         let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
         let cmd = build_capture_command("gh", &arg_refs, None, &[], None, None);
 

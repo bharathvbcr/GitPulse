@@ -44,12 +44,16 @@ CREATE TABLE IF NOT EXISTS work_issue_sync (
     revision INTEGER NOT NULL CHECK(revision > 0),
     body TEXT NOT NULL CHECK(json_valid(body)),
     task_id TEXT UNIQUE REFERENCES work_items(id),
+    source_kind TEXT GENERATED ALWAYS AS (coalesce(json_extract(body,'$.source_kind'), 'github')) STORED,
     repo_slug TEXT GENERATED ALWAYS AS (json_extract(body,'$.repo_slug')) STORED,
     issue_number INTEGER GENERATED ALWAYS AS (json_extract(body,'$.issue_number')) STORED,
+    external_id TEXT GENERATED ALWAYS AS (json_extract(body,'$.external_id')) STORED,
     CHECK(json_extract(body,'$.id') = id AND json_extract(body,'$.revision') = revision),
-    CHECK(issue_number > 0)
+    CHECK(source_kind IN ('github','jira','linear','trello')),
+    CHECK((source_kind = 'github' AND issue_number > 0) OR (source_kind <> 'github' AND external_id IS NOT NULL AND length(external_id) > 0))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS work_issue_sync_issue ON work_issue_sync(repo_slug, issue_number);
+CREATE UNIQUE INDEX IF NOT EXISTS work_issue_sync_issue ON work_issue_sync(repo_slug, issue_number) WHERE source_kind = 'github';
+CREATE UNIQUE INDEX IF NOT EXISTS work_issue_sync_external ON work_issue_sync(source_kind, repo_slug, external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS work_issue_sync_task ON work_issue_sync(task_id);
 
 CREATE TABLE IF NOT EXISTS work_outbox (
@@ -58,6 +62,7 @@ CREATE TABLE IF NOT EXISTS work_outbox (
     body TEXT NOT NULL CHECK(json_valid(body)),
     sync_id TEXT REFERENCES work_issue_sync(id),
     task_id TEXT REFERENCES work_items(id),
+    source_kind TEXT GENERATED ALWAYS AS (coalesce(json_extract(body,'$.source_kind'), 'github')) STORED,
     op TEXT GENERATED ALWAYS AS (json_extract(body,'$.op')) STORED,
     state TEXT GENERATED ALWAYS AS (json_extract(body,'$.state')) STORED,
     idempotency_key TEXT NOT NULL UNIQUE,
@@ -66,6 +71,7 @@ CREATE TABLE IF NOT EXISTS work_outbox (
     created_at INTEGER GENERATED ALWAYS AS (json_extract(body,'$.created_at')) STORED,
     next_attempt_at INTEGER GENERATED ALWAYS AS (json_extract(body,'$.next_attempt_at')) STORED,
     CHECK(json_extract(body,'$.id') = id AND json_extract(body,'$.revision') = revision),
+    CHECK(source_kind IN ('github','jira','linear','trello')),
     CHECK(op IN ('create_issue','update_issue')),
     CHECK(state IN ('pending','delivering','outcome_unknown','conflict','delivered','failed','cancelled'))
 );

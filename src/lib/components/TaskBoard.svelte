@@ -104,16 +104,142 @@
   import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
-  import LazyMount from "./LazyMount.svelte";
+  import ConnectedSourcesStrip, { type PendingOutboundStatusPrompt } from "./taskSource/ConnectedSourcesStrip.svelte";
+  import TaskSourceDrawer from "./taskSource/TaskSourceDrawer.svelte";
+  import {
+    enqueueTaskStatusSync,
+    listTaskSources,
+    syncTaskSource,
+    type ExternalTrackerKind,
+    type TaskSourceKind,
+    type TaskSourceStatus,
+  } from "../taskSource/client";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
 
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
-  const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let showCampaigns = $state(false);
-  let forgeImportOpen = $state(false);
-  let forgeImportMounted = $state(false);
+  let taskSources = $state<TaskSourceStatus[]>([]);
+  let totalPendingOutbox = $state(0);
+  let sourceDrawerOpen = $state(false);
+  let sourceDrawerKind = $state<ExternalTrackerKind>("github");
+  let syncingSourceKind = $state<TaskSourceKind | null>(null);
+  let sourceSyncNotice = $state<string | null>(null);
+  let sourceSyncError = $state<string | null>(null);
+  let pendingOutboundPrompt = $state<PendingOutboundStatusPrompt | null>(null);
+  let outboundSyncBusy = $state(false);
+
+  function activeSourceRepoId(): string {
+    return scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? "");
+  }
+
+  function activeSourceRepoPath(): string {
+    return repositoryPath ?? "";
+  }
+
+  async function refreshTaskSources() {
+    try {
+      const resp = await listTaskSources();
+      taskSources = resp.sources;
+      totalPendingOutbox = resp.total_pending_outbox;
+    } catch {
+      // Keep board usable even if external source probe fails.
+    }
+  }
+
+  function openSourceDrawer(kind?: ExternalTrackerKind) {
+    if (kind) sourceDrawerKind = kind;
+    sourceDrawerOpen = true;
+    void refreshTaskSources();
+  }
+
+  async function handleSyncSources(targetKind?: ExternalTrackerKind) {
+    const readyKinds: ExternalTrackerKind[] = targetKind
+      ? [targetKind]
+      : taskSources
+          .filter((s) => s.availability === "ready" && s.enabled)
+          .map((s) => (s.kind === "jira" || s.kind === "linear" || s.kind === "trello" ? s.kind : "github"));
+    if (readyKinds.length === 0) {
+      openSourceDrawer();
+      return;
+    }
+    sourceSyncError = null;
+    sourceSyncNotice = null;
+    let totalCreated = 0;
+    let totalUpdated = 0;
+    let totalFetched = 0;
+    try {
+      for (const kind of readyKinds) {
+        syncingSourceKind = kind;
+        const resp = await syncTaskSource({
+          kind,
+          repo_path: activeSourceRepoPath(),
+          repository_id: activeSourceRepoId(),
+          limit: 50,
+          full_resync: false,
+        });
+        totalFetched += resp.fetched;
+        totalCreated += resp.created;
+        totalUpdated += resp.updated;
+      }
+      sourceSyncNotice = `Synced ${totalFetched} item(s) (${totalCreated} created, ${totalUpdated} updated).`;
+      await Promise.all([loadBoard(), refreshTaskSources()]);
+    } catch (err) {
+      sourceSyncError = explainError(err);
+    } finally {
+      syncingSourceKind = null;
+    }
+  }
+
+  function detectLinkedExternalTracker(card: TaskCard): { sourceKind: ExternalTrackerKind; externalId: string } | null {
+    const trackerLabel = card.labels?.find((l) => l.startsWith("tracker:"));
+    if (!trackerLabel) return null;
+    const rawKind = trackerLabel.slice("tracker:".length);
+    if (rawKind !== "github" && rawKind !== "jira" && rawKind !== "linear" && rawKind !== "trello") {
+      return null;
+    }
+    const extLabel = card.labels?.find((l) => l.startsWith("ext:"));
+    const externalId = extLabel ? extLabel.slice("ext:".length).trim() : card.id;
+    return { sourceKind: rawKind, externalId: externalId || card.id };
+  }
+
+  function maybePromptOutboundStatus(card: TaskCard, nextStatus: TaskStatus) {
+    const linked = detectLinkedExternalTracker(card);
+    if (!linked) return;
+    pendingOutboundPrompt = {
+      taskId: card.id,
+      taskTitle: card.title,
+      sourceKind: linked.sourceKind,
+      externalId: linked.externalId,
+      targetState: nextStatus,
+    };
+  }
+
+  async function handleConfirmOutbound(prompt: PendingOutboundStatusPrompt) {
+    outboundSyncBusy = true;
+    sourceSyncError = null;
+    try {
+      await enqueueTaskStatusSync({
+        task_id: prompt.taskId,
+        source_kind: prompt.sourceKind,
+        external_id: prompt.externalId,
+        repo_path: activeSourceRepoPath() || null,
+        target_state: prompt.targetState,
+        confirmed: true,
+      });
+      pendingOutboundPrompt = null;
+      sourceSyncNotice = `Queued confirmed outbound status update for ${prompt.externalId} (${prompt.sourceKind}).`;
+      await refreshTaskSources();
+    } catch (err) {
+      sourceSyncError = explainError(err);
+    } finally {
+      outboundSyncBusy = false;
+    }
+  }
+
   $effect(() => {
-    if (forgeImportOpen) forgeImportMounted = true;
+    if (initialized) {
+      void refreshTaskSources();
+    }
   });
 
   let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
@@ -2264,7 +2390,11 @@
   }
   async function moveCard(card: TaskCard, status: TaskStatus, position: number) {
     if (busy || card.status === status && card.position === position) return;
+    const statusChanged = card.status !== status;
     await applyUpdate(new TaskBatch([card], {kind:"update", changes:{status,position}}));
+    if (statusChanged) {
+      maybePromptOutboundStatus(card, status);
+    }
   }
   /**
    * Run one already-built action over a selection.
@@ -3100,7 +3230,7 @@
           <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
-          <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
+          <button type="button" class="gp-btn" data-testid="task-sources-open-btn" disabled={!initialized} title="Configure and sync external issue trackers (GitHub Issues, Jira, Linear, Trello)" onclick={() => openSourceDrawer()}><FolderSync size={12} />Sources</button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
           <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
@@ -3108,6 +3238,21 @@
         </div>
       {/snippet}
     </PageHeader>
+    {#if initialized}
+      <ConnectedSourcesStrip
+        sources={taskSources}
+        {totalPendingOutbox}
+        syncingKind={syncingSourceKind}
+        syncNotice={sourceSyncNotice}
+        syncError={sourceSyncError}
+        {pendingOutboundPrompt}
+        outboundBusy={outboundSyncBusy}
+        onOpenDrawer={(kind) => openSourceDrawer(kind)}
+        onSyncNow={(kind) => void handleSyncSources(kind)}
+        onConfirmOutbound={(prompt) => void handleConfirmOutbound(prompt)}
+        onDismissOutbound={() => { pendingOutboundPrompt = null; }}
+      />
+    {/if}
     {#if initialized && (showFilters || filtering)}
       <div class="facets" aria-label="Organize tasks">
         <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
@@ -3633,19 +3778,22 @@
     onLaunched={() => { handoff = null; void loadBoard(); }}
   />
 {/if}
-{#if forgeImportMounted}
-  <LazyMount
-    load={loadForgeImportModal}
-    name="Import Issues"
-    props={{
-      isOpen: forgeImportOpen,
-      initialTab: "trackers",
-      repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
-      onClose: () => (forgeImportOpen = false),
-      onImported: () => void loadBoard(),
-    }}
-  />
-{/if}
+<TaskSourceDrawer
+  isOpen={sourceDrawerOpen}
+  initialKind={sourceDrawerKind}
+  sources={taskSources}
+  repoPath={activeSourceRepoPath()}
+  repositoryId={activeSourceRepoId()}
+  onClose={() => { sourceDrawerOpen = false; }}
+  onSourcesUpdated={(resp) => {
+    taskSources = resp.sources;
+    totalPendingOutbox = resp.total_pending_outbox;
+  }}
+  onSynced={() => {
+    void loadBoard();
+    void refreshTaskSources();
+  }}
+/>
 
 <style>
   .workbench{position:relative;display:flex;flex:1;min-height:0;min-width:0;color:rgb(var(--c-text));overflow:hidden}

@@ -76,6 +76,8 @@ pub struct RawTrelloCard {
     pub date_last_activity: String,
 }
 
+pub const TRELLO_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.trello";
+
 pub trait TrelloTransport {
     fn list_board_cards(
         &self,
@@ -84,10 +86,175 @@ pub trait TrelloTransport {
     ) -> Result<Vec<RawTrelloCard>, TaskSourceError>;
 }
 
-#[derive(Default)]
+pub struct LiveTrelloTransport;
+
+#[derive(Debug, Deserialize)]
+struct TrelloLabelRaw {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrelloCardApiRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    desc: String,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default)]
+    labels: Vec<TrelloLabelRaw>,
+    #[serde(rename = "shortUrl", default)]
+    short_url: Option<String>,
+    #[serde(rename = "dateLastActivity", default)]
+    date_last_activity: String,
+    #[serde(rename = "idList", default)]
+    id_list: Option<String>,
+}
+
+/// Parses a Trello `/1/boards/{id}/cards` JSON array response into [`RawTrelloCard`] items.
+pub fn parse_trello_cards_response(
+    bytes: &[u8],
+    list_filter: Option<&str>,
+) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+    let raw: Vec<TrelloCardApiRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| TaskSourceError::Transport(format!("Invalid Trello cards JSON: {e}")))?;
+    let wanted_list = list_filter.map(str::trim).filter(|s| !s.is_empty());
+    Ok(raw
+        .into_iter()
+        .filter(|card| {
+            wanted_list.is_none_or(|wanted| {
+                card.id_list
+                    .as_deref()
+                    .is_some_and(|list_id| list_id.eq_ignore_ascii_case(wanted))
+            })
+        })
+        .map(|card| RawTrelloCard {
+            id: card.id,
+            name: card.name,
+            desc_excerpt: card.desc,
+            closed: card.closed,
+            labels: card
+                .labels
+                .into_iter()
+                .map(|l| l.name)
+                .filter(|n| !n.trim().is_empty())
+                .collect(),
+            short_url: card.short_url,
+            date_last_activity: card.date_last_activity,
+        })
+        .collect())
+}
+
+/// Builds a Trello OAuth `Authorization` header from a stored credential (`api_key:token`
+/// or `TRELLO_API_KEY` + token) so secrets never appear in URLs or logs.
+pub(crate) fn build_trello_auth_header(
+    account_id: &str,
+) -> Result<zeroize::Zeroizing<String>, TaskSourceError> {
+    let secret = crate::github::forge::lookup_forge_token(
+        TRELLO_KEYCHAIN_SERVICE,
+        account_id.trim(),
+        &["TRELLO_API_TOKEN"],
+    )
+    .or_else(|| {
+        crate::github::forge::lookup_forge_token(
+            TRELLO_KEYCHAIN_SERVICE,
+            "trello",
+            &["TRELLO_API_TOKEN"],
+        )
+    })
+    .ok_or_else(|| {
+        TaskSourceError::NeedsSetup(
+            "Trello requires an API credential in OS Keychain (format api_key:token) or TRELLO_API_TOKEN."
+                .into(),
+        )
+    })?;
+
+    let (api_key, token) = if let Some((k, t)) = secret.split_once(':') {
+        (k.trim().to_string(), t.trim().to_string())
+    } else if let Ok(env_key) = std::env::var("TRELLO_API_KEY") {
+        (env_key.trim().to_string(), secret.trim().to_string())
+    } else {
+        return Err(TaskSourceError::NeedsSetup(
+            "Trello credential must be formatted as api_key:token (or set TRELLO_API_KEY)."
+                .into(),
+        ));
+    };
+
+    if api_key.is_empty() || token.is_empty() {
+        return Err(TaskSourceError::NeedsSetup(
+            "Trello api_key and token must both be non-empty.".into(),
+        ));
+    }
+    Ok(zeroize::Zeroizing::new(format!(
+        "OAuth oauth_consumer_key=\"{api_key}\", oauth_token=\"{token}\""
+    )))
+}
+
+impl TrelloTransport for LiveTrelloTransport {
+    fn list_board_cards(
+        &self,
+        config: &TrelloSourceConfig,
+        filter: &TaskFilter,
+    ) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+        let base = config.validate()?;
+        let auth_header = build_trello_auth_header(&config.account_id)?;
+        let board = config.board_id.trim();
+        let state_param = match filter
+            .state
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("closed") => "closed",
+            Some("all") => "all",
+            _ => "open",
+        };
+        let url_str = format!(
+            "{}/1/boards/{board}/cards?filter={state_param}&fields=id,name,desc,closed,labels,shortUrl,dateLastActivity,idList",
+            base.trim_end_matches('/')
+        );
+        let url = crate::github::forge::validate_https_api_base(&url_str)
+            .map_err(|e| TaskSourceError::InvalidConfig(e.into_message()))?;
+        let headers = [("Authorization", auth_header.as_str(), true)];
+        let resp =
+            crate::github::forge::forge_http_request(http::Method::GET, url, &headers, None)
+                .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(TaskSourceError::Transport(format!(
+                "Trello API returned HTTP {}",
+                resp.status
+            )));
+        }
+        let mut cards = parse_trello_cards_response(&resp.body, config.list_filter.as_deref())?;
+        if let Some(since) = filter
+            .since_cursor
+            .as_ref()
+            .map(|c| c.cursor.trim())
+            .filter(|s| !s.is_empty())
+        {
+            cards.retain(|c| c.date_last_activity.as_str() > since);
+        }
+        let limit = filter.limit.unwrap_or(50).clamp(1, 100);
+        cards.truncate(limit);
+        Ok(cards)
+    }
+}
+
 pub struct TrelloAdapter<'a> {
     config: Option<TrelloSourceConfig>,
     transport: Option<&'a dyn TrelloTransport>,
+}
+
+impl Default for TrelloAdapter<'static> {
+    fn default() -> Self {
+        Self {
+            config: None,
+            transport: Some(&LiveTrelloTransport),
+        }
+    }
 }
 
 impl<'a> TrelloAdapter<'a> {

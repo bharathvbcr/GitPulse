@@ -124,6 +124,7 @@ export function buildWorkbenchTaskFromImport(
   imported: WorkbenchImportedTask,
   repositoryId: string,
   requestId: string,
+  expectedRevision = 0,
 ): Record<string, unknown> {
   const urlLine = imported.external_url ? `\n\nSource: ${imported.external_url}` : "";
   const draft: TaskDraft = {
@@ -146,7 +147,7 @@ export function buildWorkbenchTaskFromImport(
     links: [],
   };
   return {
-    ...taskWrite(imported.id, 0, draft),
+    ...taskWrite(imported.id, expectedRevision, draft),
     request_id: requestId,
   };
 }
@@ -156,12 +157,25 @@ export async function importTasksToWorkbench(
   repositoryId: string,
   putTaskFn: (input: Record<string, unknown>) => Promise<Task>,
   makeRequestId: () => string,
+  getExistingTaskFn?: (id: string) => Promise<Pick<Task, "id" | "revision"> | null>,
 ): Promise<{ imported: Task[]; failed: Array<{ id: string; error: string }> }> {
   const imported: Task[] = [];
   const failed: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
-      const payload = buildWorkbenchTaskFromImport(item, repositoryId, makeRequestId());
+      let expectedRevision = 0;
+      if (getExistingTaskFn) {
+        const existing = await getExistingTaskFn(item.id).catch(() => null);
+        if (existing && typeof existing.revision === "number") {
+          expectedRevision = existing.revision;
+        }
+      }
+      const payload = buildWorkbenchTaskFromImport(
+        item,
+        repositoryId,
+        makeRequestId(),
+        expectedRevision,
+      );
       imported.push(await putTaskFn(payload));
     } catch (err) {
       failed.push({

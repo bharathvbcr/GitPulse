@@ -583,6 +583,26 @@ impl WorkbenchState {
         )
     }
 
+    /// Runs a single dc-store workbench RPC through the host's owned store handle.
+    pub(crate) fn query_store(&self, method: &str, input: &Value) -> Result<Value, WorkbenchError> {
+        let encoded = input.to_string();
+        self.with_store(|store| query(store, method, &encoded))
+    }
+
+    /// Runs a GitHub outbox delivery step through `workbench::github_sync`.
+    pub(crate) fn deliver_github_outbox(&self, input: &str) -> Result<Value, WorkbenchError> {
+        github_sync::deliver(self, input)
+    }
+
+    /// Creates a `WorkbenchState` backed by an explicit profile path for unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_path(path: PathBuf) -> Self {
+        Self(Arc::new(Inner {
+            path: Some(path),
+            ..Inner::default()
+        }))
+    }
+
     /// Runs the desktop host's single backed-up schema upgrade gate when the
     /// profile already exists on disk. Never creates a new profile file.
     pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
