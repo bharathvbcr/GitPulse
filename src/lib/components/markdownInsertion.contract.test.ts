@@ -47,8 +47,8 @@ describe("rendered Markdown reaches the document through MarkdownContent only", 
 
   it("the owner prepares before it inserts", () => {
     const owner = readFileSync(join(SRC, OWNER), "utf8");
-    const inserts = [...owner.matchAll(/\{@html\s+([^}]+)\}/g)].map((match) => match[1].trim());
-    expect(inserts).toEqual(["prepared"]);
-    expect(owner).toContain("const prepared = $derived(prepareRenderedMarkdown(html, note));");
+    expect(owner).not.toContain("{@html");
+    expect(owner).toContain("prepareRenderedMarkdownFragment(");
+    expect(owner).toContain(".replaceChildren(");
   });
 });

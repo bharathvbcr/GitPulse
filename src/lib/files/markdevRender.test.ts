@@ -6,6 +6,7 @@ import {
   EMPTY_RENDER,
   calculateDocumentStats,
   clearMarkDevRenderCache,
+  capMarkdownForRender,
   renderMarkDevMarkdown,
 } from "./markdevRender";
 
@@ -138,6 +139,76 @@ describe("markdevRender IPC", () => {
     await renderMarkDevMarkdown(oversized);
     await renderMarkDevMarkdown(oversized);
     expect(invoke).toHaveBeenCalledTimes(4);
+  });
+
+  it("caps oversized markdown at a newline boundary before IPC and adds omittedBytes", async () => {
+    const line = "a".repeat(1023) + "\n"; // 1024 bytes per line
+    const oversized = line.repeat(130); // 130 KiB (2 KiB past MAX_RENDER_BYTES)
+    invoke.mockResolvedValueOnce({
+      html: "<p>capped</p>",
+      headings: [],
+      frontmatter: [],
+      omittedBytes: 0,
+    });
+
+    const rendered = await renderMarkDevMarkdown(oversized);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    const sent = invoke.mock.calls[0][1] as { text: string };
+    expect(new TextEncoder().encode(sent.text).byteLength).toBe(MAX_RENDER_BYTES);
+    expect(sent.text.endsWith("\n")).toBe(true);
+    expect(rendered.omittedBytes).toBe(2 * 1024);
+  });
+
+  it("accumulates client-omitted bytes with any backend-reported omittedBytes", async () => {
+    const oversized = "x".repeat(MAX_RENDER_BYTES + 500);
+    invoke.mockResolvedValueOnce({
+      html: "<p>capped</p>",
+      headings: [],
+      frontmatter: [],
+      omittedBytes: 12,
+    });
+
+    const rendered = await renderMarkDevMarkdown(oversized);
+    expect(rendered.omittedBytes).toBe(512);
+  });
+});
+
+describe("capMarkdownForRender", () => {
+  it("returns input unchanged when within the UTF-8 byte budget", () => {
+    const sample = "# Hello 🌍\nWorld\n";
+    expect(capMarkdownForRender(sample, 64)).toEqual({ text: sample, omittedBytes: 0 });
+  });
+
+  it("cuts at the last newline within budget so the final rendered line stays whole", () => {
+    const input = "line1\nline2\nline3\n";
+    // "line1\n" = 6 bytes, "line1\nline2\n" = 12 bytes; budget 10 must cut after "line1\n"
+    const result = capMarkdownForRender(input, 10);
+    expect(result.text).toBe("line1\n");
+    expect(result.omittedBytes).toBe(new TextEncoder().encode("line2\nline3\n").byteLength);
+  });
+
+  it("falls back to the exact character boundary when a single line exceeds the budget", () => {
+    const input = "a".repeat(20);
+    const result = capMarkdownForRender(input, 8);
+    expect(result.text).toBe("a".repeat(8));
+    expect(result.omittedBytes).toBe(12);
+  });
+
+  it("never splits a UTF-16 surrogate pair or multi-byte UTF-8 sequence", () => {
+    // Each emoji is 2 UTF-16 code units and 4 UTF-8 bytes.
+    const emojiLine = "🚀".repeat(5); // 20 UTF-8 bytes
+    const result = capMarkdownForRender(emojiLine, 10);
+    // 2 emojis = 8 bytes; 3rd emoji would reach 12 bytes > 10.
+    expect(result.text).toBe("🚀🚀");
+    expect(result.text.length).toBe(4);
+    expect(result.omittedBytes).toBe(12);
+    expect(new TextEncoder().encode(result.text).byteLength).toBe(8);
+
+    // 3-byte CJK characters: "日" = 3 UTF-8 bytes.
+    const cjkLine = "日本語テスト"; // 18 UTF-8 bytes
+    const cjkResult = capMarkdownForRender(cjkLine, 8);
+    expect(cjkResult.text).toBe("日本");
+    expect(cjkResult.omittedBytes).toBe(12);
   });
 });
 

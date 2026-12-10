@@ -14,6 +14,8 @@ export const STREAMING_DEBOUNCE_MS = 135;
 export interface MarkdownBodySchedulerOptions {
   render: (markdown: string) => Promise<RenderedMarkdown>;
   onHtml: (html: string) => void;
+  /** Receives the full result of each committed render (e.g. for `omittedBytes`). */
+  onRendered?: (rendered: RenderedMarkdown) => void;
   onError: (err: unknown) => void;
   onClearError: () => void;
   debounceMs?: number;
@@ -75,6 +77,7 @@ export function createMarkdownBodyScheduler(
         hasError = false;
         options.onClearError();
         options.onHtml(rendered.html);
+        options.onRendered?.(rendered);
       })
       .catch((err: unknown) => {
         if (destroyed || seq !== requestSeq) return;

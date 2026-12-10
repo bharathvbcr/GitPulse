@@ -5,7 +5,7 @@
    * disk and relative links have nothing to resolve against.
    */
   import { onDestroy } from "svelte";
-  import { renderMarkDevMarkdown } from "../files/markdevRender";
+  import { MAX_RENDER_BYTES, renderMarkDevMarkdown } from "../files/markdevRender";
   import { createMarkdownBodyScheduler } from "../files/markdownBodyScheduler";
   import { formatError } from "../ui/formatError";
   import MarkdownContent from "./MarkdownContent.svelte";
@@ -23,6 +23,7 @@
   } = $props();
 
   let bodyHtml = $state("");
+  let omittedBytes = $state(0);
   let error = $state<string | null>(null);
 
   const densityClass = $derived(
@@ -33,6 +34,10 @@
     render: (markdown) => renderMarkDevMarkdown(markdown),
     onHtml: (html) => {
       bodyHtml = html;
+      if (!html) omittedBytes = 0;
+    },
+    onRendered: (rendered) => {
+      omittedBytes = rendered.omittedBytes;
     },
     onError: (err) => {
       // Fail closed: the escaped source rather than a blank panel, and the
@@ -43,6 +48,11 @@
       error = null;
     },
   });
+
+  /** KiB, for the omitted-tail notice. */
+  function kib(bytes: number): string {
+    return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+  }
 
   $effect(() => {
     scheduler.update(source, streaming);
@@ -57,6 +67,14 @@
   <div class="text-meta text-textMuted whitespace-pre-wrap [overflow-wrap:anywhere]">{source}</div>
   <div class="text-micro text-danger" role="status">Couldn't render this as Markdown. {error}</div>
 {:else if bodyHtml}
+  {#if omittedBytes > 0}
+    <div class="gp-md-notice" role="status">
+      <span>
+        This text is longer than Waylode renders at once ({kib(MAX_RENDER_BYTES)}): its last
+        {kib(omittedBytes)} is not shown here.
+      </span>
+    </div>
+  {/if}
   <MarkdownContent html={bodyHtml} class="{densityClass} {className}" />
 {:else if source}
   <div class="text-meta text-textMuted whitespace-pre-wrap [overflow-wrap:anywhere]">{source}</div>

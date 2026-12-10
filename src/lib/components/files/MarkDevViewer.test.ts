@@ -157,4 +157,22 @@ describe("MarkDevViewer", () => {
     expect(source).toContain("ongotoline={handleRenderedGoToLine}");
     expect(source).toContain('goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}');
   });
+
+  it("debounces calculateDocumentStats on edits, updates immediately on file switch, and clears timers on cleanup", () => {
+    expect(source).not.toContain("let stats = $derived<DocumentStats>(calculateDocumentStats(rawContent));");
+    expect(source).toContain('let stats = $state<DocumentStats>(calculateDocumentStats(""));');
+    expect(source).toContain("let statsFile: string | null = null;");
+    expect(source).toContain("if (statsFile !== file)");
+    expect(source).toContain("}, RERENDER_DELAY_MS);");
+    expect(source).toContain("clearTimeout(timer);");
+  });
+
+  it("surfaces omittedBytes truncation notices in MarkdownBody", () => {
+    const bodySource = readFileSync(join(here, "../MarkdownBody.svelte"), "utf8");
+    expect(bodySource).toContain("let omittedBytes = $state(0);");
+    expect(bodySource).toContain("omittedBytes = rendered.omittedBytes;");
+    expect(bodySource).toContain("{#if omittedBytes > 0}");
+    expect(bodySource).toContain('class="gp-md-notice"');
+    expect(bodySource).toContain("MAX_RENDER_BYTES");
+  });
 });

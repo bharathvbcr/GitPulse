@@ -16,7 +16,7 @@
     findFragmentTarget,
     handleMarkdownClick,
     handleMarkdownKeydown,
-    prepareRenderedMarkdown,
+    prepareRenderedMarkdownFragment,
     type MarkdownNote,
   } from "../files/markdownLinks";
 
@@ -33,12 +33,19 @@
 
   let container: HTMLDivElement | undefined = $state();
   let notice = $state<string | null>(null);
-  const prepared = $derived(prepareRenderedMarkdown(html, note));
 
   $effect(() => {
+    const el = container;
+    const currentHtml = html;
+    const currentNote = note;
     // A notice describes the document it was raised on.
-    void prepared;
     notice = null;
+    if (!el) return;
+    if (!currentHtml) {
+      el.replaceChildren();
+      return;
+    }
+    el.replaceChildren(prepareRenderedMarkdownFragment(currentHtml, currentNote, el.ownerDocument));
   });
 
   function openFile(path: string, fragment: string | null) {
@@ -96,4 +103,4 @@
     <button type="button" class="gp-md-notice-dismiss" onclick={() => (notice = null)} aria-label="Dismiss">×</button>
   </div>
 {/if}
-<div bind:this={container} class="gp-markdown {className}">{@html prepared}</div>
+<div bind:this={container} class="gp-markdown {className}"></div>
