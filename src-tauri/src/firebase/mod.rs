@@ -225,7 +225,23 @@ pub(crate) fn firebase_program() -> String {
     }
 }
 
-/// Bounded probe for the `firebase` CLI.
+static FIREBASE_CLI_PROBES: crate::tool_capability::BinaryProbeCache<FirebaseCliProbe> =
+    crate::tool_capability::BinaryProbeCache::new();
+static FIREBASE_ROLLOUT_PROBES: crate::tool_capability::BinaryProbeCache<FirebaseCapability> =
+    crate::tool_capability::BinaryProbeCache::new();
+
+fn resolved_firebase_binary() -> String {
+    let program = firebase_program();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    crate::engine::process::resolve_spawn_program_with(&program, path.as_deref(), home.as_deref())
+}
+
+/// Bounded probe for the `firebase` CLI, backed by [`crate::tool_capability::BinaryProbeCache`]
+/// so repeated status/backend/rollout commands reuse the cached probe until the binary changes.
 ///
 /// Routed through `capture_command` for the same reason `gh_cli_present` is: a
 /// raw `Command::output()` would block forever on a hung CLI (a stale
@@ -233,7 +249,12 @@ pub(crate) fn firebase_program() -> String {
 /// it. Success is treated as presence; the reason distinguishes the two ways
 /// absence happens.
 pub fn firebase_cli_probe() -> FirebaseCliProbe {
-    firebase_cli_probe_with(spawn_firebase)
+    let resolved = resolved_firebase_binary();
+    FIREBASE_CLI_PROBES.get_or_probe(&resolved, || {
+        let probe = firebase_cli_probe_with(spawn_firebase);
+        let cacheable = probe.present;
+        (probe, cacheable)
+    })
 }
 
 /// Where the probes run from: a directory that always exists and that the
@@ -400,7 +421,15 @@ fn help_lists_rollout_listing(help: &str) -> bool {
 const ROLLOUTS_GROUP_HELP: &[&str] = &["apphosting:rollouts", "--help"];
 
 fn probe_rollout_listing(cli_present: bool) -> FirebaseCapability {
-    probe_rollout_listing_with(cli_present, spawn_firebase)
+    if !cli_present {
+        return probe_rollout_listing_with(false, spawn_firebase);
+    }
+    let resolved = resolved_firebase_binary();
+    FIREBASE_ROLLOUT_PROBES.get_or_probe(&resolved, || {
+        let capability = probe_rollout_listing_with(true, spawn_firebase);
+        let cacheable = capability.checked;
+        (capability, cacheable)
+    })
 }
 
 /// [`probe_rollout_listing`] with its one invocation injectable.
@@ -571,43 +600,87 @@ pub fn parse_firebase_json_apphosting(source: &str) -> Result<bool, String> {
     Ok(root.get("apphosting").is_some())
 }
 
-/// Reads both config files and the CLI probe into one status.
+/// Reads both config files first, and only runs CLI probes when the repository
+/// actually has Firebase config (or a config read error to diagnose).
 ///
 /// Never returns `Err` for a missing or malformed file: each becomes its own
 /// `*_error` so one unreadable file cannot blank the other's answer.
 pub fn discover_firebase_projects(repo_path: &str) -> FirebaseStatus {
-    let cli = firebase_cli_probe();
-    let rollout_listing = probe_rollout_listing(cli.present);
-    let mut status = FirebaseStatus::empty(cli, rollout_listing);
+    discover_firebase_projects_with(repo_path, firebase_cli_probe, probe_rollout_listing)
+}
+
+fn discover_firebase_projects_with(
+    repo_path: &str,
+    cli_probe: impl FnOnce() -> FirebaseCliProbe,
+    rollout_probe: impl FnOnce(bool) -> FirebaseCapability,
+) -> FirebaseStatus {
+    let mut configured = false;
+    let mut projects = Vec::new();
+    let mut default_alias = None;
+    let mut projects_truncated = false;
+    let mut firebaserc_error = None;
+    let mut has_apphosting_config = false;
+    let mut firebasejson_error = None;
 
     match read_repo_config(repo_path, ".firebaserc") {
         Ok(Some(source)) => {
-            status.configured = true;
+            configured = true;
             match parse_firebaserc(&source) {
                 Ok(parsed) => {
-                    status.projects = parsed.aliases;
-                    status.default_alias = parsed.default_alias;
-                    status.projects_truncated = parsed.truncated;
+                    projects = parsed.aliases;
+                    default_alias = parsed.default_alias;
+                    projects_truncated = parsed.truncated;
                 }
-                Err(error) => status.firebaserc_error = Some(error),
+                Err(error) => firebaserc_error = Some(error),
             }
         }
         Ok(None) => {}
-        Err(error) => status.firebaserc_error = Some(error.into_message()),
+        Err(error) => firebaserc_error = Some(error.into_message()),
     }
 
     match read_repo_config(repo_path, "firebase.json") {
         Ok(Some(source)) => {
-            status.configured = true;
+            configured = true;
             match parse_firebase_json_apphosting(&source) {
-                Ok(has) => status.has_apphosting_config = has,
-                Err(error) => status.firebasejson_error = Some(error),
+                Ok(has) => has_apphosting_config = has,
+                Err(error) => firebasejson_error = Some(error),
             }
         }
         Ok(None) => {}
-        Err(error) => status.firebasejson_error = Some(error.into_message()),
+        Err(error) => firebasejson_error = Some(error.into_message()),
     }
 
+    // Skip spawning Node.js `firebase` CLI probes when this repository has no
+    // Firebase config files at all.
+    let (cli, rollout_listing) =
+        if configured || firebaserc_error.is_some() || firebasejson_error.is_some() {
+            let cli = cli_probe();
+            let rollout_listing = rollout_probe(cli.present);
+            (cli, rollout_listing)
+        } else {
+            (
+                FirebaseCliProbe {
+                    present: false,
+                    program: firebase_program(),
+                    version: None,
+                    reason: None,
+                    failure: None,
+                    attempt: None,
+                },
+                FirebaseCapability::unchecked(
+                    "Skipped Firebase CLI probe because no Firebase config files were found.",
+                ),
+            )
+        };
+
+    let mut status = FirebaseStatus::empty(cli, rollout_listing);
+    status.configured = configured;
+    status.projects = projects;
+    status.default_alias = default_alias;
+    status.projects_truncated = projects_truncated;
+    status.firebaserc_error = firebaserc_error;
+    status.has_apphosting_config = has_apphosting_config;
+    status.firebasejson_error = firebasejson_error;
     status
 }
 
@@ -1008,5 +1081,112 @@ Commands:
         assert!(validate_project_id("acme prod x").is_err());
         assert!(validate_project_id("acme\u{0}prod").is_err());
         assert!(validate_project_id(&"a".repeat(MAX_PROJECT_ID_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn discover_firebase_projects_skips_cli_probes_when_config_files_are_absent() {
+        let repo = crate::test_support::git_repo();
+        let path = repo.path().to_string_lossy().into_owned();
+        let mut cli_calls = 0usize;
+        let mut rollout_calls = 0usize;
+
+        let status = discover_firebase_projects_with(
+            &path,
+            || {
+                cli_calls += 1;
+                FirebaseCliProbe {
+                    present: true,
+                    program: "firebase".into(),
+                    version: Some("15.0.0".into()),
+                    reason: None,
+                    failure: None,
+                    attempt: None,
+                }
+            },
+            |_| {
+                rollout_calls += 1;
+                FirebaseCapability {
+                    available: true,
+                    checked: true,
+                    reason: None,
+                    attempt: None,
+                }
+            },
+        );
+
+        assert!(!status.configured);
+        assert_eq!(
+            cli_calls, 0,
+            "CLI probe must be skipped when .firebaserc and firebase.json are absent"
+        );
+        assert_eq!(
+            rollout_calls, 0,
+            "rollout capability probe must be skipped when config files are absent"
+        );
+
+        // Once `.firebaserc` exists, discovery runs the probes.
+        std::fs::write(
+            repo.path().join(".firebaserc"),
+            r#"{"projects":{"default":"acme-prod"}}"#,
+        )
+        .unwrap();
+        let configured_status = discover_firebase_projects_with(
+            &path,
+            || {
+                cli_calls += 1;
+                FirebaseCliProbe {
+                    present: true,
+                    program: "firebase".into(),
+                    version: Some("15.0.0".into()),
+                    reason: None,
+                    failure: None,
+                    attempt: None,
+                }
+            },
+            |present| {
+                rollout_calls += 1;
+                FirebaseCapability {
+                    available: present,
+                    checked: true,
+                    reason: None,
+                    attempt: None,
+                }
+            },
+        );
+        assert!(configured_status.configured);
+        assert_eq!(cli_calls, 1);
+        assert_eq!(rollout_calls, 1);
+    }
+
+    #[test]
+    fn firebase_probe_cache_reuses_probe_across_repeated_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bin = dir.path().join("firebase");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 15.34.2\n").unwrap();
+        let bin_str = fake_bin.to_string_lossy().into_owned();
+
+        let cache: crate::tool_capability::BinaryProbeCache<FirebaseCliProbe> =
+            crate::tool_capability::BinaryProbeCache::new();
+        let mut spawns = 0usize;
+
+        let first = cache.get_or_probe(&bin_str, || {
+            spawns += 1;
+            let probe = firebase_cli_probe_with(|_| Ok(cli_answer("15.34.2\n", true)));
+            let ok = probe.present;
+            (probe, ok)
+        });
+        let second = cache.get_or_probe(&bin_str, || {
+            spawns += 1;
+            let probe = firebase_cli_probe_with(|_| Ok(cli_answer("15.34.2\n", true)));
+            let ok = probe.present;
+            (probe, ok)
+        });
+
+        assert!(first.present);
+        assert!(second.present);
+        assert_eq!(
+            spawns, 1,
+            "repeated Firebase CLI probes (e.g. cmd_firebase_rollouts) must reuse BinaryProbeCache"
+        );
     }
 }

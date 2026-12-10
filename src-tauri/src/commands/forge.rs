@@ -2,37 +2,45 @@
 
 use super::*;
 use crate::ipc_error::CommandError;
+use tauri::Manager;
 
 #[tauri::command(async)]
-pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
-    // `load_github_context` shells out to `gh` (up to 45s per call), so it
+pub async fn cmd_github_context(app: tauri::AppHandle, repo_path: String) -> GitHubContext {
+    let sync = app
+        .state::<crate::remote_sync::RemoteSyncCoordinator>()
+        .inner()
+        .clone();
+    // `load_github_context_with` shells out to `gh` (up to 45s per call), so it
     // must not occupy an async worker thread. A pool failure surfaces the
     // same degraded context a missing CLI would.
-    off_thread(move || Ok::<_, String>(load_github_context(&repo_path)).map_err(CommandError::from))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(|e| GitHubContext {
-            available: false,
-            cli_present: false,
-            host: String::new(),
-            owner: String::new(),
-            repo: String::new(),
-            html_url: String::new(),
-            pull_requests: Vec::new(),
-            prs_truncated: false,
-            prs_error: None,
-            workflow_runs: Vec::new(),
-            runs_error: None,
-            runs_truncated: false,
-            error: Some(e),
-            issues: Vec::new(),
-            issues_error: None,
-            issues_truncated: false,
-            releases: Vec::new(),
-            releases_error: None,
-            releases_truncated: false,
-            warnings: Vec::new(),
-        })
+    off_thread(move || {
+        Ok::<_, String>(crate::github::load_github_context_with(&sync, &repo_path))
+            .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| GitHubContext {
+        available: false,
+        cli_present: false,
+        host: String::new(),
+        owner: String::new(),
+        repo: String::new(),
+        html_url: String::new(),
+        pull_requests: Vec::new(),
+        prs_truncated: false,
+        prs_error: None,
+        workflow_runs: Vec::new(),
+        runs_error: None,
+        runs_truncated: false,
+        error: Some(e),
+        issues: Vec::new(),
+        issues_error: None,
+        issues_truncated: false,
+        releases: Vec::new(),
+        releases_error: None,
+        releases_truncated: false,
+        warnings: Vec::new(),
+    })
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -42,9 +50,19 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
 /// here it carries its own failure rather than rejecting, and `checked:
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
-pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
+pub async fn cmd_github_runs(
+    app: tauri::AppHandle,
+    repo_path: String,
+) -> crate::github::GitHubRunsReport {
+    let sync = app
+        .state::<crate::remote_sync::RemoteSyncCoordinator>()
+        .inner()
+        .clone();
     off_thread(move || {
-        Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
+        Ok::<_, String>(crate::github::load_workflow_runs_report_with(
+            &sync, &repo_path,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
@@ -227,10 +245,19 @@ pub async fn cmd_github_pr_action(
 /// [`cmd_github_context`]: that call already serializes four gh round trips,
 /// and the workflows list is only needed on its own panel.
 #[tauri::command(async)]
-pub async fn cmd_github_workflows(repo_path: String) -> crate::github::actions::WorkflowsReport {
+pub async fn cmd_github_workflows(
+    app: tauri::AppHandle,
+    repo_path: String,
+) -> crate::github::actions::WorkflowsReport {
+    let sync = app
+        .state::<crate::remote_sync::RemoteSyncCoordinator>()
+        .inner()
+        .clone();
     off_thread(move || {
-        Ok::<_, String>(crate::github::actions::load_workflows_report(&repo_path))
-            .map_err(CommandError::from)
+        Ok::<_, String>(crate::github::actions::load_workflows_report_with(
+            &sync, &repo_path,
+        ))
+        .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)

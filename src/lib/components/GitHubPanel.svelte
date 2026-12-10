@@ -27,7 +27,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
-  import { readGitHubContext } from "../ipc/githubContext";
+  import { readGitHubContext, subscribeRemoteSyncInvalidated } from "../ipc/githubContext";
   import {
     FolderGit2,
     GitPullRequest,
@@ -316,6 +316,20 @@
   // the timer itself pauses behind other windows. Switching to another Work
   // section unmounts the pane, but the global Tasks, Agents and Fleet surfaces
   // only hide the repository surface, so the timer exists only while it shows.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    return subscribeRemoteSyncInvalidated((event) => {
+      if (event.repo_path !== repo) return;
+      ctxCache.delete(repo);
+      workflowsCache.delete(repo);
+      liveRuns = null;
+      livePoll?.reset();
+      void loadFor(repo, true);
+      void pollRunsOnce(repo);
+    });
+  });
+
   $effect(() => {
     const repo = $currentRepoPath;
     if (!repo || $interfaceStore.globalSurface !== "repository") return;

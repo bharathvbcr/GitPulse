@@ -46,6 +46,7 @@
   import { keyedList } from "../ui/eachKeys";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type PolicyVerdict } from "../stores/harnessStore";
+  import { subscribeRemoteSyncInvalidated } from "../ipc/githubContext";
   import {
     createFirebaseRollout,
     getFirebaseStatus,
@@ -476,6 +477,21 @@
       driver.dispose();
       if (livePoll === driver) livePoll = null;
     };
+  });
+
+  $effect(() => {
+    const repo = repoPath;
+    if (!repo) return;
+    return subscribeRemoteSyncInvalidated((event) => {
+      if (event.repo_path !== repo) return;
+      statusCache.delete(repo);
+      snapshotCache.delete(repo);
+      void loadStatus(repo);
+      if (pollableTarget !== null && pollableTarget === currentTarget) {
+        livePoll?.reset();
+        void pollRolloutsOnce();
+      }
+    });
   });
 
   $effect(() => {

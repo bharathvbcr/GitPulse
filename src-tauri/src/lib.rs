@@ -85,6 +85,7 @@ mod pools;
 mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
+pub mod remote_sync;
 pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
@@ -345,6 +346,7 @@ pub fn run() {
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
+        .manage(remote_sync::RemoteSyncCoordinator::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {
@@ -446,6 +448,9 @@ pub fn run() {
                 // inbox; delivery is the notification coordinator above.
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    app.state::<remote_sync::RemoteSyncCoordinator>()
+                        .inner()
+                        .clone(),
                 );
             }
             // A crash or force-quit leaves its task runs holding their

@@ -970,9 +970,12 @@ fn leave_block(store: &Store, task_id: &str, block: &str) -> Result<(), Workbenc
     ))
 }
 
-/// The live backend: GitHub through the existing loader, trust through the
+/// The live backend: GitHub through the shared coordinator, trust through the
 /// repository trust gate, the clock, and the host's notification coordinator.
-pub(crate) struct HostBackend(pub WorkbenchState);
+pub(crate) struct HostBackend(
+    pub WorkbenchState,
+    pub crate::remote_sync::RemoteSyncCoordinator,
+);
 
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
@@ -991,7 +994,9 @@ impl Backend for HostBackend {
     }
     fn runs(&self, checkout: &str) -> GitHubRunsReport {
         // Not the panel's loader: that one moves the panel's own baseline.
-        crate::github::watch_workflow_runs_report(checkout)
+        // Still routes through the shared RemoteSyncCoordinator so overlapping
+        // polls coalesce and share one rate-limit backoff timer.
+        crate::github::watch_workflow_runs_report_with(&self.1, checkout)
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         crate::github::outcome::with_observer(|observer| observer.take_pending(max))
@@ -1053,9 +1058,9 @@ pub(crate) fn watcher_store<'a>(
 
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
+pub(crate) fn install(host: WorkbenchState, sync: crate::remote_sync::RemoteSyncCoordinator) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
+        let backend = HostBackend(host.clone(), sync.clone());
         let mut watcher = Watcher::default();
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.

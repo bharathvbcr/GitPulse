@@ -189,3 +189,16 @@ describe("FirebasePanel live deploy polling stays inside the click-only rule", (
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("FirebasePanel remote-sync-invalidated refresh", () => {
+  it("subscribes to remote-sync-invalidated, evicts panel caches, reloads status, and polls authorized rollouts", () => {
+    expect(source).toContain("subscribeRemoteSyncInvalidated((event) => {");
+    expect(source).toContain("if (event.repo_path !== repo) return;");
+    expect(source).toContain("statusCache.delete(repo);");
+    expect(source).toContain("snapshotCache.delete(repo);");
+    expect(source).toContain("void loadStatus(repo);");
+    expect(source).toContain("if (pollableTarget !== null && pollableTarget === currentTarget) {");
+    expect(source).toContain("void pollRolloutsOnce();");
+  });
+});
+
