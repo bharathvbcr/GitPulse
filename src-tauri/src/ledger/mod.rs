@@ -30,10 +30,12 @@
 
 mod anchor;
 pub mod attribution;
+pub mod audit_export;
 pub mod bindings;
 mod blob_id;
 mod cap;
 mod consolidated;
+pub mod event_chain;
 pub mod freshness;
 pub mod ids;
 pub mod land_identity;
@@ -233,6 +235,24 @@ CREATE INDEX IF NOT EXISTS idx_land_identities_lookup
   ON land_identities(repo_path, target_ref, source_oid, id DESC);
 CREATE INDEX IF NOT EXISTS idx_land_identities_invocation
   ON land_identities(invocation_id) WHERE invocation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS event_chain (
+  event_id        INTEGER PRIMARY KEY,
+  chain_seq       INTEGER NOT NULL UNIQUE,
+  prev_sha256     TEXT NOT NULL,
+  row_sha256      TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS siem_sink_cursors (
+  sink_id           TEXT PRIMARY KEY,
+  sink_kind         TEXT NOT NULL,
+  format            TEXT NOT NULL,
+  last_event_id     INTEGER NOT NULL DEFAULT 0,
+  last_chain_seq    INTEGER NOT NULL DEFAULT 0,
+  last_row_sha256   TEXT NOT NULL DEFAULT '',
+  delivered_count   INTEGER NOT NULL DEFAULT 0,
+  last_delivered_at TEXT,
+  last_error        TEXT,
+  health            TEXT NOT NULL DEFAULT 'idle'
+);
 "#;
 
 /// This build's event schema version, written into every row.
@@ -2091,7 +2111,13 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
     if event.reflog_ordinal.is_some() {
         event.reflog_ordinal = Some(ordinal);
     }
-    let result = with_conn(&draft.repo_path, |conn| insert(conn, &event));
+    let result = with_conn(&draft.repo_path, |conn| {
+        let tx = write_tx(conn).map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+        let id = insert(&tx, &event)?;
+        tx.commit()
+            .map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+        Ok(id)
+    });
 
     match &result {
         Ok(cursor) => announce(&draft.repo_path, *cursor),
@@ -2390,7 +2416,38 @@ fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<
             }
             other => LedgerError::new("insert_failed", other.to_string()),
         })?;
-    Ok((changed == 1).then(|| conn.last_insert_rowid()))
+    if changed == 1 {
+        let id = conn.last_insert_rowid();
+        event_chain::append_chain_entry_in_tx(
+            conn,
+            &event_chain::ChainableRow {
+                id,
+                ulid: &event.ulid,
+                ts_utc: &event.ts,
+                schema_version: SCHEMA_VERSION,
+                repo_path: &event.repo_path,
+                worktree_path: event.worktree_path.as_deref(),
+                actor_kind: event.actor_kind,
+                actor_id: event.actor_id.as_deref(),
+                session_id: event.session_id.as_deref(),
+                task_id: event.task_id.as_deref(),
+                action: &event.action,
+                object: event.object.as_deref(),
+                argv_json: event.argv.as_deref(),
+                outcome: event.outcome,
+                verdict_json: event.verdict.as_deref(),
+                before_ref: event.before_ref.as_deref(),
+                after_ref: event.after_ref.as_deref(),
+                duration_ms: event.duration_ms,
+                detail_json: event.detail.as_deref(),
+                occurred_at: event.occurred_at.as_deref(),
+                reflog_ordinal: event.reflog_ordinal,
+            },
+        )?;
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
 }
 
 // --- transcript catch-up progress --------------------------------------
