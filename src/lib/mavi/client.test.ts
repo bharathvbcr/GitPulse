@@ -1,13 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const calls = vi.hoisted(() => ({ invoke: [] as [string, unknown][], listeners: new Map<string, (event: { payload: unknown }) => void>() }));
-
-vi.mock("../ipc/invoke", () => ({
-  invoke: vi.fn(async (command: string, args?: unknown) => {
-    calls.invoke.push([command, args]);
-    return null;
-  }),
+const calls = vi.hoisted(() => ({
+  invoke: [] as [string, unknown][],
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  rejectWith: null as unknown,
 }));
+
+vi.mock("../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../ipc/invoke")>();
+  return {
+    ...actual,
+    invoke: vi.fn(async (command: string, args?: unknown) => {
+      calls.invoke.push([command, args]);
+      if (calls.rejectWith !== null) throw calls.rejectWith;
+      return null;
+    }),
+  };
+});
 
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
@@ -17,10 +26,12 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { MAVI_EVENT, MAVI_MODES, MAVI_STATUS_EVENT, maviClient, onMaviEvents, onMaviStatus } from "./client";
+import { MaviError } from "./errors";
 
 beforeEach(() => {
   calls.invoke.length = 0;
   calls.listeners.clear();
+  calls.rejectWith = null;
 });
 
 describe("maviClient", () => {
@@ -83,5 +94,29 @@ describe("maviClient", () => {
     expect(statuses).toEqual([{ id: "s", phase: "idle" }]);
     offEvents();
     expect(calls.listeners.has(MAVI_EVENT)).toBe(false);
+  });
+
+  it("wraps IPC rejections into typed MaviError instances", async () => {
+    calls.rejectWith = { message: "Connection refused by host" };
+    await expect(maviClient.list()).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(MaviError);
+      const maviErr = err as MaviError;
+      expect(maviErr.kind).toBe("host_unavailable");
+      expect(maviErr.command).toBe("cmd_mavi_list");
+      expect(maviErr.retryable).toBe(true);
+      expect(maviErr.message).toBe("Connection refused by host");
+      return true;
+    });
+
+    calls.rejectWith = new TypeError("Cannot read properties of undefined (reading 'patch')");
+    await expect(maviClient.fileDiff("s1", "src/a.ts")).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(MaviError);
+      const maviErr = err as MaviError;
+      expect(maviErr.kind).toBe("internal_fault");
+      expect(maviErr.command).toBe("cmd_mavi_file_diff");
+      expect(maviErr.retryable).toBe(false);
+      expect(maviErr.message).toContain("Diagnostics");
+      return true;
+    });
   });
 });

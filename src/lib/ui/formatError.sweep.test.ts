@@ -34,6 +34,18 @@ const SWEPT_FILES = [
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
   "../desktop/nativeShell.ts",
+  "../mavi/store.svelte.ts",
+  "../mavi/handoff.ts",
+  "../components/mavi/MaviView.svelte",
+  "../components/mavi/MaviPane.svelte",
+  "../components/mavi/MaviChanges.svelte",
+  "../components/mavi/MaviComposer.svelte",
+  "../components/mavi/MaviNewThread.svelte",
+  "../components/mavi/MaviApproval.svelte",
+  "../components/mavi/MaviQuestion.svelte",
+  "../components/mavi/MaviAgentsTable.svelte",
+  "../components/mavi/MaviModePicker.svelte",
+  "../components/mavi/MaviChildTabs.svelte",
 ];
 
 // Matches String(err), String(reason), String(error), String(e) — the
@@ -60,6 +72,15 @@ const FORMATTER_SEAM = [
   // The same file's `describeError(err)`: `formatError` for what the backend
   // said, plain copy plus a Diagnostics entry for a runtime fault.
   { marker: "describeError(", importNeedle: "ui/copy/describeFailure" },
+  // Mavi's typed error boundary (`src/lib/mavi/errors.ts`), which delegates to
+  // `formatError` and `describeFailure` and logs faults under `"mavi"`.
+  { marker: "toMaviError(", importNeedle: "mavi/errors" },
+  { marker: "formatMaviError(", importNeedle: "mavi/errors" },
+  { marker: "createMaviFailure(", importNeedle: "mavi/errors" },
+  { marker: "formatMaviFailureLine(", importNeedle: "mavi/errors" },
+  // Relative imports from sibling modules inside `src/lib/mavi/`.
+  { marker: "formatMaviError(", importNeedle: 'from "./errors"' },
+  { marker: "createMaviFailure(", importNeedle: 'from "./errors"' },
 ] as const;
 
 function routesThroughFormatter(source: string): boolean {

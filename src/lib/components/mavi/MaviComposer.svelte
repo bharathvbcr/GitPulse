@@ -20,6 +20,7 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
+  import { createMaviFailure, type MaviFailureState } from "../../mavi/errors";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
@@ -33,6 +34,7 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
+  import MaviFailureCard from "./MaviFailureCard.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
@@ -109,7 +111,8 @@
   let caret = $state(0);
   let dismissedKey = $state<string | null>(null);
   let selectedIndex = $state(0);
-  let error = $state<string | null>(null);
+  let error = $state<MaviFailureState | null>(null);
+  let lastFailedMode = $state<{ next: MaviModeId; acknowledged: boolean } | null>(null);
   let sending = $state(false);
   let changingMode = $state(false);
   let field: HTMLTextAreaElement | undefined = $state();
@@ -426,7 +429,11 @@
       }
       queueMicrotask(fit);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = createMaviFailure({ verb: "send", object: "your message" }, e, {
+        retryKey: "send",
+        command: "cmd_mavi_send",
+        attempts: error?.retryKey === "send" ? error.attempts + 1 : 0,
+      });
     } finally {
       sending = false;
     }
@@ -437,7 +444,11 @@
     try {
       await onStop();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = createMaviFailure({ verb: "stop", object: "this turn" }, e, {
+        retryKey: "stop",
+        command: "cmd_mavi_interrupt",
+        attempts: error?.retryKey === "stop" ? error.attempts + 1 : 0,
+      });
     }
   }
 
@@ -447,11 +458,29 @@
     error = null;
     try {
       await onChangeMode(next, acknowledged);
+      lastFailedMode = null;
     } catch (e) {
       if (acknowledged) throw e;
-      error = e instanceof Error ? e.message : String(e);
+      lastFailedMode = { next, acknowledged };
+      error = createMaviFailure({ verb: "change", object: "permission mode" }, e, {
+        retryKey: "mode",
+        command: "cmd_mavi_set_mode",
+        attempts: error?.retryKey === "mode" ? error.attempts + 1 : 0,
+      });
     } finally {
       changingMode = false;
+    }
+  }
+
+  function retryComposerError() {
+    if (!error) return;
+    const retryKey = error.retryKey;
+    if (retryKey === "send") {
+      void send();
+    } else if (retryKey === "stop") {
+      void stop();
+    } else if (retryKey === "mode" && lastFailedMode) {
+      void handleChangeMode(lastFailedMode.next, lastFailedMode.acknowledged);
     }
   }
 
@@ -721,7 +750,16 @@
           </button>
         </div>
         {#if error}
-          <p class="text-meta text-danger pt-1.5" role="alert">{error}</p>
+          <div class="pt-2">
+            <MaviFailureCard
+              failure={error}
+              variant="compact"
+              retrying={sending || changingMode}
+              onRetry={retryComposerError}
+              onDismiss={() => (error = null)}
+              testId="mavi-composer-failure-card"
+            />
+          </div>
         {/if}
       </div>
     </div>

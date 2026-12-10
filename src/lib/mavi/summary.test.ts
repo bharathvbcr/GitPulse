@@ -233,7 +233,9 @@ describe("maviStore.summarize", () => {
       throw new Error("Claude failed");
     };
     expect(await maviStore.summarize(key)).toBeNull();
-    expect(maviStore.summaryErrors[key]).toBe("Claude failed");
+    expect(maviStore.summaryErrors[key]?.copy.headline).toBe("Couldn't summarize this session.");
+    expect(maviStore.summaryErrors[key]?.copy.detail).toBe("Claude failed");
+    expect(maviStore.summaryErrors[key]?.retryKey).toBe("summarize");
 
     maviStore.clearSummary(key);
     expect(maviStore.summaryErrors[key]).toBeUndefined();
@@ -241,7 +243,7 @@ describe("maviStore.summarize", () => {
 
     // Error state is cleared on forget too.
     expect(await maviStore.summarize(key)).toBeNull();
-    expect(maviStore.summaryErrors[key]).toBe("Claude failed");
+    expect(maviStore.summaryErrors[key]?.copy.detail).toBe("Claude failed");
     maviStore.forget(key);
     expect(maviStore.summaryErrors[key]).toBeUndefined();
     expect(maviStore.summarizing[key]).toBeUndefined();

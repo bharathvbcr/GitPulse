@@ -8,6 +8,7 @@
    */
   import { SquareTerminal, ShieldQuestion, CircleCheck, CircleX, X } from "@lucide/svelte";
   import { childTabs, type ChildCard } from "../../mavi/childTabs.svelte";
+  import { formatMaviError } from "../../mavi/errors";
   import { sessionByNativeId, terminalSessions } from "../../terminal/sessionRegistry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
 
@@ -44,7 +45,7 @@
       await onAsk(`Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`);
       notes[card.sessionId] = "";
     } catch (e) {
-      notes[card.sessionId] = e instanceof Error ? e.message : String(e);
+      notes[card.sessionId] = formatMaviError(e, "cmd_mavi_send");
     }
   }
 </script>

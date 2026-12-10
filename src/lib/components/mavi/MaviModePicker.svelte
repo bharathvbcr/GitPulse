@@ -19,6 +19,7 @@
     Sparkles,
   } from "@lucide/svelte";
   import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { formatMaviError } from "../../mavi/errors";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
   import { popupEnter } from "../../ui/headerMotion";
@@ -142,7 +143,7 @@
       close();
       restoreFocusTo(triggerEl);
     } catch (e) {
-      localError = e instanceof Error ? e.message : String(e);
+      localError = formatMaviError(e, "cmd_mavi_set_mode");
     } finally {
       submitting = false;
     }

@@ -18,6 +18,7 @@
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { formatMaviFailureLine } from "../../mavi/errors";
   import { hasAnyChange } from "../../mavi/changes";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
@@ -34,6 +35,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviFailureCard from "./MaviFailureCard.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -59,9 +61,26 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
-  let initError = $state<string | null>(null);
+  let initNow = $state(Date.now());
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
+
+  let initCountdownSeconds = $derived.by(() => {
+    const nextAt = maviStore.initError?.nextRetryAt;
+    if (!nextAt) return null;
+    const remaining = Math.ceil((nextAt - initNow) / 1000);
+    return remaining > 0 ? remaining : null;
+  });
+
+  $effect(() => {
+    const nextAt = maviStore.initError?.nextRetryAt;
+    if (!nextAt) return;
+    initNow = Date.now();
+    const timer = setInterval(() => {
+      initNow = Date.now();
+    }, 500);
+    return () => clearInterval(timer);
+  });
 
   let viewEl: HTMLDivElement | undefined = $state();
 
@@ -165,7 +184,7 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void maviStore.init().catch(() => {});
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -179,6 +198,7 @@
     return () => {
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
+      maviStore.cancelInitRetry();
       maviStore.setViewing(false);
     };
   });
@@ -290,7 +310,7 @@
     try {
       await maviStore.stop(key);
     } catch (e) {
-      toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(formatMaviFailureLine({ verb: "end", object: "the agent" }, e, "cmd_mavi_stop"));
       return;
     }
     if (opts.summarize) {
@@ -340,43 +360,53 @@
 
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
-    {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
-    {/if}
-    <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
-      {#each maviStore.panes as pane, index (pane.id)}
-        <MaviPane
-          bind:this={paneRefs[pane.id]}
-          paneId={pane.id}
-          threadKey={pane.key}
-          focused={pane.id === maviStore.focusedPaneId}
-          paneCount={maviStore.panes.length}
-          showRailToggle={index === 0}
-          {railOpen}
-          {changesOpen}
-          headerExtra={index === maviStore.panes.length - 1 ? customize : undefined}
-          onFocus={() => maviStore.focusPane(pane.id)}
-          onToggleRail={() => (railOpen = !railOpen)}
-          onSplit={() => {
-            maviStore.focusPane(pane.id);
-            void openInSplit(null);
-          }}
-          onClose={() => closePane(pane.id)}
-          onShowChanges={() => (changesOpen = true)}
-          onToggleChanges={toggleChanges}
-          onShowFile={showFile}
-          onShowTurn={showTurn}
-          onOpenCustomize={() => (customizeOpen = true)}
-          onRequestEnd={(target) => {
-            endDialogTarget = target;
-            endDialogOpen = true;
-          }}
-          onComposing={(on) => {
-            if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
-          }}
+    {#if maviStore.initError}
+      <div class="flex-1 flex items-center justify-center p-6" data-testid="mavi-init-recovery">
+        <MaviFailureCard
+          failure={maviStore.initError}
+          variant="centered"
+          retrying={maviStore.initRetrying}
+          countdownSeconds={initCountdownSeconds}
+          onRetry={() => void maviStore.retryInit().catch(() => {})}
+          testId="mavi-init-failure-card"
         />
-      {/each}
-    </div>
+      </div>
+    {:else}
+      <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
+        {#each maviStore.panes as pane, index (pane.id)}
+          <MaviPane
+            bind:this={paneRefs[pane.id]}
+            paneId={pane.id}
+            threadKey={pane.key}
+            focused={pane.id === maviStore.focusedPaneId}
+            paneCount={maviStore.panes.length}
+            showRailToggle={index === 0}
+            {railOpen}
+            {changesOpen}
+            headerExtra={index === maviStore.panes.length - 1 ? customize : undefined}
+            onFocus={() => maviStore.focusPane(pane.id)}
+            onToggleRail={() => (railOpen = !railOpen)}
+            onSplit={() => {
+              maviStore.focusPane(pane.id);
+              void openInSplit(null);
+            }}
+            onClose={() => closePane(pane.id)}
+            onShowChanges={() => (changesOpen = true)}
+            onToggleChanges={toggleChanges}
+            onShowFile={showFile}
+            onShowTurn={showTurn}
+            onOpenCustomize={() => (customizeOpen = true)}
+            onRequestEnd={(target) => {
+              endDialogTarget = target;
+              endDialogOpen = true;
+            }}
+            onComposing={(on) => {
+              if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
+            }}
+          />
+        {/each}
+      </div>
+    {/if}
   </div>
 
   {#snippet customize()}
