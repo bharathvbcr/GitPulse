@@ -36,7 +36,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The firebase-tools variable that moves `firebase-debug.log` out of the
@@ -370,12 +370,10 @@ pub struct FirebaseFailure {
 }
 
 fn ansi_free(text: &str) -> String {
-    static ANSI: OnceLock<Regex> = OnceLock::new();
-    ANSI.get_or_init(|| {
+    static ANSI: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("static ANSI regex must compile")
-    })
-    .replace_all(text, "")
-    .into_owned()
+    });
+    ANSI.replace_all(text, "").into_owned()
 }
 
 fn any(haystack: &str, needles: &[&str]) -> bool {
@@ -386,16 +384,16 @@ fn any(haystack: &str, needles: &[&str]) -> bool {
 /// `Permission 'firebaseapphosting.backends.list' denied` or
 /// `the iam.serviceAccounts.actAs permission`.
 fn named_permission(text: &str) -> Option<String> {
-    static BEFORE: OnceLock<Regex> = OnceLock::new();
-    static AFTER: OnceLock<Regex> = OnceLock::new();
-    let before = BEFORE.get_or_init(|| {
+    static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)permissions?\s*[:'"`\[(]?\s*([a-z][a-z0-9]*(?:\.[A-Za-z0-9]+){2,})"#)
             .expect("static permission regex must compile")
     });
-    let after = AFTER.get_or_init(|| {
+    static AFTER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"([a-z][a-z0-9]*(?:\.[A-Za-z0-9]+){2,})['"`\])]?\s+permission"#)
             .expect("static permission regex must compile")
     });
+    let before = &*BEFORE;
+    let after = &*AFTER;
     before
         .captures_iter(text)
         .chain(after.captures_iter(text))
@@ -407,12 +405,10 @@ fn named_permission(text: &str) -> Option<String> {
 
 /// Node's file-system error code in `text`, when there is one.
 fn local_file_error(text: &str) -> Option<&'static str> {
-    static CODE: OnceLock<Regex> = OnceLock::new();
-    let found = CODE
-        .get_or_init(|| {
-            Regex::new(r"\b(EACCES|EPERM|EROFS)\b").expect("static errno regex must compile")
-        })
-        .find(text)?;
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(EACCES|EPERM|EROFS)\b").expect("static errno regex must compile")
+    });
+    let found = CODE.find(text)?;
     ["EACCES", "EPERM", "EROFS"]
         .into_iter()
         .find(|code| *code == found.as_str())
@@ -420,29 +416,27 @@ fn local_file_error(text: &str) -> Option<&'static str> {
 
 /// The first single-quoted absolute path, as Node quotes the file it failed on.
 fn quoted_path(text: &str) -> Option<String> {
-    static PATH: OnceLock<Regex> = OnceLock::new();
-    PATH.get_or_init(|| Regex::new(r"'(/[^'\n]{0,512})'").expect("static path regex must compile"))
-        .captures(text)
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"'(/[^'\n]{0,512})'").expect("static path regex must compile")
+    });
+    PATH.captures(text)
         .and_then(|captures| captures.get(1))
         .map(|m| m.as_str().to_string())
 }
 
 fn named_role(text: &str) -> Option<String> {
-    static ROLE: OnceLock<Regex> = OnceLock::new();
-    ROLE.get_or_init(|| {
+    static ROLE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"roles/[A-Za-z0-9_.]+").expect("static role regex must compile")
-    })
-    .find(text)
-    .map(|m| m.as_str().trim_end_matches('.').to_string())
+    });
+    ROLE.find(text)
+        .map(|m| m.as_str().trim_end_matches('.').to_string())
 }
 
 fn named_api(text: &str) -> Option<String> {
-    static API: OnceLock<Regex> = OnceLock::new();
-    API.get_or_init(|| {
+    static API: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"[a-z0-9][a-z0-9-]*\.googleapis\.com").expect("static API regex must compile")
-    })
-    .find(text)
-    .map(|m| m.as_str().to_string())
+    });
+    API.find(text).map(|m| m.as_str().to_string())
 }
 
 fn on_project(project_id: Option<&str>) -> String {

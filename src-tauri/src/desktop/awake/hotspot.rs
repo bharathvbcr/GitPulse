@@ -390,7 +390,7 @@ mod imp {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::{NSError, NSSet, NSString};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     use crate::secitem::{GenericPasswords, SecItems};
 
@@ -431,26 +431,21 @@ mod imp {
         }
     }
 
-    static CORE_WLAN_LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+    static CORE_WLAN_LOADED: LazyLock<Result<(), String>> = LazyLock::new(|| {
+        let path = c"/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN";
+        // SAFETY: loading system CoreWLAN framework lazily.
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            Err("Could not load CoreWLAN.framework".to_string())
+        } else {
+            Ok(())
+        }
+    });
 
     /// Ensures `CoreWLAN.framework` is loaded into the process before calling
     /// `AnyClass::get(c"CWWiFiClient")`.
     pub fn ensure_corewlan() -> Result<(), String> {
-        CORE_WLAN_LOADED
-            .get_or_init(|| {
-                let path = c"/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN";
-                // SAFETY: loading system CoreWLAN framework lazily.
-                let handle =
-                    unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-                if handle.is_null() {
-                    Err("Could not load CoreWLAN.framework".to_string())
-                } else {
-                    Ok(())
-                }
-            })
-            .as_ref()
-            .map(|_| ())
-            .map_err(Clone::clone)
+        CORE_WLAN_LOADED.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
     /// Current primary Wi-Fi / hotspot association state.

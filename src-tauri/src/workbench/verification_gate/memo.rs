@@ -58,7 +58,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use super::{parse_record, Record};
@@ -326,8 +326,8 @@ impl Memo {
 
     /// The host's memo: the driver, the board and the gate share it.
     pub(crate) fn shared() -> &'static Memo {
-        static SHARED: OnceLock<Memo> = OnceLock::new();
-        SHARED.get_or_init(Memo::new)
+        static SHARED: LazyLock<Memo> = LazyLock::new(Memo::new);
+        &SHARED
     }
 
     /// Bytes held across every store.

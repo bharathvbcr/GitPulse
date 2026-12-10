@@ -15,18 +15,18 @@ use base64::Engine as _;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const ENTERPRISE_FLOOR_FILE: &str = "enterprise-isolation-floor.json";
 pub(crate) const ENTERPRISE_PUBKEY_FILE: &str = "enterprise-isolation-pubkey.b64";
 pub(crate) const ENTERPRISE_KEY_ID_FILE: &str = "enterprise-isolation-pubkey.key_id";
 
-static GLOBAL_EGRESS_AUDIT_LOG: OnceLock<EgressAuditLog> = OnceLock::new();
+static GLOBAL_EGRESS_AUDIT_LOG: LazyLock<EgressAuditLog> = LazyLock::new(EgressAuditLog::default);
 
 /// Shared in-process egress proxy audit log inspected by Settings and container lanes.
 pub fn global_egress_audit_log() -> &'static EgressAuditLog {
-    GLOBAL_EGRESS_AUDIT_LOG.get_or_init(EgressAuditLog::default)
+    &GLOBAL_EGRESS_AUDIT_LOG
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

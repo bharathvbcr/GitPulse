@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 use super::IndexHeader;
 
@@ -73,8 +73,8 @@ struct Stamp {
 type Cache = Mutex<HashMap<PathBuf, (Stamp, Result<IndexShape, String>)>>;
 
 fn cache() -> &'static Cache {
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    static CACHE: LazyLock<Cache> = LazyLock::new(Default::default);
+    &CACHE
 }
 
 #[cfg(unix)]

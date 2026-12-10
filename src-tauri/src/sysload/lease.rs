@@ -606,9 +606,10 @@ pub fn hook_serves_lease(target: &Path) -> Result<(), String> {
 /// [`hook_serves_lease`], keeping "is not one" apart from "could not be asked".
 pub fn check_hook(target: &Path) -> HookCheck {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex};
     type Key = (PathBuf, u64, u64, u64, i128);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Result<(), String>>>> = OnceLock::new();
+    static KNOWN: LazyLock<Mutex<HashMap<Key, Result<(), String>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     let meta = match std::fs::metadata(target) {
         Ok(meta) => meta,
         Err(e) => return HookCheck::NotAWrapper(format!("cannot read {}: {e}", target.display())),
@@ -628,7 +629,7 @@ pub fn check_hook(target: &Path) -> HookCheck {
             .map_or(-1, |d| d.as_nanos() as i128);
         (target.to_path_buf(), dev, ino, meta.len(), mtime)
     };
-    let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    let known = &*KNOWN;
     let as_check = |answer: &Result<(), String>| match answer {
         Ok(()) => HookCheck::Serves,
         Err(why) => HookCheck::NotAWrapper(why.clone()),

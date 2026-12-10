@@ -28,7 +28,7 @@
 use crate::ipc_error::CommandError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::git_cli;
@@ -412,8 +412,8 @@ type KeptTable = Mutex<HashMap<Key, Kept>>;
 
 #[cfg(not(test))]
 fn kept() -> &'static KeptTable {
-    static KEPT: OnceLock<KeptTable> = OnceLock::new();
-    KEPT.get_or_init(|| Mutex::new(HashMap::new()))
+    static KEPT: LazyLock<KeptTable> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    &KEPT
 }
 
 /// One table per test thread, and libtest runs each test on a thread of its
@@ -658,8 +658,8 @@ type CoalescedFlights =
     crate::singleflight::SingleFlight<CoalesceKey, Result<String, CommandError>>;
 
 fn coalesced_flights() -> &'static CoalescedFlights {
-    static FLIGHTS: OnceLock<CoalescedFlights> = OnceLock::new();
-    FLIGHTS.get_or_init(CoalescedFlights::default)
+    static FLIGHTS: LazyLock<CoalescedFlights> = LazyLock::new(CoalescedFlights::default);
+    &FLIGHTS
 }
 
 fn coalesce_key(repo: &Path, args: &[&str], stamp: &Stamp) -> CoalesceKey {

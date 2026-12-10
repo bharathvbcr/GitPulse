@@ -566,16 +566,16 @@ fn main() {
 }
 
 fn write_output(bytes: &[u8]) {
-    static OUTPUT: std::sync::OnceLock<Result<waylode_lib::output::BoundedOutput, std::io::Error>> =
-        std::sync::OnceLock::new();
-    let result = OUTPUT.get_or_init(|| {
-        waylode_lib::output::BoundedOutput::new(
-            std::io::stdout(),
-            "wayloded-stdout",
-            4 * 1024 * 1024,
-            Duration::from_secs(1),
-        )
-    });
+    static OUTPUT: std::sync::LazyLock<Result<waylode_lib::output::BoundedOutput, std::io::Error>> =
+        std::sync::LazyLock::new(|| {
+            waylode_lib::output::BoundedOutput::new(
+                std::io::stdout(),
+                "wayloded-stdout",
+                4 * 1024 * 1024,
+                Duration::from_secs(1),
+            )
+        });
+    let result = &*OUTPUT;
     let error = match result {
         Ok(output) => output.write(bytes).err().map(|e| e.to_string()),
         Err(error) => Some(error.to_string()),

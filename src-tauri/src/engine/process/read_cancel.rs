@@ -182,9 +182,9 @@ pub(crate) fn without_reuse<T>(body: impl FnOnce() -> T) -> T {
 }
 
 fn registry() -> &'static Mutex<HashMap<String, ReadCancel>> {
-    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<String, ReadCancel>>> =
-        std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    static REGISTRY: std::sync::LazyLock<Mutex<HashMap<String, ReadCancel>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    &REGISTRY
 }
 
 fn id_is_usable(id: &str) -> bool {

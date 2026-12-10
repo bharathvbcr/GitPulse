@@ -29,14 +29,12 @@ pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
 /// way `run()` sizes the app's.
 #[cfg(all(test, not(feature = "gui")))]
 pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
-    use std::sync::OnceLock;
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            crate::pools::build_async_runtime(
-                std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get),
-            )
-            .expect("headless async runtime")
-        })
-        .block_on(future)
+    use std::sync::LazyLock;
+    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+        crate::pools::build_async_runtime(
+            std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get),
+        )
+        .expect("headless async runtime")
+    });
+    RUNTIME.block_on(future)
 }

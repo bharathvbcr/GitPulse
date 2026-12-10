@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2689,8 +2689,8 @@ impl Sidecar {
 /// Connections to hosted servers that a quit must settle, whoever holds them.
 #[cfg(unix)]
 fn live_hosted() -> &'static Mutex<Vec<std::sync::Weak<Sidecar>>> {
-    static LIVE: OnceLock<Mutex<Vec<std::sync::Weak<Sidecar>>>> = OnceLock::new();
-    LIVE.get_or_init(Mutex::default)
+    static LIVE: LazyLock<Mutex<Vec<std::sync::Weak<Sidecar>>>> = LazyLock::new(Mutex::default);
+    &LIVE
 }
 
 #[cfg(unix)]
@@ -2812,8 +2812,7 @@ struct Slot {
 pub(crate) type RunsLost = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 
 fn slot() -> &'static Mutex<Slot> {
-    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
-    SLOT.get_or_init(|| {
+    static SLOT: LazyLock<Mutex<Slot>> = LazyLock::new(|| {
         Mutex::new(Slot {
             sidecar: None,
             last_error: None,
@@ -2824,7 +2823,8 @@ fn slot() -> &'static Mutex<Slot> {
             hosting: None,
             runs_lost: None,
         })
-    })
+    });
+    &SLOT
 }
 
 /// The sidecar that answers the agent hook's command gate, over the app's
@@ -2837,8 +2837,7 @@ fn slot() -> &'static Mutex<Slot> {
 /// verdict) tear down the child a commit is waiting on, and the reverse. Here a
 /// fault costs only the hook lane its own child.
 fn hook_slot() -> &'static Mutex<Slot> {
-    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
-    SLOT.get_or_init(|| {
+    static SLOT: LazyLock<Mutex<Slot>> = LazyLock::new(|| {
         Mutex::new(Slot {
             sidecar: None,
             last_error: None,
@@ -2849,7 +2848,8 @@ fn hook_slot() -> &'static Mutex<Slot> {
             hosting: None,
             runs_lost: None,
         })
-    })
+    });
+    &SLOT
 }
 
 /// Which process-wide sidecar a policy verdict is asked of.

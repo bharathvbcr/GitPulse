@@ -204,12 +204,12 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 fn process_seed() -> u64 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SEED.get_or_init(|| {
+    static SEED: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
         let mut h = RandomState::new().build_hasher();
         h.write_u64(0x9E37_79B9_7F4A_7C15);
         h.finish()
-    })
+    });
+    *SEED
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);

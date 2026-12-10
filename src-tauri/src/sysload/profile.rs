@@ -29,7 +29,7 @@
 //! The `roomy` budgets are the constants GitPulse shipped with before there
 //! was a profile, so a machine with more than 16 GiB behaves as it always did.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -177,12 +177,12 @@ fn memory() -> Reading<u64> {
 
 /// Logical cores this process may use, counted once.
 fn logical_cores() -> Option<u16> {
-    static CORES: OnceLock<Option<u16>> = OnceLock::new();
-    *CORES.get_or_init(|| {
+    static CORES: LazyLock<Option<u16>> = LazyLock::new(|| {
         std::thread::available_parallelism()
             .ok()
             .map(|n| u16::try_from(n.get()).unwrap_or(u16::MAX))
-    })
+    });
+    *CORES
 }
 
 /// The profile of this machine under `choice`: [`derive`] over what the

@@ -461,10 +461,9 @@ fn is_git_checkout(path: &str) -> bool {
 /// checkout: `unresolved` extends the run and returns its length, anything else
 /// ends it. A family that never resolves shows as a count that only grows.
 fn unresolved_streak(key: &str, unresolved: bool) -> i64 {
-    static STREAKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
-        std::sync::OnceLock::new();
+    static STREAKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::LazyLock::new(Default::default);
     let mut streaks = STREAKS
-        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !unresolved {
@@ -1016,10 +1015,10 @@ struct ReflogCycle {
 }
 
 fn reflog_cycles() -> &'static std::sync::Mutex<std::collections::HashMap<String, ReflogCycle>> {
-    static CYCLES: std::sync::OnceLock<
+    static CYCLES: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, ReflogCycle>>,
-    > = std::sync::OnceLock::new();
-    CYCLES.get_or_init(Default::default)
+    > = std::sync::LazyLock::new(Default::default);
+    &CYCLES
 }
 
 /// The default branch's ref each repository's last lookup named (`None`: the
@@ -1027,8 +1026,9 @@ fn reflog_cycles() -> &'static std::sync::Mutex<std::collections::HashMap<String
 type DefaultRefs = std::collections::HashMap<String, (std::time::Instant, Option<String>)>;
 
 fn default_refs() -> &'static std::sync::Mutex<DefaultRefs> {
-    static REFS: std::sync::OnceLock<std::sync::Mutex<DefaultRefs>> = std::sync::OnceLock::new();
-    REFS.get_or_init(Default::default)
+    static REFS: std::sync::LazyLock<std::sync::Mutex<DefaultRefs>> =
+        std::sync::LazyLock::new(Default::default);
+    &REFS
 }
 
 /// What a bounded pass knows of the default branch without asking git: the
@@ -1368,10 +1368,9 @@ fn keep_reflog_cycle(ledger_repo: &str, cycle: ReflogCycle, unfinished: bool) {
 /// process that restarts begins again at 0, which costs one pass's order, not
 /// coverage.
 fn next_rotation_start(ledger_repo: &str, members: usize, window: usize) -> usize {
-    static STARTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
-        std::sync::OnceLock::new();
+    static STARTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+        std::sync::LazyLock::new(Default::default);
     let mut starts = STARTS
-        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if starts.len() >= 64 && !starts.contains_key(ledger_repo) {
@@ -1988,11 +1987,12 @@ struct SerializeState {
 }
 
 fn serialize_state() -> &'static SerializeState {
-    static STATE: std::sync::OnceLock<SerializeState> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| SerializeState {
-        running: std::sync::Mutex::new(std::collections::HashSet::new()),
-        cvar: std::sync::Condvar::new(),
-    })
+    static STATE: std::sync::LazyLock<SerializeState> =
+        std::sync::LazyLock::new(|| SerializeState {
+            running: std::sync::Mutex::new(std::collections::HashSet::new()),
+            cvar: std::sync::Condvar::new(),
+        });
+    &STATE
 }
 
 /// Passes in this process one repository's ledger is being caught up by, so

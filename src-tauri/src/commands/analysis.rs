@@ -79,8 +79,9 @@ type DepsFlights =
 /// or a re-click while one runs must join it, not start another full audit of
 /// the same repository.
 fn deps_flights() -> &'static DepsFlights {
-    static FLIGHTS: std::sync::OnceLock<DepsFlights> = std::sync::OnceLock::new();
-    FLIGHTS.get_or_init(DepsFlights::default)
+    static FLIGHTS: std::sync::LazyLock<DepsFlights> =
+        std::sync::LazyLock::new(DepsFlights::default);
+    &FLIGHTS
 }
 
 fn scan_deps_once<F>(

@@ -20,7 +20,7 @@ use crate::ipc_error::CommandError;
 use crate::lru_map::LruMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Canonical address of one checkout inside a linked-worktree family.
@@ -450,8 +450,9 @@ struct Remembered {
 const MAX_REMEMBERED_FAMILIES: usize = 256;
 
 fn remembered_families() -> &'static Mutex<LruMap<PathBuf, Remembered>> {
-    static REMEMBERED: OnceLock<Mutex<LruMap<PathBuf, Remembered>>> = OnceLock::new();
-    REMEMBERED.get_or_init(|| Mutex::new(LruMap::new(MAX_REMEMBERED_FAMILIES)))
+    static REMEMBERED: LazyLock<Mutex<LruMap<PathBuf, Remembered>>> =
+        LazyLock::new(|| Mutex::new(LruMap::new(MAX_REMEMBERED_FAMILIES)));
+    &REMEMBERED
 }
 
 /// The remembered family for `common`, if the registry is still the one it was
@@ -1264,7 +1265,7 @@ mod status_cell {
     use crate::watcher::vouch::{voucher_for, Voucher};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, TryLockError};
     use std::time::{Duration, Instant};
 
     pub(super) const MAX_CELLS: usize = 512;
@@ -1342,8 +1343,8 @@ mod status_cell {
     }
 
     fn table() -> &'static Mutex<Table> {
-        static TABLE: OnceLock<Mutex<Table>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(Table::default()))
+        static TABLE: LazyLock<Mutex<Table>> = LazyLock::new(|| Mutex::new(Table::default()));
+        &TABLE
     }
 
     fn key_for(dir: &Path) -> Key {
@@ -1805,7 +1806,7 @@ pub(crate) mod status_reads {
     use crate::engine::process::{canonicalize_plain, current_admission, Admission};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, OnceLock, PoisonError};
+    use std::sync::{LazyLock, Mutex, PoisonError};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum StatusBackend {
@@ -1816,8 +1817,9 @@ pub(crate) mod status_reads {
     type Entry = (StatusBackend, Admission);
 
     fn log() -> &'static Mutex<HashMap<PathBuf, Vec<Entry>>> {
-        static LOG: OnceLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> = OnceLock::new();
-        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+        static LOG: LazyLock<Mutex<HashMap<PathBuf, Vec<Entry>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &LOG
     }
 
     fn key(dir: &Path) -> PathBuf {
@@ -1838,8 +1840,9 @@ pub(crate) mod status_reads {
     }
 
     fn vouched_log() -> &'static Mutex<HashMap<PathBuf, usize>> {
-        static LOG: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
-        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+        static LOG: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &LOG
     }
 
     /// A kept read of `dir` was handed out on a watch's word, with no read.
@@ -2299,8 +2302,9 @@ fn shallow_token(repo: &Path) -> Option<(String, bool)> {
 }
 
 fn head_divergence_cache() -> &'static Mutex<LruMap<DivergenceKey, HeadDivergence>> {
-    static CACHE: OnceLock<Mutex<LruMap<DivergenceKey, HeadDivergence>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(LruMap::new(HEAD_DIVERGENCE_CACHE_CAPACITY)))
+    static CACHE: LazyLock<Mutex<LruMap<DivergenceKey, HeadDivergence>>> =
+        LazyLock::new(|| Mutex::new(LruMap::new(HEAD_DIVERGENCE_CACHE_CAPACITY)));
+    &CACHE
 }
 
 /// What [`measure_head_divergence`] established.
@@ -2919,8 +2923,9 @@ impl Flight {
 }
 
 fn flight_lanes() -> &'static Mutex<HashMap<FlightKey, Lane>> {
-    static LANES: OnceLock<Mutex<HashMap<FlightKey, Lane>>> = OnceLock::new();
-    LANES.get_or_init(|| Mutex::new(HashMap::new()))
+    static LANES: LazyLock<Mutex<HashMap<FlightKey, Lane>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &LANES
 }
 
 #[cfg(not(test))]
@@ -3402,7 +3407,7 @@ mod diff_stamp {
     use crate::engine::ref_cache::ChangeStamp;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     pub(super) const DIFF_STAMP_TTL: Duration = Duration::from_secs(60);
@@ -3428,8 +3433,9 @@ mod diff_stamp {
     }
 
     fn table() -> &'static Mutex<HashMap<PathBuf, Kept>> {
-        static TABLE: OnceLock<Mutex<HashMap<PathBuf, Kept>>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+        static TABLE: LazyLock<Mutex<HashMap<PathBuf, Kept>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &TABLE
     }
 
     fn key(dir: &Path) -> PathBuf {

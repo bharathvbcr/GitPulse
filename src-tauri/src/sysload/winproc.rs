@@ -843,9 +843,11 @@ pub(crate) mod sys {
     }
 
     pub(crate) fn owner_of(handle: &Handle) -> Owner {
-        static OWN: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
-        // SAFETY: GetCurrentProcess has no preconditions.
-        let own = OWN.get_or_init(|| token_user(unsafe { GetCurrentProcess() }));
+        static OWN: std::sync::LazyLock<Option<Vec<u8>>> = std::sync::LazyLock::new(|| {
+            // SAFETY: GetCurrentProcess has no preconditions.
+            token_user(unsafe { GetCurrentProcess() })
+        });
+        let own = &*OWN;
         match (token_user(handle.0), own) {
             (Some(theirs), Some(own)) if theirs == *own => Owner::Ours,
             (Some(_), Some(_)) => Owner::Other,

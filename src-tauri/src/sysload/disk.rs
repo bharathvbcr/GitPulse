@@ -126,8 +126,7 @@ pub fn block_size(_path: &Path) -> Option<u64> {
 /// `None` where it cannot be read.
 #[cfg(unix)]
 pub fn physical_memory() -> Option<u64> {
-    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *MEMORY.get_or_init(|| {
+    static MEMORY: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
         // SAFETY: sysconf has no memory preconditions.
         let (pages, page) = unsafe {
             (
@@ -139,7 +138,8 @@ pub fn physical_memory() -> Option<u64> {
             .ok()?
             .checked_mul(u64::try_from(page).ok()?)?;
         (bytes > 0).then_some(bytes)
-    })
+    });
+    *MEMORY
 }
 
 /// Windows has no reader here: the automatic floors are the fixed ones.

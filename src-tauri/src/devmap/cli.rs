@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Wall-clock budget for a cold or incremental build. Large repos can take
@@ -45,8 +45,9 @@ pub const STDOUT_CAP: usize = 8 * 1024 * 1024;
 type DebounceKey = (String, String);
 
 fn preview_debounces() -> &'static Mutex<HashMap<DebounceKey, Instant>> {
-    static MAP: OnceLock<Mutex<HashMap<DebounceKey, Instant>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    static MAP: LazyLock<Mutex<HashMap<DebounceKey, Instant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &MAP
 }
 
 #[cfg(test)]
@@ -187,8 +188,9 @@ pub struct LastGoodIndex {
 const LAST_GOOD_CAP: usize = 256;
 
 fn last_good_readings() -> &'static Mutex<HashMap<String, GoodReading>> {
-    static READINGS: OnceLock<Mutex<HashMap<String, GoodReading>>> = OnceLock::new();
-    READINGS.get_or_init(|| Mutex::new(HashMap::new()))
+    static READINGS: LazyLock<Mutex<HashMap<String, GoodReading>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &READINGS
 }
 
 struct GoodReading {
@@ -284,8 +286,8 @@ pub const PREVIEW_FANOUT_OMITTED_REASON: &str =
     "preview fan-out capped; this file was not previewed";
 
 fn build_guards() -> &'static Mutex<HashSet<String>> {
-    static GUARDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    GUARDS.get_or_init(|| Mutex::new(HashSet::new()))
+    static GUARDS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    &GUARDS
 }
 
 /// Test seam: a binary path returned ahead of every real lookup.

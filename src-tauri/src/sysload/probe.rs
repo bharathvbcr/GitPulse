@@ -420,7 +420,7 @@ mod imp {
         select_gpu_sample, BatteryReadings, GpuEntryReading, PowerSourceDesc,
     };
     use std::ffi::{CStr, CString};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     fn last_errno() -> Option<i32> {
         std::io::Error::last_os_error().raw_os_error()
@@ -491,10 +491,10 @@ mod imp {
     }
 
     pub(crate) fn boot_id() -> u64 {
-        static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *ID.get_or_init(|| {
+        static ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
             sysctl_string(c"kern.bootsessionuuid").map_or(0, |id| super::hash_boot_id(&id))
-        })
+        });
+        *ID
     }
 
     /// This boot's identity (`kern.bootsessionuuid`) as text, read in-process:
@@ -922,8 +922,7 @@ mod imp {
     }
 
     fn iohid_syms() -> Option<&'static IoHidSyms> {
-        static SYMS: OnceLock<Option<IoHidSyms>> = OnceLock::new();
-        SYMS.get_or_init(|| {
+        static SYMS: LazyLock<Option<IoHidSyms>> = LazyLock::new(|| {
             let resolve = |name: &CStr| -> Option<*mut libc::c_void> {
                 // SAFETY: `name` is a static C string and `RTLD_DEFAULT` searches linked frameworks.
                 let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
@@ -952,8 +951,8 @@ mod imp {
                     )?),
                 })
             }
-        })
-        .as_ref()
+        });
+        SYMS.as_ref()
     }
 
     struct HidClient(OwnedCf);
@@ -1531,10 +1530,10 @@ mod imp {
     }
 
     pub(crate) fn boot_id() -> u64 {
-        static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *ID.get_or_init(|| {
+        static ID: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
             read_small("/proc/sys/kernel/random/boot_id").map_or(0, |id| super::hash_boot_id(&id))
-        })
+        });
+        *ID
     }
 
     pub(super) fn set_user_initiated_qos() -> Result<(), String> {

@@ -161,8 +161,8 @@ type WorktreeScans = crate::singleflight::SingleFlight<(), Vec<String>>;
 /// The worktree paths this process last saw, and when.
 fn cached_worktrees() -> Vec<String> {
     static CACHE: WorktreeCache = std::sync::Mutex::new(None);
-    static SCANS: std::sync::OnceLock<WorktreeScans> = std::sync::OnceLock::new();
-    worktrees_cached_by(&CACHE, SCANS.get_or_init(Default::default), scan_worktrees)
+    static SCANS: std::sync::LazyLock<WorktreeScans> = std::sync::LazyLock::new(Default::default);
+    worktrees_cached_by(&CACHE, &SCANS, scan_worktrees)
 }
 
 /// [`cached_worktrees`] over an explicit cache, with the scan injected. The

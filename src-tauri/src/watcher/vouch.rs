@@ -18,14 +18,14 @@
 use super::filter::EventFilter;
 use super::WatcherState;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Instant;
 
 /// The watcher states whose sessions may vouch: at most the app's tab watches
 /// and its scan watches.
 fn installed() -> &'static Mutex<Vec<WatcherState>> {
-    static INSTALLED: OnceLock<Mutex<Vec<WatcherState>>> = OnceLock::new();
-    INSTALLED.get_or_init(|| Mutex::new(Vec::new()))
+    static INSTALLED: LazyLock<Mutex<Vec<WatcherState>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    &INSTALLED
 }
 
 /// Lets `state`'s live watches vouch for the worktrees they cover. Installing
@@ -149,11 +149,12 @@ pub(crate) mod test_seam {
     use super::EventFilter;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
     fn armed_map() -> &'static Mutex<HashMap<PathBuf, Arc<EventFilter>>> {
-        static ARMED: OnceLock<Mutex<HashMap<PathBuf, Arc<EventFilter>>>> = OnceLock::new();
-        ARMED.get_or_init(|| Mutex::new(HashMap::new()))
+        static ARMED: LazyLock<Mutex<HashMap<PathBuf, Arc<EventFilter>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &ARMED
     }
 
     pub(super) fn armed(canonical: &Path) -> Option<Arc<EventFilter>> {

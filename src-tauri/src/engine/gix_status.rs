@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gix::bstr::{BStr, BString};
@@ -44,8 +44,7 @@ struct StatusSemaphore {
 
 impl StatusSemaphore {
     fn global() -> &'static Self {
-        static SEM: OnceLock<StatusSemaphore> = OnceLock::new();
-        SEM.get_or_init(|| {
+        static SEM: LazyLock<StatusSemaphore> = LazyLock::new(|| {
             let cap = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4)
@@ -55,7 +54,8 @@ impl StatusSemaphore {
                 cap,
                 ready: Condvar::new(),
             }
-        })
+        });
+        &SEM
     }
 
     fn acquire(
@@ -137,8 +137,7 @@ struct DeadlineWatcher {
 
 impl DeadlineWatcher {
     fn global() -> &'static Arc<Self> {
-        static WATCHER: OnceLock<Arc<DeadlineWatcher>> = OnceLock::new();
-        WATCHER.get_or_init(|| {
+        static WATCHER: LazyLock<Arc<DeadlineWatcher>> = LazyLock::new(|| {
             let watcher = Arc::new(DeadlineWatcher {
                 state: Mutex::new(WatcherState {
                     due: BTreeMap::new(),
@@ -157,7 +156,8 @@ impl DeadlineWatcher {
                 log::warn!("failed to spawn gitpulse-gix-deadline thread: {err}");
             }
             watcher
-        })
+        });
+        &WATCHER
     }
 
     fn register(

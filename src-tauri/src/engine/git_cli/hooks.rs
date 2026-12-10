@@ -14,7 +14,7 @@ use crate::engine::process::{with_spawn_source, ProcessObserver, DEFAULT_TIMEOUT
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Deadline for a hook-running git subcommand (see [`hooks_run_by`]): 20
@@ -204,8 +204,8 @@ struct Registry {
 }
 
 fn registry() -> &'static Registry {
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(Registry::default)
+    static REGISTRY: LazyLock<Registry> = LazyLock::new(Registry::default);
+    &REGISTRY
 }
 
 /// One hook-running child in `repo`, registered for [`cancel`] while it

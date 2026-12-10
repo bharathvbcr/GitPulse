@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(unix)]
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(unix)]
@@ -176,11 +176,11 @@ pub(crate) enum Support {
 #[cfg(unix)]
 pub(crate) fn probe_support(binary: &str) -> Support {
     type Cache = Mutex<HashMap<(String, u64, i64), Support>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+    static CACHE: LazyLock<Cache> = LazyLock::new(Mutex::default);
     let key = std::fs::metadata(binary)
         .map(|meta| (binary.to_string(), meta.len(), meta.mtime()))
         .ok();
-    let cache = CACHE.get_or_init(Mutex::default);
+    let cache = &*CACHE;
     if let Some(key) = &key {
         if let Some(known) = crate::supervisor::lock_or_recover(cache).get(key) {
             return known.clone();

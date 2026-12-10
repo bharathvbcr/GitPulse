@@ -30,7 +30,7 @@ use crate::storage::repo_tuning::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Git's own output for a config write or `maintenance start` is a line or two.
@@ -41,18 +41,19 @@ const STOP_INTENT_LIFETIME: Duration = Duration::from_secs(5);
 type Flight = Result<TuningOutcome, CommandError>;
 
 fn flights() -> &'static SingleFlight<PathBuf, Flight> {
-    static FLIGHTS: OnceLock<SingleFlight<PathBuf, Flight>> = OnceLock::new();
-    FLIGHTS.get_or_init(Default::default)
+    static FLIGHTS: LazyLock<SingleFlight<PathBuf, Flight>> = LazyLock::new(Default::default);
+    &FLIGHTS
 }
 
 fn cancels() -> &'static Mutex<HashMap<PathBuf, Arc<AtomicBool>>> {
-    static CANCELS: OnceLock<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>> = OnceLock::new();
-    CANCELS.get_or_init(Default::default)
+    static CANCELS: LazyLock<Mutex<HashMap<PathBuf, Arc<AtomicBool>>>> =
+        LazyLock::new(Default::default);
+    &CANCELS
 }
 
 fn stop_intents() -> &'static Mutex<HashMap<PathBuf, Instant>> {
-    static INTENTS: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
-    INTENTS.get_or_init(Default::default)
+    static INTENTS: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Default::default);
+    &INTENTS
 }
 
 /// The change set of the apply running (or about to run) in each common dir,
@@ -62,8 +63,8 @@ fn stop_intents() -> &'static Mutex<HashMap<PathBuf, Instant>> {
 type RunningSets = Mutex<HashMap<PathBuf, (Vec<TuningChange>, usize)>>;
 
 fn running_sets() -> &'static RunningSets {
-    static SETS: OnceLock<RunningSets> = OnceLock::new();
-    SETS.get_or_init(Default::default)
+    static SETS: LazyLock<RunningSets> = LazyLock::new(Default::default);
+    &SETS
 }
 
 /// Holds a claim on `common`'s running set until dropped.

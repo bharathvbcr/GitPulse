@@ -54,7 +54,7 @@ pub use freshness::{
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
@@ -379,8 +379,7 @@ fn writer_too_old(db_path: &Path, stamped: i64) -> LedgerError {
 /// recognised here would be an object the fast path never checks, so the
 /// parse is counted against the batch in a test.
 fn schema_object_names() -> &'static [&'static str] {
-    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
         const PREFIXES: [&str; 3] = [
             "CREATE TABLE IF NOT EXISTS ",
             "CREATE INDEX IF NOT EXISTS ",
@@ -399,7 +398,8 @@ fn schema_object_names() -> &'static [&'static str] {
                 Some(&rest[..end])
             })
             .collect()
-    })
+    });
+    &NAMES
 }
 
 /// Whether every table and index [`SCHEMA`] creates already exists in `conn`.
@@ -1124,8 +1124,8 @@ const IDLE_CLOSE_AFTER: std::time::Duration = std::time::Duration::from_secs(60)
 
 /// Milliseconds since the first call in this process, never going backwards.
 fn idle_clock_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    let start = *START.get_or_init(std::time::Instant::now);
+    static START: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    let start = *START;
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -1287,8 +1287,8 @@ fn prune_departed(reg: &mut HashMap<PathBuf, std::sync::Arc<Slot>>) {
 
 /// One connection per repository, opened once.
 pub(crate) fn registry() -> &'static Registry {
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    static REGISTRY: LazyLock<Registry> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    &REGISTRY
 }
 
 /// Best-effort bounded idle trim across already-open repository ledger
@@ -1324,8 +1324,8 @@ pub(crate) fn trim_idle() -> usize {
 /// canonical key used by the connection registry, so aliases of one checkout
 /// cannot split its count.
 fn dropped_registry() -> &'static DroppedRegistry {
-    static DROPPED: OnceLock<DroppedRegistry> = OnceLock::new();
-    DROPPED.get_or_init(|| Mutex::new(HashMap::new()))
+    static DROPPED: LazyLock<DroppedRegistry> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    &DROPPED
 }
 
 fn record_dropped_append(repo_path: &str) {
@@ -1351,8 +1351,8 @@ pub(crate) fn record_catch_up_failure(repo_path: &str) {
 
 /// [`record_catch_up_failure`]'s counts, by canonical database path.
 fn catch_up_failure_registry() -> &'static DroppedRegistry {
-    static FAILURES: OnceLock<DroppedRegistry> = OnceLock::new();
-    FAILURES.get_or_init(|| Mutex::new(HashMap::new()))
+    static FAILURES: LazyLock<DroppedRegistry> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    &FAILURES
 }
 
 fn catch_up_failures(repo_path: &str) -> u64 {
@@ -2318,8 +2318,9 @@ fn insert_transcript_row(
     conn: &Connection,
     event: &Prepared,
 ) -> Result<TranscriptInsert, LedgerError> {
-    static SQL: OnceLock<String> = OnceLock::new();
-    let sql = SQL.get_or_init(|| format!("{INSERT_SQL} ON CONFLICT(ulid) DO NOTHING"));
+    static SQL: LazyLock<String> =
+        LazyLock::new(|| format!("{INSERT_SQL} ON CONFLICT(ulid) DO NOTHING"));
+    let sql = &*SQL;
     if let Some(id) = insert_with(conn, event, sql)? {
         return Ok(TranscriptInsert::Recorded(id));
     }
@@ -3995,8 +3996,9 @@ type FamilyKeys = Mutex<crate::lru_map::LruMap<(PathBuf, String), String>>;
 
 #[cfg(not(test))]
 fn family_keys() -> &'static FamilyKeys {
-    static KEYS: OnceLock<FamilyKeys> = OnceLock::new();
-    KEYS.get_or_init(|| Mutex::new(crate::lru_map::LruMap::new(MAX_FAMILY_KEYS)))
+    static KEYS: LazyLock<FamilyKeys> =
+        LazyLock::new(|| Mutex::new(crate::lru_map::LruMap::new(MAX_FAMILY_KEYS)));
+    &KEYS
 }
 
 /// One memo per test thread, so a test that stands in for a fresh process
@@ -4974,8 +4976,9 @@ const PRUNE_CLEAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 
 /// When each ledger, by database path, was last found with nothing to prune.
 fn prune_clean_at() -> &'static Mutex<HashMap<PathBuf, std::time::Instant>> {
-    static CLEAN: OnceLock<Mutex<HashMap<PathBuf, std::time::Instant>>> = OnceLock::new();
-    CLEAN.get_or_init(|| Mutex::new(HashMap::new()))
+    static CLEAN: LazyLock<Mutex<HashMap<PathBuf, std::time::Instant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CLEAN
 }
 
 fn prune_with_policy(

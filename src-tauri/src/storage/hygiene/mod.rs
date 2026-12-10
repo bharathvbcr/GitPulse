@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,7 +95,7 @@ impl Drop for ActivePlan<'_> {
     }
 }
 
-static PLANS: OnceLock<Mutex<Plans>> = OnceLock::new();
+static PLANS: LazyLock<Mutex<Plans>> = LazyLock::new(|| Mutex::new(Plans::default()));
 static EXECUTION: Mutex<()> = Mutex::new(());
 static PREPARATION: Mutex<()> = Mutex::new(());
 static INVENTORY: Mutex<()> = Mutex::new(());
@@ -111,7 +111,7 @@ impl ProcessObserver for Cancellation<'_> {
 }
 
 fn plans() -> &'static Mutex<Plans> {
-    PLANS.get_or_init(|| Mutex::new(Plans::default()))
+    &PLANS
 }
 
 /// The plan store, recovering from a poisoned lock. One poison policy for

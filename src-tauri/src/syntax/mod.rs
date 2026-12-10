@@ -7,7 +7,7 @@
 //! to a cached `syntect::parsing::SyntaxSet` (pure-Rust `fancy-regex` engine)
 //! mapping TextMate scopes onto the shared frontend token palette.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use markdev_highlight::{
     highlight_checked, supports_checked, HighlightError, HighlightKind, MAX_HIGHLIGHT_CODE_BYTES,
@@ -90,8 +90,8 @@ fn normalized_language(language: &str) -> Result<String, String> {
 }
 
 fn syntax_set() -> &'static SyntaxSet {
-    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+    static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
+    &SYNTAX_SET
 }
 
 fn find_syntect_syntax<'a>(ss: &'a SyntaxSet, key: &str) -> Option<&'a SyntaxReference> {
@@ -175,8 +175,7 @@ struct ScopeMatcher {
 }
 
 fn scope_matcher() -> &'static ScopeMatcher {
-    static MATCHER: OnceLock<ScopeMatcher> = OnceLock::new();
-    MATCHER.get_or_init(|| {
+    static MATCHER: LazyLock<ScopeMatcher> = LazyLock::new(|| {
         let s = |name: &str| Scope::new(name).expect("static valid syntect scope");
         ScopeMatcher {
             comment: s("comment"),
@@ -213,7 +212,8 @@ fn scope_matcher() -> &'static ScopeMatcher {
             markup_bold: s("markup.bold"),
             markup_italic: s("markup.italic"),
         }
-    })
+    });
+    &MATCHER
 }
 
 fn kind_from_scope_stack(stack: &[Scope]) -> Option<&'static str> {

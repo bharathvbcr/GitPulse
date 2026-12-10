@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 /// How this call decides whether `merge-tree` can write a tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,8 +424,9 @@ static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const MAX_VERIFIED_CANDIDATE_CACHE: usize = 256;
 
 fn verified_candidates() -> &'static Mutex<VecDeque<(PathBuf, String)>> {
-    static VERIFIED: OnceLock<Mutex<VecDeque<(PathBuf, String)>>> = OnceLock::new();
-    VERIFIED.get_or_init(|| Mutex::new(VecDeque::new()))
+    static VERIFIED: LazyLock<Mutex<VecDeque<(PathBuf, String)>>> =
+        LazyLock::new(|| Mutex::new(VecDeque::new()));
+    &VERIFIED
 }
 
 fn verified_repo_key(repo: &Path) -> PathBuf {

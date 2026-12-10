@@ -20,7 +20,7 @@
 //! keeps a second copy. `scripts/fixtures/sanitize-cases.json` is the readable
 //! table both sides are also tested against, row by row.
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Longest text handed to an OS banner, in characters.
 pub(super) const MAX_TEXT_CHARS: usize = 240;
@@ -31,8 +31,7 @@ struct Classes {
 }
 
 fn classes() -> &'static Classes {
-    static CLASSES: OnceLock<Classes> = OnceLock::new();
-    CLASSES.get_or_init(|| {
+    static CLASSES: LazyLock<Classes> = LazyLock::new(|| {
         let table: serde_json::Value = serde_json::from_str(include_str!(
             "../../../scripts/fixtures/hidden-codepoints.json"
         ))
@@ -57,7 +56,8 @@ fn classes() -> &'static Classes {
             drop: ranges("drop"),
             space: ranges("space"),
         }
-    })
+    });
+    &CLASSES
 }
 
 /// Whether `ranges`, sorted and disjoint, holds `c`.

@@ -6,13 +6,13 @@ pub mod watcher;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 static SAFE_MODE: AtomicBool = AtomicBool::new(false);
-static SAFE_MODE_REASON: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static SAFE_MODE_REASON: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn reason_lock() -> &'static Mutex<Option<String>> {
-    SAFE_MODE_REASON.get_or_init(|| Mutex::new(None))
+    &SAFE_MODE_REASON
 }
 
 pub fn set_safe_mode(on: bool, reason: Option<String>) {

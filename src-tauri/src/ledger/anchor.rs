@@ -73,7 +73,7 @@
 use crate::ipc_error::CommandError;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rusqlite::types::ValueRef;
@@ -875,8 +875,9 @@ impl Default for Probed {
 }
 
 fn prober() -> &'static Prober {
-    static PROBER: OnceLock<Prober> = OnceLock::new();
-    PROBER.get_or_init(|| Prober::new(OCCUPIED_BUDGET, Arc::new(repository_at)))
+    static PROBER: LazyLock<Prober> =
+        LazyLock::new(|| Prober::new(OCCUPIED_BUDGET, Arc::new(repository_at)));
+    &PROBER
 }
 
 fn record(
@@ -934,8 +935,9 @@ impl State {
 }
 
 fn states() -> &'static Mutex<std::collections::HashMap<PathBuf, State>> {
-    static STATES: OnceLock<Mutex<std::collections::HashMap<PathBuf, State>>> = OnceLock::new();
-    STATES.get_or_init(Default::default)
+    static STATES: LazyLock<Mutex<std::collections::HashMap<PathBuf, State>>> =
+        LazyLock::new(Default::default);
+    &STATES
 }
 
 /// Makes the ledger of `repo_path` carry its repository's identity, and takes

@@ -444,7 +444,7 @@ mod imp {
     use objc2::{msg_send, sel};
     use objc2_foundation::{NSArray, NSNumber};
     use std::ffi::{c_void, CStr, CString};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     const DISPLAY_SERVICES_PATH: &str =
         "/System/Library/PrivateFrameworks/DisplayServices.framework/Versions/Current/DisplayServices";
@@ -549,7 +549,8 @@ mod imp {
     unsafe impl Send for DisplayServicesFns {}
     unsafe impl Sync for DisplayServicesFns {}
 
-    static DISPLAY_SERVICES: OnceLock<Result<DisplayServicesFns, String>> = OnceLock::new();
+    static DISPLAY_SERVICES: LazyLock<Result<DisplayServicesFns, String>> =
+        LazyLock::new(resolve_display_services);
 
     fn dlerror_string() -> String {
         // SAFETY: `dlerror` returns null or a C error string.
@@ -654,10 +655,7 @@ mod imp {
         }
 
         fn get_brightness(&self) -> Result<f32, String> {
-            let fns = DISPLAY_SERVICES
-                .get_or_init(resolve_display_services)
-                .as_ref()
-                .map_err(Clone::clone)?;
+            let fns = DISPLAY_SERVICES.as_ref().map_err(Clone::clone)?;
             let id = builtin_display_id()
                 .ok_or_else(|| "No online built-in display found".to_string())?;
             let mut value: f32 = 0.0;
@@ -673,10 +671,7 @@ mod imp {
         }
 
         fn set_brightness(&self, level: f32) -> Result<(), String> {
-            let fns = DISPLAY_SERVICES
-                .get_or_init(resolve_display_services)
-                .as_ref()
-                .map_err(Clone::clone)?;
+            let fns = DISPLAY_SERVICES.as_ref().map_err(Clone::clone)?;
             let id = builtin_display_id()
                 .ok_or_else(|| "No online built-in display found".to_string())?;
             let clamped = level.clamp(0.0, 1.0);
@@ -752,63 +747,59 @@ mod imp {
         }
     }
 
-    static CORE_BRIGHTNESS_READY: OnceLock<Result<(), String>> = OnceLock::new();
+    static CORE_BRIGHTNESS_READY: LazyLock<Result<(), String>> = LazyLock::new(|| {
+        let path_c = CString::new(CORE_BRIGHTNESS_PATH)
+            .map_err(|_| "CoreBrightness path contains NUL".to_string())?;
+        // SAFETY: lazy load of CoreBrightness.framework kept resident.
+        let handle = unsafe { libc::dlopen(path_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            return Err(format!(
+                "Could not load CoreBrightness.framework: {}",
+                dlerror_string()
+            ));
+        }
+        let cls = AnyClass::get(c"KeyboardBrightnessClient").ok_or_else(|| {
+            "CoreBrightness KeyboardBrightnessClient class is unavailable".to_string()
+        })?;
+
+        let check = |sel_name: &'static str,
+                     sel: objc2::runtime::Sel|
+         -> Result<(&'static str, String), String> {
+            let method = cls
+                .instance_method(sel)
+                .ok_or_else(|| format!("KeyboardBrightnessClient missing method {sel_name}"))?;
+            // SAFETY: `method` is a valid non-null runtime Method pointer.
+            let raw_enc = unsafe { objc2::ffi::method_getTypeEncoding(method as *const _) };
+            if raw_enc.is_null() {
+                return Err(format!(
+                    "KeyboardBrightnessClient {sel_name} returned null type encoding"
+                ));
+            }
+            // SAFETY: `method_getTypeEncoding` returns a NUL-terminated C string.
+            let enc = unsafe { CStr::from_ptr(raw_enc) }.to_str().map_err(|_| {
+                format!("KeyboardBrightnessClient {sel_name} encoding is not UTF-8")
+            })?;
+            Ok((sel_name, enc.to_owned()))
+        };
+
+        let pairs = [
+            check("brightnessForKeyboard:", sel!(brightnessForKeyboard:))?,
+            check(
+                "setBrightness:forKeyboard:",
+                sel!(setBrightness:forKeyboard:),
+            )?,
+            check(
+                "isAutoBrightnessEnabledForKeyboard:",
+                sel!(isAutoBrightnessEnabledForKeyboard:),
+            )?,
+            check("isKeyboardBuiltIn:", sel!(isKeyboardBuiltIn:))?,
+        ];
+        let refs: Vec<(&str, &str)> = pairs.iter().map(|(n, e)| (*n, e.as_str())).collect();
+        validate_keyboard_client_encodings(&refs)
+    });
 
     fn ensure_keyboard_brightness_client_verified() -> Result<&'static AnyClass, String> {
-        CORE_BRIGHTNESS_READY
-            .get_or_init(|| {
-                let path_c = CString::new(CORE_BRIGHTNESS_PATH)
-                    .map_err(|_| "CoreBrightness path contains NUL".to_string())?;
-                // SAFETY: lazy load of CoreBrightness.framework kept resident.
-                let handle =
-                    unsafe { libc::dlopen(path_c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
-                if handle.is_null() {
-                    return Err(format!(
-                        "Could not load CoreBrightness.framework: {}",
-                        dlerror_string()
-                    ));
-                }
-                let cls = AnyClass::get(c"KeyboardBrightnessClient").ok_or_else(|| {
-                    "CoreBrightness KeyboardBrightnessClient class is unavailable".to_string()
-                })?;
-
-                let check = |sel_name: &'static str,
-                             sel: objc2::runtime::Sel|
-                 -> Result<(&'static str, String), String> {
-                    let method = cls.instance_method(sel).ok_or_else(|| {
-                        format!("KeyboardBrightnessClient missing method {sel_name}")
-                    })?;
-                    // SAFETY: `method` is a valid non-null runtime Method pointer.
-                    let raw_enc = unsafe { objc2::ffi::method_getTypeEncoding(method as *const _) };
-                    if raw_enc.is_null() {
-                        return Err(format!(
-                            "KeyboardBrightnessClient {sel_name} returned null type encoding"
-                        ));
-                    }
-                    // SAFETY: `method_getTypeEncoding` returns a NUL-terminated C string.
-                    let enc = unsafe { CStr::from_ptr(raw_enc) }.to_str().map_err(|_| {
-                        format!("KeyboardBrightnessClient {sel_name} encoding is not UTF-8")
-                    })?;
-                    Ok((sel_name, enc.to_owned()))
-                };
-
-                let pairs = [
-                    check("brightnessForKeyboard:", sel!(brightnessForKeyboard:))?,
-                    check(
-                        "setBrightness:forKeyboard:",
-                        sel!(setBrightness:forKeyboard:),
-                    )?,
-                    check(
-                        "isAutoBrightnessEnabledForKeyboard:",
-                        sel!(isAutoBrightnessEnabledForKeyboard:),
-                    )?,
-                    check("isKeyboardBuiltIn:", sel!(isKeyboardBuiltIn:))?,
-                ];
-                let refs: Vec<(&str, &str)> = pairs.iter().map(|(n, e)| (*n, e.as_str())).collect();
-                validate_keyboard_client_encodings(&refs)
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
+        CORE_BRIGHTNESS_READY.as_ref().map_err(Clone::clone)?;
 
         AnyClass::get(c"KeyboardBrightnessClient")
             .ok_or_else(|| "KeyboardBrightnessClient class disappeared".to_string())

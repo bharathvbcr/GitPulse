@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Reserved ref prefix under which conflict proposals are persisted.
@@ -1382,9 +1382,9 @@ impl BranchSweepCoordinator {
 type BranchSweepMap = Mutex<HashMap<(PathBuf, String), Arc<BranchSweepCoordinator>>>;
 
 fn coordinator_for(repo: &Path, branch_hash: &str) -> Arc<BranchSweepCoordinator> {
-    static COORDS: OnceLock<BranchSweepMap> = OnceLock::new();
+    static COORDS: LazyLock<BranchSweepMap> = LazyLock::new(|| Mutex::new(HashMap::new()));
     let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
-    let map = COORDS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = &*COORDS;
     let mut guard = map
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

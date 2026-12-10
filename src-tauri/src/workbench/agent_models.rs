@@ -318,23 +318,21 @@ fn listed_models(
     refresh: bool,
     list: impl FnOnce() -> Result<CapturedOutput, CommandError>,
 ) -> AgentModelCatalog {
-    static FLIGHTS: std::sync::OnceLock<
+    static FLIGHTS: std::sync::LazyLock<
         crate::singleflight::SingleFlight<String, AgentModelCatalog>,
-    > = std::sync::OnceLock::new();
+    > = std::sync::LazyLock::new(Default::default);
     if !refresh {
         if let Some(hit) = cached(launcher) {
             return hit;
         }
     }
-    FLIGHTS
-        .get_or_init(Default::default)
-        .run(launcher.to_owned(), || {
-            let answer = agy_catalog(list());
-            crate::supervisor::lock_or_recover(&CACHE)
-                .get_or_insert_with(HashMap::new)
-                .insert(launcher.to_owned(), (Instant::now(), answer.clone()));
-            answer
-        })
+    FLIGHTS.run(launcher.to_owned(), || {
+        let answer = agy_catalog(list());
+        crate::supervisor::lock_or_recover(&CACHE)
+            .get_or_insert_with(HashMap::new)
+            .insert(launcher.to_owned(), (Instant::now(), answer.clone()));
+        answer
+    })
 }
 
 /// A fresh cached answer for `launcher`, marked as cached.

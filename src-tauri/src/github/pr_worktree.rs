@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// Why opening a pull request worktree stopped before anything was left behind.
@@ -278,8 +278,8 @@ pub fn open_pull_request_worktree(
 /// idle entries once it grows, as the repository mutation registry does.
 fn pull_request_open_lock(main_checkout: &Path, number: u64) -> Arc<Mutex<()>> {
     type OpenLocks = Mutex<HashMap<(PathBuf, u64), Arc<Mutex<()>>>>;
-    static REGISTRY: OnceLock<OpenLocks> = OnceLock::new();
-    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    static REGISTRY: LazyLock<OpenLocks> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let registry = &*REGISTRY;
     let key = (
         main_checkout
             .canonicalize()

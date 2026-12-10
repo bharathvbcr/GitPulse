@@ -27,7 +27,7 @@ use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 /// Maximum files returned by [`list_folder_files`] before truncating.
 pub const MAX_FOLDER_FILES: usize = 50_000;
@@ -90,8 +90,9 @@ impl BrowseFolderRegistry {
 }
 
 fn registry() -> &'static Mutex<BrowseFolderRegistry> {
-    static REGISTRY: OnceLock<Mutex<BrowseFolderRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(BrowseFolderRegistry::new()))
+    static REGISTRY: LazyLock<Mutex<BrowseFolderRegistry>> =
+        LazyLock::new(|| Mutex::new(BrowseFolderRegistry::new()));
+    &REGISTRY
 }
 
 fn register_folder(canonical: &Path) {

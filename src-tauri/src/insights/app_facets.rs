@@ -29,7 +29,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -223,8 +223,9 @@ impl AbandonedTracker {
 static APP_TRACKER: AbandonedTracker = AbandonedTracker::new(&ABANDONED);
 
 fn last_facets_cache() -> &'static Mutex<HashMap<String, (Instant, AppFacets)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, AppFacets)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    static CACHE: LazyLock<Mutex<HashMap<String, (Instant, AppFacets)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CACHE
 }
 
 fn remember_clean_facets(repo: &str, facets: &AppFacets) {

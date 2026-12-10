@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest message stored directly in a mailbox file, in bytes of UTF-8.
@@ -251,8 +251,8 @@ impl HumanIssuanceLedger {
 
 /// Process-wide in-memory human-issuance ledger held by the control-plane owner.
 pub(crate) fn process_human_issuance_ledger() -> &'static HumanIssuanceLedger {
-    static LEDGER: OnceLock<HumanIssuanceLedger> = OnceLock::new();
-    LEDGER.get_or_init(HumanIssuanceLedger::new)
+    static LEDGER: LazyLock<HumanIssuanceLedger> = LazyLock::new(HumanIssuanceLedger::new);
+    &LEDGER
 }
 
 /// Verifies whether a `HumanConfirmed` mailbox envelope was genuinely issued

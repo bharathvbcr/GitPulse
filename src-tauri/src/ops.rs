@@ -7,7 +7,7 @@
 
 use crate::ipc_error::CommandError;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -450,13 +450,13 @@ fn parse_commit_review_log(output: &str) -> Vec<(String, String)> {
 }
 
 fn release_tag_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$",
         )
         .expect("release tag regex is valid")
-    })
+    });
+    &RE
 }
 
 pub fn validate_release_tag(tag: &str) -> Result<(), CommandError> {

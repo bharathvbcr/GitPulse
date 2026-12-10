@@ -127,7 +127,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::Arc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 /// The file name inside GitPulse's config directory.
 pub const SOCKET_NAME: &str = "agent-notify.sock";
@@ -231,8 +231,7 @@ struct State {
 }
 
 fn state() -> &'static State {
-    static STATE: OnceLock<State> = OnceLock::new();
-    STATE.get_or_init(|| State {
+    static STATE: LazyLock<State> = LazyLock::new(|| State {
         listening: AtomicBool::new(false),
         generation: AtomicU64::new(0),
         path: Mutex::new(None),
@@ -246,7 +245,8 @@ fn state() -> &'static State {
         live_loops: AtomicUsize::new(0),
         #[cfg(unix)]
         open_connections: AtomicUsize::new(0),
-    })
+    });
+    &STATE
 }
 
 pub fn status() -> BridgeStatus {

@@ -16,7 +16,7 @@
 //! retried, loudly, on the next read.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::FileId;
@@ -78,8 +78,9 @@ const MAX_ANCHORS: usize = 64;
 const MAX_SOURCES: usize = 1024;
 
 fn imported() -> &'static Mutex<LruMap<PathBuf, Imported>> {
-    static IMPORTED: OnceLock<Mutex<LruMap<PathBuf, Imported>>> = OnceLock::new();
-    IMPORTED.get_or_init(|| Mutex::new(LruMap::new(MAX_ANCHORS)))
+    static IMPORTED: LazyLock<Mutex<LruMap<PathBuf, Imported>>> =
+        LazyLock::new(|| Mutex::new(LruMap::new(MAX_ANCHORS)));
+    &IMPORTED
 }
 
 /// Whether `source` is exactly as it was when its last complete import into

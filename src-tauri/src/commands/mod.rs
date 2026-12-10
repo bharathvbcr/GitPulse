@@ -188,12 +188,12 @@ where
     T: Send + 'static,
 {
     use crate::engine::process::Admission;
-    static PERMITS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
-    let permits = PERMITS.get_or_init(|| {
+    static PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
         tokio::sync::Semaphore::new(
             pool_limit(Admission::Background).expect("background work is limited"),
         )
     });
+    let permits = &*PERMITS;
     // The semaphore is never closed, so acquiring cannot fail.
     let _permit = permits
         .acquire()

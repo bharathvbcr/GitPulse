@@ -109,7 +109,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long the registered shutdown hook may run before the sweep goes ahead
@@ -264,8 +264,9 @@ const MAX_KILL_ATTEMPTS: u32 = 3;
 type Slot = Arc<Entry>;
 
 fn registry() -> &'static Mutex<BTreeMap<u64, Slot>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<u64, Slot>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+    static REGISTRY: LazyLock<Mutex<BTreeMap<u64, Slot>>> =
+        LazyLock::new(|| Mutex::new(BTreeMap::new()));
+    &REGISTRY
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
