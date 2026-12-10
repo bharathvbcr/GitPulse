@@ -971,9 +971,38 @@ jobs:
           }
 
           const uploadPrefix = `https://uploads.github.com/repos/${repo}/releases/${releaseId}/assets`;
-          const release = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-          if (release.draft !== true || release.upload_url !== `${uploadPrefix}{?name,label}`) {
-            throw new Error(`Refusing upload: draft=${String(release.draft)} upload_url=${String(release.upload_url)}`);
+          const fetchDraft = () => {
+            const res = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+            if (res.error || res.status !== 0) {
+              throw new Error(`Failed to fetch draft release ${releaseId}: ${res.error?.message ?? res.stderr}`);
+            }
+            const draft = JSON.parse(res.stdout);
+            if (draft.draft !== true || draft.upload_url !== `${uploadPrefix}{?name,label}`) {
+              throw new Error(`Refusing upload: draft=${String(draft.draft)} upload_url=${String(draft.upload_url)}`);
+            }
+            return draft;
+          };
+          const deleteAsset = (asset) => {
+            if (typeof asset?.id !== "number" || !Number.isSafeInteger(asset.id) || asset.id <= 0) {
+              throw new Error(`Release asset ID is missing or invalid for ${String(asset?.name)}`);
+            }
+            const res = spawnSync("gh", [
+              "api", "--include", "--method", "DELETE",
+              `repos/${repo}/releases/assets/${asset.id}`,
+            ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+            const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
+            if (status === 404 && !res.error) return;
+            if (res.error || res.status !== 0 || status < 200 || status >= 300) {
+              throw new Error(`Failed to delete leftover asset ${asset.name} (${asset.id}, status=${status}): ${res.error?.message ?? res.stderr}`);
+            }
+          };
+
+          const release = fetchDraft();
+          const stagedNames = new Set(actual);
+          for (const asset of Array.isArray(release.assets) ? release.assets : []) {
+            if (stagedNames.has(asset?.name)) {
+              deleteAsset(asset);
+            }
           }
 
           for (const name of actual) {
@@ -987,19 +1016,22 @@ jobs:
                 "--input", filePath,
               ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
               const status = Number(/^HTTP\/[\d.]+ (\d{3})\b/.exec(res.stdout ?? "")?.[1] ?? 0);
-              if (res.status === 0 && status >= 200 && status < 300) {
+              if (!res.error && res.status === 0 && status >= 200 && status < 300) {
                 console.log(`Uploaded ${name} (HTTP ${status})`);
                 uploaded = true;
                 break;
               }
-              if (attempt === 3 || (status >= 400 && status < 500 && status !== 429)) {
-                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.stderr}`);
+              const isTransient = status === 0 || status === 408 || status === 429 || status >= 500;
+              if (attempt === 3 || (!isTransient && status !== 422)) {
+                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.error?.message ?? res.stderr}`);
               }
-              const current = JSON.parse(spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8" }).stdout);
-              for (const asset of current.assets ?? []) {
-                if (asset.name === name && typeof asset.id === "number") {
-                  spawnSync("gh", ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${asset.id}`], { encoding: "utf8" });
-                }
+              const current = fetchDraft();
+              const conflicting = (Array.isArray(current.assets) ? current.assets : []).filter((asset) => asset?.name === name);
+              if (status === 422 && conflicting.length === 0) {
+                throw new Error(`Upload failed for ${name} (attempt ${attempt}, status=${status}): ${res.error?.message ?? res.stderr}`);
+              }
+              for (const asset of conflicting) {
+                deleteAsset(asset);
               }
             }
             if (!uploaded) throw new Error(`Upload failed for ${name}`);

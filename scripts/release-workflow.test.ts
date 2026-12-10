@@ -3,10 +3,10 @@ import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -285,6 +285,226 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(publish).toContain("node scripts/release-state.mjs check");
   expect(publish).not.toMatch(/^\s+tagName:/m);
   expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
+});
+
+/** Extracts the inline Node upload script from the `publish` job in release.yml. */
+function extractPublishUploadScript(): string {
+  const publish = job("publish");
+  const match = /node --input-type=module - <<'NODE'\n([\s\S]*?)\n {10}NODE/.exec(publish);
+  expect(match, "publish job must contain the inline Node upload script").not.toBeNull();
+  return match![1].replace(/^ {10}/gm, "");
+}
+
+it("cleans leftover installer assets before uploading and recovers from HTTP 408 and colliding HTTP 422 in publish", () => {
+  const script = extractPublishUploadScript();
+  // Initial draft fetch checks gh exit status before parsing JSON.
+  expect(script).toContain("if (res.error || res.status !== 0)");
+  // Asset deletion validates positive safe integer IDs and tolerates HTTP 404.
+  expect(script).toContain("!Number.isSafeInteger(asset.id) || asset.id <= 0");
+  expect(script).toContain("if (status === 404 && !res.error) return;");
+  // Pre-upload cleanup scans release.assets against stagedNames before the upload loop.
+  const cleanupIdx = script.indexOf("const stagedNames = new Set(actual);");
+  const uploadLoopIdx = script.indexOf("for (const name of actual)");
+  expect(cleanupIdx).toBeGreaterThan(-1);
+  expect(uploadLoopIdx).toBeGreaterThan(cleanupIdx);
+  // Transient check includes status 0, HTTP 408, HTTP 429, and HTTP 5xx.
+  expect(script).toContain("status === 0 || status === 408 || status === 429 || status >= 500");
+  // HTTP 422 refetches the draft, aborts immediately if no conflicting asset exists, and deletes collisions before retrying.
+  expect(script).toContain("if (attempt === 3 || (!isTransient && status !== 422))");
+  expect(script).toContain("if (status === 422 && conflicting.length === 0)");
+});
+
+describe.skipIf(process.platform === "win32")("publish upload script idempotency", () => {
+  const script = extractPublishUploadScript();
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const version = "1.2.3";
+  const installers = expectedInstallerNames(version);
+  const firstInstaller = installers[0];
+  const secondInstaller = installers[1];
+  const uploadPrefix = "https://uploads.github.com/repos/owner/repo/releases/42/assets";
+
+  interface FakeState {
+    draft: {
+      draft: boolean;
+      upload_url: string;
+      assets: Array<{ id: number; name: string; state: string }>;
+    };
+    deleteStatusById?: Record<string, number>;
+    postScript?: Record<string, Array<{ status: number; injectStarterId?: number; stderr?: string }>>;
+    log: Array<{ method: string; target: string; status: number }>;
+  }
+
+  const fakeGhSource = `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+const statePath = process.env.FAKE_GH_STATE;
+const state = JSON.parse(readFileSync(statePath, "utf8"));
+const args = process.argv.slice(2);
+const save = () => writeFileSync(statePath, JSON.stringify(state));
+
+const methodIdx = args.indexOf("--method");
+const method = methodIdx >= 0 ? args[methodIdx + 1] : "GET";
+
+if (method === "GET") {
+  const target = args[args.length - 1];
+  state.log.push({ method: "GET", target, status: 200 });
+  save();
+  process.stdout.write(JSON.stringify(state.draft));
+  process.exit(0);
+}
+
+if (method === "DELETE") {
+  const target = args[args.length - 1];
+  const id = Number(target.split("/").pop());
+  const status = state.deleteStatusById?.[String(id)] ?? 204;
+  state.draft.assets = state.draft.assets.filter((a) => a.id !== id);
+  state.log.push({ method: "DELETE", target, status });
+  save();
+  process.stdout.write(\`HTTP/2.0 \${status} Status\\r\\n\\r\\n\`);
+  process.exit(status >= 200 && status < 300 ? 0 : 1);
+}
+
+if (method === "POST") {
+  const url = args.find((a) => a.startsWith("https://")) ?? "";
+  const name = decodeURIComponent(new URL(url).searchParams.get("name") ?? "");
+  const queue = state.postScript?.[name];
+  const next = queue && queue.length > 0 ? queue.shift() : { status: 201 };
+  if (next.injectStarterId) {
+    state.draft.assets.push({ id: next.injectStarterId, name, state: "starter" });
+  } else if (next.status >= 200 && next.status < 300) {
+    state.draft.assets.push({ id: 1000 + state.log.length, name, state: "uploaded" });
+  }
+  state.log.push({ method: "POST", target: name, status: next.status });
+  save();
+  if (next.status > 0) {
+    process.stdout.write(\`HTTP/2.0 \${next.status} Status\\r\\n\\r\\n{}\`);
+  }
+  if (next.stderr) process.stderr.write(next.stderr);
+  process.exit(next.status >= 200 && next.status < 300 ? 0 : 1);
+}
+process.exit(2);
+`;
+
+  function runPublish(initialState: Omit<FakeState, "log">) {
+    const work = mkdtempSync(path.join(tmpdir(), "waylode-publish-test-"));
+    try {
+      const binDir = path.join(work, "bin");
+      const assetsDir = path.join(work, "assets");
+      mkdirSync(binDir, { recursive: true });
+      mkdirSync(assetsDir, { recursive: true });
+      const ghPath = path.join(binDir, "gh");
+      writeFileSync(ghPath, fakeGhSource, "utf8");
+      chmodSync(ghPath, 0o755);
+      for (const name of installers) {
+        writeFileSync(path.join(assetsDir, name), `payload:${name}`);
+      }
+      const statePath = path.join(work, "state.json");
+      writeFileSync(statePath, JSON.stringify({ ...initialState, log: [] }));
+      const res = spawnSync(process.execPath, ["--input-type=module", "-"], {
+        cwd: repoRoot,
+        input: script,
+        encoding: "utf8",
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          FAKE_GH_STATE: statePath,
+          GH_REPO: "owner/repo",
+          RELEASE_ID: "42",
+          RELEASE_TAG: `v${version}`,
+          ASSETS_DIR: assetsDir,
+        },
+      });
+      const finalState = JSON.parse(readFileSync(statePath, "utf8")) as FakeState;
+      return { res, state: finalState };
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  }
+
+  it("makes zero DELETE calls on a fresh empty draft", () => {
+    const { res, state } = runPublish({
+      draft: { draft: true, upload_url: `${uploadPrefix}{?name,label}`, assets: [] },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(state.log.filter((e) => e.method === "DELETE")).toEqual([]);
+    expect(state.log.filter((e) => e.method === "POST").map((e) => e.target)).toEqual(installers);
+  });
+
+  it("deletes leftover uploaded and starter installers before uploading while preserving unrelated assets and tolerating 404", () => {
+    const { res, state } = runPublish({
+      draft: {
+        draft: true,
+        upload_url: `${uploadPrefix}{?name,label}`,
+        assets: [
+          { id: 11, name: firstInstaller, state: "uploaded" },
+          { id: 12, name: secondInstaller, state: "starter" },
+          { id: 99, name: "unrelated-note.txt", state: "uploaded" },
+        ],
+      },
+      deleteStatusById: { "12": 404 },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(state.log.filter((e) => e.method === "DELETE").map((e) => e.target)).toEqual([
+      "repos/owner/repo/releases/assets/11",
+      "repos/owner/repo/releases/assets/12",
+    ]);
+    expect(state.draft.assets.some((a) => a.id === 99 && a.name === "unrelated-note.txt")).toBe(true);
+  });
+
+  it("retries HTTP 408 timeouts after cleaning any partial starter asset", () => {
+    const { res, state } = runPublish({
+      draft: { draft: true, upload_url: `${uploadPrefix}{?name,label}`, assets: [] },
+      postScript: {
+        [firstInstaller]: [{ status: 408, injectStarterId: 201 }, { status: 201 }],
+      },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(state.log.filter((e) => e.method === "DELETE").map((e) => e.target)).toEqual([
+      "repos/owner/repo/releases/assets/201",
+    ]);
+    expect(state.log.filter((e) => e.method === "POST" && e.target === firstInstaller)).toHaveLength(2);
+  });
+
+  it("recovers from HTTP 422 collisions by deleting the conflicting asset and retrying", () => {
+    const { res, state } = runPublish({
+      draft: { draft: true, upload_url: `${uploadPrefix}{?name,label}`, assets: [] },
+      postScript: {
+        [firstInstaller]: [{ status: 422, injectStarterId: 301 }, { status: 201 }],
+      },
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(state.log.filter((e) => e.method === "DELETE").map((e) => e.target)).toEqual([
+      "repos/owner/repo/releases/assets/301",
+    ]);
+    expect(state.log.filter((e) => e.method === "POST" && e.target === firstInstaller)).toHaveLength(2);
+  });
+
+  it("aborts immediately on HTTP 422 when no conflicting asset exists on the draft", () => {
+    const { res, state } = runPublish({
+      draft: { draft: true, upload_url: `${uploadPrefix}{?name,label}`, assets: [] },
+      postScript: {
+        [firstInstaller]: [{ status: 422, stderr: "validation failed" }, { status: 201 }],
+      },
+    });
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain("attempt 1, status=422");
+    expect(state.log.filter((e) => e.method === "POST" && e.target === firstInstaller)).toHaveLength(1);
+    expect(state.log.filter((e) => e.method === "DELETE")).toEqual([]);
+  });
+
+  it("aborts immediately on permanent 4xx errors without refetching or retrying", () => {
+    const { res, state } = runPublish({
+      draft: { draft: true, upload_url: `${uploadPrefix}{?name,label}`, assets: [] },
+      postScript: {
+        [firstInstaller]: [{ status: 403, stderr: "forbidden" }, { status: 201 }],
+      },
+    });
+    expect(res.status).not.toBe(0);
+    expect(res.stderr).toContain("attempt 1, status=403");
+    expect(state.log.filter((e) => e.method === "GET")).toHaveLength(1);
+    expect(state.log.filter((e) => e.method === "POST" && e.target === firstInstaller)).toHaveLength(1);
+    expect(state.log.filter((e) => e.method === "DELETE")).toEqual([]);
+  });
 });
 
 it("runs the macOS universal build through the package tauri script so PATH shims are reached", () => {
