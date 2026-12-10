@@ -236,6 +236,7 @@
       {:else if diffData}
         <UnifiedPatchView
           patch={diffData.patch}
+          repoPath={repoPath}
           truncated={diffData.truncated}
           redacted={diffData.redacted}
           defaultExpandLimit={4}

@@ -24,4 +24,11 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("wires Cmd/Ctrl+Click pointer identifier extraction and SymbolPeekPopover", () => {
+    expect(source).toContain("extractIdentifierFromPointerEvent");
+    expect(source).toContain("resolveSymbolDefinitionDetailed");
+    expect(source).toContain("SymbolPeekPopover");
+    expect(source).toContain("handlePatchLineClick");
+  });
 });
