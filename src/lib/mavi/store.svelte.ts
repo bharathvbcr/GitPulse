@@ -343,8 +343,13 @@ class MaviStore {
       for (const [key, text] of Object.entries(readUnsent(storage()))) {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
-      await onMaviEvents((id, entries) => this.#onEntries(id, entries));
-      await onMaviStatus((summary) => this.#onSummary(summary));
+      const unlistenEvents = await onMaviEvents((id, entries) => this.#onEntries(id, entries));
+      try {
+        await onMaviStatus((summary) => this.#onSummary(summary));
+      } catch (error) {
+        unlistenEvents();
+        throw error;
+      }
       this.#started = true;
     }
     // When the host cannot be asked, sessions are left as they were: calling

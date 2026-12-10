@@ -75,8 +75,10 @@
 
   async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] === "loading") return;
-    if (!force && fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    const current = fetched[key];
+    if (current === "loading") return;
+    if (!force && current !== undefined) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
@@ -268,7 +270,7 @@
                   <MaviErrorNotice
                     error={patch.error}
                     testId="mavi-diff-error"
-                    onRetry={() => loadPatch(change, true)}
+                    onRetry={() => void loadPatch(change, true)}
                   />
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>

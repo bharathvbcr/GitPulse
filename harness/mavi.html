@@ -79,6 +79,8 @@
   const scenario = params.get("scenario") ?? "approval";
   const isLong = params.get("long") === "1" || scenario === "long";
   const noRepo = params.get("norepo") === "1";
+  let failInitLeft = Number(params.get("failInit") ?? 0);
+  let failDiffLeft = Number(params.get("failDiff") ?? 0);
 
   function longMainLines() {
     const base = mainLines().map(s => JSON.parse(s));
@@ -215,6 +217,10 @@
       case "cmd_devmap_maybe_refresh":
         return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_mavi_list":
+        if (failInitLeft > 0) {
+          failInitLeft -= 1;
+          throw new TypeError("Cannot read properties of undefined (reading 'invoke')");
+        }
         return scenario === "empty" ? [] : [sessionSummary(MAIN_SESSION), sessionSummary(DONE_SESSION)];
       case "cmd_mavi_events": {
         if (args.id === MAIN_SESSION && scenario === "history") {
@@ -264,6 +270,10 @@
         return { kind: "ok", message: "Ready.", root: "/home/me/ingest", millis: 182 };
       case "cmd_mavi_file_diff":
         calls.diffs.push(args.path); show();
+        if (failDiffLeft > 0) {
+          failDiffLeft -= 1;
+          throw new Error("Couldn't read file diff. Try again.");
+        }
         return { patch: SNAPSHOT_PATCH, truncated: false };
       case "cmd_mavi_answer":
         calls.answers.push([args.requestId, args.decision]); show();

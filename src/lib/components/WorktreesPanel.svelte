@@ -13,6 +13,7 @@
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import ErrorNotice from "./ErrorNotice.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
@@ -111,23 +112,32 @@
   let hooksPreview = $state<WorktreeHooksPreview | null>(null);
   let hooksError = $state<string | null>(null);
   let hooksBusy = $state(false);
+  let hooksPreviewSeq = 0;
 
   async function readHooksPreview() {
     const repo = $repoStore.currentPath;
     // A tab switch ends this read's claim on the consent state: its finally
     // must not clear the busy flag of whatever the next repository started.
     const epoch = tabScope.epoch;
+    const seq = ++hooksPreviewSeq;
     hooksPreview = null;
     hooksError = null;
-    if (!repo || !runHooks) return;
+    if (!repo || !runHooks) {
+      if (tabScope.isCurrent(epoch)) hooksBusy = false;
+      return;
+    }
     hooksBusy = true;
     try {
       const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
-      if ($repoStore.currentPath === repo) hooksPreview = preview;
+      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) hooksPreview = preview;
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) hooksError = reportPanelError("worktrees", err);
+      if (seq === hooksPreviewSeq && $repoStore.currentPath === repo && runHooks) {
+        hooksError = reportPanelError("worktrees", err);
+      }
     } finally {
-      if (tabScope.isCurrent(epoch)) hooksBusy = false;
+      if (seq === hooksPreviewSeq) {
+        if (tabScope.isCurrent(epoch)) hooksBusy = false;
+      }
     }
   }
 
@@ -264,6 +274,7 @@
       // box and a preview of that repository's `.gitpulse/hooks` must not be
       // offered for approval under the next one.
       runHooks = false;
+      hooksPreviewSeq += 1;
       hooksPreview = null;
       hooksError = null;
       hooksBusy = false;
@@ -1071,7 +1082,14 @@
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
+            <ErrorNotice
+              message={hooksError}
+              compact
+              retrying={hooksBusy}
+              onRetry={() => void readHooksPreview()}
+              onDismiss={() => (hooksError = null)}
+              testId="worktrees-hooks-error"
+            />
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
@@ -1102,7 +1120,15 @@
   {/if}
 
   {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+    <div class="mx-1 mb-1">
+      <ErrorNotice
+        message={error}
+        retrying={isLoading}
+        onRetry={() => void load()}
+        onDismiss={() => (error = null)}
+        testId="worktrees-panel-error"
+      />
+    </div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}

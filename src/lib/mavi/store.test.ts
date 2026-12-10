@@ -26,6 +26,8 @@ const host = vi.hoisted(() => {
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
+    statusError: null as Error | null,
+    eventsUnlistens: 0,
   };
   return state;
 });
@@ -34,9 +36,12 @@ vi.mock("./client", () => ({
   MAVI_MODES: [],
   onMaviEvents: async (handler: (id: string, entries: MaviEntry[]) => void) => {
     host.entries = handler;
-    return () => {};
+    return () => {
+      host.eventsUnlistens += 1;
+    };
   },
   onMaviStatus: async (handler: Handler<MaviSummary>) => {
+    if (host.statusError) throw host.statusError;
     host.status = handler as (summary: unknown) => void;
     return () => {};
   },
@@ -141,6 +146,8 @@ beforeEach(() => {
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
+  host.statusError = null;
+  host.eventsUnlistens = 0;
 });
 
 afterEach(() => {
@@ -882,6 +889,19 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("disposes partial event subscription when status listener setup fails so init retry does not duplicate listeners", async () => {
+    vi.resetModules();
+    const { maviStore } = await import("./store.svelte");
+    host.statusError = new Error("status listener failed");
+    await expect(maviStore.init()).rejects.toThrow("status listener failed");
+    expect(host.eventsUnlistens).toBe(1);
+
+    host.statusError = null;
+    await maviStore.init();
+    expect(host.eventsUnlistens).toBe(1);
+    expect(host.status).not.toBeNull();
   });
 });
 

@@ -9,6 +9,8 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import { formatError } from "../../ui/formatError";
+  import ErrorNotice from "../ErrorNotice.svelte";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -49,12 +51,27 @@
     errorMsg = null;
   }
 
+  function parseImportJson(): { ok: true; value: unknown } | { ok: false; error: string } {
+    try {
+      return { ok: true, value: JSON.parse(importJson) };
+    } catch (e) {
+      return {
+        ok: false,
+        error: e instanceof SyntaxError ? `Invalid JSON: ${e.message}` : formatError(e, "settings:profiles"),
+      };
+    }
+  }
+
   async function importProfile() {
     errorMsg = null;
     statusMsg = null;
+    const parsed = parseImportJson();
+    if (!parsed.ok) {
+      errorMsg = parsed.error;
+      return;
+    }
     try {
-      const parsed = JSON.parse(importJson);
-      const res = validateProfileImport(parsed);
+      const res = validateProfileImport(parsed.value);
       if (!res.ok) {
         errorMsg = res.errors.join("; ");
         return;
@@ -72,7 +89,7 @@
           ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
           : `Imported "${res.name}".`;
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:profiles");
     }
   }
 
@@ -84,25 +101,31 @@
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:profiles");
     }
   }
 
   async function handleImportTools() {
     errorMsg = null;
+    const parsed = parseImportJson();
+    if (!parsed.ok) {
+      errorMsg = parsed.error;
+      return;
+    }
     try {
-      const parsed = JSON.parse(importJson) as Record<string, unknown>;
-      await importToolsConfig(parsed);
+      await importToolsConfig(parsed.value as Record<string, unknown>);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:profiles");
     }
   }
 </script>
 
 {#snippet feedback()}
   {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+  {#if errorMsg}
+    <ErrorNotice message={errorMsg} compact onDismiss={() => (errorMsg = null)} testId="profiles-settings-error" />
+  {/if}
 {/snippet}
 
 {#if part === "presets"}

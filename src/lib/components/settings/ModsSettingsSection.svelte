@@ -3,6 +3,8 @@
   import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
   import { modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
+  import ErrorNotice from "../ErrorNotice.svelte";
+  import { formatError } from "../../ui/formatError";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
 
@@ -26,7 +28,7 @@
       installSource = "";
       feedback = "Mod installed and verified.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:mods");
     } finally {
       busy = false;
     }
@@ -47,7 +49,7 @@
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:mods");
     }
   }
 
@@ -57,7 +59,21 @@
     try {
       await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "settings:mods");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function uninstall(modId: string) {
+    if (busy) return;
+    busy = true;
+    errorMsg = null;
+    feedback = null;
+    try {
+      await modStore.uninstall(modId);
+    } catch (e) {
+      errorMsg = formatError(e, "settings:mods");
     } finally {
       busy = false;
     }
@@ -134,7 +150,7 @@
       <div class="text-micro text-ok">{feedback}</div>
     {/if}
     {#if errorMsg}
-      <div class="text-micro text-danger">{errorMsg}</div>
+      <ErrorNotice message={errorMsg} compact onDismiss={() => (errorMsg = null)} testId="mods-settings-error" />
     {/if}
     {#if $modStore.stateError}
       <div class="text-micro text-warn" data-testid="mods-state-error">
@@ -186,7 +202,7 @@
                     void enableShown(mod);
                   } else {
                     void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
-                      errorMsg = e instanceof Error ? e.message : String(e);
+                      errorMsg = formatError(e, "settings:mods");
                     });
                   }
                 }}
@@ -196,7 +212,7 @@
                 class="gp-icon-btn text-textMuted hover:text-danger"
                 title="Uninstall {mod.manifest.name}"
                 disabled={busy}
-                onclick={() => void modStore.uninstall(mod.manifest.id)}
+                onclick={() => void uninstall(mod.manifest.id)}
               >
                 <Trash2 size={13} />
               </button>
@@ -276,7 +292,7 @@
           {/if}
 
           {#if mod.error}
-            <div class="text-micro text-danger">{mod.error}</div>
+            <div class="text-micro text-danger" role="alert">{mod.error}</div>
           {/if}
           {#if mod.cssWarnings.length > 0}
             <div class="text-micro text-warn">
