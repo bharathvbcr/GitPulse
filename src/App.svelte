@@ -230,7 +230,6 @@
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
-  import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
     unsavedEditorDrafts,
@@ -529,15 +528,19 @@
   }
 
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
-        decideQuitManagedRuns: choice.decideQuitManagedRuns,
-        decideQuitTerminals: choice.decideQuitTerminals,
-        readTerminalBackend: choice.readTerminalBackend,
-        quitRisks: guard.quitRisks,
-        maviQuitRisks: mavi.maviQuitRisks,
-      }),
-    );
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+      import("./lib/workbench/client"),
+    ]).then(([choice, guard, mavi, workbench]) => ({
+      decideQuitManagedRuns: choice.decideQuitManagedRuns,
+      decideQuitTerminals: choice.decideQuitTerminals,
+      readTerminalBackend: choice.readTerminalBackend,
+      quitRisks: guard.quitRisks,
+      maviQuitRisks: mavi.maviQuitRisks,
+      listAllLiveRuns: workbench.listAllLiveRuns,
+    }));
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -579,7 +582,7 @@
       ask: askConfirm,
       askHosted: askChoice,
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
-      listRuns: listAllLiveRuns,
+      listRuns: quitCode.listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
