@@ -71,4 +71,50 @@ describe("focusModeStore drives the app layout", () => {
     expect(repo.setActiveTab).not.toHaveBeenCalled();
     expect(repo.setTerminalOpen).not.toHaveBeenCalled();
   });
+
+  it("persists Agent Focus state and snapshot across reloads and guards preferredTab against disabled features", async () => {
+    const { createFocusModeStore, FOCUS_MODE_STORAGE_KEY } = await import("./focusModeStore");
+    const { memoryStorage } = await import("../repos/persist");
+    const { featureStore } = await import("../features/featureStore");
+
+    const storage = memoryStorage();
+    repo.setSession({ currentPath: "/work/app", activeTab: "code", terminalOpen: false });
+    interfaceStore.showAllViews();
+    interfaceStore.setViewHidden("history", true);
+
+    // Disable view:mavi so entering focus must fall back to "work" instead of "mavi".
+    const originalDisabled = get(featureStore).disabled;
+    const disabledSpy = vi.spyOn(featureStore, "subscribe").mockImplementation((run) => {
+      run({ disabled: ["view:mavi"], loaded: true, error: null });
+      return () => {};
+    });
+
+    try {
+      const store1 = createFocusModeStore({ storage });
+      const entered = store1.enter("mavi");
+      expect(entered.active).toBe(true);
+      expect(entered.snapshot).toEqual({
+        previousHiddenViews: ["history"],
+        previousActiveTab: "code",
+        previousDockExpanded: false,
+      });
+      expect(repo.setActiveTab).toHaveBeenLastCalledWith("work");
+      expect(storage.getItem(FOCUS_MODE_STORAGE_KEY)).not.toBeNull();
+
+      // Simulate reload by creating a fresh store instance backed by the same storage.
+      const store2 = createFocusModeStore({ storage });
+      expect(store2.getState().active).toBe(true);
+      expect(store2.getState().snapshot).toEqual(entered.snapshot);
+
+      const exited = store2.exit();
+      expect(exited.active).toBe(false);
+      expect(exited.snapshot).toBeNull();
+      expect(get(interfaceStore).hiddenViews).toEqual(["history"]);
+      expect(repo.setActiveTab).toHaveBeenLastCalledWith("code");
+      expect(repo.setTerminalOpen).toHaveBeenLastCalledWith(false);
+    } finally {
+      disabledSpy.mockRestore();
+      void originalDisabled;
+    }
+  });
 });

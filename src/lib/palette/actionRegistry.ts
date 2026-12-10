@@ -1,8 +1,10 @@
+import { get } from "svelte/store";
 import { Layers, Sparkles } from "@lucide/svelte";
 import type { PaletteItem } from "./model";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
+import { focusModeStore } from "../stores/focusModeStore";
 import { isViewTab, type ViewTab } from "../repos/persist";
 import { featureReason, sectionOff, viewDisabled } from "../features/clamp";
 
@@ -18,6 +20,17 @@ export type RegisteredActionId =
   | "surface.tasks"
   | "dock.toggle"
   | "zen.toggle"
+  | "focus.toggle"
+  | "preset.full-agentic"
+  | "preset.pure-git"
+  | "preset.minimal"
+  | "profile.unpin"
+  | "layout.sidebar.side"
+  | "layout.sidebar.mode"
+  | "layout.dock.position"
+  | "layout.dock.mode"
+  | "layout.density.cycle"
+  | "layout.diff.toggle"
   | "theme.toggle"
   | "settings.open"
   | "shortcuts.open"
@@ -40,6 +53,8 @@ function dispatchWindowEvent(name: string) {
   }
 }
 
+const DENSITY_CYCLE = ["compact", "comfortable", "spacious"] as const;
+
 export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActionSpec>> = {
   "view.work": { id: "view.work", label: "Open Work", feature: "view:work", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("work"); } },
   "view.code": { id: "view.code", label: "Open Code", feature: "view:code", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("code"); } },
@@ -52,6 +67,45 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "surface.tasks": { id: "surface.tasks", label: "Open Tasks", feature: "surface:tasks", run: () => interfaceStore.setGlobalSurface("tasks") },
   "dock.toggle": { id: "dock.toggle", label: "Toggle Terminal Dock", feature: "hide:terminal", run: () => repoStore.toggleTerminal() },
   "zen.toggle": { id: "zen.toggle", label: "Toggle Zen Mode", run: () => interfaceStore.toggleZenMode() },
+  "focus.toggle": { id: "focus.toggle", label: "Toggle Agent Focus", run: () => { focusModeStore.toggle(); } },
+  "preset.full-agentic": { id: "preset.full-agentic", label: "Apply Full Agentic Preset", run: () => { void import("../settings/layoutCoordinator").then(({ layoutCoordinator }) => layoutCoordinator.applyProfileGlobally("full-agentic")); } },
+  "preset.pure-git": { id: "preset.pure-git", label: "Apply Pure Git Preset", run: () => { void import("../settings/layoutCoordinator").then(({ layoutCoordinator }) => layoutCoordinator.applyProfileGlobally("pure-git")); } },
+  "preset.minimal": { id: "preset.minimal", label: "Apply Minimal Preset", run: () => { void import("../settings/layoutCoordinator").then(({ layoutCoordinator }) => layoutCoordinator.applyProfileGlobally("minimal")); } },
+  "profile.unpin": { id: "profile.unpin", label: "Unpin Repository Layout Profile", run: () => { void import("../settings/layoutCoordinator").then(({ layoutCoordinator }) => layoutCoordinator.pinProfileToActiveRepo(null)); } },
+  "layout.sidebar.side": {
+    id: "layout.sidebar.side",
+    label: "Toggle Sidebar Side (Left / Right)",
+    run: () => interfaceStore.setSidebarSide(get(interfaceStore).sidebarSide === "left" ? "right" : "left"),
+  },
+  "layout.sidebar.mode": {
+    id: "layout.sidebar.mode",
+    label: "Toggle Sidebar Mode (Docked / Overlay)",
+    run: () => interfaceStore.togglePanelMode("sidebar"),
+  },
+  "layout.dock.position": {
+    id: "layout.dock.position",
+    label: "Toggle Terminal Dock Position (Bottom / Right)",
+    run: () => interfaceStore.setTerminalDockPosition(get(interfaceStore).terminalDockPosition === "bottom" ? "right" : "bottom"),
+  },
+  "layout.dock.mode": {
+    id: "layout.dock.mode",
+    label: "Toggle Terminal Dock Mode (Docked / Overlay)",
+    run: () => interfaceStore.togglePanelMode("dock"),
+  },
+  "layout.density.cycle": {
+    id: "layout.density.cycle",
+    label: "Cycle Interface Density",
+    run: () => {
+      const current = get(interfaceStore).density;
+      const next = DENSITY_CYCLE[(DENSITY_CYCLE.indexOf(current) + 1) % DENSITY_CYCLE.length];
+      interfaceStore.setDensity(next);
+    },
+  },
+  "layout.diff.toggle": {
+    id: "layout.diff.toggle",
+    label: "Toggle Diff Layout (Unified / Split)",
+    run: () => interfaceStore.setDiffLayout(get(interfaceStore).diffLayout === "split" ? "unified" : "split"),
+  },
   "theme.toggle": { id: "theme.toggle", label: "Toggle Dark / Light Appearance", run: () => themeStore.toggle() },
   "settings.open": { id: "settings.open", label: "Open Settings", run: () => dispatchWindowEvent("gitpulse:settings") },
   "shortcuts.open": { id: "shortcuts.open", label: "Open Keyboard Shortcuts", run: () => dispatchWindowEvent("gitpulse:shortcuts") },

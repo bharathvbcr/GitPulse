@@ -1369,6 +1369,19 @@
       codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
       docs: (repo: string) => onDocsRepoChanged(repo),
     };
+    let layoutDisposed = false;
+    let stopLayoutCoordinator: (() => void) | null = null;
+    void import("./lib/settings/layoutCoordinator").then(
+      ({ layoutCoordinator }) => {
+        if (layoutDisposed) return;
+        stopLayoutCoordinator = layoutCoordinator.start();
+      },
+      (error: unknown) => diagnostics.warn("boot:layout-coordinator", error),
+    );
+    track(() => {
+      layoutDisposed = true;
+      stopLayoutCoordinator?.();
+    });
     track(
       repoStore.onPolledChange((repo, polled) => {
         const blocked = get(repoStore).openTabs.some(

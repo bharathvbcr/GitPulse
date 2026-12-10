@@ -221,3 +221,38 @@ describe("an imported keymap is judged on the real host", () => {
     }
   });
 });
+
+describe("enriched workspace presets and panelModes validation", () => {
+  it("defines distinct layout geometry fields on every built-in preset", () => {
+    for (const preset of WORKSPACE_PRESETS) {
+      expect(preset.prefsPatch.sidebarSide, preset.id).toBeDefined();
+      expect(preset.prefsPatch.terminalDockPosition, preset.id).toBeDefined();
+      expect(preset.prefsPatch.density, preset.id).toBeDefined();
+      expect(preset.prefsPatch.diffLayout, preset.id).toBeDefined();
+      expect(preset.prefsPatch.panelModes, preset.id).toBeDefined();
+    }
+    const pureGit = WORKSPACE_PRESETS.find((p) => p.id === "pure-git");
+    expect(pureGit?.prefsPatch.panelModes).toEqual({ sidebar: "docked", dock: "overlay" });
+    const minimal = WORKSPACE_PRESETS.find((p) => p.id === "minimal");
+    expect(minimal?.prefsPatch.panelModes).toEqual({ sidebar: "overlay", dock: "overlay" });
+    expect(minimal?.prefsPatch.density).toBe("compact");
+  });
+
+  it("exports and validates panelModes in portable profiles, skipping malformed values", () => {
+    interfaceStore.reset();
+    interfaceStore.setPanelModes({ sidebar: "overlay", dock: "docked" });
+    const doc = exportProfileDocument(get(interfaceStore), "OverlaySidebar", []);
+    expect(doc.settings.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+
+    const good = validateProfileImport(doc);
+    expect(good.ok).toBe(true);
+    expect(good.patch.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+
+    const bad = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      settings: { panelModes: { sidebar: "floating", dock: 123 } },
+    });
+    expect(bad.patch.panelModes).toBeUndefined();
+    expect(bad.skippedFields).toContain("panelModes");
+  });
+});

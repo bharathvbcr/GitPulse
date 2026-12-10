@@ -1,8 +1,11 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, Focus, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, LayoutTemplate, Lock, Moon, Percent, Pin, PinOff, Plug, Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import { focusModeStore } from "../stores/focusModeStore";
+import { WORKSPACE_PRESETS, describeProfileGeometry } from "../settings/profiles";
+import { layoutCoordinator } from "../settings/layoutCoordinator";
 import { askText } from "../stores/modalStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
@@ -198,6 +201,158 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
+  const iface = get(interfaceStore);
+  const focusActive = get(focusModeStore).active;
+  const pinnedProfileId = active?.profileId ?? null;
+  const layoutCommands: PaletteItem[] = [
+    {
+      id: "focus:toggle",
+      label: focusActive ? "Exit agent focus mode" : "Enter agent focus mode",
+      description: focusActive
+        ? "Restore the views and terminal dock from before Agent Focus"
+        : "Keep Work, Mavi, and Terminal dock front and center",
+      keywords: "focus agent mode zen layout views dock",
+      category: "Layout & Profiles",
+      icon: Focus,
+      shortcut: "⌘⇧Z",
+      action: () => { focusModeStore.toggle(); },
+    },
+    ...WORKSPACE_PRESETS.flatMap((preset): PaletteItem[] => [
+      {
+        id: `preset:apply:${preset.id}`,
+        label: `Apply layout preset: ${preset.name}`,
+        description: `${describeProfileGeometry(preset.prefsPatch).slice(0, 3).join(" · ")} — ${preset.summary}`,
+        keywords: `layout preset profile workspace ${preset.name.toLowerCase()}`,
+        category: "Layout & Profiles",
+        icon: LayoutTemplate,
+        badge: iface.activeProfileId === preset.id ? "Active" : undefined,
+        action: async () => {
+          const res = await layoutCoordinator.applyProfileGlobally(preset.id);
+          if (!res.ok) throw Error(res.error ?? "Couldn't apply preset.");
+        },
+      },
+      {
+        id: `preset:pin:${preset.id}`,
+        label: `Pin layout preset to repository: ${preset.name}`,
+        description: active
+          ? `Bind ${preset.name} geometry to ${active.label} without changing global features`
+          : "Open a repository first to pin a layout profile.",
+        keywords: `pin repository repo layout preset profile ${preset.name.toLowerCase()}`,
+        category: "Layout & Profiles",
+        icon: Pin,
+        badge: pinnedProfileId === preset.id ? "Pinned" : undefined,
+        disabledReason: unavailable,
+        action: () => {
+          checkOrigin();
+          layoutCoordinator.pinProfileToActiveRepo(preset.id);
+        },
+      },
+    ]),
+    ...iface.savedProfiles.flatMap((profile): PaletteItem[] => [
+      {
+        id: `profile:apply:${profile.id}`,
+        label: `Apply saved profile: ${profile.name}`,
+        description: "Apply saved layout geometry, preferences, and features globally",
+        keywords: `saved profile layout workspace ${profile.name.toLowerCase()}`,
+        category: "Layout & Profiles",
+        icon: LayoutTemplate,
+        badge: iface.activeProfileId === profile.id ? "Active" : undefined,
+        action: async () => {
+          const res = await layoutCoordinator.applyProfileGlobally(profile.id);
+          if (!res.ok) throw Error(res.error ?? "Couldn't apply profile.");
+        },
+      },
+      {
+        id: `profile:pin:${profile.id}`,
+        label: `Pin saved profile to repository: ${profile.name}`,
+        description: active
+          ? `Bind ${profile.name} layout geometry to ${active.label}`
+          : "Open a repository first to pin a layout profile.",
+        keywords: `pin repository repo saved profile layout ${profile.name.toLowerCase()}`,
+        category: "Layout & Profiles",
+        icon: Pin,
+        badge: pinnedProfileId === profile.id ? "Pinned" : undefined,
+        disabledReason: unavailable,
+        action: () => {
+          checkOrigin();
+          layoutCoordinator.pinProfileToActiveRepo(profile.id);
+        },
+      },
+    ]),
+    {
+      id: "profile:unpin",
+      label: "Unpin repository layout profile",
+      description: active && pinnedProfileId
+        ? `Return ${active.label} to the global default layout`
+        : "This repository is already using the global default layout.",
+      keywords: "unpin clear repository repo profile layout default",
+      category: "Layout & Profiles",
+      icon: PinOff,
+      disabledReason: unavailable ?? (!pinnedProfileId ? "No layout profile is pinned to this repository." : undefined),
+      action: () => {
+        checkOrigin();
+        layoutCoordinator.pinProfileToActiveRepo(null);
+      },
+    },
+    {
+      id: "layout:sidebar-side",
+      label: `Move sidebar to ${iface.sidebarSide === "left" ? "right" : "left"}`,
+      description: `Currently on the ${iface.sidebarSide}`,
+      keywords: "layout sidebar side left right geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => interfaceStore.setSidebarSide(iface.sidebarSide === "left" ? "right" : "left"),
+    },
+    {
+      id: "layout:sidebar-mode",
+      label: `Switch sidebar to ${iface.panelModes.sidebar === "docked" ? "overlay" : "docked"} mode`,
+      description: `Currently ${iface.panelModes.sidebar}`,
+      keywords: "layout sidebar overlay docked mode panel geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => interfaceStore.togglePanelMode("sidebar"),
+    },
+    {
+      id: "layout:dock-position",
+      label: `Move terminal dock to ${iface.terminalDockPosition === "bottom" ? "right" : "bottom"}`,
+      description: `Currently at the ${iface.terminalDockPosition}`,
+      keywords: "layout terminal dock position bottom right geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => interfaceStore.setTerminalDockPosition(iface.terminalDockPosition === "bottom" ? "right" : "bottom"),
+    },
+    {
+      id: "layout:dock-mode",
+      label: `Switch terminal dock to ${iface.panelModes.dock === "docked" ? "overlay" : "docked"} mode`,
+      description: `Currently ${iface.panelModes.dock}`,
+      keywords: "layout terminal dock overlay docked mode panel geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => interfaceStore.togglePanelMode("dock"),
+    },
+    {
+      id: "layout:density",
+      label: "Cycle interface density (Compact / Comfortable / Spacious)",
+      description: `Currently ${iface.density}`,
+      keywords: "layout density compact comfortable spacious geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => {
+        const order = ["compact", "comfortable", "spacious"] as const;
+        const next = order[(order.indexOf(iface.density) + 1) % order.length];
+        interfaceStore.setDensity(next);
+      },
+    },
+    {
+      id: "layout:diff-layout",
+      label: `Switch diff layout to ${iface.diffLayout === "split" ? "unified" : "split"}`,
+      description: `Currently ${iface.diffLayout}`,
+      keywords: "layout diff split unified side by side geometry",
+      category: "Layout & Profiles",
+      icon: SlidersHorizontal,
+      action: () => interfaceStore.setDiffLayout(iface.diffLayout === "split" ? "unified" : "split"),
+    },
+  ];
   const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
     { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
       interfaceStore.setGlobalSurface("repository");
@@ -408,6 +563,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     })),
     ...state.recentRepos.filter(path => !isPathAmong(path, state.openTabs.map(tab => tab.path), { caseInsensitive: isCaseInsensitiveFs() })).map(path => ({ id: `recent:${path}`, label: `Open recent ${displayName(path)}`, description: path, category: "Recent repositories", icon: FolderGit2, action: navigate(path) })),
     { id: "theme", label: "Toggle dark / light theme", category: "Appearance", icon: Moon, keywords: "appearance color", action: () => themeStore.toggle() },
+    ...layoutCommands,
     { id: "theme_system", label: "Use system appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("system") },
     { id: "theme_light", label: "Use light appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("light") },
     { id: "theme_dark", label: "Use dark appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("dark") },

@@ -33,6 +33,12 @@ export interface PersistedTab {
   group?: string | null;
   /** Own tab color. Omitted when unset so an older build ignores it. */
   color?: TabColor;
+  /**
+   * Pinned workspace layout profile/preset id for this repository tab.
+   * Additive on the schema — omitted when unset so older builds ignore it
+   * without bumping `WORKSPACE_VERSION`.
+   */
+  profileId?: string | null;
   viewTab: ViewTab;
   /**
    * The section last open in each sectioned view, keyed by view id.
@@ -121,6 +127,17 @@ export function browserStorage(): StorageLike | null {
 
 export function isViewTab(value: unknown): value is ViewTab {
   return typeof value === "string" && (VIEW_TABS as readonly string[]).includes(value);
+}
+
+/**
+ * Sanitizes a persisted per-repository layout profile id.
+ * Returns a trimmed non-empty string (at most 80 chars) or null when unset/invalid.
+ */
+export function normalizeProfileId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) return null;
+  return trimmed;
 }
 
 /**
@@ -378,9 +395,14 @@ export function coalescePersistedWorkspace(
     const color = epochAdvanced
       ? normalizeTabColor(tab.color) ?? undefined
       : normalizeTabColor(tab.color) ?? normalizeTabColor(prior?.color) ?? undefined;
+    const profileId = epochAdvanced
+      ? normalizeProfileId(tab.profileId) ?? undefined
+      : normalizeProfileId(tab.profileId) ?? normalizeProfileId(prior?.profileId) ?? undefined;
     const next: PersistedTab = { ...tab, group };
     if (color) next.color = color;
     else delete next.color;
+    if (profileId) next.profileId = profileId;
+    else delete next.profileId;
     merged.push(next);
   };
 
@@ -561,11 +583,13 @@ export function workspaceToPersisted(
     tabs: ws.tabs.map((tab) => {
       const session = sessions[tab.id];
       const color = normalizeTabColor(tab.color);
+      const profileId = normalizeProfileId(tab.profileId);
       return {
         path: tab.path,
         pinned: tab.pinned,
         group: tab.group ? (normalizeGroupName(tab.group) ?? undefined) : undefined,
         ...(color ? { color } : {}),
+        ...(profileId ? { profileId } : {}),
         viewTab: migrateViewTab(session?.activeTab),
         viewSections: sanitizeViewSections(session?.viewSections),
         terminalOpen: session?.terminalOpen === true,
@@ -599,11 +623,13 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
     if (seen.has(id)) continue;
     seen.add(id);
     const color = normalizeTabColor(record.color);
+    const profileId = normalizeProfileId(record.profileId);
     tabs.push({
       path,
       pinned: record.pinned === true,
       group: normalizeGroupName(record.group) ?? undefined,
       ...(color ? { color } : {}),
+      ...(profileId ? { profileId } : {}),
       viewTab: migrateViewTab(record.viewTab),
       viewSections: sanitizeViewSections(record.viewSections, record.viewTab),
       // Strict `=== true`: an absent field, and any non-boolean a hand-edited
