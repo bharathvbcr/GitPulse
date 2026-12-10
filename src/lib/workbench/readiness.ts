@@ -116,3 +116,61 @@ export async function checkTasksReadiness(
   }
   return results;
 }
+
+function sameLinkedRefs(a: readonly LinkedTaskRef[], b: readonly LinkedTaskRef[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].title !== b[i].title || a[i].status !== b[i].status) return false;
+  }
+  return true;
+}
+
+/** Whether two readiness reads say the same about every card; a board keeps the one it shows when they do. */
+export function sameReadiness(
+  a: ReadonlyMap<string, ReadinessCheck>,
+  b: ReadonlyMap<string, ReadinessCheck>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [id, next] of b) {
+    const shown = a.get(id);
+    if (!shown || shown.ok !== next.ok) return false;
+    if (!shown.ok && !next.ok) {
+      if (shown.error !== next.error) return false;
+      continue;
+    }
+    if (shown.ok && next.ok) {
+      const x = shown.readiness;
+      const y = next.readiness;
+      if (
+        x.id !== y.id ||
+        x.ready !== y.ready ||
+        x.ready_with_subtasks !== y.ready_with_subtasks ||
+        x.readiness_reason !== y.readiness_reason ||
+        x.open_subtask_count !== y.open_subtask_count ||
+        x.total_subtask_count !== y.total_subtask_count ||
+        !sameLinkedRefs(x.blocked_by, y.blocked_by) ||
+        !sameLinkedRefs(x.blocking, y.blocking) ||
+        !sameLinkedRefs(x.open_subtasks, y.open_subtasks)
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Summarizes any `{ ok: false }` entries in a readiness batch, or returns null when every entry is `ok: true`. */
+export function readinessFailureMessage(read: ReadonlyMap<string, ReadinessCheck>): string | null {
+  let failed = 0;
+  let firstError = "";
+  for (const check of read.values()) {
+    if (!check.ok) {
+      failed += 1;
+      if (!firstError) firstError = check.error;
+    }
+  }
+  if (failed === 0) return null;
+  if (failed === read.size) return firstError;
+  return `${firstError} (${failed} of ${read.size} ${read.size === 1 ? "task" : "tasks"})`;
+}
+
