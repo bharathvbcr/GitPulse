@@ -463,6 +463,8 @@ export interface RepoStoreDeps {
   invoke?: InvokeFn;
   storage?: StorageLike | null;
   caseInsensitive?: boolean;
+  /** Maximum hydrated repository sessions kept warm at once; defaults to `COMPACT_BUDGETS.session_cache_repositories`. */
+  sessionCacheLimit?: number;
   graph?: {
     showRepo(path: string | null): void;
     loadGraph(
