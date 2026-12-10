@@ -132,4 +132,52 @@ describe("terminal incidents", () => {
     expect(body).toContain('data-testid="health-ledger-row-error"');
     expect(body).toContain("Recorded working directory /missing/cwd no longer exists.");
   });
+
+  it("renders Latest in folder chip only on resumable sentinel-backed Codex rows", () => {
+    setSessionLedgerViewForTest({
+      offers: [
+        {
+          row_id: "codex-newest",
+          terminal_id: "term-c2",
+          launcher: "codex",
+          native_id: "__codex_last__",
+          repo_path: "/work/repo",
+          start_dir: null,
+          cwd: "/work/repo",
+          mode: "edit",
+          started_at: 2000,
+          ended_at: 3000,
+          end_state: "lost",
+          signal: null,
+          resumable: true,
+          reason: null,
+          last_error: null,
+        },
+        {
+          row_id: "codex-older",
+          terminal_id: "term-c1",
+          launcher: "codex",
+          native_id: "__codex_last__",
+          repo_path: "/work/repo",
+          start_dir: null,
+          cwd: "/work/repo",
+          mode: "edit",
+          started_at: 1000,
+          ended_at: 3000,
+          end_state: "lost",
+          signal: null,
+          resumable: false,
+          reason: "Another newer Codex session shares this folder; only the latest thread can be resumed with --last.",
+          last_error: null,
+        },
+      ],
+      reopenable_count: 1,
+      unreadable_count: 0,
+    });
+
+    const { body } = render(TerminalIncidentsSection);
+    expect(body.match(/data-testid="health-ledger-latest-in-folder"/g)?.length).toBe(1);
+    expect(body).toContain("Latest in folder");
+    expect(body).toContain("Another newer Codex session shares this folder");
+  });
 });

@@ -58,4 +58,28 @@ describe("InterruptedAgentsNotice", () => {
     expect(body).toContain("1 cannot be resumed");
     expect(body).not.toContain("interrupted-agents-reopen-all");
   });
+
+  it("includes resumable sentinel-backed Codex rows in Reopen all and displays latest-in-folder hint", () => {
+    setSessionLedgerViewForTest({
+      offers: [
+        offer({ row_id: "codex-1", launcher: "codex", native_id: "__codex_last__", repo_path: "/work/a", cwd: "/work/a" }),
+        offer({
+          row_id: "codex-older",
+          launcher: "codex",
+          native_id: "__codex_last__",
+          repo_path: "/work/a",
+          cwd: "/work/a",
+          resumable: false,
+          reason: "Another newer Codex session shares this folder; only the latest thread can be resumed with --last.",
+        }),
+      ],
+      reopenable_count: 1,
+      unreadable_count: 0,
+    });
+    const { body } = render(InterruptedAgentsNotice);
+    expect(body).toContain("2 agent sessions were interrupted. 1 cannot be resumed.");
+    expect(body).toContain("Reopen all (1)");
+    expect(body).toContain('data-testid="interrupted-agents-codex-hint"');
+    expect(body).toContain("latest thread in each folder");
+  });
 });

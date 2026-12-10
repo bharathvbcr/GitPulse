@@ -265,7 +265,22 @@ it("validates fork resume options fail-closed and delivers resume and custom nam
   ).rejects.toThrow("Claude Code");
   await expect(
     requests.request("/repo", "codex", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
-  ).rejects.toThrow("Claude Code or Antigravity");
+  ).rejects.toThrow("Only a Claude Code, Antigravity, or Codex conversation with a valid session id can be resumed.");
+  await expect(
+    requests.request("/repo", "grok", undefined, undefined, { resume: { sessionId: ID, mode: null, fork: false } }),
+  ).rejects.toThrow("Only a Claude Code, Antigravity, or Codex conversation with a valid session id can be resumed.");
+
+  const codexPending = requests.request("/repo-codex", "codex", undefined, undefined, {
+    resume: { sessionId: "__codex_last__", mode: "edit", fork: false },
+  });
+  const codexClaimed = requests.take("/repo-codex");
+  expect(codexClaimed).toMatchObject({
+    repoPath: "/repo-codex",
+    launcher: "codex",
+    resume: { sessionId: "__codex_last__", mode: "edit", fork: false },
+  });
+  codexClaimed?.complete();
+  await expect(codexPending).resolves.toBeUndefined();
 
   const pending = requests.request("/repo-fork", "claude", undefined, undefined, {
     resume: { sessionId: ID, mode: "edit", fork: true },

@@ -921,6 +921,11 @@ pub(crate) fn is_canonical_uuid(id: &str) -> bool {
 /// [`resume`] into `agy --continue --add-dir <checkout>`.
 pub const AGY_CONTINUE_SENTINEL: &str = "__agy_continue__";
 
+/// Sentinel session id recorded when a Codex session exited on a signal,
+/// app quit, or crash without a conversation UUID, resolved by [`resume`]
+/// into `codex resume --last`.
+pub const CODEX_LAST_SENTINEL: &str = "__codex_last__";
+
 /// The provider-specific flag pair that assigns a *fresh* conversation id
 /// ahead of launch (`claude --session-id <uuid>`).
 ///
@@ -993,6 +998,14 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if sid == CODEX_LAST_SENTINEL {
+                return Ok(vec!["resume".into(), "--last".into()]);
+            }
+            Err(format!(
+                "Codex resume only supports the latest-thread sentinel ({CODEX_LAST_SENTINEL:?}), got {sid:?}."
+            ))
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -1179,6 +1192,12 @@ pub fn refuse_raw_session_args(
             i += 2;
             continue;
         }
+        if provider == "codex" && arg == "resume" {
+            return Err(
+                "Raw session subcommand \"resume\" is refused in terminal args; use typed resume or session_id fields."
+                    .into(),
+            );
+        }
         let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
         let forbidden = matches!(
             flag,
@@ -1189,7 +1208,8 @@ pub fn refuse_raw_session_args(
                 | "--conversation"
                 | "--fork"
                 | "--fork-session"
-        ) || (!allow_short_c && flag == "-c");
+        ) || (provider == "codex" && flag == "--last")
+            || (!allow_short_c && flag == "-c");
         if forbidden {
             return Err(format!(
                 "Raw session flag {flag:?} is refused in terminal args; use typed resume or session_id fields."
@@ -4092,10 +4112,60 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
+        assert_eq!(
+            super::resume("codex", super::CODEX_LAST_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
         assert!(super::resume("codex", SID, repo).is_err());
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
+
+        // Codex interactive_args places global policy and launch flags before `resume --last`.
+        let codex_argv = super::interactive_args(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &LaunchOptions {
+                notify: true,
+                ..LaunchOptions::default()
+            },
+            repo,
+            Some(super::CODEX_LAST_SENTINEL),
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let codex_resume_at = codex_argv.iter().position(|a| a == "resume").unwrap();
+        assert!(codex_resume_at > 0, "global flags must precede `resume`");
+        assert_eq!(
+            codex_argv[..4],
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request"
+            ]
+        );
+        assert_eq!(codex_argv[codex_resume_at..], ["resume", "--last"]);
+
+        // Codex refuses raw `resume` subcommand and `--last` before `--`, while allowing `-c` and prompts after `--`.
+        for bad in [
+            vec!["resume"],
+            vec!["resume", "--last"],
+            vec!["--last"],
+            vec!["-c", "tui.notifications=true", "resume"],
+        ] {
+            let owned: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(
+                super::refuse_raw_session_args(Some("codex"), Some(&owned)).is_err(),
+                "codex must refuse raw {owned:?}"
+            );
+        }
+        let codex_prompt: Vec<String> = vec!["--".into(), "resume".into(), "--last".into()];
+        assert!(super::refuse_raw_session_args(Some("codex"), Some(&codex_prompt)).is_ok());
 
         assert_eq!(
             super::session_id_args("claude", SID).unwrap(),
