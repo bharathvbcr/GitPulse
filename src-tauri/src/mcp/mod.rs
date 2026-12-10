@@ -1075,6 +1075,66 @@ tool_args! {
     }
 }
 
+const BROWSER_MUTATE_ACTIONS: &[&str] = &[
+    "set_text",
+    "set_attribute",
+    "set_inline_style",
+    "set_css_rule",
+    "undo",
+    "redo",
+];
+
+tool_args! {
+    struct BrowserInspectArgs {
+        repo_path: String = repo_spec(),
+        selector: String = Spec::bytes(
+            "CSS selector identifying the target DOM element to inspect",
+            1,
+            512,
+        ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional browser session ID; defaults to the active Design Studio session",
+            1,
+            64,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserMutateArgs {
+        repo_path: String = repo_spec(),
+        action: String = Spec::one_of(
+            "Design Studio mutation action: set_text, set_attribute, set_inline_style, set_css_rule, undo, or redo",
+            BROWSER_MUTATE_ACTIONS,
+        ),
+        selector: Option<String> = Spec::bytes(
+            "CSS selector identifying the target element (or rule selector for set_css_rule)",
+            1,
+            512,
+        ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional browser session ID; defaults to the active Design Studio session",
+            1,
+            64,
+        ),
+        name: Option<String> = Spec::bytes(
+            "Attribute name (for set_attribute) or CSS property name (for set_inline_style / set_css_rule)",
+            1,
+            128,
+        ),
+        value: Option<String> = Spec::bytes(
+            "New text, attribute value, or CSS property value (omit to remove an attribute)",
+            0,
+            4096,
+        ),
+        style_sheet_id: Option<String> = Spec::bytes(
+            "CDP stylesheet ID returned by waylode_browser_inspect (required for set_css_rule)",
+            1,
+            128,
+        ),
+    }
+}
+
 tool_args! {
     struct TerminalSpawnArgs {
         repo_path: String = repo_spec(),
@@ -3673,6 +3733,39 @@ fn build_tools() -> Vec<Value> {
             }),
             true,
         ),
+        tool(
+            "waylode_browser_inspect",
+            "Inspect matched CSS rules and DOM state in Design Studio",
+            "Query a live Design Studio Chromium CDP session for an element's attributes, text, inline styles, matched CSS rules, and worktree-relative source-map locations. Requires repository trust.",
+            BrowserInspectArgs::properties(),
+            &BrowserInspectArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "inspection": { "type": "object" }
+                },
+                "required": ["ok", "session_id", "inspection"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_browser_mutate",
+            "Apply a reversible DOM or CSS mutation in Design Studio",
+            "Apply a policy-gated, reversible DOM or CSS mutation (or undo/redo) to a live Design Studio Chromium CDP session and record it in the local worktree-scoped mutation journal. Blocks password inputs, javascript: URLs, and inline event handlers. Requires repository trust and harness policy approval.",
+            BrowserMutateArgs::properties(),
+            &BrowserMutateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "session_id": { "type": "string" },
+                    "journal": { "type": "object" }
+                },
+                "required": ["ok", "session_id", "journal"]
+            }),
+            false,
+        ),
         open_world(mutating_tool(
             "waylode_terminal_spawn",
             "Spawn a scoped child terminal session",
@@ -5200,7 +5293,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (88 canonical tools by default: 76 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_browser_inspect, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_mutate, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6561,6 +6654,142 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "requested": true,
                 "repo_path": repo,
                 "url": url
+            }))
+        }
+        "waylode_browser_inspect" => {
+            let a: BrowserInspectArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
+                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create async runtime for CDP inspect: {e}"))?;
+            let (session_id, inspection) = rt.block_on(async {
+                let (sid, sess) =
+                    crate::browser::session::resolve_session(a.session_id.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let insp = sess
+                    .inspect_styles(&a.selector, Some(&root))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok::<_, String>((sid, insp))
+            })?;
+            Ok(json!({
+                "ok": true,
+                "session_id": session_id,
+                "inspection": inspection
+            }))
+        }
+        "waylode_browser_mutate" => {
+            let a: BrowserMutateArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            crate::harness::guard_command(&a.repo_path, &["waylode-browser-mutate", &a.action])?;
+            let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
+                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to create async runtime for CDP mutate: {e}"))?;
+            let (session_id, journal) = rt.block_on(async {
+                let (sid, sess) =
+                    crate::browser::session::resolve_session(a.session_id.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let state = match a.action.as_str() {
+                    "undo" => sess.undo(Some(root)).await.map_err(|e| e.to_string())?,
+                    "redo" => sess.redo(Some(root)).await.map_err(|e| e.to_string())?,
+                    "set_text" => {
+                        let selector = a
+                            .selector
+                            .ok_or_else(|| "selector is required for set_text".to_owned())?;
+                        let text = a
+                            .value
+                            .ok_or_else(|| "value is required for set_text".to_owned())?;
+                        sess.apply_mutation(
+                            crate::browser::journal::MutationActor::Agent,
+                            Some(root),
+                            crate::browser::journal::DomMutation::SetText { selector, text },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    "set_attribute" => {
+                        let selector = a
+                            .selector
+                            .ok_or_else(|| "selector is required for set_attribute".to_owned())?;
+                        let name = a
+                            .name
+                            .ok_or_else(|| "name is required for set_attribute".to_owned())?;
+                        sess.apply_mutation(
+                            crate::browser::journal::MutationActor::Agent,
+                            Some(root),
+                            crate::browser::journal::DomMutation::SetAttribute {
+                                selector,
+                                name,
+                                value: a.value,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    "set_inline_style" => {
+                        let selector = a
+                            .selector
+                            .ok_or_else(|| "selector is required for set_inline_style".to_owned())?;
+                        let property = a
+                            .name
+                            .ok_or_else(|| "name (CSS property) is required for set_inline_style".to_owned())?;
+                        let value = a.value.unwrap_or_default();
+                        sess.apply_mutation(
+                            crate::browser::journal::MutationActor::Agent,
+                            Some(root),
+                            crate::browser::journal::DomMutation::SetInlineStyle {
+                                selector,
+                                property,
+                                value,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    "set_css_rule" => {
+                        let style_sheet_id = a
+                            .style_sheet_id
+                            .ok_or_else(|| "style_sheet_id is required for set_css_rule".to_owned())?;
+                        let selector_text = a
+                            .selector
+                            .ok_or_else(|| "selector is required for set_css_rule".to_owned())?;
+                        let property = a
+                            .name
+                            .ok_or_else(|| "name (CSS property) is required for set_css_rule".to_owned())?;
+                        let value = a.value.unwrap_or_default();
+                        sess.apply_mutation(
+                            crate::browser::journal::MutationActor::Agent,
+                            Some(root),
+                            crate::browser::journal::DomMutation::SetCssRuleProperty {
+                                style_sheet_id,
+                                selector_text,
+                                property,
+                                value,
+                                source_file: None,
+                                source_line: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    other => return Err(format!("unsupported browser mutate action: {other}")),
+                };
+                Ok::<_, String>((sid, state))
+            })?;
+            Ok(json!({
+                "ok": true,
+                "session_id": session_id,
+                "journal": journal
             }))
         }
         "waylode_terminal_spawn" => {
@@ -9641,6 +9870,7 @@ mod tests {
                             | "waylode_worktree_release"
                             | "waylode_worktree_send_message"
                             | "waylode_browser_open"
+                            | "waylode_browser_mutate"
                             | "waylode_terminal_spawn"
                             | "waylode_terminal_exec"
                             | "waylode_terminal_open_file"
@@ -10487,6 +10717,8 @@ mod tests {
         ("waylode_complete_task", "one task record back, no list"),
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
+        ("waylode_browser_inspect", "one element inspection object, no list"),
+        ("waylode_browser_mutate", "one mutation journal receipt, no list"),
         (
             "waylode_terminal_spawn",
             "one child session spawn receipt, no list",
@@ -14326,6 +14558,16 @@ mod tests {
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
             ),
             (
+                "waylode_browser_mutate",
+                json!({
+                    "repo_path": repo,
+                    "tab_id": "browser-untrusted",
+                    "selector": "h1",
+                    "kind": "set_text",
+                    "value": "Blocked"
+                }),
+            ),
+            (
                 "waylode_terminal_spawn",
                 json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
             ),
@@ -15635,6 +15877,8 @@ mod tests {
             ("waylode_worktree_release", WorktreeReleaseArgs),
             ("waylode_worktree_send_message", WorktreeSendMessageArgs),
             ("waylode_browser_open", BrowserOpenArgs),
+            ("waylode_browser_inspect", BrowserInspectArgs),
+            ("waylode_browser_mutate", BrowserMutateArgs),
             ("waylode_terminal_spawn", TerminalSpawnArgs),
             ("waylode_terminal_exec", TerminalExecArgs),
             ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -15789,6 +16033,8 @@ mod tests {
                 ("waylode_worktree_release", WorktreeReleaseArgs),
                 ("waylode_worktree_send_message", WorktreeSendMessageArgs),
                 ("waylode_browser_open", BrowserOpenArgs),
+                ("waylode_browser_inspect", BrowserInspectArgs),
+                ("waylode_browser_mutate", BrowserMutateArgs),
                 ("waylode_terminal_spawn", TerminalSpawnArgs),
                 ("waylode_terminal_exec", TerminalExecArgs),
                 ("waylode_terminal_open_file", TerminalOpenFileArgs),
