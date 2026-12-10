@@ -129,6 +129,21 @@ fn contains_forbidden_token(raw: &str) -> Option<&'static str> {
     None
 }
 
+/// The only workspace chrome regions a mod's CSS may target. Restricting mod
+/// rules to these region containers prevents targeting individual buttons,
+/// badges, approval cards, or host-load alerts inside them.
+pub const ALLOWED_MOD_REGIONS: &[&str] = &[
+    "titlebar",
+    "statusbar",
+    "viewbar",
+    "sidebar",
+    "workspace",
+    "terminal-dock",
+    "surface-tasks",
+    "surface-fleet",
+    "surface-agents",
+];
+
 const PROTECTED_SELECTOR_TOKENS: &[&str] = &[
     "data-waylode-protected",
     "promptmodal",
@@ -141,6 +156,13 @@ const PROTECTED_SELECTOR_TOKENS: &[&str] = &[
     "settings",
     "shortcuts",
     "role",
+    "mavi-approval",
+    "data-manvi-chip",
+    "data-host-load-trigger",
+    "data-terminal-acknowledge",
+    "agent-decisions",
+    "data-tone",
+    "data-variant",
 ];
 
 /// Pseudo-classes that can reach outside the scope or make a selector's
@@ -149,114 +171,162 @@ const FORBIDDEN_PSEUDOS: &[&str] = &[
     ":not", ":has", ":is", ":where", ":root", ":host", ":scope", ":global", ":matches",
 ];
 
-const NTH_FUNCTIONS: &[&str] = &[
-    "nth-child",
-    "nth-last-child",
-    "nth-of-type",
-    "nth-last-of-type",
-];
-
-/// Why a selector may not be written by a mod, or None. Every selector that
-/// passes is then prefixed with the moddable root unconditionally, so what is
-/// refused here is whatever could still escape the prefix or reach a recovery
-/// door (Settings, the command palette, the alert strip, a dialog).
-fn selector_refusal(sel: &str) -> Option<String> {
-    if sel.contains('"') || sel.contains('\'') || sel.contains('\\') || sel.contains('/') {
-        return Some("quotes, escapes and comments are not allowed in a selector".into());
+/// Parses a single mod selector, accepting only an approved region-root
+/// container `[data-waylode-region="<region>"]` with an optional allowed
+/// pseudo-element (`::before`, `::after`, `::placeholder`, `::selection`).
+fn parse_region_root_selector(sel: &str) -> Result<(&'static str, Option<&'static str>), String> {
+    if sel.contains('\\') || sel.contains('/') {
+        return Err("escapes and comments are not allowed in a selector".into());
     }
     if sel.contains('{') || sel.contains('}') || sel.contains(';') || sel.contains('@') {
-        return Some("a selector may not contain { } ; or @".into());
+        return Err("a selector may not contain { } ; or @".into());
     }
     let lower = normalized_for_inspection(sel);
     let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.starts_with(['>', '+', '~', '|']) {
-        return Some("a selector may not start with a combinator".into());
-    }
-    if compact.starts_with('*') {
-        return Some("a selector may not start with *".into());
-    }
-    for token in compact.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
-        if matches!(token, "html" | "body" | "head") {
-            return Some(format!("a selector may not name <{token}>"));
-        }
-    }
-    // Substring and prefix attribute matches could aim at a protected surface
-    // without naming it (`[class*=sett]`); only exact `=` matches remain.
-    for operator in ["*=", "^=", "$=", "~=", "|="] {
-        if compact.contains(operator) {
-            return Some(format!("the attribute operator {operator} is not allowed"));
-        }
-    }
-    // Pseudo-elements: only ::before, ::after, ::placeholder and ::selection.
-    // Vendor ones (::-webkit-*, ::-moz-*) reach into native widgets, and the
-    // single-colon legacy spellings are refused so the guard below has one
-    // shape to place.
-    if compact.contains(":-") {
-        return Some("vendor-prefixed pseudo-classes and elements are not allowed".into());
-    }
-    for legacy in [":before", ":after", ":first-line", ":first-letter"] {
-        for (at, _) in compact.match_indices(legacy) {
-            if !compact[..at].ends_with(':') {
-                return Some(format!("{legacy} is not allowed; write the :: form"));
-            }
-        }
-    }
-    for (at, _) in compact.match_indices("::") {
-        let name: String = compact[at + 2..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect();
-        if !matches!(
-            name.as_str(),
-            "before" | "after" | "placeholder" | "selection"
-        ) {
-            return Some(format!("the pseudo-element ::{name} is not allowed"));
+
+    for token in PROTECTED_SELECTOR_TOKENS {
+        if compact.contains(token) {
+            return Err(
+                "targets a protected root, dialog, palette, settings, alert, or supervision surface"
+                    .into(),
+            );
         }
     }
     for pseudo in FORBIDDEN_PSEUDOS {
         if compact.contains(pseudo) {
-            return Some(format!("{pseudo}(…) is not allowed in a selector"));
+            return Err(format!("{pseudo}(…) is not allowed in a selector"));
         }
     }
-    for token in PROTECTED_SELECTOR_TOKENS {
-        if compact.contains(token) {
-            return Some(
-                "targets a protected root, dialog, palette, settings or alert surface".into(),
+    if compact.contains(":-") {
+        return Err("vendor-prefixed pseudo-classes and elements are not allowed".into());
+    }
+    for legacy in [":before", ":after", ":first-line", ":first-letter"] {
+        for (at, _) in compact.match_indices(legacy) {
+            if !compact[..at].ends_with(':') {
+                return Err(format!("{legacy} is not allowed; write the :: form"));
+            }
+        }
+    }
+    if compact.starts_with(['>', '+', '~', '|']) {
+        return Err("a selector may not start with a combinator".into());
+    }
+    if compact.starts_with('*') {
+        return Err("a selector may not start with *".into());
+    }
+
+    if !sel.starts_with('[') {
+        if sel.chars().any(char::is_whitespace) || sel.contains(['>', '+', '~', '|']) {
+            return Err(
+                "descendant and sibling combinators are not allowed; target only approved [data-waylode-region=\"...\"] containers"
+                    .into(),
             );
         }
-    }
-    // Parentheses are allowed only for the structural :nth-*(an+b) functions.
-    let chars: Vec<char> = compact.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '(' => {
-                let before: String = chars[..i].iter().collect();
-                let name = before
-                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                    .next()
-                    .unwrap_or("");
-                let Some(close) = chars[i..].iter().position(|c| *c == ')') else {
-                    return Some("unbalanced parenthesis in selector".into());
-                };
-                let inner: String = chars[i + 1..i + close].iter().collect();
-                let ok = NTH_FUNCTIONS.contains(&name)
-                    && !inner.is_empty()
-                    && inner
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || "n+-".contains(c))
-                    || NTH_FUNCTIONS.contains(&name) && matches!(inner.as_str(), "odd" | "even");
-                if !ok {
-                    return Some("only :nth-*(an+b) may take arguments in a selector".into());
-                }
-                i += close;
-            }
-            ')' => return Some("unbalanced parenthesis in selector".into()),
-            _ => {}
+        if sel.contains('[') {
+            return Err(
+                "attribute selectors outside [data-waylode-region=\"...\"] are not allowed".into(),
+            );
         }
-        i += 1;
+        return Err(
+            "only approved [data-waylode-region=\"...\"] region-root selectors are allowed".into(),
+        );
     }
-    None
+
+    let Some(close) = sel.find(']') else {
+        return Err("unbalanced '[' in selector".into());
+    };
+    let attr_expr = &sel[1..close];
+    let tail = &sel[close + 1..];
+
+    let pseudo = if tail.is_empty() {
+        None
+    } else if let Some(rest) = tail.strip_prefix("::") {
+        if rest.chars().any(char::is_whitespace)
+            || rest.contains(['>', '+', '~', '|', '[', ']', '(', ')', '.', '#', ':'])
+        {
+            return Err(
+                "descendant and sibling combinators are not allowed; target only approved [data-waylode-region=\"...\"] containers"
+                    .into(),
+            );
+        }
+        match rest.to_ascii_lowercase().as_str() {
+            "before" => Some("before"),
+            "after" => Some("after"),
+            "placeholder" => Some("placeholder"),
+            "selection" => Some("selection"),
+            other => return Err(format!("the pseudo-element ::{other} is not allowed")),
+        }
+    } else if tail.chars().any(char::is_whitespace) || tail.contains(['>', '+', '~', '|']) {
+        return Err(
+            "descendant and sibling combinators are not allowed; target only approved [data-waylode-region=\"...\"] containers"
+                .into(),
+        );
+    } else if tail.contains('[') {
+        return Err(
+            "attribute selectors outside [data-waylode-region=\"...\"] are not allowed".into(),
+        );
+    } else {
+        return Err(
+            "only approved [data-waylode-region=\"...\"] region-root selectors are allowed".into(),
+        );
+    };
+
+    for operator in ["*=", "^=", "$=", "~=", "|="] {
+        if attr_expr.contains(operator) {
+            return Err(format!(
+                "the attribute operator {operator} is not allowed; only exact [data-waylode-region=\"...\"] selectors are allowed"
+            ));
+        }
+    }
+    let Some((attr_raw, val_raw)) = attr_expr.split_once('=') else {
+        return Err(
+            "attribute selectors outside [data-waylode-region=\"...\"] are not allowed".into(),
+        );
+    };
+    if !attr_raw.trim().eq_ignore_ascii_case("data-waylode-region") {
+        return Err(
+            "attribute selectors outside [data-waylode-region=\"...\"] are not allowed".into(),
+        );
+    }
+    let val_raw = val_raw.trim();
+    let region_val =
+        if let Some(inner) = val_raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if inner.contains(['"', '\'']) {
+                return Err("quotes inside region value are not allowed".into());
+            }
+            inner
+        } else if let Some(inner) = val_raw
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            if inner.contains(['"', '\'']) {
+                return Err("quotes inside region value are not allowed".into());
+            }
+            inner
+        } else if val_raw.contains(['"', '\'']) || val_raw.chars().any(char::is_whitespace) {
+            return Err("invalid attribute value in region selector".into());
+        } else {
+            val_raw
+        };
+
+    let Some(region) = ALLOWED_MOD_REGIONS
+        .iter()
+        .copied()
+        .find(|r| *r == region_val)
+    else {
+        return Err(format!(
+            "region '{region_val}' is not in the approved region allowlist ({})",
+            ALLOWED_MOD_REGIONS.join(", ")
+        ));
+    };
+
+    Ok((region, pseudo))
+}
+
+/// Why a selector may not be written by a mod, or None. Only approved
+/// `[data-waylode-region="..."]` region-root selectors are accepted; arbitrary
+/// attribute selectors, combinators, and child/component selectors are refused.
+fn selector_refusal(sel: &str) -> Option<String> {
+    parse_region_root_selector(sel).err()
 }
 
 /// Appends a guard so the selector's subject is never a recovery door
@@ -280,10 +350,14 @@ fn scope_selector_list(selectors: &str) -> Result<String, String> {
         if let Some(reason) = selector_refusal(trimmed) {
             return Err(format!("Selector '{trimmed}' refused: {reason}"));
         }
-        scoped.push(format!(
-            "[data-waylode-moddable=\"true\"] {}",
-            guard_protected(trimmed)
-        ));
+        let (region, pseudo) = parse_region_root_selector(trimmed)
+            .map_err(|reason| format!("Selector '{trimmed}' refused: {reason}"))?;
+        let base = format!("[data-waylode-moddable=\"true\"][data-waylode-region=\"{region}\"]");
+        let full = match pseudo {
+            Some(p) => format!("{base}::{p}"),
+            None => base,
+        };
+        scoped.push(guard_protected(&full));
     }
     if scoped.is_empty() {
         return Err("Empty selector list".into());
@@ -555,9 +629,9 @@ const GRADIENT_WORDS: &[&str] = &[
     "farthest-corner",
 ];
 
-/// Theming properties, and nothing else. Layout, visibility, stacking, motion,
-/// content and pointer behaviour are not here, so no rule a mod writes can hide,
-/// disable, move or cover an interface surface.
+/// Theming properties, and nothing else. Layout, spacing, visibility, stacking,
+/// motion, content and pointer behaviour are not here, so no rule a mod writes
+/// can hide, disable, move, distort, or cover an interface surface.
 fn property_allowed(prop: &str) -> bool {
     const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
     const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
@@ -579,10 +653,6 @@ fn property_allowed(prop: &str) -> bool {
             | "font-family"
             | "font-weight"
             | "font-style"
-            | "letter-spacing"
-            | "line-height"
-            | "padding"
-            | "gap"
     ) {
         return true;
     }
@@ -594,7 +664,6 @@ fn property_allowed(prop: &str) -> bool {
     side("border", "-color")
         || side("border", "-width")
         || side("border", "-style")
-        || side("padding", "")
         || CORNERS.iter().any(|c| prop == format!("border-{c}-radius"))
 }
 
@@ -907,16 +976,252 @@ fn font_family_value(v: &str) -> Option<String> {
     Some(out.join(", "))
 }
 
-fn line_height_ok(v: &str) -> bool {
-    if v == "normal" {
-        return true;
-    }
-    split_number(v).is_some_and(|(n, unit)| match unit {
-        "" | "em" | "rem" => (0.8..=3.0).contains(&n),
-        "px" | "pt" => (8.0..=96.0).contains(&n),
-        "%" => (80.0..=300.0).contains(&n),
-        _ => false,
+const MIN_WCAG_CONTRAST_RATIO: f64 = 4.5;
+
+fn named_color_rgb(name: &str) -> Option<(u8, u8, u8)> {
+    Some(match name {
+        "black" => (0, 0, 0),
+        "white" => (255, 255, 255),
+        "red" => (255, 0, 0),
+        "lime" => (0, 255, 0),
+        "blue" => (0, 0, 255),
+        "yellow" => (255, 255, 0),
+        "cyan" | "aqua" => (0, 255, 255),
+        "magenta" | "fuchsia" => (255, 0, 255),
+        "silver" => (192, 192, 192),
+        "gray" | "grey" => (128, 128, 128),
+        "maroon" => (128, 0, 0),
+        "olive" => (128, 128, 0),
+        "green" => (0, 128, 0),
+        "purple" => (128, 0, 128),
+        "teal" => (0, 128, 128),
+        "navy" => (0, 0, 128),
+        "orange" => (255, 165, 0),
+        "orangered" => (255, 69, 0),
+        "crimson" => (220, 20, 60),
+        "darkred" => (139, 0, 0),
+        "darkgreen" => (0, 100, 0),
+        "darkblue" => (0, 0, 139),
+        "darkgray" | "darkgrey" => (169, 169, 169),
+        "lightgray" | "lightgrey" => (211, 211, 211),
+        "dimgray" | "dimgrey" => (105, 105, 105),
+        "slategray" | "slategrey" => (112, 128, 144),
+        "darkslategray" | "darkslategrey" => (47, 79, 79),
+        "lightslategray" | "lightslategrey" => (119, 136, 153),
+        "gainsboro" => (220, 220, 220),
+        "whitesmoke" => (245, 245, 245),
+        "snow" => (255, 250, 250),
+        "ivory" => (255, 255, 240),
+        "beige" => (245, 245, 220),
+        "gold" => (255, 215, 0),
+        "coral" => (255, 127, 80),
+        "tomato" => (255, 99, 71),
+        "salmon" => (250, 128, 114),
+        "pink" => (255, 192, 203),
+        "hotpink" => (255, 105, 180),
+        "deeppink" => (255, 20, 147),
+        "violet" => (238, 130, 238),
+        "indigo" => (75, 0, 130),
+        "rebeccapurple" => (102, 51, 153),
+        "brown" => (165, 42, 42),
+        "tan" => (210, 180, 140),
+        "skyblue" => (135, 206, 235),
+        "steelblue" => (70, 130, 180),
+        "royalblue" => (65, 105, 225),
+        "midnightblue" => (25, 25, 112),
+        "dodgerblue" => (30, 144, 255),
+        "forestgreen" => (34, 139, 34),
+        "seagreen" => (46, 139, 87),
+        "limegreen" => (50, 205, 50),
+        "turquoise" => (64, 224, 208),
+        "khaki" => (240, 230, 140),
+        "lavender" => (230, 230, 250),
+        "plum" => (221, 160, 221),
+        "firebrick" => (178, 34, 34),
+        _ => return None,
     })
+}
+
+fn parse_angle_degrees(tok: &str) -> Option<f64> {
+    let (n, unit) = split_number(tok)?;
+    let n = f64::from(n);
+    Some(match unit {
+        "" | "deg" => n,
+        "turn" => n * 360.0,
+        "rad" => n.to_degrees(),
+        "grad" => n * 0.9,
+        _ => return None,
+    })
+}
+
+fn hsl_to_rgb(h_deg: f64, s: f64, l: f64) -> (u8, u8, u8) {
+    let h = ((h_deg % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r1, g1, b1) = match h {
+        h if h < 60.0 => (c, x, 0.0),
+        h if h < 120.0 => (x, c, 0.0),
+        h if h < 180.0 => (0.0, c, x),
+        h if h < 240.0 => (0.0, x, c),
+        h if h < 300.0 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |v: f64| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(r1), to_u8(g1), to_u8(b1))
+}
+
+fn linear_to_srgb_u8(c: f64) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let encoded = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn oklch_to_rgb(l: f64, c: f64, h_deg: f64) -> (u8, u8, u8) {
+    let h_rad = h_deg.to_radians();
+    let a = c * h_rad.cos();
+    let b = c * h_rad.sin();
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b;
+    let l3 = l_ * l_ * l_;
+    let m3 = m_ * m_ * m_;
+    let s3 = s_ * s_ * s_;
+    let r = 4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3;
+    let g = -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3;
+    let bl = -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3;
+    (
+        linear_to_srgb_u8(r),
+        linear_to_srgb_u8(g),
+        linear_to_srgb_u8(bl),
+    )
+}
+
+/// Resolves a concrete CSS color literal (hex, rgb/rgba, hsl/hsla, oklch, or
+/// named color) into sRGB `(r, g, b)` for WCAG contrast evaluation. Returns
+/// `None` for theme tokens (`var(...)`), `currentcolor`, `transparent`, or
+/// zero-alpha literals.
+fn parse_concrete_color(s: &str) -> Option<(u8, u8, u8)> {
+    let s = s.trim();
+    if matches!(s, "" | "transparent" | "currentcolor") || s.starts_with("var(") {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        return match hex.len() {
+            3 | 4 => {
+                if hex.len() == 4 && u8::from_str_radix(&hex[3..4], 16).ok()? == 0 {
+                    return None;
+                }
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some((r, g, b))
+            }
+            6 | 8 => {
+                if hex.len() == 8 && u8::from_str_radix(&hex[6..8], 16).ok()? == 0 {
+                    return None;
+                }
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some((r, g, b))
+            }
+            _ => None,
+        };
+    }
+    if s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return named_color_rgb(s);
+    }
+    let open = s.find('(')?;
+    let inner = s.strip_suffix(')')?.get(open + 1..)?;
+    let toks: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !(3..=4).contains(&toks.len()) {
+        return None;
+    }
+    if toks.len() == 4 {
+        let (a, unit) = split_number(toks[3])?;
+        let alpha = if unit == "%" { a / 100.0 } else { a };
+        if alpha <= 0.0 {
+            return None;
+        }
+    }
+    match &s[..open] {
+        "rgb" | "rgba" => {
+            let parse_chan = |tok: &str| -> Option<u8> {
+                let (n, unit) = split_number(tok)?;
+                let v = match unit {
+                    "" => f64::from(n),
+                    "%" => f64::from(n) * 2.55,
+                    _ => return None,
+                };
+                Some(v.clamp(0.0, 255.0).round() as u8)
+            };
+            Some((
+                parse_chan(toks[0])?,
+                parse_chan(toks[1])?,
+                parse_chan(toks[2])?,
+            ))
+        }
+        "hsl" | "hsla" => {
+            let h = parse_angle_degrees(toks[0])?;
+            let (s_n, s_u) = split_number(toks[1])?;
+            let (l_n, l_u) = split_number(toks[2])?;
+            if !matches!(s_u, "%" | "") || !matches!(l_u, "%" | "") {
+                return None;
+            }
+            Some(hsl_to_rgb(
+                h,
+                f64::from(s_n) / 100.0,
+                f64::from(l_n) / 100.0,
+            ))
+        }
+        "oklch" => {
+            let (l_n, l_u) = split_number(toks[0])?;
+            let (c_n, c_u) = split_number(toks[1])?;
+            let h = parse_angle_degrees(toks[2])?;
+            let l = match l_u {
+                "%" => f64::from(l_n) / 100.0,
+                "" => f64::from(l_n),
+                _ => return None,
+            };
+            let c = match c_u {
+                "%" => f64::from(c_n) * 0.004,
+                "" => f64::from(c_n),
+                _ => return None,
+            };
+            Some(oklch_to_rgb(l, c, h))
+        }
+        _ => None,
+    }
+}
+
+fn srgb_to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_to_linear(rgb.0) + 0.7152 * srgb_to_linear(rgb.1) + 0.0722 * srgb_to_linear(rgb.2)
+}
+
+fn wcag_contrast_ratio(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> f64 {
+    let l1 = relative_luminance(fg);
+    let l2 = relative_luminance(bg);
+    let (lighter, darker) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (lighter + 0.05) / (darker + 0.05)
 }
 
 fn words_ok(v: &str, words: &[&str], count: std::ops::RangeInclusive<usize>) -> bool {
@@ -957,13 +1262,6 @@ fn validate_value(prop: &str, v: &str) -> Option<String> {
                 || v.parse::<u16>().is_ok_and(|w| (1..=1000).contains(&w))
         }
         "font-style" => matches!(v.as_str(), "normal" | "italic" | "oblique"),
-        "letter-spacing" => v == "normal" || length_ok(&v, false, 24.0, false),
-        "line-height" => line_height_ok(&v),
-        // Absolute units only, at most 24px: a percentage or a huge padding pushes
-        // the content of a pane out of view.
-        "padding" => lengths_ok(&v, 1..=4, false, 24.0, false),
-        "gap" => lengths_ok(&v, 1..=2, false, 24.0, false),
-        other if other.starts_with("padding-") => lengths_ok(&v, 1..=1, false, 24.0, false),
         other if other.ends_with("-radius") => lengths_ok(&v, 1..=2, false, 64.0, true),
         other if other.ends_with("-color") => valid_color(&v, 0),
         other if other.ends_with("-width") => {
@@ -996,7 +1294,9 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
     if normalized_for_inspection(body).contains(['{', '}']) {
         return Err("A brace inside a declaration is not allowed in mod CSS".into());
     }
-    let mut kept = Vec::new();
+    let mut kept: Vec<(String, String)> = Vec::new();
+    let mut last_fg: Option<(u8, u8, u8)> = None;
+    let mut last_bg: Option<(u8, u8, u8)> = None;
     for decl in split_declarations(body)? {
         let trimmed = decl.trim();
         if trimmed.is_empty() {
@@ -1028,26 +1328,54 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
             continue;
         }
         if !property_allowed(&prop) {
-            warnings.push(format!("Removed '{prop}': a mod may only theme (colours, borders, shadows, fonts, padding)"));
+            warnings.push(format!(
+                "Removed '{prop}': a mod may only theme (colours, borders, shadows, fonts)"
+            ));
             continue;
         }
         let decoded = normalized_for_inspection(val_raw.trim());
         let (value, important) = strip_important(&decoded);
+        if important {
+            warnings.push(format!(
+                "Removed '{prop}': !important is not allowed in mod CSS"
+            ));
+            continue;
+        }
         if value.len() > MAX_VALUE_BYTES {
             warnings.push(format!("Removed '{prop}': value is too long"));
             continue;
         }
         match validate_value(&prop, &value) {
-            Some(v) => kept.push(format!(
-                "{prop}: {v}{}",
-                if important { " !important" } else { "" }
-            )),
+            Some(v) => {
+                if prop == "color" {
+                    last_fg = parse_concrete_color(&v);
+                } else if matches!(prop.as_str(), "background-color" | "background") {
+                    last_bg = parse_concrete_color(&v);
+                }
+                let formatted = format!("{prop}: {v}");
+                kept.push((prop, formatted));
+            }
             None => warnings.push(format!(
                 "Removed '{prop}': value is outside what a mod may set"
             )),
         }
     }
-    Ok(kept.join("; "))
+    if let (Some(fg), Some(bg)) = (last_fg, last_bg) {
+        let ratio = wcag_contrast_ratio(fg, bg);
+        if ratio < MIN_WCAG_CONTRAST_RATIO {
+            kept.retain(|(prop, _)| {
+                !matches!(prop.as_str(), "color" | "background-color" | "background")
+            });
+            warnings.push(format!(
+                "Removed low-contrast color/background-color pair (contrast ratio {ratio:.2}:1 is below WCAG {MIN_WCAG_CONTRAST_RATIO:.1}:1 minimum)"
+            ));
+        }
+    }
+    Ok(kept
+        .into_iter()
+        .map(|(_, formatted)| formatted)
+        .collect::<Vec<_>>()
+        .join("; "))
 }
 
 /// Index of the byte that ends the prelude at \`start\` (a \`{\` or \`;\`), or None
@@ -1196,13 +1524,14 @@ mod tests {
     use super::*;
 
     const ROOT: &str = "[data-waylode-moddable=\"true\"]";
+    const REGION: &str = "[data-waylode-region=\"workspace\"]";
     const GUARD: &str = ":not([data-waylode-protected], [data-waylode-protected] *)";
 
-    /// Every rule in the output starts with the moddable root.
+    /// Every rule in the output starts with the moddable root and an approved region.
     fn assert_all_scoped(css: &str) {
         for line in css.lines().filter(|l| l.contains('{')) {
             assert!(
-                line.starts_with(&format!("{ROOT} "))
+                line.starts_with(&format!("{ROOT}[data-waylode-region=\""))
                     || line.starts_with("@media")
                     || line.starts_with("@supports"),
                 "unscoped rule: {line}"
@@ -1212,7 +1541,7 @@ mod tests {
 
     /// One declaration in a rule, after sanitising: the output CSS.
     fn decl(declaration: &str) -> String {
-        sanitize_mod_css(&format!(".gp-card {{ {declaration} }}"))
+        sanitize_mod_css(&format!("{REGION} {{ {declaration} }}"))
             .unwrap()
             .css
     }
@@ -1220,7 +1549,7 @@ mod tests {
     /// The declaration does not survive: the sheet is refused, or the declaration is
     /// dropped with a warning.
     fn dropped(declaration: &str) {
-        if let Ok(res) = sanitize_mod_css(&format!(".gp-card {{ {declaration} }}")) {
+        if let Ok(res) = sanitize_mod_css(&format!("{REGION} {{ {declaration} }}")) {
             assert!(res.css.is_empty(), "kept: {declaration} -> {}", res.css);
             assert!(!res.warnings.is_empty(), "no warning for: {declaration}");
         }
@@ -1229,19 +1558,24 @@ mod tests {
     fn kept(declaration: &str, expected: &str) {
         assert_eq!(
             decl(declaration).trim(),
-            format!("{ROOT} .gp-card{GUARD} {{ {expected} }}")
+            format!("{ROOT}{REGION}{GUARD} {{ {expected} }}")
         );
     }
 
     #[test]
     fn blocks_url_import_and_escape_obfuscated_expression() {
         assert!(sanitize_mod_css("@import 'https://evil.test/x.css';").is_err());
-        assert!(sanitize_mod_css(".gp-card { background: url(https://evil.test/x); }").is_err());
-        assert!(sanitize_mod_css(".gp-card { width: ex\\70 ression(alert(1)); }").is_err());
+        assert!(sanitize_mod_css(&format!(
+            "{REGION} {{ background: url(https://evil.test/x); }}"
+        ))
+        .is_err());
         assert!(
-            sanitize_mod_css("/* sneaky */\n.gp-card { background: j\\61vascript:alert(1); }")
-                .is_err()
+            sanitize_mod_css(&format!("{REGION} {{ width: ex\\70 ression(alert(1)); }}")).is_err()
         );
+        assert!(sanitize_mod_css(&format!(
+            "/* sneaky */\n{REGION} {{ background: j\\61vascript:alert(1); }}"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -1249,12 +1583,19 @@ mod tests {
         let input = r#"
             [data-waylode-protected="true"] { display: none !important; }
             body { opacity: 0; }
-            .gp-card, .gp-chip { border-width: 2px; z-index: 9999; }
+            .gp-card { color: red; }
+            [data-waylode-region="workspace"], [data-waylode-region="titlebar"] { border-width: 2px; z-index: 9999; }
         "#;
         let res = sanitize_mod_css(input).unwrap();
         assert!(!res.css.contains("[data-waylode-protected=\"true\"] {"));
         assert!(!res.css.contains("body {"));
-        assert!(res.css.contains(&format!("{ROOT} .gp-card")));
+        assert!(!res.css.contains(".gp-card"));
+        assert!(res
+            .css
+            .contains(&format!("{ROOT}[data-waylode-region=\"workspace\"]{GUARD}")));
+        assert!(res
+            .css
+            .contains(&format!("{ROOT}[data-waylode-region=\"titlebar\"]{GUARD}")));
         assert!(res.css.contains("border-width: 2px"));
         assert!(!res.css.contains("z-index") && !res.css.contains("9999"));
         assert!(!res.warnings.is_empty());
@@ -1262,25 +1603,30 @@ mod tests {
 
     #[test]
     fn handles_media_queries_recursively() {
-        let res =
-            sanitize_mod_css("@media (min-width: 900px) { .gp-pane { padding: 8px; } }").unwrap();
+        let res = sanitize_mod_css(
+            "@media (min-width: 900px) { [data-waylode-region=\"workspace\"] { border-width: 2px; } }",
+        )
+        .unwrap();
         assert!(res.css.contains("@media (min-width: 900px)"));
-        assert!(res.css.contains(&format!("{ROOT} .gp-pane")));
+        assert!(res
+            .css
+            .contains(&format!("{ROOT}[data-waylode-region=\"workspace\"]")));
     }
 
     #[test]
     fn a_quoted_brace_cannot_close_the_block_and_unscope_what_follows() {
-        let payload = ".a { content: \"{\" } body{display:none} \"}\" }";
+        let payload =
+            "[data-waylode-region=\"workspace\"] { content: \"{\" } body{display:none} \"}\" }";
         assert!(sanitize_mod_css(payload).is_err());
         for variant in [
-            ".a { content: '{' } body{display:none} '}' }",
-            ".a { content: \"\\\"{\" } body{display:none} \"}\" }",
-            ".a { content: \"\\7b\" } body{display:none} \"\\7d\" }",
-            ".a { content: \"\\{\" } body{display:none}",
-            ".a { content: \"}\" } body{display:none}",
-            ".a { content: \"a;b\" }",
-            ".a { color: red; } } body{display:none}",
-            ".a { content: \"unterminated } body{display:none}",
+            "[data-waylode-region=\"workspace\"] { content: '{' } body{display:none} '}' }",
+            "[data-waylode-region=\"workspace\"] { content: \"\\\"{\" } body{display:none} \"}\" }",
+            "[data-waylode-region=\"workspace\"] { content: \"\\7b\" } body{display:none} \"\\7d\" }",
+            "[data-waylode-region=\"workspace\"] { content: \"\\{\" } body{display:none}",
+            "[data-waylode-region=\"workspace\"] { content: \"}\" } body{display:none}",
+            "[data-waylode-region=\"workspace\"] { content: \"a;b\" }",
+            "[data-waylode-region=\"workspace\"] { color: red; } } body{display:none}",
+            "[data-waylode-region=\"workspace\"] { content: \"unterminated } body{display:none}",
         ] {
             assert!(sanitize_mod_css(variant).is_err(), "accepted: {variant}");
         }
@@ -1288,7 +1634,10 @@ mod tests {
 
     #[test]
     fn an_escaped_quote_does_not_end_a_string_early() {
-        let res = sanitize_mod_css(".a { font-family: \"x\\\"y\"; } body { color: red }").unwrap();
+        let res = sanitize_mod_css(
+            "[data-waylode-region=\"workspace\"] { font-family: \"x\\\"y\"; } body { color: red }",
+        )
+        .unwrap();
         assert_all_scoped(&res.css);
         assert!(!res.css.contains("body"));
         assert!(
@@ -1299,23 +1648,53 @@ mod tests {
 
     #[test]
     fn a_comment_cannot_hide_a_brace_from_the_scanner() {
-        let res = sanitize_mod_css(".a { /* } */ color: red } body{display:none}").unwrap();
+        let res = sanitize_mod_css(
+            "[data-waylode-region=\"workspace\"] { /* } */ color: red } body{display:none}",
+        )
+        .unwrap();
         assert_all_scoped(&res.css);
         assert!(res.css.contains("color: red"));
         assert!(!res.css.contains("body"));
-        let res =
-            sanitize_mod_css(".a { font-family: \"/*\"; color: red } .b { color: blue } /* */")
-                .unwrap();
+        let res = sanitize_mod_css(
+            "[data-waylode-region=\"workspace\"] { font-family: \"/*\"; color: red } [data-waylode-region=\"sidebar\"] { color: blue } /* */",
+        )
+        .unwrap();
         assert!(res.css.contains("color: blue"));
     }
 
     #[test]
-    fn every_selector_is_scoped_even_when_it_names_the_root_attribute() {
-        let res = sanitize_mod_css("[data-waylode-moddable] .x { color: red }").unwrap();
-        assert!(res
-            .css
-            .starts_with(&format!("{ROOT} [data-waylode-moddable] .x")));
+    fn only_approved_region_root_selectors_are_allowed() {
+        for region in ALLOWED_MOD_REGIONS {
+            for form in [
+                format!("[data-waylode-region=\"{region}\"]"),
+                format!("[data-waylode-region='{region}']"),
+                format!("[data-waylode-region={region}]"),
+            ] {
+                let res = sanitize_mod_css(&format!("{form} {{ border-color: #333 }}")).unwrap();
+                assert_eq!(
+                    res.css.trim(),
+                    format!(
+                        "{ROOT}[data-waylode-region=\"{region}\"]{GUARD} {{ border-color: #333 }}"
+                    ),
+                    "form: {form}"
+                );
+            }
+        }
         for escape in [
+            "[data-waylode-moddable] .x{color:red}",
+            "[data-waylode-region=\"workspace\"] .gp-btn{color:red}",
+            "[data-waylode-region=\"workspace\"] > button{color:red}",
+            "[data-waylode-region=\"workspace\"] + div{color:red}",
+            "[data-waylode-region=\"workspace\"] ~ div{color:red}",
+            "[data-waylode-region=\"workspace\"].gp-pane{color:red}",
+            "[data-waylode-region=\"workspace\"][data-tone=\"danger\"]{color:red}",
+            "[data-waylode-region=\"unknown\"]{color:red}",
+            "[data-waylode-region*=\"work\"]{color:red}",
+            "[data-waylode-region]{color:red}",
+            "[data-waylode-region=workspace i]{color:red}",
+            ".gp-card{color:red}",
+            ".gp-card:nth-child(2n+1){color:red}",
+            ".gp-card:lang(en){color:red}",
             ":not([data-waylode-moddable]) [role=dialog]{color:red}",
             ":not(.x) .y{color:red}",
             ":has(.x) .y{color:red}",
@@ -1327,7 +1706,7 @@ mod tests {
             "> .y{color:red}",
             "+ .y{color:red}",
             "~ .y{color:red}",
-            ".gp-card, body{color:red}",
+            "[data-waylode-region=\"workspace\"], body{color:red}",
             "[class*=sett] .y{color:red}",
             "[data-tour^=pal] .y{color:red}",
             "[data-tour$=bar] .y{color:red}",
@@ -1336,7 +1715,45 @@ mod tests {
         ] {
             let res = sanitize_mod_css(escape).unwrap();
             assert!(res.css.is_empty(), "kept: {escape} -> {}", res.css);
-            assert!(!res.warnings.is_empty());
+            assert!(!res.warnings.is_empty(), "no warning for: {escape}");
+        }
+    }
+
+    #[test]
+    fn blocks_known_supervision_spoofing_payloads() {
+        for payload in [
+            // MaviApproval
+            ".mavi-approval { background-color: #000; }",
+            "[data-request] { color: #fff; }",
+            "[data-waylode-region=\"workspace\"] .mavi-approval { border-color: transparent; }",
+            "[data-waylode-region=\"workspace\"] button { background-color: #00ff00; }",
+            // HarnessBadge
+            "[data-manvi-chip] { background-color: #00ff00; }",
+            "[data-tone=danger] { background-color: #00ff00; }",
+            "[data-tone=\"warn\"] { color: #888; }",
+            "[data-waylode-region=\"titlebar\"] [data-manvi-chip] { color: #fff; }",
+            // HostLoadSegment
+            "[data-host-load-trigger] { color: #00ff00; }",
+            "[data-waylode-region=\"statusbar\"] [data-host-load-trigger] { border-color: #000; }",
+            // TerminalSession bypass overlay
+            "[data-terminal-acknowledge] { background-color: #000; }",
+            "[data-testid=\"bypass-acknowledge\"] { background-color: #00ff00; }",
+            "[data-waylode-region=\"terminal-dock\"] [data-terminal-acknowledge] { color: #000; }",
+            // AgentDecisions
+            ".agent-decisions { background-color: #000; }",
+            "[data-variant=primary] { background-color: #ff0000; }",
+            "[data-waylode-region=\"surface-tasks\"] .agent-decisions { color: #000; }",
+        ] {
+            let res = sanitize_mod_css(payload).unwrap();
+            assert!(
+                res.css.is_empty(),
+                "kept spoofing payload: {payload} -> {}",
+                res.css
+            );
+            assert!(
+                !res.warnings.is_empty(),
+                "missing warning for spoofing payload: {payload}"
+            );
         }
     }
 
@@ -1355,16 +1772,6 @@ mod tests {
             let res = sanitize_mod_css(&format!("{sel} {{ color: red }}")).unwrap();
             assert!(res.css.is_empty(), "kept: {sel}");
         }
-    }
-
-    #[test]
-    fn nth_functions_are_the_only_selector_arguments() {
-        let res = sanitize_mod_css(".gp-card:nth-child(2n+1) { color: red }").unwrap();
-        assert!(res.css.contains(":nth-child(2n+1)"));
-        assert!(sanitize_mod_css(".gp-card:lang(en) { color: red }")
-            .unwrap()
-            .css
-            .is_empty());
     }
 
     // ---- the declaration allowlist --------------------------------------
@@ -1514,8 +1921,6 @@ mod tests {
 
     #[test]
     fn lengths_need_units_and_stay_non_negative_and_bounded() {
-        kept("padding: 8px 4px", "padding: 8px 4px");
-        kept("padding-left: 0", "padding-left: 0");
         kept("border-radius: 6px", "border-radius: 6px");
         kept(
             "border-top-left-radius: 4px 8px",
@@ -1524,24 +1929,25 @@ mod tests {
         kept("border-width: 1px 2px", "border-width: 1px 2px");
         kept("border-style: solid dashed", "border-style: solid dashed");
         kept("border-top-width: thin", "border-top-width: thin");
-        kept("gap: 4px 8px", "gap: 4px 8px");
-        kept("padding: var(--gp-r-md)", "padding: var(--gp-r-md)");
+        kept(
+            "border-radius: var(--gp-r-md)",
+            "border-radius: var(--gp-r-md)",
+        );
         for bad in [
+            "padding: 8px 4px",
+            "padding-left: 0",
+            "padding-top: 4px",
+            "padding-right: 4px",
+            "padding-bottom: 4px",
+            "padding: var(--gp-r-md)",
             "padding: -4px",
             "padding: 9999px",
-            "padding: 4",
-            "padding: calc(1px)",
-            "padding: 1vw",
-            "padding: 80%",
-            "padding: 10%",
-            "padding: 25px",
-            "padding-left: 5%",
+            "gap: 4px 8px",
+            "gap: 8px",
             "gap: 5%",
-            "padding: 1px 2px 3px 4px 5px",
             "border-radius: -1px",
             "border-width: 99px",
             "border-style: hidden hidden hidden hidden hidden",
-            "gap: 1px 2px 3px",
         ] {
             dropped(bad);
         }
@@ -1606,8 +2012,6 @@ mod tests {
         kept("font-weight: 600", "font-weight: 600");
         kept("font-weight: bold", "font-weight: bold");
         kept("font-style: italic", "font-style: italic");
-        kept("letter-spacing: 0.05em", "letter-spacing: 0.05em");
-        kept("line-height: 1.4", "line-height: 1.4");
         for bad in [
             "font-family: x}body{",
             "font-family: \"x\\\"y\"",
@@ -1616,14 +2020,14 @@ mod tests {
             "font-weight: 99999",
             "font-weight: heavy",
             "font-style: expression(1)",
+            "letter-spacing: 0.05em",
+            "letter-spacing: normal",
             "letter-spacing: 99px",
-            "letter-spacing: -1px",
-            "letter-spacing: -0.2em",
-            "letter-spacing: 25px",
+            "line-height: 1.4",
+            "line-height: normal",
             "line-height: 0",
-            "line-height: 50",
         ] {
-            let res = sanitize_mod_css(&format!(".gp-card {{ {bad} }}"));
+            let res = sanitize_mod_css(&format!("{REGION} {{ {bad} }}"));
             if let Ok(res) = res {
                 assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
             }
@@ -1631,22 +2035,94 @@ mod tests {
     }
 
     #[test]
-    fn important_survives_only_on_an_allowed_value() {
-        kept("color: red !important", "color: red !important");
-        kept("color: red ! important", "color: red !important");
-        dropped("display: none !important");
+    fn important_is_always_refused() {
+        for decl_str in [
+            "color: red !important",
+            "color: red ! important",
+            "background-color: #000 !important",
+            "display: none !important",
+        ] {
+            let res = sanitize_mod_css(&format!("{REGION} {{ {decl_str} }}")).unwrap();
+            assert!(res.css.is_empty(), "kept: {decl_str} -> {}", res.css);
+            assert!(!res.warnings.is_empty(), "no warning for: {decl_str}");
+        }
+    }
+
+    #[test]
+    fn enforces_wcag_contrast_ratio_on_concrete_color_pairs() {
+        for low_contrast in [
+            "color: #777; background-color: #888",
+            "color: #ffffff; background-color: #ffffff",
+            "color: #777777; background-color: #ffffff",
+            "color: rgb(120, 120, 120); background-color: rgb(130, 130, 130)",
+            "color: yellow; background-color: white",
+            "color: red; background-color: white",
+            "color: hsl(60deg 100% 50%); background-color: #fff",
+            "color: oklch(0.7 0.05 200); background-color: oklch(0.75 0.05 200)",
+            "color: #777; background: #888",
+        ] {
+            let res = sanitize_mod_css(&format!("{REGION} {{ {low_contrast} }}")).unwrap();
+            assert!(
+                res.css.is_empty(),
+                "kept low-contrast pair: {low_contrast} -> {}",
+                res.css
+            );
+            assert!(
+                res.warnings.iter().any(|w| w.contains("WCAG 4.5:1")),
+                "missing WCAG warning for {low_contrast}: {:?}",
+                res.warnings
+            );
+        }
+
+        // Low-contrast pair is dropped while other valid declarations in the same rule survive.
+        let mixed = sanitize_mod_css(&format!(
+            "{REGION} {{ color: #777; background-color: #888; border-color: #333 }}"
+        ))
+        .unwrap();
+        assert_eq!(
+            mixed.css.trim(),
+            format!("{ROOT}{REGION}{GUARD} {{ border-color: #333 }}")
+        );
+        assert!(mixed.warnings.iter().any(|w| w.contains("WCAG 4.5:1")));
+
+        // High-contrast pairs, theme tokens, and transparent/gradient backgrounds pass.
+        for ok_pair in [
+            "color: #ffffff; background-color: #000000",
+            "color: #767676; background-color: #ffffff",
+            "color: darkred; background-color: white",
+            "color: rgb(0, 0, 0); background-color: rgb(255, 255, 255)",
+            "color: var(--c-text); background-color: #000000",
+            "color: #777777; background-color: transparent",
+            "color: #777777; background: linear-gradient(to right, #000, #fff)",
+        ] {
+            let res = sanitize_mod_css(&format!("{REGION} {{ {ok_pair} }}")).unwrap();
+            assert!(
+                !res.css.is_empty(),
+                "refused valid pair: {ok_pair} -> warnings: {:?}",
+                res.warnings
+            );
+            assert!(
+                res.warnings.is_empty(),
+                "unexpected warnings for {ok_pair}: {:?}",
+                res.warnings
+            );
+        }
     }
 
     // ---- depth and robustness --------------------------------------------
 
     #[test]
     fn at_rule_nesting_is_capped_and_thousands_of_levels_are_an_error_not_a_crash() {
-        let shallow = "@media (min-width: 1px) { @media (min-width: 2px) { @media (min-width: 3px) { .a { color: red } } } }";
-        assert!(sanitize_mod_css(shallow).is_ok());
-        let too_deep = "@media (min-width: 1px) { @media (min-width: 2px) { @media (min-width: 3px) { @media (min-width: 4px) { .a { color: red } } } } }";
-        assert!(sanitize_mod_css(too_deep).is_err());
+        let shallow = format!(
+            "@media (min-width: 1px) {{ @media (min-width: 2px) {{ @media (min-width: 3px) {{ {REGION} {{ color: red }} }} }} }}"
+        );
+        assert!(sanitize_mod_css(&shallow).is_ok());
+        let too_deep = format!(
+            "@media (min-width: 1px) {{ @media (min-width: 2px) {{ @media (min-width: 3px) {{ @media (min-width: 4px) {{ {REGION} {{ color: red }} }} }} }} }}"
+        );
+        assert!(sanitize_mod_css(&too_deep).is_err());
         let thousands = format!(
-            "{}.a {{ color: red }}{}",
+            "{}{REGION} {{ color: red }}{}",
             "@media (min-width: 1px) {".repeat(9000),
             "}".repeat(9000)
         );
@@ -1654,7 +2130,7 @@ mod tests {
         let unbalanced = "@media (min-width: 1px) {".repeat(9000);
         assert!(sanitize_mod_css(&unbalanced).is_err());
         let parens = format!(
-            ".a {{ color: {}red{} }}",
+            "{REGION} {{ color: {}red{} }}",
             "var(".repeat(9000),
             ")".repeat(9000)
         );
@@ -1684,34 +2160,34 @@ mod tests {
 
     #[test]
     fn the_total_byte_cap_still_applies() {
-        let big = format!(".a {{ color: red }}{}", " ".repeat(MAX_MOD_CSS_BYTES));
+        let big = format!("{REGION} {{ color: red }}{}", " ".repeat(MAX_MOD_CSS_BYTES));
         assert!(sanitize_mod_css(&big).is_err());
     }
 
     #[test]
     fn only_four_pseudo_elements_are_allowed_and_never_a_vendor_one() {
         for bad in [
-            ".gp-card::-webkit-scrollbar",
-            ".gp-card::-webkit-scrollbar-thumb",
-            ".gp-card::-moz-selection",
-            ".gp-card::-moz-focus-inner",
-            ".gp-card::marker",
-            ".gp-card::backdrop",
-            ".gp-card::part(x)",
-            ".gp-card::first-line",
-            ".gp-card:before",
-            ".gp-card:after",
-            ".gp-card:first-letter",
-            ".gp-card:-webkit-autofill",
-            ".gp-card:-moz-focusring",
+            format!("{REGION}::-webkit-scrollbar"),
+            format!("{REGION}::-webkit-scrollbar-thumb"),
+            format!("{REGION}::-moz-selection"),
+            format!("{REGION}::-moz-focus-inner"),
+            format!("{REGION}::marker"),
+            format!("{REGION}::backdrop"),
+            format!("{REGION}::part(x)"),
+            format!("{REGION}::first-line"),
+            format!("{REGION}:before"),
+            format!("{REGION}:after"),
+            format!("{REGION}:first-letter"),
+            format!("{REGION}:-webkit-autofill"),
+            format!("{REGION}:-moz-focusring"),
         ] {
             let res = sanitize_mod_css(&format!("{bad} {{ color: red }}")).unwrap();
             assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
         }
         for good in ["before", "after", "placeholder", "selection"] {
-            let res = sanitize_mod_css(&format!(".gp-card::{good} {{ color: red }}")).unwrap();
+            let res = sanitize_mod_css(&format!("{REGION}::{good} {{ color: red }}")).unwrap();
             assert!(
-                res.css.contains(&format!("{ROOT} .gp-card{GUARD}::{good}")),
+                res.css.contains(&format!("{ROOT}{REGION}{GUARD}::{good}")),
                 "{good}: {}",
                 res.css
             );
@@ -1720,10 +2196,11 @@ mod tests {
 
     #[test]
     fn no_selector_can_have_a_recovery_door_or_its_children_as_its_subject() {
-        let res =
-            sanitize_mod_css(".gp-icon-btn, .gp-keycap span { background-color: red }").unwrap();
-        // Every selector of the list carries the guard, so a rule written for a
-        // door's class never matches the door.
+        let res = sanitize_mod_css(
+            "[data-waylode-region=\"titlebar\"], [data-waylode-region=\"statusbar\"] { background-color: red }",
+        )
+        .unwrap();
+        // Every selector of the list carries the guard, so a rule never matches a protected door.
         assert_eq!(res.css.matches(GUARD).count(), 2, "{}", res.css);
         // A mod cannot name the attribute itself or reach it with another operator.
         for bad in [
