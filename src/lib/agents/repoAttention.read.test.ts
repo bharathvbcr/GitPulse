@@ -80,4 +80,13 @@ describe("CloneModal copy", () => {
     expect(modal).toContain('"Clone repository"');
     expect(modal).not.toContain("Clone Repository");
   });
+
+  it("wires the GitHub picker and default clone directory prefill", () => {
+    const modal = source("../components/CloneModal.svelte");
+    expect(modal).toContain('invoke<GitHubRepoListReport>("cmd_github_list_repos")');
+    expect(modal).toContain("$interfaceStore.defaultCloneDir");
+    expect(modal).toContain("interfaceStore.setDefaultCloneDir");
+    expect(modal).toContain("Save as default");
+    expect(modal).toContain('aria-label="Repository source"');
+  });
 });

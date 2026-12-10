@@ -99,6 +99,23 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/** One repository returned by `gh repo list` for the clone picker. */
+export interface GitHubRepoItem {
+  name_with_owner: string;
+  description: string;
+  url: string;
+  ssh_url: string;
+  is_private: boolean;
+  updated_at: string;
+}
+
+/** Wire shape of `cmd_github_list_repos`. */
+export interface GitHubRepoListReport {
+  cli_present: boolean;
+  repos: GitHubRepoItem[];
+  error: string | null;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;

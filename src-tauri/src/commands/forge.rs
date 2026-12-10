@@ -3,6 +3,23 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Lists repositories accessible to the authenticated `gh` user for the clone modal.
+///
+/// Runs off the async worker pool because `gh repo list` talks to the network.
+/// Like [`cmd_github_context`], returns a structured report with `cli_present`
+/// and `error` instead of rejecting IPC.
+#[tauri::command(async)]
+pub async fn cmd_github_list_repos() -> GitHubRepoListReport {
+    off_thread(move || Ok::<_, String>(list_github_repos()).map_err(CommandError::from))
+        .await
+        .map_err(|e| e.message)
+        .unwrap_or_else(|e| GitHubRepoListReport {
+            cli_present: false,
+            repos: Vec::new(),
+            error: Some(e),
+        })
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
     // `load_github_context` shells out to `gh` (up to 45s per call), so it

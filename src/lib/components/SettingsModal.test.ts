@@ -924,3 +924,15 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(manvi).toContain("revealCard(card)");
   });
 });
+
+describe("SettingsModal default clone directory", () => {
+  it("exposes default-clone-dir in the hygiene panel with folder picker and clear support", () => {
+    const body = open();
+    const hygiene = panel(body, "hygiene");
+    expect(hygiene).toContain('data-setting="default-clone-dir"');
+    expect(hygiene).toContain('aria-label="Default clone directory"');
+    expect(source).toContain('invoke<string | null>("cmd_pick_folder")');
+    expect(source).toContain("interfaceStore.setDefaultCloneDir");
+    expect(matchSettings("default clone directory").settings).toContain("default-clone-dir");
+  });
+});
