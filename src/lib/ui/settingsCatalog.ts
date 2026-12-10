@@ -2,6 +2,10 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
+import {
+  DEFAULT_COVERAGE_PASS_THRESHOLD,
+  DEFAULT_COVERAGE_WARN_THRESHOLD,
+} from "../coverage/thresholds";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 
 /**
@@ -580,6 +584,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tests test suite coverage lcov cpu artifacts run",
   },
   {
+    id: "coverage-thresholds",
+    section: "analysis",
+    label: "Coverage thresholds",
+    keywords: "coverage threshold pass warn floor percent percentage green amber red default",
+  },
+  {
     id: "mcp-plugin",
     section: "agents",
     label: "Agent plugin surface",
@@ -855,7 +865,12 @@ export const SECTION_RESET_FIELDS: Partial<
   ],
   graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
   diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
-  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
+  analysis: [
+    "autoRunCoverage",
+    "autoScanGithubAlerts",
+    "coveragePassThreshold",
+    "coverageWarnThreshold",
+  ],
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 
@@ -891,6 +906,13 @@ export function isSectionModified(
         prefs.density !== "comfortable" ||
         prefs.backdrop !== "none" ||
         prefs.customTheme !== null
+      );
+    case "analysis":
+      return (
+        prefs.autoRunCoverage ||
+        !prefs.autoScanGithubAlerts ||
+        prefs.coveragePassThreshold !== DEFAULT_COVERAGE_PASS_THRESHOLD ||
+        prefs.coverageWarnThreshold !== DEFAULT_COVERAGE_WARN_THRESHOLD
       );
     default:
       return false;

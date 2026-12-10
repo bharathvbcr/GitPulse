@@ -16,7 +16,18 @@ describe("coverage exploration", () => {
   it("combines case-insensitive path, language and missed filters without mutating the report", () => {
     expect(filterCoverageFiles(files, " SRC/ ", "TypeScript", "missed", "missed").map(f => f.path)).toEqual(["src/b.ts"]);
     expect(files[0].path).toBe("src/Good.ts");
-    expect(filterCoverageFiles(files, "", "", "below80", "coverage").map(f => f.path)).toEqual(["src/b.ts", "lib/a.rs"]);
+    expect(filterCoverageFiles(files, "", "", "below_threshold", "coverage").map(f => f.path)).toEqual(["src/b.ts", "lib/a.rs"]);
+  });
+  it("filters measured files strictly below a custom pass threshold", () => {
+    const sample = [
+      file("src/perfect.ts", 10, 10),
+      file("src/ninety.ts", 9, 10),
+      file("src/eightyfour.ts", 84, 100),
+      file("src/unmeasured.ts", 0, 0),
+    ];
+    expect(filterCoverageFiles(sample, "", "", "below_threshold", "coverage", 80).map(f => f.path)).toEqual([]);
+    expect(filterCoverageFiles(sample, "", "", "below_threshold", "coverage", 90).map(f => f.path)).toEqual(["src/eightyfour.ts"]);
+    expect(filterCoverageFiles(sample, "", "", "below_threshold", "coverage", 95).map(f => f.path)).toEqual(["src/eightyfour.ts", "src/ninety.ts"]);
   });
   it("sorts missed counts descending, keeps unmeasured last, and has stable path ties", () => {
     expect(filterCoverageFiles(files, "", "", "all", "missed").map(f => f.path)).toEqual(["lib/a.rs", "src/b.ts", "src/Good.ts", "src/empty.ts"]);

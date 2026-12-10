@@ -96,6 +96,7 @@
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
   import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import { resolveCoverageThresholds } from "../coverage/thresholds";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -136,7 +137,21 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
+  const activeThresholdState = $derived(
+    resolveCoverageThresholds($interfaceStore, $repoStore.currentPath),
+  );
+  const activeThresholds = $derived(activeThresholdState.thresholds);
+  const hasRepoThresholdOverride = $derived(activeThresholdState.isOverride);
+  const visibleFiles = $derived.by(() =>
+    filterCoverageFiles(
+      report?.files ?? [],
+      fileQuery,
+      languageFilter,
+      coverageFilter,
+      fileSort,
+      activeThresholds.pass,
+    ),
+  );
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
@@ -158,6 +173,40 @@
     fileQuery = "";
     languageFilter = "";
     coverageFilter = "all";
+  }
+
+  function updatePassThreshold(raw: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || raw === "") return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      interfaceStore.setRepoCoverageThresholds(repo, { pass: parsed });
+    }
+  }
+
+  function commitPassThreshold(input: HTMLInputElement) {
+    updatePassThreshold(input.value);
+    input.value = String(activeThresholds.pass);
+  }
+
+  function updateWarnThreshold(raw: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || raw === "") return;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      interfaceStore.setRepoCoverageThresholds(repo, { warn: parsed });
+    }
+  }
+
+  function commitWarnThreshold(input: HTMLInputElement) {
+    updateWarnThreshold(input.value);
+    input.value = String(activeThresholds.warn);
+  }
+
+  function resetRepoThresholds() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    interfaceStore.clearRepoCoverageThresholds(repo);
   }
 
   function jumpMissed(direction: 1 | -1) {
@@ -303,7 +352,7 @@
     const current = report;
     const repo = $repoStore.currentPath;
     if (!current || !repo) return;
-    if (await copyText(formatCoverageReport(current, repo, coverageExclusions))) {
+    if (await copyText(formatCoverageReport(current, repo, coverageExclusions, activeThresholds))) {
       // A copy can settle after a repo switch. The clipboard write already
       // happened, but stale success feedback must not leak into the new repo.
       if ($repoStore.currentPath !== repo || report !== current) return;
@@ -566,7 +615,7 @@
     issueError = null;
     issueUrl = null;
     try {
-      const draft = buildCoverageIssueDraft(current, repo, aiGeneration?.text);
+      const draft = buildCoverageIssueDraft(current, repo, aiGeneration?.text, activeThresholds);
       const confirmed = await askConfirm({
         title: "Create coverage issue",
         message:
@@ -622,7 +671,7 @@
       // the omission into every recommendation it makes.
       const next = await harnessStore.coverageReport(
         repo,
-        formatCoverageReport(current, repo, coverageExclusions),
+        formatCoverageReport(current, repo, coverageExclusions, activeThresholds),
       );
       generationCompleted = true;
       harnessStore.recordAction({
@@ -1487,7 +1536,7 @@
         <div class="flex items-baseline gap-2 shrink-0">
           <span
             class="text-sm font-semibold tabular-nums"
-            style="color: {coverageBarColor(report.overall.percentage)}"
+            style="color: {coverageBarColor(report.overall.percentage, activeThresholds.pass, activeThresholds.warn)}"
           >{formatCoveragePercent(report.overall.percentage)}</span>
           <span class="text-textMuted tabular-nums">
             {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
@@ -1816,12 +1865,12 @@
               <span class="truncate text-textPrimary/80">{lang.language}</span>
               <span class="text-micro text-faint shrink-0">{lang.files}</span>
             </span>
-            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
+            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage, activeThresholds.pass, activeThresholds.warn)}">{formatCoveragePercent(lang.percentage)}</span>
           </div>
           <div data-coverage-bar={lang.language} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
             <div
               class="h-full rounded-full"
-              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage)};"
+              style="width: {Math.min(100, Math.max(0, lang.percentage))}%; background-color: {coverageBarColor(lang.percentage, activeThresholds.pass, activeThresholds.warn)};"
             ></div>
           </div>
         </div>
@@ -1835,7 +1884,7 @@
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
-    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
+    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null} thresholds={activeThresholds}
       onRescan={rescan} scanning={isScanning} bind:selectedScope
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
@@ -1850,13 +1899,66 @@
              only square-cornered system widgets in the window, which is most
              of why this pane read as unfinished next to the rest. -->
         <div class="p-1 space-y-1.5 font-sans shrink-0">
+          <div
+            data-coverage-thresholds
+            class="flex flex-wrap items-center justify-between gap-x-1 gap-y-1 px-1 py-1 rounded bg-surface/60 text-micro text-textMuted"
+          >
+            <div class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0">
+              <label class="inline-flex items-center gap-0.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-ok shrink-0 mr-0.5"></span>
+                <span>Pass</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  aria-label="Pass coverage threshold"
+                  data-testid="coverage-pass-threshold"
+                  class="gp-field w-13 !px-1.5 py-0.5 text-right tabular-nums text-micro"
+                  data-size="sm"
+                  value={activeThresholds.pass}
+                  oninput={(e) => updatePassThreshold((e.currentTarget as HTMLInputElement).value)}
+                  onchange={(e) => commitPassThreshold(e.currentTarget as HTMLInputElement)}
+                />
+                <span>%</span>
+              </label>
+              <label class="inline-flex items-center gap-0.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-warn shrink-0 mr-0.5"></span>
+                <span>Warn</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={activeThresholds.pass}
+                  step={1}
+                  aria-label="Warn coverage threshold"
+                  data-testid="coverage-warn-threshold"
+                  class="gp-field w-13 !px-1.5 py-0.5 text-right tabular-nums text-micro"
+                  data-size="sm"
+                  value={activeThresholds.warn}
+                  oninput={(e) => updateWarnThreshold((e.currentTarget as HTMLInputElement).value)}
+                  onchange={(e) => commitWarnThreshold(e.currentTarget as HTMLInputElement)}
+                />
+                <span>%</span>
+              </label>
+            </div>
+            <button
+              type="button"
+              class="gp-btn shrink-0 !px-1.5"
+              data-variant="ghost"
+              data-size="sm"
+              aria-label="Reset coverage thresholds"
+              title={hasRepoThresholdOverride ? "Reset repository thresholds to workspace defaults" : "Using workspace default thresholds"}
+              disabled={!hasRepoThresholdOverride}
+              onclick={resetRepoThresholds}
+            >Reset</button>
+          </div>
           <input type="search" aria-label="Search coverage files" placeholder="Search files…" bind:value={fileQuery} class="gp-field w-full" />
           <div class="flex gap-1">
             <select aria-label="Filter coverage language" bind:value={languageFilter} class="gp-select flex-1 min-w-0">
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below_threshold">Below {activeThresholds.pass}%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
@@ -1890,7 +1992,7 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage, activeThresholds.pass, activeThresholds.warn)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
               </button>
             {/if}
           {/snippet}

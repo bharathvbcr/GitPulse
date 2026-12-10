@@ -1,13 +1,22 @@
 import type { CoverageReport, FileCoverageSummary } from "./types";
+import { clampCoverageThreshold, DEFAULT_COVERAGE_PASS_THRESHOLD } from "./thresholds";
 
-export type CoverageFilter = "all" | "missed" | "below80";
+export type CoverageFilter = "all" | "missed" | "below_threshold";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+export function filterCoverageFiles(
+  files: readonly FileCoverageSummary[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+  threshold: number = DEFAULT_COVERAGE_PASS_THRESHOLD,
+): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
+  const cutoff = clampCoverageThreshold(threshold, DEFAULT_COVERAGE_PASS_THRESHOLD);
   return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < cutoff))))
     .sort((a, b) => {
       if (sort !== "path") {
         const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);

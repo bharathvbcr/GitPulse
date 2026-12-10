@@ -1,7 +1,18 @@
-export function coverageBarColor(percentage: number): string {
+import {
+  DEFAULT_COVERAGE_PASS_THRESHOLD,
+  DEFAULT_COVERAGE_WARN_THRESHOLD,
+  normalizeCoverageThresholds,
+} from "./thresholds";
+
+export function coverageBarColor(
+  percentage: number,
+  passThreshold: number = DEFAULT_COVERAGE_PASS_THRESHOLD,
+  warnThreshold: number = DEFAULT_COVERAGE_WARN_THRESHOLD,
+): string {
   const pct = Number.isFinite(percentage) && percentage >= 0 ? percentage : 0;
-  if (pct >= 80) return "#34d399";
-  if (pct >= 50) return "#fbbf24";
+  const { pass, warn } = normalizeCoverageThresholds({ pass: passThreshold, warn: warnThreshold });
+  if (pct >= pass) return "#34d399";
+  if (pct >= warn) return "#fbbf24";
   return "#f87171";
 }
 

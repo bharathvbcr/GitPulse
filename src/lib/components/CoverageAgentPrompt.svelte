@@ -2,6 +2,7 @@
   import { onDestroy } from "svelte";
   import { Check, Clipboard, LoaderCircle, Terminal, RefreshCw } from "@lucide/svelte";
   import { formatCoverageAgentPrompt, type CoverageExclusionNotice, type CoverageAgentFocus } from "../coverage/report";
+  import type { CoverageThresholds } from "../coverage/thresholds";
   import type { CoverageReport } from "../coverage/types";
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
@@ -11,18 +12,19 @@
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";
 
-  let { repoPath, report, exclusions = [], scanFailed = false, focus, selectedScope = $bindable(false), onRescan, scanning = false }: {
+  let { repoPath, report, exclusions = [], scanFailed = false, focus, thresholds, selectedScope = $bindable(false), onRescan, scanning = false }: {
     repoPath: string | null;
     report: CoverageReport | null;
     exclusions?: readonly CoverageExclusionNotice[];
     scanFailed?: boolean;
     focus?: CoverageAgentFocus;
+    thresholds?: CoverageThresholds;
     selectedScope?: boolean;
     onRescan: () => void;
     scanning?: boolean;
   } = $props();
 
-  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined));
+  const prompt = $derived(formatCoverageAgentPrompt(report, repoPath ?? "Open a repository first", exclusions, scanFailed, selectedScope ? focus : undefined, thresholds));
   const agentSessions = terminalLaunchRequests.sessions;
   // One checkout, however it is spelled: the same rule the tab strip and the
   // terminal registry match on.

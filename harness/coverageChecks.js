@@ -689,7 +689,79 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Configurable coverage thresholds (inline + per-repo + reports) -----
+    resetKnobs();
+    setMode("custom");
+    knobs.customReport = () => ({
+      ...empty([family("javascript", "JavaScript", { found: true })]),
+      files: [
+        { path: "src/solid.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 95, percentage: 95 },
+        { path: "src/mid84.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 84, percentage: 84 },
+        { path: "src/low45.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 100, lines_hit: 45, percentage: 45 },
+        { path: "src/unmeasured.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 0, lines_hit: 0, percentage: 0 },
+      ],
+      languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 4, lines_found: 300, lines_hit: 224, percentage: 74.7 }],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 300, lines_hit: 224, percentage: 74.7 } }],
+      overall: { lines_found: 300, lines_hit: 224, percentage: 74.7 },
+    });
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("74.7%") && idle());
+
+    const midRowPct = () => button("src/mid84.ts, 84.0%, 16 missed lines")?.querySelector(":scope > span:last-child");
+    const passInput = () => document.querySelector('input[aria-label="Pass coverage threshold"]');
+    const gapSelect = () => document.querySelector('select[aria-label="Filter coverage gaps"]');
+    const belowOption = () => gapSelect()?.querySelector('option[value="below_threshold"]');
+
+    ok("at default 80% pass threshold, an 84% file renders green and filter says Below 80%",
+      () => getComputedStyle(midRowPct()).color === "rgb(52, 211, 153)" && belowOption()?.textContent === "Below 80%",
+      () => [midRowPct()?.style.color, belowOption()?.textContent]);
+
+    passInput().value = "90";
+    passInput().dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    ok("raising inline Pass threshold to 90% turns 84% file amber and updates filter label to Below 90%",
+      () => getComputedStyle(midRowPct()).color === "rgb(251, 191, 36)" && belowOption()?.textContent === "Below 90%",
+      () => [midRowPct()?.style.color, belowOption()?.textContent]);
+
+    gapSelect().value = "below_threshold";
+    gapSelect().dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+    ok("Below 90% filter shows only measured files strictly below 90%",
+      () => document.body.textContent.includes("Showing 2 of 4 scanned files")
+        && !!button("src/mid84.ts, 84.0%, 16 missed lines")
+        && !!button("src/low45.ts, 45.0%, 55 missed lines")
+        && !button("src/solid.ts, 95.0%, 5 missed lines"),
+      () => document.querySelector("[data-coverage-file-card]")?.textContent);
+
+    button("Copy coverage report").click();
+    await until(() => !!button("Coverage report copied"));
+    ok("copied coverage report includes active pass and warn thresholds",
+      () => copied.at(-1).includes("Thresholds: pass >= 90%, warn >= 50%"),
+      () => copied.at(-1)?.slice(0, 300));
+    ok("agent prompt includes active pass and warn thresholds",
+      () => promptText().includes("Thresholds: pass >= 90%, warn >= 50%"),
+      () => promptText().slice(0, 400));
+
+    // Per-repo override does not bleed into another open repository.
+    await switchTo("Other");
+    await until(() => header().includes("74.7%") && idle());
+    ok("per-repository override applies only to its own repository",
+      () => passInput()?.value === "80" && belowOption()?.textContent === "Below 80%",
+      () => [passInput()?.value, belowOption()?.textContent]);
+
+    await switchTo("GitPulse");
+    await until(() => passInput()?.value === "90");
+    button("Reset coverage thresholds").click();
+    await tick();
+    ok("Reset restores workspace defaults for the repository",
+      () => passInput()?.value === "80" && getComputedStyle(midRowPct()).color === "rgb(52, 211, 153)" && belowOption()?.textContent === "Below 80%",
+      () => [passInput()?.value, midRowPct()?.style.color, belowOption()?.textContent]);
+    button("Clear filters")?.click();
+    await tick();
   } finally {
+    interfaceStore.clearRepoCoverageThresholds(REPO);
+    interfaceStore.setCoverageThresholds(80, 50);
     // Leaves the page for the checks that follow in coverage.html.
   }
 
