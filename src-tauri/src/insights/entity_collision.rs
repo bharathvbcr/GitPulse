@@ -566,13 +566,22 @@ fn party_old_side_symbols(
 
     let head = GitReader::head_id(&repo_str).map_err(PartyFailure::read)?;
     let spans = codeintel::symbols_for_file(&repo_str, file_path, &head);
-    if !spans.available {
-        return Err(PartyFailure::other(
-            spans
-                .reason
-                .unwrap_or_else(|| "DevMap store unavailable".into()),
-        ));
-    }
+    let spans = if !spans.available {
+        #[cfg(feature = "embedded-extract")]
+        {
+            embedded_symbols_for_head(&repo_str, file_path, &head)?
+        }
+        #[cfg(not(feature = "embedded-extract"))]
+        {
+            return Err(PartyFailure::other(
+                spans
+                    .reason
+                    .unwrap_or_else(|| "DevMap store unavailable".into()),
+            ));
+        }
+    } else {
+        spans
+    };
     if !spans.head_matches {
         // The one typed staleness fact: the index was built for another HEAD.
         return Err(PartyFailure {
@@ -617,6 +626,69 @@ fn party_old_side_symbols(
         ));
     }
     party_edits(file_path, &spans.items, &hunks).map_err(PartyFailure::other)
+}
+
+/// Fallback symbol extraction from the `HEAD` blob when no compatible DevMap
+/// store is available and the `embedded-extract` feature is enabled.
+///
+/// Parses only this file's `HEAD` blob in memory under strict size and timeout
+/// bounds and never writes a DevMap SQLite database. Unsupported extensions,
+/// binary files, oversized blobs, timeouts, and parse errors all return a
+/// non-stale `PartyFailure` so the caller degrades cleanly to `FileLevel`.
+#[cfg(feature = "embedded-extract")]
+fn embedded_symbols_for_head(
+    repo_str: &str,
+    file_path: &str,
+    head: &str,
+) -> Result<codeintel::CodeintelFileSymbols, PartyFailure> {
+    if !waylode_extract::is_supported_path(file_path) {
+        return Err(PartyFailure::other(format!(
+            "embedded extraction does not support file extension for '{file_path}' (no DevMap store)"
+        )));
+    }
+    let blob = GitReader::get_file_blob_view(repo_str, file_path, Some(head))
+        .map_err(PartyFailure::read)?;
+    if blob.is_binary || blob.invalid_utf8_bytes > 0 {
+        return Err(PartyFailure::other(format!(
+            "HEAD blob for '{file_path}' is binary or not valid UTF-8"
+        )));
+    }
+    let Some(text) = blob.text else {
+        return Err(PartyFailure::other(format!(
+            "HEAD blob for '{file_path}' has no text content"
+        )));
+    };
+    let extracted =
+        waylode_extract::extract_symbols(file_path, &text, waylode_extract::DEFAULT_PARSE_BUDGET)
+            .map_err(|err| PartyFailure::other(err.to_string()))?;
+
+    let total = extracted.len() as u32;
+    let truncated = extracted.len() > codeintel::MAX_FILE_SYMBOLS;
+    let items: Vec<CodeintelFileSymbol> = extracted
+        .into_iter()
+        .take(codeintel::MAX_FILE_SYMBOLS)
+        .map(|sym| CodeintelFileSymbol {
+            symbol_name: sym.symbol_name,
+            qualified_name: sym.qualified_name,
+            kind: sym.kind,
+            span_start_line: sym.span_start_line,
+            span_end_line: sym.span_end_line,
+        })
+        .collect();
+    let shown = items.len() as u32;
+    Ok(codeintel::CodeintelFileSymbols {
+        available: true,
+        reason: None,
+        file_path: file_path.to_string(),
+        requested_head_sha: head.to_string(),
+        generation_id: None,
+        generation_head_sha: Some(head.to_string()),
+        head_matches: true,
+        items,
+        total,
+        shown,
+        truncated,
+    })
 }
 
 /// Old-side hunks of the worktree against HEAD: the union of the staged and
@@ -2514,6 +2586,9 @@ class C:
 
     /* 7. stale or partial index */
 
+    // When `embedded-extract` is enabled, an unindexed Rust worktree succeeds
+    // via in-process HEAD extraction rather than failing with "no store".
+    #[cfg(not(feature = "embedded-extract"))]
     #[test]
     fn one_stale_party_is_file_level_and_a_stale_phrase_hides_the_other_partys_failure() {
         let syms = rust_symbols();
@@ -2730,6 +2805,211 @@ class C:
             "the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly",
             the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly,
         );
+    }
+
+    #[cfg(feature = "embedded-extract")]
+    mod embedded_extract_tests {
+        use super::*;
+        use crate::test_support::{git_in, write};
+
+        fn unindexed_worktree(file: &str, base: &str, edited: &str) -> tempfile::TempDir {
+            let dir = tempfile::TempDir::new().unwrap();
+            git_in(dir.path(), &["init", "-b", "main"]);
+            write(dir.path(), file, base);
+            git_in(dir.path(), &["add", "."]);
+            git_in(dir.path(), &["commit", "-m", "base"]);
+            write(dir.path(), file, edited);
+            dir
+        }
+
+        #[test]
+        fn classifies_shared_symbol_without_devmap_store() {
+            let base = "\
+fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let d = 4;
+    a + b + c + d
+}
+
+fn beta() -> i32 {
+    10
+}
+";
+            let left = unindexed_worktree(
+                "src/lib.rs",
+                base,
+                &replace_line(base, 2, "    let a = 10;"),
+            );
+            let right = unindexed_worktree(
+                "src/lib.rs",
+                base,
+                &replace_line(base, 5, "    let d = 40;"),
+            );
+
+            let v = verdict_for("src/lib.rs", &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::SharedSymbol, "{v:?}");
+            assert_eq!(v.shared_symbols, vec!["alpha".to_string()]);
+            assert!(
+                !crate::codeintel::devmap_db_path(&left.path().to_string_lossy()).exists(),
+                "embedded extraction must not create a DevMap SQLite database"
+            );
+            assert!(
+                !crate::codeintel::devmap_db_path(&right.path().to_string_lossy()).exists(),
+                "embedded extraction must not create a DevMap SQLite database"
+            );
+        }
+
+        #[test]
+        fn classifies_contended_line_without_devmap_store() {
+            // Two adjacent functions with no blank line between them: editing
+            // the last line of `alpha` and the first line of `beta` touches
+            // distinct symbols on adjacent lines -> ContendedLine.
+            let base = "\
+fn alpha() -> i32 {
+    1
+}
+fn beta() -> i32 {
+    2
+}
+";
+            let left = unindexed_worktree("src/lib.rs", base, &replace_line(base, 3, "} // left"));
+            let right = unindexed_worktree(
+                "src/lib.rs",
+                base,
+                &replace_line(base, 4, "pub fn beta() -> i32 {"),
+            );
+
+            let v = verdict_for("src/lib.rs", &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::ContendedLine, "{v:?}");
+            assert!(!v.contended_lines.is_empty(), "{v:?}");
+        }
+
+        #[test]
+        fn classifies_disjoint_symbols_without_devmap_store() {
+            let base = "\
+struct Service;
+
+impl Service {
+    fn first(&self) -> i32 {
+        let x = 1;
+        x
+    }
+
+    fn second(&self) -> i32 {
+        let y = 2;
+        y
+    }
+}
+";
+            let left = unindexed_worktree(
+                "src/lib.rs",
+                base,
+                &replace_line(base, 5, "        let x = 10;"),
+            );
+            let right = unindexed_worktree(
+                "src/lib.rs",
+                base,
+                &replace_line(base, 10, "        let y = 20;"),
+            );
+
+            let v = verdict_for("src/lib.rs", &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::DisjointSymbols, "{v:?}");
+            assert!(v.shared_symbols.is_empty());
+        }
+
+        #[test]
+        fn keeps_existing_devmap_store_as_primary_path() {
+            // A stale DevMap store has `available: true, head_matches: false`.
+            // Embedded extraction must NOT bypass an existing store.
+            let syms = rust_symbols();
+            let left = worktree_named(
+                "c14-",
+                FILE,
+                RUST_TEXT,
+                &syms,
+                &replace_line(RUST_TEXT, 17, "    let x = 9;"),
+            );
+            {
+                let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(
+                    &left.path().to_string_lossy(),
+                ))
+                .unwrap();
+                conn.execute("UPDATE generations SET head_sha = 'deadbeef'", [])
+                    .unwrap();
+            }
+            let right = rust_edit(&syms, &replace_line(RUST_TEXT, 21, "    let y = 9;"));
+            let v = verdict_for(FILE, &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(v.index_stale(), "stale store must not be bypassed: {v:?}");
+        }
+
+        #[test]
+        fn unsupported_extension_degrades_to_file_level_with_clear_reason() {
+            let base = "# Title\n\nline one\n\nline two\n";
+            let left =
+                unindexed_worktree("docs/notes.md", base, &replace_line(base, 3, "edited 1"));
+            let right =
+                unindexed_worktree("docs/notes.md", base, &replace_line(base, 5, "edited 2"));
+
+            let v = verdict_for("docs/notes.md", &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(!v.index_stale());
+            assert!(
+                v.reason.contains("does not support file extension"),
+                "expected clear unsupported-extension reason, got: {}",
+                v.reason
+            );
+        }
+
+        #[test]
+        fn parse_error_in_head_blob_degrades_to_file_level_with_clear_reason() {
+            let broken = "fn broken( {\n    let = ;\n    let x = 1;\n    let y = 2;\n";
+            let left = unindexed_worktree(
+                "src/broken.rs",
+                broken,
+                &replace_line(broken, 3, "    let x = 9;"),
+            );
+            let right = unindexed_worktree(
+                "src/broken.rs",
+                broken,
+                &replace_line(broken, 4, "    let y = 9;"),
+            );
+
+            let v = verdict_for("src/broken.rs", &left, &right);
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(!v.index_stale());
+            assert!(
+                v.reason.contains("failed to parse"),
+                "expected clear parse-error reason, got: {}",
+                v.reason
+            );
+        }
+
+        #[test]
+        fn binary_head_blob_degrades_to_file_level_with_clear_reason() {
+            let dir_l = tempfile::TempDir::new().unwrap();
+            let dir_r = tempfile::TempDir::new().unwrap();
+            for (dir, byte) in [(&dir_l, 0x01u8), (&dir_r, 0x02u8)] {
+                git_in(dir.path(), &["init", "-b", "main"]);
+                let p = dir.path().join("src/blob.rs");
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, b"\x00\x01\x02\xffbinary").unwrap();
+                git_in(dir.path(), &["add", "."]);
+                git_in(dir.path(), &["commit", "-m", "base"]);
+                std::fs::write(&p, [0x00, byte, 0x02, 0xff]).unwrap();
+            }
+
+            let v = verdict_for("src/blob.rs", &dir_l, &dir_r);
+            assert_eq!(v.kind, EntityCollisionKind::FileLevel, "{v:?}");
+            assert!(!v.index_stale());
+            assert!(
+                v.reason.contains("binary"),
+                "expected clear binary-file reason, got: {}",
+                v.reason
+            );
+        }
     }
 
     mod adv_w6_entity_tests;

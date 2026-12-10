@@ -1,0 +1,19 @@
+[package]
+name = "waylode-extract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Bounded single-blob tree-sitter symbol span extraction for Waylode collision fallback"
+
+[dependencies]
+# Aligned with src-tauri/Cargo.toml and markdev-highlight (tree-sitter 0.26)
+# so enabling `embedded-extract` never triggers a `links = "tree-sitter"` conflict.
+tree-sitter = "0.26"
+tree-sitter-rust = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.23"
+tree-sitter-swift = "0.7"
+tree-sitter-bash = "0.25"

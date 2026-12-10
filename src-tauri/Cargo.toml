@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in in-process tree-sitter symbol span extraction for overlapping files
+# when no compatible DevMap store is present. Kept off by default so desktop
+# and standard headless builds do not compile or link extra grammar crates.
+embedded-extract = ["dep:waylode-extract"]
 
 [lib]
 name = "waylode_lib"
@@ -183,6 +187,10 @@ devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
 # Keep `default-features = false` — this must not pull tree-sitter grammars.
 devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+# Opt-in single-blob symbol span extractor aligned on tree-sitter 0.26 (same
+# runtime as markdev-highlight, avoiding the tree-sitter 0.25 `links` conflict
+# in vendored devmap-extract). Enabled only via `--features embedded-extract`.
+waylode-extract = { path = "crates/waylode-extract", optional = true }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on
