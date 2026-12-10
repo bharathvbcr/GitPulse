@@ -100,6 +100,14 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Git hooks (Lefthook)
+
+Local Git hooks are declared in `lefthook.yml` and installed automatically by `bun install --frozen-lockfile` via the CI-safe `prepare` script (`scripts/install-hooks.mjs`, skipped when `CI=true` or `--ignore-scripts`). Run `bun run hooks:install` to reinstall hooks manually or clear a stale local `core.hooksPath`.
+
+- `pre-commit` runs in parallel across staged changes: `fixture-identity` (`.githooks/pre-commit`), `rustfmt` (`rustfmt --check` on staged `*.rs`), `frontend-check` (`bun run check`), `design-gate` (`bun run design:gate`), `workflows` (`bun run check:workflows` on `.github/workflows/*.yml`), and `secrets` (`gitleaks protect --staged` when installed, otherwise `scripts/check-staged-secrets.mjs`).
+- `pre-merge-commit` delegates to `.githooks/pre-merge-commit` and `pre-push` delegates to `.githooks/pre-push`.
+- Run `bunx lefthook run pre-commit` for local check parity before committing. To skip one slow job temporarily without disabling all hooks via `--no-verify`, set `LEFTHOOK_EXCLUDE=<job-name>` (for example, `LEFTHOOK_EXCLUDE=frontend-check`).
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
