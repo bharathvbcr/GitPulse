@@ -15,8 +15,9 @@ pub mod trello;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::Read;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{Read, Write as IoWrite};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use url::{Host, Url};
@@ -71,6 +72,27 @@ pub enum SourceAvailability {
     Ready,
     NeedsSetup { reason: String },
     Disabled { reason: String },
+}
+
+/// Wire-safe availability state for IPC status snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSourceAvailability {
+    Ready,
+    NeedsSetup,
+    Disabled,
+}
+
+/// Per-provider availability, credential presence, and stored sync cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSourceStatus {
+    pub source_kind: TaskSourceKind,
+    pub availability: TaskSourceAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub has_credentials: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<SourceCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,11 +193,42 @@ pub trait TaskSource {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExternalSourcesConfigFile {
     #[serde(default)]
+    pub github: Option<github::GitHubSourceConfig>,
+    #[serde(default)]
     pub jira: Option<jira::JiraSourceConfig>,
     #[serde(default)]
     pub linear: Option<linear::LinearSourceConfig>,
     #[serde(default)]
     pub trello: Option<trello::TrelloSourceConfig>,
+    #[serde(default)]
+    pub cursors: BTreeMap<String, SourceCursor>,
+}
+
+impl ExternalSourcesConfigFile {
+    /// Validates every configured provider block so unsafe URLs or malformed
+    /// identifiers are rejected before writing `external-sources.json`.
+    pub fn validate(&self) -> Result<(), TaskSourceError> {
+        if let Some(ref gh) = self.github {
+            gh.validate()?;
+        }
+        if let Some(ref jira_cfg) = self.jira {
+            if jira_cfg.configured || jira_cfg.enabled || !jira_cfg.base_url.trim().is_empty() {
+                jira_cfg.validate()?;
+            }
+        }
+        if let Some(ref linear_cfg) = self.linear {
+            if linear_cfg.configured || linear_cfg.enabled {
+                linear_cfg.validate()?;
+            }
+        }
+        if let Some(ref trello_cfg) = self.trello {
+            if trello_cfg.configured || trello_cfg.enabled || !trello_cfg.board_id.trim().is_empty()
+            {
+                trello_cfg.validate()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn load_external_sources_config(
@@ -211,6 +264,295 @@ pub(crate) fn load_external_sources_config(
         TaskSourceError::InvalidConfig(format!("{} is invalid JSON: {err}", path.display()))
     })?;
     Ok(Some(parsed))
+}
+
+/// Loads `external-sources.json` or returns an empty default config when absent.
+pub fn load_external_sources_config_or_default(
+    config_dir: Option<&Path>,
+) -> Result<ExternalSourcesConfigFile, TaskSourceError> {
+    Ok(load_external_sources_config(config_dir)?.unwrap_or_default())
+}
+
+/// Validates and atomically persists `external-sources.json` (non-secret settings + cursors only).
+pub fn save_external_sources_config(
+    config_dir: &Path,
+    config: &ExternalSourcesConfigFile,
+) -> Result<(), TaskSourceError> {
+    config.validate()?;
+    let encoded = serde_json::to_vec_pretty(config).map_err(|err| {
+        TaskSourceError::InvalidConfig(format!("could not serialize config: {err}"))
+    })?;
+    if encoded.len() as u64 > MAX_EXTERNAL_SOURCES_BYTES {
+        return Err(TaskSourceError::InvalidConfig(format!(
+            "{EXTERNAL_SOURCES_CONFIG_FILE} exceeds {MAX_EXTERNAL_SOURCES_BYTES} bytes"
+        )));
+    }
+    fs::create_dir_all(config_dir).map_err(|err| {
+        TaskSourceError::Store(format!(
+            "could not create config directory {}: {err}",
+            config_dir.display()
+        ))
+    })?;
+    let target = config_dir.join(EXTERNAL_SOURCES_CONFIG_FILE);
+    let tmp = config_dir.join(format!(
+        ".{EXTERNAL_SOURCES_CONFIG_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    {
+        let mut f = File::create(&tmp).map_err(|err| {
+            TaskSourceError::Store(format!("could not create {}: {err}", tmp.display()))
+        })?;
+        f.write_all(&encoded).map_err(|err| {
+            TaskSourceError::Store(format!("could not write {}: {err}", tmp.display()))
+        })?;
+        f.sync_all().map_err(|err| {
+            TaskSourceError::Store(format!("could not sync {}: {err}", tmp.display()))
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &target).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        TaskSourceError::Store(format!("could not persist {}: {err}", target.display()))
+    })?;
+    Ok(())
+}
+
+/// Stores a provider API token in the OS Keychain (never in `external-sources.json`).
+pub fn save_task_source_token(
+    kind: TaskSourceKind,
+    account: &str,
+    token: &str,
+) -> Result<(), TaskSourceError> {
+    let clean_account = account.trim();
+    match kind {
+        TaskSourceKind::Linear => {
+            let acct = if clean_account.is_empty() {
+                "linear"
+            } else {
+                clean_account
+            };
+            crate::github::forge::keychain::store_non_interactive(
+                crate::github::forge::trackers::LINEAR_KEYCHAIN_SERVICE,
+                acct,
+                token,
+            )
+            .map_err(TaskSourceError::Store)
+        }
+        TaskSourceKind::Jira => {
+            // Accept either a Jira base URL or bare host and normalize to the host
+            // so keychain lookups in `fetch_jira_issues` match deterministically.
+            let host = if clean_account.contains("://") {
+                let valid = validate_safe_https_url(clean_account)?;
+                Url::parse(&valid)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_default()
+            } else {
+                clean_account.to_string()
+            };
+            if host.is_empty() {
+                return Err(TaskSourceError::InvalidConfig(
+                    "Jira site URL or hostname is required to store a Jira API token.".into(),
+                ));
+            }
+            crate::github::forge::keychain::store_non_interactive(
+                crate::github::forge::trackers::JIRA_KEYCHAIN_SERVICE,
+                &host,
+                token,
+            )
+            .map_err(TaskSourceError::Store)
+        }
+        TaskSourceKind::Trello => {
+            let acct = if clean_account.is_empty() {
+                "trello"
+            } else {
+                clean_account
+            };
+            crate::github::forge::keychain::store_non_interactive(
+                trello::TRELLO_KEYCHAIN_SERVICE,
+                acct,
+                token,
+            )
+            .map_err(TaskSourceError::Store)
+        }
+        TaskSourceKind::Github => Err(TaskSourceError::InvalidConfig(
+            "GitHub Issues uses the local `gh` CLI authentication; run `gh auth login` instead."
+                .into(),
+        )),
+        _ => Err(TaskSourceError::InvalidConfig(format!(
+            "Provider '{}' does not support API token storage.",
+            kind.as_str()
+        ))),
+    }
+}
+
+/// Checks whether a provider currently has credentials available via Keychain, env var, or `gh` CLI.
+pub fn has_task_source_credentials(
+    kind: TaskSourceKind,
+    config: &ExternalSourcesConfigFile,
+) -> bool {
+    match kind {
+        TaskSourceKind::Github => {
+            let probe = crate::github::probe_gh_cli();
+            crate::github::gh_unavailable_reason(&probe).is_none()
+        }
+        TaskSourceKind::Linear => crate::github::forge::lookup_forge_token(
+            crate::github::forge::trackers::LINEAR_KEYCHAIN_SERVICE,
+            "linear",
+            &["LINEAR_API_KEY"],
+        )
+        .is_some(),
+        TaskSourceKind::Jira => {
+            let host = config
+                .jira
+                .as_ref()
+                .and_then(|j| Url::parse(j.base_url.trim()).ok())
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_else(|| "jira".to_string());
+            crate::github::forge::lookup_forge_token(
+                crate::github::forge::trackers::JIRA_KEYCHAIN_SERVICE,
+                &host,
+                &["JIRA_API_TOKEN"],
+            )
+            .is_some()
+        }
+        TaskSourceKind::Trello => crate::github::forge::lookup_forge_token(
+            trello::TRELLO_KEYCHAIN_SERVICE,
+            "trello",
+            &["TRELLO_API_TOKEN", "TRELLO_TOKEN"],
+        )
+        .is_some(),
+        _ => false,
+    }
+}
+
+fn availability_to_wire(avail: SourceAvailability) -> (TaskSourceAvailability, Option<String>) {
+    match avail {
+        SourceAvailability::Ready => (TaskSourceAvailability::Ready, None),
+        SourceAvailability::NeedsSetup { reason } => {
+            (TaskSourceAvailability::NeedsSetup, Some(reason))
+        }
+        SourceAvailability::Disabled { reason } => (TaskSourceAvailability::Disabled, Some(reason)),
+    }
+}
+
+/// Returns availability, credential presence, and stored cursor for all four inbound providers.
+pub fn list_task_source_statuses(
+    config_dir: Option<&Path>,
+) -> Result<Vec<TaskSourceStatus>, TaskSourceError> {
+    let config = load_external_sources_config_or_default(config_dir)?;
+    let sources: [(TaskSourceKind, SourceAvailability); 4] = [
+        (
+            TaskSourceKind::Github,
+            github::GitHubIssuesSource::default().availability(config_dir),
+        ),
+        (
+            TaskSourceKind::Jira,
+            jira::JiraAdapter::default().availability(config_dir),
+        ),
+        (
+            TaskSourceKind::Linear,
+            linear::LinearAdapter::default().availability(config_dir),
+        ),
+        (
+            TaskSourceKind::Trello,
+            trello::TrelloAdapter::default().availability(config_dir),
+        ),
+    ];
+
+    Ok(sources
+        .into_iter()
+        .map(|(kind, avail)| {
+            let (availability, reason) = availability_to_wire(avail);
+            let cursor = config.cursors.get(kind.as_str()).cloned();
+            TaskSourceStatus {
+                source_kind: kind,
+                availability,
+                reason,
+                has_credentials: has_task_source_credentials(kind, &config),
+                cursor,
+            }
+        })
+        .collect())
+}
+
+/// Runs an inbound sync for one of the four providers, optionally using and
+/// updating the persisted `SourceCursor` in `external-sources.json`.
+pub fn sync_task_source(
+    kind: TaskSourceKind,
+    repo_path: &str,
+    filter: &TaskFilter,
+    incremental: bool,
+    config_dir: Option<&Path>,
+) -> Result<SourceSyncReport, TaskSourceError> {
+    let mut cfg = load_external_sources_config_or_default(config_dir)?;
+    let mut effective_filter = filter.clone();
+
+    // Merge persisted GitHub filter defaults when caller did not specify overrides.
+    if kind == TaskSourceKind::Github {
+        if let Some(ref gh_cfg) = cfg.github {
+            if effective_filter.state.is_none() {
+                effective_filter.state = gh_cfg.state.clone();
+            }
+            if effective_filter.labels.is_empty() && !gh_cfg.labels.is_empty() {
+                effective_filter.labels = gh_cfg.labels.clone();
+            }
+            if effective_filter.assignee.is_none() {
+                effective_filter.assignee = gh_cfg.assignee.clone();
+            }
+        }
+    }
+
+    if incremental && effective_filter.since_cursor.is_none() {
+        if let Some(stored) = cfg.cursors.get(kind.as_str()) {
+            effective_filter.since_cursor = Some(stored.clone());
+        }
+    }
+
+    let report = match kind {
+        TaskSourceKind::Github => {
+            if repo_path.trim().is_empty() {
+                return Err(TaskSourceError::NeedsSetup(
+                    "Select a local Git repository before syncing GitHub issues.".into(),
+                ));
+            }
+            github::GitHubIssuesSource::default().fetch_tasks(
+                repo_path,
+                &effective_filter,
+                config_dir,
+            )?
+        }
+        TaskSourceKind::Jira => {
+            jira::JiraAdapter::default().fetch_tasks(repo_path, &effective_filter, config_dir)?
+        }
+        TaskSourceKind::Linear => linear::LinearAdapter::default().fetch_tasks(
+            repo_path,
+            &effective_filter,
+            config_dir,
+        )?,
+        TaskSourceKind::Trello => trello::TrelloAdapter::default().fetch_tasks(
+            repo_path,
+            &effective_filter,
+            config_dir,
+        )?,
+        _ => {
+            return Err(TaskSourceError::InvalidConfig(format!(
+                "Inbound sync is not supported for source '{}'.",
+                kind.as_str()
+            )));
+        }
+    };
+
+    if let (Some(dir), Some(next_cursor)) = (config_dir, report.next_cursor.clone()) {
+        cfg.cursors.insert(kind.as_str().to_string(), next_cursor);
+        let _ = save_external_sources_config(dir, &cfg);
+    }
+
+    Ok(report)
 }
 
 pub fn has_configured_external_source(config_dir: Option<&Path>) -> bool {
@@ -475,5 +817,52 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[test]
+    fn save_and_load_external_sources_config_persists_settings_and_rejects_unsafe_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ExternalSourcesConfigFile::default();
+        cfg.jira = Some(jira::JiraSourceConfig {
+            base_url: "https://team.atlassian.net".into(),
+            project_key: "ENG".into(),
+            email: Some("dev@example.com".into()),
+            account_id: "jira-team".into(),
+            enabled: true,
+            configured: true,
+            consent_at: Some(1_700_000_000),
+        });
+        cfg.cursors.insert(
+            "jira".into(),
+            SourceCursor {
+                source_kind: "jira".into(),
+                account_id: "jira-team".into(),
+                cursor: "2026-11-19T08:00:00Z".into(),
+                updated_at: 1_700_000_001,
+            },
+        );
+        save_external_sources_config(dir.path(), &cfg).unwrap();
+
+        let reloaded = load_external_sources_config_or_default(Some(dir.path())).unwrap();
+        assert_eq!(reloaded.jira.as_ref().unwrap().project_key, "ENG");
+        assert_eq!(
+            reloaded.cursors.get("jira").unwrap().cursor,
+            "2026-11-19T08:00:00Z"
+        );
+
+        let mut bad = ExternalSourcesConfigFile::default();
+        bad.jira = Some(jira::JiraSourceConfig {
+            base_url: "http://127.0.0.1:8080".into(),
+            project_key: "ENG".into(),
+            email: None,
+            account_id: "jira-bad".into(),
+            enabled: true,
+            configured: true,
+            consent_at: Some(1_700_000_000),
+        });
+        assert!(matches!(
+            save_external_sources_config(dir.path(), &bad),
+            Err(TaskSourceError::InvalidConfig(_))
+        ));
     }
 }
