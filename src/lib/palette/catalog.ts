@@ -31,6 +31,7 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
+import { openInsightsInspector } from "../insights/inspectorStore";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -249,6 +250,21 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // so the registry derives no command for them; these keep a reader who
     // types "resolve", "conflicts", "policy" or "cleanup" landing on the card
     // that answers it rather than on nothing.
+    ...(view.id === "insights" ? [{
+      id: "insights:search-inspector",
+      label: "Open Session Search & MCP Inspector",
+      description: "Insights · Search agent session transcripts and inspect recent MCP tool calls",
+      keywords: "insights provenance mcp fts search transcript session inspector calls diagnostics",
+      category: "Views",
+      icon: Search,
+      closeBefore: true,
+      disabledReason: unavailable,
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("insights");
+        openInsightsInspector("fts");
+      },
+    }] : []),
     ...(view.id === "work" ? [
       {
         id: "work:tasks", label: "Open repository Tasks — issues, bugs and features",

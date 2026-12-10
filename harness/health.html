@@ -396,9 +396,22 @@
           check("the page does not scroll sideways", () =>
             scroller().scrollWidth <= scroller().clientWidth + 1);
 
+          // ---- Secondary sections collapsed by default & scope badges --------
+          check("secondary sections start collapsed while security findings stay expanded", () => {
+            const expanded = ["summary", "vulnerabilities", "dependabot", "code-scanning", "secrets"];
+            const collapsed = ["issues", "outdated", "packages", "code-graph", "dead-code"];
+            return expanded.every(id => !section(id).hasAttribute("data-collapsed"))
+              && collapsed.every(id => section(id).getAttribute("data-collapsed") === "true");
+          });
+
           // ---- Coding-agent prompt bar --------------------------------------
           // Controls only. Run is not clicked: this page mounts HealthPanel
           // without the terminal dock, so a launch would wait out its timeout.
+          const agentToggle = root.querySelector('[data-testid="health-agent-toggle"]');
+          check("the agent prompt bar starts collapsed behind a header toggle", () =>
+            !!agentToggle && agentToggle.getAttribute("aria-expanded") === "false" && !agentBar());
+          agentToggle.click();
+          await tick();
           check("the agent prompt bar renders below the header, not inside it", () => {
             const bar = agentBar();
             return !!bar && !header().contains(bar)
@@ -431,6 +444,8 @@
             has(root, "Vulnerabilities facet"));
           check("a bounded section heading discloses the shortfall", () =>
             has(section("dead-code").querySelector("h3"), "showing"));
+          section("dead-code").querySelector('[data-health-section-toggle="dead-code"]').click();
+          await tick();
           check("the dead-code caveat renders above its table", () => {
             const caveat = [...section("dead-code").querySelectorAll("p")]
               .find(p => has(p, "floor"));
@@ -460,7 +475,8 @@
             // the WKWebView leg only; it waits for movement, bounded.
             const settleBy = Date.now() + 2500;
             while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
-            check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
+            check("a facet chip auto-expands a collapsed section and scrolls to it", () =>
+              !section("outdated").hasAttribute("data-collapsed") && scroller().scrollTop > before);
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
           }

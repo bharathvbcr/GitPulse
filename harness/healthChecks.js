@@ -62,13 +62,23 @@ export async function runHealthChecks(ctx) {
     rule_id: "betterleaks.github-pat", rule_name: "github-pat", path: `src/secret-${i}.env`, line: i + 1,
     confidence: "high", location: "tracked", secret_group: i + 1,
   });
+  const ensureAgentBarOpen = async () => {
+    if (!agentBar()) {
+      root.querySelector('[data-testid="health-agent-toggle"]')?.click();
+      await tick();
+    }
+  };
   const runButton = () => agentBar().querySelector('button[aria-label^="Run "]');
   // Run asks for repository trust (cmd_repository_trust, terminal/launchRequests.ts
   // `ensureTrusted`) before it files its request on the launch channel (d6ee10745),
   // so the request lands after that round trip, not on the click's own tick. Wait
   // for it (bounded); a launch that never arrives leaves the check after it to fail
   // and say so, rather than ending the page.
-  const startLaunch = async () => { runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
+  const startLaunch = async () => {
+    await ensureAgentBarOpen();
+    runButton().click();
+    await until(() => get(terminalLaunchRequests) !== null).catch(() => {});
+  };
 
   try {
     // The page leaves the GitPulse tab active in its last findings state.

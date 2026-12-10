@@ -155,6 +155,45 @@ describe("HealthSection", () => {
     const text = source("HealthSection.svelte");
     expect(text.indexOf("{#if caveat}")).toBeLessThan(text.indexOf("{@render children()}"));
   });
+
+  it("collapses secondary sections by default while keeping count and tone chip visible", () => {
+    // Host load and terminal incidents moved to Insights → Host (#239), so they
+    // are no longer Health sections.
+    const secondary = ["issues", "outdated", "packages", "code-graph", "dead-code"];
+    for (const id of secondary) {
+      const { body } = render(HealthSection, {
+        props: {
+          id,
+          count: { shown: 2, total: 2 },
+          tone: "warn",
+          children: (() => {}) as never,
+        },
+      });
+      expect(body, `${id} should start collapsed`).toContain('data-collapsed="true"');
+      expect(body, `${id} should expose aria-expanded="false"`).toContain('aria-expanded="false"');
+      expect(body, `${id} should show count while collapsed`).toContain("(2)");
+      expect(body, `${id} should show tone chip while collapsed`).toContain('data-tone="warn"');
+    }
+  });
+
+  it("keeps summary, plan, and security findings expanded by default", () => {
+    const primary = ["summary", "plan", "vulnerabilities", "dependabot", "code-scanning", "secrets"];
+    for (const id of primary) {
+      const { body } = render(HealthSection, {
+        props: { id, children: (() => {}) as never },
+      });
+      expect(body, `${id} should not start collapsed`).not.toContain('data-collapsed="true"');
+    }
+  });
+
+  it("shows no Machine-wide scope badge on repository-scoped sections", () => {
+    // The machine-wide sections (terminal incidents, host load) live in
+    // Insights → Host now, so no Health section carries the badge.
+    const { body: repoBody } = render(HealthSection, {
+      props: { id: "vulnerabilities", children: (() => {}) as never },
+    });
+    expect(repoBody).not.toContain("Machine-wide");
+  });
 });
 
 describe("HealthTable", () => {

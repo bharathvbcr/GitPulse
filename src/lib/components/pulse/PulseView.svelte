@@ -3,6 +3,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { pulseStore } from "../../pulse/pulseStore";
   import PageHeader from "../PageHeader.svelte";
+  import InsightsToolsMenu from "../insights/InsightsToolsMenu.svelte";
   import PulseHeatmap from "./PulseHeatmap.svelte";
   import PulseRhythm from "./PulseRhythm.svelte";
   import PulsePunchCard from "./PulsePunchCard.svelte";
@@ -355,6 +356,7 @@
         <RefreshCw size={12} class={loading ? 'animate-spin text-accent' : ''} />
         <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
       </button>
+      <InsightsToolsMenu />
     {/snippet}
   </PageHeader>
 

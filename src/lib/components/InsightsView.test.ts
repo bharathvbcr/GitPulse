@@ -68,4 +68,20 @@ describe("InsightsView", () => {
       });
     }
   });
+
+  it("removes the permanent Provenance & MCP toolbar and mounts the inspector only on demand", () => {
+    expect(source).not.toContain("Provenance &amp; MCP:");
+    expect(source).not.toContain('data-testid="insights-fts-toggle"');
+    expect(source).not.toContain('data-testid="insights-mcp-toggle"');
+    expect(source).toContain("{#if $insightsInspectorState.open}");
+    expect(source).toContain('data-testid="insights-inspector-drawer"');
+    expect(source).toContain("load={loadSearchInspector}");
+  });
+
+  it("exposes Session Search & MCP Inspector via the command palette", () => {
+    const catalog = readFileSync(join(here, "../palette/catalog.ts"), "utf8");
+    expect(catalog).toContain('id: "insights:search-inspector"');
+    expect(catalog).toContain('label: "Open Session Search & MCP Inspector"');
+    expect(catalog).toContain('openInsightsInspector("fts")');
+  });
 });

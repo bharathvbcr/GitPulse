@@ -36,6 +36,10 @@ export interface HealthSectionSpec {
    * Short: it is read out before the section's contents.
    */
   summary: string;
+  /** Secondary domains start collapsed so summary and security findings lead. */
+  defaultCollapsed?: boolean;
+  /** Optional scope badge (e.g. "Machine-wide") shown in the section header. */
+  scopeBadge?: string;
 }
 
 // Width: the panel has no content measure of its own. It sits in `PageBody`
@@ -99,30 +103,35 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     label: "Issues",
     heading: "Issues",
     summary: "Repository configuration findings from the local scan.",
+    defaultCollapsed: true,
   },
   {
     id: "outdated",
     label: "Outdated",
     heading: "Outdated npm packages",
     summary: "npm packages behind their latest published release.",
+    defaultCollapsed: true,
   },
   {
     id: "packages",
     label: "Packages",
     heading: "Packages",
     summary: "Package manifests and the other ecosystems detected here.",
+    defaultCollapsed: true,
   },
   {
     id: "code-graph",
     label: "Code map",
     heading: "Code map",
     summary: "Whether this repository has an indexed code map, and its size.",
+    defaultCollapsed: true,
   },
   {
     id: "dead-code",
     label: "Dead code",
     heading: "Dead-code candidates",
     summary: "Symbols the code map found no reference to.",
+    defaultCollapsed: true,
   },
 ]);
 
