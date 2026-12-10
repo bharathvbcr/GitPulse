@@ -14,7 +14,9 @@ describe("ShortcutsModal", () => {
   it("renders modal dialog with shortcut categories and keycaps when open", () => {
     const { body } = render(ShortcutsModal, { props: { isOpen: true } });
     expect(body).toContain('role="dialog"');
-    expect(body).toContain('aria-label="Keyboard shortcuts"');
+    const labelledBy = /aria-labelledby="([^"]+)"/.exec(body)?.[1];
+    expect(labelledBy).toBeTruthy();
+    expect(body).toMatch(new RegExp(`<h2 id="${labelledBy}"[^>]*>[\\s\\S]*?Keyboard shortcuts`));
     expect(body).toContain("Workspace");
     expect(body).toContain("Navigation");
     expect(body).toContain("Open Command Palette");

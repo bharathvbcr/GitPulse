@@ -13,7 +13,9 @@ describe("ForgeImportModal", () => {
       props: { isOpen: true, initialTab: "forge" },
     });
     expect(body).toContain('data-testid="forge-import-modal"');
-    expect(body).toContain('aria-labelledby="forge-import-modal-title"');
+    const labelledBy = /aria-labelledby="([^"]+)"/.exec(body)?.[1];
+    expect(labelledBy).toBeTruthy();
+    expect(body).toContain(`id="${labelledBy}"`);
     expect(body).toContain('data-testid="forge-discover-btn"');
     expect(body).toContain('data-testid="forge-load-btn"');
     expect(body).toContain("GitLab");

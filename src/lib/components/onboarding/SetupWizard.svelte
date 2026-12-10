@@ -4,7 +4,6 @@
    * Steps: explain → source → preflight → install → verify → connect → done.
    */
   import {
-    X,
     Download,
     Check,
     ChevronLeft,
@@ -54,11 +53,8 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
-  import { trapFocus } from "../../ui/focusTrap";
-  import { isImeComposition } from "../../keyboard/imeGuard";
   import BrandMark from "../BrandMark.svelte";
+  import Dialog from "../Dialog.svelte";
 
   const wizard = onboardingStore.wizard;
   const status = onboardingStore.status;
@@ -187,13 +183,6 @@
     if (stepIndex > 0) setWizardStep(steps[stepIndex - 1].id);
   }
 
-  function onDialogKeydown(event: KeyboardEvent) {
-    if (event.key !== "Escape" || isImeComposition(event)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeSetupWizard();
-  }
-
   const outcome = $derived(setupOutcome($verify, $wizard.tool));
 </script>
 
@@ -209,51 +198,33 @@
   </div>
 {/snippet}
 
-{#if $wizard.open}
-  <div
-    class="gp-scrim fixed inset-0 flex items-center justify-center bg-black/45 p-4"
-    style="z-index: {LAYERS.PROMPT}"
-    role="presentation"
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-  >
-    <div
-      class="gp-card w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("setup.dialogLabel")}
-      tabindex="-1"
-      onkeydown={onDialogKeydown}
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-    >
-      <div class="flex items-center justify-between gap-3 bg-surfaceHover/40 px-5 py-3.5">
-        <div class="min-w-0">
-          <div class="flex flex-wrap items-center gap-2">
-            <h2 class="text-sm font-semibold text-textPrimary">{t("setup.title")}</h2>
-            {#if $status}
-              <span class="gp-chip text-micro" data-tone={readyCount === 2 ? "ok" : "neutral"} data-kind="label">
-                {readyCount}/2 ready
-              </span>
-            {/if}
-          </div>
-          <p class="flex items-center gap-1.5 text-meta text-textMuted mt-0.5">
-            {#if $wizard.tool === "manvi"}
-              <BrandMark mark="manvi" size={14} class="shrink-0" />
-            {/if}
-            <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
-          </p>
-        </div>
-        <button
-          type="button"
-          class="rounded-md p-1.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
-          onclick={closeSetupWizard}
-          aria-label={t("setup.close")}
-        >
-          <X size={14} />
-        </button>
-      </div>
+<Dialog
+  open={$wizard.open}
+  onclose={closeSetupWizard}
+  size="lg"
+  layer={LAYERS.PROMPT}
+  cardClass="max-h-[88vh]"
+  bodyClass="flex flex-col overflow-hidden p-0!"
+>
+  {#snippet title()}
+    <span class="inline-flex flex-wrap items-center gap-2 text-sm">
+      <span>{t("setup.title")}</span>
+      {#if $status}
+        <span class="gp-chip text-micro" data-tone={readyCount === 2 ? "ok" : "neutral"} data-kind="label">
+          {readyCount}/2 ready
+        </span>
+      {/if}
+    </span>
+  {/snippet}
+
+  {#snippet subtitle()}
+    <span class="inline-flex items-center gap-1.5 text-meta text-textMuted">
+      {#if $wizard.tool === "manvi"}
+        <BrandMark mark="manvi" size={14} class="shrink-0" />
+      {/if}
+      <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
+    </span>
+  {/snippet}
 
       <!-- Stepper & Tool Switcher -->
       <div class="bg-background/40 px-5 py-2.5 space-y-2.5">
@@ -881,7 +852,7 @@
         {/if}
 
         {#if $actionError}
-          <p class="text-danger text-meta" role="alert" data-testid="setup-action-error">{$actionError}</p>
+          <div class="gp-notice text-meta" data-tone="danger" role="alert" data-testid="setup-action-error">{$actionError}</div>
         {/if}
       </div>
 
@@ -927,6 +898,4 @@
           {/if}
         </div>
       {/if}
-    </div>
-  </div>
-{/if}
+</Dialog>

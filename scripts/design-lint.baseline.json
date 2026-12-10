@@ -107,6 +107,14 @@
       "name": "page-width-cap",
       "total": 0,
       "files": {}
+    },
+    "20": {
+      "name": "hand-rolled-dialog",
+      "total": 2,
+      "files": {
+        "src/lib/components/CommandPalette.svelte": 1,
+        "src/lib/components/NativeNotificationBridgeView.svelte": 1
+      }
     }
   }
 }

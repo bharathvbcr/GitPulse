@@ -7,17 +7,23 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = (path: string) => readFileSync(join(here, path), "utf8");
 
 describe("modal accessible-name contract", () => {
+  it("gives CommandPalette.svelte a title referenced by its dialog", () => {
+    const text = source("CommandPalette.svelte");
+    expect(text).toContain('aria-labelledby="command-palette-title"');
+    expect(text).toContain('id="command-palette-title"');
+  });
+
   it.each([
-    ["CloneModal.svelte", "clone-modal-title"],
-    ["RebaseModal.svelte", "rebase-modal-title"],
-    ["CommandPalette.svelte", "command-palette-title"],
-    ["SettingsModal.svelte", "settings-modal-title"],
-    ["QuickEnhanceSheet.svelte", "quick-enhance-title"],
-    ["BranchCleanupModal.svelte", "deadbranch-title"],
-  ])("gives %s a title referenced by its dialog", (file, titleId) => {
+    "CloneModal.svelte",
+    "RebaseModal.svelte",
+    "SettingsModal.svelte",
+    "QuickEnhanceSheet.svelte",
+    "BranchCleanupModal.svelte",
+  ])("%s delegates accessible naming to Dialog.svelte", (file) => {
     const text = source(file);
-    expect(text).toContain(`aria-labelledby="${titleId}"`);
-    expect(text).toContain(`id="${titleId}"`);
+    expect(text).toContain('import Dialog from "./Dialog.svelte"');
+    expect(text).toContain("<Dialog");
+    expect(text).toMatch(/title=|\{#snippet title\(\)\}/);
   });
 });
 

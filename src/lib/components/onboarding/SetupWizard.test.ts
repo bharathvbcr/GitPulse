@@ -53,17 +53,13 @@ describe("SetupWizard with no repository open", () => {
 });
 
 describe("SetupWizard dialog accessibility", () => {
-  it("traps focus, closes on Escape, and restores focus through the shared action", () => {
-    expect(source).toContain('import { trapFocus } from "../../ui/focusTrap"');
-    expect(source).toMatch(/aria-modal="true"[\s\S]*?use:trapFocus/);
-    expect(source).toContain('event.key !== "Escape"');
-    expect(source).toContain("isImeComposition(event)");
-    expect(source).toContain("onkeydown={onDialogKeydown}");
-  });
-
-  it("keeps the dialog role on the card, not the scrim", () => {
-    expect(source).toMatch(/<div\s+class="gp-scrim[^>]*role="presentation"/);
-    expect(source.match(/role="dialog"/g)).toHaveLength(1);
+  it("delegates focus trapping, IME-safe Escape, and modal semantics to Dialog.svelte", () => {
+    expect(source).toContain('import Dialog from "../Dialog.svelte"');
+    expect(source).toContain("<Dialog");
+    expect(source).toContain("open={$wizard.open}");
+    expect(source).toContain("onclose={closeSetupWizard}");
+    expect(source).toContain("layer={LAYERS.PROMPT}");
+    expect(source).not.toContain('role="dialog"');
   });
 
   it("cannot Install before the selected tool's ladder has loaded", () => {

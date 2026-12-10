@@ -9,16 +9,12 @@
     formatKeyboardEventAsChord,
     validateKeybinding,
   } from "../keyboard/keymapEditing";
+  import Dialog from "./Dialog.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
-  import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
+  import { Keyboard, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { isModalOccupied } from "../keyboard/modalOccupied";
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
@@ -254,9 +250,6 @@
     if ((e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) && !isInput && !isOpen && !isModalOccupied()) {
       e.preventDefault();
       isOpen = true;
-    } else if (e.key === "Escape" && isOpen) {
-      e.preventDefault();
-      close();
     }
   }
 
@@ -274,164 +267,132 @@
   });
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Keyboard shortcuts"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
-    onkeydown={(e) => isDialogEscape(e) && close()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL};"
-  >
-    <!-- Modal Card -->
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-2xl max-h-[85vh] gp-card shadow-float rounded-2xl overflow-hidden flex flex-col gp-gpu bg-surface border border-edgeStrong"
-    >
-      <!-- Header -->
-      <div class="p-4 gp-section-edge flex items-center justify-between bg-surfaceHover/30">
-        <div class="flex items-center gap-2.5">
-          <div class="p-2 rounded-xl bg-accent/10 text-accent ring-1 ring-accent/25">
-            <Keyboard size={18} />
-          </div>
-          <div>
-            <h2 class="text-sm font-semibold text-textPrimary">Keyboard shortcuts</h2>
-            <p class="text-meta text-textMuted">Waylode navigation and workflow accelerators</p>
-          </div>
+<Dialog
+  open={isOpen}
+  size="lg"
+  onclose={close}
+  subtitle="Waylode navigation and workflow accelerators"
+>
+  {#snippet title()}
+    <span class="flex items-center gap-2">
+      <Keyboard size={16} class="text-accent" />
+      <span>Keyboard shortcuts</span>
+    </span>
+  {/snippet}
+
+  {#snippet headerActions()}
+    <div class="relative">
+      <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
+      <input
+        type="text"
+        bind:value={filterQuery}
+        placeholder="Search shortcuts…"
+        class="gp-field pl-7! text-xs! w-44!" data-size="sm"
+      />
+    </div>
+  {/snippet}
+
+  <div class="space-y-6 scroll-py-8" use:scrollEdgeFade>
+    {#each filteredCategories as category (category.title)}
+      {@const CatIcon = category.icon}
+      <div>
+        <div class="mb-2 flex items-center gap-2 text-xs font-semibold text-textPrimary">
+          <CatIcon size={14} class="text-accent" />
+          <span>{category.title}</span>
         </div>
 
-        <div class="flex items-center gap-2">
-          <div class="relative">
-            <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" />
-            <input
-              type="text"
-              bind:value={filterQuery}
-              placeholder="Search shortcuts…"
-              class="gp-field pl-7! text-xs! w-44!" data-size="sm"
-            />
-          </div>
-          <button
-            type="button"
-            onclick={close}
-            aria-label="Close shortcuts modal"
-            class="gp-icon-btn"
-          >
-            <X size={15} />
-          </button>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {#each category.shortcuts as item}
+            <div class="flex items-center justify-between gap-3 p-2 rounded-xl bg-background/50 border border-edge hover:border-border transition-colors">
+              <span data-shortcut-description class="min-w-0 text-xs text-textMuted leading-snug text-pretty">{item.description}</span>
+              <div class="flex items-center gap-1 shrink-0">
+                {#each item.keys as key}
+                  <kbd class="gp-keycap text-meta font-sans font-medium px-1.5 py-0.5">{key}</kbd>
+                {/each}
+              </div>
+            </div>
+          {/each}
         </div>
       </div>
+    {/each}
 
-      <!-- Content -->
-      <div class="p-5 overflow-y-auto max-h-[60vh] space-y-6 scroll-py-8" data-dialog-body use:scrollEdgeFade>
-        {#each filteredCategories as category (category.title)}
-          {@const CatIcon = category.icon}
-          <div>
-            <div class="mb-2 flex items-center gap-2 text-xs font-semibold text-textPrimary">
-              <CatIcon size={14} class="text-accent" />
-              <span>{category.title}</span>
-            </div>
+    {#if filteredCategories.length === 0}
+      <div class="text-center py-8 text-xs text-textMuted">
+        No shortcuts match "{filterQuery}"
+      </div>
+    {/if}
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {#each category.shortcuts as item}
-                <div class="flex items-center justify-between gap-3 p-2 rounded-xl bg-background/50 border border-edge hover:border-border transition-colors">
-                  <span data-shortcut-description class="min-w-0 text-xs text-textMuted leading-snug text-pretty">{item.description}</span>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#each item.keys as key}
-                      <kbd class="gp-keycap text-meta font-sans font-medium px-1.5 py-0.5">{key}</kbd>
-                    {/each}
-                  </div>
-                </div>
-              {/each}
+    <div class="pt-4">
+      <div class="mb-2 flex items-center justify-between">
+        <div>
+          <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
+          <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
+        </div>
+        {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
+          <button
+            type="button"
+            class="gp-btn text-micro px-2 py-0.5"
+            onclick={() => interfaceStore.resetKeymapOverrides()}
+          >
+            Reset all
+          </button>
+        {/if}
+      </div>
+      {#if recordError}
+        <div class="gp-notice mb-2 text-micro" data-tone="warn" role="alert">
+          {recordError}
+        </div>
+      {/if}
+      {#if keyConflicts.length > 0}
+        <div class="gp-notice mb-2 text-micro" data-tone="warn" role="status">
+          {keyConflicts.length} keybinding conflict{keyConflicts.length === 1 ? "" : "s"} detected — duplicate chords are highlighted.
+        </div>
+      {/if}
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+        {#each customizableBindings as binding (binding.id)}
+          {@const recording = recordingAction === binding.id}
+          {@const conflict = conflictedActions.has(binding.id)}
+          <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-background/40 border {conflict ? 'border-warn' : 'border-edge'}">
+            <span class="text-meta text-textMuted truncate">{binding.label}</span>
+            <div class="flex items-center gap-1 shrink-0">
+              {#if recording}
+                <button
+                  type="button"
+                  class="gp-keycap text-micro px-2 py-0.5 border-accent text-accent"
+                  onkeydown={(e) => captureChord(e, binding.id)}
+                  onblur={() => (recordingAction = null)}
+                >
+                  Press chord…
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="gp-keycap text-micro px-1.5 py-0.5 cursor-pointer hover:border-accent"
+                  title="Click to rebind {binding.label}"
+                  onclick={() => { recordError = null; recordingAction = binding.id; }}
+                >
+                  {binding.chord}
+                </button>
+              {/if}
+              {#if binding.overridden}
+                <button
+                  type="button"
+                  class="text-micro text-textMuted hover:text-textPrimary px-1"
+                  title="Reset to default"
+                  onclick={() => interfaceStore.setKeymapOverride(binding.id, null)}
+                >
+                  ↺
+                </button>
+              {/if}
             </div>
           </div>
         {/each}
-
-        {#if filteredCategories.length === 0}
-          <div class="text-center py-8 text-xs text-textMuted">
-            No shortcuts match "{filterQuery}"
-          </div>
-        {/if}
-
-        <div class="pt-4">
-          <div class="mb-2 flex items-center justify-between">
-            <div>
-              <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
-              <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
-            </div>
-            {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
-              <button
-                type="button"
-                class="gp-btn text-micro px-2 py-0.5"
-                onclick={() => interfaceStore.resetKeymapOverrides()}
-              >
-                Reset all
-              </button>
-            {/if}
-          </div>
-          {#if recordError}
-            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn" role="alert">
-              {recordError}
-            </div>
-          {/if}
-          {#if keyConflicts.length > 0}
-            <div class="mb-2 rounded-lg border border-warn bg-warn/10 px-2.5 py-1.5 text-micro text-warn">
-              {keyConflicts.length} keybinding conflict{keyConflicts.length === 1 ? "" : "s"} detected — duplicate chords are highlighted.
-            </div>
-          {/if}
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-            {#each customizableBindings as binding (binding.id)}
-              {@const recording = recordingAction === binding.id}
-              {@const conflict = conflictedActions.has(binding.id)}
-              <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-background/40 border {conflict ? 'border-warn' : 'border-edge'}">
-                <span class="text-meta text-textMuted truncate">{binding.label}</span>
-                <div class="flex items-center gap-1 shrink-0">
-                  {#if recording}
-                    <button
-                      type="button"
-                      class="gp-keycap text-micro px-2 py-0.5 border-accent text-accent"
-                      onkeydown={(e) => captureChord(e, binding.id)}
-                      onblur={() => (recordingAction = null)}
-                    >
-                      Press chord…
-                    </button>
-                  {:else}
-                    <button
-                      type="button"
-                      class="gp-keycap text-micro px-1.5 py-0.5 cursor-pointer hover:border-accent"
-                      title="Click to rebind {binding.label}"
-                      onclick={() => { recordError = null; recordingAction = binding.id; }}
-                    >
-                      {binding.chord}
-                    </button>
-                  {/if}
-                  {#if binding.overridden}
-                    <button
-                      type="button"
-                      class="text-micro text-textMuted hover:text-textPrimary px-1"
-                      title="Reset to default"
-                      onclick={() => interfaceStore.setKeymapOverride(binding.id, null)}
-                    >
-                      ↺
-                    </button>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
-        </div>
-      </div>
-
-      <!-- Footer -->
-      <div class="p-3 gp-section-edge bg-surfaceHover/20 flex items-center justify-between text-meta text-textMuted px-5">
-        <span>Tip: Press <kbd class="gp-keycap">?</kbd> anywhere to reopen</span>
-        <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
       </div>
     </div>
   </div>
-{/if}
+
+  {#snippet footer()}
+    <span class="mr-auto text-meta text-textMuted">Tip: Press <kbd class="gp-keycap">?</kbd> anywhere to reopen</span>
+    <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
+  {/snippet}
+</Dialog>

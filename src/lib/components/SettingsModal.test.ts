@@ -189,8 +189,10 @@ describe("SettingsModal category rail", () => {
   });
 
   it("names the dialog through its heading rather than a duplicate label", () => {
-    expect(body).toContain('aria-labelledby="settings-modal-title"');
-    expect(body).toContain('id="settings-modal-title"');
+    const labelledBy = /aria-labelledby="([^"]+)"/.exec(body)?.[1];
+    expect(labelledBy).toBeTruthy();
+    expect(body).toContain(`id="${labelledBy}"`);
+    expect(body).not.toContain('aria-label="Settings"');
   });
 });
 
@@ -880,7 +882,7 @@ describe("SettingsModal group pills and rail tooltips", () => {
     }
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
-    expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
+    expect(start).toBeLessThan(body.lastIndexOf("data-dialog-body"));
     // One bar, for the open page only.
     expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
   });
