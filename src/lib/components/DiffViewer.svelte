@@ -283,6 +283,7 @@
     PictureInPicture2,
     Send,
     Trash2,
+    Undo2,
     WrapText,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
@@ -399,6 +400,8 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+  import { confirmAndDiscardFile } from "../files/discardFile";
+  import { hasUnstagedChanges } from "../files/fileStatus";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -1102,6 +1105,13 @@
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  let canDiscardSelectedFile = $derived(
+    isWorkingTreeFile &&
+      !isStaged &&
+      $repoStore.statuses.some(
+        (s) => s.path === $repoStore.selectedFilePath && hasUnstagedChanges(s),
+      )
+  );
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -2045,6 +2055,12 @@
     reportFailure(outcome, isStaged ? "Couldn't unstage the file" : "Couldn't stage the file");
   }
 
+  async function discardSelectedFile() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || !canDiscardSelectedFile) return;
+    await confirmAndDiscardFile(path);
+  }
+
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
@@ -2485,6 +2501,18 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if canDiscardSelectedFile}
+          <button
+            type="button"
+            onclick={() => void discardSelectedFile()}
+            class="gp-btn text-danger"
+            data-size="sm"
+            title="Discard all uncommitted changes to this file"
+          >
+            <Undo2 size={13} />
+            <span>Discard file</span>
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"
@@ -2882,6 +2910,7 @@
         bind:collapseViewed
         commentCounts={reviewCommentsByFile}
         onOpen={openRailEntry}
+        onDiscard={(entry) => void confirmAndDiscardFile(entry.path)}
         onCollapse={() => (railOpen = false)}
         width={railWidth}
         onResize={(next) => (railWidth = next)}

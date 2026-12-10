@@ -35,6 +35,7 @@
     MessageSquare,
     PanelLeftClose,
     Rows3,
+    Undo2,
     X,
   } from "@lucide/svelte";
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
@@ -65,6 +66,7 @@
     comparing = null,
     onExitCompare,
     onOpen,
+    onDiscard,
     onCollapse,
     width = 248,
     onResize,
@@ -87,6 +89,8 @@
     /** Leaves the comparison for its target commit. */
     onExitCompare?: () => void;
     onOpen: (entry: RailEntry) => void;
+    /** Discards uncommitted working-tree changes for an unstaged rail entry. */
+    onDiscard?: (entry: RailEntry) => void;
     onCollapse: () => void;
     width?: number;
     onResize?: (next: number) => void;
@@ -503,63 +507,83 @@
       {@const marker = previewMarkers?.get(row.entry.path) ?? null}
       {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
-      <button
-        type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
+      {@const canDiscard = rail.source === "worktree" && !row.entry.isStaged && Boolean(onDiscard)}
+      <div
+        class="group flex w-full items-center hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
           : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
-        style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
-        aria-current={active ? "true" : undefined}
-        title={marker ? `${row.title} — ${marker.title}` : row.title}
-        onclick={() => onOpen(row.entry)}
+        style="height: {ROW_HEIGHT}px"
       >
-        <span class="w-3 shrink-0 font-mono text-micro {statusTone(row.entry.statusCode)}">
-          {row.entry.statusCode.charAt(0) || "?"}
-        </span>
-        <span class="flex min-w-0 flex-1 items-baseline gap-0.5 truncate">
-          {#if row.dir}
-            <span class="min-w-0 shrink truncate text-micro opacity-55">{row.dir}/</span>
+        <button
+          type="button"
+          class="flex h-full min-w-0 flex-1 items-center gap-1.5 py-0.5 {canDiscard ? 'pr-1' : 'pr-2'} text-left text-meta"
+          style="padding-left: {8 + row.depth * 10}px"
+          aria-current={active ? "true" : undefined}
+          title={marker ? `${row.title} — ${marker.title}` : row.title}
+          onclick={() => onOpen(row.entry)}
+        >
+          <span class="w-3 shrink-0 font-mono text-micro {statusTone(row.entry.statusCode)}">
+            {row.entry.statusCode.charAt(0) || "?"}
+          </span>
+          <span class="flex min-w-0 flex-1 items-baseline gap-0.5 truncate">
+            {#if row.dir}
+              <span class="min-w-0 shrink truncate text-micro opacity-55">{row.dir}/</span>
+            {/if}
+            <span class="shrink-0 truncate">{row.name}</span>
+          </span>
+          {#if isViewed}
+            <span
+              class="shrink-0 text-ok"
+              title="Viewed"
+              aria-label="Viewed"
+              data-testid="rail-file-viewed"
+            >
+              <Check size={11} />
+            </span>
           {/if}
-          <span class="shrink-0 truncate">{row.name}</span>
-        </span>
-        {#if isViewed}
-          <span
-            class="shrink-0 text-ok"
-            title="Viewed"
-            aria-label="Viewed"
-            data-testid="rail-file-viewed"
+          {#if commentCount > 0}
+            <span
+              class="shrink-0 inline-flex items-center gap-0.5 rounded px-1 font-mono text-micro tabular-nums bg-accent/15 text-accent"
+              title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
+              data-testid="rail-file-comments"
+            >
+              <MessageSquare size={9} />
+              {commentCount}
+            </span>
+          {/if}
+          {#if marker && marker.kind !== "clean"}
+            <span
+              class="shrink-0 rounded px-0.5 font-mono text-micro tabular-nums {marker.kind === 'breaks'
+                ? 'bg-danger/15 text-danger'
+                : 'bg-warn/15 text-warn'}"
+              title={marker.title}
+              data-preview-marker={marker.kind}
+            >
+              {marker.label}
+            </span>
+          {/if}
+          {#if rail.source === "worktree" && row.entry.isStaged}
+            <span class="shrink-0 text-micro text-ok">staged</span>
+          {/if}
+          {#if churn}
+            <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
+          {/if}
+        </button>
+        {#if canDiscard}
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              onDiscard?.(row.entry);
+            }}
+            title="Discard changes"
+            aria-label="Discard changes"
+            class="mr-1 p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
           >
-            <Check size={11} />
-          </span>
+            <Undo2 size={11} />
+          </button>
         {/if}
-        {#if commentCount > 0}
-          <span
-            class="shrink-0 inline-flex items-center gap-0.5 rounded px-1 font-mono text-micro tabular-nums bg-accent/15 text-accent"
-            title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
-            data-testid="rail-file-comments"
-          >
-            <MessageSquare size={9} />
-            {commentCount}
-          </span>
-        {/if}
-        {#if marker && marker.kind !== "clean"}
-          <span
-            class="shrink-0 rounded px-0.5 font-mono text-micro tabular-nums {marker.kind === 'breaks'
-              ? 'bg-danger/15 text-danger'
-              : 'bg-warn/15 text-warn'}"
-            title={marker.title}
-            data-preview-marker={marker.kind}
-          >
-            {marker.label}
-          </span>
-        {/if}
-        {#if rail.source === "worktree" && row.entry.isStaged}
-          <span class="shrink-0 text-micro text-ok">staged</span>
-        {/if}
-        {#if churn}
-          <span class="shrink-0 font-mono text-micro tabular-nums text-textMuted">{churn}</span>
-        {/if}
-      </button>
+      </div>
     {/if}
   {/snippet}
 

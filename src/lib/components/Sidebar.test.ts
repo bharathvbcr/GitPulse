@@ -35,6 +35,22 @@ describe("Sidebar", () => {
     // asserted at source level like DiffViewer.test.ts does.
     expect(source).toContain('title="Unstage file"');
     expect(source).toContain('title="Stage file"');
+    expect(source).toContain('title="Discard changes"');
+    expect(source).toContain('aria-label="Discard changes"');
+  });
+
+  it("exposes single-file discard button and context menu only on unstaged rows", () => {
+    expect(source).toContain("void confirmAndDiscardFile(f.path)");
+    expect(source).toContain("oncontextmenu={(e) => openUnstagedMenu(f.path, e)}");
+    expect(source).toContain("data-sidebar-unstaged-menu");
+    expect(source).toContain("<span>Stage file</span>");
+    expect(source).toContain("<span>Discard changes…</span>");
+    const stagedSection = source.slice(
+      source.indexOf("items={filteredStaged}"),
+      source.indexOf("items={filteredUnstaged}"),
+    );
+    expect(stagedSection).not.toContain("confirmAndDiscardFile");
+    expect(stagedSection).not.toContain("openUnstagedMenu");
   });
 });
 
