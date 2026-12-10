@@ -39,7 +39,14 @@ pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
 pub mod redact;
+pub mod seal;
 pub mod transcript_fts;
+
+pub use seal::{
+    audit_upload_cursor_path, configured_storage_cap_bytes, ledger_disk_usage_bytes,
+    ledger_event_hash, ledger_root_dir, legacy_ledger_path, repo_fingerprint, LedgerVerification,
+    DEFAULT_STORAGE_CAP_BYTES, GENESIS_HASH,
+};
 
 #[cfg(test)]
 pub(crate) use anchor::forget as forget_identity_state;
@@ -88,7 +95,9 @@ CREATE TABLE IF NOT EXISTS events (
   duration_ms    INTEGER,
   detail_json    TEXT,
   occurred_at    TEXT,
-  reflog_ordinal INTEGER
+  reflog_ordinal INTEGER,
+  prev_hash      TEXT,
+  row_hash       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_repo_ts ON events(repo_path, ts_utc);
 CREATE INDEX IF NOT EXISTS idx_events_reflog   ON events(worktree_path, object)
@@ -418,7 +427,8 @@ fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
         .map_err(failed)?;
     Ok(schema_object_names()
         .iter()
-        .all(|name| present.contains(*name)))
+        .all(|name| present.contains(*name))
+        && seal::has_tamper_evident_schema(conn)?)
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -457,13 +467,16 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped > WRITER_VERSION {
         return Err(writer_too_old(db_path, stamped));
     }
+    let repo_fp = seal::fingerprint_from_db_path(db_path);
     if stamped < WRITER_VERSION {
         tx.execute_batch(SCHEMA).map_err(failed)?;
         migrate_to_writer_2(&tx).map_err(failed)?;
+        seal::ensure_tamper_evident_schema(&tx, &repo_fp)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
+        seal::ensure_tamper_evident_schema(&tx, &repo_fp)?;
     }
     tx.commit().map_err(failed)
 }
@@ -997,6 +1010,14 @@ pub struct LedgerStatus {
     /// default there (stale, `freshness_ok: false`).
     #[serde(flatten)]
     pub freshness: Freshness,
+    /// Hash-chain and HMAC checkpoint seal verification result, populated when
+    /// the ledger could be opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<LedgerVerification>,
+    /// Loud warning surfaced when local ledger disk usage exceeds the
+    /// configured safety cap while Space uploads are stalled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_cap_warning: Option<String>,
 }
 
 /// [`LedgerStatus::recording_state`]: this process is writing the ledger.
@@ -1390,11 +1411,10 @@ pub(crate) fn canonical_repo(repo_path: &str) -> String {
         .unwrap_or_else(|_| repo_path.trim_end_matches('/').to_string())
 }
 
-/// Where a repository's ledger lives.
+/// Where a repository's ledger lives (externalized under Waylode's user
+/// application data directory, keyed by canonical repository fingerprint).
 pub fn ledger_path(repo_path: &str) -> PathBuf {
-    Path::new(&canonical_repo(repo_path))
-        .join(".devcouncil")
-        .join("ledger.sqlite")
+    seal::external_ledger_path(repo_path)
 }
 
 /// Validates one state directory before it is read, created, or chmodded.
@@ -1711,7 +1731,112 @@ fn keep_state_directory_out_of_git_status(repo: &Path) {
     }
 }
 
+fn ensure_root_directory(root: &Path) -> Result<(), LedgerError> {
+    if std::fs::symlink_metadata(root).is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(root).map_err(|error| {
+            LedgerError::new(
+                "state_dir_failed",
+                format!("create {}: {error}", root.display()),
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(root).map_err(|error| {
+            LedgerError::new(
+                "state_dir_failed",
+                format!("create {}: {error}", root.display()),
+            )
+        })
+    }
+}
+
+/// Copies a legacy `<repo>/.devcouncil/ledger.sqlite` into the externalized
+/// `db_path` using SQLite's online backup API into a `0o600` staging file, then
+/// atomically renames it into place. Preserves row IDs, ULIDs, and timestamps
+/// without disrupting concurrent readers or `wayloded`.
+fn migrate_legacy_ledger(
+    repo_path: &str,
+    legacy_path: &Path,
+    db_path: &Path,
+    dir: &Path,
+) -> Result<Option<i64>, LedgerError> {
+    let canon_repo = canonical_repo(repo_path);
+    let repo_root = Path::new(&canon_repo);
+    if checked_state_file_metadata(legacy_path, Some(repo_root))?.is_none() {
+        return Ok(None);
+    }
+    let src = Connection::open_with_flags(
+        legacy_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        LedgerError::new(
+            "migration_failed",
+            format!("open legacy {}: {e}", legacy_path.display()),
+        )
+    })?;
+    let _ = src.busy_timeout(std::time::Duration::from_secs(5));
+
+    let staging = dir.join(format!("ledger.sqlite.migrating.{}", std::process::id()));
+    let _ = std::fs::remove_file(&staging);
+    // SQLite's `VACUUM INTO` creates a consistent snapshot from a live WAL
+    // database without disrupting concurrent readers or `wayloded`, preserving
+    // all row IDs, ULIDs, timestamps, tables, and `user_version`.
+    let staging_str = staging.to_string_lossy().into_owned();
+    if let Err(e) = src.execute("VACUUM INTO ?1", params![staging_str]) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(LedgerError::new(
+            "migration_failed",
+            format!("backup legacy {}: {e}", legacy_path.display()),
+        ));
+    }
+    drop(src);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600));
+    }
+    let dst = Connection::open(&staging).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        LedgerError::new(
+            "migration_failed",
+            format!("open staging {}: {e}", staging.display()),
+        )
+    })?;
+    let migrated_rows: i64 = dst
+        .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+        .unwrap_or(0);
+    drop(dst);
+
+    // Atomic rename into place if another process did not beat us to it.
+    if std::fs::symlink_metadata(db_path).is_ok() {
+        let _ = std::fs::remove_file(&staging);
+        return Ok(None);
+    }
+    std::fs::rename(&staging, db_path).map_err(|e| {
+        let _ = std::fs::remove_file(&staging);
+        LedgerError::new(
+            "migration_failed",
+            format!("install migrated {}: {e}", db_path.display()),
+        )
+    })?;
+    keep_state_directory_out_of_git_status(repo_root);
+    Ok(Some(migrated_rows))
+}
+
 fn open(db_path: &Path) -> Result<Connection, LedgerError> {
+    open_for_repo(None, db_path)
+}
+
+fn open_for_repo(repo_path: Option<&str>, db_path: &Path) -> Result<Connection, LedgerError> {
     #[cfg(test)]
     tests::LEDGER_WRITE_OPENS.with(|opens| opens.set(opens.get() + 1));
     let dir = db_path.parent().ok_or_else(|| {
@@ -1720,24 +1845,38 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
             format!("ledger path has no parent: {}", db_path.display()),
         )
     })?;
-    let repo = dir.parent().ok_or_else(|| {
+    let root = dir.parent().ok_or_else(|| {
         LedgerError::new(
             "state_path_invalid",
             format!(
-                "ledger state directory has no repository: {}",
+                "ledger state directory has no parent root: {}",
                 dir.display()
             ),
         )
     })?;
+    ensure_root_directory(root)?;
     let first_open = std::fs::symlink_metadata(db_path).is_err();
-    checked_state_directory(dir, Some(repo), true)?;
+    checked_state_directory(dir, Some(root), true)?;
+    secure_ledger_directory(dir, root)?;
+    let mut migrated_from: Option<(PathBuf, i64)> = None;
     if first_open {
-        keep_state_directory_out_of_git_status(repo);
+        if let Some(rp) = repo_path {
+            let legacy = legacy_ledger_path(rp);
+            if legacy != db_path {
+                if let Some(rows) = migrate_legacy_ledger(rp, &legacy, db_path, dir)? {
+                    migrated_from = Some((legacy, rows));
+                }
+            }
+            let canon_rp = canonical_repo(rp);
+            let repo_root = Path::new(&canon_rp);
+            if repo_root.is_dir() {
+                keep_state_directory_out_of_git_status(repo_root);
+            }
+        }
     }
-    secure_ledger_directory(dir, repo)?;
-    validate_ledger_files(db_path, repo)?;
-    precreate_private_ledger(db_path, repo)?;
-    validate_ledger_files(db_path, repo)?;
+    validate_ledger_files(db_path, root)?;
+    precreate_private_ledger(db_path, root)?;
+    validate_ledger_files(db_path, root)?;
     // Before the connection, never after it. Securing a file opens and closes
     // a descriptor to it, and on POSIX closing ANY descriptor to a file drops
     // every fcntl lock this process holds on that file — including the WAL
@@ -1746,14 +1885,14 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
     // `walFindFrame` (sixteen concurrent hook processes reading one ledger died
     // 12–14 at a time). The `-wal`/`-shm` SQLite creates later inherit the
     // database file's mode, so 0600 here is 0600 for them too.
-    secure_ledger_files(db_path, repo)?;
+    secure_ledger_files(db_path, root)?;
     let conn = Connection::open(db_path)
         .map_err(|e| LedgerError::new("open_failed", format!("{}: {e}", db_path.display())))?;
     // Opening by pathname is the one SQLite API available without widening
     // dependencies. Re-check before the first pragma can write, then again
     // after schema/WAL setup, so a swapped path is refused at both edges.
-    checked_state_directory(dir, Some(repo), false)?;
-    validate_ledger_files(db_path, repo)?;
+    checked_state_directory(dir, Some(root), false)?;
+    validate_ledger_files(db_path, root)?;
 
     // A ledger a newer writer stamped is refused before anything below can touch
     // it: switching a rollback-journal file to WAL rewrites its header.
@@ -1772,8 +1911,29 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
         .map_err(|e| LedgerError::new("pragma_failed", format!("synchronous: {e}")))?;
     // Before the schema batch: a refused writer must not alter anything.
     ensure_schema(&conn, db_path)?;
-    checked_state_directory(dir, Some(repo), false)?;
-    validate_ledger_files(db_path, repo)?;
+    if let (Some(rp), Some((legacy, rows))) = (repo_path, migrated_from) {
+        let draft = Draft {
+            repo_path: rp.to_string(),
+            actor_kind: Some(ActorKind::System),
+            actor_id: Some("waylode-ledger".to_string()),
+            action: "ledger.migrated".to_string(),
+            object: Some(db_path.display().to_string()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "legacy_path": legacy.display().to_string(),
+                    "migrated_rows": rows,
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        };
+        if let Ok(prepared) = prepare(&draft) {
+            let _ = insert(&conn, &prepared);
+        }
+    }
+    checked_state_directory(dir, Some(root), false)?;
+    validate_ledger_files(db_path, root)?;
     Ok(conn)
 }
 
@@ -1972,7 +2132,7 @@ fn with_conn<T>(
         *guard = None;
     }
     if guard.is_none() {
-        let conn = open(&db_path)?;
+        let conn = open_for_repo(Some(repo_path), &db_path)?;
         *guard = Some(Live {
             conn,
             file: file_id(&db_path),
@@ -2293,11 +2453,12 @@ fn insert(conn: &Connection, event: &Prepared) -> Result<i64, LedgerError> {
 }
 
 const INSERT_SQL: &str = "INSERT INTO events (
-             ulid, ts_utc, schema_version, repo_path, worktree_path,
+             id, ulid, ts_utc, schema_version, repo_path, worktree_path,
              actor_kind, actor_id, session_id, task_id, action, object,
              argv_json, outcome, verdict_json, before_ref, after_ref,
-             duration_ms, detail_json, occurred_at, reflog_ordinal
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)";
+             duration_ms, detail_json, occurred_at, reflog_ordinal,
+             prev_hash, row_hash
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)";
 
 /// What [`insert_transcript_row`] did.
 enum TranscriptInsert {
@@ -2353,44 +2514,89 @@ fn insert_transcript_row(
 /// Runs `sql` (an [`INSERT_SQL`] with an optional conflict clause) for `event`;
 /// `None` when the conflict clause turned the insert into nothing.
 fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<i64>, LedgerError> {
-    let changed = conn
-        .execute(
-            sql,
-            params![
-                event.ulid,
-                event.ts,
-                SCHEMA_VERSION,
-                event.repo_path,
-                event.worktree_path,
-                event.actor_kind,
-                event.actor_id,
-                event.session_id,
-                event.task_id,
-                event.action,
-                event.object,
-                event.argv,
-                event.outcome,
-                event.verdict,
-                event.before_ref,
-                event.after_ref,
-                event.duration_ms,
-                event.detail,
-                event.occurred_at,
-                event.reflog_ordinal,
-            ],
-        )
-        .map_err(|e| match e {
-            // Another writer (the app and `gitpulsed` both replay the reflog)
-            // recorded this entry first. Not data loss, and not an insert failure.
-            rusqlite::Error::SqliteFailure(code, Some(message))
-                if code.code == rusqlite::ErrorCode::ConstraintViolation
-                    && message.contains(REFLOG_IDENTITY_INDEX) =>
-            {
-                LedgerError::new("duplicate_reflog", message)
+    let run = |c: &Connection| -> Result<Option<i64>, LedgerError> {
+        let (next_id, prev_hash) = seal::next_chain_slot(c)?;
+        let payload = seal::canonical_event_payload(
+            &event.ulid,
+            &event.ts,
+            SCHEMA_VERSION,
+            &event.repo_path,
+            event.worktree_path.as_deref(),
+            event.actor_kind,
+            event.actor_id.as_deref(),
+            event.session_id.as_deref(),
+            event.task_id.as_deref(),
+            &event.action,
+            event.object.as_deref(),
+            event.argv.as_deref(),
+            event.outcome,
+            event.verdict.as_deref(),
+            event.before_ref.as_deref(),
+            event.after_ref.as_deref(),
+            event.duration_ms,
+            event.detail.as_deref(),
+        );
+        let row_hash = seal::ledger_event_hash(&prev_hash, next_id, &payload);
+        let changed = c
+            .execute(
+                sql,
+                params![
+                    next_id,
+                    event.ulid,
+                    event.ts,
+                    SCHEMA_VERSION,
+                    event.repo_path,
+                    event.worktree_path,
+                    event.actor_kind,
+                    event.actor_id,
+                    event.session_id,
+                    event.task_id,
+                    event.action,
+                    event.object,
+                    event.argv,
+                    event.outcome,
+                    event.verdict,
+                    event.before_ref,
+                    event.after_ref,
+                    event.duration_ms,
+                    event.detail,
+                    event.occurred_at,
+                    event.reflog_ordinal,
+                    prev_hash,
+                    row_hash,
+                ],
+            )
+            .map_err(|e| match e {
+                // Another writer (the app and `gitpulsed` both replay the reflog)
+                // recorded this entry first. Not data loss, and not an insert failure.
+                rusqlite::Error::SqliteFailure(code, Some(message))
+                    if code.code == rusqlite::ErrorCode::ConstraintViolation
+                        && message.contains(REFLOG_IDENTITY_INDEX) =>
+                {
+                    LedgerError::new("duplicate_reflog", message)
+                }
+                other => LedgerError::new("insert_failed", other.to_string()),
+            })?;
+        if changed == 1 {
+            if next_id % seal::SEAL_INTERVAL == 0 || event.action == "ledger.migrated" {
+                let repo_fp = repo_fingerprint(&event.repo_path);
+                seal::write_checkpoint_seal(c, &repo_fp, next_id, &row_hash)?;
             }
-            other => LedgerError::new("insert_failed", other.to_string()),
-        })?;
-    Ok((changed == 1).then(|| conn.last_insert_rowid()))
+            Ok(Some(next_id))
+        } else {
+            Ok(None)
+        }
+    };
+
+    if conn.is_autocommit() {
+        let tx = write_tx(conn).map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+        let out = run(&tx)?;
+        tx.commit()
+            .map_err(|e| LedgerError::new("insert_failed", e.to_string()))?;
+        Ok(out)
+    } else {
+        run(conn)
+    }
 }
 
 // --- transcript catch-up progress --------------------------------------
@@ -4217,18 +4423,18 @@ fn import_legacy_page(
         // a re-import is stopped by the ULID before the ordinal matters. The
         // group is [`IdentityParts`] over the bound values, written to match the
         // index's own expressions so its leading columns serve the lookup.
-        let imported_time = format!("CASE WHEN ?10 LIKE 'reflog.%' THEN {} END", {
-            occurred_at_from_detail("?18")
+        let imported_time = format!("CASE WHEN ?11 LIKE 'reflog.%' THEN {} END", {
+            occurred_at_from_detail("?19")
         });
         let group = IdentityParts::COLUMNS
             .terms()
             .into_iter()
             .zip(
                 IdentityParts {
-                    worktree: "?5",
-                    object: "?11",
+                    worktree: "?6",
+                    object: "?12",
                     occurred_at: &format!("({imported_time})"),
-                    detail: "?18",
+                    detail: "?19",
                 }
                 .terms(),
             )
@@ -4237,16 +4443,18 @@ fn import_legacy_page(
             .join(" AND ");
         let insert_sql = format!(
             "INSERT INTO events (
-                 ulid, ts_utc, schema_version, repo_path, worktree_path,
+                 id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                  actor_kind, actor_id, session_id, task_id, action, object,
                  argv_json, outcome, verdict_json, before_ref, after_ref,
-                 duration_ms, detail_json, occurred_at, reflog_ordinal
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
+                 duration_ms, detail_json, occurred_at, reflog_ordinal,
+                 prev_hash, row_hash
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
                  {imported_time},
-                 CASE WHEN ?10 LIKE 'reflog.%' AND ?11 IS NOT NULL THEN
+                 CASE WHEN ?11 LIKE 'reflog.%' AND ?12 IS NOT NULL THEN
                      (SELECT COALESCE(MAX(COALESCE(reflog_ordinal, 0)) + 1, 0)
                       FROM events WHERE {REFLOG_ROWS} AND {group})
-                 WHEN ?10 LIKE 'reflog.%' THEN 0 END)
+                 WHEN ?11 LIKE 'reflog.%' THEN 0 END,
+                 ?20, ?21)
              ON CONFLICT(ulid) DO NOTHING"
         );
         for source_event in page {
@@ -4258,10 +4466,33 @@ fn import_legacy_page(
                 }
                 None => source_event,
             };
+            let (next_id, prev_hash) = seal::next_chain_slot(&transaction)?;
+            let payload = seal::canonical_event_payload(
+                &event.ulid,
+                &event.ts_utc,
+                event.schema_version,
+                &event.repo_path,
+                event.worktree_path.as_deref(),
+                &event.actor_kind,
+                event.actor_id.as_deref(),
+                event.session_id.as_deref(),
+                event.task_id.as_deref(),
+                &event.action,
+                event.object.as_deref(),
+                event.argv_json.as_deref(),
+                &event.outcome,
+                event.verdict_json.as_deref(),
+                event.before_ref.as_deref(),
+                event.after_ref.as_deref(),
+                event.duration_ms,
+                event.detail_json.as_deref(),
+            );
+            let row_hash = seal::ledger_event_hash(&prev_hash, next_id, &payload);
             let changed = transaction
                 .execute(
                     &insert_sql,
                     params![
+                        next_id,
                         event.ulid,
                         event.ts_utc,
                         event.schema_version,
@@ -4280,13 +4511,15 @@ fn import_legacy_page(
                         event.after_ref,
                         event.duration_ms,
                         event.detail_json,
+                        prev_hash,
+                        row_hash,
                     ],
                 )
                 .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
 
             if changed == 1 {
                 imported += 1;
-                newest_cursor = Some(transaction.last_insert_rowid());
+                newest_cursor = Some(next_id);
                 continue;
             }
 
@@ -4924,21 +5157,86 @@ pub fn prune_events(
 ) -> Result<usize, LedgerError> {
     let keep_newest = keep_newest.max(1);
     let age_ms = u64::from(older_than_days).saturating_mul(86_400_000);
-    let cutoff = ids::iso8601_utc(ids::now_millis().saturating_sub(age_ms));
+    let mut cutoff = ids::iso8601_utc(ids::now_millis().saturating_sub(age_ms));
+
+    // Coordinate retention with `audit-upload-cursor.json`: never delete rows
+    // newer than or equal to the oldest Space export watermark.
+    match seal::read_space_export_watermark()? {
+        seal::SpaceExportWatermark::Unconfigured => {}
+        seal::SpaceExportWatermark::HoldAll(_) => return Ok(0),
+        seal::SpaceExportWatermark::UploadedThroughTs(watermark_ts) => {
+            if watermark_ts < cutoff {
+                cutoff = watermark_ts;
+            }
+        }
+    }
+
+    let repo_fp = repo_fingerprint(repo_path);
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("prune_failed", e.to_string());
         let tx = write_tx(conn).map_err(failed)?;
-        let deleted = tx
-            .execute(
-                "DELETE FROM events WHERE id IN (
-                     SELECT id FROM events
-                     WHERE ts_utc < ?1
-                       AND action NOT IN ('worktree.bind', 'worktree.unbind')
-                       AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2
-                     ORDER BY id LIMIT ?3)",
-                params![cutoff, keep_newest, PRUNE_BATCH],
+
+        // Delete only a contiguous prefix before the first row that must be
+        // retained (worktree.bind/unbind, newer than cutoff/watermark, or within
+        // the newest `keep_newest` rows) so the surviving hash chain stays
+        // unbroken from the recorded prune anchor.
+        let first_retained_id: Option<i64> = tx
+            .query_row(
+                "SELECT MIN(id) FROM events
+                 WHERE ts_utc >= ?1
+                    OR action IN ('worktree.bind', 'worktree.unbind')
+                    OR id > (SELECT COALESCE(MAX(id), 0) FROM events) - ?2",
+                params![cutoff, keep_newest],
+                |row| row.get(0),
             )
             .map_err(failed)?;
+        let Some(first_retained_id) = first_retained_id else {
+            tx.commit().map_err(failed)?;
+            return Ok(0);
+        };
+
+        let last_to_delete: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT id, row_hash FROM events
+                 WHERE id < ?1
+                 ORDER BY id ASC
+                 LIMIT 1 OFFSET (
+                     SELECT CASE WHEN COUNT(*) > ?2 THEN ?2 - 1 ELSE COUNT(*) - 1 END
+                     FROM events WHERE id < ?1
+                 )",
+                params![first_retained_id, PRUNE_BATCH],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(failed)?;
+
+        let Some((last_del_id, last_del_hash)) = last_to_delete else {
+            tx.commit().map_err(failed)?;
+            return Ok(0);
+        };
+
+        tx.execute(
+            "UPDATE ledger_prune_guard SET allow_delete = 1 WHERE id = 1",
+            [],
+        )
+        .map_err(failed)?;
+        let deleted = tx
+            .execute("DELETE FROM events WHERE id <= ?1", params![last_del_id])
+            .map_err(failed)?;
+        tx.execute(
+            "UPDATE ledger_prune_guard SET allow_delete = 0 WHERE id = 1",
+            [],
+        )
+        .map_err(failed)?;
+
+        if deleted > 0 {
+            if let Some(hash) = last_del_hash {
+                seal::record_prune_anchor(&tx, last_del_id, &hash)?;
+            }
+            let (head_seq, head_hash) = seal::current_chain_head(&tx)?;
+            seal::write_checkpoint_seal(&tx, &repo_fp, head_seq, &head_hash)?;
+        }
+
         tx.commit().map_err(failed)?;
         Ok(deleted)
     })
@@ -5217,17 +5515,27 @@ pub fn status_readonly(repo_path: &str) -> LedgerStatus {
 /// (`readable`, or `unknown` when there is no ledger or it could not be opened).
 pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
     let path = ledger_path(repo_path);
-    let (readable, error, error_code) = if !is_initialised(repo_path) {
+    let (readable, error, error_code, integrity) = if !is_initialised(repo_path) {
         (
             false,
             "no ledger in this repository yet; nothing has been recorded".to_string(),
             "not_initialised".to_string(),
+            None,
         )
     } else {
         match open_readonly_initialised(&path) {
-            Ok(_) => (true, String::new(), String::new()),
-            Err(e) => (false, e.message, e.code.to_string()),
+            Ok(conn) => {
+                let fp = repo_fingerprint(repo_path);
+                let verification = seal::verify_connection(&conn, &fp).ok();
+                (true, String::new(), String::new(), verification)
+            }
+            Err(e) => (false, e.message, e.code.to_string(), None),
         }
+    };
+    let storage_cap_warning = if readable {
+        seal::check_storage_cap_warning(&path)
+    } else {
+        None
     };
     let mut status = LedgerStatus {
         recording: false,
@@ -5254,6 +5562,8 @@ pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
         error,
         error_code,
         freshness: freshness_readonly_at(repo_path, now_ms),
+        integrity,
+        storage_cap_warning,
     };
     set_history_only_bindings(&mut status, history_only_binding_count(repo_path));
     status
@@ -5317,13 +5627,41 @@ pub fn stored_object(raw: &str) -> String {
     cap::object_key(redact::text(raw))
 }
 
+/// Verifies the per-row SHA-256 hash chain and keychain-backed HMAC checkpoint
+/// seal for `repo_path` (opening or migrating the ledger if needed).
+pub fn verify_ledger(repo_path: &str) -> Result<LedgerVerification, LedgerError> {
+    let fp = repo_fingerprint(repo_path);
+    with_conn(repo_path, |conn| seal::verify_connection(conn, &fp))
+}
+
+/// Read-only verification of the hash chain and HMAC checkpoint seal. Returns
+/// `Ok(None)` when no ledger exists yet.
+pub fn verify_ledger_readonly(repo_path: &str) -> Result<Option<LedgerVerification>, LedgerError> {
+    let db_path = ledger_path(repo_path);
+    let Some(conn) = open_readonly(&db_path)? else {
+        return Ok(None);
+    };
+    if !has_table(&conn, "events")? {
+        return Ok(None);
+    }
+    let fp = repo_fingerprint(repo_path);
+    seal::verify_connection(&conn, &fp).map(Some)
+}
+
 pub fn status(repo_path: &str) -> LedgerStatus {
     let path = ledger_path(repo_path);
     let dropped = dropped_appends(repo_path);
     let catch_up_failures = catch_up_failures(repo_path);
-    let (recording, error, error_code) = match with_conn(repo_path, |_| Ok(())) {
-        Ok(()) => (true, String::new(), String::new()),
-        Err(e) => (false, e.message, e.code.to_string()),
+    let fp = repo_fingerprint(repo_path);
+    let (recording, error, error_code, integrity) =
+        match with_conn(repo_path, |conn| seal::verify_connection(conn, &fp)) {
+            Ok(verification) => (true, String::new(), String::new(), Some(verification)),
+            Err(e) => (false, e.message, e.code.to_string(), None),
+        };
+    let storage_cap_warning = if recording {
+        seal::check_storage_cap_warning(&path)
+    } else {
+        None
     };
     LedgerStatus {
         recording,
@@ -5342,6 +5680,8 @@ pub fn status(repo_path: &str) -> LedgerStatus {
         error,
         error_code,
         freshness: Freshness::default(),
+        integrity,
+        storage_cap_warning,
     }
 }
 

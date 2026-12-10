@@ -63,6 +63,22 @@ export interface LedgerStatus extends Freshness {
   history_only_bindings_unknown?: boolean;
   error: string;
   error_code: string;
+  /** Latest tamper-evidence verification summary (SHA-256 chain + HMAC seal). */
+  integrity?: LedgerVerification;
+  /** Warning surfaced when local ledger size exceeds the safety cap while uploads are stalled. */
+  storage_cap_warning?: string;
+}
+
+/** Mirrors `ledger::LedgerVerification`. */
+export interface LedgerVerification {
+  ok: boolean;
+  checked_events: number;
+  head_seq: number;
+  head_hash: string;
+  first_broken_seq?: number;
+  seal_valid: boolean;
+  seal_source?: string;
+  error?: string;
 }
 
 /** Mirrors `ledger::freshness::Freshness`. */

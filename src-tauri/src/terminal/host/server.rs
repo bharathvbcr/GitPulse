@@ -590,14 +590,21 @@ impl Host {
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
-            Request::Write { session } => {
+            Request::Write { session, origin } => {
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
                 };
+                let parsed_origin =
+                    crate::terminal::command_audit::origin_from_label(origin.as_deref());
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = lane.spawn("terminal_write", move || {
-                    let written = engine::write_pty_bytes(&host.engine, &session, &payload);
+                    let written = engine::write_pty_bytes_with_origin(
+                        &host.engine,
+                        &session,
+                        &payload,
+                        parsed_origin,
+                    );
                     reply_to.reply(id, written.clone().map(|()| serde_json::Value::Null));
                     written
                 });

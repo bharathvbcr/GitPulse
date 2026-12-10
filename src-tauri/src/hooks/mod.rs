@@ -2034,6 +2034,19 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
+    if let Some(reason) = ledger_guard::check_file_path(&input.file_path, &input.cwd) {
+        ledger_guard::record_blocked_attempt(
+            &input.cwd,
+            &input.session_id,
+            &input.tool_name,
+            &input.file_path,
+            &reason,
+        );
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
     let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
@@ -4326,6 +4339,151 @@ mod ref_guard {
 }
 // ref_guard:end
 
+mod ledger_guard {
+    use super::*;
+
+    fn ledger_deny_reason(target: &str) -> String {
+        format!(
+            "Waylode denied access to tamper-evident audit ledger path '{target}'. \
+             Agent shell commands and file-edit tools may not modify, delete, or tamper with \
+             local ledger files."
+        )
+    }
+
+    fn normalize_slashes(s: &str) -> String {
+        s.replace('\\', "/")
+    }
+
+    fn matches_legacy_ledger_pattern(s: &str) -> bool {
+        let lower = normalize_slashes(s).to_ascii_lowercase();
+        lower.contains(".devcouncil/ledger.sqlite")
+    }
+
+    fn matches_external_ledger_root(s: &str) -> bool {
+        let norm = normalize_slashes(s);
+        let root = normalize_slashes(&crate::ledger::ledger_root_dir().to_string_lossy());
+        let root_trimmed = root.trim_end_matches('/');
+        if !root_trimmed.is_empty()
+            && (norm == root_trimmed || norm.starts_with(&format!("{root_trimmed}/")))
+        {
+            return true;
+        }
+        // Also match canonicalized root (e.g. /private/var vs /var on macOS).
+        if let Ok(canon_root) = std::fs::canonicalize(crate::ledger::ledger_root_dir()) {
+            let cr = normalize_slashes(&canon_root.to_string_lossy());
+            let cr_trimmed = cr.trim_end_matches('/');
+            if !cr_trimmed.is_empty()
+                && (norm == cr_trimmed || norm.starts_with(&format!("{cr_trimmed}/")))
+            {
+                return true;
+            }
+        }
+        // Match well-known Waylode external ledger directory path segments even
+        // when referenced via ~ or $HOME before expansion.
+        let lower = norm.to_ascii_lowercase();
+        lower.contains("/waylode/ledgers")
+            || lower.contains("application support/waylode/ledgers")
+            || lower.contains("$waylode_ledger_dir")
+            || lower.contains("${waylode_ledger_dir}")
+    }
+
+    /// Denies file-edit tool calls targeting either legacy `.devcouncil/ledger.sqlite*`
+    /// or Waylode's external ledger directory.
+    pub(super) fn check_file_path(file_path: &str, cwd: &str) -> Option<String> {
+        if file_path.trim().is_empty() {
+            return None;
+        }
+        if matches_legacy_ledger_pattern(file_path) || matches_external_ledger_root(file_path) {
+            return Some(ledger_deny_reason(file_path));
+        }
+        let raw_path = Path::new(file_path);
+        let resolved = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else if !cwd.is_empty() {
+            Path::new(cwd).join(raw_path)
+        } else {
+            raw_path.to_path_buf()
+        };
+        let resolved_str = resolved.to_string_lossy();
+        if matches_legacy_ledger_pattern(&resolved_str)
+            || matches_external_ledger_root(&resolved_str)
+        {
+            return Some(ledger_deny_reason(file_path));
+        }
+        if let Ok(canon) = canonical_enough(&resolved) {
+            let canon_str = canon.to_string_lossy();
+            if matches_legacy_ledger_pattern(&canon_str) || matches_external_ledger_root(&canon_str)
+            {
+                return Some(ledger_deny_reason(file_path));
+            }
+        }
+        None
+    }
+
+    /// Denies Bash commands targeting either legacy `.devcouncil/ledger.sqlite*`
+    /// or Waylode's external ledger directory.
+    pub(super) fn check_bash_command(command: &str) -> Option<String> {
+        if command.trim().is_empty() {
+            return None;
+        }
+        if matches_legacy_ledger_pattern(command) || matches_external_ledger_root(command) {
+            return Some(ledger_deny_reason("ledger.sqlite"));
+        }
+        let root_str = normalize_slashes(&crate::ledger::ledger_root_dir().to_string_lossy());
+        let root_trimmed = root_str.trim_end_matches('/');
+        if !root_trimmed.is_empty() && normalize_slashes(command).contains(root_trimmed) {
+            return Some(ledger_deny_reason(root_trimmed));
+        }
+        if let Ok(canon_root) = std::fs::canonicalize(crate::ledger::ledger_root_dir()) {
+            let cr = normalize_slashes(&canon_root.to_string_lossy());
+            let cr_trimmed = cr.trim_end_matches('/');
+            if !cr_trimmed.is_empty() && normalize_slashes(command).contains(cr_trimmed) {
+                return Some(ledger_deny_reason(cr_trimmed));
+            }
+        }
+        None
+    }
+
+    /// Best-effort records a blocked tamper attempt in the repository's ledger.
+    pub(super) fn record_blocked_attempt(
+        cwd: &str,
+        session_id: &str,
+        tool: &str,
+        target: &str,
+        reason: &str,
+    ) {
+        if cwd.is_empty() {
+            return;
+        }
+        let Some(root) = find_git_root(Path::new(cwd)) else {
+            return;
+        };
+        let repo_path = root.to_string_lossy().into_owned();
+        let session = (!session_id.trim().is_empty()).then(|| session_id.to_string());
+        let _ = crate::ledger::record(crate::ledger::Draft {
+            repo_path,
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some(if tool.is_empty() {
+                "hook".to_string()
+            } else {
+                tool.to_string()
+            }),
+            session_id: session,
+            action: "hook.ledger_guard".to_string(),
+            object: Some(target.to_string()),
+            outcome: Some(crate::ledger::Outcome::Blocked),
+            detail_json: Some(
+                serde_json::json!({
+                    "tool": tool,
+                    "reason": reason,
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        });
+    }
+}
+
 /// [`run_command_gate`] with the budgeted runner injected. The tests run the
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
@@ -4334,6 +4492,23 @@ fn command_gate_with(
     input: &HookInput,
     run: impl FnOnce(CommandJob) -> Option<ScopedVerdict>,
 ) -> HookOutput {
+    if let Some(reason) = ledger_guard::check_bash_command(&input.command) {
+        ledger_guard::record_blocked_attempt(
+            &input.cwd,
+            &input.session_id,
+            if input.tool_name.is_empty() {
+                "Bash"
+            } else {
+                &input.tool_name
+            },
+            &input.command,
+            &reason,
+        );
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
@@ -7685,6 +7860,8 @@ mod tests {
                 error: String::new(),
                 error_code: String::new(),
                 freshness: Default::default(),
+                integrity: None,
+                storage_cap_warning: None,
             },
             codeintel: CodeintelStatus {
                 available: true,
