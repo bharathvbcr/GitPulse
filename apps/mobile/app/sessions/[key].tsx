@@ -1,8 +1,11 @@
+import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffHunkList } from "@/components/DiffHunkList";
+import { SessionSpendPanel } from "@/components/SessionSpendPanel";
+import { SpendBreakersSheet } from "@/components/SpendBreakersSheet";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
@@ -12,7 +15,12 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
   const router = useRouter();
-  const { state } = useControlPlane();
+  const {
+    state,
+    launchNativeSessionStopSheet,
+    launchNativeBreakerPolicySheet,
+  } = useControlPlane();
+  const [breakersSheetOpen, setBreakersSheetOpen] = useState(false);
 
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
@@ -30,6 +38,13 @@ export default function SessionDetailScreen() {
   const sessionTickets = state.openTickets.filter((t) =>
     session.pending_approval_ids.includes(t.ticket_id),
   );
+  const sessionSpend =
+    state.spendSummary?.sessions.find(
+      (row) =>
+        row.session_id === session.session_key ||
+        (session.provider_session_id !== undefined &&
+          row.session_id === session.provider_session_id),
+    ) ?? null;
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -66,6 +81,17 @@ export default function SessionDetailScreen() {
         </Pressable>
       </View>
 
+      <SessionSpendPanel
+        session={session}
+        sessionSpend={sessionSpend}
+        breakerConfig={state.breakerConfig ?? state.spendSummary?.breakers ?? null}
+        lastStopAck={state.lastSessionStopAck}
+        onStopSession={async () => {
+          await launchNativeSessionStopSheet(session, "Single-session stop from Session Detail");
+        }}
+        onOpenBreakers={() => setBreakersSheetOpen(true)}
+      />
+
       {sessionTickets.length > 0 && (
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>Pending Approvals</Text>
@@ -97,6 +123,16 @@ export default function SessionDetailScreen() {
       </View>
 
       <SteeringBar session={session} />
+
+      <SpendBreakersSheet
+        visible={breakersSheetOpen}
+        breakerConfig={state.breakerConfig ?? state.spendSummary?.breakers ?? null}
+        breakerStatus={state.spendSummary?.breaker_status ?? null}
+        onClose={() => setBreakersSheetOpen(false)}
+        onSubmitPolicy={async (params) => {
+          await launchNativeBreakerPolicySheet(params);
+        }}
+      />
     </ScrollView>
   );
 }

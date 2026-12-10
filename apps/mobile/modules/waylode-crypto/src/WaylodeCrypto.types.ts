@@ -21,6 +21,7 @@ export const ALLOWED_APPROVAL_DECISIONS = [
 
 export type ApprovalDecisionKind = (typeof ALLOWED_APPROVAL_DECISIONS)[number];
 export type DenyOnlyDecisionKind = "deny" | "deny_and_interrupt";
+export const MAX_SPEND_CAP_NANO_USD = 100_000 * 1_000_000_000;
 
 /**
  * Public-only device key material returned by native Keychain/Keystore + Secure Enclave/StrongBox.
@@ -136,6 +137,97 @@ export interface NativeSteeringSheetOutcome {
   readonly error_message?: string;
 }
 
+/**
+ * Hardware P-256 signed request to stop a single session (`#[serde(deny_unknown_fields)]`).
+ */
+export interface SignedSessionStopReq {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly reason?: string;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeSessionStopSheetRequest {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly repo_label: string;
+  readonly harness_label: string;
+  readonly reason?: string;
+  readonly ttl_sec?: number;
+}
+
+export interface NativeSessionStopSheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "error";
+  readonly signed_request?: SignedSessionStopReq;
+  readonly error_message?: string;
+}
+
+/**
+ * Hardware P-256 signed emergency kill-all request (`#[serde(deny_unknown_fields)]`).
+ */
+export interface SignedEmergencyStopAllReq {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly reason?: string;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeEmergencyStopAllSheetRequest {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly active_session_count: number;
+  readonly today_cost_usd_formatted: string;
+  readonly reason?: string;
+  readonly ttl_sec?: number;
+}
+
+export interface NativeEmergencyStopAllSheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "error";
+  readonly signed_request?: SignedEmergencyStopAllReq;
+  readonly error_message?: string;
+}
+
+/**
+ * Hardware P-256 signed breaker policy update request (`#[serde(deny_unknown_fields)]`).
+ */
+export interface SignedBreakerPolicyUpdateReq {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly enabled: boolean;
+  readonly daily_cap_nano_usd?: number;
+  readonly session_cap_nano_usd?: number;
+  readonly nonce: string;
+  readonly issued_at: number;
+  readonly expires_at: number;
+  readonly device_id: string;
+  readonly sig_p256_der_b64: string;
+}
+
+export interface NativeBreakerPolicySheetRequest {
+  readonly host_id: string;
+  readonly request_id: string;
+  readonly enabled: boolean;
+  readonly daily_cap_nano_usd?: number;
+  readonly session_cap_nano_usd?: number;
+  readonly ttl_sec?: number;
+}
+
+export interface NativeBreakerPolicySheetOutcome {
+  readonly status: "signed" | "cancelled" | "biometric_failed" | "error";
+  readonly signed_request?: SignedBreakerPolicyUpdateReq;
+  readonly error_message?: string;
+}
+
 export interface VerifyApprovalDecisionParams {
   readonly decision_json: string;
   readonly cert_json: string;
@@ -192,6 +284,15 @@ export interface NativeWaylodeCryptoBinding {
   presentSteeringConfirmSheet(
     request: NativeSteeringSheetRequest,
   ): Promise<NativeSteeringSheetOutcome>;
+  presentSessionStopSheet?(
+    request: NativeSessionStopSheetRequest,
+  ): Promise<NativeSessionStopSheetOutcome>;
+  presentEmergencyStopAllSheet?(
+    request: NativeEmergencyStopAllSheetRequest,
+  ): Promise<NativeEmergencyStopAllSheetOutcome>;
+  presentBreakerPolicySheet?(
+    request: NativeBreakerPolicySheetRequest,
+  ): Promise<NativeBreakerPolicySheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;
@@ -376,4 +477,174 @@ export function assertValidSignedSteeringConfirm(
   }
 
   assertNoRawKeyMaterial(record, "SignedSteeringConfirm");
+}
+
+const ALLOWED_SIGNED_SESSION_STOP_KEYS = new Set([
+  "host_id",
+  "request_id",
+  "session_key",
+  "reason",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+const ALLOWED_SIGNED_EMERGENCY_STOP_ALL_KEYS = new Set([
+  "host_id",
+  "request_id",
+  "reason",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+const ALLOWED_SIGNED_BREAKER_POLICY_KEYS = new Set([
+  "host_id",
+  "request_id",
+  "enabled",
+  "daily_cap_nano_usd",
+  "session_cap_nano_usd",
+  "nonce",
+  "issued_at",
+  "expires_at",
+  "device_id",
+  "sig_p256_der_b64",
+]);
+
+export function assertValidSignedSessionStopReq(
+  candidate: unknown,
+): asserts candidate is SignedSessionStopReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedSessionStopReq must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_SESSION_STOP_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected in SignedSessionStopReq.`,
+      );
+    }
+  }
+  const requiredStrings = [
+    "host_id",
+    "request_id",
+    "session_key",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStrings) {
+    if (typeof record[field] !== "string" || (record[field] as string).trim().length === 0) {
+      throw new Error(`Invalid SignedSessionStopReq: missing non-empty "${field}".`);
+    }
+  }
+  if (record.reason !== undefined && typeof record.reason !== "string") {
+    throw new Error("Invalid SignedSessionStopReq: reason must be a string when present.");
+  }
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error("Invalid SignedSessionStopReq: issued_at and expires_at must be numbers.");
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedSessionStopReq: expires_at must be after issued_at.");
+  }
+  assertNoRawKeyMaterial(record, "SignedSessionStopReq");
+}
+
+export function assertValidSignedEmergencyStopAllReq(
+  candidate: unknown,
+): asserts candidate is SignedEmergencyStopAllReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedEmergencyStopAllReq must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_EMERGENCY_STOP_ALL_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected in SignedEmergencyStopAllReq.`,
+      );
+    }
+  }
+  const requiredStrings = [
+    "host_id",
+    "request_id",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStrings) {
+    if (typeof record[field] !== "string" || (record[field] as string).trim().length === 0) {
+      throw new Error(`Invalid SignedEmergencyStopAllReq: missing non-empty "${field}".`);
+    }
+  }
+  if (record.reason !== undefined && typeof record.reason !== "string") {
+    throw new Error("Invalid SignedEmergencyStopAllReq: reason must be a string when present.");
+  }
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error(
+      "Invalid SignedEmergencyStopAllReq: issued_at and expires_at must be numbers.",
+    );
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedEmergencyStopAllReq: expires_at must be after issued_at.");
+  }
+  assertNoRawKeyMaterial(record, "SignedEmergencyStopAllReq");
+}
+
+export function assertValidSignedBreakerPolicyUpdateReq(
+  candidate: unknown,
+): asserts candidate is SignedBreakerPolicyUpdateReq {
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("SECURITY VIOLATION: SignedBreakerPolicyUpdateReq must be a JSON object.");
+  }
+  const record = candidate as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_SIGNED_BREAKER_POLICY_KEYS.has(key)) {
+      throw new Error(
+        `SECURITY VIOLATION: Unknown field "${key}" rejected in SignedBreakerPolicyUpdateReq.`,
+      );
+    }
+  }
+  if (typeof record.enabled !== "boolean") {
+    throw new Error("Invalid SignedBreakerPolicyUpdateReq: enabled must be a boolean.");
+  }
+  for (const capField of ["daily_cap_nano_usd", "session_cap_nano_usd"] as const) {
+    const cap = record[capField];
+    if (cap !== undefined && cap !== null) {
+      if (
+        typeof cap !== "number" ||
+        !Number.isSafeInteger(cap) ||
+        cap <= 0 ||
+        cap > MAX_SPEND_CAP_NANO_USD
+      ) {
+        throw new Error(
+          `Invalid SignedBreakerPolicyUpdateReq: ${capField} must be a positive integer <= ${MAX_SPEND_CAP_NANO_USD}.`,
+        );
+      }
+    }
+  }
+  const requiredStrings = [
+    "host_id",
+    "request_id",
+    "nonce",
+    "device_id",
+    "sig_p256_der_b64",
+  ] as const;
+  for (const field of requiredStrings) {
+    if (typeof record[field] !== "string" || (record[field] as string).trim().length === 0) {
+      throw new Error(`Invalid SignedBreakerPolicyUpdateReq: missing non-empty "${field}".`);
+    }
+  }
+  if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
+    throw new Error(
+      "Invalid SignedBreakerPolicyUpdateReq: issued_at and expires_at must be numbers.",
+    );
+  }
+  if (record.expires_at <= record.issued_at) {
+    throw new Error("Invalid SignedBreakerPolicyUpdateReq: expires_at must be after issued_at.");
+  }
+  assertNoRawKeyMaterial(record, "SignedBreakerPolicyUpdateReq");
 }

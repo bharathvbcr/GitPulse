@@ -3,6 +3,9 @@ import {
   WaylodeCrypto,
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
+  type NativeBreakerPolicySheetOutcome,
+  type NativeEmergencyStopAllSheetOutcome,
+  type NativeSessionStopSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
 import {
@@ -15,8 +18,12 @@ import {
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
 import {
+  formatNanoUsd,
   type ApprovalTicket,
   type SessionSnapshot,
+  type SignedBreakerPolicyUpdateReq,
+  type SignedEmergencyStopAllReq,
+  type SignedSessionStopReq,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -47,6 +54,21 @@ export interface ControlPlaneContextValue {
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
+  readonly stopSession: (req: SignedSessionStopReq) => void;
+  readonly emergencyStopAll: (req: SignedEmergencyStopAllReq) => void;
+  readonly updateBreakerPolicy: (req: SignedBreakerPolicyUpdateReq) => void;
+  readonly launchNativeSessionStopSheet: (
+    session: SessionSnapshot,
+    reason?: string,
+  ) => Promise<NativeSessionStopSheetOutcome>;
+  readonly launchNativeEmergencyStopAllSheet: (
+    reason?: string,
+  ) => Promise<NativeEmergencyStopAllSheetOutcome>;
+  readonly launchNativeBreakerPolicySheet: (params: {
+    enabled: boolean;
+    dailyCapNanoUsd?: number;
+    sessionCapNanoUsd?: number;
+  }) => Promise<NativeBreakerPolicySheetOutcome>;
   readonly sendPtyInput: (
     sessionKey: string,
     dataB64: string,
@@ -242,6 +264,67 @@ export function ControlPlaneProvider({
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
+      stopSession: (req) => client.stopSession(req),
+      emergencyStopAll: (req) => client.emergencyStopAll(req),
+      updateBreakerPolicy: (req) => client.updateBreakerPolicy(req),
+      async launchNativeSessionStopSheet(
+        session: SessionSnapshot,
+        reason?: string,
+      ): Promise<NativeSessionStopSheetOutcome> {
+        const requestId = `stop-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const outcome = await WaylodeCrypto.presentSessionStopSheet({
+          host_id: session.host_id ?? state.spendSummary?.host_id ?? "local-host",
+          request_id: requestId,
+          session_key: session.session_key,
+          repo_label: session.repo_label,
+          harness_label: session.harness,
+          reason,
+        });
+        if (outcome.status === "signed" && outcome.signed_request) {
+          client.stopSession(outcome.signed_request);
+        }
+        return outcome;
+      },
+      async launchNativeEmergencyStopAllSheet(
+        reason?: string,
+      ): Promise<NativeEmergencyStopAllSheetOutcome> {
+        const requestId = `killall-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const hostId =
+          state.spendSummary?.host_id ?? state.sessions[0]?.host_id ?? "local-host";
+        const outcome = await WaylodeCrypto.presentEmergencyStopAllSheet({
+          host_id: hostId,
+          request_id: requestId,
+          active_session_count: state.sessions.length,
+          today_cost_usd_formatted: formatNanoUsd(
+            state.spendSummary?.today_cost_nano_usd ?? 0,
+          ),
+          reason,
+        });
+        if (outcome.status === "signed" && outcome.signed_request) {
+          client.emergencyStopAll(outcome.signed_request);
+        }
+        return outcome;
+      },
+      async launchNativeBreakerPolicySheet(params: {
+        enabled: boolean;
+        dailyCapNanoUsd?: number;
+        sessionCapNanoUsd?: number;
+      }): Promise<NativeBreakerPolicySheetOutcome> {
+        const requestId = `breaker-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const hostId =
+          state.spendSummary?.host_id ?? state.sessions[0]?.host_id ?? "local-host";
+        const outcome = await WaylodeCrypto.presentBreakerPolicySheet({
+          host_id: hostId,
+          request_id: requestId,
+          enabled: params.enabled,
+          daily_cap_nano_usd: params.dailyCapNanoUsd,
+          session_cap_nano_usd: params.sessionCapNanoUsd,
+        });
+        if (outcome.status === "signed" && outcome.signed_request) {
+          client.updateBreakerPolicy(outcome.signed_request);
+        }
+        return outcome;
+      },
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),

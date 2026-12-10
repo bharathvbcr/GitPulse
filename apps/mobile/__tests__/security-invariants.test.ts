@@ -20,7 +20,11 @@ import {
   __setWaylodeCryptoBindingForTests,
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
+  assertValidSignedBreakerPolicyUpdateReq,
+  assertValidSignedEmergencyStopAllReq,
+  assertValidSignedSessionStopReq,
   assertValidSignedSteeringConfirm,
+  MAX_SPEND_CAP_NANO_USD,
   WaylodeCrypto,
   type NativeWaylodeCryptoBinding,
   type SignedApprovalDecision,
@@ -749,5 +753,109 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("text = exactText");
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
+  });
+});
+
+describe("Spend telemetry, kill-all, and breaker policy security invariants", () => {
+  it("enforces deny_unknown_fields and cap bounds on signed stop, kill-all, and breaker requests", () => {
+    expect(() =>
+      assertValidSignedSessionStopReq({
+        host_id: "host-1",
+        request_id: "stop-1",
+        session_key: "sess-1",
+        nonce: "n1",
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_000_300,
+        device_id: "ios-1",
+        sig_p256_der_b64: "sig==",
+        extraField: true,
+      }),
+    ).toThrow(/Unknown field/i);
+
+    expect(() =>
+      assertValidSignedEmergencyStopAllReq({
+        host_id: "host-1",
+        request_id: "kill-1",
+        nonce: "n2",
+        issued_at: 1_700_000_000,
+        expires_at: 1_700_000_300,
+        device_id: "ios-1",
+        sig_p256_der_b64: "sig==",
+        pty_input_grant: true,
+      }),
+    ).toThrow(/Unknown field/i);
+
+    for (const invalidCap of [0, -1, Number.NaN, MAX_SPEND_CAP_NANO_USD + 1, 1.5]) {
+      expect(() =>
+        assertValidSignedBreakerPolicyUpdateReq({
+          host_id: "host-1",
+          request_id: "br-1",
+          enabled: true,
+          daily_cap_nano_usd: invalidCap,
+          nonce: "n3",
+          issued_at: 1_700_000_000,
+          expires_at: 1_700_000_300,
+          device_id: "ios-1",
+          sig_p256_der_b64: "sig==",
+        }),
+      ).toThrow(/daily_cap_nano_usd/i);
+    }
+  });
+
+  it("fails closed when native biometric sheets for stop/kill-all/breakers return mismatched metadata", async () => {
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async presentSessionStopSheet(req) {
+          return {
+            status: "signed",
+            signed_request: {
+              host_id: req.host_id,
+              request_id: req.request_id,
+              session_key: "different-session",
+              nonce: "n-stop",
+              issued_at: 1_700_000_000,
+              expires_at: 1_700_000_300,
+              device_id: "ios-1",
+              sig_p256_der_b64: "sig==",
+            },
+          };
+        },
+        async presentBreakerPolicySheet(req) {
+          return {
+            status: "signed",
+            signed_request: {
+              host_id: req.host_id,
+              request_id: req.request_id,
+              enabled: !req.enabled,
+              daily_cap_nano_usd: req.daily_cap_nano_usd,
+              nonce: "n-breaker",
+              issued_at: 1_700_000_000,
+              expires_at: 1_700_000_300,
+              device_id: "ios-1",
+              sig_p256_der_b64: "sig==",
+            },
+          };
+        },
+      }),
+    );
+
+    await expect(
+      WaylodeCrypto.presentSessionStopSheet({
+        host_id: "host-1",
+        request_id: "stop-1",
+        session_key: "target-session",
+        repo_label: "Waylode",
+        harness_label: "mavi",
+      }),
+    ).rejects.toThrow(/SECURITY VIOLATION/i);
+
+    await expect(
+      WaylodeCrypto.presentBreakerPolicySheet({
+        host_id: "host-1",
+        request_id: "breaker-1",
+        enabled: true,
+        daily_cap_nano_usd: 25_000_000_000,
+      }),
+    ).rejects.toThrow(/SECURITY VIOLATION/i);
   });
 });

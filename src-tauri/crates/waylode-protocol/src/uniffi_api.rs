@@ -16,14 +16,15 @@
 //!   silently bypassing revocation checks.
 
 use crate::canonical::{
-    approval_signing_bytes, canonical_tool_input_bytes, input_sha256_hex,
-    parse_canonical_json_value, steering_signing_bytes, steering_text_sha256_hex,
+    approval_signing_bytes, breaker_policy_signing_bytes, canonical_tool_input_bytes,
+    emergency_stop_all_signing_bytes, input_sha256_hex, parse_canonical_json_value,
+    session_stop_signing_bytes, steering_signing_bytes, steering_text_sha256_hex,
 };
 use crate::crypto::{self, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession};
 use crate::error::{ProtocolError, Result};
 use crate::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedRevocationList,
-    SignedSteeringConfirm,
+    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, SignedBreakerPolicyUpdateReq,
+    SignedEmergencyStopAllReq, SignedRevocationList, SignedSessionStopReq, SignedSteeringConfirm,
 };
 
 /// Computes lowercase hex `input_sha256` from `tool_name`, JSON-encoded `tool_input_json`,
@@ -175,6 +176,160 @@ pub fn verify_steering_confirm(
         expected_session_key,
         expected_request_id,
         expected_route,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the domain-separated bytes (`gitpulse-session-stop/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a [`SignedSessionStopReq`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_stop_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    session_key: &str,
+    reason: Option<&str>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    session_stop_signing_bytes(
+        host_id,
+        request_id,
+        session_key,
+        reason,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedSessionStopReq`] with mandatory revocation enforcement.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_session_stop_req(
+    req_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let req: SignedSessionStopReq = serde_json::from_str(req_json)
+        .map_err(|e| ProtocolError::Json(format!("req_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_session_stop_req(
+        &req,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the domain-separated bytes (`gitpulse-emergency-stop-all/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a [`SignedEmergencyStopAllReq`].
+pub fn build_emergency_stop_all_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    reason: Option<&str>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    emergency_stop_all_signing_bytes(host_id, request_id, reason, nonce, issued_at, expires_at)
+}
+
+/// Verifies a JSON-encoded [`SignedEmergencyStopAllReq`] with mandatory revocation enforcement.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_emergency_stop_all_req(
+    req_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let req: SignedEmergencyStopAllReq = serde_json::from_str(req_json)
+        .map_err(|e| ProtocolError::Json(format!("req_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_emergency_stop_all_req(
+        &req,
+        &cert,
+        &identity_pub,
+        expected_host_id,
+        RevocationPolicy::Enforced {
+            list: &revocations,
+            min_version: min_revocation_version,
+        },
+        now_sec,
+    )
+}
+
+/// Builds the domain-separated bytes (`gitpulse-breaker-policy/v1\n` + canonical JSON)
+/// signed by the mobile hardware P-256 key for a [`SignedBreakerPolicyUpdateReq`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_breaker_policy_signing_bytes(
+    host_id: &str,
+    request_id: &str,
+    enabled: bool,
+    daily_cap_nano_usd: Option<i64>,
+    session_cap_nano_usd: Option<i64>,
+    nonce: &str,
+    issued_at: i64,
+    expires_at: i64,
+) -> Result<Vec<u8>> {
+    breaker_policy_signing_bytes(
+        host_id,
+        request_id,
+        enabled,
+        daily_cap_nano_usd,
+        session_cap_nano_usd,
+        nonce,
+        issued_at,
+        expires_at,
+    )
+}
+
+/// Verifies a JSON-encoded [`SignedBreakerPolicyUpdateReq`] with mandatory revocation enforcement.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_breaker_policy_update_req(
+    req_json: &str,
+    cert_json: &str,
+    identity_pub_ed25519: &[u8],
+    expected_host_id: &str,
+    revocations_json: &str,
+    min_revocation_version: u64,
+    now_sec: i64,
+) -> Result<()> {
+    let req: SignedBreakerPolicyUpdateReq = serde_json::from_str(req_json)
+        .map_err(|e| ProtocolError::Json(format!("req_json: {e}")))?;
+    let cert: DeviceCertificate = serde_json::from_str(cert_json)
+        .map_err(|e| ProtocolError::Json(format!("cert_json: {e}")))?;
+    let revocations: SignedRevocationList = serde_json::from_str(revocations_json)
+        .map_err(|e| ProtocolError::Json(format!("revocations_json: {e}")))?;
+    let identity_pub = slice_to_array32(identity_pub_ed25519, "identity_pub_ed25519")?;
+    crypto::verify_breaker_policy_update_req(
+        &req,
+        &cert,
+        &identity_pub,
+        expected_host_id,
         RevocationPolicy::Enforced {
             list: &revocations,
             min_version: min_revocation_version,

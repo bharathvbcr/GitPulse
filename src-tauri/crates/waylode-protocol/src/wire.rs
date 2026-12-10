@@ -36,6 +36,9 @@ pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 /// Maximum total size of an encrypted `preview_ct` blob for APNs/FCM NSE wake pushes (2 KiB, Opus R8).
 pub const MAX_PREVIEW_CT_BYTES: usize = 2048;
 
+/// Maximum permitted USD circuit-breaker cap expressed in nanodollars (`$100,000 * 1e9`).
+pub const MAX_SPEND_CAP_NANO_USD: i64 = 100_000 * 1_000_000_000;
+
 /// Traffic class carried by an opaque `GPTF` v1 [`OuterFrame`].
 ///
 /// Visible to `gitpulse-relay` strictly for ring-buffer retention and rate-limiting:
@@ -105,6 +108,8 @@ pub enum WakePushKind {
     Approval,
     /// General agent attention / steering notification.
     Attention,
+    /// High-priority spend circuit-breaker trip alert (metadata-free).
+    SpendAlert,
 }
 
 /// Per-session runtime approval channel (Opus §4: never a static per-harness table).
@@ -546,6 +551,257 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+/// Wire representation of desktop `SpendBreakerConfig` using exact integer nanodollars.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendBreakerConfigWire {
+    /// Whether runaway spend circuit breakers are armed.
+    pub enabled: bool,
+    /// Optional daily USD cap in nanodollars (`USD * 1e9`), or `None` if disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cap_nano_usd: Option<i64>,
+    /// Optional per-session USD cap in nanodollars (`USD * 1e9`), or `None` if disabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cap_nano_usd: Option<i64>,
+}
+
+/// Wire representation of desktop `SpendBreakerStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendBreakerStatusWire {
+    /// True when breakers are enabled and armed.
+    pub armed: bool,
+    /// True when either the daily cap or at least one session cap has tripped.
+    pub tripped: bool,
+    /// True when the host-wide daily cap has tripped.
+    pub daily_tripped: bool,
+    /// Session identifiers that reached or exceeded the per-session cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tripped_sessions: Vec<String>,
+    /// Optional human-readable trip explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Per-session spend and burn-rate row carried inside [`SpendTelemetrySnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSpendTelemetry {
+    /// Session identifier matching ledger `session_id` / Waylode session key.
+    pub session_id: String,
+    /// Harness/agent kind (`"claude"`, `"codex"`, `"mavi"`, etc.).
+    pub agent_kind: String,
+    /// Resolved pricing model identifier.
+    pub model: String,
+    /// Cumulative input tokens in the current period.
+    pub input_tokens: u64,
+    /// Cumulative output tokens in the current period.
+    pub output_tokens: u64,
+    /// Cumulative cache-read tokens in the current period.
+    pub cache_read_tokens: u64,
+    /// Cumulative cache-creation tokens in the current period.
+    pub cache_creation_tokens: u64,
+    /// Cumulative session cost in nanodollars (`USD * 1e9`).
+    pub cost_nano_usd: u64,
+    /// Estimated recent burn rate in nanodollars per hour.
+    pub burn_rate_nano_usd_per_hour: u64,
+    /// True when this session reached or exceeded the per-session breaker cap.
+    pub tripped: bool,
+}
+
+/// Decoupled host-wide spend and breaker telemetry payload broadcast independently of [`SessionSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendTelemetrySnapshot {
+    /// Host device identifier emitting this telemetry snapshot.
+    pub host_id: String,
+    /// Accounting period formatted as `YYYY-MM`.
+    pub period_ym: String,
+    /// Pricing catalog source label (e.g. `"embedded"` or `"cached"`).
+    pub pricing_source: String,
+    /// Host-wide daily spend in nanodollars (`USD * 1e9`).
+    pub today_cost_nano_usd: u64,
+    /// Host-wide monthly spend in nanodollars (`USD * 1e9`).
+    pub month_cost_nano_usd: u64,
+    /// Estimated host-wide burn rate in nanodollars per hour.
+    pub host_burn_rate_nano_usd_per_hour: u64,
+    /// Total input tokens observed in the current period.
+    pub total_input_tokens: u64,
+    /// Total output tokens observed in the current period.
+    pub total_output_tokens: u64,
+    /// Total cache-read tokens observed in the current period.
+    pub total_cache_read_tokens: u64,
+    /// Total cache-creation tokens observed in the current period.
+    pub total_cache_creation_tokens: u64,
+    /// Top per-session spend rows (bounded so the control frame stays within [`MAX_CONTROL_FRAME_BYTES`]).
+    #[serde(default)]
+    pub sessions: Vec<SessionSpendTelemetry>,
+    /// Current persisted circuit-breaker configuration.
+    pub breakers: SpendBreakerConfigWire,
+    /// Current evaluated circuit-breaker status.
+    pub breaker_status: SpendBreakerStatusWire,
+    /// Unix epoch milliseconds when this telemetry snapshot was generated.
+    pub generated_at_ms: i64,
+}
+
+/// Outcome of attempting to stop a single session or thread on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopOutcome {
+    /// Session or active turn was cleanly interrupted/stopped.
+    Stopped,
+    /// Session had already exited or had no active turn.
+    AlreadyExited,
+    /// Target session key was not found on the host.
+    NotFound,
+    /// Session harness does not support remote stop.
+    Unsupported,
+    /// Request failed cryptographic, revocation, replay, or policy verification.
+    Rejected,
+    /// Host attempted to stop the session but encountered a runtime error.
+    Failed,
+}
+
+/// Per-session stop outcome returned in [`SessionStopAckPayload`] and [`EmergencyStopAllAckPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStopResult {
+    /// Target session key or Codex thread identifier.
+    pub session_key: String,
+    /// Harness identifier (`"mavi"`, `"codex"`, `"claude"`, etc.).
+    pub harness: String,
+    /// Terminal stop disposition.
+    pub outcome: StopOutcome,
+    /// Optional human-readable diagnostic detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Hardware P-256 signed request to stop a single running session without disrupting sibling sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedSessionStopReq {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Idempotent client-generated request identifier.
+    pub request_id: String,
+    /// Target session key to stop.
+    pub session_key: String,
+    /// Optional human-readable reason for audit logging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Fresh single-use nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when the request was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Host acknowledgment for a [`SignedSessionStopReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStopAckPayload {
+    /// Echoed idempotent request identifier.
+    pub request_id: String,
+    /// Host device identifier.
+    pub host_id: String,
+    /// Per-session stop outcome.
+    pub result: SessionStopResult,
+    /// Unix epoch seconds when resolved.
+    pub resolved_at: i64,
+}
+
+/// Hardware P-256 signed emergency kill-all request halting every controllable session on the host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedEmergencyStopAllReq {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Idempotent client-generated request identifier.
+    pub request_id: String,
+    /// Optional human-readable reason for audit logging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Fresh single-use nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when the request was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Host acknowledgment for a [`SignedEmergencyStopAllReq`] with per-session stop outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyStopAllAckPayload {
+    /// Echoed idempotent request identifier.
+    pub request_id: String,
+    /// Host device identifier.
+    pub host_id: String,
+    /// True when the signed request passed verification and stop-all executed.
+    pub accepted: bool,
+    /// Per-session stop outcomes across all controllable Mavi and Codex sessions.
+    #[serde(default)]
+    pub results: Vec<SessionStopResult>,
+    /// Optional rejection or summary reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch seconds when resolved.
+    pub resolved_at: i64,
+}
+
+/// Hardware P-256 signed request to update desktop spend circuit-breaker caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedBreakerPolicyUpdateReq {
+    /// Target host device identifier.
+    pub host_id: String,
+    /// Idempotent client-generated request identifier.
+    pub request_id: String,
+    /// Whether spend circuit breakers should be armed.
+    pub enabled: bool,
+    /// Optional daily USD cap in nanodollars (`USD * 1e9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_cap_nano_usd: Option<i64>,
+    /// Optional per-session USD cap in nanodollars (`USD * 1e9`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_cap_nano_usd: Option<i64>,
+    /// Fresh single-use nonce to prevent replay.
+    pub nonce: String,
+    /// Unix epoch seconds when the request was signed.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which the request expires.
+    pub expires_at: i64,
+    /// Mobile signer device identifier (must match verified [`DeviceCertificate`]).
+    pub device_id: String,
+    /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
+    pub sig_p256_der_b64: String,
+}
+
+/// Host acknowledgment for a [`SignedBreakerPolicyUpdateReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakerPolicyUpdateAckPayload {
+    /// Echoed idempotent request identifier.
+    pub request_id: String,
+    /// Host device identifier.
+    pub host_id: String,
+    /// True when the signed policy passed validation and was persisted.
+    pub accepted: bool,
+    /// Updated persisted breaker configuration when `accepted == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakers: Option<SpendBreakerConfigWire>,
+    /// Re-evaluated breaker status when `accepted == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_status: Option<SpendBreakerStatusWire>,
+    /// Optional validation or verification error reason when `accepted == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unix epoch seconds when resolved.
+    pub resolved_at: i64,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -656,6 +912,45 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Decoupled host-wide spend, burn-rate, and circuit-breaker telemetry broadcast.
+    SpendTelemetryUpdate {
+        /// Monotonic host epoch.
+        host_epoch: u64,
+        /// Sequence number on `host_epoch`.
+        seq: u64,
+        /// Spend and breaker telemetry snapshot.
+        telemetry: SpendTelemetrySnapshot,
+    },
+    /// Signed mobile request to stop a single running session.
+    SessionStopReq {
+        /// P-256 signed single-session stop request.
+        req: SignedSessionStopReq,
+    },
+    /// Host acknowledgment for a single-session stop request.
+    SessionStopAck {
+        /// Single-session stop acknowledgment payload.
+        ack: SessionStopAckPayload,
+    },
+    /// Signed mobile emergency kill-all request halting all active host sessions.
+    EmergencyStopAllReq {
+        /// P-256 signed emergency kill-all request.
+        req: SignedEmergencyStopAllReq,
+    },
+    /// Host acknowledgment for an emergency kill-all request.
+    EmergencyStopAllAck {
+        /// Emergency kill-all acknowledgment with per-session outcomes.
+        ack: EmergencyStopAllAckPayload,
+    },
+    /// Signed mobile request to update desktop spend circuit-breaker policy.
+    BreakerPolicyUpdateReq {
+        /// P-256 signed breaker policy update request.
+        req: SignedBreakerPolicyUpdateReq,
+    },
+    /// Host acknowledgment for a breaker policy update request.
+    BreakerPolicyUpdateAck {
+        /// Breaker policy update acknowledgment payload.
+        ack: BreakerPolicyUpdateAckPayload,
     },
     /// Application-level keepalive ping.
     Ping {

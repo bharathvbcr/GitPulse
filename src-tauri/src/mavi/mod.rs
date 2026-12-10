@@ -141,6 +141,43 @@ pub fn stop_all(state: &MaviState) {
     }
 }
 
+/// Returns the IDs of all currently live (non-exited) Mavi sessions.
+pub fn live_session_ids(state: &MaviState) -> Vec<String> {
+    state
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|(_, s)| !s.has_exited())
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Stops a single live Mavi session by ID without affecting sibling sessions.
+/// Returns `Ok(true)` if a running session was stopped, `Ok(false)` if it had
+/// already exited, or `Err` if no session matches `id`.
+pub fn stop_session_by_id(state: &MaviState, id: &str) -> Result<bool, String> {
+    let session = state
+        .sessions
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("Mavi session '{id}' not found"))?;
+    if session.has_exited() {
+        return Ok(false);
+    }
+    session.stop();
+    let deadline = std::time::Instant::now() + session::STOP_GRACE;
+    while std::time::Instant::now() < deadline && !session.has_exited() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !session.has_exited() {
+        session.kill_now();
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StartRequest {

@@ -1,7 +1,11 @@
 import {
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
+  assertValidSignedBreakerPolicyUpdateReq,
+  assertValidSignedEmergencyStopAllReq,
+  assertValidSignedSessionStopReq,
   assertValidSignedSteeringConfirm,
+  MAX_SPEND_CAP_NANO_USD,
   type ApprovalDecisionKind,
   type BiometricStepUpResult,
   type DecryptedPushPreview,
@@ -9,6 +13,12 @@ import {
   type DevicePublicKeys,
   type NativeApprovalSheetOutcome,
   type NativeApprovalSheetRequest,
+  type NativeBreakerPolicySheetOutcome,
+  type NativeBreakerPolicySheetRequest,
+  type NativeEmergencyStopAllSheetOutcome,
+  type NativeEmergencyStopAllSheetRequest,
+  type NativeSessionStopSheetOutcome,
+  type NativeSessionStopSheetRequest,
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
@@ -212,6 +222,140 @@ export const WaylodeCrypto = {
       if (outcome.computed_text_sha256 && sc.text_sha256 !== outcome.computed_text_sha256) {
         throw new Error(
           "SECURITY VIOLATION (Opus #23 P1): SignedSteeringConfirm text_sha256 does not match computed hash.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for stopping a single session.
+   */
+  async presentSessionStopSheet(
+    request: NativeSessionStopSheetRequest,
+  ): Promise<NativeSessionStopSheetOutcome> {
+    if (!request.request_id.trim() || !request.session_key.trim()) {
+      return {
+        status: "error",
+        error_message: "Session stop requires non-empty request_id and session_key.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentSessionStopSheet !== "function") {
+      throw new Error(
+        "Fail-closed: Native presentSessionStopSheet unavailable in this build.",
+      );
+    }
+    const outcome = await binding.presentSessionStopSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentSessionStopSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_request) {
+        throw new Error(
+          "Native session stop sheet returned status='signed' without signed_request.",
+        );
+      }
+      assertValidSignedSessionStopReq(outcome.signed_request);
+      const sr = outcome.signed_request;
+      if (
+        sr.host_id !== request.host_id ||
+        sr.request_id !== request.request_id ||
+        sr.session_key !== request.session_key
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedSessionStopReq metadata does not match requested session stop.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for emergency kill-all across the host.
+   */
+  async presentEmergencyStopAllSheet(
+    request: NativeEmergencyStopAllSheetRequest,
+  ): Promise<NativeEmergencyStopAllSheetOutcome> {
+    if (!request.request_id.trim()) {
+      return {
+        status: "error",
+        error_message: "Emergency stop-all requires a non-empty request_id.",
+      };
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentEmergencyStopAllSheet !== "function") {
+      throw new Error(
+        "Fail-closed: Native presentEmergencyStopAllSheet unavailable in this build.",
+      );
+    }
+    const outcome = await binding.presentEmergencyStopAllSheet(request);
+    assertNoRawKeyMaterial(outcome, "presentEmergencyStopAllSheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_request) {
+        throw new Error(
+          "Native emergency stop-all sheet returned status='signed' without signed_request.",
+        );
+      }
+      assertValidSignedEmergencyStopAllReq(outcome.signed_request);
+      const sr = outcome.signed_request;
+      if (sr.host_id !== request.host_id || sr.request_id !== request.request_id) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedEmergencyStopAllReq metadata does not match requested host/request_id.",
+        );
+      }
+    }
+    return outcome;
+  },
+
+  /**
+   * Presents the native biometric confirmation sheet for updating desktop spend circuit-breaker caps.
+   */
+  async presentBreakerPolicySheet(
+    request: NativeBreakerPolicySheetRequest,
+  ): Promise<NativeBreakerPolicySheetOutcome> {
+    if (!request.request_id.trim()) {
+      return {
+        status: "error",
+        error_message: "Breaker policy update requires a non-empty request_id.",
+      };
+    }
+    for (const [label, cap] of [
+      ["daily_cap_nano_usd", request.daily_cap_nano_usd],
+      ["session_cap_nano_usd", request.session_cap_nano_usd],
+    ] as const) {
+      if (cap !== undefined) {
+        if (!Number.isSafeInteger(cap) || cap <= 0 || cap > MAX_SPEND_CAP_NANO_USD) {
+          return {
+            status: "error",
+            error_message: `${label} must be a positive integer <= ${MAX_SPEND_CAP_NANO_USD}.`,
+          };
+        }
+      }
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.presentBreakerPolicySheet !== "function") {
+      throw new Error(
+        "Fail-closed: Native presentBreakerPolicySheet unavailable in this build.",
+      );
+    }
+    const outcome = await binding.presentBreakerPolicySheet(request);
+    assertNoRawKeyMaterial(outcome, "presentBreakerPolicySheet");
+    if (outcome.status === "signed") {
+      if (!outcome.signed_request) {
+        throw new Error(
+          "Native breaker policy sheet returned status='signed' without signed_request.",
+        );
+      }
+      assertValidSignedBreakerPolicyUpdateReq(outcome.signed_request);
+      const sr = outcome.signed_request;
+      if (
+        sr.host_id !== request.host_id ||
+        sr.request_id !== request.request_id ||
+        sr.enabled !== request.enabled ||
+        sr.daily_cap_nano_usd !== request.daily_cap_nano_usd ||
+        sr.session_cap_nano_usd !== request.session_cap_nano_usd
+      ) {
+        throw new Error(
+          "SECURITY VIOLATION: SignedBreakerPolicyUpdateReq fields do not match requested policy.",
         );
       }
     }
