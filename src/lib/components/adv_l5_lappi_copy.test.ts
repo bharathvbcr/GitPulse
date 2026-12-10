@@ -27,11 +27,11 @@ function descriptionOf(label: string): string {
   return match![1];
 }
 
-describe("the Ask Lappi switch copy", () => {
+describe("the commit type suggestion switch copy", () => {
   it("adv_l5_does_not_claim_GitPulse_sends_the_diff_nowhere_else", () => {
-    const description = descriptionOf("Ask Lappi on ambiguous commit types");
+    const description = descriptionOf("Suggest commit types on ambiguous changes");
     // The subject is what is false: a scoped "this switch sends it nowhere
     // else" would be true and is not what this pins.
-    expect(description).not.toMatch(/GitPulse sends it nowhere else/);
+    expect(description).not.toMatch(/(?:GitPulse|Waylode) sends it nowhere else/);
   });
 });

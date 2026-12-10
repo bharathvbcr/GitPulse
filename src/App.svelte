@@ -88,7 +88,7 @@
       .then(({ runRegisteredAction }) => runRegisteredAction(id, get(featureStore).disabled))
       .catch((error) => {
         diagnostics.error("keymap:action-registry", error);
-        toastStore.error("That shortcut could not run: part of the app failed to load.");
+        toastStore.error("That shortcut couldn't run: part of the app failed to load.");
       });
   }
   import { modsFailureMessage } from "./lib/mods/failure";
@@ -883,7 +883,7 @@
         delta,
       );
       if (target) void showMaviThread(target.key);
-      else toastStore.info("No Mavi approvals or questions waiting.");
+      else toastStore.info("No agent approvals or questions waiting.");
     };
 
     const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
@@ -901,7 +901,7 @@
         const opened = await repoStore.openRepo(next.path);
         if (opened) void repoStore.previewUncommitted(next.path);
       } catch {
-        toastStore.info("Could not inspect worktree review queue.");
+        toastStore.info("Couldn't inspect worktree review queue.");
       }
     };
 
@@ -944,7 +944,7 @@
         case "mavi.deny":
           if (dispatchKeymapSurfaceAction(action)) return true;
           if (fromLeader) {
-            toastStore.info("No active Mavi permission request.");
+            toastStore.info("No active agent permission request.");
             return true;
           }
           return false;

@@ -93,6 +93,7 @@ const KEPT_STANDALONE_PATHS = new Set([
   "src-tauri/src/tool_config.rs",
   "src-tauri/src/workbench/verification_driver_measure.rs",
   "src/lib/ui/copy/sentenceCase.ts",
+  "src/lib/ui/copy/vocabulary.ts",
   "src-tauri/src/desktop/identity_migration.rs",
   "src-tauri/src/desktop/launch.rs",
   "src-tauri/src/desktop/launch_agent.rs",

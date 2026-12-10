@@ -27,6 +27,30 @@ export interface GlossaryEntry {
 
 export const GLOSSARY: readonly GlossaryEntry[] = [
   {
+    concept: "The desktop app",
+    say: "Waylode",
+    never: ["GitPulse"],
+    note: "Waylode is the product name in user-facing copy, dialogs, and agent prompts.",
+  },
+  {
+    concept: "Coding agent conversations",
+    say: "Agents",
+    never: ["Mavi"],
+    note: 'Use "Agents" for the view and "agent thread" for a conversation. Keep "Manvi policy" distinct for the external policy CLI.',
+  },
+  {
+    concept: "Local commit-type classifier",
+    say: "Commit type assistant",
+    never: ["Lappi"],
+    note: "Internal codename stays in code and environment variables only.",
+  },
+  {
+    concept: "Saved conflict resolution snapshots",
+    say: "saved conflict proposals",
+    never: ["Pure-ODB", "ODB", "refs/gitpulse/"],
+    note: "Describe conflict proposals and snapshots in plain language rather than Git object-database plumbing or internal ref paths.",
+  },
+  {
     concept: "The indexed code graph",
     say: "code map",
     never: ["code graph", "repo map", "devmap", "codeintel"],
@@ -207,6 +231,42 @@ export const RETIRED_VERB_TERMS: readonly BannedTerm[] = [
  * case is the point (MANVI vs Manvi, lowercase `devmap` vs DevMap).
  */
 export const BANNED_UI_TERMS: readonly BannedTerm[] = [
+  {
+    term: "GitPulse",
+    pattern: /(?<![\w./:-])(?:GitPulse|GITPULSE)(?![\w/])/,
+    use: "Waylode",
+    note: "Retired product name. Case-sensitive so lowercase repository filter examples like repo:gitpulse are not flagged; paths and snake_case tool names are excluded by boundary checks.",
+  },
+  {
+    term: "Mavi",
+    pattern: /\bMavi\b/i,
+    use: "Agents",
+    note: "Internal codename for the agent-conversations view. Identifiers such as maviLive or showMaviThread have no word boundary and do not match.",
+  },
+  {
+    term: "Lappi",
+    pattern: /\bLappi\b/i,
+    use: "Commit type assistant",
+    note: "Internal codename for the local commit-type classifier. Identifiers such as refreshLappi or lappiStore have no word boundary and do not match.",
+  },
+  {
+    term: "Pure-ODB",
+    pattern: /\bPure-ODB\b/i,
+    use: "Saved conflict proposals",
+    note: "Internal Git object-database plumbing label.",
+  },
+  {
+    term: "ODB",
+    pattern: /\bODB\b/,
+    use: "resolved files",
+    note: "Case-sensitive: Git object-database acronym.",
+  },
+  {
+    term: "refs/gitpulse/",
+    pattern: /refs\/gitpulse(?:\/|\b)/i,
+    use: "Describe the stored data in plain language",
+    note: "Internal Git ref namespace. Matches refs/gitpulse/..., refs/gitpulse/ops, and refs/gitpulse/turns/.",
+  },
   {
     term: "code graph",
     pattern: /\bcode graph\b/i,

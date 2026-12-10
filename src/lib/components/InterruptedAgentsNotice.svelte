@@ -66,7 +66,7 @@
       const outcome = await reopenAllSessionLedgerOffers(summary.resumable, { delayMs: REOPEN_PACE_MS });
       failedCount = outcome.failed;
       const parts = [`Reopened ${outcome.reopened} agent${outcome.reopened === 1 ? "" : "s"}.`];
-      if (outcome.failed > 0) parts.push(`${outcome.failed} could not be reopened; see Review.`);
+      if (outcome.failed > 0) parts.push(`${outcome.failed} couldn't be reopened; see Review.`);
       if (outcome.skipped > 0) parts.push(`${outcome.skipped} already reopening.`);
       if (outcome.failed > 0) toastStore.warning(parts.join(" "));
       else toastStore.success(parts.join(" "));

@@ -911,7 +911,7 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         },
         { os: "macos", canSplit: true },
       ),
-    ).toBe("Open rust/devmap-cli/src/main.rs in DevCouncil (line 88) beside terminal (⌘-click to open repo)");
+    ).toBe("Open rust/devmap-cli/src/main.rs in DevCouncil (line 88) beside terminal (⌘-click to open repository)");
 
     expect(
       formatTerminalLinkTitle(

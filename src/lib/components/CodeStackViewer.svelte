@@ -145,7 +145,7 @@
         existingPrs = ctx.pull_requests ?? [];
         if (ctx.prs_error) submitNotice = `GitHub PR lookup partial: ${ctx.prs_error}`;
       } catch {
-        submitNotice = "Could not fetch open GitHub PRs; preview assumes no PRs exist yet.";
+        submitNotice = "Couldn't fetch open GitHub PRs; preview assumes no PRs exist yet.";
       }
       const plan = planStackPrChain(
         stackNodes,

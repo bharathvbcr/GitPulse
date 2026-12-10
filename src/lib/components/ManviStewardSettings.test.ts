@@ -171,7 +171,7 @@ describe("ManviStewardSettings", () => {
 
   it("says Anthropic rejected the key instead of calling the model active or unchecked", () => {
     const detail =
-      "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in GitPulse settings, or fix the account in ~/.anthropic-accounts when you use one.";
+      "Anthropic rejected the API key Manvi used: it is wrong, revoked or disabled. Replace the Claude key in Waylode settings, or fix the account in ~/.anthropic-accounts when you use one.";
     setManviStewardForTest({
       ...EMPTY_MANVI_STEWARD_STATUS,
       manvi_state: "rejected",

@@ -156,10 +156,11 @@
  *      operand of ==, ===, != or !== (`kind === "attempt"`), an argument of a
  *      call (`invoke("devmap_status")`, `mapFailureMessage("no_cli")`), or sits
  *      in a block tag (`{#if}`, `{:else if}`, `{@const}`) or an event-handler
- *      prop (`onTools={() => ...}`). NOT seen: `<script>` strings (imports,
- *      invoke names, paths; rule 13 does read those, rule 14 does not),
- *      comments, `class`/`style`, and `data-*` attributes (`data-testid`;
- *      `data-tip`/`data-tooltip` are display and are read).
+ *      prop (`onTools={() => ...}`). `<script>` strings are filtered through
+ *      `isTsCopy` (the same copy heuristic used for `.ts` files), so copy arrays
+ *      and labels defined in `<script>` are checked while imports, invoke names,
+ *      and paths are skipped. NOT seen: comments, `class`/`style`, and `data-*`
+ *      attributes (`data-testid`; `data-tip`/`data-tooltip` are display and are read).
  *      In a `.ts` file there is no markup, so the string literal itself and its
  *      neighbours decide (isTsCopy): a literal of two or more words, or a single word
  *      that is the value of a display key (label, title, description, heading, ...),
@@ -245,7 +246,7 @@ export const DEFAULT_BASELINE_FILE = path.join(REPO_ROOT, "scripts", "design-lin
 export const APP_CSS = "src/app.css";
 
 /**
- * @typedef {{ start: number, end: number, text: string }} Lit
+ * @typedef {{ start: number, end: number, text: string, fromScript?: boolean }} Lit
  * @typedef {{ raw: string, util: string, variants: string[], opacity: string | null, start: number }} Token
  * @typedef {{ tokens: Token[], views: Token[][], tag: number, tagName?: string, exempt: boolean }} ClassSource
  * @typedef {{ selector: string, selStart: number, at: boolean, parent: CssRule | null, decls: Decl[], applies: string[], applyList: Lit[], applyStart: number }} CssRule
@@ -893,9 +894,9 @@ export function buildModel(file, src) {
   for (const e of p.exprs) m.colorRegions.push({ text: clean.slice(e.start, e.end), start: e.start, css: false });
 
   // Rule 13 text: markup text nodes, display attributes, JS strings.
-  // Rule 14 reads the markup ones: text a person sees, plus the string literals
-  // of a mustache in a text position or in a display attribute (below), minus
-  // the ones that are code (isCodeOperand), never `<script>` strings.
+  // Rule 14 reads the markup ones (text a person sees, plus the string literals
+  // of a mustache in a text position or in a display attribute minus code
+  // operands) and `<script>` strings that pass `isTsCopy`.
   for (const t of p.texts) {
     const lit = { start: t.start, end: t.end, text: clean.slice(t.start, t.end) };
     m.userStrings.push(lit);
@@ -930,6 +931,10 @@ export function buildModel(file, src) {
     if (CONSOLE_ARG.test(src.slice(Math.max(0, s.start - 40), s.start))) continue;
     const body = copyRanges.find(([a, b]) => s.start >= a && s.end <= b);
     if (body && !isCodeOperand(src, body, s)) m.copyStrings.push(s);
+  }
+  for (const s of scriptJs.strings) {
+    if (s.text.trim() === "") continue;
+    if (isTsCopy(src, s, file)) m.copyStrings.push({ ...s, fromScript: true });
   }
 
   // Label positions, for the retired verbs of rule 14: the text a person reads
@@ -1103,7 +1108,7 @@ function isCodeOperand(src, body, s) {
 const CONSOLE_ARG = /console\.\w+\(\s*[`'"]?$/;
 const DENY_COLOR_ATTRS = /^(?:href|xlink:href|id|for|name|src|action|form|list|target|popovertarget|aria-controls|aria-labelledby|aria-describedby|aria-owns|aria-activedescendant|style)$/;
 const DISPLAY_ATTRS = /^(?:title|placeholder|alt|label|aria-label|aria-description|aria-placeholder|aria-valuetext|aria-roledescription|data-tip|data-tip-guide|data-tooltip|tooltip|text|message|hint|description|heading|subtitle|caption|summary|legend)$/i;
-const NON_DISPLAY_PROPS = /^(?:id|href|src|name|key|type|role|rel|target|d|viewBox|for|pattern|autocomplete|inputmode|value|icon|variant|size|tone|kind|mode)$/;
+const NON_DISPLAY_PROPS = /^(?:id|testId|href|src|name|key|type|role|rel|target|d|viewBox|for|pattern|autocomplete|inputmode|value|icon|variant|size|tone|kind|mode)$/;
 
 // ---------------------------------------------------------------------------
 // Rule helpers.
@@ -1808,7 +1813,7 @@ export const RULES = [
         for (const term of GLOBAL_BANNED_TERMS) {
           for (const hit of s.text.matchAll(term.pattern)) {
             if (isVendorTermUse(term.term, s.text, hit.index ?? 0, hit[0].length)) continue;
-            if (m.kind === "ts" && term.term === "snake_case identifier" && (inErrorCall(m.src, s.start) || isCodeShapedSnake(s.text, hit.index ?? 0, hit[0]))) continue;
+            if ((m.kind === "ts" || s.fromScript) && term.term === "snake_case identifier" && (inErrorCall(m.src, s.start) || isCodeShapedSnake(s.text, hit.index ?? 0, hit[0]))) continue;
             report(s.start + (hit.index ?? 0), `"${hit[0]}" (${term.term}): say "${term.use}"`, term.term);
           }
         }

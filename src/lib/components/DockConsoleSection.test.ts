@@ -205,7 +205,7 @@ describe("DockConsoleSection SSR & contracts", () => {
     expect(body).toContain('data-testid="dock-console-file-ref"');
     expect(body).toContain("src/lib/demo.ts:14");
     expect(body).toContain('data-testid="dock-console-ask-mavi"');
-    expect(body).toContain("Ask Mavi");
+    expect(body).toContain("Ask Agents");
     expect(body).toContain('data-testid="dock-console-retry-longer"');
     expect(body).toContain("Try again (15m)");
     expect(body).toContain('data-testid="dock-console-followup"');

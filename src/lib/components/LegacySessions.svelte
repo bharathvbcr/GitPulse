@@ -79,7 +79,7 @@
       } else if (transcript.kind === "missing") {
         shown = { key, label, body: "", notices: ["The host has no saved output for this session."] };
       } else {
-        shown = { key, label, body: "", notices: [transcript.kind === "unavailable" ? transcript.reason : `The output could not be read: ${transcript.reason}`] };
+        shown = { key, label, body: "", notices: [transcript.kind === "unavailable" ? transcript.reason : `The output couldn't be read: ${transcript.reason}`] };
       }
     } finally {
       showing = null;

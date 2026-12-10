@@ -25,13 +25,13 @@ describe("maviQuitRisks", () => {
       (r) => ({ phase: phases[r.key]! }),
     );
     expect(risks).toEqual([
-      { label: "Mavi: T a", repoPath: "/r", resumable: true },
-      { label: "Mavi: T b", repoPath: "h:~/d", resumable: false },
+      { label: "Agents: T a", repoPath: "/r", resumable: true },
+      { label: "Agents: T b", repoPath: "h:~/d", resumable: false },
     ]);
   });
 
   it("says when queued messages will come back as a draft", () => {
     const [risk] = maviQuitRisks([record("a")], () => ({ phase: "working" }), () => 2);
-    expect(risk!.label).toBe("Mavi: T a (2 queued messages, kept as a draft)");
+    expect(risk!.label).toBe("Agents: T a (2 queued messages, kept as a draft)");
   });
 });

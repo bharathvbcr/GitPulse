@@ -117,7 +117,7 @@
   async function handleLoadForge() {
     const ref = currentForgeRef();
     if (!ref) {
-      error = "Enter a GitLab or Bitbucket repository path (e.g. group/repo).";
+      error = "Enter a GitLab or Bitbucket repository path (e.g. group/name).";
       return;
     }
     busy = true;

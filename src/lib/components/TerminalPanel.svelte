@@ -2487,14 +2487,14 @@
   async function moveTabToMavi(tabId: string) {
     const result = await continueInMavi(tabId, (move) =>
       askConfirm({
-        title: "Continue in Mavi",
+        title: "Continue in Agents",
         message:
-          `Moves this conversation to a Mavi thread in ${move.root}, with its earlier turns. ` +
-          "This tab's session ends first, then Mavi resumes the same conversation " +
+          `Moves this conversation to an agent thread in ${move.root}, with its earlier turns. ` +
+          "This tab's session ends first, then Agents resumes the same conversation " +
           (move.mode === "bypass"
             ? "in Bypass: the agent will run everything without asking."
             : `with the permission mode ${MAVI_MODES.find((m) => m.id === move.mode)?.label ?? move.mode}.`),
-        confirmLabel: move.mode === "bypass" ? "Move and run in Bypass" : "Move to Mavi",
+        confirmLabel: move.mode === "bypass" ? "Move and run in Bypass" : "Move to Agents",
         destructive: move.mode === "bypass",
       }),
     );
@@ -2517,7 +2517,7 @@
     const rawSlug = await askText({
       title: "New Isolated Agent Worktree",
       message:
-        "Creates a sibling worktree (<repo>.wt-<slug>) on branch wt/<slug> and opens an agent + live file split inside it.",
+        "Creates a sibling worktree (<repository>.wt-<slug>) on branch wt/<slug> and opens an agent + live file split inside it.",
       placeholder: "agent-1",
       initialValue: "agent-1",
       confirmLabel: "Create & Open",
@@ -6340,20 +6340,20 @@
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <div class="flex flex-col gap-0.5" role="group" aria-label="Agents">
           <button
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-launcher-new-mavi"
             disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
+            title="Start a conversation with an agent in Agents, the chat view for agents"
             onclick={() => {
               launcherMenuOpen = false;
               composeMaviThread();
             }}
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
+            <span class="truncate">New Agent Thread</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>
@@ -6762,7 +6762,7 @@
               role="menuitem"
               class="gp-menu-item text-textMuted"
               data-testid="terminal-tab-ctx-continue-in-mavi"
-              title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
+              title="Move this conversation to Agents, with its earlier turns, and end this tab's session"
               onclick={() => {
                 const targetId = ctxTab.id;
                 closeChrome();
@@ -6770,7 +6770,7 @@
               }}
             >
               <MessagesSquare size={13} class="shrink-0" />
-              <span class="truncate">Continue in Mavi</span>
+              <span class="truncate">Continue in Agents</span>
             </button>
           {/if}
           <button

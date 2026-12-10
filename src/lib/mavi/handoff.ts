@@ -105,7 +105,7 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
     if (live && live.phase !== "ended") {
       await maviStore.stop(key);
       if (!(await maviStore.waitForEnd(key))) {
-        return { ok: false, reason: "The Mavi agent did not stop in time. Nothing was moved." };
+        return { ok: false, reason: "The agent thread did not stop in time. Nothing was moved." };
       }
     }
     maviStore.markMoved(key, true);
@@ -127,14 +127,14 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
     await maviStore.stop(key);
     if (!(await maviStore.waitForEnd(key))) {
       maviStore.markMoved(key, false);
-      return { ok: false, reason: "The Mavi agent did not stop in time. Nothing was moved." };
+      return { ok: false, reason: "The agent thread did not stop in time. Nothing was moved." };
     }
   }
   const mode: PermissionMode | null = isPermissionMode(record.mode) ? record.mode : null;
   try {
     const launched = terminalLaunchRequests.request(tabPath, "claude", undefined, undefined, {
       resume: { sessionId: conversationId, mode },
-      name: `Mavi: ${record.title}`.slice(0, 80),
+      name: `Agents: ${record.title}`.slice(0, 80),
     });
     repoStore.setTerminalOpen(true);
     await launched;
@@ -200,9 +200,9 @@ export function terminalConversation(
 ): TerminalConversation | { reason: string } {
   const record = records.find((r) => r.key === tabKey);
   if (!record) return { reason: "That terminal tab is gone." };
-  if (record.launcher !== "claude") return { reason: "Only a Claude Code tab's conversation can move to Mavi." };
+  if (record.launcher !== "claude") return { reason: "Only a Claude Code tab's conversation can move to Agents." };
   const hosted = record.sessionId ? byTerminal(record.sessionId) : undefined;
-  if (!hosted) return { reason: "GitPulse cannot tell which Claude Code conversation this tab is running." };
+  if (!hosted) return { reason: "Waylode cannot tell which Claude Code conversation this tab is running." };
   const sub = hosted.startDir?.trim();
   const cwd = !sub || sub === "." ? hosted.repoPath : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub) ? sub : `${hosted.repoPath}/${sub}`;
   return {
@@ -259,11 +259,11 @@ export async function continueInMavi(
     return r.target.kind === "local" && r.target.root === root && !!phase && phase !== "ended";
   });
   if (busy) {
-    return { ok: false, reason: "A Mavi thread is already working in this worktree. End it first; nothing was moved." };
+    return { ok: false, reason: "An agent thread is already working in this worktree. End it first; nothing was moved." };
   }
   const live = Object.values(maviStore.summaries).filter((s) => s.phase !== "ended").length;
   if (live >= MAX_LIVE_THREADS) {
-    return { ok: false, reason: `${MAX_LIVE_THREADS} Mavi threads are already running. End one first; nothing was moved.` };
+    return { ok: false, reason: `${MAX_LIVE_THREADS} agent threads are already running. End one first; nothing was moved.` };
   }
   const mode: MaviModeId = found.mode ?? "ask";
   if (!(await confirm({ ...found, root, mode }))) return { ok: false, reason: "" };
@@ -294,7 +294,7 @@ export async function continueInMavi(
     const why = error instanceof Error ? error.message : String(error);
     return {
       ok: false,
-      reason: `Couldn't start it in Mavi: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,
+      reason: `Couldn't start it in Agents: ${why} The conversation is intact; resume it in a Claude Code tab with its id ${found.conversationId}.`,
     };
   }
 }

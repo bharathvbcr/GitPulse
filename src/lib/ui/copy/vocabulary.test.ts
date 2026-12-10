@@ -61,6 +61,30 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["The log could not be read", "Could not save", "COULD NOT RUN"],
     miss: ["The log couldn't be read", "Couldn't save", "could nothing", "discourse could notably"],
   },
+  GitPulse: {
+    hit: ["GitPulse Health", "Open GitPulse", "GITPULSE"],
+    miss: ["Waylode", "refs/gitpulse/proposals/a", "repo:gitpulse"],
+  },
+  Mavi: {
+    hit: ["Open in Mavi", "Send to Mavi", "Mavi threads"],
+    miss: ["Agents", "Manvi", "maviLive"],
+  },
+  Lappi: {
+    hit: ["Ask Lappi", "Lappi caller data", "lappi"],
+    miss: ["Commit type assistant", "lappiStore", "overlapping"],
+  },
+  "Pure-ODB": {
+    hit: ["Pure-ODB conflict proposals", "pure-odb"],
+    miss: ["Saved conflict proposals", "pure"],
+  },
+  ODB: {
+    hit: ["ODB proposal", "Write to ODB"],
+    miss: ["Saved conflict proposals", "woodblock", "odb-ref"],
+  },
+  "refs/gitpulse/": {
+    hit: ["refs/gitpulse/proposals/main", "refs/gitpulse/ops"],
+    miss: ["Saved conflict proposals", "refs/heads/main"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -87,10 +111,15 @@ describe("BANNED_UI_TERMS contract", () => {
   it("is exactly the UI_RULES §3 banned line plus the glossary's never-say column", () => {
     expect(BANNED_UI_TERMS.map((banned) => banned.term).sort()).toEqual(
       [
+        "GitPulse",
+        "Lappi",
         "MANVI",
+        "Mavi",
+        "ODB",
         "Options",
         "Oops",
         "Preferences",
+        "Pure-ODB",
         "attempt",
         "code graph",
         "codeintel",
@@ -105,6 +134,7 @@ describe("BANNED_UI_TERMS contract", () => {
         "min rung",
         "posture",
         "project",
+        "refs/gitpulse/",
         "repo",
         "repo map",
         "rung",

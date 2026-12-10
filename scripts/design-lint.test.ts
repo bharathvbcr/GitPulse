@@ -530,16 +530,34 @@ describe("design-lint rule 14: banned UI terms", () => {
     expect(rule14("<p>ATTEMPT</p>")).toHaveLength(1);
   });
 
-  it("does not see code: bare identifiers and property access, a script, an import path or a comment", () => {
+  it("does not see code: bare identifiers, property access, import paths, invoke args, or comments", () => {
     const src = [
       '<script lang="ts">',
       '  import { x } from "$lib/projects/attempt-store";',
-      '  const label = "Retry attempt";',
+      '  const id = invoke("devmap_status", { attempt: x });',
+      '  const isAttempt = id === "attempt";',
       "</script>",
       "<!-- the attempt lane -->",
       "<p>{attempt} {run.attempt.lane} {project} {harness?.repo}</p>",
     ].join("\n");
     expect(rule14(src)).toEqual([]);
+  });
+
+  it("scans Svelte <script> copy strings, including label/title arrays like MODE_OPTIONS", () => {
+    const src = [
+      '<script lang="ts">',
+      "  const MODE_OPTIONS = [",
+      '    { id: "ops", label: "Operations", title: "Snapshots before Pure-ODB writes in refs/gitpulse/ops" },',
+      "  ];",
+      '  const heading = "Open Mavi in GitPulse";',
+      "</script>",
+      "<p>{heading}</p>",
+    ].join("\n");
+    const hits = rule14(src).map((v) => v.message);
+    expect(hits.some((m) => m.includes("(Pure-ODB)"))).toBe(true);
+    expect(hits.some((m) => m.includes("(refs/gitpulse/)"))).toBe(true);
+    expect(hits.some((m) => m.includes("(Mavi)"))).toBe(true);
+    expect(hits.some((m) => m.includes("(GitPulse)"))).toBe(true);
   });
 
   it("reads the string literals of a mustache in text or in a display attribute", () => {
@@ -587,6 +605,12 @@ describe("design-lint rule 14: banned UI terms", () => {
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
       is_fresh: "is_fresh", "snake_case identifier": "some_name", successfully: "successfully", Oops: "Oops",
       "could not": "The log could not be read",
+      GitPulse: "Open GitPulse",
+      Mavi: "Open Mavi",
+      Lappi: "Ask Lappi",
+      "Pure-ODB": "Pure-ODB conflict proposals",
+      ODB: "ODB ref",
+      "refs/gitpulse/": "refs/gitpulse/proposals/main",
     };
     for (const t of BANNED_UI_TERMS) {
       expect(samples[t.term], `a sample for ${t.term}`).toBeDefined();
@@ -924,7 +948,7 @@ describe("the committed gate config", () => {
     for (const e of cfg.deferred) expect(e.owner).not.toBe("");
   });
 
-  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14)", () => {
+  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), and intentional rule-14 exceptions", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
       "4:src/lib/components/Logo.svelte",
@@ -934,6 +958,8 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "14:src/lib/components/GlobalCleaner.svelte:could not",
+      "14:src/lib/components/mavi/MaviChildTabs.svelte:snake_case identifier",
     ]);
   });
 

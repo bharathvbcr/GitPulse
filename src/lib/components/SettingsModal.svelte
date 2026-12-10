@@ -845,7 +845,7 @@
 
   const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
     { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
-    { value: "wide", label: "Wide", title: "Wide graph viewport with more visible branch lanes" },
+    { value: "wide", label: "Wide", title: "Wide graph viewport with more visible branch columns" },
     { value: "full", label: "Full", title: "Use all safe graph space while preserving commit details" },
   ];
 
@@ -854,7 +854,7 @@
       value: "named",
       label: "Named refs",
       title:
-        "Branches, remote-tracking branches, tags and HEAD — every lane carries a name you can read",
+        "Branches, remote-tracking branches, tags and HEAD — every track carries a name you can read",
     },
     {
       value: "all",

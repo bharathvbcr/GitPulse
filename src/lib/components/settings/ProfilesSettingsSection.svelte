@@ -24,7 +24,7 @@
 
   /** The feature store's own refusal, or a fallback when it gave none. */
   function featureFailure(): string {
-    return $featureStore.error ?? "Feature settings could not be saved.";
+    return $featureStore.error ?? "Feature settings couldn't be saved.";
   }
 
   async function applyPreset(id: string) {

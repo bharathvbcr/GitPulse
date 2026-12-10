@@ -423,7 +423,7 @@
     closeMenu();
     if (ids.length === 0) return;
     const confirmed = await askConfirm({
-      title: keepId ? `Close other checkouts of ${info.label}` : `Close every checkout of ${info.label}`,
+      title: keepId ? `Close other worktrees of ${info.label}` : `Close every worktree of ${info.label}`,
       message: `Close ${ids.length} ${info.label} ${ids.length === 1 ? "tab" : "tabs"}? The worktrees stay on disk; only the tabs close.`,
       confirmLabel: keepId ? "Close others" : "Close all",
       destructive: true,

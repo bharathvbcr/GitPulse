@@ -80,7 +80,7 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "git-views",
     title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
+    detail: "Work, Agents, Code, History, and Insights across 11 focused lenses.",
   },
   {
     id: "agents-worktrees",
