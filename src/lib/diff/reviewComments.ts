@@ -417,6 +417,36 @@ export function partitionReviewCommentsForAgent(
   });
 }
 
+export interface FormattedReviewCommentsBatch {
+  readonly text: string;
+  readonly includedIds: readonly string[];
+  readonly omittedCount: number;
+}
+
+/**
+ * Formats anchored review comments into a deterministic, control-char-safe
+ * agent prompt capped to `AGENT_MESSAGE_MAX_BYTES` (one batch of
+ * `partitionReviewCommentsForAgent`, the first by default), returning the
+ * exact IDs included so callers only clear comments that were actually
+ * delivered.
+ */
+export function formatReviewCommentsForAgentBatch(
+  comments: readonly ReviewComment[],
+  options: ReviewCommentFormatOptions = {},
+): FormattedReviewCommentsBatch {
+  const batches = partitionReviewCommentsForAgent(comments, options);
+  if (batches.length === 0) {
+    return { text: "", includedIds: [], omittedCount: comments.length };
+  }
+  const idx = Math.min(Math.max(0, Math.floor(options.batchIndex ?? 0)), batches.length - 1);
+  const batch = batches[idx];
+  return {
+    text: batch.text,
+    includedIds: batch.comments.map((comment) => comment.id),
+    omittedCount: comments.length - batch.comments.length,
+  };
+}
+
 /**
  * Formats anchored review comments into a deterministic, control-char-safe
  * agent prompt capped to `AGENT_MESSAGE_MAX_BYTES`. Defaults to the first
@@ -426,10 +456,7 @@ export function formatReviewCommentsForAgent(
   comments: readonly ReviewComment[],
   options: ReviewCommentFormatOptions = {},
 ): string {
-  const batches = partitionReviewCommentsForAgent(comments, options);
-  if (batches.length === 0) return "";
-  const idx = Math.min(Math.max(0, Math.floor(options.batchIndex ?? 0)), batches.length - 1);
-  return batches[idx].text;
+  return formatReviewCommentsForAgentBatch(comments, options).text;
 }
 
 export interface ReviewCommentDispatchDeps {

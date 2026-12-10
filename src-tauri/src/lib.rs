@@ -960,6 +960,7 @@ pub fn run() {
             mavi::cmd_mavi_history,
             mavi::cmd_mavi_file_diff,
             mavi::cmd_mavi_turn_file_content,
+            mavi::cmd_mavi_revert_hunk,
             mavi::cmd_mavi_ssh_hosts,
             mavi::cmd_mavi_ssh_probe,
             mavi::cmd_mavi_backends,

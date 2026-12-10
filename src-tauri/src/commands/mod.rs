@@ -89,6 +89,7 @@ pub use knowledge::*;
 pub use ledger_adopt::*;
 pub use mods::*;
 pub use patch::*;
+pub(crate) use policy::strictest_verdict;
 pub use policy::*;
 pub use refs::*;
 pub use remote::*;

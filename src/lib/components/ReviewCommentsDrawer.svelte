@@ -28,6 +28,8 @@
     maviLabel?: string;
     /** Mavi button tooltip naming the thread the comments go to. */
     maviTitle?: string;
+    /** Hide the terminal send button when the host only delivers to one Mavi thread. */
+    showTerminalSend?: boolean;
   }
 
   let {
@@ -48,6 +50,7 @@
     maviTestId = "review-drawer-send-mavi",
     maviLabel = "Send to Mavi",
     maviTitle,
+    showTerminalSend = true,
   }: Props = $props();
 
   const batches = $derived(partitionReviewCommentsForAgent(comments, { label, prNumber }));
@@ -166,24 +169,26 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="primary"
-          data-size="sm"
-          disabled={sending}
-          aria-busy={sendingTarget === "terminal"}
-          data-testid={sendTestId}
-          onclick={() => onSend("terminal", safeBatchIndex)}
-        >
-          {#if sendingTarget === "terminal"}
-            <Loader size={12} class="animate-spin" />
-            <span>Sending…</span>
-          {:else}
-            <Send size={12} />
-            <span>{sendButtonLabel}</span>
-          {/if}
-        </button>
+        {#if showTerminalSend}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sending}
+            aria-busy={sendingTarget === "terminal"}
+            data-testid={sendTestId}
+            onclick={() => onSend("terminal", safeBatchIndex)}
+          >
+            {#if sendingTarget === "terminal"}
+              <Loader size={12} class="animate-spin" />
+              <span>Sending…</span>
+            {:else}
+              <Send size={12} />
+              <span>{sendButtonLabel}</span>
+            {/if}
+          </button>
+        {/if}
         <button
           type="button"
           class="gp-btn"

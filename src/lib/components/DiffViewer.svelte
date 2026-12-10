@@ -280,6 +280,15 @@
     type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
+  import {
+    commentsForAnchoredLine,
+    composerTargetFromLine,
+    composerTargetFromSelection,
+    countReviewCommentsByFile,
+    type CommentComposerTarget,
+    type LineAnchor,
+  } from "../diff/reviewCommentAnchor";
+  import ReviewCommentComposer from "./diff/ReviewCommentComposer.svelte";
   import { toastStore } from "../stores/toastStore";
   import { askConfirm } from "../stores/modalStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
@@ -1350,20 +1359,8 @@
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
-  const reviewCommentsByFile = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const c of reviewComments) {
-      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
-    }
-    return counts;
-  });
-  let commentComposer = $state<{
-    filePath: string;
-    startLine: number;
-    endLine: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null>(null);
+  const reviewCommentsByFile = $derived(countReviewCommentsByFile(reviewComments));
+  let commentComposer = $state<CommentComposerTarget | null>(null);
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
@@ -1419,12 +1416,7 @@
     }
   });
 
-  function lineAnchorInfo(index: number): {
-    filePath: string;
-    lineNumber: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null {
+  function lineAnchorInfo(index: number): LineAnchor | null {
     const line = lines[index];
     if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
     const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
@@ -1438,32 +1430,17 @@
   function openCommentForLine(index: number): void {
     const info = lineAnchorInfo(index);
     if (!info) return;
-    commentComposer = {
-      filePath: info.filePath,
-      startLine: info.lineNumber,
-      endLine: info.lineNumber,
-      side: info.side,
-      snippet: info.snippet,
-    };
+    commentComposer = composerTargetFromLine(info);
     commentDraftNote = "";
   }
 
   function openCommentForSelection(): void {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
-    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
-    if (infos.length === 0) return;
-    const first = infos[0];
-    const sameFile = infos.filter((i) => i.filePath === first.filePath);
-    const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
-    const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
-    commentComposer = {
-      filePath: first.filePath,
-      startLine,
-      endLine,
-      side: first.side,
-      snippet: sameFile.map((i) => i.snippet).join("\n"),
-    };
+    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is LineAnchor => v !== null);
+    const target = composerTargetFromSelection(infos);
+    if (!target) return;
+    commentComposer = target;
     commentDraftNote = "";
   }
 
@@ -1487,13 +1464,7 @@
     if (reviewComments.length === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return commentsForAnchoredLine(reviewComments, info.filePath, info.lineNumber, info.side).length;
   }
 
   function normalizeRepoPath(path: string | null | undefined): string {
@@ -4110,56 +4081,12 @@
 
   <!-- Anchored comment composer -->
   {#if commentComposer}
-    <div
-      class="shrink-0 bg-surface px-3 py-2.5 font-sans text-xs space-y-2"
-      data-testid="diff-comment-composer"
-    >
-      <div class="flex items-center justify-between gap-2">
-        <span class="font-mono text-meta text-accent">
-          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
-        </span>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="ghost"
-          data-size="sm"
-          onclick={() => (commentComposer = null)}
-        >
-          Cancel
-        </button>
-      </div>
-      {#if commentComposer.snippet}
-        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
-      {/if}
-      <textarea
-        class="gp-field-multi w-full min-h-14 font-sans text-xs"
-        placeholder="Write review feedback for the agent…"
-        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
-        bind:value={commentDraftNote}
-        onkeydown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            e.preventDefault();
-            submitReviewComment();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            commentComposer = null;
-          }
-        }}
-      ></textarea>
-      <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="primary"
-          data-size="sm"
-          disabled={!commentDraftNote.trim()}
-          data-testid="diff-comment-submit"
-          onclick={submitReviewComment}
-        >
-          Add comment
-        </button>
-      </div>
-    </div>
+    <ReviewCommentComposer
+      target={commentComposer}
+      bind:note={commentDraftNote}
+      onSubmit={submitReviewComment}
+      onCancel={() => (commentComposer = null)}
+    />
   {/if}
 
   <CheckpointTimelineDrawer

@@ -1,3 +1,14 @@
+<script module lang="ts">
+  import type { ViewLoader } from "../LazyView.svelte";
+
+  /**
+   * Stable module-scope loader for the multi-file review overlay so `LazyView`
+   * caches the resolved component and keeps diff/patch code out of the entry
+   * bundle (`vite.config.ts`).
+   */
+  const loadMaviReviewWorkspace: ViewLoader = () => import("./MaviReviewWorkspace.svelte");
+</script>
+
 <script lang="ts">
   /**
    * Mavi: coding agents as conversations instead of terminals.
@@ -32,6 +43,7 @@
   import { LAYERS } from "../../ui/layers";
   import { formatError } from "../../ui/formatError";
   import ErrorNotice from "../ErrorNotice.svelte";
+  import LazyView from "../LazyView.svelte";
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
@@ -69,6 +81,10 @@
   let retryingInit = $state(false);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
+  let reviewOverlayOpen = $state(false);
+  let reviewInitialWholeThread = $state(false);
+  let reviewInitialTurn = $state<number | null>(null);
+  let reviewInitialFocusPath = $state<string | null>(null);
 
   let hostRetryNote = $derived(
     maviStore.hostStatus === "connecting" && maviStore.hostError
@@ -288,7 +304,15 @@
     changesFor = key;
     focusPath = null;
     focusTurn = null;
+    reviewOverlayOpen = false;
   });
+
+  function openReviewOverlay(opts: { wholeThread: boolean; turn: number | null; focusPath: string | null }) {
+    reviewInitialWholeThread = opts.wholeThread;
+    reviewInitialTurn = opts.turn;
+    reviewInitialFocusPath = opts.focusPath;
+    reviewOverlayOpen = true;
+  }
 
   function hideChanges() {
     hiddenByReader = true;
@@ -331,7 +355,7 @@
 </script>
 
 <div
-  class="mavi-view flex-1 flex min-h-0"
+  class="mavi-view relative flex-1 flex min-h-0"
   class:select-none={draggingRail || draggingChanges}
   data-testid="mavi-view"
   bind:this={viewEl}
@@ -482,6 +506,7 @@
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
+          onReviewAll={openReviewOverlay}
         >
           {#snippet headerActions()}
             <PaneResizeMenu
@@ -499,6 +524,29 @@
           {/snippet}
         </MaviChanges>
       {/key}
+    </div>
+  {/if}
+
+  {#if reviewOverlayOpen && record && thread}
+    <div
+      class="absolute inset-0 flex flex-col min-h-0 min-w-0 bg-background"
+      style:z-index={LAYERS.MODAL}
+      data-testid="mavi-review-overlay-host"
+    >
+      <LazyView
+        load={loadMaviReviewWorkspace}
+        name="Mavi review workspace"
+        props={{
+          threadKey: record.key,
+          thread,
+          target: record.target,
+          sessionId: record.sessionId,
+          initialTurn: reviewInitialTurn,
+          initialWholeThread: reviewInitialWholeThread,
+          initialFocusPath: reviewInitialFocusPath,
+          onClose: () => (reviewOverlayOpen = false),
+        }}
+      />
     </div>
   {/if}
 

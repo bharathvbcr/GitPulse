@@ -4,6 +4,7 @@
  */
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
+import type { FilePatch } from "../diff/patchBuilder";
 import type {
   HarnessDescriptor,
   MaviAttachmentInfo,
@@ -106,6 +107,7 @@ export const maviClient = {
     invoke<MaviFileDiff>("cmd_mavi_file_diff", turn !== undefined && turn !== null ? { id, path, turn } : { id, path }),
   turnFileContent: (id: string, path: string, turn?: number | null) =>
     invoke<string | null>("cmd_mavi_turn_file_content", { id, path, turn: turn ?? null }),
+  revertHunk: (id: string, filePatch: FilePatch) => invoke<void>("cmd_mavi_revert_hunk", { id, filePatch }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string, backend?: MaviBackend, launcherId?: string | null) =>
     invoke<MaviProbe>(

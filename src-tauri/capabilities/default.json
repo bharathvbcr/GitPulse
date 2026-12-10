@@ -325,6 +325,7 @@
     "allow-cmd-mavi-rate-limit-cancel",
     "allow-cmd-mavi-rate-limit-resume",
     "allow-cmd-mavi-rate-limit-set-auto-resume",
+    "allow-cmd-mavi-revert-hunk",
     "allow-cmd-mavi-send",
     "allow-cmd-mavi-set-mode",
     "allow-cmd-mavi-ssh-hosts",
