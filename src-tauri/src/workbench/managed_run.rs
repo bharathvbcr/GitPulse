@@ -17,6 +17,25 @@ struct LaunchInput {
     id: String,
     #[serde(default)]
     max_continuations: Option<u32>,
+    #[serde(default)]
+    max_turns: Option<u32>,
+    #[serde(default)]
+    max_budget_usd: Option<f64>,
+    #[serde(default)]
+    stall_limit: Option<u32>,
+    #[serde(default)]
+    budget_group: Option<String>,
+}
+
+/// Optional supervisor and budget-pool parameters forwarded on
+/// `work.runs.managed.prepare`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ManagedSupervisorParams {
+    pub max_continuations: Option<u32>,
+    pub max_turns: Option<u32>,
+    pub max_budget_usd: Option<f64>,
+    pub stall_limit: Option<u32>,
+    pub budget_group: Option<String>,
 }
 
 /// Managed-run identities are shorter than the general record identifier.
@@ -47,7 +66,7 @@ fn parse(input: &str) -> Result<String, WorkbenchError> {
     Ok(input.id)
 }
 
-fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
+fn parse_launch(input: &str) -> Result<(String, ManagedSupervisorParams), WorkbenchError> {
     if input.len() > 1024 {
         return Err(WorkbenchError::new(
             "invalid_input",
@@ -72,12 +91,41 @@ fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
             ))
         }
     };
-    Ok((parsed.id, max_continuations))
+    if let Some(budget) = parsed.max_budget_usd {
+        if !budget.is_finite() || budget < 0.0 {
+            return Err(WorkbenchError::new(
+                "invalid_input",
+                "Managed budget cap must be a non-negative finite dollar amount.",
+            ));
+        }
+    }
+    let budget_group = match parsed.budget_group {
+        Some(ref g) if !g.trim().is_empty() => {
+            if !valid_id(g) {
+                return Err(WorkbenchError::new(
+                    "invalid_input",
+                    "Budget group identifier is invalid.",
+                ));
+            }
+            Some(g.clone())
+        }
+        _ => None,
+    };
+    Ok((
+        parsed.id,
+        ManagedSupervisorParams {
+            max_continuations,
+            max_turns: parsed.max_turns.filter(|n| *n > 0),
+            max_budget_usd: parsed.max_budget_usd.filter(|b| *b > 0.0),
+            stall_limit: parsed.stall_limit.filter(|n| *n > 0),
+            budget_group,
+        },
+    ))
 }
 
 /// Parameters sent to `work.runs.managed.prepare`, kept in one function so
 /// `scripts/serve-ops-contract.test.ts` checks them against `ManagedPrepareParams`.
-pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value {
+pub(crate) fn prepare_params(id: &str, sup: &ManagedSupervisorParams) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
     let mut params = json!({
@@ -85,8 +133,20 @@ pub(crate) fn prepare_params(id: &str, max_continuations: Option<u32>) -> Value 
         "request_id": request_id,
         "expected_revision": expected_revision,
     });
-    if let Some(n) = max_continuations.filter(|n| *n > 0) {
+    if let Some(n) = sup.max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
+    }
+    if let Some(n) = sup.max_turns.filter(|n| *n > 0) {
+        params["max_turns"] = json!(n);
+    }
+    if let Some(b) = sup.max_budget_usd.filter(|b| *b > 0.0) {
+        params["max_budget_usd"] = json!(b);
+    }
+    if let Some(n) = sup.stall_limit.filter(|n| *n > 0) {
+        params["stall_limit"] = json!(n);
+    }
+    if let Some(ref group) = sup.budget_group {
+        params["budget_group"] = json!(group);
     }
     params
 }
@@ -211,7 +271,7 @@ fn launch_with(
     mut call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
     observe: impl FnOnce(u32) -> Result<String, String>,
 ) -> Result<Value, WorkbenchError> {
-    let (id, max_continuations) = parse_launch(input)?;
+    let (id, supervisor_params) = parse_launch(input)?;
     let row = saved(state, &id)?;
     if row["item"]["state"] != "prepared" && row["item"]["state"] != "starting" {
         // Retrying a lost result reads the same attempt; it never starts another.
@@ -241,7 +301,7 @@ fn launch_with(
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations),
+        prepare_params(&id, &supervisor_params),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),
@@ -460,13 +520,14 @@ pub(crate) const UNRESOLVED_REASON: &str = "Manvi cannot tell whether this follo
 /// definite "not sent". `E_CONTINUE_UNSUPPORTED` is the seventh, handled as its
 /// own state. A code outside this list is not claimed to have written nothing:
 /// see [`follow_up_answer`].
-pub(crate) const WROTE_NOTHING: [&str; 6] = [
+pub(crate) const WROTE_NOTHING: [&str; 7] = [
     "E_TURN_IN_FLIGHT",
     "E_CONTINUE_RATE",
     "E_CONTINUE_LIMIT",
     "E_RUN_ENDED",
     "E_DEPENDENCY",
     "E_BAD_REQUEST",
+    "E_BUDGET_EXCEEDED",
 ];
 
 /// Every state a run can report between turns (including `"queued"` when
@@ -518,6 +579,24 @@ pub(crate) fn follow_up_answer(
             }
             if let Some(deadline) = whole("idle_deadline") {
                 answer["idle_deadline"] = json!(deadline);
+            }
+            if let Some(stalled) = result["stalled"].as_bool() {
+                answer["stalled"] = json!(stalled);
+            }
+            if let Some(steps) = whole("no_progress_steps") {
+                answer["no_progress_steps"] = json!(steps);
+            }
+            if let Some(repeated) = result["repeated"].as_bool() {
+                answer["repeated"] = json!(repeated);
+            }
+            if let Some(truncated) = result["truncated_by_steps"].as_bool() {
+                answer["truncated_by_steps"] = json!(truncated);
+            }
+            if let Some(cost_usd) = result["cost_usd"].as_f64() {
+                answer["cost_usd"] = json!(cost_usd);
+            }
+            if let Some(budget_exceeded) = result["budget_exceeded"].as_bool() {
+                answer["budget_exceeded"] = json!(budget_exceeded);
             }
             Ok(answer)
         }

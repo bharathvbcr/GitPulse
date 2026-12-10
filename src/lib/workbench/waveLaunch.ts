@@ -86,6 +86,10 @@ export interface WaveRecord {
   acceptUnchecked?: boolean;
   /** The Suggest next panel's priority filter the wave asks with, kept so a restart asks the same. Absent is any priority. */
   maxPriority?: number;
+  /** Optional aggregate USD spend ceiling enforced across all lanes in this wave via Manvi's shared budget pool. */
+  maxBudgetUsd?: number;
+  /** Shared budget-pool group identifier registered with Manvi (defaults to `wave-<id>` when `maxBudgetUsd` is set). */
+  budgetGroup?: string;
 }
 
 export interface Candidate { id: string; title: string }
@@ -134,7 +138,13 @@ export interface WaveDeps {
   /** Declared file scopes by task id. A task absent from the map, or with no files, has an unknown scope. */
   scopes(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, readonly string[]>>;
   /** Prepares and launches one managed run in its own worktree. Throws on refusal (admission, load, spend cap). */
-  launch(taskId: string, ids: { runId: string; requestId: string }, signal: AbortSignal): Promise<RunRead>;
+  launch(taskId: string, ids: { runId: string; requestId: string; budgetGroup?: string }, signal: AbortSignal): Promise<RunRead>;
+  /** Optional shared Manvi budget-pool hooks for waves with `maxBudgetUsd` configured. */
+  budgetPool?: {
+    register(groupId: string, maxBudgetUsd: number, signal: AbortSignal): Promise<void>;
+    status(groupId: string, signal: AbortSignal): Promise<{ exhausted: boolean; spentUsd: number; maxBudgetUsd: number }>;
+    release?(groupId: string): Promise<void>;
+  };
   /** The run, or null when the store has no such run. */
   getRun(runId: string, signal: AbortSignal): Promise<RunRead | null>;
   /**
@@ -333,9 +343,11 @@ function validPriority(value: unknown): value is number {
 }
 
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
+export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; maxBudgetUsd?: number; budgetGroup?: string }, deps: WaveDeps): Promise<WaveRunner> {
   const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
+  if (typeof input.maxBudgetUsd === "number" && Number.isFinite(input.maxBudgetUsd) && input.maxBudgetUsd > 0) record.maxBudgetUsd = input.maxBudgetUsd;
+  if (typeof input.budgetGroup === "string" && input.budgetGroup.trim()) record.budgetGroup = input.budgetGroup.trim();
   return drive(record, deps, true);
 }
 
@@ -383,7 +395,33 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   };
   const stopTerminal = (state: WaveState, note: string) => settle((m) => m, state, note);
 
+  const budgetGroupId = (): string | undefined =>
+    record.maxBudgetUsd && record.maxBudgetUsd > 0 ? (record.budgetGroup || `wave-${record.id}`) : record.budgetGroup;
+
+  const isBudgetExceeded = (cause: unknown): boolean => {
+    const code = cause !== null && typeof cause === "object" ? (cause as { code?: unknown }).code : null;
+    if (code === "E_BUDGET_EXCEEDED") return true;
+    return message(cause).includes("E_BUDGET_EXCEEDED");
+  };
+
+  let budgetRegistered = false;
+  const ensureBudgetRegistered = async (): Promise<boolean> => {
+    const group = budgetGroupId();
+    if (!group || !record.maxBudgetUsd || record.maxBudgetUsd <= 0 || !deps.budgetPool) return true;
+    if (!budgetRegistered) {
+      await deps.budgetPool.register(group, record.maxBudgetUsd, abort.signal);
+      budgetRegistered = true;
+    }
+    const status = await deps.budgetPool.status(group, abort.signal);
+    if (status.exhausted) {
+      await stopTerminal("halted", `Wave budget group ${group} exhausted ($${status.spentUsd.toFixed(2)} / $${status.maxBudgetUsd.toFixed(2)}).`);
+      return false;
+    }
+    return true;
+  };
+
   const launchBatch = async (): Promise<boolean> => {
+    if (!(await ensureBudgetRegistered())) return false;
     // A parked operation or unreadable main checkout is not this wave's to build on;
     // dirty-path disjointness is checked in Rust when each member lands.
     let blocker: string;
@@ -443,10 +481,14 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       // A run recorded before a restart is adopted; only an absent one is prepared (with the same ids).
       let run = await deps.getRun(m.runId, abort.signal);
       if (!run) {
-        try { run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal); }
+        try { run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId, budgetGroup: budgetGroupId() }, abort.signal); }
         catch (cause) {
           // A stop ends the wait, not the run it may have prepared; the member is left to be marked stopped.
           if (cancelled) return;
+          if (isBudgetExceeded(cause)) {
+            await stopTerminal("halted", `Wave budget exhausted: ${message(cause)}`);
+            return;
+          }
           await update(m.taskId, { phase: "held", detail: `Not launched: ${message(cause)}` }); return; }
       }
       await update(m.taskId, { phase: "running", cwd: run.cwd, detail: "" });

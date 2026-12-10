@@ -279,6 +279,12 @@ pub struct BestOfNRace {
     pub status: RaceStatus,
     pub winner_id: Option<String>,
     pub candidates: Vec<CandidateLane>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_group: Option<String>,
+    #[serde(default)]
+    pub budget_exceeded: bool,
 }
 
 /// Outcome of retiring one losing candidate worktree and branch.
@@ -529,6 +535,9 @@ impl BestOfNCoordinator {
             status: RaceStatus::Running,
             winner_id: None,
             candidates,
+            max_budget_usd: None,
+            budget_group: None,
+            budget_exceeded: false,
         };
         self.races
             .lock()
@@ -565,6 +574,88 @@ impl BestOfNCoordinator {
             .get(race_id)
             .cloned()
             .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))
+    }
+
+    /// Configures a shared USD budget cap and optional Manvi `work.budget.*`
+    /// group identifier for a Best-of-N race.
+    pub fn set_race_budget(
+        &self,
+        race_id: &str,
+        max_budget_usd: Option<f64>,
+        budget_group: Option<String>,
+    ) -> Result<BestOfNRace, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        race.max_budget_usd = max_budget_usd.filter(|v| v.is_finite() && *v > 0.0);
+        race.budget_group = budget_group
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self::enforce_race_budget(race);
+        Ok(race.clone())
+    }
+
+    /// Updates a candidate's observed USD cost mid-run and cancels remaining
+    /// candidate lanes if aggregate race spend reaches `max_budget_usd`.
+    pub fn record_candidate_cost(
+        &self,
+        race_id: &str,
+        candidate_id: &str,
+        cost_usd: f64,
+    ) -> Result<BestOfNRace, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        let cand = race
+            .candidates
+            .iter_mut()
+            .find(|c| c.id == candidate_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
+        if cost_usd.is_finite() && cost_usd >= 0.0 {
+            cand.metrics.cost_usd = cost_usd;
+            cand.score = score_candidate(&cand.metrics);
+        }
+        Self::enforce_race_budget(race);
+        Ok(race.clone())
+    }
+
+    fn enforce_race_budget(race: &mut BestOfNRace) {
+        let Some(limit) = race.max_budget_usd.filter(|v| v.is_finite() && *v > 0.0) else {
+            return;
+        };
+        let spent: f64 = race
+            .candidates
+            .iter()
+            .map(|c| c.metrics.cost_usd.max(0.0))
+            .sum();
+        if spent >= limit {
+            race.budget_exceeded = true;
+            if race.status == RaceStatus::Running {
+                race.status = RaceStatus::Cancelled;
+            }
+            let msg = format!(
+                "E_BUDGET_EXCEEDED: Best-of-N race budget exhausted (${spent:.4} / ${limit:.4})"
+            );
+            for cand in &mut race.candidates {
+                if matches!(
+                    cand.status,
+                    CandidateStatus::Provisioned
+                        | CandidateStatus::Running
+                        | CandidateStatus::Verifying
+                ) {
+                    cand.status = CandidateStatus::Failed;
+                    cand.error = Some(msg.clone());
+                }
+            }
+        }
     }
 
     /// Records a candidate's execution outcome (duration, USD spend, optional error)
@@ -620,6 +711,8 @@ impl BestOfNCoordinator {
             CandidateStatus::Completed
         };
         cand.score = score_candidate(&cand.metrics);
+
+        Self::enforce_race_budget(race);
 
         if race.candidates.iter().all(|c| {
             matches!(
@@ -1311,5 +1404,58 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn shared_budget_pool_cancels_remaining_candidates_when_exhausted() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Claude".into(),
+                provider: "claude".into(),
+                model: None,
+            },
+            BestOfNCandidateSpec {
+                label: "Codex".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+        ];
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Budget Race",
+                "Fix the bug",
+                &specs,
+                None,
+            )
+            .expect("create race");
+        let race = coordinator
+            .set_race_budget(&race.id, Some(1.0), Some("race-budget-group".into()))
+            .expect("set race budget");
+        assert_eq!(race.max_budget_usd, Some(1.0));
+        assert!(!race.budget_exceeded);
+
+        // First candidate spends $0.60 -> below cap.
+        let race = coordinator
+            .record_candidate_cost(&race.id, "cand-1", 0.60)
+            .expect("record cand-1 cost");
+        assert!(!race.budget_exceeded);
+        assert_eq!(race.status, RaceStatus::Running);
+
+        // Second candidate pushes aggregate spend to $1.05 >= $1.00 -> race cancelled, lanes halted.
+        let race = coordinator
+            .record_candidate_cost(&race.id, "cand-2", 0.45)
+            .expect("record cand-2 cost");
+        assert!(race.budget_exceeded);
+        assert_eq!(race.status, RaceStatus::Cancelled);
+        for cand in &race.candidates {
+            assert_eq!(cand.status, CandidateStatus::Failed);
+            assert!(cand
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("E_BUDGET_EXCEEDED")));
+        }
     }
 }

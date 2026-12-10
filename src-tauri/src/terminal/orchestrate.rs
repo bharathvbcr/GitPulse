@@ -72,6 +72,14 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 8;
 pub const MAX_EXTERNAL_ORCHESTRATED_CHILDREN: usize = 16;
 pub const MAX_ORCHESTRATE_DEPTH: usize = 2;
 pub const MAX_TOTAL_ORCHESTRATED_CHILDREN: usize = 24;
+/// Maximum total child sessions a single parent may spawn across its lifetime,
+/// preventing unbounded close-and-respawn loops even while concurrent children
+/// stay below [`MAX_CHILDREN_PER_PARENT`].
+pub const MAX_LIFETIME_SPAWNS_PER_PARENT: usize = 32;
+/// Maximum child sessions a single parent may spawn within [`SPAWN_RATE_WINDOW`].
+pub const MAX_SPAWN_RATE_PER_MINUTE: usize = 10;
+/// Sliding window for [`MAX_SPAWN_RATE_PER_MINUTE`].
+pub const SPAWN_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// A child's grid when its caller names none and has no pane of its own.
 const DEFAULT_CHILD_ROWS: u16 = 28;
 const DEFAULT_CHILD_COLS: u16 = 100;
@@ -976,6 +984,50 @@ struct RegistryInner {
     sessions: HashMap<String, OrchestratedRecord>,
     ended_children: VecDeque<String>,
     pool_hashes: HashMap<(String, String), [u8; 32]>,
+    lifetime_spawns: HashMap<String, usize>,
+    spawn_timestamps: HashMap<String, VecDeque<Instant>>,
+}
+
+impl RegistryInner {
+    /// Enforces per-parent lifetime spawn and sliding-window rate caps so a
+    /// stuck agent cannot bypass [`MAX_CHILDREN_PER_PARENT`] by closing and
+    /// respawning children in a tight loop.
+    fn check_and_record_spawn_caps(
+        &mut self,
+        parent_key: &str,
+        now: Instant,
+    ) -> Result<(), String> {
+        let lifetime = self.lifetime_spawns.get(parent_key).copied().unwrap_or(0);
+        if lifetime >= MAX_LIFETIME_SPAWNS_PER_PARENT {
+            return Err(format!(
+                "parent terminal session reached lifetime child spawn limit ({lifetime}/{MAX_LIFETIME_SPAWNS_PER_PARENT}); refusing further child spawns"
+            ));
+        }
+        let window = self
+            .spawn_timestamps
+            .entry(parent_key.to_owned())
+            .or_default();
+        while let Some(&front) = window.front() {
+            if now.saturating_duration_since(front) >= SPAWN_RATE_WINDOW {
+                window.pop_front();
+            } else {
+                break;
+            }
+        }
+        if window.len() >= MAX_SPAWN_RATE_PER_MINUTE {
+            return Err(format!(
+                "parent terminal session exceeded child spawn rate limit ({}/{MAX_SPAWN_RATE_PER_MINUTE} per {}s); slow down before spawning another child",
+                window.len(),
+                SPAWN_RATE_WINDOW.as_secs()
+            ));
+        }
+        window.push_back(now);
+        *self
+            .lifetime_spawns
+            .entry(parent_key.to_owned())
+            .or_insert(0) += 1;
+        Ok(())
+    }
 }
 
 /// Thread-safe registry of session capability tokens, Option A parent->child
@@ -3870,7 +3922,7 @@ fn spawn_child_internal(
     params: SpawnParams,
 ) -> Result<SpawnResult, String> {
     {
-        let inner = state.orchestration.lock();
+        let mut inner = state.orchestration.lock();
         // A child whose standalone owner process is gone is orphaned, not
         // active: it stays open for the user to close, but it must not keep
         // the next orchestrator out. One probe per distinct owner.
@@ -3938,6 +3990,7 @@ fn spawn_child_internal(
                 "parent terminal session already has {active_children} active child sessions (limit {MAX_CHILDREN_PER_PARENT}); wait for or close an existing child before spawning another"
             ));
         }
+        inner.check_and_record_spawn_caps(caller.parent_key(), Instant::now())?;
         if caller.is_external() {
             let active_external = inner
                 .sessions
@@ -10348,6 +10401,50 @@ pub(crate) mod tests {
         assert_eq!(
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
+    }
+
+    #[test]
+    fn enforces_lifetime_spawn_and_rate_caps_per_parent() {
+        let mut inner = RegistryInner::default();
+        let t0 = Instant::now();
+
+        // First MAX_SPAWN_RATE_PER_MINUTE spawns inside the 60s window succeed.
+        for _ in 0..MAX_SPAWN_RATE_PER_MINUTE {
+            inner
+                .check_and_record_spawn_caps("parent-a", t0)
+                .expect("within rate cap");
+        }
+        // Next spawn in the same window is rejected by the rate cap.
+        let rate_err = inner
+            .check_and_record_spawn_caps("parent-a", t0 + Duration::from_secs(5))
+            .expect_err("rate limit must trip");
+        assert!(rate_err.contains("spawn rate limit"), "{rate_err}");
+
+        // Another parent is tracked independently.
+        inner
+            .check_and_record_spawn_caps("parent-b", t0 + Duration::from_secs(5))
+            .expect("independent parent succeeds");
+
+        // Advancing past SPAWN_RATE_WINDOW allows further spawns until lifetime cap hits.
+        let mut tick = t0 + SPAWN_RATE_WINDOW + Duration::from_secs(1);
+        for _ in MAX_SPAWN_RATE_PER_MINUTE..MAX_LIFETIME_SPAWNS_PER_PARENT {
+            if inner.check_and_record_spawn_caps("parent-a", tick).is_err() {
+                tick += SPAWN_RATE_WINDOW + Duration::from_secs(1);
+                inner
+                    .check_and_record_spawn_caps("parent-a", tick)
+                    .expect("after window advance");
+            }
+        }
+        let lifetime_err = inner
+            .check_and_record_spawn_caps(
+                "parent-a",
+                tick + SPAWN_RATE_WINDOW + Duration::from_secs(1),
+            )
+            .expect_err("lifetime spawn cap must trip");
+        assert!(
+            lifetime_err.contains("lifetime child spawn limit"),
+            "{lifetime_err}"
         );
     }
 }

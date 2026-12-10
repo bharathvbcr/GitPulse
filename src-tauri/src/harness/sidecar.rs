@@ -72,9 +72,9 @@ pub const SCAN_START_TIMEOUT: Duration = Duration::from_secs(65);
 /// not pick its own, so no op can be given less than its provider needs.
 pub(crate) fn op_deadline(op: &str) -> Duration {
     match op {
-        "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
-        "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
-        "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
+        "work.runs.managed.prepare" | OP_MAVI_START => MANAGED_PREPARE_TIMEOUT,
+        "work.runs.managed.stop" | OP_MAVI_STOP => MANAGED_STOP_TIMEOUT,
+        "work.runs.managed.continue" | OP_MAVI_SEND => MANAGED_CONTINUE_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,

@@ -112,6 +112,32 @@ pub struct CampaignDag {
     pub nodes: Vec<CampaignNode>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Shared USD budget cap for this campaign, stored in micro-dollars (1e-6 USD)
+    /// so `CampaignDag` remains `Eq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_budget_micros: Option<u64>,
+    /// Cumulative USD spend recorded across all campaign lanes, in micro-dollars.
+    #[serde(default)]
+    pub spent_micros: u64,
+    /// Optional Manvi `work.budget.*` group identifier coordinating this campaign.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_group: Option<String>,
+    /// True once aggregate spend reached `max_budget_micros` and halted remaining lanes.
+    #[serde(default)]
+    pub budget_exceeded: bool,
+}
+
+/// Converts a USD amount into non-negative micro-dollars (1e-6 USD).
+pub fn usd_to_micros(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    (usd * 1_000_000.0).round() as u64
+}
+
+/// Converts micro-dollars (1e-6 USD) back into USD.
+pub fn micros_to_usd(micros: u64) -> f64 {
+    micros as f64 / 1_000_000.0
 }
 
 /// Typed failure modes for Campaign DAG validation and state transitions.
@@ -148,6 +174,10 @@ pub enum CampaignDagError {
     ConcurrencyLimitReached {
         running: usize,
         max: usize,
+    },
+    BudgetExceeded {
+        spent_micros: u64,
+        limit_micros: u64,
     },
     VerifierGateNotSatisfied {
         reason: String,
@@ -200,6 +230,17 @@ impl std::fmt::Display for CampaignDagError {
             }
             Self::ConcurrencyLimitReached { running, max } => {
                 write!(f, "max concurrency reached ({running}/{max} running)")
+            }
+            Self::BudgetExceeded {
+                spent_micros,
+                limit_micros,
+            } => {
+                write!(
+                    f,
+                    "E_BUDGET_EXCEEDED: campaign budget exhausted (${:.4} / ${:.4})",
+                    micros_to_usd(*spent_micros),
+                    micros_to_usd(*limit_micros)
+                )
             }
             Self::VerifierGateNotSatisfied { reason } => {
                 write!(f, "adversarial verifier gate not satisfied: {reason}")
@@ -445,9 +486,89 @@ impl CampaignDagSupervisor {
         })
     }
 
+    /// Configures the campaign's shared USD budget cap and optional Manvi
+    /// `work.budget.*` group identifier.
+    pub fn set_budget_usd(&mut self, max_budget_usd: Option<f64>, budget_group: Option<String>) {
+        self.dag.max_budget_micros = max_budget_usd
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(usd_to_micros);
+        self.dag.budget_group = budget_group
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(cap) = self.dag.max_budget_micros {
+            if self.dag.spent_micros >= cap {
+                self.dag.budget_exceeded = true;
+            }
+        }
+    }
+
+    /// Returns true if the campaign's aggregate budget pool has been exhausted.
+    pub fn budget_exceeded(&self) -> bool {
+        self.dag.budget_exceeded
+            || self
+                .dag
+                .max_budget_micros
+                .is_some_and(|cap| self.dag.spent_micros >= cap)
+    }
+
+    /// Records incremental USD spend from any campaign lane. When aggregate
+    /// spend reaches `max_budget_micros`, every `Pending` and `Running` node is
+    /// cancelled, active write leases are released, and `BudgetExceeded` is
+    /// returned so the caller halts all sibling lanes.
+    pub fn record_spend_usd(
+        &mut self,
+        delta_usd: f64,
+        now_ms: u64,
+    ) -> Result<(), CampaignDagError> {
+        let delta = usd_to_micros(delta_usd);
+        self.dag.spent_micros = self.dag.spent_micros.saturating_add(delta);
+        self.dag.updated_at_ms = now_ms;
+        if let Some(cap) = self.dag.max_budget_micros {
+            if self.dag.spent_micros >= cap {
+                self.dag.budget_exceeded = true;
+                let msg = format!(
+                    "E_BUDGET_EXCEEDED: campaign budget exhausted (${:.4} / ${:.4})",
+                    micros_to_usd(self.dag.spent_micros),
+                    micros_to_usd(cap)
+                );
+                let mut running_ids = Vec::new();
+                for node in &mut self.dag.nodes {
+                    match node.status {
+                        NodeStatus::Running => {
+                            running_ids.push(node.id.clone());
+                            node.status = NodeStatus::Cancelled;
+                            node.error = Some(msg.clone());
+                            node.finished_at_ms = Some(now_ms);
+                        }
+                        NodeStatus::Pending => {
+                            node.status = NodeStatus::Cancelled;
+                            node.error = Some(msg.clone());
+                            node.finished_at_ms = Some(now_ms);
+                        }
+                        _ => {}
+                    }
+                }
+                for id in running_ids {
+                    let _ = self.controller.release_lane_leases(&id);
+                }
+                let _ =
+                    self.controller
+                        .post_bulletin(&self.integrator_lane, "budget_exceeded", &msg);
+                return Err(CampaignDagError::BudgetExceeded {
+                    spent_micros: self.dag.spent_micros,
+                    limit_micros: cap,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Returns node IDs eligible to launch now (fail-closed dependency gating,
     /// bounded by `max_concurrency`).
     pub fn ready_nodes(&self) -> Vec<String> {
+        if self.budget_exceeded() {
+            return Vec::new();
+        }
         let running = self.dag.running_count();
         if running >= self.dag.max_concurrency {
             return Vec::new();
@@ -486,6 +607,12 @@ impl CampaignDagSupervisor {
         node_id: &str,
         now_ms: u64,
     ) -> Result<BulletinEntry, CampaignDagError> {
+        if self.budget_exceeded() {
+            return Err(CampaignDagError::BudgetExceeded {
+                spent_micros: self.dag.spent_micros,
+                limit_micros: self.dag.max_budget_micros.unwrap_or(0),
+            });
+        }
         let running = self.dag.running_count();
         if running >= self.dag.max_concurrency {
             return Err(CampaignDagError::ConcurrencyLimitReached {
