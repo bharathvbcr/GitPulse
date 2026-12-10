@@ -7,7 +7,8 @@
 //!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
+    discover_repo_env_files, expand_protected_git_paths, is_env_file_overridden,
+    resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -138,6 +139,21 @@ fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
     out
 }
 
+fn collect_effective_deny_read(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = spec.deny_read.iter().map(PathBuf::from).collect();
+    if let Some(repo) = &spec.repo_root {
+        let repo_path = Path::new(repo);
+        for env_file in discover_repo_env_files(repo_path) {
+            if !is_env_file_overridden(&env_file, repo_path, &spec.allow_write) {
+                out.push(env_file);
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|p| seen.insert(canonicalize_for_sandbox(p)));
+    out
+}
+
 /// Builds a macOS Seatbelt SBPL profile from an [`IsolationSpawnSpec`].
 ///
 /// Note on Threat Model: uses `(allow default)` with explicit `(deny file-write*)`
@@ -213,10 +229,11 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         sbpl.push_str(")\n");
     }
 
-    if !spec.deny_read.is_empty() {
+    let deny_read_paths = collect_effective_deny_read(spec);
+    if !deny_read_paths.is_empty() {
         sbpl.push_str("(deny file-read* file-write* file-link file-clone\n");
-        for path in &spec.deny_read {
-            let canon = canonicalize_for_sandbox(Path::new(path));
+        for path in &deny_read_paths {
+            let canon = canonicalize_for_sandbox(path);
             let escaped = escape_sbpl_string(&canon.to_string_lossy());
             sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
             sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
@@ -360,10 +377,11 @@ pub fn build_linux_bwrap_args(
 
     bwrap.extend(host_broker_mask_args(Path::new("/"), host_uid()));
 
-    // Mask protected home directories (`~/.ssh`, `~/.aws`, ...) and regular secret files,
-    // skipping nonexistent paths so bwrap never aborts on absent optional dotfiles.
-    for path in &spec.deny_read {
-        let canon = canonicalize_for_sandbox(Path::new(path));
+    // Mask protected home directories (`~/.ssh`, `~/.aws`, ...), repository `.env` files,
+    // and regular secret files, skipping nonexistent paths so bwrap never aborts on absent
+    // optional dotfiles.
+    for path in collect_effective_deny_read(spec) {
+        let canon = canonicalize_for_sandbox(&path);
         if canon.is_dir() {
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--tmpfs".to_owned(), s]);
@@ -958,5 +976,81 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn macos_sbpl_and_linux_bwrap_deny_repo_env_files_while_keeping_repo_read_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh_dir = tmp.path().join("ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        let env_file = repo.join(".env");
+        let env_local = repo.join(".env.local");
+        let env_example = repo.join(".env.example");
+        let src_file = repo.join("README.md");
+        std::fs::write(&env_file, "SECRET=1").unwrap();
+        std::fs::write(&env_local, "SECRET=2").unwrap();
+        std::fs::write(&env_example, "SECRET=placeholder").unwrap();
+        std::fs::write(&src_file, "hello").unwrap();
+
+        let spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        let repo_canon = canonicalize_for_sandbox(&repo)
+            .to_string_lossy()
+            .into_owned();
+        let env_canon = canonicalize_for_sandbox(&env_file)
+            .to_string_lossy()
+            .into_owned();
+        let env_local_canon = canonicalize_for_sandbox(&env_local)
+            .to_string_lossy()
+            .into_owned();
+        let env_example_canon = canonicalize_for_sandbox(&env_example)
+            .to_string_lossy()
+            .into_owned();
+
+        // macOS Seatbelt: repo is allowed read-write, .env and .env.local are denied read+write, .env.example is not denied.
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains(&format!("(subpath \"{repo_canon}\")")),
+            "repo_root must remain writable:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains(&format!("(literal \"{env_canon}\")")),
+            ".env must be denied in SBPL:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains(&format!("(literal \"{env_local_canon}\")")),
+            ".env.local must be denied in SBPL:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains(&env_example_canon),
+            ".env.example must not be denied in SBPL:\n{sbpl}"
+        );
+
+        // Linux bwrap: repo is bind-mounted read-write, .env and .env.local are masked with /dev/null, .env.example is not masked.
+        let bwrap = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(
+            bwrap
+                .windows(3)
+                .any(|w| w == ["--bind", repo_canon.as_str(), repo_canon.as_str()]),
+            "repo_root must be bind-mounted read-write: {bwrap:?}"
+        );
+        assert!(
+            bwrap
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", env_canon.as_str()]),
+            ".env must be masked in bwrap: {bwrap:?}"
+        );
+        assert!(
+            bwrap
+                .windows(3)
+                .any(|w| w == ["--ro-bind", "/dev/null", env_local_canon.as_str()]),
+            ".env.local must be masked in bwrap: {bwrap:?}"
+        );
+        assert!(
+            !bwrap.iter().any(|a| a == &env_example_canon),
+            ".env.example must not be masked in bwrap: {bwrap:?}"
+        );
     }
 }

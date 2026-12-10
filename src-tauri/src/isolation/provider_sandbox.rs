@@ -13,7 +13,8 @@
 //! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
 
 use crate::isolation::policy::{
-    expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
+    discover_repo_env_files, expand_protected_git_paths, expand_protected_home_paths,
+    is_env_file_overridden, is_secret_env_file_name, resolve_git_toplevel, EgressMode,
     EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
 };
 use serde_json::{json, Value};
@@ -69,7 +70,11 @@ pub fn normalize_provider_name(program: Option<&str>) -> String {
         .to_ascii_lowercase()
 }
 
-fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
+fn collect_deny_read(
+    repo_root: &Path,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Vec<String> {
     let mut deny_read = Vec::new();
     if let Some(home) = home_dir {
         for p in expand_protected_home_paths(home) {
@@ -78,6 +83,11 @@ fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<S
     } else {
         for rel in crate::isolation::policy::default_protected_home_rel_paths() {
             deny_read.push(format!("~/{rel}"));
+        }
+    }
+    for env_file in discover_repo_env_files(repo_root) {
+        if !is_env_file_overridden(&env_file, repo_root, &policy.writable_roots) {
+            deny_read.push(env_file.to_string_lossy().into_owned());
         }
     }
     deny_read.extend(policy.deny_read.iter().cloned());
@@ -132,7 +142,7 @@ pub fn build_claude_sandbox_value(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Value {
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let allow_write = collect_allow_write(repo_root, policy);
 
@@ -260,6 +270,7 @@ fn windows_rule_path(path: &str) -> Result<String, String> {
 /// under it. `norm` is the rule's spelling; `native` is the path as the host
 /// spells it, the one a filesystem check can open.
 fn looks_like_file_path(norm: &str, native: &str) -> bool {
+    let file_name = norm.rsplit('/').next().unwrap_or(norm);
     norm.ends_with("/config")
         || norm.ends_with("/.git")
         || norm.ends_with("/commondir")
@@ -271,6 +282,7 @@ fn looks_like_file_path(norm: &str, native: &str) -> bool {
         || norm.ends_with("/config.json")
         || norm.ends_with("/credentials.toml")
         || norm.ends_with("/auth.json")
+        || is_secret_env_file_name(file_name)
         || Path::new(native.trim().trim_end_matches('/')).is_file()
 }
 
@@ -297,7 +309,7 @@ pub fn build_claude_permissions_value(
              The lane is refused rather than started with a rule that protects nothing."
         )
     };
-    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_read = collect_deny_read(repo_root, policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let mut deny_rules = Vec::new();
 
@@ -540,7 +552,7 @@ pub fn resolve_contained_strategy(
             })
         }
         name if is_claude_provider(name, cfg!(windows)) => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let sandbox_value =
@@ -582,7 +594,7 @@ pub fn resolve_contained_strategy(
         }
         // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
         _ => {
-            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_read = collect_deny_read(repo_root, policy, home_dir);
             let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
             let allow_write = collect_allow_write(repo_root, policy);
             let os_owner = platform_os_sandbox_owner()?;
@@ -1246,5 +1258,100 @@ mod tests {
             );
         }
         assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+    }
+
+    #[test]
+    fn collect_deny_read_and_claude_settings_deny_repo_env_files_and_exclude_templates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let env_file = repo.join(".env");
+        let env_local = repo.join(".env.local");
+        let env_example = repo.join(".env.example");
+        let env_sample = repo.join(".env.sample");
+        let env_template = repo.join(".env.template");
+        std::fs::write(&env_file, "API_KEY=secret").unwrap();
+        std::fs::write(&env_local, "DB_PASS=secret").unwrap();
+        std::fs::write(&env_example, "API_KEY=changeme").unwrap();
+        std::fs::write(&env_sample, "API_KEY=changeme").unwrap();
+        std::fs::write(&env_template, "API_KEY=changeme").unwrap();
+
+        let policy = IsolationPolicy::default();
+        let deny_read = collect_deny_read(repo, &policy, None);
+        let env_str = env_file.to_string_lossy().into_owned();
+        let env_local_str = env_local.to_string_lossy().into_owned();
+        let env_example_str = env_example.to_string_lossy().into_owned();
+        let env_sample_str = env_sample.to_string_lossy().into_owned();
+        let env_template_str = env_template.to_string_lossy().into_owned();
+
+        assert!(deny_read.contains(&env_str), "{deny_read:?}");
+        assert!(deny_read.contains(&env_local_str), "{deny_read:?}");
+        assert!(!deny_read.contains(&env_example_str), "{deny_read:?}");
+        assert!(!deny_read.contains(&env_sample_str), "{deny_read:?}");
+        assert!(!deny_read.contains(&env_template_str), "{deny_read:?}");
+
+        // Claude sandbox.filesystem.denyRead and permissions.deny both cover discovered .env files.
+        let sandbox = build_claude_sandbox_value(repo, None, &policy, None);
+        let sb_deny_read: Vec<&str> = sandbox["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(sb_deny_read.contains(&env_str.as_str()), "{sb_deny_read:?}");
+        assert!(
+            sb_deny_read.contains(&env_local_str.as_str()),
+            "{sb_deny_read:?}"
+        );
+        assert!(!sb_deny_read.contains(&env_example_str.as_str()));
+
+        let perms = build_claude_permissions_value(repo, None, &policy, None).unwrap();
+        let perm_deny: Vec<&str> = perms["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let env_rule_pat = claude_permission_path_pattern(&claude_rule_path(&env_str).unwrap());
+        let env_local_rule_pat =
+            claude_permission_path_pattern(&claude_rule_path(&env_local_str).unwrap());
+        assert!(
+            perm_deny.contains(&format!("Read({env_rule_pat})").as_str()),
+            "{perm_deny:?}"
+        );
+        assert!(
+            perm_deny.contains(&format!("Read({env_local_rule_pat})").as_str()),
+            "{perm_deny:?}"
+        );
+        assert!(
+            !perm_deny.iter().any(|r| r.contains(".env.example")),
+            "{perm_deny:?}"
+        );
+
+        // Explicit .env file override in writable_roots allows that specific file while keeping others denied,
+        // unless also present in policy.deny_read (e.g. enterprise mandatory_deny_read).
+        let override_policy = IsolationPolicy {
+            writable_roots: vec![".env.local".into(), repo.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let overridden = collect_deny_read(repo, &override_policy, None);
+        assert!(
+            overridden.contains(&env_str),
+            "directory writable_roots must not override .env"
+        );
+        assert!(
+            !overridden.contains(&env_local_str),
+            "explicit .env.local override should remove it from auto-deny"
+        );
+
+        let mandatory_policy = IsolationPolicy {
+            writable_roots: vec![".env.local".into()],
+            deny_read: vec![env_local_str.clone()],
+            ..Default::default()
+        };
+        let mandatory = collect_deny_read(repo, &mandatory_policy, None);
+        assert!(
+            mandatory.contains(&env_local_str),
+            "explicit/mandatory deny_read must still win over writable_roots"
+        );
     }
 }

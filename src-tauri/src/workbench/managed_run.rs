@@ -893,8 +893,50 @@ mod tests {
         }
     }
 
+    /// Saves an explicit `Native` isolation policy in the test config directory for the duration
+    /// of a managed-run test, since managed Manvi runs refuse `Contained` (now the default) fail-closed.
+    struct NativePostureGuard {
+        _serial: crate::test_support::env::EnvGuard,
+        policy_path: std::path::PathBuf,
+        previous: Option<String>,
+    }
+
+    impl NativePostureGuard {
+        fn enter() -> Self {
+            let serial = crate::test_support::env::env_serial();
+            let config_dir = crate::tool_config::default_config_dir()
+                .expect("test harness must provide default_config_dir");
+            let policy_path = config_dir.join("isolation-policy.json");
+            let previous = std::fs::read_to_string(&policy_path).ok();
+            let native = crate::isolation::policy::IsolationPolicy {
+                posture: crate::isolation::policy::IsolationPosture::Native,
+                ..Default::default()
+            };
+            crate::isolation::policy::save_policy(&config_dir, &native).unwrap();
+            Self {
+                _serial: serial,
+                policy_path,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for NativePostureGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(raw) => {
+                    let _ = std::fs::write(&self.policy_path, raw);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.policy_path);
+                }
+            }
+        }
+    }
+
     #[test]
     fn managed_launch_uses_native_birth_and_retries_without_another_activation() {
+        let _native = NativePostureGuard::enter();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         git_global(&["init", root.to_str().unwrap()]).unwrap();
@@ -948,6 +990,7 @@ mod tests {
 
     #[test]
     fn managed_launch_registers_peer_in_peers_json() {
+        let _native = NativePostureGuard::enter();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "agy");
         let thread_id = "77777777-7777-4777-8777-777777777777";
@@ -1077,6 +1120,7 @@ mod tests {
     /// changed state, but that a *new* attempt can be prepared straight away.
     #[test]
     fn a_refused_preparation_hands_the_repository_back_instead_of_holding_it() {
+        let _native = NativePostureGuard::enter();
         let dir = tempfile::tempdir().unwrap();
         let (state, root) = prepared_attempt(dir.path(), "claude");
         let refusal = launch_with(
@@ -1148,6 +1192,7 @@ mod tests {
     /// leaves the row exactly where its owner can still find it.
     #[test]
     fn an_attempt_already_claimed_is_left_to_the_session_that_owns_it() {
+        let _native = NativePostureGuard::enter();
         let dir = tempfile::tempdir().unwrap();
         let (state, _) = prepared_attempt(dir.path(), "codex");
         let failure = launch_with(
@@ -1172,6 +1217,7 @@ mod tests {
 
     #[test]
     fn incompatible_or_unobservable_preparation_is_stopped_without_activation() {
+        let _native = NativePostureGuard::enter();
         for case in ["old-host", "future-host", "wrong-phase", "missing-process"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("repo");
@@ -1520,6 +1566,7 @@ mod tests {
 
     #[test]
     fn managed_launch_forwards_bounded_max_continuations_and_omits_zero_default() {
+        let _native = NativePostureGuard::enter();
         let pid = std::process::id();
         let birth = process_birth::read(pid).unwrap();
         for (label, raw_input, expected_cont) in [

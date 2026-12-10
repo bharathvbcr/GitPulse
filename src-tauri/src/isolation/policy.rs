@@ -21,9 +21,9 @@ static POLICY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "snake_case")]
 pub enum IsolationPosture {
     /// Host-native execution with existing Waylode command/hook gates only.
-    #[default]
     Native,
     /// Process-level OS or provider-native containment on the host.
+    #[default]
     Contained,
     /// Ephemeral OCI container, Apple microVM, or hardened remote SSH container.
     Container,
@@ -924,6 +924,120 @@ pub fn resolve_core_hooks_path(repo_root: &Path, git_common_dir: Option<&Path>) 
     None
 }
 
+/// Non-secret template filenames excluded from automatic repository `.env` read-deny discovery.
+const ENV_TEMPLATE_FILE_NAMES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+/// Directory names skipped during bounded repository `.env` discovery to avoid walking
+/// git internals, dependency trees, or build outputs.
+const ENV_DISCOVERY_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".turbo",
+    ".cache",
+    "vendor",
+];
+
+const ENV_DISCOVERY_MAX_DEPTH: usize = 6;
+const ENV_DISCOVERY_MAX_DIRS: usize = 4096;
+
+/// Returns `true` when `name` is a repository `.env` or `.env.*` secret file name,
+/// excluding non-secret template files (`.env.example`, `.env.sample`, `.env.template`).
+pub fn is_secret_env_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if ENV_TEMPLATE_FILE_NAMES.contains(&lower.as_str()) {
+        return false;
+    }
+    lower == ".env" || lower.starts_with(".env.")
+}
+
+/// Returns `true` when `env_path` is explicitly overridden by a specific `.env` file entry
+/// in `overrides` (e.g., workspace `writable_roots`). Directory entries never override `.env`
+/// protection so adding a workspace folder cannot silently expose repository secrets.
+pub fn is_env_file_overridden(env_path: &Path, repo_root: &Path, overrides: &[String]) -> bool {
+    let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let env_canon = env_path.canonicalize().ok();
+    for raw in overrides {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                toplevel.join(p)
+            }
+        };
+        let is_env_target = candidate
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_secret_env_file_name);
+        if !is_env_target {
+            continue;
+        }
+        if candidate == env_path {
+            return true;
+        }
+        if let (Some(ref ec), Ok(cc)) = (&env_canon, candidate.canonicalize()) {
+            if ec == &cc {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Discovers repository `.env` and `.env.*` secret files under `repo_root` (resolved to its
+/// git toplevel when inside a repository), excluding non-secret template files
+/// (`.env.example`, `.env.sample`, `.env.template`).
+///
+/// Uses a bounded breadth-first walk that skips symlinked directories, `.git`, and common
+/// build/dependency directories so launch latency stays predictable.
+pub fn discover_repo_env_files(repo_root: &Path) -> Vec<PathBuf> {
+    let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let mut found = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((toplevel, 0usize));
+    let mut visited_dirs = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if visited_dirs >= ENV_DISCOVERY_MAX_DIRS {
+            break;
+        }
+        visited_dirs += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if depth < ENV_DISCOVERY_MAX_DEPTH && !ENV_DISCOVERY_SKIP_DIRS.contains(&name_str) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
+            } else if is_secret_env_file_name(name_str) {
+                found.insert(entry.path());
+            }
+        }
+    }
+
+    found.into_iter().collect()
+}
+
 /// Expands [`default_protected_home_rel_paths`] against `home_dir`.
 pub fn expand_protected_home_paths(home_dir: &Path) -> Vec<PathBuf> {
     default_protected_home_rel_paths()
@@ -1624,5 +1738,64 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn default_posture_is_contained_and_preserves_explicit_native_policy() {
+        assert_eq!(IsolationPosture::default(), IsolationPosture::Contained);
+        assert_eq!(
+            IsolationPolicy::default().posture,
+            IsolationPosture::Contained
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let effective_default =
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(dir.path()))
+                .unwrap();
+        assert_eq!(
+            effective_default.policy.posture,
+            IsolationPosture::Contained
+        );
+
+        let native_policy = IsolationPolicy {
+            posture: IsolationPosture::Native,
+            ..Default::default()
+        };
+        save_policy(dir.path(), &native_policy).unwrap();
+        let effective_native =
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(dir.path()))
+                .unwrap();
+        assert_eq!(effective_native.policy.posture, IsolationPosture::Native);
+    }
+
+    #[test]
+    fn discover_repo_env_files_includes_secrets_and_excludes_templates_and_ignored_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let root_env = root.join(".env");
+        let root_local = root.join(".env.local");
+        let nested_prod = root.join("apps/web/.env.production");
+        std::fs::write(&root_env, "SECRET=1").unwrap();
+        std::fs::write(&root_local, "SECRET=2").unwrap();
+        std::fs::write(&nested_prod, "SECRET=3").unwrap();
+        std::fs::write(root.join(".env.example"), "SECRET=placeholder").unwrap();
+        std::fs::write(root.join(".env.sample"), "SECRET=placeholder").unwrap();
+        std::fs::write(root.join(".env.template"), "SECRET=placeholder").unwrap();
+        std::fs::write(root.join("node_modules/pkg/.env"), "IGNORED=1").unwrap();
+        std::fs::write(root.join(".git/.env"), "IGNORED=1").unwrap();
+
+        let discovered = discover_repo_env_files(root);
+        assert!(discovered.contains(&root_env), "{discovered:?}");
+        assert!(discovered.contains(&root_local), "{discovered:?}");
+        assert!(discovered.contains(&nested_prod), "{discovered:?}");
+        assert!(!discovered.contains(&root.join(".env.example")));
+        assert!(!discovered.contains(&root.join(".env.sample")));
+        assert!(!discovered.contains(&root.join(".env.template")));
+        assert!(!discovered.contains(&root.join("node_modules/pkg/.env")));
+        assert!(!discovered.contains(&root.join(".git/.env")));
     }
 }

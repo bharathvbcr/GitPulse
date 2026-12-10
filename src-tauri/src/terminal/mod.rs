@@ -919,11 +919,11 @@ fn collect_proxy_secrets(
 }
 
 /// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
-/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
-/// process, so an ambient token never reaches an agent whose filesystem and
-/// network the sandbox is there to confine. A variable the caller named in
-/// `caller_env` is the launcher's deliberate grant (a provider key for the
-/// CLI being run) and stays. Classification is
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) a child PTY inherited from this
+/// process, so an ambient host token never leaks into agent or shell sessions
+/// (including `Native`, provider-owned `Contained`, and OS-sandboxed launches).
+/// A variable the caller named in `caller_env` is the launcher's deliberate
+/// grant (a provider key for the CLI being run) and stays. Classification is
 /// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
 fn scrub_inherited_credential_env(
     cmd: &mut CommandBuilder,
@@ -2451,6 +2451,10 @@ fn build_pty_command(
     for key in SCRUB_ENV_KEYS {
         cmd.env_remove(key);
     }
+    // Scrub inherited ambient credential variables on every PTY launch
+    // (Native, provider-owned Contained, OS-sandboxed Contained, and Container),
+    // preserving variables explicitly granted by the launcher in `env`.
+    scrub_inherited_credential_env(&mut cmd, env);
     for (key, value) in env.into_iter().flatten() {
         cmd.env(key, value);
     }
@@ -5375,7 +5379,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     } else {
         inner_pty.cmd
     };
-    if container_lane.is_none() {
+    let is_os_sandboxed = isolation
+        .as_ref()
+        .is_some_and(|spec| spec.owner.is_waylode_os_sandbox());
+    if container_lane.is_none() && !is_os_sandboxed {
         shell_integration::apply_to_default_shell(
             &mut cmd,
             &resolved,
@@ -14990,6 +14997,62 @@ mod tests {
             Some("/usr/bin")
         );
         assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
+    }
+
+    #[test]
+    fn build_pty_command_scrubs_ambient_credentials_for_all_launchers_and_preserves_caller_env() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("AWS_SECRET_ACCESS_KEY", "ambient-aws-secret")
+            .set("GH_TOKEN", "ambient-gh-token")
+            .set("OPENAI_API_KEY", "ambient-openai-key");
+        let home = tempfile::tempdir().unwrap();
+        let proc_env = PtyEnv::from_process();
+
+        for (program, is_shell) in [
+            ("claude", false),
+            ("codex", false),
+            ("agy", false),
+            ("grok", false),
+            ("/bin/sh", true),
+        ] {
+            let cmd = build_pty_command(program, is_shell, None, None, home.path(), &proc_env).cmd;
+            assert!(
+                cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none(),
+                "{program} must not inherit AWS_SECRET_ACCESS_KEY"
+            );
+            assert!(
+                cmd.get_env("GH_TOKEN").is_none(),
+                "{program} must not inherit GH_TOKEN"
+            );
+            assert!(
+                cmd.get_env("OPENAI_API_KEY").is_none(),
+                "{program} must not inherit OPENAI_API_KEY"
+            );
+
+            let granted = HashMap::from([(
+                "OPENAI_API_KEY".to_owned(),
+                "explicit-provider-key".to_owned(),
+            )]);
+            let cmd_with_grant = build_pty_command(
+                program,
+                is_shell,
+                None,
+                Some(&granted),
+                home.path(),
+                &proc_env,
+            )
+            .cmd;
+            assert!(cmd_with_grant.get_env("AWS_SECRET_ACCESS_KEY").is_none());
+            assert!(cmd_with_grant.get_env("GH_TOKEN").is_none());
+            assert_eq!(
+                cmd_with_grant
+                    .get_env("OPENAI_API_KEY")
+                    .and_then(|v| v.to_str()),
+                Some("explicit-provider-key"),
+                "{program} must preserve explicitly granted caller_env key"
+            );
+        }
     }
 
     #[test]
