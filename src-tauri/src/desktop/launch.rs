@@ -184,6 +184,10 @@ pub fn attach(app: &tauri::AppHandle) {
         primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
             super::serve_agent_deliver(&deliver_app, request)
         }));
+        let browser_app = app.clone();
+        primary.attach_browser_read(std::sync::Arc::new(move |request| {
+            crate::browser::commands::serve_browser_read(&browser_app, request)
+        }));
         primary.attach_awake_status(std::sync::Arc::new(super::awake::mailbox_status_json));
         primary.attach_awake_session(std::sync::Arc::new(|request| match request {
             super::instance::Request::AwakeSession {
