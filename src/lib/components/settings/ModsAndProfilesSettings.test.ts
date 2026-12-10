@@ -8,6 +8,7 @@ import type { InstalledModView, ModsState } from "../../mods/types";
 
 const mockModStore = vi.hoisted(() => {
   const initial: ModsState = {
+    sequence: 0,
     safeMode: false,
     safeModeReason: null,
     modsDir: "",
@@ -75,6 +76,7 @@ function sampleMod(): InstalledModView {
 
 beforeEach(() => {
   mockModStore.store?.set({
+    sequence: 0,
     safeMode: false,
     safeModeReason: null,
     modsDir: "",
@@ -94,6 +96,7 @@ describe("ModsSettingsSection", () => {
 
   it("disables and spins the Refresh button while loading", () => {
     mockModStore.store?.set({
+      sequence: 0,
       safeMode: false,
       safeModeReason: null,
       modsDir: "/mods",
@@ -108,6 +111,7 @@ describe("ModsSettingsSection", () => {
 
   it("renders the empty state once initialized with no mods", () => {
     mockModStore.store?.set({
+      sequence: 0,
       safeMode: false,
       safeModeReason: null,
       modsDir: "/mods",
@@ -122,6 +126,7 @@ describe("ModsSettingsSection", () => {
 
   it("renders an accessible aria-label on the uninstall icon button", () => {
     mockModStore.store?.set({
+      sequence: 0,
       safeMode: false,
       safeModeReason: null,
       modsDir: "/mods",
