@@ -74,7 +74,119 @@ describe("focus is visible when the system paints the colours", () => {
   });
 
   it("thickens the ring for a stated contrast preference", () => {
-    expect(block("@media (prefers-contrast: more)")).toContain("--ring-focus");
+    const more = block("@media (prefers-contrast: more)");
+    expect(more).toContain("--ring-focus");
+    expect(more).toContain(".gp-field-shell:focus-within");
+  });
+
+  it("places @media (forced-colors: active) outside @layer utilities so it beats unlayered component styles", () => {
+    const forcedStart = css.indexOf("@media (forced-colors: active)");
+    expect(forcedStart).toBeGreaterThan(-1);
+    // Verify forced-colors is at top-level (brace depth 0, not nested inside any @layer).
+    let depth = 0;
+    for (let i = 0; i < forcedStart; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") depth -= 1;
+    }
+    expect(depth).toBe(0);
+    const forced = block("@media (forced-colors: active)");
+    expect(forced).toContain(".gp-field-shell");
+  });
+
+  it("keeps a visible :focus-visible indicator on bare unwrapped text inputs while field primitives use a transparent outline", () => {
+    const bareStart = css.indexOf('input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible');
+    expect(bareStart).toBeGreaterThan(-1);
+    const bareRule = css.slice(bareStart, css.indexOf("}", bareStart) + 1);
+    expect(bareRule).toContain("outline: 2px solid rgb(var(--c-accent))");
+
+    const wrappedStart = css.indexOf("input:is(.gp-field, .gp-field-multi)");
+    expect(wrappedStart).toBeGreaterThan(bareStart);
+    const wrappedRule = css.slice(wrappedStart, css.indexOf("}", wrappedStart) + 1);
+    expect(wrappedRule).toContain(":is(.gp-field, .gp-field-multi, .gp-field-shell)");
+    expect(wrappedRule).toContain("outline: 2px solid transparent");
+  });
+
+  it("defines @utility gp-field-shell with focus border, focus-visible ring, and transparent inner input outline", () => {
+    const shell = block("@utility gp-field-shell {").replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(shell).toContain("border-color: var(--field-focus-edge);");
+    expect(shell).toContain("&:has(:is(input, textarea):focus-visible)");
+    expect(shell).toContain("box-shadow: var(--ring-focus);");
+    expect(shell).toContain("outline: 2px solid transparent;");
+    expect(shell).not.toMatch(/outline:\s*none/);
+  });
+
+  it("meets WCAG 2.2 SC 1.4.11 (3:1 non-text contrast) for --field-focus-edge in both dark and light themes", () => {
+    const srgbToLin = (c: number) => {
+      const s = c / 255;
+      return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    const luminance = ([r, g, b]: [number, number, number]) =>
+      0.2126 * srgbToLin(r) + 0.7152 * srgbToLin(g) + 0.0722 * srgbToLin(b);
+    const blend = (
+      fg: [number, number, number],
+      bg: [number, number, number],
+      alpha: number,
+    ): [number, number, number] => [
+      Math.round(fg[0] * alpha + bg[0] * (1 - alpha)),
+      Math.round(fg[1] * alpha + bg[1] * (1 - alpha)),
+      Math.round(fg[2] * alpha + bg[2] * (1 - alpha)),
+    ];
+    const contrast = (c1: [number, number, number], c2: [number, number, number]) => {
+      const l1 = luminance(c1);
+      const l2 = luminance(c2);
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const parseTriplet = (src: string, token: string): [number, number, number] => {
+      const m = new RegExp(`${token}:\\s*(\\d+)\\s+(\\d+)\\s+(\\d+);`).exec(src);
+      expect(m, `${token} missing`).not.toBeNull();
+      return [Number(m![1]), Number(m![2]), Number(m![3])];
+    };
+
+    for (const themeHeader of ["html.dark {", "html.light {"]) {
+      const theme = block(themeHeader);
+      const accent = parseTriplet(theme, "--c-accent");
+      const alphaMatch = /--field-focus-edge:\s*rgb\(var\(--c-accent\)\s*\/\s*(0?\.\d+|1)\);/.exec(theme);
+      expect(alphaMatch, `${themeHeader} --field-focus-edge missing`).not.toBeNull();
+      const alpha = Number(alphaMatch![1]);
+      for (const surfaceToken of ["--c-bg", "--c-surface", "--c-surface-hover"]) {
+        const bg = parseTriplet(theme, surfaceToken);
+        const ratio = contrast(blend(accent, bg, alpha), bg);
+        expect(ratio, `${themeHeader} --field-focus-edge vs ${surfaceToken}`).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it("adopts gp-field-shell and removes outline-none / outline: none across all six affected composite inputs", () => {
+    const cases: Array<{ rel: string; marker: string; styleCheck?: RegExp }> = [
+      { rel: "../components/UnifiedPatchView.svelte", marker: 'aria-label="Filter changed files"' },
+      { rel: "../components/BrowserElementPicker.svelte", marker: 'data-testid="browser-pick-search"' },
+      { rel: "../components/TurnCheckpointsPanel.svelte", marker: 'aria-label="Filter turn checkpoints"' },
+      { rel: "../components/TerminalSession.svelte", marker: 'aria-label="Find in terminal"' },
+      {
+        rel: "../components/TaskDuePicker.svelte",
+        marker: 'data-testid="task-due-phrase"',
+        styleCheck: /\.phrase\s*\{[^}]*outline\s*:\s*none/,
+      },
+      {
+        rel: "../components/mavi/MaviNewThread.svelte",
+        marker: 'class="mavi-hero ',
+        styleCheck: /\.mavi-hero-input\s*\{[^}]*outline\s*:\s*none/,
+      },
+    ];
+
+    for (const { rel, marker, styleCheck } of cases) {
+      const src = readFileSync(new URL(rel, import.meta.url), "utf8");
+      const at = src.indexOf(marker);
+      expect(at, `${rel} missing ${marker}`).toBeGreaterThan(-1);
+      const windowStart = Math.max(0, at - 600);
+      const windowEnd = Math.min(src.length, at + 1000);
+      const snippet = src.slice(windowStart, windowEnd);
+      expect(snippet, `${rel} should adopt gp-field-shell`).toContain("gp-field-shell");
+      expect(snippet, `${rel} should not suppress input focus with outline-none`).not.toContain("outline-none");
+      if (styleCheck) {
+        expect(src, `${rel} should not suppress input focus with outline: none`).not.toMatch(styleCheck);
+      }
+    }
   });
 });
 
