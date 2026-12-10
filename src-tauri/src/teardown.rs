@@ -57,6 +57,9 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // Restore any agent child processes placed into OS background throttle and
     // remove `<config>/steward/active.json` before stopping Manvi workers.
     crate::harness::steward::shutdown();
+    // Stop the local approval broker and unlink `approval-broker.sock` so no
+    // stale socket remains after exit.
+    crate::alerts::approval_broker::shutdown_desktop_broker();
     // Managed runs in a hosted Manvi are stopped or left as the quit chose
     // (an exit nobody was asked about leaves them, like the terminals'), and
     // the connection to it is closed. Never the server: it is not procguard's
