@@ -915,6 +915,15 @@
   {#if branch.is_gone}
     <span class="gp-chip font-mono shrink-0" data-size="inline" data-tone="danger">gone</span>
   {/if}
+  {#if !branch.is_remote && branch.worktree_path && !branch.is_current}
+    <span
+      class="gp-chip font-mono shrink-0"
+      data-size="inline"
+      data-tone="accent"
+      data-testid="branch-worktree-chip"
+      title="Checked out in worktree: {branch.worktree_path}"
+    >wt</span>
+  {/if}
   <!-- The multi-line rows print the actual commit age and tint it when
        stale, so a separate "stale" chip would say the same thing twice and
        less precisely — and it would say it in the one place that costs the

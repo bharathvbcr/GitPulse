@@ -20,6 +20,7 @@ export interface BranchInfo {
   deletions: number;
   files_changed: number;
   compared_to?: string | null;
+  worktree_path?: string | null;
 }
 
 export interface DeadbranchConfig {
