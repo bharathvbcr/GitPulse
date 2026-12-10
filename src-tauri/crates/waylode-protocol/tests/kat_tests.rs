@@ -1142,6 +1142,41 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
             oldest_available_seq: 100,
             latest_seq: 356,
         },
+        ControlPlaneEvent::PtyOutput {
+            session_key: "sess_1".to_string(),
+            chunk_seq: 42,
+            data_b64: "G1szMm1vayBbMjAwXVsMG1cbg==".to_string(),
+        },
+        ControlPlaneEvent::PtyInput {
+            session_key: "sess_1".to_string(),
+            consent_grant_id: "ptyc_0123456789abcdef0123456789abcdef".to_string(),
+            data_b64: "bHMgLWxhCg==".to_string(),
+            step_up: SignedApprovalDecision {
+                host_id: "dev_host_01".to_string(),
+                ticket_id: "ptyc_0123456789abcdef0123456789abcdef".to_string(),
+                input_sha256: digest.clone(),
+                decision: ApprovalDecisionKind::AllowOnce,
+                nonce: "pty-nonce-1".to_string(),
+                issued_at: NOW,
+                expires_at: NOW + 60,
+                device_id: "dev_mobile_01".to_string(),
+                sig_p256_der_b64: "MEUCIQDfakep256sig==".to_string(),
+            },
+        },
+        ControlPlaneEvent::PtyTranscriptReq {
+            request_id: "tr_req_1".to_string(),
+            session_key: "sess_1".to_string(),
+            max_bytes: 65_536,
+            redact: true,
+        },
+        ControlPlaneEvent::PtyTranscriptResp {
+            request_id: "tr_req_1".to_string(),
+            session_key: "sess_1".to_string(),
+            data_b64: "aGVsbG8K".to_string(),
+            truncated: false,
+            redacted: true,
+            error: None,
+        },
     ];
 
     for event in events {

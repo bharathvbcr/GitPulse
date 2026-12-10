@@ -16,6 +16,8 @@
 
 #[cfg(unix)]
 use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+#[cfg(unix)]
+use crate::terminal::{TranscriptRead, MAX_TRANSCRIPT_TAIL_BYTES};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::io::BufReader;
@@ -29,6 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
+#[cfg(unix)]
+use waylode_protocol::wire::ControlPlaneEvent;
 
 /// Mirrors `HANDOFF_GRACE` in `src-tauri/src/terminal/host/server.rs`.
 pub const HANDOFF_GRACE: Duration = Duration::from_millis(250);
@@ -199,6 +203,204 @@ impl PtydHandoffCoordinator {
             released_prior_link,
             handoff_grace_ms: HANDOFF_GRACE.as_millis() as u64,
             detach_warning,
+        }
+    }
+
+    /// Fetches bounded read-only scrollback from the daemon's held `waylode-ptyd`
+    /// socket via [`Request::Transcript`] without attaching or altering Desktop
+    /// terminal dimensions.
+    #[cfg(unix)]
+    pub fn fetch_transcript_event(
+        &self,
+        request_id: &str,
+        session_key: &str,
+        max_bytes: usize,
+        redact: bool,
+        io_timeout: Duration,
+    ) -> ControlPlaneEvent {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = guard.next_id.max(2);
+        guard.next_id = id + 1;
+        let Some(stream) = guard.link.as_mut() else {
+            return ControlPlaneEvent::PtyTranscriptResp {
+                request_id: request_id.to_string(),
+                session_key: session_key.to_string(),
+                data_b64: String::new(),
+                truncated: false,
+                redacted: redact,
+                error: Some("daemon does not hold an active waylode-ptyd link".into()),
+            };
+        };
+        fetch_ptyd_transcript_over_socket(
+            stream,
+            id,
+            request_id,
+            session_key,
+            max_bytes,
+            redact,
+            io_timeout,
+        )
+    }
+}
+
+/// Issues a read-only [`Request::Transcript`] over an established `waylode-ptyd`
+/// Unix socket (clamping `max_bytes` to [`MAX_TRANSCRIPT_TAIL_BYTES`]) and maps
+/// the [`TranscriptRead`] reply into [`ControlPlaneEvent::PtyTranscriptResp`].
+///
+/// Never calls `Attach` or `Resize`, preserving Desktop terminal geometry.
+#[cfg(unix)]
+pub fn fetch_ptyd_transcript_over_socket(
+    stream: &mut UnixStream,
+    envelope_id: u64,
+    request_id: &str,
+    session_key: &str,
+    max_bytes: usize,
+    redact: bool,
+    io_timeout: Duration,
+) -> ControlPlaneEvent {
+    let clamped = max_bytes.clamp(1, MAX_TRANSCRIPT_TAIL_BYTES);
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+
+    let envelope = Envelope {
+        id: envelope_id,
+        request: Request::Transcript {
+            session: session_key.to_string(),
+            max_bytes: clamped,
+            redact,
+            run_id: None,
+        },
+    };
+    if let Err(err) = proto::write_frame(stream, &envelope, &[]) {
+        return ControlPlaneEvent::PtyTranscriptResp {
+            request_id: request_id.to_string(),
+            session_key: session_key.to_string(),
+            data_b64: String::new(),
+            truncated: false,
+            redacted: redact,
+            error: Some(format!("write transcript request failed: {err}")),
+        };
+    }
+
+    let cloned = match stream.try_clone() {
+        Ok(s) => s,
+        Err(err) => {
+            return ControlPlaneEvent::PtyTranscriptResp {
+                request_id: request_id.to_string(),
+                session_key: session_key.to_string(),
+                data_b64: String::new(),
+                truncated: false,
+                redacted: redact,
+                error: Some(format!("clone ptyd stream failed: {err}")),
+            };
+        }
+    };
+    let mut reader = BufReader::new(cloned);
+
+    loop {
+        match proto::read_frame(&mut reader) {
+            Ok(Some((header, _payload))) => {
+                let frame: HostFrame = match proto::decode(&header) {
+                    Ok(f) => f,
+                    Err(err) => {
+                        return ControlPlaneEvent::PtyTranscriptResp {
+                            request_id: request_id.to_string(),
+                            session_key: session_key.to_string(),
+                            data_b64: String::new(),
+                            truncated: false,
+                            redacted: redact,
+                            error: Some(format!("decode ptyd transcript reply failed: {err}")),
+                        };
+                    }
+                };
+                match frame {
+                    HostFrame::Reply {
+                        id,
+                        ok: Some(val),
+                        error: None,
+                    } if id == envelope_id => {
+                        return match serde_json::from_value::<TranscriptRead>(val) {
+                            Ok(TranscriptRead::Found(tail)) => {
+                                ControlPlaneEvent::PtyTranscriptResp {
+                                    request_id: request_id.to_string(),
+                                    session_key: session_key.to_string(),
+                                    data_b64: tail.data_b64,
+                                    truncated: tail.truncated,
+                                    redacted: tail.redacted,
+                                    error: None,
+                                }
+                            }
+                            Ok(TranscriptRead::Missing) => ControlPlaneEvent::PtyTranscriptResp {
+                                request_id: request_id.to_string(),
+                                session_key: session_key.to_string(),
+                                data_b64: String::new(),
+                                truncated: false,
+                                redacted: redact,
+                                error: None,
+                            },
+                            Ok(
+                                TranscriptRead::Unreadable { reason }
+                                | TranscriptRead::Reused { reason }
+                                | TranscriptRead::Unavailable { reason },
+                            ) => ControlPlaneEvent::PtyTranscriptResp {
+                                request_id: request_id.to_string(),
+                                session_key: session_key.to_string(),
+                                data_b64: String::new(),
+                                truncated: false,
+                                redacted: redact,
+                                error: Some(reason),
+                            },
+                            Err(err) => ControlPlaneEvent::PtyTranscriptResp {
+                                request_id: request_id.to_string(),
+                                session_key: session_key.to_string(),
+                                data_b64: String::new(),
+                                truncated: false,
+                                redacted: redact,
+                                error: Some(format!("parse TranscriptRead failed: {err}")),
+                            },
+                        };
+                    }
+                    HostFrame::Reply {
+                        id,
+                        error: Some(reason),
+                        ..
+                    } if id == envelope_id => {
+                        return ControlPlaneEvent::PtyTranscriptResp {
+                            request_id: request_id.to_string(),
+                            session_key: session_key.to_string(),
+                            data_b64: String::new(),
+                            truncated: false,
+                            redacted: redact,
+                            error: Some(reason),
+                        };
+                    }
+                    // Skip unrelated async frames (e.g. Output/Notice) while awaiting our Reply.
+                    _ => continue,
+                }
+            }
+            Ok(None) => {
+                return ControlPlaneEvent::PtyTranscriptResp {
+                    request_id: request_id.to_string(),
+                    session_key: session_key.to_string(),
+                    data_b64: String::new(),
+                    truncated: false,
+                    redacted: redact,
+                    error: Some("unexpected EOF while awaiting ptyd transcript reply".into()),
+                };
+            }
+            Err(err) => {
+                return ControlPlaneEvent::PtyTranscriptResp {
+                    request_id: request_id.to_string(),
+                    session_key: session_key.to_string(),
+                    data_b64: String::new(),
+                    truncated: false,
+                    redacted: redact,
+                    error: Some(format!("read ptyd transcript reply failed: {err}")),
+                };
+            }
         }
     }
 }

@@ -358,10 +358,32 @@ export type ControlPlaneEvent =
     }
   | {
       readonly type: "pty_output";
-      readonly host_epoch: number;
-      readonly seq: number;
       readonly session_key: string;
-      readonly chunk_b64: string;
+      readonly chunk_seq: number;
+      readonly data_b64: string;
+    }
+  | {
+      readonly type: "pty_input";
+      readonly session_key: string;
+      readonly consent_grant_id: string;
+      readonly data_b64: string;
+      readonly step_up: SignedApprovalDecision;
+    }
+  | {
+      readonly type: "pty_transcript_req";
+      readonly request_id: string;
+      readonly session_key: string;
+      readonly max_bytes: number;
+      readonly redact: boolean;
+    }
+  | {
+      readonly type: "pty_transcript_resp";
+      readonly request_id: string;
+      readonly session_key: string;
+      readonly data_b64: string;
+      readonly truncated: boolean;
+      readonly redacted: boolean;
+      readonly error?: string;
     }
   | {
       readonly type: "revocation_list_update";

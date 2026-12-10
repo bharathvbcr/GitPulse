@@ -1891,3 +1891,197 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn wire_pty_input_event_verifies_through_pty_input_gate_and_lossy_buffer_emits_pty_output() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+
+    let gate = PtyInputGate::new("host-1", true, RemoteApprovalPolicy::StepUp);
+    let consent = gate
+        .grant_desktop_consent("sess-pty-wire", "mob-iphone-1", 120, now)
+        .expect("desktop consent granted");
+
+    let payload = b"cargo test\r";
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let payload_hash = sha256_hex(payload);
+
+    let step_up = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &consent.token_id,
+        &payload_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "wire-nonce-1",
+        now - 5,
+        now + 30,
+    )
+    .unwrap();
+
+    let wire_event = ControlPlaneEvent::PtyInput {
+        session_key: "sess-pty-wire".into(),
+        consent_grant_id: consent.token_id.clone(),
+        data_b64: payload_b64,
+        step_up,
+    };
+
+    let req = SignedPtyInputRequest::from_wire_event(&wire_event)
+        .expect("PtyInput converts to SignedPtyInputRequest");
+    let authorized = gate
+        .authorize_input(&req, &mob_cert, &rev_cache, now)
+        .expect("wire PtyInput must pass PtyInputGate::authorize_input");
+    assert_eq!(authorized, payload);
+
+    // Replay of the exact same wire frame must be rejected.
+    assert_eq!(
+        gate.authorize_input(&req, &mob_cert, &rev_cache, now),
+        Err(PtyGateDenial::NonceReplayed)
+    );
+
+    // Live output streaming via LossyPtyStreamBuffer emits bounded PtyOutput frames.
+    let mut buf = LossyPtyStreamBuffer::new(2);
+    let mut seq = 1u64;
+    let burst = vec![b'A'; MAX_PTY_CHUNK_BYTES * 3];
+    buf.push(&burst);
+    assert_eq!(buf.dropped_chunks(), 1);
+    let events = buf.drain_pty_output_events("sess-pty-wire", &mut seq);
+    assert_eq!(events.len(), 2);
+    assert_eq!(seq, 3);
+    match &events[0] {
+        ControlPlaneEvent::PtyOutput {
+            session_key,
+            chunk_seq,
+            data_b64,
+        } => {
+            assert_eq!(session_key, "sess-pty-wire");
+            assert_eq!(*chunk_seq, 1);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data_b64)
+                .unwrap();
+            assert_eq!(decoded.len(), MAX_PTY_CHUNK_BYTES);
+        }
+        other => panic!("expected PtyOutput, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ptyd_handoff_fetches_bounded_transcript_without_attach_or_resize() {
+    use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+    use crate::terminal::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("ptyd-transcript-test.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        // 1. Hello handshake
+        let (hdr, _) = proto::read_frame(&mut reader).unwrap().unwrap();
+        let env: Envelope = proto::decode(&hdr).unwrap();
+        assert!(matches!(env.request, Request::Hello { .. }));
+        let hello = HostFrame::Reply {
+            id: env.id,
+            ok: Some(
+                serde_json::to_value(Hello {
+                    protocol: PROTOCOL,
+                    build: "test".into(),
+                    pid: 1234,
+                    sessions: 1,
+                })
+                .unwrap(),
+            ),
+            error: None,
+        };
+        proto::write_frame(&mut stream, &hello, &[]).unwrap();
+
+        // 2. Expect strictly Request::Transcript (never Attach or Resize)
+        let (hdr, _) = proto::read_frame(&mut reader).unwrap().unwrap();
+        let env: Envelope = proto::decode(&hdr).unwrap();
+        match env.request {
+            Request::Transcript {
+                session,
+                max_bytes,
+                redact,
+                run_id,
+            } => {
+                assert_eq!(session, "term-1");
+                assert_eq!(max_bytes, MAX_TRANSCRIPT_TAIL_BYTES);
+                assert!(redact);
+                assert!(run_id.is_none());
+            }
+            other => panic!("expected Request::Transcript, got {other:?}"),
+        }
+
+        let sample = "\x1b[32mPASS\x1b[0m all tests 🚀\n";
+        let tail = TranscriptTail {
+            data_b64: base64::engine::general_purpose::STANDARD.encode(sample.as_bytes()),
+            bytes: sample.len(),
+            retained: sample.len() as u64,
+            total_bytes: sample.len() as u64,
+            truncated: false,
+            rotated: false,
+            clipped: false,
+            gap_markers: 0,
+            unrecorded_bytes: 0,
+            redacted: true,
+            live: true,
+            settled: true,
+            recording_error: None,
+            run_id: None,
+        };
+        let reply = HostFrame::Reply {
+            id: env.id,
+            ok: Some(serde_json::to_value(TranscriptRead::Found(tail)).unwrap()),
+            error: None,
+        };
+        proto::write_frame(&mut stream, &reply, &[]).unwrap();
+    });
+
+    let coordinator = PtydHandoffCoordinator::new();
+    coordinator.on_desktop_disconnected();
+    coordinator
+        .daemon_attach_ptyd(&sock_path, "test", Duration::from_secs(2))
+        .expect("daemon attached to mock ptyd");
+
+    // Request larger than MAX_TRANSCRIPT_TAIL_BYTES to confirm host clamps it.
+    let resp = coordinator.fetch_transcript_event(
+        "req-tr-1",
+        "term-1",
+        MAX_TRANSCRIPT_TAIL_BYTES * 4,
+        true,
+        Duration::from_secs(2),
+    );
+    match resp {
+        ControlPlaneEvent::PtyTranscriptResp {
+            request_id,
+            session_key,
+            data_b64,
+            truncated,
+            redacted,
+            error,
+        } => {
+            assert_eq!(request_id, "req-tr-1");
+            assert_eq!(session_key, "term-1");
+            assert!(!truncated);
+            assert!(redacted);
+            assert!(error.is_none());
+            let decoded = String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data_b64)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded, "\x1b[32mPASS\x1b[0m all tests 🚀\n");
+        }
+        other => panic!("expected PtyTranscriptResp, got {other:?}"),
+    }
+
+    server.join().unwrap();
+}
