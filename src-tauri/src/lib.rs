@@ -1117,6 +1117,8 @@ pub fn run() {
             // Wave-3 endpoints (12)
             tool_config::cmd_custom_launchers_list,
             tool_config::cmd_custom_launchers_save,
+            tool_config::cmd_imported_mcp_servers_list,
+            tool_config::cmd_imported_mcp_servers_save,
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_promote,
@@ -1126,6 +1128,7 @@ pub fn run() {
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::importers::cmd_workspace_import_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

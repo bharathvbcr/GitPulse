@@ -743,7 +743,8 @@ pub(crate) fn spawn_acp_driver(
                 let _ = msg_tx.send(super::session::Msg::Exit((err.to_string(), false)));
                 return;
             }
-            let sess = match client.new_session(cwd, Vec::new()).await {
+            let mcp_servers = crate::tool_config::imported_acp_mcp_servers();
+            let sess = match client.new_session(cwd, mcp_servers).await {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
