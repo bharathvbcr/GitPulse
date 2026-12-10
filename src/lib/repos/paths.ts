@@ -1,4 +1,4 @@
-import { disambiguateSuffixes } from "../codeintel/codeMap";
+import { disambiguateSuffixes } from "../codeintel/labelDisambiguation";
 
 export interface PathIdentityOptions {
   caseInsensitive: boolean;

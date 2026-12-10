@@ -69,21 +69,25 @@ export function gitpulseManualChunk(id: string): string | undefined {
 }
 
 /** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export function gitpulseBundleBudget(): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    enforce: "post",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
+            );
+          }
         }
-      }
+      },
     },
   };
 }
@@ -161,8 +165,13 @@ export default defineConfig({
     // WKWebView/WebKitGTK follow the system WebKit, WebView2 follows Edge.
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
-    rollupOptions: {
+    rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
+      experimental: {
+        // Prevent Rolldown's post-splitting optimizer from inlining shared
+        // chunks back into the `main` entry chunk and breaching the ceiling.
+        chunkOptimization: false,
+      },
       output: {
         manualChunks: gitpulseManualChunk,
       },

@@ -56,8 +56,12 @@ import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
-import { isAgentFilter, type AgentFilter } from "../agents/plane";
-import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
+import {
+  isAgentFilter,
+  isAgentGroupMode,
+  type AgentFilter,
+  type AgentGroupMode,
+} from "../agents/helpers";
 import {
   DEFAULT_TAB_WIDTH,
   isDiffLayout,

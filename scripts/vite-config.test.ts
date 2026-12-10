@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  gitpulseBundleBudget,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
   tauriHotUpdateDecision,
@@ -75,6 +76,49 @@ describe("gitpulseTauriFullReload", () => {
     expect(plugin.name).toBe("gitpulse-tauri-full-reload");
     expect(plugin.hotUpdate).toMatchObject({ order: "pre" });
     expect(plugin.handleHotUpdate).toBeUndefined();
+  });
+});
+
+describe("gitpulseBundleBudget", () => {
+  it("runs in the post-hook phase so Vite preload metadata is measured", () => {
+    const plugin = gitpulseBundleBudget();
+    expect(plugin.name).toBe("gitpulse-bundle-budget");
+    expect(plugin.apply).toBe("build");
+    expect(plugin.enforce).toBe("post");
+    expect(plugin.generateBundle).toMatchObject({ order: "post" });
+    expect(typeof (plugin.generateBundle as { handler?: unknown })?.handler).toBe("function");
+  });
+
+  it("allows chunks at or below 640,000 bytes and fails when a chunk exceeds the ceiling", () => {
+    const plugin = gitpulseBundleBudget();
+    const hook = plugin.generateBundle as {
+      order: "post";
+      handler: (this: { error: (message: string) => never }, options: unknown, bundle: Record<string, unknown>) => void;
+    };
+    const okError = vi.fn();
+    hook.handler.call(
+      { error: okError as unknown as (message: string) => never },
+      {},
+      {
+        "assets/main-ok.js": { type: "chunk", fileName: "assets/main-ok.js", code: "a".repeat(640_000) },
+        "assets/style.css": { type: "asset", fileName: "assets/style.css", source: "b".repeat(700_000) },
+      },
+    );
+    expect(okError).not.toHaveBeenCalled();
+
+    const failError = vi.fn((message: string) => {
+      throw new Error(message);
+    });
+    expect(() =>
+      hook.handler.call(
+        { error: failError as unknown as (message: string) => never },
+        {},
+        {
+          "assets/main-big.js": { type: "chunk", fileName: "assets/main-big.js", code: "a".repeat(640_001) },
+        },
+      ),
+    ).toThrow("production chunk assets/main-big.js is 640001 bytes; the GitPulse limit is 640000 bytes");
+    expect(failError).toHaveBeenCalledTimes(1);
   });
 });
 

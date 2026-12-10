@@ -214,3 +214,49 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
   });
 });
+
+describe("entry-chunk budget: startup utilities stay decoupled from off-startup graphs, plane, and RPC clients", () => {
+  it("src/lib/repos/paths.ts imports disambiguateSuffixes from the leaf seam, never the codeMap barrel", () => {
+    const pathsSource = readFileSync(join(src, "lib/repos/paths.ts"), "utf8");
+    const staticCodeMap = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*codeintel\/codeMap["']/m;
+    expect(pathsSource).not.toMatch(staticCodeMap);
+    expect(pathsSource).toMatch(/from\s+["'][^"']*codeintel\/labelDisambiguation["']/);
+  });
+
+  it("startup-bundled components and modules never statically import codeintel/client", () => {
+    const startupModules = [
+      "lib/components/CommitComposer.svelte",
+      "lib/tools/onboardingStore.ts",
+      "lib/codeintel/autoInit.ts",
+      "lib/codeintel/liveIndex.ts",
+      "lib/codeintel/previewStore.ts",
+      "lib/codeintel/workspaceSync.ts",
+      "lib/codeintel/suspectsQuery.ts",
+    ];
+    const staticClientImport =
+      /^\s*import\s+(?!type\b)[^;]*?from\s+["'](?:\.\.?\/)*(?:codeintel\/)?client["']/m;
+    const offenders = startupModules.filter((rel) => {
+      const text = readFileSync(join(src, rel), "utf8");
+      return staticClientImport.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
+
+  it("startup header and store modules never statically import agents/plane at runtime", () => {
+    const startupAgentModules = [
+      "lib/stores/interfaceStore.ts",
+      "lib/components/ViewBar.svelte",
+      "lib/components/RepoTabBar.svelte",
+      "lib/agents/headerPlane.ts",
+      "lib/agents/repoAttention.ts",
+      "lib/agents/store.ts",
+    ];
+    const staticPlaneImport =
+      /^\s*import\s+(?!type\b)[^;]*?from\s+["'](?:\.\.?\/)*(?:agents\/)?plane["']/m;
+    const offenders = startupAgentModules.filter((rel) => {
+      const text = readFileSync(join(src, rel), "utf8");
+      return staticPlaneImport.test(text);
+    });
+    expect(offenders).toEqual([]);
+  });
+});
