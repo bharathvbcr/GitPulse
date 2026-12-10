@@ -177,7 +177,7 @@
   import type { AgentOscStatus } from "../terminal/commandBlocks";
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
-  import { getCollisionRisk } from "../insights/client";
+  import { subscribeTerminalCollisionRisk } from "../insights/collisionStream";
   import type { CollisionRisk } from "../insights/types";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
@@ -1970,22 +1970,9 @@
       collisionSummary = null;
       return;
     }
-    let cancelled = false;
-    const poll = () => {
-      void getCollisionRisk(here)
-        .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
-        })
-        .catch(() => {
-          if (!cancelled) collisionSummary = null;
-        });
-    };
-    poll();
-    const stopTimer = createAdaptiveTimer(poll, 15_000);
-    return () => {
-      cancelled = true;
-      stopTimer();
-    };
+    return subscribeTerminalCollisionRisk(here, (risk) => {
+      collisionSummary = risk;
+    });
   });
 
   // Reads the live limit, so raising it in Settings lets a waiting task

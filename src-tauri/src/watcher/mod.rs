@@ -1596,11 +1596,13 @@ pub fn start_watch(
         repo_path,
         scope,
         move |payload| {
+            crate::insights::collision_push::notify_repo_changed(&payload.path);
             if let Err(e) = app.emit("repo-changed", &payload) {
                 log::warn!(target: "watcher", "repo-changed emit failed for {}: {e}", payload.path);
             }
         },
         move |payload| {
+            crate::insights::collision_push::notify_repo_removed(&payload.path);
             if let Err(e) = gone_app.emit("repo-gone", &payload) {
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }

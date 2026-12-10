@@ -376,6 +376,91 @@ impl CollisionMemo {
             list_age,
         )
     }
+
+    /// The repo-wide collision scan for `repo_path`, sharing the memoized
+    /// worktree listing and shared status cells with edit hooks and MCP facets.
+    ///
+    /// Positive file overlaps and shared worktrees are always re-read directly
+    /// before being returned so stale memory never reports a false overlap.
+    pub(crate) fn risk_for_repo(
+        &self,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+    ) -> MemoizedCollision {
+        let key = memo_key(repo_path);
+        let oldest = AtomicU64::new(0);
+        let (mut risk, list_age) =
+            self.assemble_repo(&key, repo_path, observation, deadline, &oldest, &[]);
+
+        if !risk.ok
+            && list_age > Duration::ZERO
+            && !deadline.is_some_and(worktree::ScanDeadline::expired)
+        {
+            self.lists.forget(&key);
+            risk = self
+                .assemble_repo(&key, repo_path, observation, deadline, &oldest, &[])
+                .0;
+        }
+
+        // Never serve positive file overlaps without re-reading contended
+        // worktrees.
+        let mut contended: Vec<String> = risk
+            .items
+            .iter()
+            .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
+            .chain(risk.shared_worktrees.iter().map(|wt| wt.path.clone()))
+            .collect();
+        contended.sort();
+        contended.dedup();
+        if !contended.is_empty() {
+            risk = self
+                .assemble_repo(&key, repo_path, observation, deadline, &oldest, &contended)
+                .0;
+        }
+
+        super::attach_file_claims(&mut risk, repo_path, None);
+        MemoizedCollision {
+            risk,
+            age_ms: oldest.load(Ordering::Relaxed),
+        }
+    }
+
+    fn assemble_repo(
+        &self,
+        key: &str,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+        oldest: &AtomicU64,
+        refresh: &[String],
+    ) -> (CollisionRisk, Duration) {
+        let ttl = self.ttl;
+        let (listed, list_age) = self.listing(key, repo_path);
+        oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
+        let list = match listed {
+            Ok(list) => list,
+            Err(error) => return (empty_collisions(error.into_message()), list_age),
+        };
+        let read = |path: &str, scan_deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+            let now = Instant::now();
+            let read = if refresh.iter().any(|named| named == path) {
+                read_cancel::without_reuse(|| changed_paths_since(path, scan_deadline, now))?
+            } else {
+                let not_before = now.checked_sub(ttl).unwrap_or(now);
+                read_cancel::with_reuse_unchanged(|| {
+                    changed_paths_since(path, scan_deadline, not_before)
+                })?
+            };
+            oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
+            Ok((read.paths, read.truncated))
+        };
+        let live = live_in(observation, &list);
+        (
+            collision_from_list_reading(&list, &live, deadline, &read, CollisionScope::default()),
+            list_age,
+        )
+    }
 }
 
 /// The key a repository's memory is kept under: its common git directory when
@@ -403,7 +488,23 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// is young enough. Only the running app calls this: a hook process has no
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
-    shared().risk_for_path(repo_path, path, &live_sessions::observe())
+    let observed = live_sessions::latest_or_observe();
+    let mut result = shared().risk_for_path(repo_path, path, &observed.observation);
+    result.age_ms = result.age_ms.max(observed.age.as_millis() as u64);
+    result
+}
+
+/// Repo-wide collision risk answered from the app's [`CollisionMemo`] and the
+/// published live-session snapshot, with contended worktrees always re-read
+/// before reporting a positive overlap.
+pub fn collision_risk_memoized(
+    repo_path: &str,
+    deadline: Option<&worktree::ScanDeadline>,
+) -> MemoizedCollision {
+    let observed = live_sessions::latest_or_observe();
+    let mut result = shared().risk_for_repo(repo_path, &observed.observation, deadline);
+    result.age_ms = result.age_ms.max(observed.age.as_millis() as u64);
+    result
 }
 
 #[cfg(test)]
