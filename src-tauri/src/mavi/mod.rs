@@ -28,13 +28,14 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod policy_broker;
 pub mod session;
 pub mod ssh;
 pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
-pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
+pub use wire::{MaviAttachmentInfo, MaviAttachmentInput, MaviRequestPayloadPage};
 
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
@@ -386,9 +387,10 @@ fn start(
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
             let cmd = if let Some(args) = &claude_command_args {
+                let gated_args = policy_broker::prepare_claude_launch(&request.mode, args.clone())?;
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
+                command.args(&gated_args).current_dir(&root_text);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -555,18 +557,21 @@ fn start(
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
+            let wrapper = policy_broker::prepare_command_gate_wrapper(root, &mode)?;
+            let (program, _) = resolve("codex")?;
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
+            cfg.env.extend(wrapper.env);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
             Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
         }
         MaviBackend::Acp => {
+            policy_broker::validate_acp_mode(&mode, request.acknowledged)?;
             let launcher_id = request
                 .launcher_id
                 .as_deref()
@@ -586,10 +591,12 @@ fn start(
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("ACP requires a local worktree."));
             };
+            let wrapper = policy_broker::prepare_command_gate_wrapper(root, &mode)?;
             let cwd = root.clone();
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            cfg.env.extend(wrapper.env);
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
@@ -721,6 +728,28 @@ pub async fn cmd_mavi_inspect_attachments(
     paths: Vec<String>,
 ) -> Result<Vec<MaviAttachmentInfo>, IpcError> {
     off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
+}
+
+/// Serves a bounded, secret-redacted page of an open permission request's
+/// host-held raw payload so oversized or redacted inputs can be inspected
+/// safely before answering.
+#[tauri::command(async)]
+pub async fn cmd_mavi_inspect_request(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    request_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<MaviRequestPayloadPage, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let offset = offset.unwrap_or(0);
+        let limit = limit.unwrap_or(wire::DEFAULT_INSPECT_PAGE_BYTES);
+        Ok(state
+            .get(&id)?
+            .inspect_request(&request_id, offset, limit)?)
+    })
+    .await
 }
 
 /// Answers one permission request with `allow` or `deny`.

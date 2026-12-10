@@ -384,6 +384,55 @@ function onUser(state: ThreadState, line: Json): void {
   }
 }
 
+function parseRiskVerdict(raw: unknown): import("./types").ApprovalRiskVerdict | null {
+  const v = obj(raw);
+  if (!v) return null;
+  const status = str(v.status);
+  if (
+    status !== "allowed" &&
+    status !== "demoted" &&
+    status !== "granted" &&
+    status !== "widened" &&
+    status !== "degraded" &&
+    status !== "warned" &&
+    status !== "blocked" &&
+    status !== "unchecked"
+  ) {
+    return null;
+  }
+  return {
+    status,
+    checked: v.checked === true,
+    target: str(v.target) ?? "",
+    rule: str(v.rule) ?? "",
+    severity: str(v.severity) ?? "",
+    reason: str(v.reason) ?? "",
+    detail: str(v.detail) ?? "",
+    detailCode: str(v.detailCode) ?? str(v.detail_code) ?? "",
+    highRisk: v.highRisk === true || v.high_risk === true,
+    blocks: v.blocks === true,
+  };
+}
+
+function parseCanonicalApproval(raw: unknown): import("./types").CanonicalApprovalPayload | null {
+  const c = obj(raw);
+  if (!c) return null;
+  const riskVerdict = parseRiskVerdict(c.riskVerdict ?? c.risk_verdict);
+  if (!riskVerdict) return null;
+  const rawArgv = arr(c.argv);
+  const argv = rawArgv.length > 0 ? rawArgv.map((item) => str(item)).filter((item): item is string => item !== null) : null;
+  return {
+    toolName: str(c.toolName) ?? str(c.tool_name) ?? "",
+    command: str(c.command),
+    argv: argv && argv.length > 0 ? argv : null,
+    filePath: str(c.filePath) ?? str(c.file_path),
+    riskVerdict,
+    totalBytes: num(c.totalBytes) ?? num(c.total_bytes) ?? 0,
+    redacted: c.redacted === true,
+    hiddenReason: str(c.hiddenReason) ?? str(c.hidden_reason),
+  };
+}
+
 function onControlRequest(state: ThreadState, line: Json): void {
   const request = obj(line.request);
   const requestId = str(line.request_id);
@@ -393,6 +442,7 @@ function onControlRequest(state: ThreadState, line: Json): void {
   // The host withholds an input too large (or unsafe) to show; it still
   // answers with the agent's real input.
   const hidden = typeof sent.mavi_input_hidden === "string";
+  const canonical = parseCanonicalApproval(request.mavi_approval);
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
@@ -400,7 +450,8 @@ function onControlRequest(state: ThreadState, line: Json): void {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
-    ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(hidden ? { hiddenBytes: num(sent.bytes) ?? canonical?.totalBytes ?? 0 } : {}),
+    ...(canonical ? { canonical } : {}),
   };
 }
 

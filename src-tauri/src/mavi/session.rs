@@ -955,6 +955,35 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        let (tool, input) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.pending
+                .peek(request_id)
+                .ok_or("That request is no longer waiting for an answer.")?
+        };
+        // Evaluate through the centralized policy broker outside the lock
+        // (`harness::judge_command` / `harness::check_file` may talk to the
+        // sidecar and record a ledger row).
+        let verdict = match super::policy_broker::enforce_answer_policy(
+            &self.target,
+            &tool,
+            &input,
+            decision,
+        ) {
+            Ok(verdict) => verdict,
+            Err((verdict, reason)) => {
+                self.note(
+                    "mavi_policy_blocked",
+                    json!({
+                        "request_id": request_id,
+                        "tool": tool,
+                        "risk_verdict": verdict,
+                        "reason": reason,
+                    }),
+                );
+                return Err(reason);
+            }
+        };
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -993,10 +1022,26 @@ impl Session {
         };
         self.note(
             "mavi_answered",
-            json!({"request_id": request_id, "decision": decision}),
+            json!({
+                "request_id": request_id,
+                "decision": decision,
+                "risk_verdict": verdict,
+            }),
         );
         self.emit_status();
         Ok(())
+    }
+
+    /// Serves a bounded, secret-redacted page of an open permission request's
+    /// raw payload held in `wire::Pending`.
+    pub(crate) fn inspect_request(
+        &self,
+        request_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<wire::MaviRequestPayloadPage, String> {
+        let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        core.pending.inspect_page(request_id, offset, limit)
     }
 
     /// Asks the agent to stop the running turn. Open permission requests are
@@ -1410,7 +1455,42 @@ impl Session {
     /// `mavi_mode` entry produced on the processor thread, whether the summary
     /// changed, whether a turn just ended, and any pending mode-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
-        let prepared = wire::prepare(line);
+        let mut prepared = wire::prepare(line);
+        // Evaluate incoming permission requests outside the `core` mutex so
+        // `harness::judge_command` / `harness::check_file` never hold the lock,
+        // and attach the canonical approval schema to the emitted timeline line.
+        let pending_verdict = if matches!(prepared.signal, Signal::PermissionRequest { .. }) {
+            let extracted = prepared
+                .raw
+                .as_ref()
+                .or(prepared.value.as_ref())
+                .map(|raw_val| {
+                    let tool_name = raw_val
+                        .pointer("/request/tool_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let raw_input = raw_val
+                        .pointer("/request/input")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    (tool_name, raw_input)
+                });
+            extracted.map(|(tool_name, raw_input)| {
+                let canonical = super::policy_broker::build_canonical_approval(
+                    &self.target,
+                    &tool_name,
+                    &raw_input,
+                    prepared.total_bytes,
+                    prepared.redacted,
+                    prepared.hidden_reason.clone(),
+                );
+                wire::attach_canonical_approval(&mut prepared, &canonical);
+                canonical.risk_verdict
+            })
+        } else {
+            None
+        };
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
@@ -1425,12 +1505,24 @@ impl Session {
                 // copy was slimmed or redacted: Allow echoes what the agent
                 // asked to run, never a copy with `[REDACTED]` in it.
                 if let Some(value) = prepared.raw.as_ref().or(prepared.value.as_ref()) {
-                    core.pending.record(request_id, value);
+                    if let Some(verdict) = pending_verdict {
+                        core.pending.record_with_verdict(request_id, value, verdict);
+                    } else {
+                        core.pending.record(request_id, value);
+                    }
                 }
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
                 }
                 dirty = true;
+            }
+            Signal::PermissionCancel { request_id } => {
+                if core.pending.remove(request_id) {
+                    if core.pending.len() == 0 && core.phase == MaviPhase::Approval {
+                        core.phase = MaviPhase::Working;
+                    }
+                    dirty = true;
+                }
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
@@ -3256,6 +3348,7 @@ done
             program: script,
             args: vec![],
             cwd: root.clone(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),

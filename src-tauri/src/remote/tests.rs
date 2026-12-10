@@ -1139,6 +1139,7 @@ done
         program: script_path,
         args: vec![],
         cwd: temp.path().to_path_buf(),
+        env: std::collections::BTreeMap::new(),
         approval_policy: CodexApprovalPolicy::OnRequest,
         sandbox_mode: CodexSandboxMode::WorkspaceWrite,
         rpc_timeout: Duration::from_secs(5),

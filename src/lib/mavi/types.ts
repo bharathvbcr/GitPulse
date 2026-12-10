@@ -109,6 +109,55 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
+/** Structured policy verdict attached by `mavi::policy_broker`. */
+export interface ApprovalRiskVerdict {
+  readonly status:
+    | "allowed"
+    | "demoted"
+    | "granted"
+    | "widened"
+    | "degraded"
+    | "warned"
+    | "blocked"
+    | "unchecked";
+  readonly checked: boolean;
+  readonly target: string;
+  readonly rule: string;
+  readonly severity: string;
+  readonly reason: string;
+  readonly detail: string;
+  readonly detailCode: string;
+  readonly highRisk: boolean;
+  readonly blocks: boolean;
+}
+
+/** Canonical backend-agnostic approval payload (`mavi::policy_broker::CanonicalApprovalPayload`). */
+export interface CanonicalApprovalPayload {
+  readonly toolName: string;
+  readonly command: string | null;
+  readonly argv: readonly string[] | null;
+  readonly filePath: string | null;
+  readonly riskVerdict: ApprovalRiskVerdict;
+  readonly totalBytes: number;
+  readonly redacted: boolean;
+  readonly hiddenReason?: string | null;
+}
+
+/** One bounded, redacted page from `cmd_mavi_inspect_request`. */
+export interface MaviRequestPayloadPage {
+  readonly requestId: string;
+  readonly toolName: string;
+  readonly offset: number;
+  readonly limit: number;
+  readonly totalBytes: number;
+  readonly chunk: string;
+  readonly nextOffset: number | null;
+  readonly hasMore: boolean;
+  readonly redacted: boolean;
+  readonly redactedSpans: number;
+  readonly riskVerdict: ApprovalRiskVerdict;
+}
+
 export type MaviAttachmentKind = "image" | "file" | "directory";
 
 export interface MaviAttachmentInput {
@@ -196,6 +245,8 @@ export interface ToolItem {
     reason: string | null;
     /** Set when the host withheld the request's input (its size in bytes). */
     hiddenBytes?: number;
+    /** Canonical backend-agnostic payload & policy verdict attached by the policy broker. */
+    canonical?: CanonicalApprovalPayload;
   } | null;
   /** Running in the background after its call returned. */
   background: boolean;

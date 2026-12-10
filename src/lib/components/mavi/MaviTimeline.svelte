@@ -50,7 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
-  import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
+  import type { MaviRequestPayloadPage, ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
     thread,
@@ -66,6 +66,7 @@
     summarizing = false,
     summaryError = null,
     onAnswer,
+    onInspectRequest,
     onShowTurn,
     onOpenFile,
     onOpenAttachment,
@@ -85,6 +86,7 @@
     summarizing?: boolean;
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
+    onInspectRequest?: (requestId: string, offset?: number, limit?: number) => Promise<MaviRequestPayloadPage>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
@@ -341,6 +343,11 @@
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
+                onInspect={
+                  onInspectRequest
+                    ? (offset, limit) => onInspectRequest(row.tool.approval!.requestId, offset, limit)
+                    : undefined
+                }
               />
             {/if}
           </div>

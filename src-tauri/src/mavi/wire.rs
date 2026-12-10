@@ -39,6 +39,29 @@ pub(crate) const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum cumulative decoded byte size of all inline image attachments in one turn (20 MiB).
 pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
+/// Default page size returned by `cmd_mavi_inspect_request` (16 KiB).
+pub(crate) const DEFAULT_INSPECT_PAGE_BYTES: usize = 16 * 1024;
+
+/// Hard upper bound for a single `cmd_mavi_inspect_request` page (64 KiB).
+pub(crate) const MAX_INSPECT_PAGE_BYTES: usize = 64 * 1024;
+
+/// One bounded, redacted page of a host-held pending permission request payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviRequestPayloadPage {
+    pub request_id: String,
+    pub tool_name: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub total_bytes: usize,
+    pub chunk: String,
+    pub next_offset: Option<usize>,
+    pub has_more: bool,
+    pub redacted: bool,
+    pub redacted_spans: usize,
+    pub risk_verdict: super::policy_broker::ApprovalRiskVerdict,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MaviAttachmentInput {
@@ -75,6 +98,8 @@ pub(crate) enum Signal {
     TurnEnded,
     /// The agent asks whether a tool may run.
     PermissionRequest { request_id: String },
+    /// The agent cancelled an open permission request.
+    PermissionCancel { request_id: String },
     /// The agent answered a host-initiated `control_request`.
     ControlResponse {
         request_id: String,
@@ -125,6 +150,12 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 _ => Signal::None,
             }
         }
+        "control_cancel_request" => match value.get("request_id").and_then(Value::as_str) {
+            Some(id) if !id.is_empty() && id.len() <= 200 => Signal::PermissionCancel {
+                request_id: id.to_owned(),
+            },
+            _ => Signal::None,
+        },
         "control_response" => {
             let resp = value.get("response");
             match resp
@@ -944,19 +975,80 @@ impl Decision {
     }
 }
 
+#[derive(Clone)]
+struct PendingEntry {
+    tool: String,
+    input: Value,
+    risk_verdict: super::policy_broker::ApprovalRiskVerdict,
+    redacted_payload: String,
+    redacted: bool,
+    redacted_spans: usize,
+}
+
+impl PendingEntry {
+    fn new(
+        tool: String,
+        input: Value,
+        risk_verdict: super::policy_broker::ApprovalRiskVerdict,
+    ) -> Self {
+        let pretty = serde_json::to_string_pretty(&input).unwrap_or_else(|_| input.to_string());
+        let redacted_payload = dc_redact::redact_secrets(&pretty);
+        let redacted = redacted_payload != pretty;
+        let redacted_spans = if redacted {
+            count_redacted_spans(&redacted_payload).max(1)
+        } else {
+            0
+        };
+        Self {
+            tool,
+            input,
+            risk_verdict,
+            redacted_payload,
+            redacted,
+            redacted_spans,
+        }
+    }
+}
+
+fn count_redacted_spans(text: &str) -> usize {
+    text.matches("[REDACTED").count()
+        + text
+            .matches("REDACTED")
+            .count()
+            .saturating_sub(text.matches("[REDACTED").count())
+}
+
 /// The permission requests a session has open, keyed by request id. The input
-/// is what the agent sent, held so the answer echoes it.
+/// is what the agent sent, held so the answer echoes it and so
+/// `cmd_mavi_inspect_request` can serve bounded, redacted pages.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Request id to the tool the agent asked about and the input it sent.
-    open: HashMap<String, (String, Value)>,
+    /// Request id to the pending entry.
+    open: HashMap<String, PendingEntry>,
 }
 
 impl Pending {
-    /// Records a `can_use_tool` request. A session past [`MAX_PENDING`] open
-    /// requests refuses new ones. The agent then waits, and the page still
-    /// shows the request with no way to answer it, which is honest.
+    /// Records a `can_use_tool` request with a default unchecked verdict.
     pub(crate) fn record(&mut self, request_id: &str, line: &Value) -> bool {
+        let tool = line
+            .pointer("/request/tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let verdict = super::policy_broker::ApprovalRiskVerdict::clean(&tool);
+        self.record_with_verdict(request_id, line, verdict)
+    }
+
+    /// Records a `can_use_tool` request along with its evaluated policy verdict.
+    /// A session past [`MAX_PENDING`] open requests refuses new ones. The agent
+    /// then waits, and the page still shows the request with no way to answer it,
+    /// which is honest.
+    pub(crate) fn record_with_verdict(
+        &mut self,
+        request_id: &str,
+        line: &Value,
+        risk_verdict: super::policy_broker::ApprovalRiskVerdict,
+    ) -> bool {
         if self.open.len() >= MAX_PENDING && !self.open.contains_key(request_id) {
             return false;
         }
@@ -969,7 +1061,10 @@ impl Pending {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        self.open.insert(request_id.to_owned(), (tool, input));
+        self.open.insert(
+            request_id.to_owned(),
+            PendingEntry::new(tool, input, risk_verdict),
+        );
         true
     }
 
@@ -980,16 +1075,17 @@ impl Pending {
     /// Every open request is a question (`AskUserQuestion`), none a
     /// permission. False when nothing is open.
     pub(crate) fn questions_only(&self) -> bool {
-        !self.open.is_empty()
-            && self
-                .open
-                .values()
-                .all(|(tool, _)| tool == "AskUserQuestion")
+        !self.open.is_empty() && self.open.values().all(|entry| entry.tool == ASK_TOOL)
     }
 
     /// Every open request is void once the process is gone or the turn ended.
     pub(crate) fn clear(&mut self) {
         self.open.clear();
+    }
+
+    /// Removes one cancelled request.
+    pub(crate) fn remove(&mut self, request_id: &str) -> bool {
+        self.open.remove(request_id).is_some()
     }
 
     /// The `control_response` line for an answer. The request is then closed.
@@ -1012,17 +1108,77 @@ impl Pending {
 
     /// The tool and input of an open request, without closing it.
     pub(crate) fn peek(&self, request_id: &str) -> Option<(String, Value)> {
-        self.open.get(request_id).cloned()
+        self.open
+            .get(request_id)
+            .map(|entry| (entry.tool.clone(), entry.input.clone()))
     }
 
     /// Closes a request, returning the tool and input the agent sent with it.
     pub(crate) fn take(&mut self, request_id: &str) -> Option<(String, Value)> {
-        self.open.remove(request_id)
+        self.open
+            .remove(request_id)
+            .map(|entry| (entry.tool, entry.input))
     }
 
     /// Reopens a request whose answer could not be delivered.
     pub(crate) fn restore(&mut self, request_id: &str, tool: String, input: Value) {
-        self.open.insert(request_id.to_owned(), (tool, input));
+        let verdict = super::policy_broker::ApprovalRiskVerdict::clean(&tool);
+        self.open.insert(
+            request_id.to_owned(),
+            PendingEntry::new(tool, input, verdict),
+        );
+    }
+
+    /// Serves a bounded, secret-redacted UTF-8 page of an open permission
+    /// request's raw input payload.
+    pub(crate) fn inspect_page(
+        &self,
+        request_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MaviRequestPayloadPage, String> {
+        let entry = self
+            .open
+            .get(request_id)
+            .ok_or_else(|| "That request is no longer waiting for an answer.".to_owned())?;
+        let text = &entry.redacted_payload;
+        let total_bytes = text.len();
+        let bounded_limit = if limit == 0 {
+            DEFAULT_INSPECT_PAGE_BYTES
+        } else {
+            limit.min(MAX_INSPECT_PAGE_BYTES)
+        };
+        let mut start = offset.min(total_bytes);
+        while start < total_bytes && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = start.saturating_add(bounded_limit).min(total_bytes);
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        // If a single multi-byte UTF-8 char exceeded `bounded_limit`, advance to
+        // its end so pagination always makes forward progress.
+        if end == start && start < total_bytes {
+            end = start + 1;
+            while end < total_bytes && !text.is_char_boundary(end) {
+                end += 1;
+            }
+        }
+        let chunk = dc_redact::redact_secrets(&text[start..end]);
+        let has_more = end < total_bytes;
+        Ok(MaviRequestPayloadPage {
+            request_id: request_id.to_owned(),
+            tool_name: entry.tool.clone(),
+            offset: start,
+            limit: bounded_limit,
+            total_bytes,
+            chunk,
+            next_offset: has_more.then_some(end),
+            has_more,
+            redacted: entry.redacted,
+            redacted_spans: entry.redacted_spans,
+            risk_verdict: entry.risk_verdict.clone(),
+        })
     }
 
     /// The line answering `request_id` for `tool`. A question is answered by
@@ -1302,6 +1458,58 @@ pub(crate) struct Prepared {
     /// tool runs exactly what the agent asked for, never a page copy with a
     /// `[REDACTED]` marker or a trimmed body in it.
     pub raw: Option<Value>,
+    /// Exact byte length of the serialized permission request before hiding.
+    pub total_bytes: usize,
+    /// Whether `dc_redact::redact_secrets` modified this line.
+    pub redacted: bool,
+    /// Non-empty when a permission request's input was hidden (`too_large` or `redacted`).
+    pub hidden_reason: Option<String>,
+}
+
+/// Attaches the canonical approval metadata (`request.mavi_approval`) to a
+/// prepared permission request line, redacting any secret strings inside it.
+pub(crate) fn attach_canonical_approval(
+    prepared: &mut Prepared,
+    canonical: &super::policy_broker::CanonicalApprovalPayload,
+) {
+    let Some(value) = prepared.value.as_mut() else {
+        return;
+    };
+    let Some(request) = value.get_mut("request").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut canonical_copy = canonical.clone();
+    if let Some(cmd) = &mut canonical_copy.command {
+        *cmd = dc_redact::redact_secrets(cmd);
+    }
+    if let Some(argv) = &mut canonical_copy.argv {
+        for arg in argv.iter_mut() {
+            *arg = dc_redact::redact_secrets(arg);
+        }
+    }
+    // Keep the timeline copy bounded even if a hidden request had a huge command.
+    if canonical_copy.hidden_reason.is_some() {
+        if let Some(cmd) = &mut canonical_copy.command {
+            if cmd.len() > 4096 {
+                let mut end = 4096;
+                while !cmd.is_char_boundary(end) {
+                    end -= 1;
+                }
+                cmd.truncate(end);
+            }
+        }
+        canonical_copy.argv = None;
+    }
+    request.insert(
+        "mavi_approval".into(),
+        super::policy_broker::canonical_to_value(&canonical_copy),
+    );
+    let serialized = value.to_string();
+    prepared.text = if serialized.len() <= MAX_LINE_BYTES {
+        serialized
+    } else {
+        capped(serialized)
+    };
 }
 
 /// The page copy of a permission request whose input is too large or could
@@ -1326,44 +1534,60 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
 pub(crate) fn prepare(line: String) -> Prepared {
     let (signal, value) = classify(&line);
     let Some(mut value) = value else {
+        let redacted_text = dc_redact::redact_secrets(&line);
+        let redacted = redacted_text != line;
+        let total_bytes = line.len();
         // Plain text (a banner, a hook's output) is redacted like the rest.
         return Prepared {
             signal,
-            text: capped(dc_redact::redact_secrets(&line)),
+            text: capped(redacted_text),
             keep: true,
             value: None,
             raw: None,
+            total_bytes,
+            redacted,
+            hidden_reason: None,
         };
     };
     if value.get("type").and_then(Value::as_str) == Some("stream_event") {
+        let total_bytes = line.len();
         return Prepared {
             signal,
             text: capped(line),
             keep: false,
             value: Some(value),
             raw: None,
+            total_bytes,
+            redacted: false,
+            hidden_reason: None,
         };
     }
     let raw = matches!(signal, Signal::PermissionRequest { .. }).then(|| value.clone());
     slim(&mut value);
     let text = value.to_string();
+    let total_bytes = text.len();
     if raw.is_some() && text.len() > MAX_LINE_BYTES {
         let page = request_without_input(&value, "too_large", text.len());
         let value = serde_json::from_str(&page).ok();
+        let raw_redacted = dc_redact::redact_secrets(&text) != text;
         return Prepared {
             signal,
             text: page,
             keep: true,
             value,
             raw,
+            total_bytes,
+            redacted: raw_redacted,
+            hidden_reason: Some("too_large".into()),
         };
     }
-    let redacted = dc_redact::redact_secrets(&text);
-    let (text, value) = if redacted == text {
+    let redacted_text = dc_redact::redact_secrets(&text);
+    let was_redacted = redacted_text != text;
+    let (text, value) = if !was_redacted {
         (text, value)
     } else {
-        match serde_json::from_str::<Value>(&redacted) {
-            Ok(clean) => (redacted, clean),
+        match serde_json::from_str::<Value>(&redacted_text) {
+            Ok(clean) => (redacted_text, clean),
             // A redaction that broke the JSON is never passed on raw. A
             // permission request keeps its id, so it can still be answered.
             Err(_) if raw.is_some() => {
@@ -1375,6 +1599,9 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value,
                     raw,
+                    total_bytes,
+                    redacted: true,
+                    hidden_reason: Some("redacted".into()),
                 };
             }
             Err(_) => {
@@ -1387,6 +1614,9 @@ pub(crate) fn prepare(line: String) -> Prepared {
                     keep: true,
                     value: parsed,
                     raw: None,
+                    total_bytes,
+                    redacted: true,
+                    hidden_reason: None,
                 };
             }
         }
@@ -1397,6 +1627,9 @@ pub(crate) fn prepare(line: String) -> Prepared {
         keep: true,
         value: Some(value),
         raw,
+        total_bytes,
+        redacted: was_redacted,
+        hidden_reason: None,
     }
 }
 
@@ -1996,5 +2229,112 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn inspect_page_paginates_redacts_secrets_and_cleans_up_on_answer_and_cancel() {
+        let token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let filler = "x".repeat(MAX_LINE_BYTES + 4096);
+        let raw_line = json!({
+            "type": "control_request",
+            "request_id": "req-big-1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "tool_use_id": "t-big-1",
+                "input": {
+                    "file_path": "deploy.sh",
+                    "env": format!("export TOKEN={token}"),
+                    "content": filler
+                }
+            }
+        })
+        .to_string();
+
+        let mut prepared = prepare(raw_line);
+        assert_eq!(
+            prepared.signal,
+            Signal::PermissionRequest {
+                request_id: "req-big-1".into()
+            }
+        );
+        assert!(prepared.total_bytes > MAX_LINE_BYTES);
+        assert_eq!(prepared.hidden_reason.as_deref(), Some("too_large"));
+
+        let raw_val = prepared.raw.clone().expect("raw payload retained on host");
+        let canonical = super::super::policy_broker::build_canonical_approval(
+            &super::super::session::MaviTarget::Local {
+                root: "/tmp/nonexistent".into(),
+            },
+            "Write",
+            raw_val.pointer("/request/input").unwrap(),
+            prepared.total_bytes,
+            prepared.redacted,
+            prepared.hidden_reason.clone(),
+        );
+        attach_canonical_approval(&mut prepared, &canonical);
+        let emitted: Value = serde_json::from_str(&prepared.text).unwrap();
+        assert_eq!(
+            emitted.pointer("/request/mavi_approval/toolName"),
+            Some(&json!("Write"))
+        );
+        assert_eq!(
+            emitted.pointer("/request/mavi_approval/hiddenReason"),
+            Some(&json!("too_large"))
+        );
+
+        let mut pending = Pending::default();
+        assert!(pending.record_with_verdict("req-big-1", &raw_val, canonical.risk_verdict.clone()));
+
+        // Bounded pagination: requesting > MAX_INSPECT_PAGE_BYTES is clamped.
+        let p1 = pending
+            .inspect_page("req-big-1", 0, MAX_INSPECT_PAGE_BYTES * 4)
+            .expect("first page");
+        assert_eq!(p1.limit, MAX_INSPECT_PAGE_BYTES);
+        assert!(p1.chunk.len() <= MAX_INSPECT_PAGE_BYTES);
+        assert!(p1.has_more);
+        assert!(p1.next_offset.is_some());
+        assert!(p1.redacted);
+        assert!(p1.redacted_spans >= 1);
+        assert!(
+            !p1.chunk.contains(&token),
+            "raw secret leaked in inspected page 1"
+        );
+
+        let p2 = pending
+            .inspect_page(
+                "req-big-1",
+                p1.next_offset.unwrap(),
+                DEFAULT_INSPECT_PAGE_BYTES,
+            )
+            .expect("second page");
+        assert_eq!(p2.offset, p1.next_offset.unwrap());
+        assert!(p2.chunk.len() <= DEFAULT_INSPECT_PAGE_BYTES);
+        assert!(
+            !p2.chunk.contains(&token),
+            "raw secret leaked in inspected page 2"
+        );
+
+        // Answering cleans up the pending entry so inspect_page fails afterward.
+        let _ = pending
+            .answer("req-big-1", Decision::Deny, Some("nope"))
+            .expect("answer removes pending");
+        assert!(pending
+            .inspect_page("req-big-1", 0, DEFAULT_INSPECT_PAGE_BYTES)
+            .is_err());
+
+        // control_cancel_request classifies to PermissionCancel and remove() cleans up.
+        let cancel_line = r#"{"type":"control_cancel_request","request_id":"req-big-2"}"#;
+        assert_eq!(
+            classify(cancel_line).0,
+            Signal::PermissionCancel {
+                request_id: "req-big-2".into()
+            }
+        );
+        assert!(pending.record_with_verdict("req-big-2", &raw_val, canonical.risk_verdict));
+        assert!(pending.remove("req-big-2"));
+        assert!(pending
+            .inspect_page("req-big-2", 0, DEFAULT_INSPECT_PAGE_BYTES)
+            .is_err());
     }
 }
