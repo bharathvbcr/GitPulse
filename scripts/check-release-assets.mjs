@@ -128,15 +128,21 @@ export function inspectBundles({ platform, version, paths }) {
 /**
  * Files the attest stage of release.yml adds once every installer is on the
  * draft: the SHA-256 manifest of every other asset, an SPDX SBOM of the whole
- * build tree (Cargo, npm, Go, Actions) and a CycloneDX SBOM of the Rust graph.
+ * build tree (Cargo, npm, Go, Actions), a CycloneDX SBOM of the Rust graph,
+ * their detached ECDSA P-256 signatures, and the SLSA Build Level 3 provenance
+ * bundle (`.intoto.jsonl`).
  *
  * @param {string} version
  */
 export function supplementNames(version) {
   return {
     checksums: `Waylode_${version}_SHA256SUMS.txt`,
+    checksumsSig: `Waylode_${version}_SHA256SUMS.txt.sig`,
     spdx: `Waylode_${version}_sbom.spdx.json`,
+    spdxSig: `Waylode_${version}_sbom.spdx.json.sig`,
     cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
+    cargoSig: `Waylode_${version}_sbom.cargo.cdx.json.sig`,
+    provenance: `Waylode_${version}.intoto.jsonl`,
   };
 }
 

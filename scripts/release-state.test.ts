@@ -1,21 +1,30 @@
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateDetachedSignatures, validateProvenanceDocument, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { parseManifestPrivateKey, signManifestBuffer } from "./sign-release-manifests.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
-const checksumsAssetName = supplementNames("1.2.3").checksums;
+const allSupplements = supplementNames("1.2.3");
+const checksumsAssetName = allSupplements.checksums;
+const excludedFromChecksums = new Set([
+  allSupplements.checksums,
+  allSupplements.checksumsSig,
+  allSupplements.spdxSig,
+  allSupplements.cargoSig,
+  allSupplements.provenance,
+]);
 const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
   formatChecksumsManifest(
     expectedAssetNames("1.2.3")
-      .filter((name) => name !== checksumsAssetName)
+      .filter((name) => !excludedFromChecksums.has(name))
       .map((name) => ({ name, digest: rawStubDigest(name) })),
   ),
   "utf8",
@@ -128,12 +137,14 @@ function fixture(change: {
         release = {...release, assets: [...assets, {id: 1900 + assets.length, name, size: 0, state: "starter", digest: null}]};
         return respond({message: "Bad Gateway"}, 502);
       }
-      const payload = readFileSync(source, "utf8");
-      const hash = createHash("sha256").update(change.corruptUpload ? `${payload}!` : payload, "utf8").digest("hex");
+      const payload = readFileSync(source);
+      const hash = createHash("sha256")
+        .update(change.corruptUpload ? Buffer.concat([payload, Buffer.from("!")]) : payload)
+        .digest("hex");
       const assets = release && Array.isArray(release.assets) ? release.assets : [];
-      const asset = {id: 1000 + assets.length, name, size: Buffer.byteLength(payload), state: "uploaded", digest: `sha256:${hash}`};
+      const asset = {id: 1000 + assets.length, name, size: payload.length, state: "uploaded", digest: `sha256:${hash}`};
       release = {...release, assets: [...assets, asset]};
-      uploadedBytes.set(name, Buffer.from(payload, "utf8"));
+      uploadedBytes.set(name, payload);
       return respond(asset, 201);
     }
     if (args[3] === "POST") { release = {...draft(), ...JSON.parse(input ?? "{}")}; return change.uncertainPost ? {status: null, failed: true, stdout: ""} : respond(release, 201); }
@@ -812,9 +823,58 @@ describe("remote release lifecycle", () => {
 
 describe("attest stage", () => {
   const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
-  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
+  const testKeyPair = generateKeyPairSync("ec", {
+    namedCurve: "prime256v1",
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+  const expectedSubjects = [
+    ...expectedInstallerNames("1.2.3").map((name) => ({ name, digest: stubDigest(name) })),
+    { name: names.spdx, digest: `sha256:${sha(sboms.spdx)}` },
+    { name: names.cargo, digest: `sha256:${sha(sboms.cargo)}` },
+  ];
+  const expectedManifestText = formatChecksumsManifest(expectedSubjects);
+  const testPrivKey = parseManifestPrivateKey(testKeyPair.privateKey);
+  const validSignatures = {
+    checksums: signManifestBuffer(Buffer.from(expectedManifestText, "utf8"), testPrivKey),
+    spdx: signManifestBuffer(Buffer.from(sboms.spdx, "utf8"), testPrivKey),
+    cargo: signManifestBuffer(Buffer.from(sboms.cargo, "utf8"), testPrivKey),
+  };
+  const validProvenance = JSON.stringify({
+    payloadType: "application/vnd.in-toto+json",
+    payload: Buffer.from(JSON.stringify({
+      _type: "https://in-toto.io/Statement/v0.1",
+      predicateType: "https://slsa.dev/provenance/v0.2",
+      subject: expectedSubjects.map((s) => ({
+        name: s.name,
+        digest: { sha256: s.digest.slice("sha256:".length) },
+      })),
+      predicate: { buildType: "https://github.com/slsa-framework/slsa-github-generator/generic@v1" },
+    }), "utf8").toString("base64"),
+    signatures: [{ sig: "dGVzdA==" }],
+  }) + "\n";
+  const attest = {
+    stage: "attest",
+    repo: "owner/repo",
+    tag,
+    commit,
+    releaseId: "42",
+    sboms,
+    provenance: validProvenance,
+    signatures: validSignatures,
+    pubkeyPem: testKeyPair.publicKey,
+  };
+  const expectedSupplementOrder = [
+    names.spdx,
+    names.spdxSig,
+    names.cargo,
+    names.cargoSig,
+    names.checksums,
+    names.checksumsSig,
+    names.provenance,
+  ];
   function installersOnly(extra: {id: number, name: string}[] = []) {
     const release = draft();
     const installers = new Set(expectedInstallerNames("1.2.3"));
@@ -823,14 +883,16 @@ describe("attest stage", () => {
   }
   const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
 
-  it("uploads both SBOMs and a SHA-256 manifest covering every installer and SBOM", () => {
+  it("uploads both SBOMs, SHA-256 manifest, detached signatures, and SLSA provenance", () => {
     const {run, calls} = fixture({release: installersOnly()});
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
-    expect(posted).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(posted).toEqual(expectedSupplementOrder);
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+    const sigCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksumsSig)));
+    expect(sigCall).toContain("Content-Type: application/octet-stream");
   });
 
   it("hands each supplement to gh as a file holding the exact bytes, never over stdin, and removes it", () => {
@@ -838,25 +900,29 @@ describe("attest stage", () => {
     // and uploads.github.com answered 400 Bad Content-Length for every
     // supplement, on every attempt.
     const {run} = fixture({release: installersOnly()});
-    const seen: {name: string; source: string; input: string | undefined; bytes: string}[] = [];
+    const seen: {name: string; source: string; input: string | undefined; bytes: Buffer}[] = [];
     const spy: Runner = (program, args, input) => {
       if (String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
         const source = uploadBodyPath(args);
-        seen.push({name: decodeURIComponent(args[4].split("?name=")[1]), source, input, bytes: source === "-" ? "" : readFileSync(source, "utf8")});
+        seen.push({name: decodeURIComponent(args[4].split("?name=")[1]), source, input, bytes: source === "-" ? Buffer.alloc(0) : readFileSync(source)});
       }
       return run(program, args, input);
     };
     runReleaseStage(attest, spy);
-    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums]);
+    expect(seen.map(upload => upload.name)).toEqual(expectedSupplementOrder);
     for (const upload of seen) {
       expect(upload.source).not.toBe("-");
       expect(path.isAbsolute(upload.source)).toBe(true);
       expect(upload.input).toBeUndefined();
       expect(existsSync(path.dirname(upload.source))).toBe(false);
     }
-    expect(seen[0].bytes).toBe(sboms.spdx);
-    expect(seen[1].bytes).toBe(sboms.cargo);
-    expect(seen[2].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+    expect(seen[0].bytes.toString("utf8")).toBe(sboms.spdx);
+    expect(seen[1].bytes.equals(validSignatures.spdx)).toBe(true);
+    expect(seen[2].bytes.toString("utf8")).toBe(sboms.cargo);
+    expect(seen[3].bytes.equals(validSignatures.cargo)).toBe(true);
+    expect(seen[4].bytes.toString("utf8")).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+    expect(seen[5].bytes.equals(validSignatures.checksums)).toBe(true);
+    expect(seen[6].bytes.toString("utf8")).toBe(validProvenance);
   });
 
   it("removes the upload body file when GitHub refuses the upload", () => {
@@ -988,7 +1054,7 @@ describe("attest stage", () => {
     runReleaseStage(attest, run);
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deleted.sort()).toEqual(["repos/owner/repo/releases/assets/900", "repos/owner/repo/releases/assets/901"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(uploads(calls)).toHaveLength(7);
   });
 
   it("recovers on rerun when an interrupted upload left a starter supplement with null digest", () => {
@@ -1001,7 +1067,7 @@ describe("attest stage", () => {
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deleted).toEqual(["repos/owner/repo/releases/assets/902"]);
-    expect(uploads(calls)).toHaveLength(3);
+    expect(uploads(calls)).toHaveLength(7);
   });
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
@@ -1013,7 +1079,7 @@ describe("attest stage", () => {
 
     const flaky = fixture({release: installersOnly(), flakyUploads: 2});
     expect(runReleaseStage(attest, flaky.run).release_id).toBe("42");
-    expect(uploads(flaky.calls)).toHaveLength(5);
+    expect(uploads(flaky.calls)).toHaveLength(9);
     const deletedIds = flaky.calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deletedIds).toHaveLength(2);
     // Never deleted any installer ID (1..12).
@@ -1068,6 +1134,30 @@ describe("attest stage", () => {
     expect(() => validateSbomDocuments(badSboms)).toThrow(expected);
     expect(() => runReleaseStage({...attest, sboms: badSboms}, run)).toThrow(expected);
     expect(calls).toHaveLength(0);
+  });
+
+  it("refuses invalid or tampered detached signatures and SLSA provenance before uploading", () => {
+    const {run, calls} = fixture({release: installersOnly()});
+    expect(() => validateProvenanceDocument("", [])).toThrow(/SLSA provenance/);
+    expect(() => validateProvenanceDocument("not-json", [])).toThrow(/Invalid SLSA provenance/);
+    expect(() => validateDetachedSignatures({
+      manifestText: expectedManifestText,
+      sboms,
+      signatures: { ...validSignatures, checksums: Buffer.from("bad-sig") },
+      pubkeyPem: testKeyPair.publicKey,
+    })).toThrow(/does not verify|Missing, empty or oversized|signature/i);
+
+    expect(() => runReleaseStage({
+      ...attest,
+      signatures: { ...validSignatures, checksums: Buffer.from("corrupted") },
+    }, run)).toThrow(/does not verify|Missing, empty or oversized|signature/i);
+    expect(uploads(calls)).toHaveLength(0);
+
+    expect(() => runReleaseStage({
+      ...attest,
+      provenance: '{"payloadType":"application/vnd.in-toto+json","payload":"e30=","signatures":[]}',
+    }, run)).toThrow(/SLSA provenance/);
+    expect(uploads(calls)).toHaveLength(0);
   });
 
   it("leaves finalize an exact inventory of installers plus supplements", () => {

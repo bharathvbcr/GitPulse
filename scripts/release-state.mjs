@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
 import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedInstallerNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
 import { extractNotes } from "./release-notes.mjs";
+import { DEFAULT_PUBKEY_PATH, parseManifestPublicKey, verifyManifestSignature } from "./sign-release-manifests.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -215,6 +216,59 @@ export function validateSbomDocuments(sboms) {
 }
 
 /**
+ * Validate a SLSA Build Level 3 `.intoto.jsonl` provenance document before
+ * uploading: must be non-empty JSONL where every line is a DSSE envelope with
+ * `payloadType: "application/vnd.in-toto+json"`, non-empty `payload`, and at
+ * least one signature.
+ *
+ * @param {string | undefined} provenance
+ */
+export function validateProvenanceDocument(provenance) {
+  if (typeof provenance !== "string" || provenance.trim().length === 0 || Buffer.byteLength(provenance) > 32 * 1024 * 1024) {
+    throw new Error("Missing, empty or oversized SLSA provenance");
+  }
+  const lines = provenance.trim().split(/\r?\n/).filter(Boolean);
+  if (lines.length === 0) {
+    throw new Error("Invalid SLSA provenance: document has no DSSE entries");
+  }
+  for (const [index, line] of lines.entries()) {
+    let envelope;
+    try {
+      envelope = record(JSON.parse(line));
+    } catch {
+      throw new Error(`Invalid SLSA provenance: line ${index + 1} is not a JSON object`);
+    }
+    if (envelope.payloadType !== "application/vnd.in-toto+json") {
+      throw new Error(`Invalid SLSA provenance: line ${index + 1} expected payloadType "application/vnd.in-toto+json", got ${JSON.stringify(envelope.payloadType)}`);
+    }
+    if (typeof envelope.payload !== "string" || envelope.payload.trim() === "") {
+      throw new Error(`Invalid SLSA provenance: line ${index + 1} missing non-empty payload`);
+    }
+    if (!Array.isArray(envelope.signatures) || envelope.signatures.length === 0) {
+      throw new Error(`Invalid SLSA provenance: line ${index + 1} missing DSSE signatures`);
+    }
+  }
+}
+
+/**
+ * Validate detached binary signatures for `SHA256SUMS.txt` and both SBOMs
+ * before uploading them to a draft release.
+ *
+ * @param {{ checksums: Buffer, spdx: Buffer, cargo: Buffer } | undefined} signatures
+ */
+export function validateDetachedSignatures(signatures) {
+  if (!signatures || typeof signatures !== "object") {
+    throw new Error("Missing detached manifest signatures");
+  }
+  for (const key of /** @type {const} */ (["checksums", "spdx", "cargo"])) {
+    const value = signatures[key];
+    if (!Buffer.isBuffer(value) || value.length === 0 || value.length > 1024) {
+      throw new Error(`Missing, empty or oversized detached signature for ${key}`);
+    }
+  }
+}
+
+/**
  * Deterministic UTF-16/ASCII code-point comparator, independent of host ICU/OS locale.
  *
  * @param {string} a
@@ -348,18 +402,22 @@ function record(value) {
 
 /**
  * `sboms` carries the two SBOM documents the attest stage uploads, as text.
- * `finalize` downloads the bundled installers into `downloadDir` and opens them
- * for every name in `binaries`; it refuses to run without either. `fetchAsset`
- * and `inspect` are the download and the inspection, injectable so a test needs
- * neither the network nor 7-Zip.
+ * `provenance` carries the SLSA Level 3 `.intoto.jsonl` DSSE bundle, and
+ * `signatures` carries the detached `.sig` bytes for `SHA256SUMS.txt` and both
+ * SBOMs. `finalize` downloads the bundled installers into `downloadDir` and
+ * opens them for every name in `binaries`; it refuses to run without either.
+ * `fetchAsset` and `inspect` are the download and the inspection, injectable so
+ * a test needs neither the network nor 7-Zip.
  *
- * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
+ * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string,
+ *   sboms?: {spdx: string, cargo: string}, provenance?: string,
+ *   signatures?: {checksums: Buffer, spdx: Buffer, cargo: Buffer}, pubkeyPem?: string,
  *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, provenance, signatures, pubkeyPem, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -373,7 +431,11 @@ export function runReleaseStage(options, run = runCommand) {
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
-  if (stage === "attest") validateSbomDocuments(sboms);
+  if (stage === "attest") {
+    validateSbomDocuments(sboms);
+    validateProvenanceDocument(provenance);
+    validateDetachedSignatures(signatures);
+  }
   const base = `repos/${repo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
   function api(endpoint, method = "GET", body, allowMissing = false) {
@@ -397,14 +459,15 @@ export function runReleaseStage(options, run = runCommand) {
    * alone in a directory only this user can read and is removed on every exit
    * path.
    *
-   * @param {Record<string, unknown>} release @param {string} name @param {string} content @param {string} contentType
+   * @param {Record<string, unknown>} release @param {string} name @param {string | Buffer} content @param {string} contentType
    */
   function upload(release, name, content, contentType) {
     const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
     const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-release-upload-"));
     try {
       const bodyFile = path.join(bodyDir, "body");
-      writeFileSync(bodyFile, content, { encoding: "utf8", mode: 0o600 });
+      const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+      writeFileSync(bodyFile, bytes, { mode: 0o600 });
       let current = release;
       for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
         const template = typeof current.upload_url === "string" ? current.upload_url : "";
@@ -654,7 +717,8 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const covered = allAssets.filter(asset => asset.name !== names.checksums);
+    const excluded = new Set([names.checksums, names.checksumsSig, names.spdxSig, names.cargoSig, names.provenance]);
+    const covered = allAssets.filter(asset => !excluded.has(asset.name));
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
     const expectedDigest = `sha256:${createHash("sha256").update(expectedSums, "utf8").digest("hex")}`;
@@ -905,19 +969,40 @@ export function runReleaseStage(options, run = runCommand) {
     if (duplicates.length > 0 || missing.length > 0 || unexpected.length > 0) {
       throw new Error(`Installer set is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}${duplicates.length > 0 ? `; duplicate: ${duplicates.join(", ")}` : ""})`);
     }
-    /** @param {string} text */
-    const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
-    const local = new Map([[names.spdx, sha256(sboms?.spdx ?? "")], [names.cargo, sha256(sboms?.cargo ?? "")]]);
+    /** @param {string | Buffer} data */
+    const sha256 = data => createHash("sha256").update(typeof data === "string" ? Buffer.from(data, "utf8") : data).digest("hex");
+    const spdxText = sboms?.spdx ?? "";
+    const cargoText = sboms?.cargo ?? "";
+    const provenanceText = provenance ?? "";
+    const sigs = /** @type {{ checksums: Buffer, spdx: Buffer, cargo: Buffer }} */ (signatures);
+    const local = new Map([
+      [names.spdx, sha256(spdxText)],
+      [names.cargo, sha256(cargoText)],
+    ]);
     // GitHub's digest is computed over the stored bytes, which are exactly
-    // what a user downloads; the SBOM digests are checked against it below.
+    // what a user downloads; the SBOM, signature, and provenance digests are
+    // checked against it below.
     const sums = formatChecksumsManifest([
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
     ]);
+    // Verify every detached signature against the pinned public key before uploading anything.
+    const publicKey = parseManifestPublicKey(pubkeyPem ?? readFileSync(DEFAULT_PUBKEY_PATH, "utf8"));
+    verifyManifestSignature({ content: sums, signature: sigs.checksums, publicKey, name: names.checksums });
+    verifyManifestSignature({ content: spdxText, signature: sigs.spdx, publicKey, name: names.spdx });
+    verifyManifestSignature({ content: cargoText, signature: sigs.cargo, publicKey, name: names.cargo });
     local.set(names.checksums, sha256(sums));
-    upload(release, names.spdx, sboms?.spdx ?? "", "application/spdx+json");
-    upload(release, names.cargo, sboms?.cargo ?? "", "application/vnd.cyclonedx+json");
+    local.set(names.checksumsSig, sha256(sigs.checksums));
+    local.set(names.spdxSig, sha256(sigs.spdx));
+    local.set(names.cargoSig, sha256(sigs.cargo));
+    local.set(names.provenance, sha256(provenanceText));
+    upload(release, names.spdx, spdxText, "application/spdx+json");
+    upload(release, names.spdxSig, sigs.spdx, "application/octet-stream");
+    upload(release, names.cargo, cargoText, "application/vnd.cyclonedx+json");
+    upload(release, names.cargoSig, sigs.cargo, "application/octet-stream");
     upload(release, names.checksums, sums, "text/plain");
+    upload(release, names.checksumsSig, sigs.checksums, "application/octet-stream");
+    upload(release, names.provenance, provenanceText, "application/vnd.in-toto+json");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
     // The full set, installers and supplements, must now be exact.
     assetSnapshot(confirmed);
@@ -1026,14 +1111,30 @@ export function main(argv = process.argv.slice(2)) {
       binaries = declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8"));
     }
     let sboms;
+    let provenance;
+    let signatures;
     if (argv[0] === "attest") {
       const spdx = process.env.RELEASE_SBOM_SPDX;
       const cargo = process.env.RELEASE_SBOM_CARGO;
+      const provPath = process.env.RELEASE_PROVENANCE;
+      const sigChecksums = process.env.RELEASE_SIG_CHECKSUMS;
+      const sigSpdx = process.env.RELEASE_SIG_SPDX;
+      const sigCargo = process.env.RELEASE_SIG_CARGO;
       if (!spdx || !cargo) throw new Error("attest needs RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO");
+      if (!provPath) throw new Error("attest needs RELEASE_PROVENANCE");
+      if (!sigChecksums || !sigSpdx || !sigCargo) {
+        throw new Error("attest needs RELEASE_SIG_CHECKSUMS, RELEASE_SIG_SPDX, and RELEASE_SIG_CARGO");
+      }
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
+      provenance = readFileSync(provPath, "utf8");
+      signatures = {
+        checksums: readFileSync(sigChecksums),
+        spdx: readFileSync(sigSpdx),
+        cargo: readFileSync(sigCargo),
+      };
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+      commit, releaseId: process.env.RELEASE_ID, notes, sboms, provenance, signatures, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;
