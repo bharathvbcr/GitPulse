@@ -48,22 +48,49 @@ const workflow = (name: string) =>
   readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 /**
- * package.json script names a workflow (or a command line) invokes: `bun run x`.
+ * Gate commands a workflow (or a cover string) invokes through Bun:
+ * - `bun run <script>` -> `<script>`
+ * - `bun --cwd <dir> [run] <script>` (excluding `install`) -> `bun --cwd <dir> <script>`
+ * - `bun x vitest ...` / `bunx vitest ...` -> normalized `bun x vitest ...`
+ *
  * Bare `bun test` is Bun's own test runner, not the `test` script, so it is
- * deliberately not matched.
+ * deliberately not matched. Comment lines are ignored, and shell `\` line
+ * continuations are folded so multi-line `bun x vitest` invocations are captured
+ * as one command.
  */
 function npmScripts(text: string): Set<string> {
   const found = new Set<string>();
-  for (const match of text.matchAll(/\bbun run ([\w:.-]+)/g)) {
+  const logical = text
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*#/.test(line))
+    .join("\n")
+    .replace(/\\\r?\n\s*/g, " ");
+
+  for (const match of logical.matchAll(/\bbun run ([\w:.-]+)/g)) {
     found.add(match[1]);
+  }
+  for (const match of logical.matchAll(/\bbun\s+--cwd(?:=|\s+)([^\s'"]+)(?:\s+run)?\s+([\w:.-]+)/g)) {
+    if (match[2] === "install") continue;
+    found.add(`bun --cwd ${match[1]} ${match[2]}`);
+  }
+  for (const match of logical.matchAll(/\bbun(?:\s+x|x)\s+vitest\b[^\n;&|]*/g)) {
+    const normalized = match[0].replace(/^bunx\b/, "bun x").replace(/\s+/g, " ").trim();
+    found.add(normalized);
   }
   return found;
 }
 
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
+const CENTRALIZED_SUITE_SCRIPTS = [
+  "typecheck:core",
+  "test:core",
+  "typecheck:mobile",
+  "test:mobile",
+  "test:e2e:portable",
+] as const;
 
-/** Every npm script this runner would invoke, directly or by declared cover. */
+/** Every npm script or Bun gate command this runner would invoke, directly or by declared cover. */
 function gateScripts(): Set<string> {
   const found = new Set<string>();
   for (const gate of GATES) {
@@ -77,19 +104,97 @@ function gateScripts(): Set<string> {
   return found;
 }
 
+/** Workflow Bun gate commands missing from `covered`. */
+function missingWorkflowGates(workflowTexts: string[], covered: Set<string>): string[] {
+  const remote = new Set<string>();
+  for (const text of workflowTexts) {
+    for (const gate of npmScripts(text)) remote.add(gate);
+  }
+  return [...remote].filter((gate) => !covered.has(gate)).sort();
+}
+
 describe("ci:local mirrors the workflows it stands in for", () => {
   it("runs every npm gate the push workflows run", () => {
+    const pushTexts = PUSH_WORKFLOWS.map((file) => workflow(file));
     const remote = new Set<string>();
-    for (const file of PUSH_WORKFLOWS) {
-      for (const script of npmScripts(workflow(file))) remote.add(script);
+    for (const text of pushTexts) {
+      for (const script of npmScripts(text)) remote.add(script);
     }
     // `bun install` is dependency installation, not a gate, and is not a
     // `bun run` script, so it never enters this set. Nothing is exempt.
     expect(remote.size).toBeGreaterThan(5);
 
     const local = gateScripts();
-    const missing = [...remote].filter((script) => !local.has(script)).sort();
+    const missing = missingWorkflowGates(pushTexts, local);
     expect(missing).toEqual([]);
+  });
+
+  it("flags an uncovered bun --cwd or bun x vitest step in a workflow", () => {
+    const local = gateScripts();
+    expect(
+      missingWorkflowGates(
+        [
+          "      - name: Uncovered subpackage check\n" +
+            "        run: |\n" +
+            "          bun install --frozen-lockfile --cwd packages/new-pkg\n" +
+            "          bun --cwd packages/new-pkg install --frozen-lockfile\n" +
+            "          bun --cwd packages/new-pkg typecheck\n" +
+            "          bun --cwd packages/new-pkg test\n",
+        ],
+        local,
+      ),
+    ).toEqual(["bun --cwd packages/new-pkg test", "bun --cwd packages/new-pkg typecheck"]);
+
+    expect(
+      missingWorkflowGates(
+        [
+          "      - name: Uncovered vitest step\n" +
+            "        run: |\n" +
+            "          bun x vitest run --config vitest.e2e.config.ts \\\n" +
+            "            tests/e2e/tier2-boundary-corner.test.ts\n",
+        ],
+        local,
+      ),
+    ).toEqual(["bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts"]);
+  });
+
+  it("runs all five centralized suite scripts in release.yml tests job and in GATES after build", () => {
+    const release = workflow("release.yml");
+    const testsJobStart = release.indexOf("\n  tests:\n");
+    expect(testsJobStart).toBeGreaterThan(-1);
+    const nextJobOffset = release.slice(testsJobStart + 1).search(/\n  [a-z][a-z0-9_-]*:\n/);
+    const testsJob = nextJobOffset < 0
+      ? release.slice(testsJobStart)
+      : release.slice(testsJobStart, testsJobStart + 1 + nextJobOffset);
+
+    expect(testsJob).toContain("bun install --frozen-lockfile --cwd packages/waylode-core");
+    expect(testsJob).toContain("bun install --frozen-lockfile --cwd apps/mobile");
+    const releaseScripts = npmScripts(testsJob);
+    for (const script of CENTRALIZED_SUITE_SCRIPTS) {
+      expect(releaseScripts.has(script), `release.yml tests job is missing bun run ${script}`).toBe(true);
+    }
+
+    const buildIndex = GATES.findIndex((gate) => gate.id === "build");
+    expect(buildIndex).toBeGreaterThan(-1);
+    expect(GATES.slice(buildIndex + 1, buildIndex + 6).map((gate) => gate.id)).toEqual([
+      "core-typecheck",
+      "core-tests",
+      "mobile-typecheck",
+      "mobile-tests",
+      "e2e-portable",
+    ]);
+
+    for (const failingId of ["core-typecheck", "core-tests", "mobile-typecheck", "mobile-tests", "e2e-portable"]) {
+      const lines: string[] = [];
+      const code = execute({
+        platform: "darwin",
+        log: (line: string) => lines.push(line),
+        readTree: () => ({ ok: true, id: "a".repeat(40) }),
+        run: (g) => ({ ok: g.id !== failingId, detail: g.id === failingId ? "exit 1" : "exit 0", ms: 1 }),
+      });
+      expect(code).toBe(1);
+      expect(lines.some((line) => line.startsWith("Tested-tree:"))).toBe(false);
+    }
   });
 
   it("claims no coverage of a step the workflows no longer run", () => {
