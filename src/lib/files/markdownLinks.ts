@@ -123,6 +123,10 @@ export interface MarkdownClickContext {
   copy: (text: string) => Promise<boolean>;
   /** Says why a click did nothing — silence reads as a click that missed. */
   report: (message: string) => void;
+  /** Loads a repository-local media file into a lifecycle-managed `blob:` URL. */
+  loadLocalMedia?: (repoPath: string, filePath: string) => Promise<string>;
+  /** Revokes a `blob:` URL if the card detached while loading. */
+  revokeBlobUrl?: (url: string) => void;
 }
 
 /** Duck-typed so it also runs where `Element` is not a global (unit tests). */
@@ -133,6 +137,103 @@ function closest(target: EventTarget | null, selector: string): Element | null {
 
 /** Withheld pictures: the renderer leaves `src="#"` and the address as data. */
 const WITHHELD_IMAGE = "img[data-withheld-src]";
+const WITHHELD_MEDIA_CLASS = "gp-md-withheld-media";
+const LOCAL_MEDIA_CLASS = "gp-md-local-media";
+const MISSING_MEDIA_CLASS = "gp-md-missing-media";
+const SUPPORTED_MEDIA_EXTENSIONS = new Set([
+  "mp3",
+  "wav",
+  "m4a",
+  "ogg",
+  "flac",
+  "3gp",
+  "webm",
+  "mp4",
+  "mov",
+  "mkv",
+  "ogv",
+  "m4v",
+]);
+
+function mediaExtension(path: string): string | null {
+  const clean = path.split(/[?#]/, 1)[0] ?? "";
+  const name = clean.slice(clean.lastIndexOf("/") + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) return null;
+  return name.slice(dot + 1).toLowerCase();
+}
+
+function buildMediaPlayer(card: Element, src: string, options: { noReferrer: boolean }): Element | null {
+  const owner = card.ownerDocument;
+  if (!owner || typeof owner.createElement !== "function") return null;
+  const kind = card.getAttribute("data-media-kind") === "video" ? "video" : "audio";
+  const player = owner.createElement(kind);
+  player.className = "media-embed";
+  player.setAttribute("controls", "");
+  if (options.noReferrer) {
+    player.setAttribute("referrerpolicy", "no-referrer");
+  }
+  player.setAttribute("src", src);
+  if (kind === "video") {
+    const width = card.getAttribute("data-media-width");
+    const height = card.getAttribute("data-media-height");
+    if (width && /^\d{1,5}$/.test(width)) player.setAttribute("width", width);
+    if (height && /^\d{1,5}$/.test(height)) player.setAttribute("height", height);
+  }
+  const title = card.getAttribute("data-media-title");
+  if (title) player.setAttribute("title", title);
+  return player;
+}
+
+function loadWithheldMedia(card: Element, context?: MarkdownClickContext): void {
+  const address = withheldAddress(card.getAttribute("data-withheld-media-src") ?? "");
+  if (!address) {
+    context?.report("This remote media URL cannot be loaded.");
+    return;
+  }
+  if (isOfflineMode()) {
+    context?.report("Waylode is in offline mode — turn off Offline mode in Settings to load remote media.");
+    return;
+  }
+  const player = buildMediaPlayer(card, address, { noReferrer: true });
+  if (!player) return;
+  card.replaceWith(player);
+}
+
+async function loadLocalMedia(card: Element, context: MarkdownClickContext): Promise<void> {
+  if (card.getAttribute("data-loading") === "true") return;
+  if (!context.note || !context.loadLocalMedia) {
+    context.report("Local media can only be played from a repository note.");
+    return;
+  }
+  const filePath = card.getAttribute("data-local-media-path") ?? "";
+  if (!filePath) {
+    context.report("This local media embed has no valid repository path.");
+    return;
+  }
+  card.setAttribute("data-loading", "true");
+  card.setAttribute("aria-busy", "true");
+  card.setAttribute("disabled", "");
+  try {
+    const blobUrl = await context.loadLocalMedia(context.note.repoPath, filePath);
+    if (!blobUrl) return;
+    if (card.isConnected === false) {
+      context.revokeBlobUrl?.(blobUrl);
+      return;
+    }
+    const player = buildMediaPlayer(card, blobUrl, { noReferrer: false });
+    if (!player) {
+      context.revokeBlobUrl?.(blobUrl);
+      return;
+    }
+    card.replaceWith(player);
+  } catch (error: unknown) {
+    card.removeAttribute("data-loading");
+    card.removeAttribute("aria-busy");
+    card.removeAttribute("disabled");
+    context.report(`Couldn't load ${filePath}. ${describeError(error, "markdown")}`);
+  }
+}
 
 /**
  * Repository Markdown is untrusted, and a remote picture is a request the
@@ -180,13 +281,26 @@ function withheldAddress(raw: string): string | null {
   }
 }
 
-/** Enter or Space on a withheld picture loads it, as a click does. */
-export function handleMarkdownKeydown(event: KeyboardEvent): void {
+/** Enter or Space on a withheld picture or media card loads it, as a click does. */
+export function handleMarkdownKeydown(event: KeyboardEvent, context?: MarkdownClickContext): void {
   if (event.key !== "Enter" && event.key !== " ") return;
   const withheld = closest(event.target, WITHHELD_IMAGE);
-  if (!withheld) return;
-  event.preventDefault();
-  loadWithheldImage(withheld);
+  if (withheld) {
+    event.preventDefault();
+    loadWithheldImage(withheld);
+    return;
+  }
+  const withheldMedia = closest(event.target, `.${WITHHELD_MEDIA_CLASS}`);
+  if (withheldMedia) {
+    event.preventDefault();
+    loadWithheldMedia(withheldMedia, context);
+    return;
+  }
+  const localMedia = closest(event.target, `.${LOCAL_MEDIA_CLASS}`);
+  if (localMedia && context) {
+    event.preventDefault();
+    void loadLocalMedia(localMedia, context);
+  }
 }
 
 /**
@@ -199,6 +313,18 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
   if (withheld) {
     event.preventDefault();
     loadWithheldImage(withheld, context.report);
+    return;
+  }
+  const withheldMedia = closest(event.target, `.${WITHHELD_MEDIA_CLASS}`);
+  if (withheldMedia) {
+    event.preventDefault();
+    loadWithheldMedia(withheldMedia, context);
+    return;
+  }
+  const localMedia = closest(event.target, `.${LOCAL_MEDIA_CLASS}`);
+  if (localMedia) {
+    event.preventDefault();
+    void loadLocalMedia(localMedia, context);
     return;
   }
   const copyButton = closest(event.target, `.${COPY_CLASS}`);
@@ -360,6 +486,151 @@ export function prepareRenderedMarkdownFragment(
           : `Not shown: ${src} is a local picture, and this text is not a file in the repository.`,
     );
     picture.replaceWith(stand);
+  }
+  for (const media of root.querySelectorAll("audio, video")) {
+    const kind = media.tagName.toLowerCase() === "video" ? "video" : "audio";
+    const title = media.getAttribute("title") ?? "";
+    const width = media.getAttribute("width") ?? "";
+    const height = media.getAttribute("height") ?? "";
+    const held = media.getAttribute("data-withheld-src");
+    const localAttr = media.getAttribute("data-local-media-src");
+    const rawSrc = media.getAttribute("src") ?? "";
+
+    const makeMissing = (label: string, reason: string) => {
+      const stand = owner.createElement("span");
+      stand.className = MISSING_MEDIA_CLASS;
+      stand.setAttribute("role", "note");
+      stand.textContent = label;
+      stand.setAttribute("title", reason);
+      media.replaceWith(stand);
+    };
+
+    const makeCard = (
+      className: string,
+      attrs: Record<string, string>,
+      primaryText: string,
+      secondaryText: string,
+      actionText: string,
+      tooltip: string,
+      ariaLabel: string,
+    ) => {
+      const button = owner.createElement("button");
+      button.setAttribute("type", "button");
+      button.className = className;
+      button.setAttribute("data-media-kind", kind);
+      for (const [k, v] of Object.entries(attrs)) {
+        button.setAttribute(k, v);
+      }
+      if (kind === "video") {
+        if (width && /^\d{1,5}$/.test(width)) button.setAttribute("data-media-width", width);
+        if (height && /^\d{1,5}$/.test(height)) button.setAttribute("data-media-height", height);
+      }
+      if (title) button.setAttribute("data-media-title", title);
+      button.setAttribute("title", tooltip);
+      button.setAttribute("aria-label", ariaLabel);
+
+      const meta = owner.createElement("span");
+      meta.className = "gp-md-media-meta";
+      const name = owner.createElement("span");
+      name.className = "gp-md-media-name";
+      name.textContent = primaryText;
+      meta.append(name);
+      if (secondaryText) {
+        const sub = owner.createElement("span");
+        sub.className = "gp-md-media-path";
+        sub.textContent = secondaryText;
+        meta.append(sub);
+      }
+      const action = owner.createElement("span");
+      action.className = "gp-md-media-action";
+      action.textContent = actionText;
+      button.append(meta, action);
+      media.replaceWith(button);
+    };
+
+    const remoteCandidate = held ?? (rawSrc && rawSrc !== "#" ? rawSrc : null);
+    const remoteUrl = remoteCandidate === null ? null : withheldAddress(remoteCandidate);
+    if (remoteUrl) {
+      const host = new URL(remoteUrl).host;
+      makeCard(
+        WITHHELD_MEDIA_CLASS,
+        { "data-withheld-media-src": remoteUrl },
+        title || host,
+        title ? host : "",
+        `Load remote ${kind}`,
+        `Remote ${kind} not loaded: ${remoteUrl}. Click to load it.`,
+        `Load remote ${kind} from ${host}`,
+      );
+      continue;
+    }
+
+    if (held !== null) {
+      makeMissing(
+        `Remote ${kind} not loaded`,
+        /^http:/i.test(held.trim())
+          ? `Not loaded: ${held} is served over plain http.`
+          : `Not loaded: ${held} is not a supported https media URL.`,
+      );
+      continue;
+    }
+
+    const localCandidate = (localAttr ?? (rawSrc !== "#" ? rawSrc : "")).trim();
+    if (!localCandidate || localCandidate === "#") {
+      makeMissing(`Unavailable ${kind}`, `Not loaded: this ${kind} embed has no allowed source.`);
+      continue;
+    }
+    if (SCHEME.test(localCandidate) || localCandidate.startsWith("//") || localCandidate.startsWith("\\")) {
+      makeMissing(
+        `Unavailable ${kind}`,
+        /^http:/i.test(localCandidate)
+          ? `Not loaded: ${localCandidate} is served over plain http.`
+          : `Not loaded: ${localCandidate} uses an unsupported media source scheme.`,
+      );
+      continue;
+    }
+    if (!note) {
+      makeMissing(
+        `Local ${kind} unavailable`,
+        `Not shown: ${localCandidate} is a local ${kind} file, and this text is not a file in the repository.`,
+      );
+      continue;
+    }
+
+    const pathPart = localCandidate.split("#")[0].split("?")[0];
+    const decoded = decode(pathPart);
+    if (!decoded || decoded.endsWith("/")) {
+      makeMissing(`Unavailable ${kind}`, `Not shown: ${localCandidate} is not a valid repository media file path.`);
+      continue;
+    }
+    const folder = note.path.includes("/") ? note.path.slice(0, note.path.lastIndexOf("/")) : "";
+    const target = decoded.startsWith("/") ? decoded.slice(1) : folder ? `${folder}/${decoded}` : decoded;
+    const resolved = resolveRepoFile(note.repoPath, { path: target, line: null, column: null });
+    if (!resolved) {
+      makeMissing(
+        `Local ${kind} outside repository`,
+        `Not shown: ${decoded} is outside this repository — Waylode only loads media inside it.`,
+      );
+      continue;
+    }
+    const ext = mediaExtension(resolved.path);
+    if (!ext || !SUPPORTED_MEDIA_EXTENSIONS.has(ext)) {
+      makeMissing(
+        `Unsupported ${kind} format`,
+        `Not shown: ${resolved.path} is not a supported audio or video format.`,
+      );
+      continue;
+    }
+
+    const fileName = resolved.path.slice(resolved.path.lastIndexOf("/") + 1) || resolved.path;
+    makeCard(
+      LOCAL_MEDIA_CLASS,
+      { "data-local-media-path": resolved.path },
+      fileName,
+      resolved.path,
+      `Play local ${kind}`,
+      `Local ${kind}: ${resolved.path}. Click to play.`,
+      `Play local ${kind} ${fileName}`,
+    );
   }
   for (const anchor of root.querySelectorAll("a[href]")) {
     if (anchor.hasAttribute("title")) continue;

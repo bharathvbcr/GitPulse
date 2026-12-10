@@ -338,6 +338,7 @@
     "allow-cmd-mavi-summarize",
     "allow-cmd-mavi-turn-file-content",
     "allow-cmd-markdown-render",
+    "allow-cmd-read-markdown-media",
     "allow-cmd-mcp-info",
     "allow-cmd-merge-branch",
     "allow-cmd-mods-approve-consent",
