@@ -71,6 +71,44 @@ fn shared_terminal_limiter() -> &'static TerminalKickoffRateLimiter {
     })
 }
 
+fn resolve_git_common_dir(worktree_root: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = worktree_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.canonicalize().unwrap_or(dot_git));
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_gitdir = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    if raw_gitdir.is_empty() {
+        return None;
+    }
+    let gitdir_path = Path::new(raw_gitdir);
+    let resolved_gitdir = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        worktree_root.join(gitdir_path)
+    };
+    let commondir_file = resolved_gitdir.join("commondir");
+    if let Ok(common_rel) = std::fs::read_to_string(&commondir_file) {
+        let trimmed = common_rel.trim();
+        if !trimmed.is_empty() {
+            let common_path = Path::new(trimmed);
+            let resolved_common = if common_path.is_absolute() {
+                common_path.to_path_buf()
+            } else {
+                resolved_gitdir.join(common_path)
+            };
+            return Some(resolved_common.canonicalize().unwrap_or(resolved_common));
+        }
+    }
+    Some(resolved_gitdir.canonicalize().unwrap_or(resolved_gitdir))
+}
+
 fn canonical_repo_key(repo_path: &str) -> String {
     let trimmed = repo_path.trim();
     if trimmed.is_empty() {
@@ -79,6 +117,9 @@ fn canonical_repo_key(repo_path: &str) -> String {
     let path = Path::new(trimmed);
     for ancestor in path.ancestors() {
         if ancestor.is_dir() && ancestor.join(".git").exists() {
+            if let Some(common_dir) = resolve_git_common_dir(ancestor) {
+                return common_dir.to_string_lossy().into_owned();
+            }
             return ancestor
                 .canonicalize()
                 .unwrap_or_else(|_| ancestor.to_path_buf())
@@ -257,5 +298,49 @@ mod tests {
         limiter
             .check_and_record_at(a, t0 + Duration::from_secs(61))
             .expect("repo A must be admitted after sliding window expires");
+    }
+
+    #[test]
+    fn linked_worktrees_share_same_terminal_rate_limit_bucket() {
+        let repo = tempfile::tempdir().unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("linked-wt");
+
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::git_in(repo.path(), &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(repo.path(), &["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "README.md"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::git_in(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-branch",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+
+        let main_str = repo.path().to_str().unwrap();
+        let wt_str = wt_path.to_str().unwrap();
+        assert_eq!(
+            canonical_repo_key(main_str),
+            canonical_repo_key(wt_str),
+            "main repo and linked worktree must resolve to the same rate-limit key"
+        );
+
+        let limiter = TerminalKickoffRateLimiter::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        limiter.check_and_record_at(main_str, t0).unwrap();
+        limiter
+            .check_and_record_at(wt_str, t0 + Duration::from_secs(5))
+            .unwrap();
+        let refused = limiter
+            .check_and_record_at(wt_str, t0 + Duration::from_secs(10))
+            .expect_err("3rd kickoff across main + linked worktree must be refused");
+        assert!(refused.contains("terminal_kickoff_rate_limited"));
     }
 }
