@@ -67,6 +67,15 @@ describe("DiffFileRail", () => {
   it("marks the file currently on screen", () => {
     const { body } = render(DiffFileRail, { props: props() });
     expect(body).toContain('aria-current="true"');
+    expect(body).toContain('data-selected="true"');
+  });
+
+  it("renders file rows through ListRowButton at at least 24px without emitting aria-expanded on files", () => {
+    const { body } = render(DiffFileRail, { props: props() });
+    expect(body).toContain("gp-row");
+    expect(body).toContain("height: 26px;");
+    expect(body).toContain("min-height: 26px;");
+    expect(body).not.toContain("aria-expanded");
   });
 
   it("says when the list was cut short, rather than passing it off as whole", () => {

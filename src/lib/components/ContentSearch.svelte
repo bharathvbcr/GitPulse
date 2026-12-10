@@ -50,6 +50,7 @@
   } from "../text/lineSearch";
   import type { ContentMatch, ContentSearchOptions, ContentSearchReport } from "../search/types";
   import EmptyState from "./EmptyState.svelte";
+  import ListRowButton from "./ListRowButton.svelte";
 
   let {
     repoPath = null,
@@ -287,15 +288,23 @@
     {:else}
       {#each groups as group (group.path)}
         <section class="mb-2">
-          <button type="button" class="gp-row w-full gap-1! text-left font-mono text-meta text-accent hover:underline" title="Open {group.path}" onclick={() => open(group.path)}>
+          <ListRowButton
+            class="gap-1! font-mono text-meta text-accent hover:underline"
+            title="Open {group.path}"
+            onclick={() => open(group.path)}
+          >
             <span class="min-w-0 truncate">{group.path}</span>{" "}<span class="shrink-0 text-textMuted">({group.matches.length})</span>
-          </button>
+          </ListRowButton>
           {#each group.matches as match (`${match.line}:${match.column}`)}
             {@const lineSpans = highlightResultLine(match.text)}
-            <button type="button" data-search-match class="gp-row w-full text-left font-mono text-meta" onclick={() => open(match.path, match)}>
+            <ListRowButton
+              data-search-match
+              class="font-mono text-meta"
+              onclick={() => open(match.path, match)}
+            >
               <span class="w-9 shrink-0 text-right text-faint tabular-nums">{match.line}</span>
               <span class="min-w-0 flex-1 whitespace-pre truncate text-textPrimary">{#if lineSpans}{#each lineSpans as span}<span class={span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{match.text}{/if}{match.text_clipped ? " …" : ""}</span>
-            </button>
+            </ListRowButton>
           {/each}
         </section>
       {/each}

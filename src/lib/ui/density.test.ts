@@ -40,6 +40,14 @@ describe("rowHeight", () => {
     }
   });
 
+  it.each(["fileTree", "coverageFile", "diffFileRail"] as const)(
+    "enforces the 24px WCAG 2.2 SC 2.5.8 minimum on interactive list surface %s in compact mode",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "compact")).toBeGreaterThanOrEqual(24);
+    },
+  );
+
   it("keeps spacious identical to the constants each pane used to hard-code", () => {
     // Turning the setting to Spacious must reproduce today's layout exactly;
     // Compact is the only new geometry this introduces.
