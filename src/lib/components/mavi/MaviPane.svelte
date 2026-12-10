@@ -52,7 +52,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, ThreadRateLimitState } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -60,6 +60,7 @@
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
+  import MaviRateLimitBanner from "./MaviRateLimitBanner.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
@@ -116,6 +117,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let rateLimitBusy = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -451,6 +453,21 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let activeRateLimit = $derived.by((): ThreadRateLimitState | null => {
+    if (summary?.rate_limit) {
+      return {
+        provider: summary.rate_limit.provider,
+        status: summary.rate_limit.status,
+        resetsAtMs: summary.rate_limit.resets_at_ms,
+        retryAfterMs: summary.rate_limit.retry_after_ms,
+        autoResume: summary.rate_limit.auto_resume,
+        attempts: summary.rate_limit.attempts,
+        maxAttempts: summary.rate_limit.max_attempts,
+        message: summary.rate_limit.message ?? null,
+      };
+    }
+    return thread?.rateLimit ?? null;
+  });
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -534,6 +551,18 @@
       paneEl.querySelector<HTMLElement>(".mavi-approval");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
+  }
+
+  async function handleRateLimitAction(action: "retry_now" | "cancel" | "set_auto_resume", autoResume?: boolean) {
+    if (!record || rateLimitBusy) return;
+    rateLimitBusy = true;
+    try {
+      await maviStore.rateLimitAction(record.key, action, autoResume);
+    } catch (e) {
+      toastStore.warning(e instanceof Error ? e.message : String(e));
+    } finally {
+      rateLimitBusy = false;
+    }
   }
 
   async function resume() {
@@ -773,6 +802,15 @@
         <MaviProgress {thread} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
+      {#if activeRateLimit && !moved}
+        <MaviRateLimitBanner
+          rateLimit={activeRateLimit}
+          busy={rateLimitBusy}
+          onToggleAutoResume={(enabled) => void handleRateLimitAction("set_auto_resume", enabled)}
+          onRetryNow={() => void handleRateLimitAction("retry_now")}
+          onCancel={() => void handleRateLimitAction("cancel")}
+        />
+      {/if}
       {#if running}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}

@@ -65,14 +65,27 @@ pub(crate) fn acquire_queue_dispatch(
     acquire_queue_dispatch_with(RateGovernor::shared(), provider, timeout)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_queue_rate_limit(provider: &str, retry_after: Option<Duration>) -> Duration {
     RateGovernor::shared().record_rate_limit(provider, retry_after)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_queue_success(provider: &str) {
     RateGovernor::shared().record_success(provider);
+}
+
+fn record_queue_outcome(provider: &str, result: &Result<Value, WorkbenchError>) {
+    match result {
+        Ok(_) => record_queue_success(provider),
+        Err(err) => {
+            if err.code == "rate_limited" {
+                let hint =
+                    RateGovernor::detect_rate_limit_signal(&err.message).filter(|d| !d.is_zero());
+                record_queue_rate_limit(provider, hint);
+            } else if let Some(hint) = RateGovernor::detect_rate_limit_signal(&err.message) {
+                record_queue_rate_limit(provider, (!hint.is_zero()).then_some(hint));
+            }
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> WorkbenchError {
@@ -268,7 +281,9 @@ pub(super) fn enqueue_host(
     }
     payload.insert("members".into(), Value::Array(prepared_members));
     let raw = Value::Object(payload).to_string();
-    state.with_store(|store| query(store, "queue.enqueue", &raw))
+    let result = state.with_store(|store| query(store, "queue.enqueue", &raw));
+    record_queue_outcome("default", &result);
+    result
 }
 
 /// Host coordinator for `queue.verify_combined`.
@@ -488,6 +503,21 @@ pub(super) fn verify_combined(
         }
     };
 
+    let mut member_rate_limit_hint: Option<Option<Duration>> = None;
+    for row in &verified_results {
+        if row.get("ok").and_then(Value::as_bool) == Some(false) {
+            if let Some(summary) = row.get("summary").and_then(Value::as_str) {
+                if let Some(hint) = RateGovernor::detect_rate_limit_signal(summary) {
+                    let hint_opt = (!hint.is_zero()).then_some(hint);
+                    member_rate_limit_hint = Some(match member_rate_limit_hint {
+                        Some(prev) => prev.max(hint_opt),
+                        None => hint_opt,
+                    });
+                }
+            }
+        }
+    }
+
     let verify_payload = json!({
         "id": queue_id,
         "request_id": request_id,
@@ -495,7 +525,14 @@ pub(super) fn verify_combined(
         "publication": "manual_per_repository",
         "results": verified_results,
     });
-    state.with_store(|store| query(store, "queue.verify", &verify_payload.to_string()))
+    let result =
+        state.with_store(|store| query(store, "queue.verify", &verify_payload.to_string()));
+    if let Some(hint) = member_rate_limit_hint {
+        record_queue_rate_limit("default", hint);
+    } else {
+        record_queue_outcome("default", &result);
+    }
+    result
 }
 
 /// Sweeps active queues (`leased` / `verifying`) and times out any queue that

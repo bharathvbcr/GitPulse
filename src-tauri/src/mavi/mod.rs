@@ -170,6 +170,9 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Whether this thread automatically resumes after a provider rate limit (defaults to true).
+    #[serde(default)]
+    auto_resume_on_rate_limit: Option<bool>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -541,7 +544,34 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            let local_resume_factory = match &target {
+                MaviTarget::Local { root } => {
+                    let root_text = root.clone();
+                    let base_request = request.clone();
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |observed_conv_id, current_mode| {
+                            let mut req = base_request.clone();
+                            if let Some(id) = observed_conv_id {
+                                req.resume = Some(id.to_owned());
+                            }
+                            req.mode = current_mode.to_owned();
+                            let args = claude_args(&req)?;
+                            let (program, path) = resolve("claude")?;
+                            let mut command = command_for(&program, path);
+                            command.args(&args).current_dir(&root_text);
+                            if let Some(owner) = owner_key_for(&req) {
+                                command.env(
+                                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+                                    owner,
+                                );
+                            }
+                            Ok(command)
+                        });
+                    Some(factory)
+                }
+                MaviTarget::Ssh { .. } => None,
+            };
+            let sess = Session::spawn_with_reconnect(
                 id.clone(),
                 target,
                 mode,
@@ -550,7 +580,13 @@ fn start(
                 emit,
                 history,
                 reconnect,
-            )?
+            )?;
+            sess.configure_rate_limit_resume(
+                request.auto_resume_on_rate_limit.unwrap_or(true),
+                request.acknowledged,
+                local_resume_factory,
+            );
+            sess
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
@@ -564,7 +600,13 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            let sess = Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?;
+            sess.configure_rate_limit_resume(
+                request.auto_resume_on_rate_limit.unwrap_or(true),
+                request.acknowledged,
+                None,
+            );
+            sess
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -792,6 +834,18 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
     .await
 }
 
+/// Controls a thread's active rate-limit recovery (`retry_now`, `cancel`, `set_auto_resume`).
+#[tauri::command(async)]
+pub async fn cmd_mavi_rate_limit_action(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    action: String,
+    auto_resume: Option<bool>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.rate_limit_action(&action, auto_resume)?)).await
+}
+
 /// Every thread this window's host knows, live or ended.
 #[tauri::command(async)]
 pub async fn cmd_mavi_list(
@@ -952,6 +1006,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            auto_resume_on_rate_limit: None,
         }
     }
 

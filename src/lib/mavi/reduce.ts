@@ -51,6 +51,7 @@ export function emptyThread(): ThreadState {
     stderr: [],
     ended: null,
     lastSeq: 0,
+    rateLimit: null,
   };
 }
 
@@ -67,6 +68,37 @@ function num(value: unknown): number | null {
 }
 function arr(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 10_000_000_000 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 10_000_000_000 ? Math.round(n * 1000) : Math.round(n);
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseRetryAfterMs(value: unknown, isMillis: boolean): number | null {
+  let raw: number | null = null;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    raw = value;
+  } else if (typeof value === "string" && value.trim()) {
+    const n = Number(value.trim());
+    if (Number.isFinite(n) && n > 0) raw = n;
+  }
+  if (raw === null) return null;
+  const ms = Math.round(isMillis ? raw : raw * 1000);
+  return ms > 0 ? ms : null;
 }
 
 /** Per-thread scratch the reducer needs but components never read. */
@@ -251,6 +283,7 @@ function unfinished<K extends "assistant" | "thinking">(
 function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const event = obj(line.event);
   if (!event) return;
+  if (state.rateLimit) state.rateLimit = null;
   const parent = str(line.parent_tool_use_id);
   const stream = streamOf(s, parent);
   switch (event.type) {
@@ -446,6 +479,9 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     summary: s.summary,
     history: line.mavi_history === true,
   };
+  if (end.ok) {
+    state.rateLimit = null;
+  }
   s.summary = null;
   state.activity = null;
   push(state, end);
@@ -529,6 +565,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      state.rateLimit = null;
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
@@ -655,6 +692,31 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit": {
+      const status = str(line.status) ?? "rate_limited";
+      if (line.active === false || status === "cleared" || status === "cancelled" || status === "allowed") {
+        state.rateLimit = null;
+        break;
+      }
+      const provider = str(line.provider) ?? "claude";
+      const resetsAtMs = parseTimestampMs(line.resets_at_ms ?? line.resetsAt ?? line.resets_at);
+      const retryAfterMs = parseRetryAfterMs(line.retry_after_ms ?? line.retryAfterMs, true) ?? parseRetryAfterMs(line.retry_after ?? line.retryAfter, false);
+      const autoResume = typeof line.auto_resume === "boolean" ? line.auto_resume : (state.rateLimit?.autoResume ?? true);
+      const attempts = num(line.attempts) ?? state.rateLimit?.attempts ?? 0;
+      const maxAttempts = num(line.max_attempts) ?? state.rateLimit?.maxAttempts ?? 3;
+      const message = str(line.message);
+      state.rateLimit = {
+        provider,
+        status,
+        resetsAtMs,
+        retryAfterMs,
+        autoResume,
+        attempts,
+        maxAttempts,
+        message,
+      };
+      break;
+    }
     default:
       break;
   }
@@ -689,6 +751,7 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "stream_event":
       return onStreamEvent(state, json, s);
     case "assistant":
+      if (state.rateLimit) state.rateLimit = null;
       return onAssistant(state, json);
     case "user":
       return onUser(state, json);
@@ -701,10 +764,26 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
-      }
+      const info = obj(json.rate_limit_info) ?? json;
+      const status = str(info.status) ?? str(json.status);
+      if (status === "allowed" || status === "allowed_warning") return;
+      const resetsAtMs = parseTimestampMs(
+        info.resetsAt ?? info.resets_at ?? info.resets_at_ms ?? json.resetsAt ?? json.resets_at ?? json.resets_at_ms,
+      );
+      const retryAfterMs =
+        parseRetryAfterMs(info.retryAfterMs ?? info.retry_after_ms ?? json.retryAfterMs ?? json.retry_after_ms, true) ??
+        parseRetryAfterMs(info.retryAfter ?? info.retry_after ?? json.retryAfter ?? json.retry_after, false);
+      if (!status && resetsAtMs === null && retryAfterMs === null) return;
+      state.rateLimit = {
+        provider: str(json.provider) ?? str(info.provider) ?? "claude",
+        status: status ?? "rate_limited",
+        resetsAtMs,
+        retryAfterMs,
+        autoResume: state.rateLimit?.autoResume ?? true,
+        attempts: state.rateLimit?.attempts ?? 0,
+        maxAttempts: state.rateLimit?.maxAttempts ?? 3,
+        message: str(json.message) ?? str(info.message),
+      };
       return;
     }
     default:

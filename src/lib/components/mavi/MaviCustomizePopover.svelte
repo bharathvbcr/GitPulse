@@ -264,6 +264,11 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Auto-resume on rate limit"
+              checked={maviPrefs.autoResumeOnRateLimit}
+              onchange={(next) => (maviPrefs.autoResumeOnRateLimit = next)}
+            />
           </div>
         </div>
       </div>

@@ -47,6 +47,7 @@ export interface MaviPrefs {
   summarizeOnEnd: boolean;
   summaryEngine: MaviSummaryEngine;
   summaryModel: string;
+  autoResumeOnRateLimit: boolean;
 }
 
 export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
@@ -66,6 +67,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   summarizeOnEnd: false,
   summaryEngine: "claude",
   summaryModel: "haiku",
+  autoResumeOnRateLimit: true,
 };
 
 export const MAVI_CHAT_WIDTH_CSS: Readonly<Record<MaviChatWidth, string>> = {
@@ -177,6 +179,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
     summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
     summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
+    autoResumeOnRateLimit: parseBool(obj.autoResumeOnRateLimit, MAVI_PREF_DEFAULTS.autoResumeOnRateLimit),
   };
 }
 
@@ -336,6 +339,14 @@ export class MaviPrefsStore {
   }
   set summaryModel(value: string) {
     this.#state.summaryModel = isValidSummaryModel(value) ? value : MAVI_PREF_DEFAULTS.summaryModel;
+    this.#persist();
+  }
+
+  get autoResumeOnRateLimit(): boolean {
+    return this.#state.autoResumeOnRateLimit;
+  }
+  set autoResumeOnRateLimit(value: boolean) {
+    this.#state.autoResumeOnRateLimit = Boolean(value);
     this.#persist();
   }
 

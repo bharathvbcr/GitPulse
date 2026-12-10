@@ -87,6 +87,14 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The provider reported a rate or usage limit (`rate_limit_event` or `mavi_rate_limit`).
+    RateLimit {
+        provider: Option<String>,
+        status: String,
+        resets_at_ms: Option<u64>,
+        retry_after_ms: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -102,6 +110,203 @@ fn sanitize_control_error(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
 }
 
+/// Converts a civil date `(year, month 1..=12, day 1..=31)` into days since
+/// 1970-01-01 using Howard Hinnant's algorithm.
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// Parses an RFC 3339 / ISO-8601 UTC or offset timestamp into Unix milliseconds.
+pub(crate) fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    let second: u32 = s.get(17..19)?.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut rest = s.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut padded = [b'0'; 3];
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            padded[i] = b;
+        }
+        millis = std::str::from_utf8(&padded).ok()?.parse::<i64>().ok()?;
+        rest = &after_dot[digits_len..];
+    }
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.as_bytes()[0] == b'-' { -1 } else { 1 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = rest.get(4..6)?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day)?;
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
+        .checked_sub(offset_secs)?;
+    let total_ms = total_secs.checked_mul(1000)?.checked_add(millis)?;
+    u64::try_from(total_ms).ok()
+}
+
+/// Parses a JSON timestamp field (`resetsAt` / `resets_at`) as Unix milliseconds.
+/// Accepts Unix seconds, Unix milliseconds, or an RFC 3339 string.
+pub(crate) fn parse_timestamp_ms(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        if n == 0 {
+            return None;
+        }
+        return Some(if n < 10_000_000_000 {
+            n.saturating_mul(1000)
+        } else {
+            n
+        });
+    }
+    if let Some(f) = value.as_f64() {
+        if !f.is_finite() || f <= 0.0 {
+            return None;
+        }
+        let n = f.round() as u64;
+        return Some(if n < 10_000_000_000 {
+            n.saturating_mul(1000)
+        } else {
+            n
+        });
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            if n == 0 {
+                return None;
+            }
+            return Some(if n < 10_000_000_000 {
+                n.saturating_mul(1000)
+            } else {
+                n
+            });
+        }
+        return parse_rfc3339_ms(trimmed);
+    }
+    None
+}
+
+/// Parses a retry-after value in seconds (default) or milliseconds into milliseconds.
+pub(crate) fn parse_retry_after_ms(value: &Value, is_millis: bool) -> Option<u64> {
+    let raw = if let Some(n) = value.as_u64() {
+        Some(n as f64)
+    } else if let Some(f) = value.as_f64() {
+        (f.is_finite() && f >= 0.0).then_some(f)
+    } else if let Some(s) = value.as_str() {
+        s.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+    } else {
+        None
+    }?;
+    let ms = if is_millis { raw } else { raw * 1000.0 };
+    let rounded = ms.round() as u64;
+    (rounded > 0).then_some(rounded)
+}
+
+fn extract_rate_limit_signal(value: &Value, synthetic_mavi: bool) -> Signal {
+    if synthetic_mavi && value.get("active").and_then(Value::as_bool) == Some(false) {
+        return Signal::None;
+    }
+    let info = value.get("rate_limit_info").unwrap_or(value);
+    let status = info
+        .get("status")
+        .or_else(|| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if matches!(status.as_deref(), Some("allowed" | "allowed_warning")) {
+        return Signal::None;
+    }
+    let resets_at_ms = info
+        .get("resetsAt")
+        .or_else(|| info.get("resets_at"))
+        .or_else(|| info.get("resets_at_ms"))
+        .or_else(|| value.get("resetsAt"))
+        .or_else(|| value.get("resets_at"))
+        .or_else(|| value.get("resets_at_ms"))
+        .and_then(parse_timestamp_ms);
+    let retry_after_ms = info
+        .get("retryAfterMs")
+        .or_else(|| info.get("retry_after_ms"))
+        .or_else(|| value.get("retryAfterMs"))
+        .or_else(|| value.get("retry_after_ms"))
+        .and_then(|v| parse_retry_after_ms(v, true))
+        .or_else(|| {
+            info.get("retryAfter")
+                .or_else(|| info.get("retry_after"))
+                .or_else(|| value.get("retryAfter"))
+                .or_else(|| value.get("retry_after"))
+                .and_then(|v| parse_retry_after_ms(v, false))
+        });
+    if status.is_none() && resets_at_ms.is_none() && retry_after_ms.is_none() {
+        return Signal::None;
+    }
+    let provider = value
+        .get("provider")
+        .or_else(|| info.get("provider"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let message = value
+        .get("message")
+        .or_else(|| info.get("message"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_control_error);
+    Signal::RateLimit {
+        provider,
+        status: status.unwrap_or_else(|| "rate_limited".to_owned()),
+        resets_at_ms,
+        retry_after_ms,
+        message,
+    }
+}
+
 /// Classifies one complete line. A line that is not JSON is `None`. The page
 /// still gets it and shows it as unparsed output.
 pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
@@ -114,6 +319,8 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         .unwrap_or_default();
     let signal = match kind {
         "result" => Signal::TurnEnded,
+        "rate_limit_event" => extract_rate_limit_signal(&value, false),
+        "mavi_rate_limit" => extract_rate_limit_signal(&value, true),
         "control_request"
             if value.pointer("/request/subtype").and_then(Value::as_str)
                 == Some("can_use_tool") =>
@@ -1995,6 +2202,55 @@ mod tests {
         assert_eq!(
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
+        );
+    }
+
+    #[test]
+    fn classifies_rate_limit_events_and_normalized_mavi_rate_limit() {
+        // Allowed / warning statuses are ignored.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1800000000}}"#).0,
+            Signal::None
+        );
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000000}}"#).0,
+            Signal::None
+        );
+
+        // Claude rejected rate_limit_event with unix seconds resetsAt and retryAfter seconds.
+        assert_eq!(
+            classify(
+                r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000120,"retryAfter":120,"message":"Usage limit hit"}}"#
+            )
+            .0,
+            Signal::RateLimit {
+                provider: None,
+                status: "rejected".into(),
+                resets_at_ms: Some(1_800_000_120_000),
+                retry_after_ms: Some(120_000),
+                message: Some("Usage limit hit".into()),
+            }
+        );
+
+        // RFC3339 resetsAt timestamp parsing.
+        assert_eq!(
+            parse_timestamp_ms(&json!("2026-01-01T00:00:00Z")),
+            Some(1_767_225_600_000)
+        );
+
+        // Normalized mavi_rate_limit line.
+        assert_eq!(
+            classify(
+                r#"{"type":"mavi_rate_limit","provider":"codex","status":"rate_limited","resets_at_ms":1800000060000,"retry_after_ms":60000,"message":"HTTP 429"}"#
+            )
+            .0,
+            Signal::RateLimit {
+                provider: Some("codex".into()),
+                status: "rate_limited".into(),
+                resets_at_ms: Some(1_800_000_060_000),
+                retry_after_ms: Some(60_000),
+                message: Some("HTTP 429".into()),
+            }
         );
     }
 }

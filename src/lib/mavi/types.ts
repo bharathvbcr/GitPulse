@@ -14,6 +14,30 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** Active provider rate-limit / usage-limit cooldown metadata (`MaviRateLimit` in session.rs). */
+export interface MaviRateLimit {
+  readonly provider: string;
+  readonly status: string;
+  readonly resets_at_ms: number;
+  readonly retry_after_ms: number;
+  readonly auto_resume: boolean;
+  readonly attempts: number;
+  readonly max_attempts: number;
+  readonly message?: string | null;
+}
+
+/** Structured rate-limit recovery state stored on `ThreadState`. */
+export interface ThreadRateLimitState {
+  readonly provider: string;
+  readonly status: string;
+  readonly resetsAtMs: number | null;
+  readonly retryAfterMs: number | null;
+  readonly autoResume: boolean;
+  readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly message: string | null;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -35,6 +59,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Active provider rate-limit cooldown metadata when paused on a usage limit. */
+  readonly rate_limit?: MaviRateLimit;
 }
 
 export interface MaviEntry {
@@ -280,6 +306,8 @@ export interface ThreadState {
   stderr: string[];
   ended: string | null;
   lastSeq: number;
+  /** Active provider rate-limit / usage-limit state, or null when clear. */
+  rateLimit: ThreadRateLimitState | null;
 }
 
 export type MaviSummaryEngine = "claude" | "ai";

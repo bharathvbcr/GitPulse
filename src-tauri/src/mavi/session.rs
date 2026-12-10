@@ -57,6 +57,10 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum consecutive automatic rate-limit resume attempts per turn.
+pub(crate) const MAX_AUTO_RESUME_ATTEMPTS: u32 = 3;
+/// Polling slice for the host-supervised rate-limit auto-resume timer.
+const RATE_LIMIT_POLL: Duration = Duration::from_millis(100);
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -93,6 +97,20 @@ pub enum MaviPhase {
     Ended,
 }
 
+/// Active provider rate-limit / usage-limit cooldown metadata for a Mavi thread.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MaviRateLimit {
+    pub provider: String,
+    pub status: String,
+    pub resets_at_ms: u64,
+    pub retry_after_ms: u64,
+    pub auto_resume: bool,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +139,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Present while the thread is paused on a provider rate/usage limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<MaviRateLimit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +167,8 @@ struct PendingModeSwitch {
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
+    rate_limit_entry: Option<MaviEntry>,
+    rate_limit_arm: Option<(u64, String, u64)>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -189,6 +212,16 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Active provider rate-limit / usage-limit cooldown state, if any.
+    rate_limit: Option<MaviRateLimit>,
+    /// Whether this thread should automatically resume after a rate-limit cooldown.
+    auto_resume_enabled: bool,
+    /// Consecutive automatic rate-limit resume attempts in the current turn.
+    rate_limit_attempts: u32,
+    /// Monotonic generation for cancelling superseded auto-resume timers.
+    rate_limit_generation: u64,
+    /// Whether the user explicitly acknowledged `bypass` mode for this thread.
+    bypass_acknowledged: bool,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -234,6 +267,9 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Optional factory to relaunch the agent with `--resume` if it exited
+    /// while rate-limited.
+    resume_factory: Mutex<Option<ReconnectFactory>>,
     emit: Emit,
 }
 
@@ -356,8 +392,14 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                auto_resume_enabled: true,
+                rate_limit_attempts: 0,
+                rate_limit_generation: 0,
+                bypass_acknowledged: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            resume_factory: Mutex::new(reconnect.as_ref().map(|r| Arc::clone(&r.factory))),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -497,8 +539,14 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                rate_limit: None,
+                auto_resume_enabled: true,
+                rate_limit_attempts: 0,
+                rate_limit_generation: 0,
+                bypass_acknowledged: false,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            resume_factory: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -729,7 +777,336 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            rate_limit: core.rate_limit.clone(),
         }
+    }
+
+    pub(crate) fn provider_name(&self) -> &'static str {
+        match self.backend {
+            MaviBackend::Claude => "claude",
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "acp",
+        }
+    }
+
+    /// Configures rate-limit auto-resume policy and optional relaunch factory
+    /// (used when a rate-limited agent exits and needs `--resume`).
+    pub(crate) fn configure_rate_limit_resume(
+        &self,
+        auto_resume: bool,
+        bypass_acknowledged: bool,
+        resume_factory: Option<ReconnectFactory>,
+    ) {
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.auto_resume_enabled = auto_resume;
+            core.bypass_acknowledged = bypass_acknowledged;
+        }
+        if let Some(factory) = resume_factory {
+            *self
+                .resume_factory
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(factory);
+        }
+    }
+
+    fn rate_limit_event_line(rl: &MaviRateLimit) -> String {
+        wire::synthetic(
+            "mavi_rate_limit",
+            json!({
+                "active": true,
+                "provider": rl.provider,
+                "status": rl.status,
+                "resets_at_ms": rl.resets_at_ms,
+                "retry_after_ms": rl.retry_after_ms,
+                "auto_resume": rl.auto_resume,
+                "attempts": rl.attempts,
+                "max_attempts": rl.max_attempts,
+                "message": rl.message,
+            }),
+        )
+    }
+
+    fn rate_limit_cleared_line(provider: &str, reason: &str) -> String {
+        wire::synthetic(
+            "mavi_rate_limit",
+            json!({
+                "active": false,
+                "provider": provider,
+                "reason": reason,
+            }),
+        )
+    }
+
+    /// Handles a user-initiated rate-limit banner action (`retry_now`, `cancel`,
+    /// or `set_auto_resume`).
+    pub(crate) fn rate_limit_action(
+        self: &Arc<Self>,
+        action: &str,
+        auto_resume: Option<bool>,
+    ) -> Result<MaviSummary, String> {
+        match action {
+            "set_auto_resume" => {
+                let enabled = auto_resume.ok_or("auto_resume boolean is required.")?;
+                let (arm, line, summary) = {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.auto_resume_enabled = enabled;
+                    core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+                    let generation = core.rate_limit_generation;
+                    let attempts = core.rate_limit_attempts;
+                    let mut arm = None;
+                    let mut line = None;
+                    if let Some(rl) = core.rate_limit.as_mut() {
+                        let can_auto = enabled && attempts < MAX_AUTO_RESUME_ATTEMPTS;
+                        rl.auto_resume = can_auto;
+                        if can_auto {
+                            arm = Some((generation, rl.provider.clone(), rl.resets_at_ms));
+                        }
+                        line = Some(Self::rate_limit_event_line(rl));
+                    }
+                    let summary = self.summary_of(&core);
+                    (arm, line, summary)
+                };
+                if let Some(l) = line {
+                    self.emit_raw_note(l);
+                }
+                self.emit_status();
+                if let Some((generation, provider, resets_at_ms)) = arm {
+                    self.spawn_rate_limit_timer(generation, provider, resets_at_ms);
+                }
+                Ok(summary)
+            }
+            "cancel" => {
+                let (provider, summary) = {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+                    let provider = core
+                        .rate_limit
+                        .take()
+                        .map(|rl| rl.provider)
+                        .unwrap_or_else(|| self.provider_name().to_owned());
+                    if core.phase == MaviPhase::Working {
+                        core.phase = MaviPhase::Idle;
+                    }
+                    (provider, self.summary_of(&core))
+                };
+                self.emit_raw_note(Self::rate_limit_cleared_line(&provider, "cancelled"));
+                self.emit_status();
+                Ok(summary)
+            }
+            "retry_now" => {
+                self.trigger_rate_limit_resume(false)?;
+                Ok(self.summary())
+            }
+            other => Err(format!("Unknown rate-limit action '{other}'.")),
+        }
+    }
+
+    fn emit_raw_note(&self, line: String) {
+        let tx = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = tx {
+            if tx.send(Msg::Note(line.clone())).is_ok() {
+                return;
+            }
+        }
+        let entry = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            Self::push(&mut core, line, true)
+        };
+        self.emit_entries(vec![entry]);
+    }
+
+    fn spawn_rate_limit_timer(
+        self: &Arc<Self>,
+        generation: u64,
+        provider: String,
+        resets_at_ms: u64,
+    ) {
+        let me = Arc::clone(self);
+        let _ = crate::supervisor::spawn_one_of_many("mavi-rate-resume", SUBSYSTEM, move || {
+            loop {
+                if me.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                let still_armed = {
+                    let core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.rate_limit_generation == generation
+                        && core.auto_resume_enabled
+                        && core.rate_limit.is_some()
+                };
+                if !still_armed {
+                    return;
+                }
+                let now = now_ms();
+                let wait_reset_ms = resets_at_ms.saturating_sub(now);
+                let wait_gov_ms = crate::workbench::rate_governor::RateGovernor::shared()
+                    .backoff_remaining(&provider)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                let remaining_ms = wait_reset_ms.max(wait_gov_ms);
+                if remaining_ms == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(remaining_ms).min(RATE_LIMIT_POLL));
+            }
+            let still_armed = {
+                let core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.rate_limit_generation == generation
+                    && core.auto_resume_enabled
+                    && core.rate_limit.is_some()
+            };
+            if !still_armed || me.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if let Err(err) = me.trigger_rate_limit_resume(true) {
+                log::warn!(
+                    target: "mavi",
+                    "auto-resume after rate limit failed for {}: {err}",
+                    me.id
+                );
+            }
+        });
+    }
+
+    fn trigger_rate_limit_resume(self: &Arc<Self>, automatic: bool) -> Result<(), String> {
+        let (provider, exited, mode, bypass_ack, conv_id) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if automatic && core.rate_limit_attempts >= MAX_AUTO_RESUME_ATTEMPTS {
+                if let Some(rl) = core.rate_limit.as_mut() {
+                    rl.auto_resume = false;
+                }
+                return Err(format!(
+                    "Auto-resume paused after {MAX_AUTO_RESUME_ATTEMPTS} consecutive rate-limit attempts."
+                ));
+            }
+            if automatic {
+                core.rate_limit_attempts = core.rate_limit_attempts.saturating_add(1);
+            } else {
+                core.rate_limit_attempts = 0;
+            }
+            core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+            let provider = core
+                .rate_limit
+                .take()
+                .map(|rl| rl.provider)
+                .unwrap_or_else(|| self.provider_name().to_owned());
+            let exited = self.has_exited() || core.phase == MaviPhase::Ended;
+            (
+                provider,
+                exited,
+                core.mode.clone(),
+                core.bypass_acknowledged,
+                core.conversation_id.clone(),
+            )
+        };
+        let reason = if automatic {
+            "auto_resume"
+        } else {
+            "manual_retry"
+        };
+        self.emit_raw_note(Self::rate_limit_cleared_line(&provider, reason));
+        self.emit_status();
+
+        if exited {
+            if mode == "bypass" && !bypass_ack {
+                return Err(
+                    "Auto-resume will not relaunch a Bypass thread without prior acknowledgement."
+                        .into(),
+                );
+            }
+            if let MaviTarget::Ssh { .. } = &self.target {
+                if !super::SSH_MODES.contains(&mode.trim()) {
+                    return Err(super::SSH_UNGATED_REFUSAL.into());
+                }
+            }
+            self.relaunch_exited_process(conv_id.as_deref(), &mode)?;
+        }
+
+        // Wait briefly if a turn is still finishing its transition to Idle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let phase = self.core.lock().unwrap_or_else(|p| p.into_inner()).phase;
+            if matches!(phase, MaviPhase::Ready | MaviPhase::Idle) {
+                break;
+            }
+            if phase == MaviPhase::Ended || std::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        self.send_with_attachments("Continue.", &[]).map(|_| ())
+    }
+
+    fn relaunch_exited_process(
+        self: &Arc<Self>,
+        conv_id: Option<&str>,
+        current_mode: &str,
+    ) -> Result<(), String> {
+        let factory = self
+            .resume_factory
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or("This thread's agent exited and cannot be relaunched automatically.")?;
+        let mut command = factory(conv_id, current_mode)?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut new_child, new_reg) = crate::procguard::spawn(
+            &mut command,
+            "mavi agent",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| format!("Could not relaunch the agent: {e}"))?;
+        let new_stdin = new_child
+            .stdin
+            .take()
+            .ok_or("The relaunched agent has no input pipe.")?;
+        let new_stdout = new_child
+            .stdout
+            .take()
+            .ok_or("The relaunched agent has no output pipe.")?;
+        let new_stderr = new_child.stderr.take();
+        let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let (readers, done_rx) =
+            Self::attach_pipes(new_stdin, new_stdin_rx, new_stdout, new_stderr, &tx)?;
+        let new_reg_arc = Arc::new(new_reg);
+        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Arc::clone(&new_reg_arc));
+        *self.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_child);
+        *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_stdin_tx);
+        *self.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
+        self.exited
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.stopped
+            .store(false, std::sync::atomic::Ordering::Release);
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.phase = MaviPhase::Idle;
+            core.exit = None;
+            core.exit_ok = false;
+            core.stopped = false;
+            core.last_activity_ms = now_ms();
+        }
+        let wait_session = Arc::clone(self);
+        let wait_tx = tx.clone();
+        crate::supervisor::spawn_one_of_many("mavi-wait", SUBSYSTEM, move || {
+            wait_session.wait_loop(wait_tx, readers, done_rx, new_reg_arc, None);
+        })
+        .map_err(|e| e.to_string())?;
+        drop(tx);
+        let processor = Arc::clone(self);
+        crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
+            processor.process(rx);
+        })
+        .map_err(|e| e.to_string())?;
+        self.emit_status();
+        Ok(())
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -914,6 +1291,9 @@ impl Session {
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
+            if core.rate_limit.take().is_some() {
+                core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+            }
             core.turns
         };
         let mut note = json!({
@@ -1195,9 +1575,14 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some()
+                        || outcome.rate_limit_entry.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
+                    }
+                    if let Some(rl_entry) = outcome.rate_limit_entry {
+                        batch.push(rl_entry);
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
@@ -1206,6 +1591,9 @@ impl Session {
                     } else if flush_now {
                         self.flush(&mut batch, &mut status_dirty);
                         window_opened = None;
+                    }
+                    if let Some((generation, provider, resets_at_ms)) = outcome.rate_limit_arm {
+                        self.spawn_rate_limit_timer(generation, provider, resets_at_ms);
                     }
                     if let Some((tx, reply)) = outcome.mode_reply {
                         let _ = tx.send(reply);
@@ -1419,6 +1807,8 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut rate_limit_note: Option<String> = None;
+        let mut rate_limit_arm: Option<(u64, String, u64)> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1455,6 +1845,16 @@ impl Session {
                     }
                     .to_owned(),
                 );
+                if succeeded {
+                    crate::workbench::rate_governor::RateGovernor::shared()
+                        .record_success(self.provider_name());
+                    core.rate_limit_attempts = 0;
+                    if let Some(rl) = core.rate_limit.take() {
+                        core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+                        rate_limit_note =
+                            Some(Self::rate_limit_cleared_line(&rl.provider, "cleared"));
+                    }
+                }
                 core.interrupting = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
@@ -1468,6 +1868,53 @@ impl Session {
                     .and_then(Value::as_f64)
                 {
                     core.cost_usd = cost;
+                }
+                dirty = true;
+            }
+            Signal::RateLimit {
+                provider,
+                status,
+                resets_at_ms,
+                retry_after_ms,
+                message,
+            } => {
+                let now = now_ms();
+                let provider_name = provider
+                    .clone()
+                    .unwrap_or_else(|| self.provider_name().to_owned());
+                let hint = resets_at_ms
+                    .filter(|&ts| ts > now)
+                    .map(|ts| Duration::from_millis(ts - now))
+                    .or_else(|| {
+                        retry_after_ms
+                            .filter(|&ms| ms > 0)
+                            .map(Duration::from_millis)
+                    });
+                let delay = crate::workbench::rate_governor::RateGovernor::shared()
+                    .record_rate_limit(&provider_name, hint);
+                let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+                let effective_resets_at_ms = resets_at_ms
+                    .filter(|&ts| ts > now)
+                    .unwrap_or_else(|| now.saturating_add(delay_ms));
+                let effective_retry_after_ms = effective_resets_at_ms.saturating_sub(now);
+                core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+                let generation = core.rate_limit_generation;
+                let auto_resume =
+                    core.auto_resume_enabled && core.rate_limit_attempts < MAX_AUTO_RESUME_ATTEMPTS;
+                let rl = MaviRateLimit {
+                    provider: provider_name.clone(),
+                    status: status.clone(),
+                    resets_at_ms: effective_resets_at_ms,
+                    retry_after_ms: effective_retry_after_ms,
+                    auto_resume,
+                    attempts: core.rate_limit_attempts,
+                    max_attempts: MAX_AUTO_RESUME_ATTEMPTS,
+                    message: message.clone(),
+                };
+                rate_limit_note = Some(Self::rate_limit_event_line(&rl));
+                core.rate_limit = Some(rl);
+                if auto_resume {
+                    rate_limit_arm = Some((generation, provider_name, effective_resets_at_ms));
                 }
                 dirty = true;
             }
@@ -1549,6 +1996,19 @@ impl Session {
         }
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
+            if core.rate_limit.is_some()
+                && matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("assistant" | "stream_event")
+                )
+            {
+                if let Some(rl) = core.rate_limit.take() {
+                    core.rate_limit_attempts = 0;
+                    core.rate_limit_generation = core.rate_limit_generation.wrapping_add(1);
+                    rate_limit_note = Some(Self::rate_limit_cleared_line(&rl.provider, "cleared"));
+                    dirty = true;
+                }
+            }
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -1557,6 +2017,7 @@ impl Session {
         if mode_entry.is_some() {
             dirty = true;
         }
+        let rate_limit_entry = rate_limit_note.map(|line| Self::push(&mut core, line, true));
         if let Some((tx, outcome)) = pending_reply {
             let reply = outcome.map(|()| self.summary_of(&core));
             mode_reply = Some((tx, reply));
@@ -1564,6 +2025,8 @@ impl Session {
         LineOutcome {
             entry,
             mode_entry,
+            rate_limit_entry,
+            rate_limit_arm,
             dirty,
             turn_ended,
             mode_reply,
@@ -3326,5 +3789,90 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn rate_limit_updates_summary_governor_and_respects_cancel_and_bypass_guardrail() {
+        let seen: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let emit: Emit = Arc::new(move |name, payload| {
+            seen_c.lock().unwrap().push((name.to_owned(), payload));
+        });
+
+        let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (session, tx) = Session::new_backend_session(
+            "mavi-rl-test".into(),
+            MaviBackend::Claude,
+            MaviTarget::Local {
+                root: "/tmp/repo".into(),
+            },
+            "bypass".into(),
+            None,
+            emit,
+            None,
+            ctrl_tx,
+        )
+        .unwrap();
+        // Configure with bypass_acknowledged = false and a resume factory to prove
+        // the bypass guardrail blocks automatic relaunch even when relaunch is wired.
+        let dummy_factory: ReconnectFactory = Arc::new(|_conv, _mode| {
+            let mut cmd = std::process::Command::new("true");
+            cmd.arg("--resume");
+            Ok(cmd)
+        });
+        session.configure_rate_limit_resume(true, false, Some(dummy_factory));
+
+        // Feed a rate_limit_event for an isolated test provider so we don't affect other tests.
+        let line = json!({
+            "type": "mavi_rate_limit",
+            "provider": "test-mavi-rl-session",
+            "status": "rejected",
+            "retry_after_ms": 60_000,
+            "message": "Usage limit hit"
+        })
+        .to_string();
+        tx.send(Msg::Line(line)).unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().rate_limit.is_some()
+        ));
+
+        let summary = session.summary();
+        let rl = summary.rate_limit.expect("rate_limit populated");
+        assert_eq!(rl.provider, "test-mavi-rl-session");
+        assert!(rl.auto_resume);
+        assert!(crate::workbench::rate_governor::RateGovernor::shared()
+            .backoff_remaining("test-mavi-rl-session")
+            .is_some());
+
+        // Toggling auto-resume off updates the summary immediately.
+        let updated = session
+            .rate_limit_action("set_auto_resume", Some(false))
+            .unwrap();
+        assert_eq!(
+            updated.rate_limit.as_ref().map(|r| r.auto_resume),
+            Some(false)
+        );
+
+        // Cancelling clears the active rate limit.
+        let cleared = session.rate_limit_action("cancel", None).unwrap();
+        assert!(cleared.rate_limit.is_none());
+
+        // Bypass guardrail: an exited bypass session without prior acknowledgement
+        // refuses automatic relaunch.
+        tx.send(Msg::Exit(("exited".into(), false))).unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+        let relaunch_err = session.trigger_rate_limit_resume(true).unwrap_err();
+        assert!(
+            relaunch_err.contains("without prior acknowledgement"),
+            "unexpected error: {relaunch_err}"
+        );
+
+        crate::workbench::rate_governor::RateGovernor::shared()
+            .record_success("test-mavi-rl-session");
     }
 }

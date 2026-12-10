@@ -59,7 +59,11 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Whether this thread automatically resumes after a provider rate limit. */
+  autoResumeOnRateLimit?: boolean;
 }
+
+export type MaviRateLimitAction = "retry_now" | "cancel" | "set_auto_resume";
 
 export type Probe = MaviProbe;
 
@@ -77,6 +81,12 @@ export const maviClient = {
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
+  rateLimitAction: (id: string, action: MaviRateLimitAction, autoResume?: boolean) =>
+    invoke<MaviSummary>("cmd_mavi_rate_limit_action", {
+      id,
+      action,
+      autoResume: autoResume ?? null,
+    }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
   fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),

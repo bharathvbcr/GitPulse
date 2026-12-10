@@ -21,7 +21,8 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
-import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type MaviRateLimitAction, type StartRequest } from "./client";
+import { maviPrefs } from "./prefs.svelte";
 import {
   readThreadRecords,
   threadStatus,
@@ -580,6 +581,7 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    request.autoResumeOnRateLimit = maviPrefs.autoResumeOnRateLimit;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -631,6 +633,7 @@ class MaviStore {
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
+    base.autoResumeOnRateLimit = maviPrefs.autoResumeOnRateLimit;
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
@@ -674,7 +677,12 @@ class MaviStore {
     title?: string;
   }): Promise<string> {
     const paneId = this.focusedPaneId;
-    const request: StartRequest = { repoPath: options.root, mode: options.mode, resume: options.conversationId };
+    const request: StartRequest = {
+      repoPath: options.root,
+      mode: options.mode,
+      resume: options.conversationId,
+      autoResumeOnRateLimit: maviPrefs.autoResumeOnRateLimit,
+    };
     if (options.acknowledged) request.acknowledged = true;
     // A thread this conversation already had keeps its key (and its tabs);
     // otherwise the key minted here becomes the new thread's.
@@ -905,6 +913,40 @@ class MaviStore {
   async stop(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.stop(record.sessionId);
+  }
+
+  async rateLimitAction(key: string, action: MaviRateLimitAction, autoResume?: boolean): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    if (!record.sessionId) {
+      const timeline = this.timelines[key];
+      if (!timeline?.rateLimit) return;
+      if (action === "cancel") {
+        timeline.rateLimit = null;
+      } else if (action === "set_auto_resume" && typeof autoResume === "boolean") {
+        timeline.rateLimit = { ...timeline.rateLimit, autoResume };
+      }
+      return;
+    }
+    const updated = await maviClient.rateLimitAction(record.sessionId, action, autoResume);
+    this.summaries[updated.id] = updated;
+    const timeline = this.timelines[key];
+    if (timeline) {
+      if (updated.rate_limit) {
+        timeline.rateLimit = {
+          provider: updated.rate_limit.provider,
+          status: updated.rate_limit.status,
+          resetsAtMs: updated.rate_limit.resets_at_ms,
+          retryAfterMs: updated.rate_limit.retry_after_ms,
+          autoResume: updated.rate_limit.auto_resume,
+          attempts: updated.rate_limit.attempts,
+          maxAttempts: updated.rate_limit.max_attempts,
+          message: updated.rate_limit.message ?? null,
+        };
+      } else {
+        timeline.rateLimit = null;
+      }
+    }
   }
 
   async summarize(

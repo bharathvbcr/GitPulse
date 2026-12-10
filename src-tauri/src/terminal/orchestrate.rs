@@ -1037,7 +1037,7 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
     if !feed.is_current(batch) {
         return;
     }
-    if let Some(record) = guard.sessions.get_mut(&batch.session) {
+    let rate_limit_launcher = if let Some(record) = guard.sessions.get_mut(&batch.session) {
         let (rows, cols) = (record.rows, record.cols);
         if record.parser.is_some() {
             if batch.resync {
@@ -1080,8 +1080,20 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 }
             }
         }
-    }
+        (!batch.bytes.is_empty() && record.launcher != "shell").then(|| record.launcher.clone())
+    } else {
+        None
+    };
     feed.applied(batch);
+    drop(guard);
+    if let Some(launcher) = rate_limit_launcher {
+        let text = String::from_utf8_lossy(&batch.bytes);
+        record_agent_output_rate_limit(
+            &launcher,
+            &text,
+            crate::workbench::rate_governor::RateGovernor::shared(),
+        );
+    }
 }
 
 fn run_screen_worker(inner: &Mutex<RegistryInner>, changed: &Condvar, feed: &ScreenFeed) {
@@ -3848,7 +3860,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
@@ -10349,5 +10360,68 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn apply_screen_batch_records_rate_limit_for_agent_and_ignores_shell() {
+        let reg = OrchestrationRegistry::default();
+        let gov = crate::workbench::rate_governor::RateGovernor::shared();
+        let repo = tempfile::tempdir().unwrap();
+        let agent_tok = mint_session_token().unwrap();
+        let shell_tok = mint_session_token().unwrap();
+
+        // Register an orchestrated non-shell agent child with an isolated provider name.
+        reg.register_session(
+            "term-rl-agent",
+            &agent_tok,
+            repo.path(),
+            repo.path(),
+            "test-orch-agent-rl",
+            24,
+            80,
+            crate::terminal::new_shared_telemetry(),
+            Some(ChildSpawnMeta {
+                parent_session_id: "term-rl-parent".into(),
+                launcher: "test-orch-agent-rl".into(),
+                title: None,
+                name: None,
+                labels: BTreeMap::new(),
+                outlive_parent: false,
+                pool_id: None,
+                pool_token_hash: None,
+            }),
+        )
+        .unwrap();
+        // Register a shell launcher.
+        reg.register_session(
+            "term-rl-shell",
+            &shell_tok,
+            repo.path(),
+            repo.path(),
+            "shell",
+            24,
+            80,
+            crate::terminal::new_shared_telemetry(),
+            None,
+        )
+        .unwrap();
+
+        // Shell output containing 429 must be ignored.
+        reg.observe_output(
+            "term-rl-shell",
+            b"HTTP 429 Too Many Requests; retry-after: 30\n",
+        );
+        let _ = reg.sync_screen("term-rl-shell", Duration::from_secs(2));
+        assert!(gov.backoff_remaining("shell").is_none());
+
+        // Non-shell agent output containing 429 records backoff in RateGovernor::shared().
+        reg.observe_output(
+            "term-rl-agent",
+            b"HTTP 429 Too Many Requests; retry-after: 30\n",
+        );
+        let _ = reg.sync_screen("term-rl-agent", Duration::from_secs(2));
+        assert!(gov.backoff_remaining("test-orch-agent-rl").is_some());
+
+        gov.record_success("test-orch-agent-rl");
     }
 }

@@ -135,6 +135,7 @@ export function targetLabel(target: MaviTarget): string {
  */
 export type ThreadStatus =
   | "needs_you"
+  | "rate_limited"
   | "working"
   | "failed"
   | "review"
@@ -145,6 +146,7 @@ export type ThreadStatus =
 
 export const STATUS_PRIORITY: readonly ThreadStatus[] = [
   "needs_you",
+  "rate_limited",
   "working",
   "failed",
   "review",
@@ -156,6 +158,7 @@ export const STATUS_PRIORITY: readonly ThreadStatus[] = [
 
 export const STATUS_LABEL: Record<ThreadStatus, string> = {
   needs_you: "Needs you",
+  rate_limited: "Rate limited",
   working: "Working",
   failed: "Failed",
   review: "Ready for review",
@@ -168,13 +171,14 @@ export const STATUS_LABEL: Record<ThreadStatus, string> = {
 export function threadStatus(
   record: Pick<ThreadRecord, "seenAt">,
   summary: Pick<MaviSummary, "phase" | "last_activity_ms" | "background_tasks" | "exit_ok"> &
-    Partial<Pick<MaviSummary, "last_turn">> | null,
-  state: Pick<ThreadState, "items"> | null,
+    Partial<Pick<MaviSummary, "last_turn" | "rate_limit">> | null,
+  state: Pick<ThreadState, "items"> & Partial<Pick<ThreadState, "rateLimit">> | null,
   open: boolean,
 ): ThreadStatus {
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";
+  if (summary.rate_limit || state?.rateLimit) return "rate_limited";
   if (phase === "working") return "working";
   const unseen = !open && summary.last_activity_ms > record.seenAt;
   if (phase === "ended") {
@@ -206,6 +210,7 @@ export function threadStatus(
 export function statusTone(status: ThreadStatus): "warn" | "accent" | "danger" | "ok" | "muted" {
   switch (status) {
     case "needs_you":
+    case "rate_limited":
       return "warn";
     case "working":
     case "background":

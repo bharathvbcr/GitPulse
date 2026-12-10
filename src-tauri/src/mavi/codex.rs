@@ -312,6 +312,11 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if is_error {
+                if let Some(rl_line) = codex_rate_limit_line(params) {
+                    out.lines.push(rl_line);
+                }
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -323,10 +328,124 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             }
             out.lines.push(result_obj.to_string());
         }
+        "error" | "turn/error" | "codex/event/error" => {
+            if let Some(rl_line) = codex_rate_limit_line(params) {
+                out.lines.push(rl_line);
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+fn is_codex_rate_limit_text(text: &str) -> bool {
+    if crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text).is_some() {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate_limit_exceeded")
+        || lower.contains("usage_limit")
+        || lower.contains("usagelimitexceeded")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("rate limit")
+}
+
+fn codex_rate_limit_line_from_message(msg: &str) -> Option<String> {
+    if !is_codex_rate_limit_text(msg) {
+        return None;
+    }
+    let retry_after_ms =
+        crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(msg)
+            .filter(|d| !d.is_zero())
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mut payload = json!({
+        "active": true,
+        "provider": "codex",
+        "status": "rate_limited",
+        "message": msg,
+    });
+    if let Some(ms) = retry_after_ms {
+        payload["retry_after_ms"] = json!(ms);
+    }
+    Some(super::wire::synthetic("mavi_rate_limit", payload))
+}
+
+fn codex_rate_limit_line(params: &Value) -> Option<String> {
+    let err_obj = params
+        .get("error")
+        .or_else(|| params.pointer("/turn/error"))
+        .unwrap_or(params);
+    let http_status = err_obj
+        .get("httpStatusCode")
+        .or_else(|| err_obj.get("http_status_code"))
+        .or_else(|| err_obj.get("status"))
+        .or_else(|| err_obj.get("statusCode"))
+        .and_then(Value::as_u64);
+    let code = err_obj
+        .get("code")
+        .or_else(|| err_obj.get("type"))
+        .or_else(|| err_obj.get("codexErrorInfo"))
+        .or_else(|| err_obj.pointer("/codexErrorInfo/type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let message = err_obj
+        .get("message")
+        .or_else(|| params.get("message"))
+        .and_then(Value::as_str)
+        .or_else(|| err_obj.as_str())
+        .unwrap_or_default();
+
+    let is_rate_limited = http_status == Some(429)
+        || is_codex_rate_limit_text(code)
+        || is_codex_rate_limit_text(message);
+    if !is_rate_limited {
+        return None;
+    }
+
+    let resets_at_ms = err_obj
+        .get("resetsAt")
+        .or_else(|| err_obj.get("resets_at"))
+        .or_else(|| err_obj.get("resets_at_ms"))
+        .or_else(|| params.get("resetsAt"))
+        .or_else(|| params.get("resets_at"))
+        .and_then(super::wire::parse_timestamp_ms);
+    let retry_after_ms = err_obj
+        .get("retryAfterMs")
+        .or_else(|| err_obj.get("retry_after_ms"))
+        .or_else(|| params.get("retryAfterMs"))
+        .or_else(|| params.get("retry_after_ms"))
+        .and_then(|v| super::wire::parse_retry_after_ms(v, true))
+        .or_else(|| {
+            err_obj
+                .get("retryAfter")
+                .or_else(|| err_obj.get("retry_after"))
+                .or_else(|| params.get("retryAfter"))
+                .or_else(|| params.get("retry_after"))
+                .and_then(|v| super::wire::parse_retry_after_ms(v, false))
+        })
+        .or_else(|| {
+            crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(message)
+                .filter(|d| !d.is_zero())
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        });
+
+    let mut payload = json!({
+        "active": true,
+        "provider": "codex",
+        "status": "rate_limited",
+    });
+    if let Some(ts) = resets_at_ms {
+        payload["resets_at_ms"] = json!(ts);
+    }
+    if let Some(ms) = retry_after_ms {
+        payload["retry_after_ms"] = json!(ms);
+    }
+    if !message.trim().is_empty() {
+        payload["message"] = json!(message.trim());
+    }
+    Some(super::wire::synthetic("mavi_rate_limit", payload))
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -643,7 +762,12 @@ pub(crate) fn spawn_codex_driver(
                                     Some(tid);
                             }
                             Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                let err_text = err.to_string();
+                                if let Some(rl_line) = codex_rate_limit_line_from_message(&err_text)
+                                {
+                                    let _ = msg_tx.send(super::session::Msg::Line(rl_line));
+                                }
+                                let _ = msg_tx.send(super::session::Msg::Stderr(err_text));
                                 let _ = msg_tx.send(super::session::Msg::Line(
                                     json!({
                                         "type": "result",
@@ -1098,6 +1222,67 @@ mod tests {
             prep.signal,
             Signal::PermissionRequest {
                 request_id: "tc-9".into()
+            }
+        );
+    }
+
+    #[test]
+    fn translates_codex_429_rate_limit_into_mavi_rate_limit() {
+        let failed_turn = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "turn": {
+                    "id": "turn-429",
+                    "status": "failed",
+                    "error": {
+                        "httpStatusCode": 429,
+                        "code": "rate_limit_exceeded",
+                        "message": "Rate limit reached for gpt-5-codex",
+                        "retryAfter": 45
+                    }
+                }
+            }),
+        };
+        let out = translate_codex_notification(&failed_turn);
+        assert!(out.lines.len() >= 2);
+        let rl_line = out
+            .lines
+            .iter()
+            .find(|l| l.contains("\"type\":\"mavi_rate_limit\""))
+            .expect("expected normalized mavi_rate_limit line");
+        let prep = wire::prepare(rl_line.clone());
+        assert_eq!(
+            prep.signal,
+            Signal::RateLimit {
+                provider: Some("codex".into()),
+                status: "rate_limited".into(),
+                resets_at_ms: None,
+                retry_after_ms: Some(45_000),
+                message: Some("Rate limit reached for gpt-5-codex".into()),
+            }
+        );
+
+        let err_notif = CodexNotification {
+            method: "error".into(),
+            params: json!({
+                "error": {
+                    "type": "usage_limit_reached",
+                    "message": "429 Too Many Requests; retry-after: 30",
+                    "resetsAt": 1_800_000_030
+                }
+            }),
+        };
+        let err_out = translate_codex_notification(&err_notif);
+        assert_eq!(err_out.lines.len(), 1);
+        let prep2 = wire::prepare(err_out.lines[0].clone());
+        assert_eq!(
+            prep2.signal,
+            Signal::RateLimit {
+                provider: Some("codex".into()),
+                status: "rate_limited".into(),
+                resets_at_ms: Some(1_800_000_030_000),
+                retry_after_ms: Some(30_000),
+                message: Some("429 Too Many Requests; retry-after: 30".into()),
             }
         );
     }

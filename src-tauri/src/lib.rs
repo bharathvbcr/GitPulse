@@ -679,6 +679,7 @@ pub fn run() {
             mavi::cmd_mavi_interrupt,
             mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,
+            mavi::cmd_mavi_rate_limit_action,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
             mavi::cmd_mavi_file_diff,

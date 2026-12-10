@@ -164,8 +164,29 @@
     localStorage.removeItem("gitpulse_last_repo");
   }
 
+  const rateLimitExtra = scenario === "rate_limit"
+    ? {
+        pending: 0,
+        rate_limit: {
+          provider: "claude",
+          status: "rate_limited",
+          resets_at_ms: Date.now() + 272_000,
+          retry_after_ms: 272_000,
+          auto_resume: true,
+          attempts: 0,
+          max_attempts: 3,
+          message: "Claude Code usage limit reached",
+        },
+      }
+    : {};
   const sessionStates = new Map([
-    [MAIN_SESSION, { phase: scenario === "moved" ? "ended" : "approval", extra: scenario === "moved" ? { exit_ok: true } : {} }],
+    [
+      MAIN_SESSION,
+      {
+        phase: scenario === "moved" ? "ended" : scenario === "rate_limit" ? "idle" : "approval",
+        extra: scenario === "moved" ? { exit_ok: true } : rateLimitExtra,
+      },
+    ],
     [DONE_SESSION, { phase: "idle", extra: { mode: "inspect", touched: [], cost_usd: 0.08 } }],
   ]);
   const sessionSummary = (id) => {
@@ -222,7 +243,13 @@
           return { entries: entries(history), next_seq: 999, summary: summary(MAIN_SESSION, "ready", { touched: [] }) };
         }
         const rawMain = isLong ? longMainLines() : mainLines();
-        if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+        const mainForScenario =
+          scenario === "moved"
+            ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })]
+            : scenario === "rate_limit"
+              ? rawMain.filter((l) => !l.includes('"request_id":"r3"'))
+              : rawMain;
+        if (args.id === MAIN_SESSION) return { entries: entries(mainForScenario), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
         return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
       }
       case "cmd_mavi_stop": {
@@ -302,6 +329,31 @@
           id,
           entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_mode", mode, at: now }) }],
         });
+        await emit("mavi-status", updated);
+        return updated;
+      }
+      case "cmd_mavi_rate_limit_action": {
+        const id = args?.id;
+        const action = args?.action;
+        const prev = sessionStates.get(id);
+        if (!prev) return null;
+        if (action === "set_auto_resume" && prev.extra?.rate_limit) {
+          sessionStates.set(id, {
+            ...prev,
+            extra: {
+              ...prev.extra,
+              rate_limit: { ...prev.extra.rate_limit, auto_resume: Boolean(args?.autoResume) },
+            },
+          });
+        } else if (action === "cancel" || action === "retry_now") {
+          const nextExtra = { ...prev.extra };
+          delete nextExtra.rate_limit;
+          sessionStates.set(id, {
+            phase: action === "retry_now" ? "working" : "idle",
+            extra: nextExtra,
+          });
+        }
+        const updated = sessionSummary(id);
         await emit("mavi-status", updated);
         return updated;
       }

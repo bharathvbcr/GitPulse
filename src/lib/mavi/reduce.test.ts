@@ -463,3 +463,95 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("rate limit state", () => {
+  it("stores structured rateLimit state from Claude rate_limit_event and ignores allowed status", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "allowed", resetsAt: 1_800_000_000 },
+      }),
+      1,
+    );
+    expect(state.rateLimit).toBeNull();
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: {
+          status: "rejected",
+          resetsAt: 1_800_000_120,
+          retryAfter: 120,
+          message: "Rate limit exceeded",
+        },
+      }),
+      2,
+      1_800_000_000_000,
+    );
+    expect(state.rateLimit).toEqual({
+      provider: "claude",
+      status: "rejected",
+      resetsAtMs: 1_800_000_120_000,
+      retryAfterMs: 120_000,
+      autoResume: true,
+      attempts: 0,
+      maxAttempts: 3,
+      message: "Rate limit exceeded",
+    });
+
+    // Recovery on assistant output clears the active rate limit.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m-recovered", content: [{ type: "text", text: "Back online." }] },
+      }),
+      3,
+    );
+    expect(state.rateLimit).toBeNull();
+  });
+
+  it("handles normalized mavi_rate_limit updates and clearing for Codex", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limit",
+        provider: "codex",
+        status: "rate_limited",
+        resets_at_ms: 1_800_000_060_000,
+        retry_after_ms: 60_000,
+        auto_resume: false,
+        attempts: 1,
+        max_attempts: 3,
+        message: "HTTP 429 Too Many Requests",
+      }),
+      1,
+    );
+    expect(state.rateLimit).toEqual({
+      provider: "codex",
+      status: "rate_limited",
+      resetsAtMs: 1_800_000_060_000,
+      retryAfterMs: 60_000,
+      autoResume: false,
+      attempts: 1,
+      maxAttempts: 3,
+      message: "HTTP 429 Too Many Requests",
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limit",
+        provider: "codex",
+        status: "cleared",
+      }),
+      2,
+    );
+    expect(state.rateLimit).toBeNull();
+  });
+});
+
