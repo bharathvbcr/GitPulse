@@ -68,7 +68,7 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="insights-search-inspector" aria-label="Cross-Session Search and MCP Call Inspector">
+<section class="gp-card p-4 flex flex-col gap-3" data-testid="insights-search-inspector" aria-label="Session Search and MCP Call Inspector">
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="gp-segmented" role="group" aria-label="Insights diagnostics tool">
       <button
@@ -79,7 +79,7 @@
         onclick={() => (tabOverride = "fts")}
       >
         <Search size={12} />
-        <span>Cross-Session FTS5 Search</span>
+        <span>Agent Session Search</span>
       </button>
       <button
         type="button"
@@ -92,7 +92,7 @@
         }}
       >
         <Activity size={12} />
-        <span>Live MCP Call Inspector</span>
+        <span>MCP Call Inspector</span>
       </button>
     </div>
   </header>
@@ -104,7 +104,7 @@
         class="gp-field flex-1"
         placeholder="Which agent session touched auth.rs and why?"
         bind:value={query}
-        aria-label="Search cross-session transcripts and ledger"
+        aria-label="Search agent session transcripts and activity"
         data-testid="fts-search-input"
       />
       <button
@@ -123,7 +123,7 @@
     {#if ftsError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{ftsError}</div>
     {:else if hasSearched && hits.length === 0}
-      <p class="text-meta text-textMuted" data-testid="fts-empty">No matching transcripts, ledger events, or turn checkpoints.</p>
+      <p class="text-meta text-textMuted" data-testid="fts-empty">No matching session transcripts or activity records.</p>
     {:else if hits.length > 0}
       <ul class="flex flex-col gap-2 max-h-80 overflow-y-auto" data-testid="fts-results">
         {#each hits as hit (`${hit.doc_id}:${hit.session_id}`)}
@@ -139,7 +139,7 @@
                   </span>
                 {/if}
               </div>
-              <span class="font-mono text-textMuted shrink-0">BM25 {hit.score.toFixed(2)} · {hit.timestamp}</span>
+              <span class="font-mono text-textMuted shrink-0">Relevance {hit.score.toFixed(2)} · {hit.timestamp}</span>
             </div>
             <p class="text-xs text-textPrimary leading-relaxed">
               {#each parseHighlightedSnippet(hit.snippet) as part, idx (`${idx}`)}
@@ -189,7 +189,7 @@
     {#if mcpError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{mcpError}</div>
     {:else if snapshot && snapshot.entries.length === 0}
-      <p class="text-meta text-textMuted">No MCP tool calls recorded in the ring buffer yet.</p>
+      <p class="text-meta text-textMuted">No recent MCP tool calls recorded yet.</p>
     {:else if snapshot}
       <div class="overflow-x-auto max-h-80 overflow-y-auto">
         <table class="w-full text-meta border-collapse" data-testid="mcp-inspector-table">

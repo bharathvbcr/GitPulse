@@ -137,4 +137,11 @@ describe("HealthPanel missing-code-map notice", () => {
   it("rebuilds the scan after a successful Build index", () => {
     expect(source).toContain("onBuilt={() => void scan()}");
   });
+
+  it("collapses the inline coding-agent prompt bar behind a single header toggle and includes the Insights tools menu", () => {
+    expect(source).toContain('data-testid="health-agent-toggle"');
+    expect(source).toContain("let agentBarOpen = $state(false);");
+    expect(source).toContain("{#if $repoStore.currentPath && agentBarOpen}");
+    expect(source).toContain("<InsightsToolsMenu />");
+  });
 });

@@ -24,6 +24,7 @@
   import { describeStaleness, type MetricSnapshot } from "../metrics/freshness";
   import { createCopyFlash } from "../desktop/clipboard";
   import PageHeader from "./PageHeader.svelte";
+  import InsightsToolsMenu from "./insights/InsightsToolsMenu.svelte";
   import PageBody from "./PageBody.svelte";
   import Skeleton from "./Skeleton.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -403,6 +404,7 @@
         <RefreshCw size={13} class={loading ? "animate-spin" : ""} />
         Rescan
       </button>
+      <InsightsToolsMenu />
     {/snippet}
   </PageHeader>
 

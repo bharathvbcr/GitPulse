@@ -1,7 +1,15 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import InterruptedAgentsNotice from "./InterruptedAgentsNotice.svelte";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
+
+const source = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "InterruptedAgentsNotice.svelte"),
+  "utf8",
+);
 
 function offer(overrides: Partial<SessionLedgerOffer>): SessionLedgerOffer {
   return {
@@ -57,5 +65,10 @@ describe("InterruptedAgentsNotice", () => {
     const { body } = render(InterruptedAgentsNotice);
     expect(body).toContain("1 cannot be resumed");
     expect(body).not.toContain("interrupted-agents-reopen-all");
+  });
+
+  it("requests terminal-incidents expansion before navigating to Insights Health", () => {
+    expect(source).toContain('requestHealthFocus("terminal-incidents")');
+    expect(source).toContain('repoStore.setActiveTab("insights", "health")');
   });
 });

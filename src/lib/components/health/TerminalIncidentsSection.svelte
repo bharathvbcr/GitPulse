@@ -27,6 +27,8 @@
   } from "../../health/terminalIncidents";
   import { launcherLabel, type LauncherKind } from "../../terminal/tabs";
   import type { TerminalIncident } from "../../terminal/incident";
+  import type { SectionCount } from "../../health/counts";
+  import type { HealthTone } from "../../health/summary";
 
   /**
    * Terminal sessions that died together from a signal GitPulse did not send,
@@ -44,6 +46,19 @@
   const ledgerOffers = $derived($sessionLedgerStore.offers);
   const ledgerUnreconciled = $derived($sessionLedgerStore.reconcile_pending === true);
   const ledgerReopenable = $derived(reopenableOffers(topLevelOffers(ledgerOffers)));
+  const totalItems = $derived(ledgerOffers.length + incidents.length);
+  const sectionCount = $derived<SectionCount | null>(
+    totalItems > 0 ? { shown: totalItems, total: totalItems } : null,
+  );
+  const sectionTone = $derived<HealthTone | null>(
+    loadError || ledgerUnreconciled
+      ? "unknown"
+      : totalItems > 0
+        ? "warn"
+        : loaded
+          ? "clear"
+          : null,
+  );
 
   function failureLine(verb: string, object: string, cause: unknown): string {
     const failure = describeFailure({ verb, object }, cause);
@@ -119,7 +134,7 @@
   });
 </script>
 
-<HealthSection id="terminal-incidents">
+<HealthSection id="terminal-incidents" count={sectionCount} tone={sectionTone}>
   {#if loadError}
     <div role="alert" class="gp-notice" data-tone="unknown">
       <div class="min-w-0 flex-1">{loadError}</div>

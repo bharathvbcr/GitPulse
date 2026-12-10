@@ -11,6 +11,7 @@
   import { RotateCw, X } from "@lucide/svelte";
   import { toastStore } from "../stores/toastStore";
   import { repoStore } from "../stores/repoStore";
+  import { requestHealthFocus } from "../health/focusRequest";
   import { interfaceStore } from "../stores/interfaceStore";
   import { repoStoreFocus } from "../terminal/sessionFocus";
   import {
@@ -92,6 +93,7 @@
         const first = summary.agents.find((offer) => offer.repo_path);
         if (first) await repoStoreFocus.openRepo(first.repo_path);
       }
+      requestHealthFocus("terminal-incidents");
       repoStore.setActiveTab("insights", "health");
     } catch (error) {
       toastStore.error(`Couldn't open Health. ${formatError(error)}`);

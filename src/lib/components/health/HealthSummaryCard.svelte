@@ -5,6 +5,7 @@
   import { toneLabel } from "../../health/format";
   import { roleTextClass, roleTone } from "./tone";
   import { healthSectionDomId } from "../../health/sections";
+  import { requestHealthFocus } from "../../health/focusRequest";
   import type { HealthSummary } from "../../health/summary";
 
   /**
@@ -41,6 +42,7 @@
   } = $props();
 
   function jump(id: string) {
+    requestHealthFocus(id);
     const target = document.getElementById(healthSectionDomId(id));
     if (!target) return;
     target.scrollIntoView({ behavior: "smooth", block: "start" });
