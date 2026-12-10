@@ -1446,3 +1446,24 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn list_turn_checkpoints_batches_all_commit_reads_into_one_cat_file_call() {
+    let dir = init();
+    let mut rig = rig(0);
+    for i in 0..5u64 {
+        std::fs::write(dir.path().join("tracked.txt"), format!("batch-v{i}\n")).unwrap();
+        rig.cfg.now_ms = 60_000_000 + i * 1000;
+        assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+    }
+
+    reset_list_git_counters();
+    let listed = list_turn_checkpoints(&path_of(&dir), 50).unwrap();
+    assert_eq!(listed.entries.len(), 5);
+    let (batch_calls, numstat_calls) = list_git_counters();
+    assert_eq!(
+        batch_calls, 1,
+        "expected all 5 checkpoint commits to be loaded in one cat-file --batch call"
+    );
+    assert_eq!(numstat_calls, 5);
+}

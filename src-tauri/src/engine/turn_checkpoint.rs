@@ -78,8 +78,8 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, read_objects_batch,
+    resolve_git_common_dir, validate_repo, validate_repo_git_safe, BatchObject,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -112,6 +112,13 @@ pub const MAX_LIST_LIMIT: usize = 50;
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Bytes of `--numstat` read per listed checkpoint.
 const MAX_STAT_BYTES: usize = 256 * 1024;
+/// Byte budget for one batched `git cat-file --batch` reading up to
+/// [`MAX_LIST_LIMIT`] checkpoint commits.
+const MAX_LIST_COMMITS_BYTES: usize = 4 * 1024 * 1024;
+const COMMIT_OBJECT: BatchObject = BatchObject {
+    kind: "commit",
+    noun: "commit",
+};
 const MAX_SESSION_CHARS: usize = 96;
 const KEY_HEX_CHARS: usize = 16;
 const STAMP_DIGITS: usize = 16;
@@ -620,9 +627,8 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
     Ok(tips)
 }
 
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+/// Parses the `tree` and first `parent` headers from raw `git cat-file commit` text.
+fn parse_commit_tree_and_parent(text: &str, oid: &str) -> Result<(String, Option<String>), String> {
     let mut tree = None;
     let mut parent = None;
     for line in text.lines() {
@@ -637,6 +643,12 @@ fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<Stri
     }
     let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
     Ok((tree, parent))
+}
+
+/// The tree and first parent of a commit.
+fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+    parse_commit_tree_and_parent(&text, oid)
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -1331,22 +1343,122 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
-/// Lists up to `limit` of this worktree's checkpoints, newest first.
-pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+/// Lightweight watermark of the newest turn checkpoint on a worktree's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TurnCheckpointWatermark {
+    pub key: String,
+    pub stamp_ms: u64,
+    pub oid: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LIST_BATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LIST_NUMSTAT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_list_git_counters() {
+    LIST_BATCH_CALLS.with(|c| c.set(0));
+    LIST_NUMSTAT_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn list_git_counters() -> (usize, usize) {
+    (
+        LIST_BATCH_CALLS.with(std::cell::Cell::get),
+        LIST_NUMSTAT_CALLS.with(std::cell::Cell::get),
+    )
+}
+
+/// Lists up to `limit` of this worktree's checkpoints newer than the caller's
+/// `(stamp_ms, oid)` watermark for the resolved line key, newest first.
+///
+/// When the latest tip already matches the watermark, returns immediately with
+/// empty `entries` and zero `git cat-file` / `git diff --numstat` spawns.
+/// Otherwise loads all needed commit objects in a single `git cat-file --batch`
+/// invocation via [`read_objects_batch`].
+pub(crate) fn list_turn_checkpoints_since<F>(
+    repo_path: &str,
+    limit: usize,
+    watermark_for_key: F,
+) -> Result<(TurnCheckpointList, Option<TurnCheckpointWatermark>), String>
+where
+    F: FnOnce(&str) -> Option<(u64, String)>,
+{
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
+    let latest = tips.last().map(|tip| TurnCheckpointWatermark {
+        key: line.key.clone(),
+        stamp_ms: tip.stamp_ms,
+        oid: tip.oid.clone(),
+    });
+    let watermark = watermark_for_key(&line.key);
+    if let (Some(wm), Some((last_stamp_ms, last_oid))) = (&latest, &watermark) {
+        if wm.stamp_ms == *last_stamp_ms && wm.oid == *last_oid {
+            return Ok((
+                TurnCheckpointList {
+                    key: line.key,
+                    truncated: false,
+                    entries: Vec::new(),
+                    total,
+                },
+                latest,
+            ));
+        }
+    }
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
-    let mut entries = Vec::new();
-    for (position, tip) in window.iter().take(limit).enumerate() {
-        let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
+    let pending: Vec<(usize, &Tip)> = window
+        .iter()
+        .copied()
+        .take(limit)
+        .enumerate()
+        .filter(|(_, tip)| match &watermark {
+            Some((last_stamp_ms, last_oid)) => {
+                tip.stamp_ms > *last_stamp_ms
+                    || (tip.stamp_ms == *last_stamp_ms && tip.oid != *last_oid)
+            }
+            None => true,
+        })
+        .collect();
+    if pending.is_empty() {
+        return Ok((
+            TurnCheckpointList {
+                key: line.key,
+                truncated: false,
+                entries: Vec::new(),
+                total,
+            },
+            latest,
+        ));
+    }
+
+    let oids: Vec<String> = pending.iter().map(|(_, tip)| tip.oid.clone()).collect();
+    #[cfg(test)]
+    LIST_BATCH_CALLS.with(|c| c.set(c.get() + 1));
+    let commits = read_objects_batch(
+        &repo,
+        &oids,
+        COMMIT_OBJECT,
+        MAX_LIST_COMMITS_BYTES,
+        &|bytes| String::from_utf8_lossy(bytes).into_owned(),
+    );
+
+    let mut entries = Vec::with_capacity(pending.len());
+    for (position, tip) in pending {
+        let contents = match commits.get(&tip.oid) {
+            Some(Ok(text)) => text,
+            Some(Err(e)) => return Err(e.message().to_string()),
+            None => return Err(format!("missing commit {}", tip.oid)),
+        };
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
+        let (tree, parent) = parse_commit_tree_and_parent(contents, &tip.oid)?;
         let base = match window.get(position + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
@@ -1355,6 +1467,8 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
                     .map_err(|_| "a checkpoint has no parent to compare with".to_string())?,
             },
         };
+        #[cfg(test)]
+        LIST_NUMSTAT_CALLS.with(|c| c.set(c.get() + 1));
         let (files, additions, deletions, stats_complete) =
             numstat(&repo, &base, &tip.oid).unwrap_or((0, 0, 0, false));
         entries.push(TurnCheckpointSummary {
@@ -1375,12 +1489,20 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
             omissions: parsed.omissions,
         });
     }
-    Ok(TurnCheckpointList {
-        key: line.key,
-        truncated: entries.len() < total,
-        entries,
-        total,
-    })
+    Ok((
+        TurnCheckpointList {
+            key: line.key,
+            truncated: entries.len() < total,
+            entries,
+            total,
+        },
+        latest,
+    ))
+}
+
+/// Lists up to `limit` of this worktree's checkpoints, newest first.
+pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_since(repo_path, limit, |_| None).map(|(list, _)| list)
 }
 
 // ── diff ──────────────────────────────────────────────────────────────────────
