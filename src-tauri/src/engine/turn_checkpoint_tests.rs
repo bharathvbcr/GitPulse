@@ -1446,3 +1446,44 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn list_turn_checkpoints_batches_commits_and_watermark_skips_unchanged() {
+    let dir = init();
+    let repo_str = dir.path().to_str().unwrap();
+
+    for i in 0..3u64 {
+        std::fs::write(dir.path().join("file.txt"), format!("version-{i}\n")).unwrap();
+        let rig = rig(5_000_000 + i * 10_000);
+        let captured = capture_turn_checkpoint(
+            repo_str,
+            &CaptureRequest {
+                event: TurnEvent::TurnEnd,
+                session_id: Some("sess-batch"),
+                label: Some(&format!("batch-cp-{i}")),
+            },
+            &rig.cfg,
+        );
+        assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    }
+
+    let (all, latest_tip) = list_turn_checkpoints_since(repo_str, 50, None, None).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    assert_eq!(all.entries[0].label, "batch-cp-2");
+    assert_eq!(all.entries[1].label, "batch-cp-1");
+    assert_eq!(all.entries[2].label, "batch-cp-0");
+    assert!(all.entries.iter().all(|e| !e.tree.is_empty()));
+    assert!(all
+        .entries
+        .iter()
+        .all(|e| e.session_id.as_deref() == Some("sess-batch")));
+
+    let (wm_ms, wm_oid) = latest_tip.expect("latest tip watermark");
+    let (delta, latest_tip_2) =
+        list_turn_checkpoints_since(repo_str, 50, Some(wm_ms), Some(&wm_oid)).unwrap();
+    assert!(
+        delta.entries.is_empty(),
+        "matching watermark must skip all unchanged checkpoints"
+    );
+    assert_eq!(latest_tip_2, Some((wm_ms, wm_oid)));
+}

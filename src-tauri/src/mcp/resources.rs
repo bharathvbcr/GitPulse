@@ -399,10 +399,14 @@ pub fn ledger_page(anchor: &str, cursor: i64, limit: u32) -> Result<Value, Strin
 /// text `status_readonly` carries (`caveat`, with its `caveat_code`; both
 /// empty when there is none). A page with rows and no such block reads as
 /// "this is everything, as of now", which nothing here can promise.
-fn with_freshness(mut page: Value, anchor: &str, caveat: Option<&str>) -> Value {
+fn with_freshness_status(
+    mut page: Value,
+    status: &crate::ledger::LedgerStatus,
+    caveat: Option<&str>,
+) -> Value {
     // The same status the status and insights facets serialize, minus the two
     // fields the page already spends on its own `error`.
-    let view = json!(crate::ledger::status_readonly(anchor));
+    let view = json!(status);
     if let (Some(page), Some(fields)) = (page.as_object_mut(), view.as_object()) {
         for (key, value) in fields {
             if key != "error" && key != "error_code" {
@@ -431,9 +435,13 @@ pub fn ledger_query_page(
     query: &crate::ledger::EventQuery,
     caveat: Option<&str>,
 ) -> Result<Value, String> {
-    match crate::ledger::query_readonly_page(anchor, query, crate::ledger::PAGE_MAX_BYTES)
-        .map_err(|e| e.to_string())?
-    {
+    let (page_opt, status) = crate::ledger::query_readonly_page_with_status(
+        anchor,
+        query,
+        crate::ledger::PAGE_MAX_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    match page_opt {
         Some(page) => {
             let next_cursor = page.events.last().map(|event| event.id);
             // The read took one row past the limit to settle this, so a full
@@ -455,7 +463,7 @@ pub fn ledger_query_page(
                     row
                 })
                 .collect();
-            Ok(with_freshness(
+            Ok(with_freshness_status(
                 json!({
                     "ok": true,
                     "returned": events.len(),
@@ -463,12 +471,12 @@ pub fn ledger_query_page(
                     "next_cursor": next_cursor,
                     "events": events,
                 }),
-                anchor,
+                &status,
                 caveat,
             ))
         }
         // No ledger is not an empty ledger, and must not read as one.
-        None => Ok(with_freshness(
+        None => Ok(with_freshness_status(
             json!({
                 "ok": false,
                 "error": "no ledger in this repository yet; nothing has been recorded",
@@ -476,7 +484,7 @@ pub fn ledger_query_page(
                 "truncated": false,
                 "events": [],
             }),
-            anchor,
+            &status,
             caveat,
         )),
     }

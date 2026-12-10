@@ -5289,8 +5289,95 @@ fn validate_arguments(requested: &str, arguments: &Value) -> Result<(), String> 
     Err(validate::refusal(name, &violations))
 }
 
-/// Open the task board's profile. `create` is for writes; a read of a machine
-/// with no board yet answers `None` rather than creating one.
+fn task_profile_cache() -> &'static crate::sqlite_cache::SqliteHandleCache<dc_store::Store> {
+    static CACHE: std::sync::OnceLock<crate::sqlite_cache::SqliteHandleCache<dc_store::Store>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::sqlite_cache::SqliteHandleCache::new(
+            "mcp-task-profile",
+            crate::sqlite_cache::DEFAULT_MAX_ENTRIES,
+        )
+    })
+}
+
+/// Runs `f` against a process-local cached read-write handle for the task
+/// board's profile. `create` is for writes that may create the profile; a
+/// non-creating call on a machine with no board yet answers `Ok(None)` rather
+/// than creating one.
+fn with_task_profile<T>(
+    create: bool,
+    f: impl FnOnce(&dc_store::Store) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let path = task_profile_path()?;
+    if !create && !path.exists() {
+        task_profile_cache().evict_path(&path);
+        return Ok(None);
+    }
+    if create {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
+    let key = crate::sqlite_cache::CacheKey::new(&path, crate::sqlite_cache::OpenMode::ReadWrite);
+    task_profile_cache()
+        .with_handle(
+            key,
+            |p| {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    if meta.permissions().readonly() {
+                        return Err(format!(
+                            "attempt to write a readonly database: {}",
+                            p.display()
+                        ));
+                    }
+                }
+                Ok(())
+            },
+            |p| {
+                let opened = if create {
+                    dc_store::Store::open(p)
+                } else {
+                    dc_store::Store::open_existing(p)
+                };
+                open_shared_profile(opened)
+            },
+            |store| f(store),
+        )
+        .map(Some)
+}
+
+/// Runs `f` against a process-local cached read-only handle for the task
+/// board's profile. A machine with no board yet answers `Ok(None)` rather than
+/// creating one. Does not run DDL, WAL switch, schema migrations, or lease
+/// sweeps.
+fn with_task_profile_readonly<T>(
+    f: impl FnOnce(&dc_store::Store) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    let path = task_profile_path()?;
+    if !path.exists() {
+        task_profile_cache().evict_path(&path);
+        return Ok(None);
+    }
+    let key = crate::sqlite_cache::CacheKey::new(&path, crate::sqlite_cache::OpenMode::ReadOnly);
+    task_profile_cache()
+        .with_handle(
+            key,
+            |p| {
+                if p.exists() {
+                    Ok(())
+                } else {
+                    Err("task profile disappeared".to_string())
+                }
+            },
+            |p| open_shared_profile(dc_store::Store::open_readonly(p)),
+            |store| f(store),
+        )
+        .map(Some)
+}
+
+/// Open the task board's profile directly (used by test fixtures).
+#[cfg(test)]
 fn open_task_profile(create: bool) -> Result<Option<dc_store::Store>, String> {
     let path = task_profile_path()?;
     if !create && !path.exists() {
@@ -5301,20 +5388,9 @@ fn open_task_profile(create: bool) -> Result<Option<dc_store::Store>, String> {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        return open_shared_profile(dc_store::Store::open(&path));
+        return open_shared_profile(dc_store::Store::open(&path)).map(Some);
     }
-    open_shared_profile(dc_store::Store::open_existing(&path))
-}
-
-/// Opens the task board's profile read-only. A machine with no board yet answers
-/// `None` rather than creating one. Does not run DDL, WAL switch, schema migrations,
-/// or lease sweeps.
-fn open_task_profile_readonly() -> Result<Option<dc_store::Store>, String> {
-    let path = task_profile_path()?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    open_shared_profile(dc_store::Store::open_readonly(&path))
+    open_shared_profile(dc_store::Store::open_existing(&path)).map(Some)
 }
 
 /// The task profile is shared with the desktop app, which owns its schema.
@@ -5323,35 +5399,25 @@ fn open_task_profile_readonly() -> Result<Option<dc_store::Store>, String> {
 /// `schema_upgrade_required` and leaves the profile as it found it.
 fn open_shared_profile(
     opened: Result<dc_store::Store, dc_store::StoreError>,
-) -> Result<Option<dc_store::Store>, String> {
+) -> Result<dc_store::Store, String> {
     let mut store = opened.map_err(|e| e.to_string())?;
     store.refuse_workbench_upgrades();
-    Ok(Some(store))
+    Ok(store)
 }
 
 /// Fail-soft read-only lookup from `run_id` to board `task_id`.
 ///
-/// Opens the shared profile store at most once per `waylode_sessions` call
-/// with `SQLITE_OPEN_READ_ONLY` and `refuse_workbench_upgrades`, returning
-/// `None` if the store is absent or requires a schema upgrade rather than
-/// failing a read-only session listing.
+/// Reuses the process-local cached read-only profile store with
+/// `refuse_workbench_upgrades`, returning `None` if the store is absent or
+/// requires a schema upgrade rather than failing a read-only session listing.
 fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -> T) -> T {
-    let store_cell: std::cell::OnceCell<Option<dc_store::Store>> = std::cell::OnceCell::new();
     let lookup = |run_id: &str| -> Option<String> {
-        let store = store_cell
-            .get_or_init(|| {
-                let path = task_profile_path().ok()?;
-                if !path.exists() {
-                    return None;
-                }
-                let mut store = dc_store::Store::open_readonly(&path).ok()?;
-                store.refuse_workbench_upgrades();
-                Some(store)
-            })
-            .as_ref()?;
-        let raw = store
-            .workbench_request("runs.get", &json!({ "id": run_id }).to_string())
-            .ok()?;
+        let raw = with_task_profile_readonly(|store| {
+            store
+                .workbench_request("runs.get", &json!({ "id": run_id }).to_string())
+                .map_err(|e| e.to_string())
+        })
+        .ok()??;
         let res: Value = serde_json::from_str(&raw).ok()?;
         res.get("item")
             .and_then(|item| item.get("task_id"))
@@ -5815,114 +5881,123 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 parent: a.parent_task_id,
             };
             let reviewed = a.reviewed_related.unwrap_or_default();
-            let store =
-                open_task_profile(true)?.ok_or("the GitPulse task profile could not be created")?;
-            let mut result = intake::add_task_guarded(
-                &store,
-                &a.repo_path,
-                task,
-                a.overwrite.unwrap_or(false),
-                &reviewed,
-                a.expected_revision,
-            )
-            .map_err(workbench_message)?;
+            with_task_profile(true, |store| {
+                let mut result = intake::add_task_guarded(
+                    store,
+                    &a.repo_path,
+                    task,
+                    a.overwrite.unwrap_or(false),
+                    &reviewed,
+                    a.expected_revision,
+                )
+                .map_err(workbench_message)?;
 
-            if let Some(subtasks) = a.subtasks {
-                let mut created_subtasks = Vec::new();
-                let mut created_sibling_ids: Vec<String> = Vec::new();
-                let parent_ref = result
-                    .get("item_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&key);
-                for (idx, sub_title) in subtasks.into_iter().enumerate() {
-                    let sub_key = format!("{}-sub-{}", key, idx + 1);
-                    let sub_task = intake::ExternalTask {
-                        key: sub_key,
-                        title: sub_title,
-                        description: String::new(),
-                        status: Some("ready".to_string()),
-                        priority: None,
-                        severity: None,
-                        kind: Some("subtask".to_string()),
-                        owner: None,
-                        due: None,
-                        labels: Vec::new(),
-                        acceptance_criteria: Vec::new(),
-                        planned_files: Vec::new(),
-                        repositories: Vec::new(),
-                        logs: None,
-                        parent: Some(parent_ref.to_string()),
-                    };
-                    let sub_res = intake::add_task(
-                        &store,
-                        &a.repo_path,
-                        sub_task,
-                        false,
-                        &created_sibling_ids,
-                    )
-                    .map_err(workbench_message)?;
-                    if let Some(sub_id) = sub_res.get("item_id").and_then(|v| v.as_str()) {
-                        created_sibling_ids.push(sub_id.to_string());
+                if let Some(subtasks) = a.subtasks {
+                    let mut created_subtasks = Vec::new();
+                    let mut created_sibling_ids: Vec<String> = Vec::new();
+                    let parent_ref = result
+                        .get("item_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&key);
+                    for (idx, sub_title) in subtasks.into_iter().enumerate() {
+                        let sub_key = format!("{}-sub-{}", key, idx + 1);
+                        let sub_task = intake::ExternalTask {
+                            key: sub_key,
+                            title: sub_title,
+                            description: String::new(),
+                            status: Some("ready".to_string()),
+                            priority: None,
+                            severity: None,
+                            kind: Some("subtask".to_string()),
+                            owner: None,
+                            due: None,
+                            labels: Vec::new(),
+                            acceptance_criteria: Vec::new(),
+                            planned_files: Vec::new(),
+                            repositories: Vec::new(),
+                            logs: None,
+                            parent: Some(parent_ref.to_string()),
+                        };
+                        let sub_res = intake::add_task(
+                            store,
+                            &a.repo_path,
+                            sub_task,
+                            false,
+                            &created_sibling_ids,
+                        )
+                        .map_err(workbench_message)?;
+                        if let Some(sub_id) = sub_res.get("item_id").and_then(|v| v.as_str()) {
+                            created_sibling_ids.push(sub_id.to_string());
+                        }
+                        created_subtasks.push(sub_res);
                     }
-                    created_subtasks.push(sub_res);
+                    if let Value::Object(ref mut map) = result {
+                        map.insert("subtasks".to_string(), Value::Array(created_subtasks));
+                    }
                 }
-                if let Value::Object(ref mut map) = result {
-                    map.insert("subtasks".to_string(), Value::Array(created_subtasks));
-                }
-            }
-            Ok(result)
+                Ok(result)
+            })?
+            .ok_or_else(|| "the GitPulse task profile could not be created".to_string())
         }
         "waylode_import_tasks" => {
             let a: ImportTasksArgs = parse(name, arguments)?;
-            let store =
-                open_task_profile(true)?.ok_or("the GitPulse task profile could not be created")?;
-            intake::import_briefs(
-                &store,
-                &a.repo_path,
-                a.tasks_dir.as_deref(),
-                a.replace.unwrap_or(false),
-            )
-            .map(|report| json!(report))
-            .map_err(workbench_message)
+            with_task_profile(true, |store| {
+                intake::import_briefs(
+                    store,
+                    &a.repo_path,
+                    a.tasks_dir.as_deref(),
+                    a.replace.unwrap_or(false),
+                )
+                .map(|report| json!(report))
+                .map_err(workbench_message)
+            })?
+            .ok_or_else(|| "the GitPulse task profile could not be created".to_string())
         }
         "waylode_list_tasks" => {
             let a: ListTasksArgs = parse(name, arguments)?;
-            let Some(store) = open_task_profile_readonly()? else {
+            let Some(result) = with_task_profile_readonly(|store| {
+                intake::list_tasks(
+                    store,
+                    &a.repo_path,
+                    a.status.as_deref(),
+                    a.archived.unwrap_or(false),
+                    a.limit.unwrap_or(50),
+                    a.cursor.as_deref(),
+                )
+                .map_err(workbench_message)
+            })?
+            else {
                 return Ok(json!({
                     "ok": true, "repository": null, "returned": 0, "total": 0, "has_more": false,
                     "next_cursor": null, "tasks": [],
                     "note": "GitPulse has no task board on this machine yet: nothing has been filed. That is not the same as a board whose tasks are all done.",
                 }));
             };
-            intake::list_tasks(
-                &store,
-                &a.repo_path,
-                a.status.as_deref(),
-                a.archived.unwrap_or(false),
-                a.limit.unwrap_or(50),
-                a.cursor.as_deref(),
-            )
-            .map_err(workbench_message)
+            Ok(result)
         }
         "waylode_get_task" => {
             let a: GetTaskArgs = parse(name, arguments)?;
-            let store = open_task_profile_readonly()?.ok_or(NO_BOARD)?;
-            intake::get_task(&store, &a.repo_path, &a.task_id).map_err(workbench_message)
+            with_task_profile_readonly(|store| {
+                intake::get_task(store, &a.repo_path, &a.task_id).map_err(workbench_message)
+            })?
+            .ok_or_else(|| NO_BOARD.to_string())
         }
         "waylode_complete_task" => {
             let a: CompleteTaskArgs = parse(name, arguments)?;
             // Reading, not creating: a task to complete has to exist already.
-            let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
-            let mut moved = intake::complete_task(
-                &store,
-                &a.repo_path,
-                &a.task_id,
-                a.status.as_deref().unwrap_or("done"),
-                a.expected_revision,
-                a.summary.as_deref(),
-                a.request_id.as_deref(),
-            )
-            .map_err(workbench_message)?;
+            let mut moved = with_task_profile(false, |store| {
+                intake::complete_task(
+                    store,
+                    &a.repo_path,
+                    &a.task_id,
+                    a.status.as_deref().unwrap_or("done"),
+                    a.expected_revision,
+                    a.summary.as_deref(),
+                    a.request_id.as_deref(),
+                )
+                .map_err(workbench_message)
+            })?
+            .ok_or(NO_BOARD)?;
             // The agent that delegated this task hears the outcome on the handoff thread. A
             // failed notice is reported beside the move, never a reason to undo it.
             if let Some(notice) = handoff_tools::notify_delegator(
@@ -5938,17 +6013,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_delete_task" => {
             let a: DeleteTaskArgs = parse(name, arguments)?;
             // Reading, not creating: a task to delete has to exist already.
-            let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
-            intake::delete_task(
-                &store,
-                &a.repo_path,
-                &a.task_id,
-                a.expected_revision,
-                &a.reason,
-                a.even_if_running.unwrap_or(false),
-                a.request_id.as_deref(),
-            )
-            .map_err(workbench_message)
+            with_task_profile(false, |store| {
+                intake::delete_task(
+                    store,
+                    &a.repo_path,
+                    &a.task_id,
+                    a.expected_revision,
+                    &a.reason,
+                    a.even_if_running.unwrap_or(false),
+                    a.request_id.as_deref(),
+                )
+                .map_err(workbench_message)
+            })?
+            .ok_or_else(|| NO_BOARD.to_string())
         }
         "waylode_merge_tasks" => {
             let a: MergeTasksArgs = parse(name, arguments)?;
@@ -5965,16 +6042,18 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 })
                 .collect();
             // Reading, not creating: tasks to merge have to exist already.
-            let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
-            intake::merge_tasks(
-                &store,
-                &a.repo_path,
-                &into,
-                &sources,
-                &a.reason,
-                a.even_if_running.unwrap_or(false),
-            )
-            .map_err(workbench_message)
+            with_task_profile(false, |store| {
+                intake::merge_tasks(
+                    store,
+                    &a.repo_path,
+                    &into,
+                    &sources,
+                    &a.reason,
+                    a.even_if_running.unwrap_or(false),
+                )
+                .map_err(workbench_message)
+            })?
+            .ok_or_else(|| NO_BOARD.to_string())
         }
         "waylode_worktree_create" => {
             let a: WorktreeCreateArgs = parse(name, arguments)?;
@@ -7058,20 +7137,20 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             }
 
             let mut task_updated = false;
-            if let Ok(Some(store)) = open_task_profile(false) {
-                let summary = format!(
-                    "Kicked off to {} ({}) on branch {} by {}{}",
-                    a.to_agent,
-                    provider,
-                    branch,
-                    a.from_agent,
-                    worktree_path
-                        .as_deref()
-                        .map(|p| format!(" in {p}"))
-                        .unwrap_or_default()
-                );
-                if intake::complete_task(
-                    &store,
+            let summary = format!(
+                "Kicked off to {} ({}) on branch {} by {}{}",
+                a.to_agent,
+                provider,
+                branch,
+                a.from_agent,
+                worktree_path
+                    .as_deref()
+                    .map(|p| format!(" in {p}"))
+                    .unwrap_or_default()
+            );
+            if let Ok(Some(updated)) = with_task_profile(false, |store| {
+                Ok(intake::complete_task(
+                    store,
                     &a.repo_path,
                     &a.task_id,
                     "in_progress",
@@ -7079,10 +7158,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     Some(&summary),
                     None,
                 )
-                .is_ok()
-                {
-                    task_updated = true;
-                }
+                .is_ok())
+            }) {
+                task_updated = updated;
             }
 
             let (claim, claim_conflicts) =
@@ -7517,111 +7595,109 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
     let profile_path = task_profile_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let store = match open_task_profile_readonly() {
-        Ok(Some(store)) => store,
-        Ok(None) => {
-            return json!({
-                "available": false,
-                "profile_path": profile_path,
-                "tasks": [],
-                "runs": [],
-                "total": 0,
-                "error": ""
-            });
-        }
-        Err(err) => {
-            return json!({
-                "available": false,
-                "profile_path": profile_path,
-                "tasks": [],
-                "runs": [],
-                "total": 0,
-                "error": err
-            });
-        }
-    };
-
-    let (tasks, total, mut error) = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tid) => match intake::get_task(&store, repo_path, tid) {
-            Ok(val) => {
-                let task = val.get("task").cloned().unwrap_or(val);
-                (vec![task], 1usize, String::new())
-            }
-            Err(err) if err.code == "not_found" => (Vec::new(), 0usize, String::new()),
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
-        },
-        None => match intake::list_tasks(&store, repo_path, None, false, 50, None) {
-            Ok(val) => {
-                let items = val
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let total = val
-                    .get("total")
-                    .and_then(Value::as_u64)
-                    .map(|n| n as usize)
-                    .unwrap_or(items.len());
-                (items, total, String::new())
-            }
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
-        },
-    };
-
-    let mut matched_task_ids: std::collections::HashSet<String> = tasks
-        .iter()
-        .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        matched_task_ids.insert(tid.to_string());
-    }
-    let repo_common = crate::harness::steward::canonical_common_dir(repo_path);
-    let runs: Vec<Value> =
-        match store.workbench_request("runs.list", &json!({ "limit": 50 }).to_string()) {
-            Ok(raw) => serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|run| {
-                    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-                        let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        return run_tid == tid || matched_task_ids.contains(run_tid);
-                    }
-                    if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
-                        if matched_task_ids.contains(run_tid) {
-                            return true;
-                        }
-                    }
-                    if let (Some(ref want), Some(cwd)) = (
-                        &repo_common,
-                        run.get("cwd")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        return crate::harness::steward::canonical_common_dir(cwd).as_ref()
-                            == Some(want);
-                    }
-                    false
-                })
-                .take(20)
-                .collect(),
-            Err(e) => {
-                if error.is_empty() {
-                    error = format!("runs.list failed: {e}");
+    let view = with_task_profile_readonly(|store| {
+        let (tasks, total, mut error) = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tid) => match intake::get_task(store, repo_path, tid) {
+                Ok(val) => {
+                    let task = val.get("task").cloned().unwrap_or(val);
+                    (vec![task], 1usize, String::new())
                 }
-                Vec::new()
-            }
+                Err(err) if err.code == "not_found" => (Vec::new(), 0usize, String::new()),
+                Err(err) => (Vec::new(), 0usize, workbench_message(err)),
+            },
+            None => match intake::list_tasks(store, repo_path, None, false, 50, None) {
+                Ok(val) => {
+                    let items = val
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let total = val
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(items.len());
+                    (items, total, String::new())
+                }
+                Err(err) => (Vec::new(), 0usize, workbench_message(err)),
+            },
         };
 
-    json!({
-        "available": true,
-        "profile_path": profile_path,
-        "tasks": tasks,
-        "runs": runs,
-        "total": total,
-        "error": error
-    })
+        let mut matched_task_ids: std::collections::HashSet<String> = tasks
+            .iter()
+            .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            matched_task_ids.insert(tid.to_string());
+        }
+        let repo_common = crate::harness::steward::canonical_common_dir(repo_path);
+        let runs: Vec<Value> =
+            match store.workbench_request("runs.list", &json!({ "limit": 50 }).to_string()) {
+                Ok(raw) => serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|run| {
+                        if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                            let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
+                            return run_tid == tid || matched_task_ids.contains(run_tid);
+                        }
+                        if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
+                            if matched_task_ids.contains(run_tid) {
+                                return true;
+                            }
+                        }
+                        if let (Some(ref want), Some(cwd)) = (
+                            &repo_common,
+                            run.get("cwd")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty()),
+                        ) {
+                            return crate::harness::steward::canonical_common_dir(cwd).as_ref()
+                                == Some(want);
+                        }
+                        false
+                    })
+                    .take(20)
+                    .collect(),
+                Err(e) => {
+                    if error.is_empty() {
+                        error = format!("runs.list failed: {e}");
+                    }
+                    Vec::new()
+                }
+            };
+
+        Ok(json!({
+            "available": true,
+            "profile_path": profile_path,
+            "tasks": tasks,
+            "runs": runs,
+            "total": total,
+            "error": error
+        }))
+    });
+
+    match view {
+        Ok(Some(doc)) => doc,
+        Ok(None) => json!({
+            "available": false,
+            "profile_path": profile_path,
+            "tasks": [],
+            "runs": [],
+            "total": 0,
+            "error": ""
+        }),
+        Err(err) => json!({
+            "available": false,
+            "profile_path": profile_path,
+            "tasks": [],
+            "runs": [],
+            "total": 0,
+            "error": err
+        }),
+    }
 }
 
 fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {

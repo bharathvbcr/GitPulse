@@ -2042,6 +2042,68 @@ enum Access {
     ReadOnly,
 }
 
+/// Process-local bounded cache of read-only ledger connections.
+///
+/// Separate from the writable [`registry`] so a read-only process (`waylode-mcp`,
+/// `wayloded`) never creates, chmods, or migrates `.devcouncil/ledger.sqlite`,
+/// while still reusing open handles across warm reads.
+fn readonly_cache() -> &'static crate::sqlite_cache::SqliteHandleCache<Connection> {
+    static CACHE: OnceLock<crate::sqlite_cache::SqliteHandleCache<Connection>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::sqlite_cache::SqliteHandleCache::new(
+            "ledger-readonly",
+            crate::sqlite_cache::DEFAULT_MAX_ENTRIES,
+        )
+    })
+}
+
+/// Revalidates the strict no-symlink, inside-repository invariants of
+/// [`open_readonly`] before returning a cached read-only handle or opening a
+/// fresh one.
+fn revalidate_readonly_ledger_path(db_path: &Path) -> Result<(), LedgerError> {
+    let dir = db_path.parent().ok_or_else(|| {
+        LedgerError::new(
+            "state_path_invalid",
+            format!("ledger path has no parent: {}", db_path.display()),
+        )
+    })?;
+    let repo = dir.parent().ok_or_else(|| {
+        LedgerError::new(
+            "state_path_invalid",
+            format!(
+                "ledger state directory has no repository: {}",
+                dir.display()
+            ),
+        )
+    })?;
+    if checked_state_file_metadata(db_path, Some(repo))?.is_none() {
+        return Err(LedgerError::new(
+            "not_initialised",
+            "no ledger in this repository yet; nothing has been recorded",
+        ));
+    }
+    checked_state_directory(dir, Some(repo), false)?;
+    validate_ledger_files(db_path, repo)?;
+    Ok(())
+}
+
+/// Runs `f` against this process's cached read-only connection to `repo_path`'s
+/// initialised ledger. Strict symlink and repository-boundary checks run before
+/// every cached reuse and every fresh open.
+pub(crate) fn with_readonly_initialised<T>(
+    repo_path: &str,
+    f: impl FnOnce(&Connection) -> Result<T, LedgerError>,
+) -> Result<T, LedgerError> {
+    let db_path = ledger_path(repo_path);
+    let key = crate::sqlite_cache::CacheKey::new(&db_path, crate::sqlite_cache::OpenMode::ReadOnly);
+    readonly_cache().with_handle(
+        key,
+        revalidate_readonly_ledger_path,
+        open_readonly_initialised,
+        |conn| f(conn),
+    )
+}
+
 fn with_access<T>(
     repo_path: &str,
     access: Access,
@@ -2049,10 +2111,7 @@ fn with_access<T>(
 ) -> Result<T, LedgerError> {
     match access {
         Access::Writable => with_conn(repo_path, f),
-        Access::ReadOnly => {
-            let conn = open_readonly_initialised(&ledger_path(repo_path))?;
-            f(&conn)
-        }
+        Access::ReadOnly => with_readonly_initialised(repo_path, f),
     }
 }
 
@@ -3509,6 +3568,33 @@ pub fn query_readonly_page(
     read_events(repo_path, query, Access::ReadOnly, Some(max_bytes)).map(Some)
 }
 
+/// Combined read-only page query and [`LedgerStatus`] snapshot on a single
+/// cached read-only SQLite connection.
+///
+/// Used by MCP's `ledger_query_page` so each page performs at most one
+/// read-only SQLite lookup (and zero opens when no ledger exists yet) instead
+/// of opening `ledger.sqlite` separately for the page, status, freshness, and
+/// history-only binding count.
+pub fn query_readonly_page_with_status(
+    repo_path: &str,
+    query: &EventQuery,
+    max_bytes: usize,
+) -> Result<(Option<EventPage>, LedgerStatus), LedgerError> {
+    let now_ms = ids::now_millis();
+    let path = ledger_path(repo_path);
+    if !is_initialised(repo_path) {
+        readonly_cache().evict_path(&path);
+        return Ok((None, status_readonly_not_initialised(repo_path, &path)));
+    }
+    #[cfg(test)]
+    tests::LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
+    with_readonly_initialised(repo_path, |conn| {
+        let page = read_events_on_conn(repo_path, conn, query, Some(max_bytes))?;
+        let status = status_readonly_on_conn(repo_path, &path, conn, now_ms);
+        Ok((Some(page), status))
+    })
+}
+
 /// The `EXPLAIN QUERY PLAN` steps of [`EventQuery`]'s statement, for the test
 /// that pins every filter to an index.
 #[cfg(test)]
@@ -3536,77 +3622,86 @@ fn read_events(
 ) -> Result<EventPage, LedgerError> {
     #[cfg(test)]
     tests::LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
+    with_access(repo_path, access, |conn| {
+        read_events_on_conn(repo_path, conn, query, max_bytes)
+    })
+}
+
+fn read_events_on_conn(
+    repo_path: &str,
+    conn: &Connection,
+    query: &EventQuery,
+    max_bytes: Option<usize>,
+) -> Result<EventPage, LedgerError> {
     // An unbounded limit would let one call page an entire history into the
     // webview. 1000 is well past a screenful and far short of a memory problem.
     let limit = query.limit.clamp(1, 1000);
     let canonical_repo_path = canonical_repo(repo_path);
     let stored_repo_path = redact::text(&canonical_repo_path);
-    with_access(repo_path, access, |conn| {
-        let since = query.since_plan(conn, limit)?;
-        let (sql, values) = query.sql(limit + 1, since);
-        let mut stmt = conn
-            .prepare(&sql)
-            .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(values), event_from_row)
-            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
-        let mut events = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
-        let more = events.len() > limit as usize;
-        events.truncate(limit as usize);
-        // The earlier locations of a repository that moved, read only when a
-        // row names a path that is not the repository's own.
-        let mut prior: Option<Vec<String>> = None;
-        for event in &mut events {
-            if event.repo_path != canonical_repo_path && event.repo_path != stored_repo_path {
-                if prior.is_none() {
-                    prior = Some(anchor::aliases(conn, &home_spellings(repo_path))?);
-                }
-                if !prior.iter().flatten().any(|path| *path == event.repo_path) {
-                    return Err(LedgerError::new(
-                        "repository_mismatch",
-                        "the ledger contains an event attributed to a different repository",
-                    ));
-                }
+    let since = query.since_plan(conn, limit)?;
+    let (sql, values) = query.sql(limit + 1, since);
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), event_from_row)
+        .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+    let mut events = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+    let more = events.len() > limit as usize;
+    events.truncate(limit as usize);
+    // The earlier locations of a repository that moved, read only when a
+    // row names a path that is not the repository's own.
+    let mut prior: Option<Vec<String>> = None;
+    for event in &mut events {
+        if event.repo_path != canonical_repo_path && event.repo_path != stored_repo_path {
+            if prior.is_none() {
+                prior = Some(anchor::aliases(conn, &home_spellings(repo_path))?);
             }
-            // The caller already supplied this repository identity. Returning
-            // that identity keeps a redacted on-disk spelling from becoming a
-            // second, unmatched repository in the frontend projection without
-            // ever persisting the unredacted spelling in this row.
-            event.repo_path.clone_from(&canonical_repo_path);
+            if !prior.iter().flatten().any(|path| *path == event.repo_path) {
+                return Err(LedgerError::new(
+                    "repository_mismatch",
+                    "the ledger contains an event attributed to a different repository",
+                ));
+            }
         }
-        let Some(budget) = max_bytes else {
-            return Ok(EventPage {
-                events,
-                byte_capped: false,
-                more,
-                verdict_cuts: Default::default(),
-            });
-        };
-        let mut used = 0;
-        let mut page = Vec::with_capacity(events.len());
-        let mut verdict_cuts = std::collections::BTreeMap::new();
-        let mut capped = false;
-        for event in events {
-            let (event, verdict_cut) = event.bounded_recorded();
-            let size = serde_json::to_string(&event).map_or(0, |text| text.len() + 1);
-            if !page.is_empty() && used + size > budget {
-                capped = true;
-                break;
-            }
-            used += size;
-            if let Some(cut) = verdict_cut {
-                verdict_cuts.insert(event.id, cut);
-            }
-            page.push(event);
-        }
-        Ok(EventPage {
-            events: page,
-            byte_capped: capped,
+        // The caller already supplied this repository identity. Returning
+        // that identity keeps a redacted on-disk spelling from becoming a
+        // second, unmatched repository in the frontend projection without
+        // ever persisting the unredacted spelling in this row.
+        event.repo_path.clone_from(&canonical_repo_path);
+    }
+    let Some(budget) = max_bytes else {
+        return Ok(EventPage {
+            events,
+            byte_capped: false,
             more,
-            verdict_cuts,
-        })
+            verdict_cuts: Default::default(),
+        });
+    };
+    let mut used = 0;
+    let mut page = Vec::with_capacity(events.len());
+    let mut verdict_cuts = std::collections::BTreeMap::new();
+    let mut capped = false;
+    for event in events {
+        let (event, verdict_cut) = event.bounded_recorded();
+        let size = serde_json::to_string(&event).map_or(0, |text| text.len() + 1);
+        if !page.is_empty() && used + size > budget {
+            capped = true;
+            break;
+        }
+        used += size;
+        if let Some(cut) = verdict_cut {
+            verdict_cuts.insert(event.id, cut);
+        }
+        page.push(event);
+    }
+    Ok(EventPage {
+        events: page,
+        byte_capped: capped,
+        more,
+        verdict_cuts,
     })
 }
 
@@ -3767,29 +3862,30 @@ pub(crate) fn settle_fresh_family(anchor: &str) -> Result<(), LedgerError> {
     })
 }
 
+fn history_only_binding_count_on(conn: &Connection) -> Result<Option<u64>, LedgerError> {
+    if !has_table(conn, "events")? {
+        return Ok(Some(0));
+    }
+    conn.query_row(
+        "SELECT COUNT(*) FROM events WHERE id > 0 AND action IN (?1, ?2)",
+        params![bindings::BIND_IMPORTED, bindings::UNBIND_IMPORTED],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| Some(count.max(0) as u64))
+    .map_err(|error| LedgerError::new("query_failed", error.to_string()))
+}
+
 /// How many bind/unbind rows the anchor holds as history only (sibling rows
 /// imported after the initial pass). `None` when the ledger cannot be read: the
 /// caller must not read that as "none".
 pub(crate) fn history_only_binding_count(anchor: &str) -> Option<u64> {
-    let count = |conn: &Connection| -> Result<Option<u64>, LedgerError> {
-        if !has_table(conn, "events")? {
-            return Ok(Some(0));
-        }
-        conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE id > 0 AND action IN (?1, ?2)",
-            params![bindings::BIND_IMPORTED, bindings::UNBIND_IMPORTED],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| Some(count.max(0) as u64))
-        .map_err(|error| LedgerError::new("query_failed", error.to_string()))
-    };
     let counted = || -> Result<Option<u64>, LedgerError> {
-        if let Some(found) = with_live_conn(anchor, count) {
+        if let Some(found) = with_live_conn(anchor, history_only_binding_count_on) {
             return found;
         }
         let _one_at_a_time = FALLBACK_OPEN.lock().unwrap_or_else(|e| e.into_inner());
         match open_readonly(&ledger_path(anchor))? {
-            Some(conn) => count(&conn),
+            Some(conn) => history_only_binding_count_on(&conn),
             None => Ok(Some(0)),
         }
     };
@@ -5209,6 +5305,57 @@ pub fn status_readonly(repo_path: &str) -> LedgerStatus {
     status_readonly_at(repo_path, ids::now_millis())
 }
 
+fn status_readonly_not_initialised(_repo_path: &str, path: &Path) -> LedgerStatus {
+    let err = LedgerError::new(
+        "not_initialised",
+        "no ledger in this repository yet; nothing has been recorded",
+    );
+    let mut status = LedgerStatus {
+        recording: false,
+        recording_state: STATE_UNKNOWN.to_string(),
+        path: path.display().to_string(),
+        dropped: 0,
+        dropped_scope: DROPPED_SCOPE.to_string(),
+        catch_up_failures: 0,
+        history_only_bindings: 0,
+        history_only_bindings_unknown: false,
+        error: err.message.clone(),
+        error_code: err.code.to_string(),
+        freshness: Freshness::unavailable(err.to_string()),
+    };
+    set_history_only_bindings(&mut status, Some(0));
+    status
+}
+
+fn status_readonly_on_conn(
+    repo_path: &str,
+    path: &Path,
+    conn: &Connection,
+    now_ms: u64,
+) -> LedgerStatus {
+    let freshness =
+        freshness::read(conn, now_ms).unwrap_or_else(|e| Freshness::unavailable(e.to_string()));
+    let history_only = history_only_binding_count_on(conn).unwrap_or_else(|error| {
+        log::warn!(target: "ledger", "could not count history-only binding rows: {error}");
+        None
+    });
+    let mut status = LedgerStatus {
+        recording: false,
+        recording_state: STATE_READABLE.to_string(),
+        path: path.display().to_string(),
+        dropped: dropped_appends(repo_path),
+        dropped_scope: DROPPED_SCOPE.to_string(),
+        catch_up_failures: catch_up_failures(repo_path),
+        history_only_bindings: 0,
+        history_only_bindings_unknown: false,
+        error: String::new(),
+        error_code: String::new(),
+        freshness,
+    };
+    set_history_only_bindings(&mut status, history_only);
+    status
+}
+
 /// [`status_readonly`] with freshness judged at `now_ms`, so a test can set the
 /// clock.
 ///
@@ -5217,46 +5364,39 @@ pub fn status_readonly(repo_path: &str) -> LedgerStatus {
 /// (`readable`, or `unknown` when there is no ledger or it could not be opened).
 pub fn status_readonly_at(repo_path: &str, now_ms: u64) -> LedgerStatus {
     let path = ledger_path(repo_path);
-    let (readable, error, error_code) = if !is_initialised(repo_path) {
-        (
-            false,
-            "no ledger in this repository yet; nothing has been recorded".to_string(),
-            "not_initialised".to_string(),
-        )
-    } else {
-        match open_readonly_initialised(&path) {
-            Ok(_) => (true, String::new(), String::new()),
-            Err(e) => (false, e.message, e.code.to_string()),
+    if !is_initialised(repo_path) {
+        readonly_cache().evict_path(&path);
+        return status_readonly_not_initialised(repo_path, &path);
+    }
+    match with_readonly_initialised(repo_path, |conn| {
+        Ok(status_readonly_on_conn(repo_path, &path, conn, now_ms))
+    }) {
+        Ok(status) => status,
+        Err(e) => {
+            let mut status = LedgerStatus {
+                recording: false,
+                recording_state: STATE_UNKNOWN.to_string(),
+                path: path.display().to_string(),
+                dropped: 0,
+                dropped_scope: DROPPED_SCOPE.to_string(),
+                catch_up_failures: 0,
+                history_only_bindings: 0,
+                history_only_bindings_unknown: false,
+                error: e.message.clone(),
+                error_code: e.code.to_string(),
+                freshness: Freshness::unavailable(e.to_string()),
+            };
+            // A file that exists with no `events` table yet has 0 bindings; any
+            // other open/validation failure leaves the count unknown.
+            let bindings_count = if e.code == "not_initialised" {
+                Some(0)
+            } else {
+                None
+            };
+            set_history_only_bindings(&mut status, bindings_count);
+            status
         }
-    };
-    let mut status = LedgerStatus {
-        recording: false,
-        recording_state: if readable {
-            STATE_READABLE
-        } else {
-            STATE_UNKNOWN
-        }
-        .to_string(),
-        path: path.display().to_string(),
-        dropped: if readable {
-            dropped_appends(repo_path)
-        } else {
-            0
-        },
-        dropped_scope: DROPPED_SCOPE.to_string(),
-        catch_up_failures: if readable {
-            catch_up_failures(repo_path)
-        } else {
-            0
-        },
-        history_only_bindings: 0,
-        history_only_bindings_unknown: false,
-        error,
-        error_code,
-        freshness: freshness_readonly_at(repo_path, now_ms),
-    };
-    set_history_only_bindings(&mut status, history_only_binding_count(repo_path));
-    status
+    }
 }
 
 /// [`tail`] for a caller that must not create anything.
@@ -8664,6 +8804,63 @@ mod identity_tests {
             !raw.contains("opaque-repo-secret"),
             "secret-shaped repository path reached the snapshot row"
         );
+    }
+
+    #[test]
+    fn readonly_cache_reuses_handle_and_combines_page_with_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        append(Draft {
+            repo_path: repo_str.clone(),
+            actor_kind: Some(ActorKind::Agent),
+            action: "file.edit".into(),
+            object: Some("src/main.rs".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("append event");
+
+        let opens_before = readonly_cache().open_count();
+        let (page1, status1) =
+            query_readonly_page_with_status(&repo_str, &EventQuery::default(), PAGE_MAX_BYTES)
+                .expect("first combined read");
+        let page1 = page1.expect("ledger exists");
+        assert_eq!(page1.events.len(), 1);
+        assert_eq!(status1.recording_state, STATE_READABLE);
+        let opens_after_first = readonly_cache().open_count();
+        assert_eq!(
+            opens_after_first,
+            opens_before + 1,
+            "first combined query+status must open at most one read-only connection"
+        );
+
+        let (page2, status2) =
+            query_readonly_page_with_status(&repo_str, &EventQuery::default(), PAGE_MAX_BYTES)
+                .expect("second combined read");
+        assert_eq!(page2.unwrap().events.len(), 1);
+        assert_eq!(status2.recording_state, STATE_READABLE);
+        assert_eq!(
+            readonly_cache().open_count(),
+            opens_after_first,
+            "warm combined query+status must reuse cached read-only handle"
+        );
+
+        // Replacing ledger.sqlite with a symlink on Unix must be rejected on warm revalidation.
+        #[cfg(unix)]
+        {
+            let db = ledger_path(&repo_str);
+            let outside = dir.path().join("outside.sqlite");
+            std::fs::copy(&db, &outside).unwrap();
+            std::fs::remove_file(&db).unwrap();
+            std::os::unix::fs::symlink(&outside, &db).unwrap();
+            let Err(err) =
+                query_readonly_page_with_status(&repo_str, &EventQuery::default(), PAGE_MAX_BYTES)
+            else {
+                panic!("symlinked ledger must be rejected on revalidation");
+            };
+            assert_eq!(err.code, "state_path_symlink");
+        }
     }
 }
 

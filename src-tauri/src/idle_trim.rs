@@ -82,6 +82,7 @@ fn trim_idle_sqlite_stores<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usiz
 
     trimmed += crate::engine::churn_store::trim_idle();
     trimmed += crate::ledger::trim_idle();
+    trimmed += crate::ledger::transcript_fts::trim_idle();
     trimmed
 }
 

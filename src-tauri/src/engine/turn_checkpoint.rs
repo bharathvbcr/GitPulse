@@ -620,9 +620,8 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
     Ok(tips)
 }
 
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+/// Parses `tree` and first `parent` from raw Git commit headers.
+fn parse_commit_headers(text: &str, oid: &str) -> Result<(String, Option<String>), String> {
     let mut tree = None;
     let mut parent = None;
     for line in text.lines() {
@@ -637,6 +636,12 @@ fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<Stri
     }
     let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
     Ok((tree, parent))
+}
+
+/// The tree and first parent of a commit.
+fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+    parse_commit_headers(&text, oid)
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -1247,6 +1252,7 @@ pub struct TurnCheckpointList {
     pub truncated: bool,
 }
 
+#[derive(Clone)]
 struct Parsed {
     label: String,
     event: Option<String>,
@@ -1254,6 +1260,41 @@ struct Parsed {
     branch: Option<String>,
     omissions: Omissions,
 }
+
+#[derive(Clone)]
+struct ParsedCommit {
+    tree: Option<String>,
+    parent: Option<String>,
+    parsed: Parsed,
+}
+
+/// Parses commit headers (`tree`, first `parent`) and message body in one pass
+/// over the raw bytes returned by `git cat-file --batch`.
+fn parse_commit_object(raw: &[u8]) -> ParsedCommit {
+    let text = String::from_utf8_lossy(raw);
+    let (headers, body) = text
+        .split_once("\n\n")
+        .map_or((text.as_ref(), ""), |(h, b)| (h, b));
+    let mut tree = None;
+    let mut parent = None;
+    for line in headers.lines() {
+        if let Some(value) = line.strip_prefix("tree ") {
+            tree = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("parent ") {
+            parent.get_or_insert_with(|| value.to_string());
+        }
+    }
+    let parsed = parse_message(body);
+    ParsedCommit {
+        tree,
+        parent,
+        parsed,
+    }
+}
+
+/// Byte budget for one `git cat-file --batch` commit read in
+/// [`list_turn_checkpoints`]: 50 checkpoint commits are typically < 32 KiB.
+const MAX_BATCH_COMMIT_BYTES: usize = 4 << 20;
 
 fn parse_message(contents: &str) -> Parsed {
     let mut lines = contents.lines();
@@ -1333,20 +1374,104 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    let (list, _) = list_turn_checkpoints_since(repo_path, limit, None, None)?;
+    Ok(list)
+}
+
+/// Lists up to `limit` checkpoints newer than an optional `(stamp_ms, oid)`
+/// watermark, returning both the checkpoint list and the newest tip's
+/// `(stamp_ms, oid)` watermark.
+///
+/// When `since_stamp_ms` and `since_oid` match the newest ref returned by
+/// `git for-each-ref`, this returns an empty list immediately without spawning
+/// `git cat-file --batch` or `git diff --numstat`.
+pub(crate) fn list_turn_checkpoints_since(
+    repo_path: &str,
+    limit: usize,
+    since_stamp_ms: Option<u64>,
+    since_oid: Option<&str>,
+) -> Result<(TurnCheckpointList, Option<(u64, String)>), String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
+    let latest_tip = tips.last().map(|t| (t.stamp_ms, t.oid.clone()));
+
+    if let (Some(wm_ms), Some((newest_ms, newest_oid))) = (since_stamp_ms, latest_tip.as_ref()) {
+        if *newest_ms == wm_ms && since_oid == Some(newest_oid.as_str()) {
+            return Ok((
+                TurnCheckpointList {
+                    key: line.key,
+                    truncated: false,
+                    entries: Vec::new(),
+                    total,
+                },
+                latest_tip,
+            ));
+        }
+    }
+
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
-    let mut entries = Vec::new();
+
+    // Determine which tips in `window` are newer than the watermark.
+    let mut target_positions: Vec<usize> = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
-        let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
-        let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
-        let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
+        if let Some(wm_ms) = since_stamp_ms {
+            if tip.stamp_ms < wm_ms
+                || (tip.stamp_ms == wm_ms && since_oid == Some(tip.oid.as_str()))
+            {
+                break;
+            }
+        }
+        target_positions.push(position);
+    }
+
+    if target_positions.is_empty() {
+        return Ok((
+            TurnCheckpointList {
+                key: line.key,
+                truncated: false,
+                entries: Vec::new(),
+                total,
+            },
+            latest_tip,
+        ));
+    }
+
+    // Batch-read all needed commit objects in a single `git cat-file --batch`
+    // call, parsing tree, parent, and message body in one pass.
+    let oids: Vec<String> = target_positions
+        .iter()
+        .map(|&pos| window[pos].oid.clone())
+        .collect();
+    let batch = crate::engine::git_cli::read_objects_batch(
+        &repo,
+        &oids,
+        crate::engine::git_cli::BatchObject {
+            kind: "commit",
+            noun: "commit",
+        },
+        MAX_BATCH_COMMIT_BYTES,
+        &parse_commit_object,
+    );
+
+    let mut entries = Vec::with_capacity(target_positions.len());
+    for position in target_positions {
+        let tip = window[position];
+        let parsed_commit = batch
+            .get(&tip.oid)
+            .ok_or_else(|| format!("commit {} missing from batch response", tip.oid))?
+            .as_ref()
+            .map_err(|e| e.message().to_string())?;
+        let tree = parsed_commit
+            .tree
+            .clone()
+            .ok_or_else(|| format!("commit {} has no tree", tip.oid))?;
+        let parent = parsed_commit.parent.clone();
+        let parsed = &parsed_commit.parsed;
         let base = match window.get(position + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
@@ -1364,23 +1489,26 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
             tree,
             parent,
             created_at: i64::try_from(tip.stamp_ms / 1000).unwrap_or(i64::MAX),
-            label: parsed.label,
-            event: parsed.event,
-            session_id: parsed.session_id,
-            branch: parsed.branch,
+            label: parsed.label.clone(),
+            event: parsed.event.clone(),
+            session_id: parsed.session_id.clone(),
+            branch: parsed.branch.clone(),
             files,
             additions,
             deletions,
             stats_complete,
-            omissions: parsed.omissions,
+            omissions: parsed.omissions.clone(),
         });
     }
-    Ok(TurnCheckpointList {
-        key: line.key,
-        truncated: entries.len() < total,
-        entries,
-        total,
-    })
+    Ok((
+        TurnCheckpointList {
+            key: line.key,
+            truncated: entries.len() < total,
+            entries,
+            total,
+        },
+        latest_tip,
+    ))
 }
 
 // ── diff ──────────────────────────────────────────────────────────────────────
