@@ -268,11 +268,10 @@
       onclick={() => focusModeStore.toggle()}
     >
       <Focus size={12} aria-hidden="true" />
-      <!-- Worded only from 1600px, with the view's own toolbar: below that the
-           search field needs the width (its copy degrades to "Search" at
-           1400px once a worded chip takes it), and the icon, aria-label and
-           tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      <!-- Worded from 1200px so the label is visible at the default 1280px
+           window width while narrow windows keep the icon, aria-label and
+           tooltip. -->
+      <span class="hidden @min-[1200px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
     </button>
 
     <TerminalPill />

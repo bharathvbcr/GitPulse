@@ -3,6 +3,7 @@ import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
 import ToastContainer from "./ToastContainer.svelte";
 import { toastStore } from "../stores/toastStore";
+import { notificationRoutingStore } from "../notifications/routing";
 
 describe("ToastContainer", () => {
   beforeEach(() => {
@@ -63,6 +64,20 @@ describe("ToastContainer", () => {
     expect(pile).toMatch(/<circle[^>]*cx="23\.8"[^>]*cy="9(?:\.0)?"[^>]*r="2\.8"/);
     expect(pile).toMatch(/id="wl-[a-z0-9]+-badge"/);
     expect(pile).toMatch(/<div[^>]*aria-hidden="true"[^>]*>[\s\S]*?<svg[^>]*aria-label="Waylode"/);
+  });
+
+  it("renders Mute alerts and Alerts muted instead of Focus / DND", () => {
+    notificationRoutingStore.setFocusDnd(false);
+    toastStore.info("Agent finished");
+    const unmuted = render(ToastContainer).body;
+    expect(unmuted).toContain("Mute alerts");
+    expect(unmuted).not.toContain("Focus / DND");
+
+    notificationRoutingStore.setFocusDnd(true);
+    const muted = render(ToastContainer).body;
+    expect(muted).toContain("Alerts muted");
+    expect(muted).not.toContain("Focus DND on");
+    notificationRoutingStore.setFocusDnd(false);
   });
 });
 
