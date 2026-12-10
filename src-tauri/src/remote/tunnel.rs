@@ -86,10 +86,41 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Noise `IK` handshake wire messages exchanged on `/v1/tunnel/ws` before
+/// encrypted `GPTF` v1 [`OuterFrame`] transport begins.
+///
+/// Field names match `apps/mobile/src/client/noiseRelayTransport.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NoiseHandshakeWireMessage {
+    /// Initiator (mobile) -> Responder (host) Noise `IK` msg1 + `DeviceCertificate`.
+    NoiseIkInit {
+        v: u8,
+        stream_id: String,
+        from_device: String,
+        #[serde(default)]
+        to_devices: Vec<String>,
+        handshake_init_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate_b64: Option<String>,
+    },
+    /// Responder (host) -> Initiator (mobile) Noise `IK` msg2.
+    NoiseIkResp {
+        v: u8,
+        stream_id: String,
+        from_device: String,
+        #[serde(default)]
+        to_devices: Vec<String>,
+        handshake_resp_b64: String,
+    },
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
+    /// Noise `IK` handshake initiation / response (`type: "noise_ik_init" | "noise_ik_resp"`).
+    NoiseHandshake(NoiseHandshakeWireMessage),
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
@@ -326,6 +357,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    device_certs: HashMap<String, DeviceCertificate>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,6 +367,7 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            device_certs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -351,12 +384,33 @@ impl HostNoiseManager {
         format!("{}:{}", self.host_device_id, self.host_epoch)
     }
 
+    /// Returns the verified [`DeviceCertificate`] for an active mobile session.
+    pub fn device_cert(&self, device_id: &str) -> Option<DeviceCertificate> {
+        self.device_certs.get(device_id).cloned()
+    }
+
+    /// Lists all device IDs with active Noise `IK` sessions.
+    pub fn active_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.sessions.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Immediately evicts a single mobile device's Noise session and cached
+    /// certificate (called on device revocation).
+    pub fn evict_device(&mut self, device_id: &str) -> bool {
+        let removed_session = self.sessions.remove(device_id).is_some();
+        let removed_cert = self.device_certs.remove(device_id).is_some();
+        removed_session || removed_cert
+    }
+
     /// Bumps `host_epoch`, drops all prior Noise sessions, and resets the
     /// per-epoch msg1 replay guard so every device performs a fresh Noise `IK`
     /// handshake (Opus R1).
     pub fn advance_epoch(&mut self) -> u64 {
         self.host_epoch += 1;
         self.sessions.clear();
+        self.device_certs.clear();
         self.msg1_guard =
             EpochHandshakeReplayGuard::new(self.host_epoch, MSG1_REPLAY_GUARD_CAPACITY);
         self.host_epoch
@@ -388,6 +442,7 @@ impl HostNoiseManager {
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
+        self.device_certs.insert(cert.device_id.clone(), cert.clone());
         Ok(msg2)
     }
 
@@ -401,6 +456,7 @@ impl HostNoiseManager {
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.device_certs.remove(id);
         }
         revoked
     }
@@ -868,6 +924,51 @@ pub async fn run_host_tunnel_once(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
+                                RelayWireMessage::NoiseHandshake(
+                                    NoiseHandshakeWireMessage::NoiseIkInit {
+                                        v,
+                                        stream_id,
+                                        from_device,
+                                        handshake_init_b64,
+                                        certificate_b64,
+                                        ..
+                                    },
+                                ) => {
+                                    if let Some(resp) = handle_noise_ik_init(
+                                        &params.host_device_id,
+                                        v,
+                                        &stream_id,
+                                        &from_device,
+                                        &handshake_init_b64,
+                                        certificate_b64.as_deref(),
+                                        trust,
+                                        revocations,
+                                        noise_mgr,
+                                    ) {
+                                        if let Ok(resp_json) = serde_json::to_string(&resp) {
+                                            if let Err(e) = ws_sink
+                                                .send(Message::Text(resp_json.into()))
+                                                .await
+                                            {
+                                                return TunnelSessionEnd::TransportError(format!(
+                                                    "ws send noise_ik_resp: {e}"
+                                                ));
+                                            }
+                                            snapshot_seq += 1;
+                                            let _ = emit_inbox_snapshot(
+                                                &mut ws_sink,
+                                                &params.host_device_id,
+                                                snapshot_seq,
+                                                noise_mgr,
+                                                snapshot_provider,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                RelayWireMessage::NoiseHandshake(
+                                    NoiseHandshakeWireMessage::NoiseIkResp { .. },
+                                ) => {}
                                 RelayWireMessage::CursorGap(event)
                                     if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
                                 {
@@ -920,6 +1021,82 @@ pub async fn run_host_tunnel_once(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_noise_ik_init(
+    host_device_id: &str,
+    version: u8,
+    stream_id: &str,
+    from_device: &str,
+    handshake_init_b64: &str,
+    certificate_b64: Option<&str>,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+) -> Option<NoiseHandshakeWireMessage> {
+    if version != GPTF_VERSION {
+        log::warn!(target: "wayloded", "rejecting noise_ik_init with unsupported version {version}");
+        return None;
+    }
+    let cert_b64 = certificate_b64?;
+    let cert_bytes = base64::engine::general_purpose::STANDARD
+        .decode(cert_b64.trim())
+        .ok()?;
+    let cert: DeviceCertificate = serde_json::from_slice(&cert_bytes).ok()?;
+    if cert.device_id != from_device {
+        log::warn!(
+            target: "wayloded",
+            "rejecting noise_ik_init: from_device '{from_device}' != cert.device_id '{}'",
+            cert.device_id
+        );
+        return None;
+    }
+    let msg1 = base64::engine::general_purpose::STANDARD
+        .decode(handshake_init_b64.trim())
+        .ok()?;
+    let host_noise_secret = match trust.host_noise_static_x25519() {
+        Ok(secret) => secret,
+        Err(err) => {
+            log::warn!(target: "wayloded", "rejecting noise_ik_init: host noise secret unavailable: {err}");
+            return None;
+        }
+    };
+
+    let msg2 = {
+        let rev = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if mgr.stream_id() != stream_id {
+            log::warn!(
+                target: "wayloded",
+                "rejecting noise_ik_init: stream_id '{stream_id}' != expected '{}'",
+                mgr.stream_id()
+            );
+            return None;
+        }
+        match mgr.accept_mobile(&host_noise_secret, &cert, &rev, &msg1, now_unix_secs()) {
+            Ok(msg2) => msg2,
+            Err(err) => {
+                log::warn!(
+                    target: "wayloded",
+                    "rejecting noise_ik_init from '{from_device}': {err}"
+                );
+                return None;
+            }
+        }
+    };
+
+    Some(NoiseHandshakeWireMessage::NoiseIkResp {
+        v: GPTF_VERSION,
+        stream_id: stream_id.to_string(),
+        from_device: host_device_id.to_string(),
+        to_devices: vec![from_device.to_string()],
+        handshake_resp_b64: base64::engine::general_purpose::STANDARD.encode(msg2),
+    })
 }
 
 async fn emit_inbox_snapshot<S, E>(

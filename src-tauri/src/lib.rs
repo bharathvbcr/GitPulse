@@ -347,6 +347,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
+        .manage(remote::desktop::DesktopRemoteState::new())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -531,6 +532,13 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            // Start the embedded Remote Control relay runtime when opted in,
+            // entitled, and macOS Data Protection Keychain anchors are ready.
+            {
+                use tauri::Manager as _;
+                app.state::<remote::desktop::DesktopRemoteState>()
+                    .reconcile_runtime();
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1146,12 +1154,20 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            remote::desktop::cmd_remote_status,
+            remote::desktop::cmd_remote_save_config,
+            remote::desktop::cmd_remote_provision_keychain,
+            remote::desktop::cmd_remote_generate_pairing_qr,
+            remote::desktop::cmd_remote_revoke_device,
+            remote::desktop::cmd_remote_grant_pty_consent,
+            remote::desktop::cmd_remote_revoke_pty_consent,
         ])
         .build(context())
         .expect("error while building Waylode")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                remote::desktop::shutdown(&app.state::<remote::desktop::DesktopRemoteState>());
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

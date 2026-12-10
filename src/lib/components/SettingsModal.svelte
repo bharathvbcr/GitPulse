@@ -163,6 +163,13 @@
   $effect(() => {
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
+
+  const loadRemoteControlSheet = () => import("./RemoteControlSheet.svelte");
+  let remoteControlOpen = $state(false);
+  let remoteControlMounted = $state(false);
+  $effect(() => {
+    if (remoteControlOpen) remoteControlMounted = true;
+  });
   import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
@@ -1811,6 +1818,25 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["remote-control"])}>
+                  <div data-setting="remote-control" hidden={!shown("remote-control")} class="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <h4 class="gp-label">Remote Control</h4>
+                      <p class="text-micro text-textMuted">
+                        Provision macOS Data Protection Keychain anchors, pair mobile devices over Noise IK, and manage PTY input consent leases.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => (remoteControlOpen = true)}
+                      data-testid="open-remote-control-btn"
+                    >
+                      Configure Remote Control…
+                    </button>
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
                   <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
                     <div>
@@ -2312,6 +2338,13 @@
       load={loadWorkspaceImporter}
       name="Workspace Importer"
       props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
+    />
+  {/if}
+  {#if remoteControlMounted}
+    <LazyMount
+      load={loadRemoteControlSheet}
+      name="Remote Control"
+      props={{ isOpen: remoteControlOpen, onClose: () => (remoteControlOpen = false) }}
     />
   {/if}
 {/if}

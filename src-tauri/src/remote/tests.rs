@@ -1891,3 +1891,369 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[cfg(unix)]
+#[test]
+fn remote_config_save_to_dir_is_atomic_private_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("config dir");
+    let cfg = RemoteControlConfig {
+        remote_control_enabled: true,
+        tier: Tier::Pro,
+        relay_url: Some("wss://relay.example.test".into()),
+        pty_input_entitled: false,
+        ..RemoteControlConfig::default()
+    };
+
+    let path = cfg.save_to_dir(dir.path()).expect("save_to_dir");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "remote-control.json must be 0600");
+
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).expect("load_from_dir");
+    assert!(loaded.remote_control_enabled);
+    assert_eq!(loaded.tier, Tier::Pro);
+    assert_eq!(loaded.relay_url.as_deref(), Some("wss://relay.example.test"));
+
+    // Planting a symlink at the target path must be refused.
+    let outside = tempfile::tempdir().expect("outside");
+    let victim = outside.path().join("victim.json");
+    std::fs::write(&victim, "untouched").unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+
+    let err = cfg
+        .save_to_dir(dir.path())
+        .expect_err("save_to_dir must refuse symlink target");
+    assert!(
+        err.to_lowercase().contains("symlink"),
+        "expected symlink refusal error, got: {err}"
+    );
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn platform_trust_anchor_write_and_provision_fail_closed_on_non_macos() {
+    let anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.shared");
+    let write_err = anchor
+        .write_fixed_32("identity_pub", &[0x11u8; 32])
+        .expect_err("non-macOS write_fixed_32 must fail closed");
+    assert!(matches!(
+        write_err,
+        super::revocations::TrustAnchorError::Unavailable(_)
+    ));
+
+    let prov_err = anchor
+        .provision_trust_anchors(false)
+        .expect_err("non-macOS provision_trust_anchors must fail closed");
+    assert!(matches!(
+        prov_err,
+        super::revocations::TrustAnchorError::Unavailable(_)
+    ));
+}
+
+#[tokio::test]
+async fn tunnel_handles_noise_ik_init_and_returns_noise_ik_resp() {
+    let now = now_secs();
+    let (_, identity_pub, _, mobile_x_secret, cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x44u8; 32];
+    let host_x_secret = [0x54u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cert_for_server = cert.clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut src) = ws.split();
+
+        let stream_id = "host-mac-1:1";
+        let mut mob_hs =
+            NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, stream_id, 1)
+                .expect("new_initiator_pinned");
+        let init_msg = mob_hs.write_message(&[]).expect("write_message");
+        let cert_json = serde_json::to_vec(&cert_for_server).unwrap();
+        let init_wire = super::tunnel::NoiseHandshakeWireMessage::NoiseIkInit {
+            v: 1,
+            stream_id: stream_id.into(),
+            from_device: "mob-iphone-1".into(),
+            to_devices: vec!["host-mac-1".into()],
+            handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_msg),
+            certificate_b64: Some(base64::engine::general_purpose::STANDARD.encode(&cert_json)),
+        };
+        sink.send(Message::Text(
+            serde_json::to_string(&init_wire).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let resp_raw = src.next().await.unwrap().unwrap().into_text().unwrap();
+        let resp: super::tunnel::NoiseHandshakeWireMessage =
+            serde_json::from_str(&resp_raw).expect("expected noise_ik_resp");
+        let resp_bytes = match resp {
+            super::tunnel::NoiseHandshakeWireMessage::NoiseIkResp {
+                stream_id: resp_stream,
+                from_device,
+                to_devices,
+                handshake_resp_b64,
+                ..
+            } => {
+                assert_eq!(resp_stream, stream_id);
+                assert_eq!(from_device, "host-mac-1");
+                assert_eq!(to_devices, vec!["mob-iphone-1".to_string()]);
+                base64::engine::general_purpose::STANDARD
+                    .decode(&handshake_resp_b64)
+                    .unwrap()
+            }
+            other => panic!("expected NoiseIkResp, got {other:?}"),
+        };
+        let _ = mob_hs.read_message(&resp_bytes).expect("read_message");
+        let mut mob_session = mob_hs.into_transport().expect("into_transport");
+
+        // Send encrypted Ping from mobile -> host should decrypt and deliver to inbound_tx.
+        let ping = ControlPlaneEvent::Ping { ts_ms: 12345 };
+        let outer = mobile_seal_outer(&mut mob_session, stream_id, FrameClass::Control, &ping);
+        sink.send(Message::Text(serde_json::to_string(&outer).unwrap().into()))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = sink.send(Message::Close(None)).await;
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![]);
+    let (inbound_tx, mut inbound_rx) = mpsc::channel(8);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+
+    let mgr_check = Arc::clone(&mgr_arc);
+    let tunnel_task = tokio::spawn(async move {
+        run_host_tunnel_once(
+            &params,
+            &trust,
+            &rev_arc,
+            &mgr_arc,
+            &snapshot_provider,
+            Some(&inbound_tx),
+            None,
+            shutdown_rx,
+        )
+        .await
+    });
+
+    let (from_dev, ev) = tokio::time::timeout(Duration::from_secs(5), inbound_rx.recv())
+        .await
+        .expect("timeout waiting for decrypted Ping")
+        .expect("inbound channel closed");
+    assert_eq!(from_dev, "mob-iphone-1");
+    assert!(matches!(ev, ControlPlaneEvent::Ping { ts_ms: 12345 }));
+    assert!(mgr_check
+        .lock()
+        .unwrap()
+        .active_session_ids()
+        .contains(&"mob-iphone-1".to_string()));
+
+    let _ = shutdown_tx.send(true);
+    let _ = tunnel_task.await.unwrap();
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn relay_runtime_revokes_device_and_writes_released_to_native_on_shutdown() {
+    let now = now_secs();
+    let (_, identity_pub, _, mobile_x_secret, cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x47u8; 32];
+    let host_x_secret = [0x57u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut src) = ws.split();
+
+        let stream_id = "host-mac-rt:1";
+        let mut mob_hs =
+            NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, stream_id, 1)
+                .expect("new_initiator_pinned");
+        let init_msg = mob_hs.write_message(&[]).expect("write_message");
+        let cert_json = serde_json::to_vec(&cert).unwrap();
+        let init_wire = super::tunnel::NoiseHandshakeWireMessage::NoiseIkInit {
+            v: 1,
+            stream_id: stream_id.into(),
+            from_device: "mob-iphone-1".into(),
+            to_devices: vec!["host-mac-rt".into()],
+            handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_msg),
+            certificate_b64: Some(base64::engine::general_purpose::STANDARD.encode(&cert_json)),
+        };
+        sink.send(Message::Text(
+            serde_json::to_string(&init_wire).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        let resp_raw = src.next().await.unwrap().unwrap().into_text().unwrap();
+        let resp: super::tunnel::NoiseHandshakeWireMessage =
+            serde_json::from_str(&resp_raw).expect("expected noise_ik_resp");
+        let resp_bytes = match resp {
+            super::tunnel::NoiseHandshakeWireMessage::NoiseIkResp {
+                handshake_resp_b64, ..
+            } => base64::engine::general_purpose::STANDARD
+                .decode(&handshake_resp_b64)
+                .unwrap(),
+            other => panic!("expected NoiseIkResp, got {other:?}"),
+        };
+        let _ = mob_hs.read_message(&resp_bytes).expect("read_message");
+        let mut mob_session = mob_hs.into_transport().expect("into_transport");
+
+        // Send Ping and wait for encrypted Pong from RelayRuntime.
+        let ping = ControlPlaneEvent::Ping { ts_ms: 999 };
+        let mut outer = mobile_seal_outer(&mut mob_session, stream_id, FrameClass::Control, &ping);
+        outer.to_devices = vec!["host-mac-rt".into()];
+        sink.send(Message::Text(serde_json::to_string(&outer).unwrap().into()))
+            .await
+            .unwrap();
+
+        let mut got_pong = false;
+        for _ in 0..4 {
+            let msg_raw = src.next().await.unwrap().unwrap().into_text().unwrap();
+            let outer_msg: OuterFrame = serde_json::from_str(&msg_raw).unwrap();
+            let ct = base64::engine::general_purpose::STANDARD
+                .decode(&outer_msg.ciphertext_b64)
+                .unwrap();
+            let pt = mob_session.decrypt(&ct).unwrap();
+            let ev: ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
+            if matches!(ev, ControlPlaneEvent::Pong { ts_ms: 999 }) {
+                got_pong = true;
+                break;
+            }
+        }
+        assert!(got_pong, "expected encrypted Pong {{ ts_ms: 999 }} from RelayRuntime");
+        let _ = pong_tx.send(());
+
+        // Keep connection open until host shuts down.
+        while let Some(Ok(_)) = src.next().await {}
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = Arc::new(InMemoryTrustAnchor::unlocked(
+        identity_pub,
+        host_ed_seed,
+        host_x_secret,
+    ));
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let pty_gate = Arc::new(PtyInputGate::new(
+        "host-mac-rt",
+        true,
+        RemoteApprovalPolicy::Allow,
+    ));
+    let runtime = Arc::new(super::RelayRuntime::new(
+        HostTunnelParams {
+            relay_url: format!("ws://{addr}"),
+            host_device_id: "host-mac-rt".into(),
+            state_dir: state_dir.path().to_path_buf(),
+            after_epoch: 1,
+            after_seq: 0,
+        },
+        rev_arc,
+        Arc::clone(&pty_gate),
+        Arc::new(ManviTicketBridge::new(
+            "host-mac-rt",
+            RemoteApprovalPolicy::Allow,
+        )),
+        Arc::new(SteeringIngressGate::new("host-mac-rt")),
+        None,
+        None,
+    ));
+
+    let consent = runtime
+        .grant_pty_consent("sess-1", "mob-iphone-1", 300)
+        .expect("grant_pty_consent");
+    assert_eq!(consent.mobile_device_id, "mob-iphone-1");
+    assert_eq!(pty_gate.active_consents(now).len(), 1);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let rt_run = Arc::clone(&runtime);
+    let run_task = tokio::spawn(async move { rt_run.run_until_shutdown(trust, shutdown_rx).await });
+
+    // Wait for Noise IK handshake to register mob-iphone-1.
+    let mut connected = false;
+    for _ in 0..50 {
+        if runtime
+            .noise_manager()
+            .lock()
+            .unwrap()
+            .active_session_ids()
+            .contains(&"mob-iphone-1".to_string())
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(connected, "mobile device should have completed Noise IK handshake");
+    tokio::time::timeout(Duration::from_secs(5), pong_rx)
+        .await
+        .expect("timeout waiting for encrypted Pong roundtrip")
+        .expect("server task dropped pong_tx");
+
+    // Revoking device must evict Noise session AND invalidate all its PtyInputConsentToken leases.
+    let (evicted, revoked_consents) = runtime.revoke_device("mob-iphone-1");
+    assert!(evicted, "expected Noise session eviction");
+    assert_eq!(revoked_consents, 1, "expected 1 pty consent revoked");
+    assert!(pty_gate.active_consents(now).is_empty());
+
+    // Shutdown cleanly and confirm ReleasedToNative written to remote-approval.state.
+    let _ = shutdown_tx.send(true);
+    let end = tokio::time::timeout(Duration::from_secs(5), run_task)
+        .await
+        .expect("shutdown timed out")
+        .unwrap();
+    assert!(matches!(end, TunnelSessionEnd::Shutdown));
+    server_task.await.unwrap();
+
+    let persisted = read_remote_approval_state(state_dir.path()).unwrap();
+    assert!(persisted.is_released(), "expected ReleasedToNative on shutdown");
+}
+
+#[cfg(feature = "gui")]
+#[test]
+fn desktop_remote_state_safety_code_and_shutdown_state() {
+    let code = super::desktop::compute_safety_code(&[0xABu8; 32], "token-123");
+    assert_eq!(code.len(), 7);
+    assert_eq!(&code[3..4], "-");
+    assert!(code[..3].chars().all(|c| c.is_ascii_digit()));
+    assert!(code[4..].chars().all(|c| c.is_ascii_digit()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::desktop::DesktopRemoteState::new_in_dir(dir.path().to_path_buf());
+    let snap = state.snapshot_status();
+    assert!(!snap.pty_input_entitled);
+    assert_eq!(snap.platform_supported, cfg!(target_os = "macos"));
+    if !cfg!(target_os = "macos") {
+        assert!(snap.platform_notice.is_some());
+    }
+
+    state.shutdown();
+    let persisted = read_remote_approval_state(dir.path()).unwrap();
+    assert!(persisted.is_released());
+}
+

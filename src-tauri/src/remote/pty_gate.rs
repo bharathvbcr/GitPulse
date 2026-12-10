@@ -33,6 +33,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
@@ -293,7 +294,7 @@ pub struct PtyAuditEntry {
 pub struct PtyInputGate {
     host_id: String,
     /// Separate entitlement, OFF by default.
-    pty_input_entitled: bool,
+    pty_input_entitled: AtomicBool,
     enterprise_policy: RemoteApprovalPolicy,
     consents: Mutex<HashMap<String, PtyInputConsentToken>>,
     used_nonces: Mutex<BoundedNonceSet>,
@@ -308,7 +309,7 @@ impl PtyInputGate {
     ) -> Self {
         Self {
             host_id: host_id.into(),
-            pty_input_entitled,
+            pty_input_entitled: AtomicBool::new(pty_input_entitled),
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
             used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
@@ -322,7 +323,20 @@ impl PtyInputGate {
     }
 
     pub fn is_entitled(&self) -> bool {
-        self.pty_input_entitled && self.enterprise_policy != RemoteApprovalPolicy::Deny
+        self.pty_input_entitled.load(Ordering::SeqCst)
+            && self.enterprise_policy != RemoteApprovalPolicy::Deny
+    }
+
+    /// Updates the in-memory `pty.input` entitlement flag (off by default).
+    /// When disabled, all active consent tokens are immediately cleared.
+    pub fn set_entitled(&self, entitled: bool) {
+        self.pty_input_entitled.store(entitled, Ordering::SeqCst);
+        if !entitled {
+            self.consents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
     }
 
     /// Grants an in-memory, time-boxed Desktop consent token for one session and
@@ -334,7 +348,7 @@ impl PtyInputGate {
         ttl_secs: i64,
         now_secs: i64,
     ) -> Result<PtyInputConsentToken, PtyGateDenial> {
-        if !self.pty_input_entitled {
+        if !self.pty_input_entitled.load(Ordering::SeqCst) {
             return Err(PtyGateDenial::EntitlementDisabled);
         }
         if self.enterprise_policy == RemoteApprovalPolicy::Deny {
@@ -375,6 +389,35 @@ impl PtyInputGate {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(token_id)
             .is_some()
+    }
+
+    /// Immediately invalidates every in-memory consent token granted to
+    /// `mobile_device_id` (called on device revocation).
+    pub fn revoke_device_consents(&self, mobile_device_id: &str) -> usize {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|_, token| token.mobile_device_id != mobile_device_id);
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns all currently active (non-expired) in-memory consent tokens,
+    /// pruning expired entries.
+    pub fn active_consents(&self, now_secs: i64) -> Vec<PtyInputConsentToken> {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, token| now_secs < token.expires_at);
+        let mut list: Vec<PtyInputConsentToken> = guard.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.granted_at
+                .cmp(&b.granted_at)
+                .then(a.token_id.cmp(&b.token_id))
+        });
+        list
     }
 
     /// Validates a mobile `pty.input` request against all Opus P0-7 gates via
@@ -420,7 +463,7 @@ impl PtyInputGate {
         revocations: &RevocationCache,
         now_secs: i64,
     ) -> Result<Vec<u8>, PtyGateDenial> {
-        if !self.pty_input_entitled {
+        if !self.pty_input_entitled.load(Ordering::SeqCst) {
             return Err(PtyGateDenial::EntitlementDisabled);
         }
         if self.enterprise_policy == RemoteApprovalPolicy::Deny {

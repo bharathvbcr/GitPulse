@@ -140,10 +140,145 @@ impl PlatformTrustAnchor {
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+                "macOS Data Protection Keychain is required for remote control trust anchors"
+                    .into(),
             ))
         }
     }
+
+    /// Writes a 32-byte key into the macOS Data Protection Keychain Access Group
+    /// via `SecItemAdd` / `SecItemUpdate` (never a `0600` file or `/usr/bin/security`).
+    /// Fails closed on non-macOS targets with [`TrustAnchorError::Unavailable`].
+    pub fn write_fixed_32(&self, account: &str, secret: &[u8; 32]) -> Result<(), TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_32(&self.access_group, &self.service, account, secret)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (account, secret);
+            Err(TrustAnchorError::Unavailable(
+                "macOS Data Protection Keychain is required for remote control trust anchors"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Provisions all required host trust anchors (`IDENTITY_PUB_ACCOUNT`,
+    /// `HOST_ED25519_SEED_ACCOUNT`, `HOST_NOISE_X25519_ACCOUNT`) inside the
+    /// macOS Data Protection Keychain if absent (or overwrites when `rotate` is
+    /// `true`), returning the public key material safe to display or embed in a
+    /// pairing QR payload. Fails closed on non-macOS targets.
+    pub fn provision_trust_anchors(
+        &self,
+        rotate: bool,
+    ) -> Result<ProvisionedTrustAnchors, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+
+        let identity_pub = if !rotate {
+            match self.pinned_identity_key_ed25519() {
+                Ok(existing) => existing,
+                Err(TrustAnchorError::Unavailable(_)) => {
+                    let mut id_seed = Zeroizing::new([0u8; 32]);
+                    getrandom::fill(&mut *id_seed).map_err(|e| {
+                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+                    })?;
+                    let pubkey = waylode_protocol::crypto::ed25519_public_from_secret(&id_seed);
+                    self.write_fixed_32(IDENTITY_PUB_ACCOUNT, &pubkey)?;
+                    pubkey
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut id_seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *id_seed).map_err(|e| {
+                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+            })?;
+            let pubkey = waylode_protocol::crypto::ed25519_public_from_secret(&id_seed);
+            self.write_fixed_32(IDENTITY_PUB_ACCOUNT, &pubkey)?;
+            pubkey
+        };
+
+        let host_ed25519_seed = if !rotate {
+            match self.host_device_ed25519_seed() {
+                Ok(existing) => existing,
+                Err(TrustAnchorError::Unavailable(_)) => {
+                    let mut seed = Zeroizing::new([0u8; 32]);
+                    getrandom::fill(&mut *seed).map_err(|e| {
+                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+                    })?;
+                    self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, &seed)?;
+                    seed
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *seed).map_err(|e| {
+                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+            })?;
+            self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, &seed)?;
+            seed
+        };
+
+        let host_noise_secret = if !rotate {
+            match self.host_noise_static_x25519() {
+                Ok(existing) => existing,
+                Err(TrustAnchorError::Unavailable(_)) => {
+                    let mut secret = Zeroizing::new([0u8; 32]);
+                    getrandom::fill(&mut *secret).map_err(|e| {
+                        TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+                    })?;
+                    self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, &secret)?;
+                    secret
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            let mut secret = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *secret).map_err(|e| {
+                TrustAnchorError::Unavailable(format!("system entropy unavailable: {e}"))
+            })?;
+            self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, &secret)?;
+            secret
+        };
+
+        Ok(ProvisionedTrustAnchors {
+            identity_pub_ed25519: identity_pub,
+            host_ed25519_pub: waylode_protocol::crypto::ed25519_public_from_secret(
+                &host_ed25519_seed,
+            ),
+            host_noise_x25519_pub: waylode_protocol::crypto::x25519_public_from_secret(
+                &host_noise_secret,
+            ),
+        })
+    }
+}
+
+/// Public key material produced by [`PlatformTrustAnchor::provision_trust_anchors`].
+/// Never contains private key bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedTrustAnchors {
+    pub identity_pub_ed25519: [u8; 32],
+    pub host_ed25519_pub: [u8; 32],
+    pub host_noise_x25519_pub: [u8; 32],
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -181,6 +316,7 @@ mod macos_data_protection {
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
@@ -193,11 +329,16 @@ mod macos_data_protection {
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
+        static kSecValueData: CFStringRef;
         static kSecReturnData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -212,6 +353,7 @@ mod macos_data_protection {
             encoding: u32,
             is_external_representation: u8,
         ) -> CFStringRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
         fn CFDictionaryCreate(
             allocator: CFAllocatorRef,
             keys: *const CFTypeRef,
@@ -345,6 +487,114 @@ mod macos_data_protection {
             ))),
             other => Err(TrustAnchorError::Unavailable(format!(
                 "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
+            ))),
+        }
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfGuard, TrustAnchorError> {
+        // SAFETY: `bytes` is a live slice of `bytes.len()` bytes.
+        let ptr = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
+        if ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDataCreate returned null".into(),
+            ));
+        }
+        Ok(CfGuard(ptr))
+    }
+
+    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfGuard, TrustAnchorError> {
+        let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
+        let values: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
+        // SAFETY: `keys` and `values` have identical length and remain alive
+        // throughout `CFDictionaryCreate`.
+        let dict_ptr = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if dict_ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDictionaryCreate returned null".into(),
+            ));
+        }
+        Ok(CfGuard(dict_ptr))
+    }
+
+    /// Writes (adds or updates) a 32-byte key in the macOS Data Protection
+    /// Keychain Access Group via `SecItemAdd` / `SecItemUpdate`.
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+        let cf_secret = cf_data(secret)?;
+
+        // SAFETY: Security.framework and CoreFoundation extern statics are valid
+        // constant CFTypeRefs for the lifetime of the process.
+        let add_attrs = unsafe {
+            cf_dict(&[
+                (kSecClass as CFTypeRef, kSecClassGenericPassword as CFTypeRef),
+                (kSecAttrService as CFTypeRef, cf_service.0),
+                (kSecAttrAccount as CFTypeRef, cf_account.0),
+                (kSecAttrAccessGroup as CFTypeRef, cf_group.0),
+                (kSecUseDataProtectionKeychain as CFTypeRef, kCFBooleanTrue as CFTypeRef),
+                (
+                    kSecAttrAccessible as CFTypeRef,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as CFTypeRef,
+                ),
+                (kSecValueData as CFTypeRef, cf_secret.0),
+            ])?
+        };
+
+        // SAFETY: `add_attrs.0` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemAdd(add_attrs.0, std::ptr::null_mut()) };
+        match status {
+            ERR_SEC_SUCCESS => Ok(()),
+            ERR_SEC_DUPLICATE_ITEM => {
+                // SAFETY: Security.framework and CoreFoundation extern statics are valid.
+                let query = unsafe {
+                    cf_dict(&[
+                        (kSecClass as CFTypeRef, kSecClassGenericPassword as CFTypeRef),
+                        (kSecAttrService as CFTypeRef, cf_service.0),
+                        (kSecAttrAccount as CFTypeRef, cf_account.0),
+                        (kSecAttrAccessGroup as CFTypeRef, cf_group.0),
+                        (kSecUseDataProtectionKeychain as CFTypeRef, kCFBooleanTrue as CFTypeRef),
+                    ])?
+                };
+                // SAFETY: `kSecValueData` is a valid static CFStringRef.
+                let update_attrs = unsafe { cf_dict(&[(kSecValueData as CFTypeRef, cf_secret.0)])? };
+                // SAFETY: `query.0` and `update_attrs.0` are valid CFDictionaryRefs.
+                let upd = unsafe { SecItemUpdate(query.0, update_attrs.0) };
+                match upd {
+                    ERR_SEC_SUCCESS => Ok(()),
+                    ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                        "Data Protection Keychain locked while updating '{account}' (OSStatus {upd})"
+                    ))),
+                    ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                        "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {upd})"
+                    ))),
+                    other => Err(TrustAnchorError::Unavailable(format!(
+                        "Data Protection Keychain update for '{account}' failed (OSStatus {other})"
+                    ))),
+                }
+            }
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked while adding '{account}' (OSStatus {status})"
+            ))),
+            ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+            ))),
+            other => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain add for '{account}' failed (OSStatus {other})"
             ))),
         }
     }

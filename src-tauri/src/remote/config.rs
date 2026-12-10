@@ -322,6 +322,72 @@ impl RemoteControlConfig {
         parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
         Ok(parsed)
     }
+
+    /// Atomically persists `remote-control.json` inside `config_dir` with mode
+    /// `0600` and `O_NOFOLLOW` on Unix so symlink redirection and world-readable
+    /// windows are impossible.
+    pub fn save_to_dir(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        crate::fs_entry::ensure_private_dir(config_dir)?;
+        let target = config_dir.join(REMOTE_CONFIG_FILE);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite symlinked or non-regular remote config {}",
+                    target.display()
+                ));
+            }
+        }
+
+        let mut normalized = self.clone();
+        normalized.version = REMOTE_CONFIG_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| format!("failed to serialize remote config: {e}"))?;
+        if bytes.len() as u64 > MAX_REMOTE_CONFIG_BYTES {
+            return Err(format!(
+                "serialized remote config exceeds {} byte cap",
+                MAX_REMOTE_CONFIG_BYTES
+            ));
+        }
+
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = config_dir.join(format!(
+            "{REMOTE_CONFIG_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("failed to clear {}: {e}", tmp.display())),
+        }
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        let write = options.open(&tmp).and_then(|mut file| {
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("failed to write {}: {e}", tmp.display()));
+        }
+
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("failed to rename remote config to {}: {e}", target.display())
+        })?;
+        Ok(target)
+    }
 }
 
 /// Validated, ready-to-run relay settings produced only after all tier, opt-in,
