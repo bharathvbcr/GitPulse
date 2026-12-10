@@ -94,6 +94,10 @@ pub enum IpcErrorKind {
     /// non-fast-forward update; the frontend offers inline recovery (`Pull &
     /// Rebase` or `Force Push with Lease`).
     PushRejectedNonFastForward,
+    /// A long-running user operation (clone, interactive rebase) was stopped
+    /// cooperatively by the user. Not a fault: the frontend shows a neutral
+    /// status notice and unlocks the form.
+    OperationCancelled,
 }
 
 impl IpcErrorKind {
@@ -112,6 +116,7 @@ impl IpcErrorKind {
         Self::SecretScanBlocked,
         Self::EditorNotFound,
         Self::PushRejectedNonFastForward,
+        Self::OperationCancelled,
     ];
 }
 

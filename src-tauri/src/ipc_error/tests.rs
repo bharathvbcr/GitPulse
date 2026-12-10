@@ -149,7 +149,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
             | IpcErrorKind::EditorNotFound
-            | IpcErrorKind::PushRejectedNonFastForward => {}
+            | IpcErrorKind::PushRejectedNonFastForward
+            | IpcErrorKind::OperationCancelled => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

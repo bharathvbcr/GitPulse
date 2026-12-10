@@ -26,6 +26,7 @@ export const IPC_ERROR_KINDS = [
   "secret_scan_blocked",
   "editor_not_found",
   "push_rejected_non_fast_forward",
+  "operation_cancelled",
 ] as const;
 
 export type IpcErrorKind = (typeof IPC_ERROR_KINDS)[number];

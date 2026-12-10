@@ -58,5 +58,9 @@
   {
     "kind": "push_rejected_non_fast_forward",
     "message": "! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs to 'origin'"
+  },
+  {
+    "kind": "operation_cancelled",
+    "message": "Clone cancelled."
   }
 ]

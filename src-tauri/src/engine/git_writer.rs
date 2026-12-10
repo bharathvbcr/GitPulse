@@ -8,7 +8,7 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
@@ -486,6 +486,7 @@ struct CloneProgressObserver<'a> {
     pending: Vec<u8>,
     last: Option<CloneProgress>,
     sink: &'a mut dyn FnMut(&CloneProgress),
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl CloneProgressObserver<'_> {
@@ -512,6 +513,12 @@ impl ProcessObserver for CloneProgressObserver<'_> {
                 self.pending.push(byte);
             }
         }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
@@ -677,6 +684,108 @@ pub(crate) fn commit_graph_write_running(common_dir: &Path) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .contains_key(common_dir)
+}
+
+/// Cancel flags of clones in flight, keyed by the caller's `progress_id`.
+fn clone_cancels() -> &'static Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>> {
+    static CANCELS: OnceLock<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
+        OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// Stop intents that arrived before their clone registered, keyed by `progress_id`.
+fn clone_stop_intents() -> &'static Mutex<HashMap<String, Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// How long an unanswered clone Stop waits for its clone to register.
+const CLONE_STOP_INTENT_LIFETIME: Duration = COMMIT_GRAPH_STOP_INTENT_LIFETIME;
+
+/// Registers a clone's cancel flag (already set when a stop intent was waiting)
+/// and unregisters it, with any unclaimed stop intent, however the clone ends.
+struct CloneCancelRegistration(String);
+
+impl CloneCancelRegistration {
+    fn register(progress_id: &str) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let mut flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = {
+            let mut intents = clone_stop_intents()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            intents.retain(|_, asked| asked.elapsed() <= CLONE_STOP_INTENT_LIFETIME);
+            intents.remove(progress_id).is_some()
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(waiting));
+        flags.insert(progress_id.to_string(), Arc::clone(&flag));
+        (Self(progress_id.to_string()), flag)
+    }
+}
+
+impl Drop for CloneCancelRegistration {
+    fn drop(&mut self) {
+        clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        clone_stop_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Cancel flags of interactive rebases in flight, keyed by canonical repository path.
+fn rebase_cancels() -> &'static Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>> {
+    static CANCELS: OnceLock<Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>>> =
+        OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// Stop intents that arrived before their rebase registered, keyed by canonical repository path.
+fn rebase_stop_intents() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// How long an unanswered rebase Stop waits for its rebase to register.
+const REBASE_STOP_INTENT_LIFETIME: Duration = COMMIT_GRAPH_STOP_INTENT_LIFETIME;
+
+/// Registers a rebase's cancel flag (already set when a stop intent was waiting)
+/// and unregisters it, with any unclaimed stop intent, however the rebase ends.
+struct RebaseCancelRegistration(PathBuf);
+
+impl RebaseCancelRegistration {
+    fn register(repo: &Path) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let mut flags = rebase_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = {
+            let mut intents = rebase_stop_intents()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            intents.retain(|_, asked| asked.elapsed() <= REBASE_STOP_INTENT_LIFETIME);
+            intents.remove(repo).is_some()
+        };
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(waiting));
+        flags.insert(repo.to_path_buf(), Arc::clone(&flag));
+        (Self(repo.to_path_buf()), flag)
+    }
+}
+
+impl Drop for RebaseCancelRegistration {
+    fn drop(&mut self) {
+        rebase_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        rebase_stop_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
 }
 
 /// The commit-graph lock files that exist under `common_dir`.
@@ -2709,6 +2818,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Requests cooperative cancellation of the interactive rebase running in
+    /// `repo_path`. Sets the registered cancel flag (or stores a short-lived
+    /// stop intent if the rebase has not registered yet) and terminates any
+    /// active hooked git subprocess (`cherry-pick`, `commit`) in the repo.
+    pub fn cancel_rebase(repo_path: &str) -> Result<bool, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let registered = {
+            let flags = rebase_cancels()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(flag) = flags.get(&repo) {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            } else {
+                let mut intents = rebase_stop_intents()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                intents.retain(|_, asked| asked.elapsed() <= REBASE_STOP_INTENT_LIFETIME);
+                intents.insert(repo.clone(), Instant::now());
+                false
+            }
+        };
+        let killed = crate::engine::git_cli::cancel_hooked_git(&repo);
+        Ok(registered || killed > 0)
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
@@ -2719,6 +2854,8 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_cancel_reg, cancel_flag) = RebaseCancelRegistration::register(&repo);
+        let is_cancelled = || cancel_flag.load(std::sync::atomic::Ordering::SeqCst);
         validate_oid_or_revision(onto_commit)?;
         if steps.is_empty() {
             return Err("Rebase sequence is empty".into());
@@ -2727,6 +2864,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         validate_rebase_plan(steps)?;
         for step in steps {
             validate_oid_or_revision(&step.commit_id)?;
+        }
+
+        if is_cancelled() {
+            return Err(CommandError::typed(
+                IpcErrorKind::OperationCancelled,
+                "Rebase cancelled. Repository state was not modified.",
+            ));
         }
 
         let dirty = git_text(&repo, &["status", "--porcelain"])?;
@@ -2746,6 +2890,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // final `branch -f` and report success with HEAD left detached.
         let original_branch = crate::engine::git_reader::head_branch(&repo)?;
 
+        if is_cancelled() {
+            return Err(CommandError::typed(
+                IpcErrorKind::OperationCancelled,
+                "Rebase cancelled. Repository state was not modified.",
+            ));
+        }
+
         // Recovery must never swallow its own failure: the checkout outcome is
         // captured so a locked index or full disk cannot hide that HEAD was
         // left detached mid-rebase.
@@ -2757,10 +2908,67 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
 
+        let rollback_cancelled = || -> CommandError {
+            let cherry_pick_active = git_text(
+                &repo,
+                &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"],
+            )
+            .is_ok();
+            let abort_result = if cherry_pick_active {
+                let res = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
+                if let Err(abort_err) = &res {
+                    log::warn!(
+                        target: "engine",
+                        "rebase cancellation recovery: cherry-pick --abort failed in {}: {}",
+                        repo.display(),
+                        abort_err.message()
+                    );
+                }
+                Some(res)
+            } else {
+                None
+            };
+            let restore_result = restore(&repo);
+            if let Err(restore_err) = &restore_result {
+                log::warn!(
+                    target: "engine",
+                    "rebase cancellation recovery: checkout -f restore failed in {}: {}",
+                    repo.display(),
+                    restore_err.message()
+                );
+            }
+            let abort_ok = abort_result.as_ref().is_none_or(Result::is_ok);
+            if abort_ok && restore_result.is_ok() {
+                let target = match original_branch.as_deref() {
+                    Some(branch) => format!("branch '{branch}'"),
+                    None => format!("HEAD ({original_head})"),
+                };
+                CommandError::typed(
+                    IpcErrorKind::OperationCancelled,
+                    format!("Rebase cancelled. Restored {target}."),
+                )
+            } else {
+                combine_step_failure_with_recovery(
+                    "Rebase cancelled",
+                    abort_result.as_ref(),
+                    &restore_result,
+                    original_branch.as_deref(),
+                    &original_head,
+                )
+                .into()
+            }
+        };
+
         git_text(&repo, &["checkout", "--detach", onto_commit])?;
 
         let result = (|| -> Result<(), CommandError> {
             for step in steps {
+                if is_cancelled() {
+                    return Err(CommandError::typed(
+                        IpcErrorKind::OperationCancelled,
+                        "Rebase cancelled",
+                    ));
+                }
                 match &step.action {
                     RebaseActionKind::Pick => {
                         git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
@@ -2775,6 +2983,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
+                        if is_cancelled() {
+                            return Err(CommandError::typed(
+                                IpcErrorKind::OperationCancelled,
+                                "Rebase cancelled",
+                            ));
+                        }
                         Self::commit_inner(&repo, "", true)?;
                     }
                     RebaseActionKind::Fixup => {
@@ -2783,6 +2997,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
                             })
                         })?;
+                        if is_cancelled() {
+                            return Err(CommandError::typed(
+                                IpcErrorKind::OperationCancelled,
+                                "Rebase cancelled",
+                            ));
+                        }
                         git_text(&repo, &["commit", "--amend", "--no-edit"])?;
                     }
                     RebaseActionKind::Drop => {}
@@ -2792,6 +3012,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (reword {}): {}", step.commit_id, e)
                             })
                         })?;
+                        if is_cancelled() {
+                            return Err(CommandError::typed(
+                                IpcErrorKind::OperationCancelled,
+                                "Rebase cancelled",
+                            ));
+                        }
                         // Amending with only the new subject would destroy the
                         // commit body; rewrite the subject line in place.
                         let original =
@@ -2805,6 +3031,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         })();
 
         if let Err(e) = result {
+            if is_cancelled() || e.kind() == IpcErrorKind::OperationCancelled {
+                return Err(rollback_cancelled());
+            }
             // git_text yields stdout on success; normalize to () so the
             // composer only ever sees recovery outcomes.
             let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
@@ -2834,6 +3063,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     &original_head,
                 )
             }));
+        }
+
+        if is_cancelled() {
+            return Err(rollback_cancelled());
         }
 
         if let Some(ref branch) = original_branch {
@@ -4221,6 +4454,30 @@ Unset the local override with `git config --local --unset-all user.name` and \
         git_text(&repo, &argv[1..])
     }
 
+    /// Requests cooperative cancellation of the clone identified by
+    /// `progress_id`. Returns `true` if the clone was registered and signalled;
+    /// `false` if none was registered yet (a short-lived stop intent is stored
+    /// so a clone registering within [`CLONE_STOP_INTENT_LIFETIME`] cancels
+    /// immediately).
+    pub fn cancel_clone(progress_id: &str) -> bool {
+        if progress_id.is_empty() {
+            return false;
+        }
+        let flags = clone_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(flag) = flags.get(progress_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            return true;
+        }
+        let mut intents = clone_stop_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intents.retain(|_, asked| asked.elapsed() <= CLONE_STOP_INTENT_LIFETIME);
+        intents.insert(progress_id.to_string(), Instant::now());
+        false
+    }
+
     pub fn clone_repo(url: &str, target_dir: &str) -> Result<String, CommandError> {
         Self::clone_repo_with(url, target_dir, &CloneOptions::default(), &mut |_| {})
     }
@@ -4233,6 +4490,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
         options: &CloneOptions,
         on_progress: &mut dyn FnMut(&CloneProgress),
     ) -> Result<String, CommandError> {
+        Self::clone_repo_cancellable(url, target_dir, options, None, on_progress)
+    }
+
+    /// Clones with `options`, reporting progress to `on_progress` and
+    /// supporting cooperative cancellation via [`Self::cancel_clone`] when
+    /// `progress_id` is provided.
+    pub fn clone_repo_cancellable(
+        url: &str,
+        target_dir: &str,
+        options: &CloneOptions,
+        progress_id: Option<&str>,
+        on_progress: &mut dyn FnMut(&CloneProgress),
+    ) -> Result<String, CommandError> {
+        let cancel_reg = progress_id
+            .filter(|id| !id.is_empty())
+            .map(CloneCancelRegistration::register);
+        let cancel_flag = cancel_reg.as_ref().map(|(_, flag)| Arc::clone(flag));
+        let is_cancelled = || {
+            cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        if is_cancelled() {
+            return Err(CommandError::typed(
+                IpcErrorKind::OperationCancelled,
+                "Clone cancelled.",
+            ));
+        }
+
         validate_clone_url(url)?;
         options.validate()?;
         super::git_cli::require_git_for_clone(options.recurse_submodules)?;
@@ -4275,6 +4561,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if clone_path.join(".git").exists() {
             return Err(format!("Already cloned at {}", clone_path.display()).into());
         }
+        if is_cancelled() {
+            return Err(CommandError::typed(
+                IpcErrorKind::OperationCancelled,
+                "Clone cancelled.",
+            ));
+        }
         let clone_str = clone_path.to_string_lossy().into_owned();
         let staging = allocate_clone_staging(
             clone_path
@@ -4289,7 +4581,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             pending: Vec::new(),
             last: None,
             sink: on_progress,
+            cancel: cancel_flag.clone(),
         };
+        let mut was_cancelled = false;
         let result = git_global_observed_with_env(
             &args,
             NETWORK_TIMEOUT,
@@ -4297,13 +4591,26 @@ Unset the local override with `git config --local --unset-all user.name` and \
             &options.child_env(),
         )
         .and_then(|run| {
-            if run.success {
+            if run.cancelled || is_cancelled() {
+                was_cancelled = true;
+                Err(CommandError::typed(
+                    IpcErrorKind::OperationCancelled,
+                    "Clone cancelled.",
+                ))
+            } else if run.success {
                 Ok(())
             } else {
                 Err(clone_failure(&run).into())
             }
         })
         .and_then(|_| {
+            if is_cancelled() {
+                was_cancelled = true;
+                return Err(CommandError::typed(
+                    IpcErrorKind::OperationCancelled,
+                    "Clone cancelled.",
+                ));
+            }
             crate::fs_entry::rename_noreplace(&staging, &clone_path)
                 .map_err(|error| {
                     format!(
@@ -4320,6 +4627,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
             };
+            if was_cancelled
+                || is_cancelled()
+                || clone_err.kind() == IpcErrorKind::OperationCancelled
+            {
+                return match removal {
+                    Ok(()) => Err(CommandError::typed(
+                        IpcErrorKind::OperationCancelled,
+                        "Clone cancelled.",
+                    )),
+                    Err(rm_err) => Err(format!(
+                        "Clone cancelled, but this attempt's staging directory at {} could not be \
+                         removed ({rm_err}); it is retained for manual recovery",
+                        staging.display()
+                    )
+                    .into()),
+                };
+            }
             return Err(partial_clone_message(clone_err.message(), &staging, removal).into());
         }
         Ok(clone_str)
@@ -13202,3 +13526,244 @@ mod commit_graph_write_tests;
 #[cfg(test)]
 #[path = "git_writer_commit_graph_adv_tests.rs"]
 mod commit_graph_adv_tests;
+
+#[cfg(test)]
+mod cooperative_cancel_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn init_trusted_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        run_git(dir.path(), &["init", "-b", "main"]);
+        run_git(dir.path(), &["config", "user.name", "Test User"]);
+        run_git(dir.path(), &["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.path().join("base.txt"), "base\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "base commit"]);
+        crate::test_support::trust_repo(dir.path());
+        dir
+    }
+
+    #[test]
+    fn clone_stop_intent_cancels_before_start_and_cleans_up() {
+        let source = init_trusted_repo();
+        let dest = tempfile::tempdir().unwrap();
+        let progress_id = "test-clone-stop-intent-1";
+
+        assert!(
+            !GitWriter::cancel_clone(progress_id),
+            "stop before registration should record a stop intent and return false"
+        );
+
+        let err = GitWriter::clone_repo_cancellable(
+            source.path().to_str().unwrap(),
+            dest.path().to_str().unwrap(),
+            &CloneOptions::default(),
+            Some(progress_id),
+            &mut |_| {},
+        )
+        .expect_err("clone with waiting stop intent must cancel");
+
+        assert_eq!(err.kind(), IpcErrorKind::OperationCancelled);
+        assert!(
+            std::fs::read_dir(dest.path()).unwrap().next().is_none(),
+            "cancelled clone must leave destination directory untouched"
+        );
+        assert!(
+            !clone_cancels().lock().unwrap().contains_key(progress_id),
+            "cancel flag must be unregistered on drop"
+        );
+        assert!(
+            !clone_stop_intents()
+                .lock()
+                .unwrap()
+                .contains_key(progress_id),
+            "stop intent must be cleared on drop"
+        );
+    }
+
+    #[test]
+    fn clone_cancel_during_flight_removes_staging_and_preserves_existing_repo() {
+        let source = init_trusted_repo();
+        let parent = tempfile::tempdir().unwrap();
+        // Pre-existing sibling repository that must never be touched by cleanup.
+        let existing = parent.path().join("existing-repo");
+        std::fs::create_dir_all(existing.join(".git")).unwrap();
+        std::fs::write(existing.join("keep.txt"), "safe").unwrap();
+
+        let target = parent.path().join("cloned-target");
+        let progress_id = "test-clone-in-flight-cancel-1";
+        let mut fired_cancel = false;
+
+        let err = GitWriter::clone_repo_cancellable(
+            source.path().to_str().unwrap(),
+            target.to_str().unwrap(),
+            &CloneOptions::default(),
+            Some(progress_id),
+            &mut |_| {
+                if !fired_cancel {
+                    fired_cancel = true;
+                    assert!(
+                        GitWriter::cancel_clone(progress_id),
+                        "cancel_clone should find the registered in-flight clone"
+                    );
+                }
+            },
+        )
+        .expect_err("clone cancelled during progress must fail with OperationCancelled");
+
+        assert_eq!(err.kind(), IpcErrorKind::OperationCancelled);
+        assert!(!target.exists(), "cancelled clone must not publish target");
+        let leftover_staging: Vec<_> = std::fs::read_dir(parent.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gitpulse-clone-")
+            })
+            .collect();
+        assert!(
+            leftover_staging.is_empty(),
+            "staging directory must be removed on cancellation: {leftover_staging:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(existing.join("keep.txt")).unwrap(),
+            "safe",
+            "existing repository must remain intact"
+        );
+    }
+
+    #[test]
+    fn rebase_stop_intent_cancels_before_start_without_modifying_repo() {
+        let dir = init_trusted_repo();
+        let base = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "commit a"]);
+        let c1 = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        let repo_str = dir.path().to_str().unwrap();
+
+        assert!(
+            !GitWriter::cancel_rebase(repo_str).unwrap(),
+            "stop before rebase registration should record a stop intent"
+        );
+
+        let steps = vec![RebaseStep {
+            commit_id: c1.clone(),
+            action: RebaseActionKind::Pick,
+        }];
+        let err = GitWriter::execute_rebase_sequence(repo_str, &base, &steps)
+            .expect_err("rebase with waiting stop intent must cancel");
+
+        assert_eq!(err.kind(), IpcErrorKind::OperationCancelled);
+        assert_eq!(run_git(dir.path(), &["rev-parse", "HEAD"]), c1);
+        assert_eq!(
+            run_git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "main"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rebase_cancel_mid_sequence_terminates_hook_and_restores_branch_and_head() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_trusted_repo();
+        let base = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        run_git(dir.path(), &["checkout", "-b", "feature/cancel-test"]);
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "commit a"]);
+        let c1 = run_git(dir.path(), &["rev-parse", "HEAD"]);
+
+        std::fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+        run_git(dir.path(), &["add", "."]);
+        run_git(dir.path(), &["commit", "-m", "commit b"]);
+        let c2 = run_git(dir.path(), &["rev-parse", "HEAD"]);
+
+        // Install a slow post-commit hook so cherry-pick stays in flight long
+        // enough for cancel_rebase to interrupt it and verify rollback.
+        let sentinel = dir.path().join(".git/rebase-hook-entered");
+        let hook_path = dir.path().join(".git/hooks/post-commit");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch \"{}\"\nsleep 15\n", sentinel.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook_path, perms).unwrap();
+
+        let repo_str = dir.path().to_str().unwrap().to_string();
+        let steps = vec![
+            RebaseStep {
+                commit_id: c1,
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c2.clone(),
+                action: RebaseActionKind::Pick,
+            },
+        ];
+
+        let repo_for_worker = repo_str.clone();
+        let base_for_worker = base.clone();
+        let worker = std::thread::spawn(move || {
+            GitWriter::execute_rebase_sequence(&repo_for_worker, &base_for_worker, &steps)
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sentinel.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for cherry-pick post-commit hook to start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let cancelled = GitWriter::cancel_rebase(&repo_str).unwrap();
+        assert!(cancelled, "cancel_rebase should signal the running rebase");
+
+        let err = worker
+            .join()
+            .expect("rebase worker panicked")
+            .expect_err("cancelled rebase must return an error");
+        assert_eq!(
+            err.kind(),
+            IpcErrorKind::OperationCancelled,
+            "expected OperationCancelled, got: {}",
+            err.message()
+        );
+        assert_eq!(
+            run_git(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]),
+            "feature/cancel-test",
+            "original branch must be restored after cancellation"
+        );
+        assert_eq!(
+            run_git(dir.path(), &["rev-parse", "HEAD"]),
+            c2,
+            "original HEAD must be restored after cancellation"
+        );
+        assert!(
+            !dir.path().join(".git/CHERRY_PICK_HEAD").exists(),
+            "CHERRY_PICK_HEAD must not remain after rollback"
+        );
+    }
+}
