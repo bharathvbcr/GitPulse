@@ -954,6 +954,8 @@ struct Host {
     /// Ensures at most one idle-shell reaper pass runs on the control pool at
     /// a time.
     reap_in_flight: AtomicBool,
+    /// Bounded per-session replay buffer for headless and recent supervision events.
+    supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
 }
 
 impl Host {
@@ -1209,6 +1211,21 @@ impl Host {
                     return Err("observer connections may not read orchestration snapshots".into());
                 }
                 json(engine::hosted_session_snapshot(&self.engine))
+            }
+            Request::RecordSupervisionEvent { event } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not record supervision events".into());
+                }
+                json(self.supervision_replay.push(event))
+            }
+            Request::SupervisionReplay { after_seq } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not read supervision replay".into());
+                }
+                json(
+                    self.supervision_replay
+                        .snapshot_after_bounded(after_seq, proto::MAX_HEADER_BYTES / 2),
+                )
             }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
@@ -1582,6 +1599,8 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::RecordSupervisionEvent { .. } => "host_record_supervision_event",
+        Request::SupervisionReplay { .. } => "host_supervision_replay",
         Request::List => "host_list",
         _ => "host_control",
     }
@@ -1892,6 +1911,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         signalled: Arc::new(AtomicBool::new(false)),
         reaped_origins: Arc::new(Mutex::new(HashMap::new())),
         reap_in_flight: AtomicBool::new(false),
+        supervision_replay: Arc::default(),
     });
     if install_shutdown_hook {
         let host = host.clone();

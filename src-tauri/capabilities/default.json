@@ -474,6 +474,7 @@
     "allow-cmd-terminal-resize",
     "allow-cmd-terminal-run",
     "allow-cmd-terminal-sessions",
+    "allow-cmd-terminal-supervision-replay",
     "allow-cmd-terminal-session-ledger",
     "allow-cmd-terminal-session-ledger-dismiss",
     "allow-cmd-terminal-session-ledger-reopen-check",

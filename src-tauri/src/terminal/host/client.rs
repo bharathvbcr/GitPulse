@@ -145,6 +145,35 @@ type Waiter = Box<dyn FnOnce(Result<serde_json::Value, String>) + Send>;
 /// earlier app.
 pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> + Send + Sync>;
 
+/// Fetches all buffered supervision events with `seq > after_seq` from `conn`
+/// across bounded host frames and merges them into `replay`.
+fn fetch_supervision_replay_pages(
+    conn: &Connection,
+    replay: &crate::terminal::supervision::SupervisionReplayBuffer,
+    after_seq: u64,
+) -> Result<(), String> {
+    const MAX_REPLAY_PAGES: usize = 256;
+    let mut cursor = after_seq;
+    for _ in 0..MAX_REPLAY_PAGES {
+        let value = conn.call(
+            Request::SupervisionReplay { after_seq: cursor },
+            &[],
+            CALL_DEADLINE,
+        )?;
+        let page: Vec<crate::terminal::supervision::SupervisionEvent> =
+            serde_json::from_value(value).map_err(|e| e.to_string())?;
+        let Some(last_seq) = page.iter().map(|e| e.seq).max() else {
+            break;
+        };
+        replay.merge_remote(page);
+        if last_seq <= cursor {
+            break;
+        }
+        cursor = last_seq;
+    }
+    Ok(())
+}
+
 /// One open connection to the host.
 struct Connection {
     writer: Mutex<UnixStream>,
@@ -554,6 +583,8 @@ struct Inner {
     /// Shared `SessionStart` metadata map so adopted sessions keep their
     /// `conversation_id` and `artifact_dir` across GUI restarts.
     agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+    /// Shared bounded supervision replay buffer hydrated from the host on connect.
+    supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     /// Run once by `adopt`, between its scan of `proxies` and its read of
     /// `vouched.late`, so a test can confirm a spawn exactly there.
     #[cfg(test)]
@@ -585,13 +616,14 @@ impl HostClient {
     }
 
     pub fn new(config: HostConfig) -> Self {
-        Self::with_shared_state(config, Arc::default(), Arc::default())
+        Self::with_shared_state(config, Arc::default(), Arc::default(), Arc::default())
     }
 
     pub(crate) fn with_shared_state(
         config: HostConfig,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -616,6 +648,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -628,6 +661,7 @@ impl HostClient {
         reason: String,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -658,6 +692,7 @@ impl HostClient {
                 starter: None,
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 #[cfg(test)]
                 adopt_seam: Mutex::default(),
             }),
@@ -671,6 +706,7 @@ impl HostClient {
         config: HostConfig,
         orchestration: Arc<crate::terminal::orchestrate::OrchestrationRegistry>,
         agent_meta: Arc<Mutex<HashMap<String, crate::terminal::AgentSessionMeta>>>,
+        supervision_replay: Arc<crate::terminal::supervision::SupervisionReplayBuffer>,
         starter: impl Fn(&HostConfig) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -695,6 +731,7 @@ impl HostClient {
                 starter: Some(Arc::new(starter)),
                 orchestration,
                 agent_meta,
+                supervision_replay,
                 adopt_seam: Mutex::default(),
             }),
         }
@@ -1202,6 +1239,34 @@ impl HostClient {
                 None,
             );
         }
+    }
+
+    /// Best-effort mirror of a redacted supervision event into the terminal
+    /// host's bounded replay buffer so a desktop window connecting after
+    /// headless MCP orchestration can hydrate missed child activity.
+    pub fn record_supervision_event(&self, event: crate::terminal::supervision::SupervisionEvent) {
+        if let Some(conn) = self.inner.current() {
+            if let Err(error) = conn.send(Request::RecordSupervisionEvent { event }, &[], None) {
+                log::warn!(
+                    target: "terminal",
+                    "failed to mirror supervision event to terminal host: {error}"
+                );
+            }
+        }
+    }
+
+    /// Fetches buffered supervision events with `seq > after_seq` from the
+    /// terminal host across bounded replay pages and merges them into the local
+    /// replay buffer.
+    pub fn fetch_supervision_replay(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<crate::terminal::supervision::SupervisionEvent>, String> {
+        let Some(conn) = self.inner.current() else {
+            return Ok(self.inner.supervision_replay.snapshot_after(after_seq));
+        };
+        fetch_supervision_replay_pages(&conn, &self.inner.supervision_replay, after_seq)?;
+        Ok(self.inner.supervision_replay.snapshot_after(after_seq))
     }
 
     pub fn detach(&self, session: &str) -> Result<bool, String> {
@@ -1875,6 +1940,12 @@ impl Inner {
                     }
                 }
             }
+        }
+        if let Err(error) = fetch_supervision_replay_pages(conn, &self.supervision_replay, 0) {
+            log::warn!(
+                target: "terminal",
+                "failed to hydrate supervision replay from terminal host during adopt: {error}"
+            );
         }
         let receipts: Result<Vec<WireEnded>, String> = conn
             .call(Request::Receipts, &[], CALL_DEADLINE)

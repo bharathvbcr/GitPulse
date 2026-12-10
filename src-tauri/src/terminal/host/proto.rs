@@ -11,8 +11,8 @@
 //! find out that a host speaks another version, and to ask an idle one to go.
 
 use super::super::{
-    AgentSessionMeta, SpawnRequest, TerminalContext, TerminalExitPayload, TerminalListing,
-    TerminalLossPayload, TerminalSpawned,
+    supervision::SupervisionEvent, AgentSessionMeta, SpawnRequest, TerminalContext,
+    TerminalExitPayload, TerminalListing, TerminalLossPayload, TerminalSpawned,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -35,7 +35,9 @@ use std::io::{self, Read, Write};
 /// transcript progress subscriptions (`SubscribeTranscript` /
 /// `UnsubscribeTranscript` / `HostFrame::TranscriptAdvanced`), and offset-based
 /// redacted reads (`Request::TranscriptRange`).
-pub const PROTOCOL: u32 = 9;
+/// 10 added `Request::RecordSupervisionEvent` and `Request::SupervisionReplay`
+/// for the host-side bounded supervision replay buffer.
+pub const PROTOCOL: u32 = 10;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -231,6 +233,16 @@ pub enum Request {
     SetProtected {
         session: String,
         protected: bool,
+    },
+    /// Stores a redacted [`SupervisionEvent`] in the host's bounded per-session
+    /// replay buffer so a desktop window connecting after headless MCP runs can
+    /// hydrate active and recently completed child sessions.
+    RecordSupervisionEvent {
+        event: SupervisionEvent,
+    },
+    /// Returns buffered [`SupervisionEvent`]s with `seq > after_seq`, ordered by `seq`.
+    SupervisionReplay {
+        after_seq: u64,
     },
 }
 

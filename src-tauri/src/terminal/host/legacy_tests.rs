@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The protocol the app under test pretends to speak.
-const PRETEND: u32 = 9;
+const PRETEND: u32 = 10;
 /// A deadline short enough for a test to wait out and long enough not to flake.
 const SHORT: Duration = Duration::from_millis(400);
 

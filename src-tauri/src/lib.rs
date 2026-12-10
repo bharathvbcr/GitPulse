@@ -1279,6 +1279,7 @@ pub fn run() {
             cmd_rate_limit_resume_cancel,
             cmd_rate_limit_resume_now,
             cmd_terminal_sessions,
+            cmd_terminal_supervision_replay,
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,

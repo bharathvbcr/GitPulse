@@ -722,6 +722,21 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
 }
 
 /**
+ * True when a terminal session belongs in the Agents supervision model:
+ * either an agent CLI launcher (`claude`, `manvi`, `codex`, `grok`, `agy`) or
+ * an orchestrated child shell spawned/granted under a parent session
+ * (`parentSessionId` present). Human-opened standalone shells return `false`.
+ */
+export function isSupervisedAgentSession(
+  kind: TabKind,
+  parentSessionId?: string | null,
+): boolean {
+  if (isHandoffCapableLauncher(kind)) return true;
+  if (kind === "browser" || kind === "file") return false;
+  return typeof parentSessionId === "string" && parentSessionId.trim().length > 0;
+}
+
+/**
  * Normalizes a user-supplied worktree slug into a safe `[a-z0-9._-]` segment,
  * or returns `null` when empty or unsafe (`..`).
  */
