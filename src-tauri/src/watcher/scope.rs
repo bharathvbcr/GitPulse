@@ -357,6 +357,33 @@ fn read_entries(dir: &Path) -> Result<BTreeMap<OsString, EntryKind>, String> {
     Ok(entries)
 }
 
+/// Selective watch paths under a linked worktree's shared `common_dir`.
+///
+/// Watching `common_dir` recursively registers `.git/objects/` (up to 256 hex
+/// fanout directories on Linux `inotify`), `.git/logs/`, and every sibling
+/// `worktrees/<other>/` subtree. Instead, watch:
+/// - `common_dir` (`NonRecursive`): catches atomic rename replacement and
+///   in-place writes of `config` and `packed-refs` (and top-level directory
+///   creation).
+/// - `common_dir/refs` (`Recursive`): shared branches, tags, remotes, op logs.
+/// - `common_dir/info` (`Recursive`): shared exclude rules and sparse patterns.
+/// - `common_dir/worktrees` (`NonRecursive`): sibling worktree creation/removal
+///   without descending into sibling private `index`/`logs`/`fsmonitor--daemon`.
+pub(crate) fn common_dir_watch_paths(common: &Path) -> Vec<(PathBuf, RecursiveMode)> {
+    let mut paths = vec![(common.to_path_buf(), RecursiveMode::NonRecursive)];
+    for (name, mode) in [
+        ("refs", RecursiveMode::Recursive),
+        ("info", RecursiveMode::Recursive),
+        ("worktrees", RecursiveMode::NonRecursive),
+    ] {
+        let sub = common.join(name);
+        if sub.is_dir() {
+            paths.push((sub, mode));
+        }
+    }
+    paths
+}
+
 fn layout(
     root: &Path,
     git_dir: &Path,
@@ -377,7 +404,7 @@ fn layout(
     let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
     if let Some(common) = common {
         if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
+            paths.extend(common_dir_watch_paths(common));
         }
     }
     let mut entries = BTreeMap::new();
@@ -815,5 +842,59 @@ mod tests {
         );
         write(&root, "new.txt", "n");
         assert!(entries_changed(&root, &layout));
+    }
+
+    #[test]
+    fn linked_worktree_layout_registers_selective_common_dir_paths_without_objects_or_logs() {
+        let (_dir, root) = repo();
+        write(&root, ".gitignore", "target/\n");
+        write(&root, "target/a.o", "x");
+        write(&root, "src/main.rs", "fn main() {}");
+
+        let common = root.join(".git");
+        let work_git = common.join("worktrees").join("linked");
+        std::fs::create_dir_all(&work_git).unwrap();
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::create_dir_all(common.join("objects/ab")).unwrap();
+        std::fs::create_dir_all(common.join("logs/refs/heads")).unwrap();
+
+        let rules = IgnoreRules::load(&root);
+        assert!(rules.load_error.is_none(), "{:?}", rules.load_error);
+        let Plan::Narrow(layout) = plan(&root, &work_git, Some(&common), &rules) else {
+            panic!("expected a narrowed plan");
+        };
+
+        assert!(
+            !layout
+                .paths
+                .contains(&(common.clone(), RecursiveMode::Recursive)),
+            "common_dir must never be registered recursively for a linked worktree: {:?}",
+            layout.paths
+        );
+        assert!(layout
+            .paths
+            .contains(&(work_git.clone(), RecursiveMode::Recursive)));
+        assert!(layout
+            .paths
+            .contains(&(common.clone(), RecursiveMode::NonRecursive)));
+        assert!(layout
+            .paths
+            .contains(&(common.join("refs"), RecursiveMode::Recursive)));
+        assert!(layout
+            .paths
+            .contains(&(common.join("info"), RecursiveMode::Recursive)));
+        assert!(layout
+            .paths
+            .contains(&(common.join("worktrees"), RecursiveMode::NonRecursive)));
+        assert!(
+            !layout
+                .paths
+                .iter()
+                .any(|(p, _)| p.starts_with(common.join("objects"))
+                    || p.starts_with(common.join("logs"))),
+            "objects/ and logs/ must be excluded from linked worktree watches: {:?}",
+            layout.paths
+        );
     }
 }

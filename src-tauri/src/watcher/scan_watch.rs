@@ -37,6 +37,9 @@ use std::time::{Duration, Instant};
 
 /// Scan watches kept at once, beside the tab watches' own limit.
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
+/// Optional environment variable bounding total active watches (`tab + scan`)
+/// to cap peak watcher thread count when set to a non-negative integer.
+pub(crate) const COMBINED_WATCH_CAP_ENV: &str = "GITPULSE_MAX_COMBINED_WATCHES";
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How often idle scan watches are looked for when no request arrives.
@@ -53,6 +56,14 @@ struct ScanWatches {
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
     requests: SyncSender<String>,
+    /// Optional combined ceiling on `active tabs + active scan watches`.
+    combined_cap: Option<usize>,
+}
+
+fn configured_combined_cap() -> Option<usize> {
+    std::env::var(COMBINED_WATCH_CAP_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -73,6 +84,7 @@ pub fn install(tabs: &WatcherState) {
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
         requests: tx,
+        combined_cap: configured_combined_cap(),
     };
     super::vouch::install(&scan.state);
     if installed().set(scan).is_err() {
@@ -120,11 +132,14 @@ impl ScanWatches {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let decision = plan(
+        let tab_count = self.tabs.active_count();
+        let decision = plan_with_cap(
             asked.as_deref(),
             &wanted,
             &watched,
             |key| self.tabs.filter_for(key).is_some(),
+            tab_count,
+            self.combined_cap,
             now,
         );
         for key in &decision.stop {
@@ -164,6 +179,7 @@ struct Decision {
 /// The decision for a step: retire scan watches that are idle or that a tab
 /// now covers, then start `asked` when it is still wanted, not watched by
 /// either kind, and the cap leaves room.
+#[cfg_attr(not(test), allow(dead_code))]
 fn plan(
     asked: Option<&str>,
     wanted: &HashMap<String, Instant>,
@@ -171,10 +187,32 @@ fn plan(
     tab_covers: impl Fn(&str) -> bool,
     now: Instant,
 ) -> Decision {
+    plan_with_cap(asked, wanted, watched, tab_covers, 0, None, now)
+}
+
+/// [`plan`] with an optional combined ceiling (`tab_count + scan watches <= combined_cap`).
+///
+/// When `combined_cap` is set, the effective scan-watch budget is
+/// `SCAN_WATCH_CAP.min(combined_cap.saturating_sub(tab_count))`. If active
+/// scan watches exceed that budget (e.g. after new tabs opened), the stalest
+/// scan watches are retired without forgetting their `wanted` timestamps.
+fn plan_with_cap(
+    asked: Option<&str>,
+    wanted: &HashMap<String, Instant>,
+    watched: &HashSet<String>,
+    tab_covers: impl Fn(&str) -> bool,
+    tab_count: usize,
+    combined_cap: Option<usize>,
+    now: Instant,
+) -> Decision {
     let idle = |key: &str| {
         wanted
             .get(key)
             .is_none_or(|at| now.saturating_duration_since(*at) >= SCAN_WATCH_IDLE)
+    };
+    let effective_cap = match combined_cap {
+        Some(limit) => SCAN_WATCH_CAP.min(limit.saturating_sub(tab_count)),
+        None => SCAN_WATCH_CAP,
     };
     let mut decision = Decision::default();
     let mut stop: Vec<String> = watched
@@ -184,10 +222,25 @@ fn plan(
         .collect();
     stop.sort();
     decision.forget = stop.iter().filter(|key| idle(key)).cloned().collect();
-    let remaining = watched.len() - stop.len();
+    let mut remaining = watched.len() - stop.len();
+    if remaining > effective_cap {
+        let stop_set: HashSet<&str> = stop.iter().map(String::as_str).collect();
+        let mut survivors: Vec<&String> = watched
+            .iter()
+            .filter(|key| !stop_set.contains(key.as_str()))
+            .collect();
+        // Retire the stalest wanted entries first, tie-broken by path.
+        survivors.sort_by(|a, b| wanted.get(*a).cmp(&wanted.get(*b)).then_with(|| a.cmp(b)));
+        let excess = remaining - effective_cap;
+        for key in survivors.into_iter().take(excess) {
+            stop.push(key.clone());
+        }
+        stop.sort();
+        remaining = effective_cap;
+    }
     decision.stop = stop;
     if let Some(key) = asked {
-        if !idle(key) && !watched.contains(key) && !tab_covers(key) && remaining < SCAN_WATCH_CAP {
+        if !idle(key) && !watched.contains(key) && !tab_covers(key) && remaining < effective_cap {
             decision.start = Some(key.to_string());
         }
     }
@@ -310,5 +363,71 @@ mod tests {
         // The unit-test process never runs the app's setup.
         want(Path::new("/definitely/not/installed"));
         assert!(installed().get().is_none());
+    }
+
+    #[test]
+    fn combined_cap_bounds_tab_plus_scan_watches_and_retires_stalest_on_tab_growth() {
+        let now = Instant::now();
+        let older = now.checked_sub(Duration::from_secs(30)).unwrap();
+        let newer = now.checked_sub(Duration::from_secs(5)).unwrap();
+        let wanted = HashMap::from([
+            ("/s1".to_string(), older),
+            ("/s2".to_string(), newer),
+            ("/s3".to_string(), now),
+        ]);
+
+        // Combined cap of 4 with 2 tab watches leaves room for 2 scan watches.
+        let under = plan_with_cap(
+            Some("/s2"),
+            &wanted,
+            &set(&["/s1"]),
+            |_| false,
+            2,
+            Some(4),
+            now,
+        );
+        assert_eq!(under.start.as_deref(), Some("/s2"));
+        assert!(under.stop.is_empty());
+
+        // At the combined ceiling (2 tabs + 2 scan watches == 4), no new scan watch starts.
+        let at_cap = plan_with_cap(
+            Some("/s3"),
+            &wanted,
+            &set(&["/s1", "/s2"]),
+            |_| false,
+            2,
+            Some(4),
+            now,
+        );
+        assert_eq!(at_cap.start, None);
+        assert!(at_cap.stop.is_empty());
+
+        // When tab count grows to 3 (3 tabs + 2 scan watches > 4), retire the stalest scan watch
+        // without forgetting it.
+        let grown = plan_with_cap(
+            Some("/s3"),
+            &wanted,
+            &set(&["/s1", "/s2"]),
+            |_| false,
+            3,
+            Some(4),
+            now,
+        );
+        assert_eq!(grown.stop, ["/s1"]);
+        assert!(grown.forget.is_empty());
+        assert_eq!(grown.start, None);
+
+        // When tabs alone meet or exceed the combined cap, all scan watches are retired.
+        let saturated = plan_with_cap(
+            Some("/s3"),
+            &wanted,
+            &set(&["/s1", "/s2"]),
+            |_| false,
+            4,
+            Some(4),
+            now,
+        );
+        assert_eq!(saturated.stop, ["/s1", "/s2"]);
+        assert_eq!(saturated.start, None);
     }
 }

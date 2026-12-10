@@ -177,7 +177,7 @@ impl Registration {
         let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
         if let Some(common) = &target.common {
             if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
+                paths.extend(scope::common_dir_watch_paths(common));
             }
         }
         if let Some(root) = &target.root {
@@ -778,6 +778,12 @@ impl Registration {
             .collect()
     }
 
+    /// Every `(path, RecursiveMode)` pair the native stream was given.
+    #[cfg(test)]
+    pub(crate) fn registered(&self) -> Vec<(PathBuf, RecursiveMode)> {
+        lock_or_recover(&self.state).registered.clone()
+    }
+
     /// Current degradation diagnostic state, if the watch hit an OS ceiling.
     pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
         lock_or_recover(&self.state).degradation.clone()
@@ -1084,5 +1090,143 @@ mod tests {
                 (PathBuf::from("/repo"), RecursiveMode::NonRecursive),
             ]
         );
+    }
+
+    fn make_linked_worktree_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let common = base.join("main/.git");
+        let work_git = common.join("worktrees/linked");
+        let work_root = base.join("linked-wt");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::create_dir_all(common.join("objects")).unwrap();
+        std::fs::create_dir_all(common.join("logs/refs/heads")).unwrap();
+        std::fs::create_dir_all(&work_git).unwrap();
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::write(
+            common.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        (dir, work_git, work_root, common)
+    }
+
+    #[test]
+    fn linked_worktree_whole_paths_registers_selective_common_dir_paths() {
+        let (_dir, work_git, work_root, common) = make_linked_worktree_fixture();
+        let watcher = RepoFileWatcher::watch_repo_scoped(
+            &work_git,
+            Some(&work_root),
+            Some(&common),
+            WatchScope::Whole,
+        )
+        .expect("watch linked worktree");
+        let registered = watcher.registration().registered();
+
+        assert!(
+            !registered.contains(&(common.clone(), RecursiveMode::Recursive)),
+            "common_dir must never be registered recursively when common_dir != git_dir: {registered:?}"
+        );
+        assert!(registered.contains(&(work_git.clone(), RecursiveMode::Recursive)));
+        assert!(registered.contains(&(common.clone(), RecursiveMode::NonRecursive)));
+        assert!(registered.contains(&(common.join("refs"), RecursiveMode::Recursive)));
+        assert!(registered.contains(&(common.join("info"), RecursiveMode::Recursive)));
+        assert!(registered.contains(&(common.join("worktrees"), RecursiveMode::NonRecursive)));
+        assert!(
+            !registered
+                .iter()
+                .any(|(p, _)| p.starts_with(common.join("objects"))
+                    || p.starts_with(common.join("logs"))),
+            "objects/ and logs/ must not be registered: {registered:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn count_process_inotify_watches() -> usize {
+        let mut total = 0usize;
+        let Ok(entries) = std::fs::read_dir("/proc/self/fdinfo") else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                total += content
+                    .lines()
+                    .filter(|line| line.starts_with("inotify wd:"))
+                    .count();
+            }
+        }
+        total
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linked_worktree_uses_under_20_inotify_descriptors_with_256_object_fanouts() {
+        let (_dir, work_git, work_root, common) = make_linked_worktree_fixture();
+        // Populate all 256 hex fanout directories under `.git/objects/` plus a
+        // sibling worktree subtree that must not be watched recursively.
+        for byte in 0..=255u8 {
+            std::fs::create_dir_all(common.join("objects").join(format!("{byte:02x}"))).unwrap();
+        }
+        for i in 0..16 {
+            std::fs::create_dir_all(common.join("worktrees/sibling").join(format!("sub-{i}")))
+                .unwrap();
+        }
+
+        let before = count_process_inotify_watches();
+        let watcher = RepoFileWatcher::watch_repo(&work_git, Some(&work_root), Some(&common))
+            .expect("watch linked worktree");
+        let after = count_process_inotify_watches();
+        let added = after.saturating_sub(before);
+        drop(watcher);
+
+        assert!(
+            added < 20,
+            "expected fewer than 20 inotify descriptors for linked worktree with 256 object fanout dirs, got {added} (before={before}, after={after})"
+        );
+    }
+
+    #[test]
+    fn linked_worktree_atomic_config_and_packed_refs_updates_bump_poll_skip_and_deliver_events() {
+        let (_dir, work_git, work_root, common) = make_linked_worktree_fixture();
+        let watcher = RepoFileWatcher::watch_repo_with(
+            &work_git,
+            Some(&work_root),
+            Some(&common),
+            RecursiveMode::Recursive,
+        )
+        .expect("watch linked worktree");
+
+        let wait_for_path = |target: &Path, label: &str| {
+            let epoch_before = watcher.filter().skip().epoch_now();
+            let lock = target.with_file_name(format!(
+                "{}.lock",
+                target.file_name().unwrap().to_string_lossy()
+            ));
+            std::fs::write(&lock, "updated\n").unwrap();
+            std::fs::rename(&lock, target).unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut saw_target = false;
+            while Instant::now() < deadline {
+                match watcher.receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(Ok(event)) if event.paths.iter().any(|p| p == target) => {
+                        saw_target = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert!(saw_target, "expected event for atomic update of {label}");
+            assert!(
+                watcher.filter().skip().epoch_now() > epoch_before,
+                "atomic update of {label} must bump PollSkip epoch"
+            );
+        };
+
+        wait_for_path(&common.join("packed-refs"), "packed-refs");
+        wait_for_path(&common.join("config"), "config");
     }
 }

@@ -328,6 +328,11 @@ impl WatcherState {
         keys
     }
 
+    /// Number of active watch sessions currently held in this state.
+    pub(crate) fn active_count(&self) -> usize {
+        self.lock_sessions().map(|guard| guard.len()).unwrap_or(0)
+    }
+
     /// Drops a reserved slot only if it is still the session we inserted.
     /// Used when thread spawn fails after the sessions lock has been released.
     fn abandon_watch_slot(&self, key: &str, stop: &Arc<StopSignal>) -> Result<(), String> {
@@ -973,7 +978,7 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
 /// moves no branch, tag, remote or op-log ref and changes nothing the UI
 /// shows, so it must not refresh the repository. `refs/gitpulse/ops/` and
 /// every other ref stay `Refs`.
-fn is_turn_checkpoint_ref(path: &Path, internal_roots: &[PathBuf]) -> bool {
+pub(crate) fn is_turn_checkpoint_ref(path: &Path, internal_roots: &[PathBuf]) -> bool {
     const TURNS: [&str; 3] = ["refs", "gitpulse", "turns"];
     internal_roots.iter().any(|root| {
         let Ok(relative) = path.strip_prefix(root) else {
@@ -1005,7 +1010,7 @@ fn is_turn_checkpoint_ref(path: &Path, internal_roots: &[PathBuf]) -> bool {
 /// in this checkout's branch list), and so does a sibling's own `HEAD` and the
 /// existence of its directory, which move this repository's worktree list.
 /// `internal_roots[0]` is this checkout's own git directory.
-fn is_other_checkout_state(path: &Path, internal_roots: &[PathBuf]) -> bool {
+pub(crate) fn is_other_checkout_state(path: &Path, internal_roots: &[PathBuf]) -> bool {
     let Some((relative, is_own)) = internal_roots.iter().enumerate().find_map(|(i, root)| {
         path.strip_prefix(root)
             .ok()
@@ -1017,13 +1022,14 @@ fn is_other_checkout_state(path: &Path, internal_roots: &[PathBuf]) -> bool {
         .components()
         .map(|c| c.as_os_str().to_str().unwrap_or(""));
     match (components.next(), components.next(), components.next()) {
-        // `worktrees/<name>/<index|logs>/...`: a sibling's private files. For
-        // a linked checkout `internal_roots[0]` is its own `worktrees/<name>`,
-        // so its own `index` strips to a first component of `index` instead.
-        (Some("worktrees"), Some(_), Some("index" | "logs")) => true,
+        // `worktrees/<name>/<index|index.lock|logs>/...`: a sibling's private
+        // files. For a linked checkout `internal_roots[0]` is its own
+        // `worktrees/<name>`, so its own `index` strips to a first component of
+        // `index` instead.
+        (Some("worktrees"), Some(_), Some("index" | "index.lock" | "logs")) => true,
         // The common directory's own checkout state (`is_own` is false only
         // for the shared directory behind a linked worktree).
-        (Some("HEAD" | "index" | "logs"), _, _) => !is_own,
+        (Some("HEAD" | "HEAD.lock" | "index" | "index.lock" | "logs"), _, _) => !is_own,
         _ => false,
     }
 }
@@ -4113,6 +4119,67 @@ mod tests {
                 "common-dir ref write must trigger repo-changed for the worktree ({n} probe refs \
                  within {PRIME_DEADLINE:?})"
             );
+        }
+    }
+
+    #[test]
+    fn linked_worktree_reacts_to_atomic_common_dir_config_and_packed_refs_updates() {
+        let (_main, _work_parent, work_path) = init_linked_worktree();
+        let state = WatcherState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        start_watch_inner(
+            &state,
+            work_path.to_string_lossy().into_owned(),
+            move |payload| {
+                let _ = tx.send(payload);
+            },
+        )
+        .expect("watch linked worktree");
+        thread::sleep(Duration::from_millis(300));
+
+        let gitfile = std::fs::read_to_string(work_path.join(".git")).unwrap();
+        let work_git = gitfile
+            .lines()
+            .find_map(|l| l.strip_prefix("gitdir: "))
+            .expect("gitfile gitdir line")
+            .trim()
+            .to_string();
+        let common_dir = std::path::PathBuf::from(&work_git)
+            .ancestors()
+            .nth(2)
+            .expect("common dir above worktrees/<name>")
+            .to_path_buf();
+
+        prime_watcher(&rx, &work_path, PRIME_DEADLINE);
+
+        for (file_name, expected_kind) in [
+            ("packed-refs", ChangeKind::Refs),
+            ("config", ChangeKind::Config),
+        ] {
+            let target = common_dir.join(file_name);
+            let lock = common_dir.join(format!("{file_name}.lock"));
+            let original = std::fs::read_to_string(&target).unwrap_or_default();
+            let deadline = Instant::now() + PRIME_DEADLINE;
+            let mut n = 0u32;
+            loop {
+                let contents = if file_name == "config" {
+                    format!("{original}\n# atomic probe {n}\n")
+                } else {
+                    format!("# pack-refs with: peeled fully-peeled sorted\n# probe {n}\n")
+                };
+                std::fs::write(&lock, contents).unwrap();
+                std::fs::rename(&lock, &target).unwrap();
+                n += 1;
+                if let Ok(payload) = rx.recv_timeout(DEBOUNCE_QUIET + Duration::from_millis(200)) {
+                    if payload.change.kinds.contains(&expected_kind) {
+                        break;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "atomic {file_name} update must trigger RepoChangedPayload with {expected_kind:?} ({n} probes)"
+                );
+            }
         }
     }
 
