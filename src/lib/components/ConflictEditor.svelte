@@ -591,118 +591,120 @@
 <div class="resolve-page bg-background" bind:this={pageRoot}>
   <header class="page-heading">
     <div class="heading-copy">
-      <span class="heading-icon"><GitMerge size={19} /></span>
-      <div><h2>Resolve conflicts</h2><p>Compare changes, choose what to keep, then stage each file.</p></div>
+      <span class="heading-icon"><GitMerge size={14} /></span>
+      <h2>Resolve conflicts</h2>
     </div>
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
-    <div class="mt-2 flex flex-col gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        {#if proposalRefs.length > 0}
-          <select
-            class="gp-select"
-            data-testid="proposal-ref-select"
+  {#if proposalRefs.length > 0 || proposalSnapshot || proposalError || resolvedProposalTree}
+    <details class="recovery-panel" data-testid="odb-proposal-panel">
+      <summary>Conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+      <div class="mt-2 flex flex-col gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if proposalRefs.length > 0}
+            <select
+              class="gp-select"
+              data-testid="proposal-ref-select"
+              bind:value={selectedProposalRef}
+            >
+              {#each proposalRefs as refName (refName)}
+                <option value={refName}>{refName}</option>
+              {/each}
+            </select>
+          {/if}
+          <input
+            type="text"
+            class="gp-field min-w-56 flex-1 font-mono text-meta"
+            data-testid="proposal-ref-input"
             bind:value={selectedProposalRef}
-          >
-            {#each proposalRefs as refName (refName)}
-              <option value={refName}>{refName}</option>
-            {/each}
-          </select>
+            placeholder="Proposal reference…"
+          />
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="proposal-refresh-btn"
+            onclick={() => void refreshProposalRefs(true)}
+          >Refresh proposals</button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="primary"
+            data-testid="proposal-load-btn"
+            disabled={!selectedProposalRef.trim() || proposalLoading}
+            onclick={() => void inspectProposal()}
+          >{proposalLoading ? "Loading…" : "Load proposal"}</button>
+        </div>
+        {#if proposalError}
+          <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
         {/if}
-        <input
-          type="text"
-          class="gp-field min-w-56 flex-1 font-mono text-meta"
-          data-testid="proposal-ref-input"
-          bind:value={selectedProposalRef}
-          placeholder="refs/gitpulse/proposals/…"
-        />
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-testid="proposal-refresh-btn"
-          onclick={() => void refreshProposalRefs(true)}
-        >Refresh refs</button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          data-variant="primary"
-          data-testid="proposal-load-btn"
-          disabled={!selectedProposalRef.trim() || proposalLoading}
-          onclick={() => void inspectProposal()}
-        >{proposalLoading ? "Loading…" : "Load proposal"}</button>
-      </div>
-      {#if proposalError}
-        <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
-      {/if}
-      {#if proposalSnapshot}
-        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
-          <div class="flex flex-wrap justify-between gap-2 text-meta">
-            <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
-            <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
-          </div>
-          {#each proposalSnapshot.files as pfile (pfile.file_path)}
-            {@const choice = proposalChoices[pfile.file_path]}
-            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
-              <div class="flex flex-wrap items-center justify-between gap-1.5">
-                <span class="font-mono text-meta">{pfile.file_path}</span>
-                <div class="flex items-center gap-1 text-micro">
-                  <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-accept"
-                    aria-pressed={isAcceptProposal(choice)}
-                    onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
-                  >Accept proposal</button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-ours"
-                    aria-pressed={sessionChoiceOf(choice) === "Ours"}
-                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
-                  >Ours</button>
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-size="sm"
-                    data-testid="proposal-choice-theirs"
-                    aria-pressed={sessionChoiceOf(choice) === "Theirs"}
-                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
-                  >Theirs</button>
-                </div>
-              </div>
-              {#if pfile.proposed_text != null}
-                <pre class="m-0 max-h-28 overflow-auto rounded bg-surfaceHover/60 p-1.5 font-mono text-micro">{pfile.proposed_text}</pre>
-              {/if}
+        {#if proposalSnapshot}
+          <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
+            <div class="flex flex-wrap justify-between gap-2 text-meta">
+              <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
+              <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
             </div>
-          {/each}
-          <div class="flex items-center gap-2">
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-              data-testid="proposal-build-tree-btn"
-              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
-              onclick={() => void buildProposalTree()}
-            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+            {#each proposalSnapshot.files as pfile (pfile.file_path)}
+              {@const choice = proposalChoices[pfile.file_path]}
+              <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
+                <div class="flex flex-wrap items-center justify-between gap-1.5">
+                  <span class="font-mono text-meta">{pfile.file_path}</span>
+                  <div class="flex items-center gap-1 text-micro">
+                    <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="proposal-choice-accept"
+                      aria-pressed={isAcceptProposal(choice)}
+                      onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
+                    >Accept proposal</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="proposal-choice-ours"
+                      aria-pressed={sessionChoiceOf(choice) === "Ours"}
+                      onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
+                    >Ours</button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="proposal-choice-theirs"
+                      aria-pressed={sessionChoiceOf(choice) === "Theirs"}
+                      onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
+                    >Theirs</button>
+                  </div>
+                </div>
+                {#if pfile.proposed_text != null}
+                  <pre class="m-0 max-h-28 overflow-auto rounded bg-surfaceHover/60 p-1.5 font-mono text-micro">{pfile.proposed_text}</pre>
+                {/if}
+              </div>
+            {/each}
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                data-testid="proposal-build-tree-btn"
+                disabled={proposalBuilding || proposalSnapshot.files.length === 0}
+                onclick={() => void buildProposalTree()}
+              >{proposalBuilding ? "Applying proposal…" : "Apply proposal resolution"}</button>
+            </div>
           </div>
-        </div>
-      {/if}
-      {#if resolvedProposalTree}
-        <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
-          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
-        </div>
-      {/if}
-    </div>
-  </details>
+        {/if}
+        {#if resolvedProposalTree}
+          <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
+            Proposal resolution ready <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+          </div>
+        {/if}
+      </div>
+    </details>
+  {/if}
   {#if retained.some(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file))}
     <details class="recovery-panel" bind:open={recoveryOpen}><summary>Draft recovery · retained choices</summary>
       {#if recoveryOpen}<div class="recovery-list">
@@ -722,7 +724,7 @@
     </details>
   {/if}
   {#if operationState.operation || operationState.probeFailed}
-    <div class="operation" inert={isSaving}><OperationBanner {operationState} /></div>
+    <div class="operation" inert={isSaving}><OperationBanner {operationState} compact inConflictEditor /></div>
   {/if}
   {#if conflictedFiles.length === 0}
     <EmptyState icon={Check} title={parked ? "All conflicts resolved" : "No merge conflicts"}
@@ -760,6 +762,26 @@
           <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
             {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
           </select>
+          {#if draft && !isLoading && !loadError && parsedDoc && !wholeChoice}
+            <details class="file-actions-menu" data-testid="whole-file-menu">
+              <summary>Whole-file…</summary>
+              <div class="file-actions-popover gp-menu" style="z-index: {LAYERS.STICKY}">
+                <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
+                <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
+                  {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
+                  <button class="gp-menu-item" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
+                    {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
+                  </button>
+                {/each}</div>
+                {#if chunks.length === 0 && diagnostics.length === 0 && draft.snapshot.worktree_mode !== "160000"}
+                  <button class="gp-menu-item" disabled={isSaving} aria-pressed={wholeChoice === "WorkingTree"} onclick={() => chooseWhole("WorkingTree")}>Use the working file resolved externally</button>
+                {/if}
+                {#if hasResolution(draft)}
+                  <button class="gp-menu-item" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>
+                {/if}
+              </div>
+            </details>
+          {/if}
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
@@ -770,25 +792,27 @@
         {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
         {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
         {#if draft && !isLoading && !loadError}
-          <div class="whole-file-actions">
-            {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
-            <details open={!parsedDoc || Boolean(wholeChoice)}><summary>Whole-file resolution {wholeChoice ? "· side chosen" : ""}</summary>
-              <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
-              <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
-                {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
-                <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
-                  {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
-                </button>
-              {/each}</div>
-              {#if wholeChoice && wholeChoice !== "WorkingTree"}
-                {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
-                <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
-                {#if selected?.text !== null && selected?.text !== undefined}<pre class="source-code">{selected.text || "(Empty file)"}</pre>{/if}
-              {/if}
-            </details>
-            {#if chunks.length === 0 && diagnostics.length === 0 && draft.snapshot.worktree_mode !== "160000"}<button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} aria-pressed={wholeChoice === "WorkingTree"} onclick={() => chooseWhole("WorkingTree")}>Use the working file resolved externally</button>{/if}
-            {#if wholeChoice === "WorkingTree"}<p role="status">Working file selected. Staging preserves the bytes and file type loaded with this source.</p>{/if}
-          </div>
+          {#if !parsedDoc || Boolean(wholeChoice)}
+            <div class="whole-file-actions">
+              {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
+              <details open><summary>Whole-file resolution {wholeChoice ? "· side chosen" : ""}</summary>
+                <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
+                <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
+                  {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
+                  <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
+                    {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
+                  </button>
+                {/each}</div>
+                {#if wholeChoice && wholeChoice !== "WorkingTree"}
+                  {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
+                  <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
+                  {#if selected?.text !== null && selected?.text !== undefined}<pre class="source-code">{selected.text || "(Empty file)"}</pre>{/if}
+                {/if}
+              </details>
+              {#if chunks.length === 0 && diagnostics.length === 0 && draft.snapshot.worktree_mode !== "160000"}<button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving} aria-pressed={wholeChoice === "WorkingTree"} onclick={() => chooseWhole("WorkingTree")}>Use the working file resolved externally</button>{/if}
+              {#if wholeChoice === "WorkingTree"}<p role="status">Working file selected. Staging preserves the bytes and file type loaded with this source.</p>{/if}
+            </div>
+          {/if}
           {#if diagnostics.length}<div class="error-notice" role="alert"><span>{diagnostics.join(" · ")}. Repair these markers externally and refresh the source, or choose a complete side.</span></div>{/if}
         {/if}
         {#if isLoading}
@@ -864,13 +888,13 @@
 
 <style>
   .resolve-page { container-type: inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; overflow: hidden; color: rgb(var(--c-text)); font-size: var(--text-xs); }
-  .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 22px 16px; flex-shrink: 0; }
-  .heading-copy { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .heading-icon { display: grid; place-items: center; width: 38px; height: 38px; border-radius: var(--gp-r-md); color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .1); }
-  h2 { margin: 0; font-size: var(--text-lg); font-weight: 600; }
-  .heading-copy p, .rail-note { margin: 4px 0 0; color: rgb(var(--c-text-muted)); font-size: var(--text-meta); line-height: 1.6; }
-  .file-count { border-radius: var(--gp-r-full); padding: 6px 10px; background: rgb(var(--c-surface-hover) / .7); color: rgb(var(--c-text-muted)); white-space: nowrap; font-size: var(--text-meta); }
-  .operation { padding: 0 16px 12px; }
+  .page-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 16px; flex-shrink: 0; }
+  .heading-copy { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .heading-icon { display: grid; place-items: center; width: 22px; height: 22px; border-radius: var(--gp-r-sm); color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .1); }
+  h2 { margin: 0; font-size: var(--text-sm); font-weight: 600; }
+  .rail-note { margin: 4px 0 0; color: rgb(var(--c-text-muted)); font-size: var(--text-meta); line-height: 1.6; }
+  .file-count { border-radius: var(--gp-r-full); padding: 2px 9px; background: rgb(var(--c-surface-hover) / .7); color: rgb(var(--c-text-muted)); white-space: nowrap; font-size: var(--text-micro); }
+  .operation { padding: 0 16px 4px; flex-shrink: 0; }
   .whole-file-actions, .recovery-panel, .staged-review { padding: 10px 18px; background: var(--mac-fill-surface, rgb(var(--c-surface))); font-size: var(--text-meta); }
   .whole-file-actions p, .recovery-panel p, .staged-review p { color: rgb(var(--c-text-muted)); line-height: 1.6; margin: 8px 0; }
   .whole-choices, .review-files { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -898,11 +922,18 @@
   .rail-note { padding: 14px 6px 0; font-size: var(--text-micro); }
   .rail-empty { padding: 10px; line-height: 1.8; color: rgb(var(--c-text-muted)); }
   .editor-main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
-  .file-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 13px 18px; background: rgb(var(--c-surface) / .4); }
+  .file-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 5px 16px; background: rgb(var(--c-surface) / .4); }
   .file-title { display: flex; gap: 8px; align-items: center; min-width: 0; flex: 1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); }
   .file-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-actions-menu { position: relative; }
+  .file-actions-menu > summary { padding: 4px 7px; border-radius: var(--gp-r-sm); }
+  .file-actions-popover { position: absolute; right: 0; top: 30px; width: 280px; padding: 7px; display: flex; flex-direction: column; gap: 4px; }
+  .file-actions-popover p { margin: 4px 7px 6px; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); line-height: 1.5; }
+  .file-actions-popover .whole-choices { flex-direction: column; gap: 2px; }
+  .file-actions-popover button { padding: 8px 7px; font-size: var(--text-meta); text-align: left; }
+  .file-actions-popover button:disabled { opacity: .4; cursor: default; }
   .mobile-file-select { display: none; }
-  .resolution-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 10px 18px; font-size: var(--text-meta); }
+  .resolution-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 4px 16px; font-size: var(--text-meta); }
   .progress-copy { display: flex; gap: 10px; align-items: center; font-variant-numeric: tabular-nums; }
   progress { width: 62px; height: 4px; border: 0; border-radius: var(--gp-r-xs); overflow: hidden; appearance: none; }
   progress::-webkit-progress-bar { background: var(--gp-edge); }
@@ -920,7 +951,7 @@
   .bulk-menu button { padding: 9px 7px; font-size: var(--text-meta); }
   .bulk-menu button:disabled { opacity: .4; cursor: default; }
   .editor-panes { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(260px, 1fr); flex: 1; min-height: 0; }
-  .conflict-inspector { min-height: 0; overflow: auto; padding: 16px; scroll-padding-top: 16px; }
+  .conflict-inspector { min-height: 0; overflow: auto; padding: 6px 16px; scroll-padding-top: 6px; }
   .conflict-block { border: 1px solid var(--gp-edge); border-radius: var(--gp-r-md); overflow: hidden; margin-bottom: 14px; background: rgb(var(--c-surface) / .35); }
   .conflict-block.active-block { border-color: rgb(var(--c-accent)); }
   .conflict-block:focus { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; }
@@ -937,8 +968,8 @@
   .custom-body { padding: 0 12px 10px; }
   textarea { width: 100%; resize: vertical; min-height: 78px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-meta); line-height: 1.7; user-select: text; }
   .custom-footer { display: flex; justify-content: space-between; flex-wrap: wrap; align-items: center; gap: 6px; color: rgb(var(--c-text-muted)); font-size: var(--text-micro); margin-top: 5px; }
-  .unchanged-context { margin: 0 0 14px; }
-  .unchanged-context summary { padding: 5px 2px; font-size: var(--text-micro); }
+  .unchanged-context { margin: 0 0 8px; }
+  .unchanged-context summary { padding: 2px 2px; font-size: var(--text-micro); }
   .unchanged-context summary span { margin-left: 8px; opacity: .7; }
   .result-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: rgb(var(--c-surface) / .35); }
   .result-heading { display: flex; justify-content: space-between; align-items: center; padding: 17px 16px 6px; }
@@ -970,11 +1001,10 @@
     .file-rail { display: none; }
     .file-title { display: none; }
     .mobile-file-select { display: block; min-width: 0; flex: 1; max-width: 100%; }
-    .page-heading { padding: 14px; }
-    .heading-copy p { display: none; }
-    .heading-icon { width: 30px; height: 30px; }
+    .page-heading { padding: 8px 12px; }
+    .heading-icon { width: 22px; height: 22px; }
     .file-count { font-size: var(--text-micro); }
-    .file-toolbar, .resolution-toolbar { padding: 10px 12px; }
+    .file-toolbar, .resolution-toolbar { padding: 6px 12px; }
   }
   @container (max-width: 480px) {
     .file-count { display: none; }

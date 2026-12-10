@@ -266,12 +266,10 @@
   style="width: {width}px"
   aria-label="Files in this diff"
 >
-  <!-- Which tab, and which change is on screen. The change line answers
-       "what am I looking at" from either tab, so neither has to be opened to
-       find out. -->
-  <div class="gp-header">
+  <!-- Row 1: tab strip (or heading + single count), inline change context, and collapse control. -->
+  <div class="gp-header gap-1.5">
     {#if history}
-      <div class="gp-segmented p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="File rail">
+      <div class="gp-segmented shrink-0 p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="File rail">
         <button
           type="button"
           role="tab"
@@ -292,7 +290,7 @@
           <span class="flex items-center gap-1">
             <FileCode size={11} />
             Files
-            <span class="tabular-nums opacity-70">{rail.entries.length}</span>
+            <span class="tabular-nums opacity-70" data-testid="rail-file-count">{rail.entries.length}</span>
           </span>
         </button>
         <button
@@ -345,13 +343,40 @@
         {/if}
       </div>
     {:else}
-      <FileCode size={12} class="shrink-0 text-accent" />
-      <span class="text-meta font-semibold text-textPrimary">{filesHeading}</span>
+      <span class="flex shrink-0 items-center gap-1.5">
+        <FileCode size={12} class="shrink-0 text-accent" />
+        <span class="text-meta font-semibold text-textPrimary">{filesHeading}</span>
+        <span class="text-micro tabular-nums text-textMuted" data-testid="rail-file-count">{rail.entries.length}</span>
+      </span>
     {/if}
-    <span class="flex-1"></span>
+
+    <div class="flex min-w-0 flex-1 items-center gap-1 text-micro" data-change-line>
+      {#if comparing}
+        <GitCompareArrows size={11} class="shrink-0 text-accent" />
+        <span class="min-w-0 flex-1 truncate font-mono text-textPrimary" title="Comparing {comparing}">
+          {comparing}
+        </span>
+        {#if onExitCompare}
+          <button
+            type="button"
+            class="gp-icon-btn shrink-0"
+            data-size="sm"
+            title="Stop comparing and show the newer commit alone"
+            aria-label="Stop comparing"
+            onclick={onExitCompare}
+            data-exit-compare
+          >
+            <X size={11} />
+          </button>
+        {/if}
+      {:else}
+        <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
+      {/if}
+    </div>
+
     <button
       type="button"
-      class="gp-icon-btn"
+      class="gp-icon-btn shrink-0"
       data-size="sm"
       onclick={onCollapse}
       title="Hide the file list"
@@ -361,49 +386,43 @@
     </button>
   </div>
 
-  <div
-    class="flex items-center gap-1.5 px-2.5 py-1 text-meta"
-    data-change-line
-  >
-    {#if comparing}
-      <GitCompareArrows size={11} class="shrink-0 text-accent" />
-      <span class="min-w-0 flex-1 truncate text-textPrimary" title="Comparing {comparing}">
-        Comparing <span class="font-mono">{comparing}</span>
-      </span>
-      {#if onExitCompare}
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          title="Stop comparing and show the newer commit alone"
-          aria-label="Stop comparing"
-          onclick={onExitCompare}
-          data-exit-compare
-        >
-          <X size={11} />
-        </button>
-      {/if}
-    {:else}
-      <GitCommitHorizontal size={11} class="shrink-0 text-accent" />
-      <span class="min-w-0 flex-1 truncate text-textMuted" title={changeLabel}>{changeLabel}</span>
-    {/if}
-  </div>
-
   {#if showingHistory && history}
     {@render history()}
   {:else if showingTurns && turns}
     {@render turns()}
   {:else}
-  <div class="flex items-center gap-1.5 px-2.5 py-1.5">
-    <FileCode size={12} class="shrink-0 text-accent" />
-    <span class="text-meta font-semibold text-textPrimary">
-      {filesHeading}
-    </span>
-    <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
+  <!-- Row 2: filter input, optional collapse-viewed toggle, and list/tree layout switch. -->
+  <div class="flex items-center gap-1 px-2 py-1" data-testid="rail-controls-row">
+    <Filter size={11} class="shrink-0 text-textMuted" />
+    <input
+      bind:value={query}
+      type="text"
+      class="gp-field min-w-0 flex-1 text-meta!" data-size="sm"
+      placeholder="Filter files…"
+      aria-label="Filter files in this diff"
+      onkeydown={(e) => {
+        if (e.key === "Escape" && query) {
+          e.stopPropagation();
+          query = "";
+        }
+      }}
+    />
+    {#if query}
+      <button
+        type="button"
+        class="gp-icon-btn shrink-0"
+        data-size="sm"
+        onclick={() => (query = "")}
+        title="Clear the filter"
+        aria-label="Clear the filter"
+      >
+        <X size={11} />
+      </button>
+    {/if}
     {#if viewedCount > 0 || collapseViewed}
       <button
         type="button"
-        class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
+        class="gp-btn shrink-0 px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
         data-size="sm"
         aria-pressed={collapseViewed}
         data-testid="rail-collapse-viewed"
@@ -414,7 +433,7 @@
         <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
       </button>
     {/if}
-    <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
+    <div class="gp-segmented shrink-0 p-0.5!" role="group" aria-label="File list layout">
       <button
         type="button"
         class="gp-seg-btn px-1.5!"
@@ -436,35 +455,6 @@
         <ListTree size={11} />
       </button>
     </div>
-  </div>
-
-  <div class="flex items-center gap-1 px-2 py-1">
-    <Filter size={11} class="shrink-0 text-textMuted" />
-    <input
-      bind:value={query}
-      type="text"
-      class="gp-field min-w-0 flex-1 text-meta!" data-size="sm"
-      placeholder="Filter files…"
-      aria-label="Filter files in this diff"
-      onkeydown={(e) => {
-        if (e.key === "Escape" && query) {
-          e.stopPropagation();
-          query = "";
-        }
-      }}
-    />
-    {#if query}
-      <button
-        type="button"
-        class="gp-icon-btn"
-        data-size="sm"
-        onclick={() => (query = "")}
-        title="Clear the filter"
-        aria-label="Clear the filter"
-      >
-        <X size={11} />
-      </button>
-    {/if}
   </div>
 
   <!-- A cut-short list must say so. Rendering the first fifty of three hundred
