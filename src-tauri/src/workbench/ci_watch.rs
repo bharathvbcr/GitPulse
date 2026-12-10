@@ -308,6 +308,44 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// Drops the cached `watch_set` so the next sweep reads fresh runs from
+    /// SQLite immediately after a `StoreCommitted` wake.
+    pub(crate) fn invalidate_watch_set(&mut self) {
+        self.watch = None;
+    }
+
+    /// When this watcher next needs to wake on its own: `None` when disabled
+    /// or when no repositories are being watched (blocking until a bus event),
+    /// otherwise the earliest retry, repository poll (`ACTIVE_POLL`/`IDLE_POLL`),
+    /// remote-discovery retry, or watch-set refresh deadline.
+    pub(crate) fn next_deadline(&self, enabled: bool, now: Instant) -> Option<Instant> {
+        if !enabled {
+            return None;
+        }
+        if !self.retry.is_empty() {
+            return Some(now + SWEEP_PERIOD);
+        }
+        if self.repos.is_empty() {
+            return None;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            earliest = Some(earliest.map_or(at, |current| current.min(at)));
+        };
+        for repo in self.repos.values() {
+            if repo.remote.is_none() {
+                consider(repo.remote_retry);
+            }
+            if !(repo.status.state == WatchState::NoRemote && repo.remote.is_none()) {
+                consider(repo.next_due);
+            }
+        }
+        if let Some(watch) = &self.watch {
+            consider(watch.read_at + ACTIVE_POLL);
+        }
+        earliest
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -1051,24 +1089,59 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Drives the CI watch loop against `host`'s [`WorkbenchChangeBus`], blocking
+/// indefinitely when disabled or when `watch_set` is empty and waking only on
+/// `StoreCommitted`, `ConfigChanged`, `Shutdown`, or the next due repository
+/// poll deadline.
+pub(crate) fn run_loop(
+    host: WorkbenchState,
+    backend: &dyn Backend,
+    mut is_enabled: impl FnMut() -> bool,
+    mut on_tick: impl FnMut(Option<&Report>),
+) {
+    use super::change_bus::EventKinds;
+    let mut wake = host.change_bus().subscribe(
+        "workbench-ci-watch",
+        EventKinds::STORE_COMMITTED | EventKinds::CONFIG_CHANGED | EventKinds::SHUTDOWN,
+    );
+    let mut watcher = Watcher::default();
+    // Its own connection, like the verification driver's: a sweep waits on
+    // `gh`, and the board's reads must not queue behind that.
+    let mut held: Option<(Store, super::store_probe::FileId)> = None;
+    while host.check_open().is_ok() && !wake.is_shutdown() {
+        let enabled = is_enabled();
+        let open = if enabled {
+            watcher_store(&host, &mut held)
+        } else {
+            None
+        };
+        let report = watcher.tick(enabled, open, backend);
+        on_tick(report.as_ref());
+        if let Some(report) = report.filter(|report| *report != Report::default()) {
+            log::info!(target: "workbench", "ci watch: {report:?}");
+        }
+        let deadline = watcher.next_deadline(enabled, backend.now());
+        let outcome = wake.wait_until(deadline);
+        if outcome.shutdown {
+            break;
+        }
+        if outcome.events.contains(EventKinds::STORE_COMMITTED) {
+            watcher.invalidate_watch_set();
+        }
+    }
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
-        // Its own connection, like the verification driver's: a sweep waits on
-        // `gh`, and the board's reads must not queue behind that.
-        let mut held: Option<(Store, super::store_probe::FileId)> = None;
-        while host.check_open().is_ok() {
-            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
-            let report = watcher.tick(enabled, open, &backend);
-            if let Some(report) = report.filter(|report| *report != Report::default()) {
-                log::info!(target: "workbench", "ci watch: {report:?}");
-            }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
+        run_loop(
+            host.clone(),
+            &backend,
+            || crate::tool_config::feature_enabled(FEATURE_ID),
+            |_| {},
+        );
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
     }

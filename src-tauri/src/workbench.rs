@@ -17,6 +17,7 @@ pub(crate) mod agent_models;
 #[doc(hidden)]
 pub mod agent_worktree;
 pub(crate) mod agy_plugin;
+pub(crate) mod change_bus;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
@@ -157,6 +158,8 @@ struct Inner {
     /// The PTY registry, attached at startup. Run reconciliation reads it to
     /// leave alone any run whose terminal this process still holds.
     terminals: OnceLock<crate::terminal::TerminalSessions>,
+    /// Central change bus coordinating store commits and lifecycle wakes.
+    bus: Arc<change_bus::WorkbenchChangeBus>,
 }
 
 #[derive(Clone, Default)]
@@ -184,6 +187,20 @@ impl Drop for Reservation {
 }
 
 impl WorkbenchState {
+    /// Creates a host state bound to an explicit [`change_bus::WorkbenchChangeBus`].
+    #[cfg(feature = "gui")]
+    pub(crate) fn with_bus(bus: Arc<change_bus::WorkbenchChangeBus>) -> Self {
+        Self(Arc::new(Inner {
+            bus,
+            ..Inner::default()
+        }))
+    }
+
+    /// Central change bus for this workbench host.
+    pub(crate) fn change_bus(&self) -> &Arc<change_bus::WorkbenchChangeBus> {
+        &self.0.bus
+    }
+
     /// Gives run reconciliation the PTY registry. Set once at startup.
     pub(crate) fn attach_terminals(&self, terminals: crate::terminal::TerminalSessions) {
         let _ = self.0.terminals.set(terminals);
@@ -431,6 +448,8 @@ impl WorkbenchState {
 
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
+        // Wake all background subscribers bound to this host's change bus.
+        self.0.bus.shutdown();
         // The external-changes loop may be waiting out a hidden window.
         external_changes::wake();
         // Waiting requests are refused now rather than at their deadline.
@@ -940,6 +959,12 @@ impl WorkbenchState {
                         }
                     }
                 }
+            }
+        }
+        // Notify background subscribers immediately when a mutation commits.
+        if let Ok(ref response) = result {
+            if let Some(sequence) = response["sequence"].as_u64() {
+                self.0.bus.publish_store_committed(Some(sequence), false);
             }
         }
         // An inbox read, dismiss or snooze, or answering the agent's request in
@@ -1465,6 +1490,14 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
 #[cfg(feature = "gui")]
 fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     if let Some(sequence) = response["sequence"].as_u64() {
+        use tauri::Manager as _;
+        if let Some(state) = app.try_state::<WorkbenchState>() {
+            state
+                .change_bus()
+                .publish_store_committed(Some(sequence), false);
+        } else {
+            change_bus::shared().publish_store_committed(Some(sequence), false);
+        }
         // The durable event is already committed. A lost wake-up is repaired by
         // reload/focus; returning a write failure here would invite duplication.
         if let Err(error) = app.emit("workbench-changed", json!({"sequence":sequence})) {

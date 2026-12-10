@@ -331,6 +331,16 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// When this driver next needs to wake on its own: `Some(now + SWEEP_PERIOD)`
+    /// while verifications are in flight, the earliest `LANDED_RETRY` deadline
+    /// when landed-commit passes are held, or `None` when completely idle.
+    pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.attempts.is_empty() {
+            return Some(now + SWEEP_PERIOD);
+        }
+        self.landed_held.values().copied().min()
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
@@ -1144,40 +1154,67 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Drives the verification loop against `host`'s [`WorkbenchChangeBus`],
+/// blocking indefinitely while idle and waking only on `StoreCommitted`,
+/// `Shutdown`, or an active in-flight / `LANDED_RETRY` deadline.
+pub(crate) fn run_loop(
+    host: WorkbenchState,
+    backend: &dyn Backend,
+    mut on_sweep: impl FnMut(&Report),
+) {
+    use super::change_bus::EventKinds;
+    let mut wake = host.change_bus().subscribe(
+        "workbench-verification",
+        EventKinds::STORE_COMMITTED | EventKinds::SHUTDOWN,
+    );
+    let mut driver = Driver::default();
+    // Its own connection: a sweep waits on the sidecar, and the
+    // board's reads must not queue behind that.
+    let mut own: Option<(Store, FileId)> = None;
+    while host.check_open().is_ok() && !wake.is_shutdown() {
+        let mut retry_after_error = false;
+        match host.ensure_existing_profile_upgraded() {
+            Ok(true) => {
+                if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
+                    let report = driver.sweep(open, backend);
+                    on_sweep(&report);
+                    if report != Report::default() {
+                        log::info!(target: "workbench", "verification driver: {report:?}");
+                    }
+                }
+            }
+            Ok(false) => {
+                own = None;
+            }
+            Err(error) => {
+                own = None;
+                retry_after_error = true;
+                log::warn!(
+                    target: "workbench",
+                    "verification driver waiting on profile gate: {}: {}",
+                    error.code,
+                    error.message
+                );
+            }
+        }
+        let deadline = if retry_after_error {
+            Some(backend.now() + SWEEP_PERIOD)
+        } else {
+            driver.next_deadline(backend.now())
+        };
+        let outcome = wake.wait_until(deadline);
+        if outcome.shutdown {
+            break;
+        }
+    }
+}
+
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
-        let mut driver = Driver::default();
-        // Its own connection: a sweep waits on the sidecar, and the
-        // board's reads must not queue behind that.
-        let mut own: Option<(Store, FileId)> = None;
-        while host.check_open().is_ok() {
-            match host.ensure_existing_profile_upgraded() {
-                Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                        let report = driver.sweep(open, &backend);
-                        if report != Report::default() {
-                            log::info!(target: "workbench", "verification driver: {report:?}");
-                        }
-                    }
-                }
-                Ok(false) => {
-                    own = None;
-                }
-                Err(error) => {
-                    own = None;
-                    log::warn!(
-                        target: "workbench",
-                        "verification driver waiting on profile gate: {}: {}",
-                        error.code,
-                        error.message
-                    );
-                }
-            }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
+        run_loop(host.clone(), &backend, |_| {});
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
     }

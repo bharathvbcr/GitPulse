@@ -4,7 +4,7 @@ use super::{query, WorkbenchError, WorkbenchState};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
 mod graft;
@@ -234,11 +234,37 @@ impl Default for Status {
         }
     }
 }
+/// How often to re-check active delivered banners for target/snooze drift when
+/// banners are currently on screen. Unused when no banners are active.
+const ACTIVE_BANNER_RECHECK: Duration = Duration::from_secs(30);
+
 #[derive(Deserialize)]
 struct Settings {
     enabled: bool,
     sound: bool,
     background: bool,
+    #[serde(default)]
+    quiet_start: Option<u16>,
+    #[serde(default)]
+    quiet_end: Option<u16>,
+}
+
+/// Minutes until quiet hours end if `minute` is currently inside `[start, end)`.
+fn quiet_hours_remaining(minute: u16, start: Option<u16>, end: Option<u16>) -> Option<Duration> {
+    let (start, end) = (start?, end?);
+    if !crate::alerts::policy::in_quiet_hours(minute, start, end) {
+        return None;
+    }
+    let minutes_left = if end > minute {
+        u64::from(end - minute)
+    } else {
+        u64::from(1440u16.saturating_sub(minute) + end)
+    };
+    Some(Duration::from_secs(minutes_left.max(1) * 60))
+}
+
+fn min_deadline(current: Option<Duration>, candidate: Duration) -> Option<Duration> {
+    Some(current.map_or(candidate, |existing| existing.min(candidate)))
 }
 #[derive(Deserialize)]
 struct Delivery {
@@ -523,7 +549,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     if host.0.notifications.set(coordinator).is_err() {
         return;
     }
-    let installed = platform::install(sender, status.clone());
+    let installed = platform::install(sender.clone(), status.clone());
     if let Err(error) = installed {
         if let Ok(mut current) = status.lock() {
             current.error = Some(error.message);
@@ -538,7 +564,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     let failure = status.clone();
     if let Err(error) =
         crate::supervisor::spawn_once("workbench-notifications", "task notifications", move || {
-            run(host, app, receiver, status)
+            run(host, app, sender, receiver, status)
         })
     {
         if let Ok(mut current) = failure.lock() {
@@ -643,34 +669,66 @@ fn deliver_notification_activation(opening: &tauri::AppHandle, session: Option<S
 fn run(
     host: WorkbenchState,
     app: tauri::AppHandle,
+    sender: mpsc::SyncSender<Event>,
     receiver: mpsc::Receiver<Event>,
     status: Arc<Mutex<Status>>,
 ) {
-    let mut enabled = false;
+    use super::change_bus::EventKinds;
+    let bus_sender = sender;
+    let _bus_waker = host.change_bus().register_waker(
+        "workbench-notifications",
+        EventKinds::STORE_COMMITTED
+            | EventKinds::VISIBILITY_CHANGED
+            | EventKinds::HIBERNATION_CHANGED
+            | EventKinds::CONFIG_CHANGED
+            | EventKinds::SHUTDOWN,
+        move |_| {
+            let _ = bus_sender.try_send(Event::Wake);
+        },
+    );
+    let mut snooze_deadline: Option<Instant> = None;
     // Do not create a database merely because the application was launched.
     let mut reconcile = host.profile_path().is_ok_and(|path| path.exists());
     loop {
-        if host.check_open().is_err() {
+        if host.check_open().is_err() || host.change_bus().is_shutdown() {
             break;
+        }
+        let mut next_deadline: Option<Duration> = None;
+        if let Some(until) = snooze_deadline {
+            let now = Instant::now();
+            if until <= now {
+                snooze_deadline = None;
+            } else {
+                next_deadline = min_deadline(next_deadline, until.saturating_duration_since(now));
+            }
         }
         if reconcile {
             let result = (|| -> Result<(), WorkbenchError> {
                 let preferences = settings(&host)?;
-                enabled = preferences.enabled;
+                let enabled = preferences.enabled;
                 // Withdrawal runs before every gate below. It posts nothing, so
                 // neither the background setting nor a hidden window is a reason
                 // to leave a resolved banner on screen — and a notice resolved
                 // in the open window is the commonest case of all. A disabled
                 // profile still takes back what it delivered while enabled; it
-                // only reaches here on a wake, never on the periodic timer.
+                // only reaches here on a wake, never on a periodic timer.
                 // A failed pass is reported but does not hold back delivery:
                 // the next pass retries it, and a stale banner is a smaller
                 // harm than a withheld one.
-                let withdrawn = platform::delivered()
-                    .and_then(|delivered| withdraw(&host, &delivered, unix_now()?, retract));
-                if let Err(error) = withdrawn {
-                    if let Ok(mut current) = status.lock() {
-                        current.error = Some(error.message);
+                let withdrawn = platform::delivered().and_then(|delivered| {
+                    let count = delivered.len();
+                    let removed = withdraw(&host, &delivered, unix_now()?, retract)?;
+                    Ok(count.saturating_sub(removed))
+                });
+                match withdrawn {
+                    Ok(remaining) if remaining > 0 => {
+                        next_deadline = min_deadline(next_deadline, ACTIVE_BANNER_RECHECK);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if let Ok(mut current) = status.lock() {
+                            current.error = Some(error.message);
+                        }
                     }
                 }
                 if !enabled {
@@ -693,6 +751,13 @@ fn run(
                         return Ok(());
                     }
                     let minute = platform::local_minute()?;
+                    if let Some(quiet_left) = quiet_hours_remaining(
+                        minute,
+                        preferences.quiet_start,
+                        preferences.quiet_end,
+                    ) {
+                        next_deadline = min_deadline(next_deadline, quiet_left);
+                    }
                     let page = call(
                         &host,
                         "notifications.pending.list",
@@ -711,6 +776,7 @@ fn run(
                             &notice,
                             preferences.sound,
                         )?;
+                        next_deadline = min_deadline(next_deadline, ACTIVE_BANNER_RECHECK);
                     }
                 }
                 Ok(())
@@ -721,13 +787,15 @@ fn run(
                 }
             }
         }
-        // Disabled means no periodic wake, no model worker and no repository scan.
-        let event = if enabled {
-            receiver.recv_timeout(Duration::from_secs(5))
-        } else {
-            receiver
+        // Block indefinitely on the channel when no domain deadline (snooze,
+        // quiet-hour end, or active banner) is pending; WorkbenchChangeBus
+        // delivers Event::Wake on store, visibility, hibernation, config, or
+        // shutdown transitions.
+        let event = match next_deadline {
+            Some(timeout) => receiver.recv_timeout(timeout),
+            None => receiver
                 .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         reconcile = true;
         match event {
@@ -738,6 +806,9 @@ fn run(
                     if let Ok(mut current) = status.lock() {
                         current.error = Some(error.message);
                     }
+                } else {
+                    let until = Instant::now() + Duration::from_secs(u64::from(SNOOZE_SECONDS));
+                    snooze_deadline = Some(snooze_deadline.map_or(until, |cur| cur.min(until)));
                 }
             }
             Ok(Event::Activate(native)) => {
@@ -1253,6 +1324,8 @@ mod tests {
             enabled,
             sound: true,
             background,
+            quiet_start: None,
+            quiet_end: None,
         };
         assert!(
             !relief_banner_wanted(&prefs(false, true), true),

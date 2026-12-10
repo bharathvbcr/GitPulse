@@ -4073,7 +4073,7 @@ pub fn feature_enabled(id: &str) -> bool {
 /// an id fails the shape or bounds. Ids this build does not know are kept.
 pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
     validate_feature_ids(&disabled)?;
-    update(|cfg| {
+    let result = update(|cfg| {
         if cfg.features.unreadable {
             return Err(
                 "the features block in tools.json could not be read; fix or remove it first".into(),
@@ -4081,7 +4081,11 @@ pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
         }
         cfg.features.disabled = disabled;
         Ok(())
-    })
+    });
+    if result.is_ok() {
+        crate::workbench::change_bus::shared().publish_config_changed();
+    }
+    result
 }
 
 /// Whether the repository whose canonical common Git directory is `common_dir`
@@ -4313,6 +4317,7 @@ pub fn save_awake_settings(
         cfg.awake = next;
         Ok(())
     })?;
+    crate::workbench::change_bus::shared().publish_config_changed();
     Ok(awake_settings())
 }
 

@@ -27,7 +27,7 @@ use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// Relaxed sampling cadence when the main WebView is hibernated, no active
@@ -101,25 +101,156 @@ pub fn active_agent_work_present(dir: &Path) -> bool {
     false
 }
 
-fn active_workbench_runs_present(db_path: &Path) -> bool {
+type ActivityListener = dyn Fn() + Send + Sync;
+type ActivityListenerList = Mutex<Vec<Weak<ActivityListener>>>;
+
+/// RAII handle for a listener notified whenever [`active_work_present`]
+/// transitions between idle and active in the sampler loop.
+pub struct ActivityListenerRegistration {
+    _listener: Arc<ActivityListener>,
+}
+
+fn activity_listeners() -> &'static ActivityListenerList {
+    static LISTENERS: OnceLock<ActivityListenerList> = OnceLock::new();
+    LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers a non-blocking callback invoked when sampler agent activity
+/// transitions between idle and active. Dropping the returned handle
+/// unregisters it cleanly.
+pub fn register_activity_listener(
+    callback: impl Fn() + Send + Sync + 'static,
+) -> ActivityListenerRegistration {
+    let listener: Arc<dyn Fn() + Send + Sync> = Arc::new(callback);
+    let mut guard = activity_listeners()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.retain(|weak| weak.strong_count() > 0);
+    guard.push(Arc::downgrade(&listener));
+    ActivityListenerRegistration {
+        _listener: listener,
+    }
+}
+
+fn notify_activity_transition() {
+    let live: Vec<Arc<dyn Fn() + Send + Sync>> = {
+        let mut guard = activity_listeners()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut out = Vec::with_capacity(guard.len());
+        guard.retain(|weak| match weak.upgrade() {
+            Some(arc) => {
+                out.push(arc);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    for listener in live {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            listener();
+        }));
+    }
+}
+
+struct ActiveRunsCacheEntry {
+    path: PathBuf,
+    bus_generation: u64,
+    file_id: Option<crate::workbench::store_probe::FileId>,
+    active_non_prepared: bool,
+    /// Earliest `expires_at` (Unix seconds) among `state = 'prepared'` rows
+    /// that were unexpired when cached.
+    next_prepared_expiry: Option<i64>,
+}
+
+#[derive(Default)]
+struct ActiveRunsCache {
+    entry: Option<ActiveRunsCacheEntry>,
+    #[cfg(test)]
+    queries: u64,
+}
+
+fn active_runs_cache() -> &'static Mutex<ActiveRunsCache> {
+    static CACHE: OnceLock<Mutex<ActiveRunsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ActiveRunsCache::default()))
+}
+
+fn query_active_workbench_runs(db_path: &Path, now_s: i64) -> (bool, Option<i64>) {
     if !db_path.is_file() {
-        return false;
+        return (false, None);
     }
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
+        return (false, None);
     };
     let _ = conn.busy_timeout(Duration::from_millis(50));
+    let active_non_prepared = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false);
+    let next_prepared_expiry = conn
+        .query_row(
+            "SELECT MIN(expires_at) FROM work_runs WHERE state = 'prepared' AND expires_at > ?1",
+            rusqlite::params![now_s],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .unwrap_or(None);
+    (active_non_prepared, next_prepared_expiry)
+}
+
+fn active_workbench_runs_present_cached(
+    cache: &Mutex<ActiveRunsCache>,
+    db_path: &Path,
+    bus: &crate::workbench::change_bus::WorkbenchChangeBus,
+    now_s: i64,
+) -> bool {
+    let bus_gen = bus.store_generation();
+    let current_file = crate::workbench::store_probe::FileId::at(db_path);
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = &guard.entry {
+            let same_file = entry.path == db_path && entry.file_id == current_file;
+            let same_gen = entry.bus_generation == bus_gen;
+            let expiry_valid = entry
+                .next_prepared_expiry
+                .is_none_or(|expires_at| now_s < expires_at);
+            if same_file && same_gen && expiry_valid {
+                return entry.active_non_prepared || entry.next_prepared_expiry.is_some();
+            }
+        }
+    }
+
+    let (active_non_prepared, next_prepared_expiry) = query_active_workbench_runs(db_path, now_s);
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        guard.queries += 1;
+    }
+    guard.entry = Some(ActiveRunsCacheEntry {
+        path: db_path.to_path_buf(),
+        bus_generation: bus_gen,
+        file_id: current_file,
+        active_non_prepared,
+        next_prepared_expiry,
+    });
+    active_non_prepared || next_prepared_expiry.is_some()
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
+    active_workbench_runs_present_cached(
+        active_runs_cache(),
+        db_path,
+        crate::workbench::change_bus::shared(),
+        now_s,
     )
-    .unwrap_or(false)
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
@@ -877,6 +1008,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let cpu_origin = super::probe::thread_cpu_ns();
     let mut slot: u64 = 0;
     let mut was_hibernated_idle = false;
+    let mut last_active_work: Option<bool> = None;
     let mut last_governor_clear = true;
     let mut tick = TickStats::default();
     let mut last_sample = None;
@@ -964,6 +1096,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             ));
         }
         let hibernated_idle;
+        let active_work_now;
         let status = match writer.as_mut() {
             Some(w) => {
                 let mut snap = Snapshot::empty(Clock::now(), identity.clone(), enabled);
@@ -992,6 +1125,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     snap.disk_fill_sustained = Reading::Unavailable(Why::Disabled);
                 }
                 let active_work = (options.active_work)(procs.as_ref());
+                active_work_now = active_work;
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
@@ -1039,6 +1173,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             }
             None => {
                 let active_work = (options.active_work)(None);
+                active_work_now = active_work;
                 hibernated_idle = hibernated_requested && !active_work && !awake_active;
                 let nap_allowed = hibernated_idle && last_governor_clear;
                 if !activity_checked {
@@ -1060,6 +1195,10 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 )
             }
         };
+        if last_active_work != Some(active_work_now) {
+            last_active_work = Some(active_work_now);
+            notify_activity_transition();
+        }
 
         let govern_launches = (options.govern_launches)();
         let thresholds = (options.thresholds)();
@@ -2372,6 +2511,56 @@ mod tests {
         assert!(APP_HIBERNATED.load(Ordering::Acquire));
         set_app_hibernated(false);
         assert!(!APP_HIBERNATED.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn active_workbench_runs_cache_requeries_only_on_bus_commit_or_prepared_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', 'prepared', 1000)",
+            [],
+        )
+        .unwrap();
+
+        let cache = Mutex::new(ActiveRunsCache::default());
+        let bus = crate::workbench::change_bus::WorkbenchChangeBus::new();
+
+        // Repeated calls before expiry with unchanged bus generation reuse the cache.
+        for _ in 0..5 {
+            assert!(active_workbench_runs_present_cached(
+                &cache, &db_path, &bus, 900
+            ));
+        }
+        assert_eq!(cache.lock().unwrap().queries, 1);
+
+        // Reaching prepared expiry invalidates the cache and re-queries once.
+        assert!(!active_workbench_runs_present_cached(
+            &cache, &db_path, &bus, 1000
+        ));
+        assert_eq!(cache.lock().unwrap().queries, 2);
+
+        // A new active row is not re-read until StoreCommitted bumps generation.
+        conn.execute(
+            "INSERT INTO work_runs (id, state, expires_at) VALUES ('r2', 'running', NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(!active_workbench_runs_present_cached(
+            &cache, &db_path, &bus, 1001
+        ));
+        assert_eq!(cache.lock().unwrap().queries, 2);
+
+        bus.publish_store_committed(Some(1), false);
+        assert!(active_workbench_runs_present_cached(
+            &cache, &db_path, &bus, 1001
+        ));
+        assert_eq!(cache.lock().unwrap().queries, 3);
     }
 
     #[test]

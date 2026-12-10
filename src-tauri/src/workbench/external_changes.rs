@@ -39,6 +39,10 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{Emitter, Manager};
 
 const VISIBLE_PERIOD: Duration = Duration::from_millis(1_000);
+/// Relaxed external-change probe cadence while the main window is hidden.
+const HIDDEN_POLL_PERIOD: Duration = Duration::from_secs(15);
+/// Relaxed external-change probe cadence while the main window is hibernated.
+const HIBERNATED_POLL_PERIOD: Duration = Duration::from_secs(30);
 /// The shortest hidden wait, so a clock that reads wrongly cannot spin the loop.
 const MIN_WAIT: Duration = Duration::from_millis(1);
 /// How often the real window state replaces what events have said. Events
@@ -142,6 +146,7 @@ static BEACON: Beacon = Beacon::new(true);
 /// loop if it is waiting out a hidden window.
 pub(crate) fn note_main_window_on_screen(on_screen: bool) {
     BEACON.set_on_screen(on_screen);
+    super::change_bus::shared().set_visible(on_screen);
 }
 
 /// Wakes the loop so it sees that the host closed.
@@ -189,8 +194,8 @@ pub(crate) fn install(app: &tauri::AppHandle) {
             &mut Live {
                 host: host.clone(),
                 app: app.clone(),
-                watcher: Watcher::default(),
                 retention: super::retention::Retention::new(),
+                pending_frontend_announce: false,
             },
             &BEACON,
         )
@@ -214,6 +219,17 @@ pub(crate) trait Env {
     fn query_window(&self) -> bool;
     /// One pass of the commit-counter watcher.
     fn poll(&mut self) -> Result<bool, String>;
+    /// Relaxed external-change probe while hidden or hibernated. Defaults to a
+    /// no-op so existing window-schedule tests (`Sim`, `IdleLoop`) keep their
+    /// exact behavior.
+    fn poll_background(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// How often to probe for external writes while hidden or hibernated.
+    /// `None` uses only `VERIFY_EVERY` and retention deadlines.
+    fn background_poll_period(&self) -> Option<Duration> {
+        None
+    }
     /// Tells the frontend another process wrote the profile.
     fn announce(&self) -> Result<(), String>;
     /// Waits for `beacon` to move past `seen`, for at most `timeout`. A test
@@ -233,6 +249,7 @@ pub(crate) trait Env {
 pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
     let mut last_error: Option<String> = None;
     let mut presence = Presence { verified: None };
+    let mut last_bg_poll: Option<Instant> = None;
     loop {
         // Before the host is asked whether it is open and before the window is
         // looked at, so nothing can slip between: a close that lands after this
@@ -245,13 +262,29 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
         let now = env.now();
         env.retention_tick(now);
         if !presence.on_screen(beacon, seen, now, || env.query_window()) {
-            let due = presence
-                .next_verify_in(now)
-                .min(env.retention_next_in(now))
-                .max(MIN_WAIT);
-            env.wait(beacon, seen, due);
+            let mut due = presence.next_verify_in(now).min(env.retention_next_in(now));
+            if let Some(bg_period) = env.background_poll_period() {
+                if last_bg_poll.is_none_or(|at| now.saturating_duration_since(at) >= bg_period) {
+                    last_bg_poll = Some(now);
+                    match env.poll_background() {
+                        Ok(_) => last_error = None,
+                        Err(error) => {
+                            if last_error.as_deref() != Some(error.as_str()) {
+                                log::warn!(target: "workbench", "external change watcher: {error}");
+                            }
+                            last_error = Some(error);
+                        }
+                    }
+                }
+                let bg_due = last_bg_poll.map_or(Duration::ZERO, |at| {
+                    bg_period.saturating_sub(now.saturating_duration_since(at))
+                });
+                due = due.min(bg_due);
+            }
+            env.wait(beacon, seen, due.max(MIN_WAIT));
             continue;
         }
+        last_bg_poll = Some(now);
         match env.poll() {
             Ok(true) => {
                 last_error = None;
@@ -275,8 +308,20 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
 struct Live {
     host: WorkbenchState,
     app: tauri::AppHandle,
-    watcher: Watcher,
     retention: super::retention::Retention,
+    /// Set when an external commit was observed while hidden so the frontend
+    /// still receives `workbench-changed` when the window returns on screen.
+    pending_frontend_announce: bool,
+}
+
+impl Live {
+    fn poll_bus(&self) -> Result<bool, String> {
+        let path = match self.host.0.path.clone() {
+            Some(path) => Ok(path),
+            None => super::intake::default_profile_path().map_err(|e| e.message),
+        };
+        path.and_then(|path| self.host.change_bus().poll_external(&path))
+    }
 }
 
 impl Env for Live {
@@ -298,11 +343,22 @@ impl Env for Live {
         })
     }
     fn poll(&mut self) -> Result<bool, String> {
-        let path = match self.host.0.path.clone() {
-            Some(path) => Ok(path),
-            None => super::intake::default_profile_path().map_err(|e| e.message),
-        };
-        path.and_then(|path| self.watcher.poll(&path))
+        let changed = self.poll_bus()?;
+        Ok(changed || std::mem::take(&mut self.pending_frontend_announce))
+    }
+    fn poll_background(&mut self) -> Result<bool, String> {
+        let changed = self.poll_bus()?;
+        if changed {
+            self.pending_frontend_announce = true;
+        }
+        Ok(changed)
+    }
+    fn background_poll_period(&self) -> Option<Duration> {
+        Some(if self.host.change_bus().is_hibernated() {
+            HIBERNATED_POLL_PERIOD
+        } else {
+            HIDDEN_POLL_PERIOD
+        })
     }
     fn announce(&self) -> Result<(), String> {
         self.app

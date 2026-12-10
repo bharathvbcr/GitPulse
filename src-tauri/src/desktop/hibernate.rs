@@ -928,6 +928,7 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     }
     crate::workbench::external_changes::note_main_window_on_screen(false);
     crate::sysload::sampler::set_app_hibernated(true);
+    crate::workbench::change_bus::shared().set_hibernated(true);
 
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {
@@ -1032,6 +1033,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
+    crate::workbench::change_bus::shared().set_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
 
     if !drained.is_empty() {
