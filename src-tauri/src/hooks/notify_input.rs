@@ -92,10 +92,11 @@ const MAX_STOP_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 /// The top-level fields `HookInput::from_value` reads. A field added there and
 /// not here is read as empty; `the_walk_reads_what_a_whole_parse_reads` fails
 /// on it.
-pub(super) const KEPT_FIELDS: [&str; 32] = [
+pub(super) const KEPT_FIELDS: [&str; 33] = [
     "hook_event_name",
     "session_id",
     "conversationId",
+    "conversation_id",
     "cwd",
     "workspace_roots",
     "workspaceRoots",

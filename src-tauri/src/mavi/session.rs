@@ -900,6 +900,10 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        self.capture_local_turn_checkpoint(
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            None,
+        );
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -1686,8 +1690,45 @@ impl Session {
                     );
                 }
             }
+            me.capture_local_turn_checkpoint(
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&format!("Mavi turn {turn}")),
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+
+    /// Captures a turn checkpoint directly for local Mavi threads when
+    /// `turn_checkpoints.enabled` is set and the repository is trusted.
+    fn capture_local_turn_checkpoint(
+        &self,
+        event: crate::engine::turn_checkpoint::TurnEvent,
+        label: Option<&str>,
+    ) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        if !crate::tool_config::turn_checkpoint_settings().enabled {
+            return;
+        }
+        if crate::repository_trust::require(std::path::Path::new(root)).is_err() {
+            return;
+        }
+        let session_id = self
+            .core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .conversation_id
+            .clone()
+            .unwrap_or_else(|| self.id.clone());
+        let _ = crate::engine::turn_checkpoint::capture_and_record_turn_checkpoint(
+            root,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event,
+                session_id: Some(&session_id),
+                label,
+            },
+        );
     }
 }
 
@@ -3320,6 +3361,141 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_mavi_session_captures_paired_turn_start_and_turn_end_checkpoints() {
+        use crate::remote::codex_app_server::{
+            CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = crate::test_support::env::bind_env_owned(crate::test_support::env::env_serial());
+        let home = tempfile::tempdir().unwrap();
+        let _env = env
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"));
+        let config_dir = crate::tool_config::default_config_dir().expect("default config dir");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("tools.json"),
+            r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        crate::test_support::git_in(&root, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&root, &["config", "user.name", "t"]);
+        crate::test_support::git_in(&root, &["config", "user.email", "t@t"]);
+        crate::test_support::git_in(&root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("app.rs"), "fn main() {}\n").unwrap();
+        crate::test_support::git_in(&root, &["add", "app.rs"]);
+        crate::test_support::git_in(&root, &["commit", "-q", "-m", "init"]);
+
+        let script_dir = tempfile::tempdir().unwrap();
+        let script = script_dir.path().join("mock-codex-checkpoint.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"mock-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-mavi-cp"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
+      printf 'fn main() {{ println!("edited"); }}\n' > "{}/app.rs"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed","totalCostUsd":0.01}}}}\n'
+      ;;
+  esac
+done
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::Never,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (emit, seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-checkpoint-test".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().conversation_id.as_deref() == Some("thr-mavi-cp") }
+        ));
+
+        session.send("Edit app.rs").unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(10),
+            || {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(n, _)| *n == EVENT)
+                    .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                    .any(|e| {
+                        e["line"]
+                            .as_str()
+                            .is_some_and(|l| l.contains("mavi_turn_files"))
+                    })
+                    && !session.core.lock().unwrap().finishing
+            }
+        ));
+
+        let taken =
+            crate::engine::turn_checkpoint::list_turn_checkpoints(root.to_str().unwrap(), 10)
+                .expect("list checkpoints")
+                .entries;
+        assert_eq!(taken.len(), 2, "{taken:?}");
+        let events: Vec<Option<&str>> = taken.iter().map(|c| c.event.as_deref()).collect();
+        assert!(events.contains(&Some("turn_start")), "{taken:?}");
+        assert!(events.contains(&Some("turn_end")), "{taken:?}");
+        assert!(
+            taken
+                .iter()
+                .all(|c| c.session_id.as_deref() == Some("thr-mavi-cp")),
+            "{taken:?}"
+        );
+
+        let ledger_rows = crate::ledger::tail(root.to_str().unwrap(), 0, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == crate::ledger::TURN_CHECKPOINT_ACTION)
+            .count();
+        assert_eq!(ledger_rows, 2);
 
         session.stop();
         assert!(crate::test_support::wait_until(
