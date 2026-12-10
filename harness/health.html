@@ -11,6 +11,7 @@
     <script src="./hostOverrides.js"></script>
     <script type="module">
       import { mockIPC } from "@tauri-apps/api/mocks";
+      import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture } from "./hostLoadFixture.ts";
       import "../src/app.css";
 
       const errors = [];
@@ -216,12 +217,14 @@
           case "cmd_codeintel_dead_symbols": return knobs.dead ? knobs.dead() : deadSymbols();
           case "cmd_codeintel_status": return codeintelStatus();
           case "cmd_scan_secrets": return knobs.secrets ? knobs.secrets() : secretsReport();
-          // The host-load card reads its own status. Unset, it is unimplemented
-          // exactly as before, so no other check reads a verdict it moved; the
-          // host-load checks set `knobs.hostLoad` to a typed status fixture.
+          // Runtime stores feed the Agent & host verdict track; calm defaults
+          // keep baseline checks deterministic unless a scenario sets a knob.
+          case "cmd_terminal_incidents":
+            return knobs.terminalIncidents ? knobs.terminalIncidents() : [];
+          case "cmd_terminal_session_ledger":
+            return knobs.sessionLedger ? knobs.sessionLedger() : { offers: [], reopenable_count: 0, unreadable_count: 0 };
           case "cmd_host_load_status":
-            if (knobs.hostLoad) return knobs.hostLoad();
-            throw new Error(`Unimplemented fixture: ${cmd}`);
+            return knobs.hostLoad ? knobs.hostLoad() : hostLoadStatusFixture();
           // The memory-protection row: nothing published unless a check sets it.
           case "cmd_host_relief_status":
             return knobs.hostRelief ? knobs.hostRelief() : { state: "absent" };
@@ -230,11 +233,9 @@
           case "cmd_host_relief_request_pause":
             return null;
           case "cmd_host_load_leases":
-            if (knobs.hostLoadLeases) return knobs.hostLoadLeases();
-            throw new Error(`Unimplemented fixture: ${cmd}`);
+            return knobs.hostLoadLeases ? knobs.hostLoadLeases() : leaseStatusFixture();
           case "cmd_host_load_idle":
-            if (knobs.hostLoadIdle) return knobs.hostLoadIdle();
-            throw new Error(`Unimplemented fixture: ${cmd}`);
+            return knobs.hostLoadIdle ? knobs.hostLoadIdle() : idleReportFixture();
           case "cmd_manvi_steward_status":
           case "cmd_manvi_steward_run_now":
             return knobs.manviSteward ? knobs.manviSteward(cmd, args) : null;
@@ -439,9 +440,24 @@
           });
 
           // ---- Navigation ---------------------------------------------------
+          check("summary card renders distinct Repository and Agent & host tracks side by side", () => {
+            const repoTrack = root.querySelector('[data-testid="health-track-repository"]');
+            const runtimeTrack = root.querySelector('[data-testid="health-track-runtime"]');
+            if (!repoTrack || !runtimeTrack) return false;
+            const repoBox = repoTrack.getBoundingClientRect();
+            const runtimeBox = runtimeTrack.getBoundingClientRect();
+            return repoBox.right <= runtimeBox.left + 2 && Math.abs(repoBox.top - runtimeBox.top) < 8;
+          });
           check("facet chips are controls when their section is present", () => {
             const chips = root.querySelectorAll('[aria-label="Health summary by area"] button');
             return chips.length >= 6;
+          });
+          check("runtime jump chips are controls for terminal incidents, host load, and memory protection", () => {
+            const chips = [...root.querySelectorAll('[aria-label="Agent and host summary by area"] button')];
+            return chips.length === 3
+              && chips.some(node => has(node, "Terminal incidents"))
+              && chips.some(node => has(node, "Host load"))
+              && chips.some(node => has(node, "Memory protection"));
           });
           check("every facet chip has readable text", () => {
             const chips = [...root.querySelectorAll('[aria-label="Health summary by area"] li')];
@@ -463,6 +479,22 @@
             check("a facet chip scrolls to its section", () => scroller().scrollTop > before);
             check("the jump moves keyboard focus to the section", () =>
               document.activeElement === section("outdated"));
+          }
+          for (const [chipLabel, targetId] of [
+            ["Terminal incidents", "health-section-terminal-incidents"],
+            ["Host load", "health-section-host-load"],
+            ["Memory protection", "health-section-host-relief"],
+          ]) {
+            scroller().scrollTop = 0;
+            await wait(40);
+            const chip = [...root.querySelectorAll('[aria-label="Agent and host summary by area"] button')]
+              .find(node => has(node, chipLabel));
+            const before = scroller().scrollTop;
+            chip.click();
+            const settleBy = Date.now() + 2500;
+            while (scroller().scrollTop <= before && Date.now() < settleBy) await wait(40);
+            check(`${chipLabel} chip scrolls to its target and moves keyboard focus`, () =>
+              scroller().scrollTop > before && document.activeElement === document.getElementById(targetId));
           }
 
           // ---- Accessibility -------------------------------------------------

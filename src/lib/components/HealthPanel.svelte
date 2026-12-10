@@ -106,7 +106,23 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
-  import { summarizeHealth, type HealthSummary, type HealthTone } from "../health/summary";
+  import {
+    summarizeHealth,
+    worstTone,
+    type HealthSummary,
+    type HealthTone,
+  } from "../health/summary";
+  import {
+    summarizeRuntimeHealth,
+    type RuntimeHealthSummary,
+  } from "../health/runtimeSummary";
+  import {
+    sessionLedgerStore,
+    terminalIncidentsStore,
+  } from "../health/terminalIncidents";
+  import { hostRelief } from "../health/hostRelief";
+  import { hostLoadStatus } from "../stores/hostLoadStore";
+  import { manviSteward } from "../stores/stewardStore";
   import PageBody from "./PageBody.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import type { SecretsReport } from "../secrets/types";
@@ -387,8 +403,29 @@
     });
   });
 
+  let runtimeSummary = $derived.by<RuntimeHealthSummary>(() =>
+    summarizeRuntimeHealth({
+      terminalIncidents: $terminalIncidentsStore,
+      sessionLedger: $sessionLedgerStore,
+      hostLoad: $hostLoadStatus,
+      steward: $manviSteward,
+      hostRelief: $hostRelief,
+    }),
+  );
+
+  let overallTone = $derived<HealthTone | null>(
+    summary ? worstTone([summary.tone, runtimeSummary.tone]) : null,
+  );
+  let overallClearClaimable = $derived(
+    Boolean(summary?.clearClaimable && runtimeSummary.clearClaimable),
+  );
+
   let facetById = $derived.by(
-    () => new Map((summary?.facets ?? []).map((facet) => [facet.id, facet])),
+    () =>
+      new Map([
+        ...(summary?.facets ?? []).map((facet) => [facet.id, facet] as const),
+        ...runtimeSummary.facets.map((facet) => [facet.id, facet] as const),
+      ]),
   );
 
   /** A section's tone, or null before there is a scan to have an opinion on. */
@@ -421,6 +458,9 @@
       "packages",
       "code-graph",
       "dead-code",
+      "terminal-incidents",
+      "host-load",
+      "host-relief",
     ]) {
       ids.add(id);
     }
@@ -1295,13 +1335,15 @@
            header width to say nothing new — and it was the long string that
            needed truncating. The card scrolls away and this does not, which is
            what the header badge is for; the full sentence stays on the title. -->
-      {#if summary}
+      {#if summary && overallTone}
         <span
           class="gp-chip shrink-0 first-letter:uppercase"
           data-kind="label"
-          data-tone={roleTone(summary.tone)}
-          title={summary.headline}
-        >{toneLabel(summary.tone)}</span>
+          data-tone={roleTone(overallTone)}
+          title={overallClearClaimable
+            ? summary.headline
+            : `${summary.headline} — ${runtimeSummary.headline}`}
+        >{toneLabel(overallTone)}</span>
       {/if}
       <!-- Open GitHub alerts keep a header badge of their own: it is the one
            state worth spending header room on, and its tint carries the worst
@@ -1527,7 +1569,13 @@
       {/if}
       {#if summary}
         <HealthSection id="summary">
-          <HealthSummaryCard {summary} rendered={renderedSections} />
+          <HealthSummaryCard
+            {summary}
+            {runtimeSummary}
+            {overallTone}
+            {overallClearClaimable}
+            rendered={renderedSections}
+          />
         </HealthSection>
       {/if}
       {@render githubFreshness()}
