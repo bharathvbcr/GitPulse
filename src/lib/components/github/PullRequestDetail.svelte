@@ -33,6 +33,12 @@
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
+  import { repoStore } from "../../stores/repoStore";
+  import { symbolNavigationStore } from "../../stores/symbolNavigationStore";
+  import { buildDevmap, refreshDevmap } from "../../codeintel/client";
+  import { isStaleSourceFreshness, resolveSymbolDefinitionResult } from "../../codeintel/inlineNavigation";
+  import { requestReveal } from "../../files/revealRequests";
+  import { untrack } from "svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
@@ -178,6 +184,120 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let rootEl: HTMLDivElement | undefined = $state();
+  let devmapNotice = $state<{
+    kind: "unavailable" | "stale_not_found";
+    symbolName: string;
+    reason: string;
+    busy: boolean;
+  } | null>(null);
+
+  function nearestScrollContainer(): HTMLElement | null {
+    return (rootEl?.closest?.(".gp-page") as HTMLElement | null) ?? null;
+  }
+
+  async function runPrDevmapAction(mode: "build" | "refresh") {
+    if (!devmapNotice || devmapNotice.busy) return;
+    devmapNotice = { ...devmapNotice, busy: true };
+    try {
+      const outcome = mode === "build" ? await buildDevmap(repoPath) : await refreshDevmap(repoPath);
+      if (outcome.ok) {
+        toastStore.success(mode === "build" ? "DevMap index built." : "DevMap index refreshed.");
+        devmapNotice = null;
+      } else {
+        const msg = outcome.error || `Failed to ${mode} DevMap index.`;
+        toastStore.error(msg);
+        devmapNotice = { ...devmapNotice, busy: false, reason: msg };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to ${mode} DevMap index.`;
+      toastStore.error(msg);
+      devmapNotice = { ...devmapNotice, busy: false, reason: msg };
+    }
+  }
+
+  async function handlePrSymbolClick(
+    symbolName: string,
+    context: { filePath: string; lineNumber: number },
+  ): Promise<void> {
+    if (!repoPath || !symbolName) return;
+    const result = await resolveSymbolDefinitionResult(repoPath, symbolName, context.filePath);
+    if (result.status === "unavailable") {
+      devmapNotice = {
+        kind: "unavailable",
+        symbolName,
+        reason: result.reason,
+        busy: false,
+      };
+      return;
+    }
+    if (result.status === "not_found") {
+      if (isStaleSourceFreshness(result.source_freshness)) {
+        devmapNotice = {
+          kind: "stale_not_found",
+          symbolName,
+          reason: result.source_freshness.reason || "DevMap index is behind the working tree.",
+          busy: false,
+        };
+      } else {
+        devmapNotice = null;
+        toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      }
+      return;
+    }
+
+    devmapNotice = null;
+    const scroller = nearestScrollContainer();
+    symbolNavigationStore.push({
+      repoPath,
+      tab: "work",
+      section: "remote",
+      filePath: context.filePath,
+      lineNumber: context.lineNumber > 0 ? context.lineNumber : undefined,
+      symbolName,
+      prContext: {
+        prNumber: number,
+        slug,
+        prTab: activeTab,
+        scrollTop: scroller?.scrollTop ?? 0,
+      },
+      sourceFreshness: result.source_freshness,
+      staleReason: result.source_freshness.reason ?? null,
+    });
+    requestReveal(result.definition.filePath, result.definition.line, 1);
+    repoStore.setActiveTab("code");
+  }
+
+  $effect(() => {
+    const pending = $symbolNavigationStore.pendingRestore;
+    const currentTab = $repoStore.activeTab;
+    if (
+      !pending ||
+      currentTab !== "work" ||
+      pending.origin.tab !== "work" ||
+      pending.origin.prContext?.prNumber !== number
+    ) {
+      return;
+    }
+    const { nonce, origin } = pending;
+    const targetScroll = origin.prContext.scrollTop;
+    const targetTab = origin.prContext.prTab ?? "files";
+    untrack(() => {
+      if (activeTab !== targetTab) {
+        selectTab(targetTab);
+      }
+      const applyScroll = () => {
+        const scroller = nearestScrollContainer();
+        if (scroller) scroller.scrollTop = targetScroll;
+        symbolNavigationStore.consumeRestore(nonce);
+      };
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(applyScroll);
+      } else {
+        applyScroll();
+      }
+    });
+  });
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -261,7 +381,7 @@
   });
 </script>
 
-<div data-pr-detail={number} class="mt-2 p-3 rounded-xl border border-edge bg-background/60 text-xs space-y-3">
+<div bind:this={rootEl} data-pr-detail={number} class="mt-2 p-3 rounded-xl border border-edge bg-background/60 text-xs space-y-3">
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
@@ -363,6 +483,48 @@
             </button>
           </div>
         {/if}
+        {#if devmapNotice}
+          <div
+            class="gp-notice flex items-center justify-between gap-2 font-sans"
+            data-tone="warn"
+            data-testid="pr-devmap-notice"
+            role="status"
+          >
+            <span class="min-w-0 truncate">
+              {#if devmapNotice.kind === "unavailable"}
+                DevMap unavailable for <code class="font-mono">{devmapNotice.symbolName}</code>: {devmapNotice.reason}
+              {:else}
+                No definition for <code class="font-mono">{devmapNotice.symbolName}</code> ({devmapNotice.reason})
+              {/if}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                data-testid="pr-devmap-action-btn"
+                disabled={devmapNotice.busy}
+                onclick={() => void runPrDevmapAction(devmapNotice?.kind === "unavailable" ? "build" : "refresh")}
+              >
+                {#if devmapNotice.busy}
+                  {devmapNotice.kind === "unavailable" ? "Building…" : "Refreshing…"}
+                {:else}
+                  {devmapNotice.kind === "unavailable" ? "Build DevMap" : "Refresh DevMap"}
+                {/if}
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="ghost"
+                onclick={() => (devmapNotice = null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -371,6 +533,7 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          onSymbolClick={handlePrSymbolClick}
         />
       {/if}
     {:else}

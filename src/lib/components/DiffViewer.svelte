@@ -354,19 +354,23 @@
   } from "../text/lineSearch";
   import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
   import {
+    buildDevmap,
     getImpactAtRung,
     getImpactLayeredMany,
     getNeighbors,
     cancelCodeintelQuery,
     newCodeintelCancelToken,
+    refreshDevmap,
     symbolsForFile,
   } from "../codeintel/client";
   import {
-    extractIdentifierAt,
+    extractIdentifierFromPointerEvent,
+    isStaleSourceFreshness,
     pickIdentifierOnLine,
-    resolveSymbolDefinition,
+    resolveSymbolDefinitionResult,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
+  import { symbolNavigationStore } from "../stores/symbolNavigationStore";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -1578,35 +1582,97 @@
 
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
+  let devmapJumpNotice = $state<{
+    kind: "unavailable" | "stale_not_found";
+    symbolName: string;
+    reason: string;
+    busy: boolean;
+  } | null>(null);
 
-  async function jumpToDiffSymbol(symbolName: string): Promise<void> {
+  async function runDevmapIndexAction(mode: "build" | "refresh"): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !devmapJumpNotice || devmapJumpNotice.busy) return;
+    devmapJumpNotice = { ...devmapJumpNotice, busy: true };
+    try {
+      const outcome = mode === "build" ? await buildDevmap(repo) : await refreshDevmap(repo);
+      if (outcome.ok) {
+        toastStore.success(mode === "build" ? "DevMap index built." : "DevMap index refreshed.");
+        devmapJumpNotice = null;
+      } else {
+        const msg = outcome.error || `Failed to ${mode} DevMap index.`;
+        toastStore.error(msg);
+        devmapJumpNotice = { ...devmapJumpNotice, busy: false, reason: msg };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to ${mode} DevMap index.`;
+      toastStore.error(msg);
+      devmapJumpNotice = { ...devmapJumpNotice, busy: false, reason: msg };
+    }
+  }
+
+  function activeDiffOriginLine(): number | undefined {
+    const firstSelectedIdx = selectedLines.size > 0 ? Math.min(...selectedLines) : -1;
+    if (firstSelectedIdx >= 0 && lines[firstSelectedIdx]) {
+      return lines[firstSelectedIdx].newNo ?? lines[firstSelectedIdx].oldNo;
+    }
+    return undefined;
+  }
+
+  async function jumpToDiffSymbol(symbolName: string, originLineNumber?: number): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
-    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
-    if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+    const result = await resolveSymbolDefinitionResult(repo, symbolName, currentPath);
+    if (result.status === "unavailable") {
+      devmapJumpNotice = {
+        kind: "unavailable",
+        symbolName,
+        reason: result.reason,
+        busy: false,
+      };
       return;
     }
-    requestReveal(resolved.filePath, resolved.line, 1);
-    repoStore.selectFilePath(resolved.filePath);
+    if (result.status === "not_found") {
+      if (isStaleSourceFreshness(result.source_freshness)) {
+        devmapJumpNotice = {
+          kind: "stale_not_found",
+          symbolName,
+          reason: result.source_freshness.reason || "DevMap index is behind the working tree.",
+          busy: false,
+        };
+      } else {
+        devmapJumpNotice = null;
+        toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      }
+      return;
+    }
+
+    devmapJumpNotice = null;
+    symbolNavigationStore.push({
+      repoPath: repo,
+      tab: "history",
+      section: "diff",
+      filePath: currentPath,
+      lineNumber: originLineNumber ?? activeDiffOriginLine(),
+      symbolName,
+      unifiedScroll,
+      splitScroll,
+      viewMode,
+      selectedLines: [...selectedLines],
+      sourceFreshness: result.source_freshness,
+      staleReason: result.source_freshness.reason ?? null,
+    });
+    requestReveal(result.definition.filePath, result.definition.line, 1);
     repoStore.setActiveTab("code");
   }
 
   function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const body =
-      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
-        ? line.content.slice(1)
-        : line.content;
-    const ident =
-      pickIdentifierOnLine(spanText, 1) ??
-      extractIdentifierAt(body, 1)?.name ??
-      pickIdentifierOnLine(body, 1);
+    const ident = extractIdentifierFromPointerEvent(event, spanText);
     if (!ident) return;
     event.preventDefault();
     event.stopPropagation();
-    void jumpToDiffSymbol(ident);
+    void jumpToDiffSymbol(ident.name, line.newNo ?? line.oldNo);
   }
 
   function activeDiffIdentifier(): string | null {
@@ -1619,6 +1685,30 @@
     if (currentHunkSymbol) return currentHunkSymbol;
     return null;
   }
+
+  // Restore exact diff scroll offsets and selected lines when returning from
+  // `FileViewer` via Back to Diff or `Alt+Left`.
+  $effect(() => {
+    const pending = $symbolNavigationStore.pendingRestore;
+    const activeTab = $repoStore.activeTab;
+    if (!pending || activeTab !== "history" || pending.origin.tab !== "history") return;
+    const { nonce, origin } = pending;
+    untrack(() => {
+      if (origin.viewMode) viewMode = origin.viewMode;
+      if (origin.selectedLines) selectedLines = new Set(origin.selectedLines);
+      if (typeof origin.unifiedScroll === "number") unifiedScroll = origin.unifiedScroll;
+      if (typeof origin.splitScroll === "number") splitScroll = origin.splitScroll;
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          if (typeof origin.unifiedScroll === "number") unifiedScroll = origin.unifiedScroll;
+          if (typeof origin.splitScroll === "number") splitScroll = origin.splitScroll;
+          symbolNavigationStore.consumeRestore(nonce);
+        });
+      } else {
+        symbolNavigationStore.consumeRestore(nonce);
+      }
+    });
+  });
 
   $effect(() => () => {
     if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
@@ -2788,6 +2878,53 @@
       {/if}
     </div>
   </div>
+
+  {#if devmapJumpNotice}
+    <div
+      class="gp-notice flex shrink-0 items-center justify-between gap-2 font-sans"
+      data-tone="warn"
+      data-testid="diff-devmap-notice"
+      role="status"
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+        <span class="truncate">
+          {#if devmapJumpNotice.kind === "unavailable"}
+            DevMap unavailable for <code class="font-mono">{devmapJumpNotice.symbolName}</code>: {devmapJumpNotice.reason}
+          {:else}
+            No definition for <code class="font-mono">{devmapJumpNotice.symbolName}</code> ({devmapJumpNotice.reason})
+          {/if}
+        </span>
+      </div>
+      <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="primary"
+          data-testid="diff-devmap-action-btn"
+          disabled={devmapJumpNotice.busy}
+          onclick={() => void runDevmapIndexAction(devmapJumpNotice?.kind === "unavailable" ? "build" : "refresh")}
+        >
+          {#if devmapJumpNotice.busy}
+            {devmapJumpNotice.kind === "unavailable" ? "Building…" : "Refreshing…"}
+          {:else}
+            {devmapJumpNotice.kind === "unavailable" ? "Build DevMap" : "Refresh DevMap"}
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="ghost"
+          aria-label="Dismiss DevMap notice"
+          onclick={() => (devmapJumpNotice = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
+  {/if}
 
   {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
     <div

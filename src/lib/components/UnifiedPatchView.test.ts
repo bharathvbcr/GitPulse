@@ -24,4 +24,11 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("wires Cmd/Ctrl+click symbol jump via shared pointer-coordinate extractor", () => {
+    expect(source).toContain("extractIdentifierFromPointerEvent");
+    expect(source).toContain("onSymbolClick");
+    expect(source).toContain("data-diff-line-text");
+    expect(source).toContain("handlePatchLineClick");
+  });
 });

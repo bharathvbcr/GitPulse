@@ -23,6 +23,7 @@
   import { SvelteSet } from "svelte/reactivity";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { symbolNavigationStore } from "../stores/symbolNavigationStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
@@ -206,6 +207,25 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+
+  $effect(() => {
+    const pending = $symbolNavigationStore.pendingRestore;
+    if (
+      !pending ||
+      $repoStore.activeTab !== "work" ||
+      pending.origin.tab !== "work" ||
+      pending.origin.section !== "remote" ||
+      !pending.origin.prContext
+    ) {
+      return;
+    }
+    const targetPr = pending.origin.prContext.prNumber;
+    untrack(() => {
+      if (expandedPr !== targetPr) {
+        expandedPr = targetPr;
+      }
+    });
+  });
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
