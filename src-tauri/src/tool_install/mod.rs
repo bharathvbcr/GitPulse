@@ -11,6 +11,7 @@
 
 pub mod components;
 pub mod release;
+pub mod sidecar;
 
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
@@ -135,6 +136,8 @@ pub enum ToolLookup {
     ExplicitEnv,
     /// Binary path from persisted `tools.json`.
     SavedConfig,
+    /// Tauri `externalBin` sidecar bundled inside the Waylode app.
+    BundledSidecar,
     PathSearch,
     Missing,
     /// `GITPULSE_*_BIN` is set but does not name a file — search stopped.
@@ -145,6 +148,7 @@ pub enum ToolLookup {
 #[serde(rename_all = "snake_case")]
 pub enum InstallRung {
     AlreadyOnPath,
+    BundledSidecar,
     PrebuiltRelease,
     ToolchainRemote,
     LocalCheckout,
@@ -746,15 +750,26 @@ pub fn assess_ladder_for_status(tool: ExternalTool) -> LadderAssessment {
 }
 
 fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessment {
-    let on_path = match tool {
-        ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
-        ExternalTool::Manvi => crate::harness::sidecar::resolve_binary(),
+    let bundled = sidecar::resolve_bundled_sidecar(tool.as_str());
+    let resolved = match tool {
+        ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| {
+            let is_bundled = r.lookup == crate::devmap::cli::DevmapLookup::BundledSidecar;
+            (r.path, is_bundled)
+        }),
+        ExternalTool::Manvi => crate::harness::sidecar::resolve_binary().map(|p| {
+            let is_bundled = bundled.as_deref() == Some(p.as_str())
+                && tool.env_bin_override().is_none()
+                && tool_config::saved_binary(tool).is_none();
+            (p, is_bundled)
+        }),
     };
+    let on_path = resolved.as_ref().is_some_and(|(_, is_bundled)| !is_bundled);
+    let resolved_bundled = resolved.as_ref().is_some_and(|(_, is_bundled)| *is_bundled);
 
     let mut rungs = Vec::new();
 
-    // Rung 1 — already present
-    rungs.push(if on_path.is_some() {
+    // Rung 1 — already present (env, saved config, or PATH)
+    rungs.push(if on_path {
         RungStatus {
             rung: InstallRung::AlreadyOnPath,
             available: true,
@@ -772,6 +787,28 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
             )),
             command: None,
             cost: "nothing".into(),
+        }
+    });
+
+    // Rung 2 — bundled Tauri externalBin sidecar inside the app bundle
+    rungs.push(if bundled.is_some() {
+        RungStatus {
+            rung: InstallRung::BundledSidecar,
+            available: true,
+            block: None,
+            command: None,
+            cost: "bundled".into(),
+        }
+    } else {
+        RungStatus {
+            rung: InstallRung::BundledSidecar,
+            available: false,
+            block: Some(format!(
+                "{} is not bundled in this Waylode build",
+                tool.as_str()
+            )),
+            command: None,
+            cost: "bundled".into(),
         }
     });
 
@@ -877,8 +914,10 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         },
     });
 
-    let selected = if on_path.is_some() {
+    let selected = if on_path {
         Some(InstallRung::AlreadyOnPath)
+    } else if resolved_bundled {
+        Some(InstallRung::BundledSidecar)
     } else {
         rungs
             .iter()
@@ -1018,6 +1057,27 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
         };
     }
 
+    // Bundled Tauri externalBin sidecar next to the Waylode executable.
+    if let Some(path) = sidecar::resolve_bundled_sidecar(tool.as_str()) {
+        let version = probe_version(&path, tool);
+        return ToolStatus {
+            tool,
+            installed: true,
+            path: Some(path),
+            lookup: ToolLookup::BundledSidecar,
+            version,
+            reason: None,
+            source_checkout: source.map(|p| p.display().to_string()),
+            install_ready,
+            install_block,
+            install_command,
+            selected_rung: Some(InstallRung::BundledSidecar),
+            ladder: ladder.rungs,
+            stale_config,
+            disabled: false,
+        };
+    }
+
     let resolved = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary_uncached()
             .ok()
@@ -1054,7 +1114,7 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
         lookup: ToolLookup::Missing,
         version: None,
         reason: Some(format!(
-            "{} is not installed (searched env, saved config, PATH; set {} or run setup)",
+            "{} is not installed (searched env, saved config, bundled sidecars, PATH; set {} or run setup)",
             tool.as_str(),
             tool.env_bin()
         )),
@@ -1251,7 +1311,12 @@ fn install_inner(
     }
 
     let assessment = assess_ladder(tool);
-    if assessment.selected == Some(InstallRung::AlreadyOnPath) && preferred.is_none() {
+    if matches!(
+        assessment.selected,
+        Some(InstallRung::AlreadyOnPath | InstallRung::BundledSidecar)
+    ) && preferred.is_none()
+    {
+        let selected_rung = assessment.selected;
         let status = resolve_status(tool);
         return InstallOutcome {
             tool,
@@ -1260,14 +1325,18 @@ fn install_inner(
             lookup: Some(status.lookup),
             version: status.version,
             source_used: status.source_checkout,
-            command: "already installed".into(),
+            command: if selected_rung == Some(InstallRung::BundledSidecar) {
+                "bundled with Waylode".into()
+            } else {
+                "already installed".into()
+            },
             exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
             cancelled: false,
             reason: None,
-            rung: Some(InstallRung::AlreadyOnPath),
+            rung: selected_rung,
             reason_kind: None,
         };
     }
@@ -1324,7 +1393,7 @@ fn install_inner(
     }
 
     match rung {
-        InstallRung::AlreadyOnPath => {
+        InstallRung::AlreadyOnPath | InstallRung::BundledSidecar => {
             let status = resolve_status(tool);
             InstallOutcome {
                 tool,
@@ -1333,7 +1402,11 @@ fn install_inner(
                 lookup: Some(status.lookup),
                 version: status.version,
                 source_used: status.source_checkout,
-                command: "already installed".into(),
+                command: if rung == InstallRung::BundledSidecar {
+                    "bundled with Waylode".into()
+                } else {
+                    "already installed".into()
+                },
                 exit_code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
@@ -1477,7 +1550,47 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     let mut build_rung = rung;
     let mut source_used: Option<String> = None;
 
-    if rung == InstallRung::PrebuiltRelease {
+    if rung == InstallRung::BundledSidecar {
+        let all_bundled = DEVCOUNCIL_ANALYSIS_CRATES
+            .iter()
+            .all(|spec| sidecar::resolve_bundled_sidecar(spec.id).is_some());
+        if all_bundled {
+            let status = resolve_status(ExternalTool::Devmap);
+            return InstallOutcome {
+                tool: ExternalTool::Devmap,
+                ok: status.installed,
+                binary: status.path,
+                lookup: Some(status.lookup),
+                version: status.version,
+                source_used: None,
+                command: "bundled with Waylode".into(),
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                cancelled: false,
+                reason: None,
+                rung: Some(InstallRung::BundledSidecar),
+                reason_kind: None,
+            };
+        }
+        build_rung = assessment
+            .rungs
+            .iter()
+            .find(|r| {
+                r.available
+                    && matches!(
+                        r.rung,
+                        InstallRung::PrebuiltRelease
+                            | InstallRung::ToolchainRemote
+                            | InstallRung::LocalCheckout
+                    )
+            })
+            .map(|r| r.rung)
+            .unwrap_or(InstallRung::ToolchainRemote);
+    }
+
+    if build_rung == InstallRung::PrebuiltRelease {
         emit_progress(
             ExternalTool::Devmap,
             "installing 1/4: devmap (prebuilt release)…",
@@ -3449,5 +3562,116 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecar_resolves_ahead_of_path_and_yields_to_env_and_saved_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = crate::harness::sidecar::test_serial();
+        let dir = TempDir::new().unwrap();
+        let bundled_dir = dir.path().join("bundle");
+        let saved_dir = dir.path().join("saved");
+        let env_dir = dir.path().join("env");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        fs::create_dir_all(&saved_dir).unwrap();
+        fs::create_dir_all(&env_dir).unwrap();
+
+        let write_fake = |parent: &Path, name: &str, version: &str| {
+            let p = parent.join(name);
+            fs::write(&p, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let bundled_devmap = write_fake(&bundled_dir, "devmap", "devmap 0.2.5-bundled");
+        let bundled_manvi = write_fake(&bundled_dir, "manvi", "manvi version 0.2.5-bundled");
+        let saved_devmap = write_fake(&saved_dir, "devmap", "devmap 0.2.5-saved");
+        let env_devmap = write_fake(&env_dir, "devmap", "devmap 0.2.5-env");
+
+        let cfg = dir.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        let _sidecar_guard =
+            sidecar::TestBundledSidecarDir::with_env_guard(&serial, Some(bundled_dir));
+
+        // 1. Without env or saved config, bundled sidecars win offline.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .remove("WAYLODE_DEVMAP_BIN")
+                .remove("GITPULSE_DEVMAP_BIN")
+                .remove("WAYLODE_MANVI_BIN")
+                .remove("GITPULSE_MANVI_BIN")
+                .invalidating(crate::tool_config::invalidate_cache)
+                .invalidating(tool_capability::invalidate_all)
+                .invalidating(invalidate_ladder_cache);
+
+            let devmap_status = resolve_status(ExternalTool::Devmap);
+            assert!(devmap_status.installed);
+            assert_eq!(devmap_status.lookup, ToolLookup::BundledSidecar);
+            assert_eq!(
+                devmap_status.selected_rung,
+                Some(InstallRung::BundledSidecar)
+            );
+            assert_eq!(
+                devmap_status.path.as_deref(),
+                Some(bundled_devmap.to_string_lossy().as_ref())
+            );
+
+            let manvi_status = resolve_status(ExternalTool::Manvi);
+            assert!(manvi_status.installed);
+            assert_eq!(manvi_status.lookup, ToolLookup::BundledSidecar);
+            assert_eq!(
+                manvi_status.selected_rung,
+                Some(InstallRung::BundledSidecar)
+            );
+            assert_eq!(
+                manvi_status.path.as_deref(),
+                Some(bundled_manvi.to_string_lossy().as_ref())
+            );
+        }
+
+        // 2. Saved config overrides bundled sidecar.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .remove("WAYLODE_DEVMAP_BIN")
+                .remove("GITPULSE_DEVMAP_BIN")
+                .invalidating(crate::tool_config::invalidate_cache)
+                .invalidating(tool_capability::invalidate_all)
+                .invalidating(invalidate_ladder_cache);
+
+            crate::tool_config::set_binary(
+                ExternalTool::Devmap,
+                saved_devmap.to_string_lossy().as_ref(),
+            )
+            .unwrap();
+            let status = resolve_status(ExternalTool::Devmap);
+            assert!(status.installed);
+            assert_eq!(status.lookup, ToolLookup::SavedConfig);
+            assert_eq!(
+                status.path.as_deref(),
+                Some(saved_devmap.to_string_lossy().as_ref())
+            );
+        }
+
+        // 3. Explicit env override wins over both saved config and bundled sidecar.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .set("WAYLODE_DEVMAP_BIN", &env_devmap)
+                .invalidating(crate::tool_config::invalidate_cache)
+                .invalidating(tool_capability::invalidate_all)
+                .invalidating(invalidate_ladder_cache);
+
+            let status = resolve_status(ExternalTool::Devmap);
+            assert!(status.installed);
+            assert_eq!(status.lookup, ToolLookup::ExplicitEnv);
+            assert_eq!(
+                status.path.as_deref(),
+                Some(env_devmap.to_string_lossy().as_ref())
+            );
+        }
     }
 }

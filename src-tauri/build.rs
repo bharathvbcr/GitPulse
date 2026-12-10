@@ -107,6 +107,7 @@ fn build_tauri() {
     // handler registration so a new command cannot be forgotten here, and
     // arrives denied until a capability grants it.
     println!("cargo:rerun-if-changed=src/lib.rs");
+    prepare_external_bins();
     let lib_rs = std::fs::read_to_string("src/lib.rs")
         .unwrap_or_else(|error| panic!("cannot read src/lib.rs for the app ACL: {error}"));
     let commands: Vec<&'static str> = app_commands::handler_commands(&lib_rs)
@@ -120,6 +121,72 @@ fn build_tauri() {
             .windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest()),
     )
     .unwrap_or_else(|error| panic!("error found during tauri-build: {error}"));
+}
+
+/// Ensures every `bundle.externalBin` sidecar declared for the current target
+/// exists before `tauri_build::try_build` validates them.
+///
+/// Release builds set `WAYLODE_REQUIRE_SIDECARS=1`, which strictly requires
+/// every expected binary in `src-tauri/binaries/` to exist and be non-empty.
+/// Local developer and CI check/test builds without that flag synthesize 0-byte
+/// placeholders so `cargo check`/`clippy`/`test` succeed without precompiling
+/// companion CLIs; runtime resolution strictly rejects 0-byte files.
+#[cfg(feature = "gui")]
+fn prepare_external_bins() {
+    println!("cargo:rerun-if-env-changed=WAYLODE_REQUIRE_SIDECARS");
+    println!("cargo:rerun-if-changed=binaries");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=tauri.macos.conf.json");
+    println!("cargo:rerun-if-changed=tauri.linux.conf.json");
+
+    let target = std::env::var("TARGET").expect("TARGET env var must be set by Cargo");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let require_real = std::env::var("WAYLODE_REQUIRE_SIDECARS").as_deref() == Ok("1");
+    let ext = if target_os == "windows" { ".exe" } else { "" };
+
+    let mut sidecars = vec!["devmap", "dcstore", "dcverify", "dcgrep"];
+    if matches!(target_os.as_str(), "macos" | "linux") {
+        sidecars.push("manvi");
+    }
+
+    let binaries_dir = std::path::Path::new("binaries");
+    if !require_real {
+        std::fs::create_dir_all(binaries_dir)
+            .unwrap_or_else(|error| panic!("cannot create src-tauri/binaries: {error}"));
+    }
+
+    for name in sidecars {
+        let path = binaries_dir.join(format!("{name}-{target}{ext}"));
+        if require_real {
+            let meta = std::fs::metadata(&path).unwrap_or_else(|error| {
+                panic!(
+                    "WAYLODE_REQUIRE_SIDECARS=1 but expected sidecar src-tauri/{} is missing ({error}). \
+                     Run `node scripts/build-sidecars.mjs --target {target}` first.",
+                    path.display()
+                )
+            });
+            if !meta.is_file() || meta.len() == 0 {
+                panic!(
+                    "WAYLODE_REQUIRE_SIDECARS=1 but src-tauri/{} is empty or not a regular file. \
+                     Run `node scripts/build-sidecars.mjs --target {target}` first.",
+                    path.display()
+                );
+            }
+        } else if !path.exists() {
+            match std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!(
+                    "cannot create placeholder sidecar src-tauri/{}: {error}",
+                    path.display()
+                ),
+            }
+        }
+    }
 }
 
 /// Gives every Windows MSVC artifact of this crate an application manifest

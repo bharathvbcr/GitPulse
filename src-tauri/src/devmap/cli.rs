@@ -117,6 +117,8 @@ pub enum DevmapLookup {
     ExplicitEnv,
     /// Path from persisted `tools.json`.
     SavedConfig,
+    /// Tauri `externalBin` sidecar bundled inside the Waylode app.
+    BundledSidecar,
     PathSearch,
     #[cfg(test)]
     TestOverride,
@@ -546,6 +548,14 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
             lookup: DevmapLookup::SavedConfig,
         });
     }
+    if crate::tool_install::sidecar::resolve_bundled_sidecar("devmap").as_deref()
+        == Some(path.as_str())
+    {
+        return Ok(ResolvedDevmap {
+            path,
+            lookup: DevmapLookup::BundledSidecar,
+        });
+    }
     Ok(ResolvedDevmap {
         path,
         lookup: DevmapLookup::PathSearch,
@@ -587,6 +597,12 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
         return Ok(ResolvedDevmap {
             path: saved,
             lookup: DevmapLookup::SavedConfig,
+        });
+    }
+    if let Some(bundled) = crate::tool_install::sidecar::resolve_bundled_sidecar("devmap") {
+        return Ok(ResolvedDevmap {
+            path: bundled,
+            lookup: DevmapLookup::BundledSidecar,
         });
     }
     let bin_name = if cfg!(windows) {

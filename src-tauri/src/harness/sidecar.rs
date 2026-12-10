@@ -1265,6 +1265,9 @@ pub fn resolve_binary_uncached() -> Option<String> {
     {
         return Some(saved);
     }
+    if let Some(bundled) = crate::tool_install::sidecar::resolve_bundled_sidecar("manvi") {
+        return Some(bundled);
+    }
     let bin_name = if cfg!(windows) { "manvi.exe" } else { "manvi" };
     if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
         let candidate = app_bin.join(bin_name);
@@ -2033,9 +2036,10 @@ fn spawn_with_profile(
             return Err(e);
         }
     };
+    let host_bins = crate::tool_install::components::verified_host_binaries();
+    host_bins.apply_to_command(&mut command);
     if let Some(profile) = profile {
-        let store = crate::tool_install::components::verified_store_binary();
-        attach_workbench(&mut command, &dir, profile, store.as_deref());
+        attach_workbench(&mut command, &dir, profile, host_bins.store.as_deref());
     }
     // Its own process group, and registered, so this long-lived child dies
     // with us rather than outliving the app that started it.
@@ -2365,11 +2369,17 @@ fn spawn_hosted(
                     ),
                     _ => None,
                 };
-                let store = crate::tool_install::components::verified_store_binary();
+                let host_bins = crate::tool_install::components::verified_host_binaries();
                 let mut command =
                     serve_command(&binary, &plan.paths.dir, selection, claude.as_ref())
                         .map_err(|e| HostedFailure::Fallback(e.message()))?;
-                attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
+                host_bins.apply_to_command(&mut command);
+                attach_workbench(
+                    &mut command,
+                    &plan.paths.dir,
+                    profile,
+                    host_bins.store.as_deref(),
+                );
                 command
                     .arg("--listen")
                     .arg(&plan.paths.socket)

@@ -26,12 +26,14 @@ export type DevcouncilInAppPreset = "devmap" | "analysis";
 export type ToolLookup =
   | "explicit_env"
   | "saved_config"
+  | "bundled_sidecar"
   | "path_search"
   | "missing"
   | "explicit_missing";
 
 export type InstallRung =
   | "already_on_path"
+  | "bundled_sidecar"
   | "prebuilt_release"
   | "toolchain_remote"
   | "local_checkout";
@@ -165,7 +167,9 @@ export async function getExternalToolsStatus(): Promise<ToolsStatus> {
 
 export function bestInstallRung(ladder: LadderAssessment | null): InstallRung | null {
   if (!ladder) return null;
-  const available = ladder.rungs.find((r) => r.available && r.rung !== "already_on_path");
+  const available = ladder.rungs.find(
+    (r) => r.available && r.rung !== "already_on_path" && r.rung !== "bundled_sidecar",
+  );
   return available?.rung ?? null;
 }
 
@@ -256,7 +260,12 @@ export function toolStatusSummary(status: ToolStatus): string {
   if (status.installed) {
     const where = status.path ?? "unknown path";
     const ver = status.version ? ` · ${status.version}` : "";
-    const via = status.lookup === "saved_config" ? " (saved config)" : "";
+    const via =
+      status.lookup === "saved_config"
+        ? " (saved config)"
+        : status.lookup === "bundled_sidecar"
+          ? " (bundled)"
+          : "";
     return `${where}${via}${ver}`;
   }
   return status.reason ?? `${status.tool} is not installed`;

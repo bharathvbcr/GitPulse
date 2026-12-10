@@ -95,6 +95,10 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
     title: "Already installed",
     detail: "Resolved from environment override, saved config, or PATH",
   },
+  bundled_sidecar: {
+    title: "Bundled with Waylode",
+    detail: "Verified companion binary shipped inside the Waylode app bundle",
+  },
   prebuilt_release: {
     title: "Prebuilt release",
     detail: "Checksum-verified archive downloaded into Waylode's bin folder",

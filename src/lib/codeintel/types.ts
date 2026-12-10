@@ -489,7 +489,12 @@ export interface CodeintelLayeredImpact {
   blast_radius: CodeintelBlastRadius;
 }
 
-export type DevmapLookup = "explicit_env" | "saved_config" | "path_search" | "test_override";
+export type DevmapLookup =
+  | "explicit_env"
+  | "saved_config"
+  | "bundled_sidecar"
+  | "path_search"
+  | "test_override";
 
 export interface DevmapBuildOutcome {
   ok: boolean;
