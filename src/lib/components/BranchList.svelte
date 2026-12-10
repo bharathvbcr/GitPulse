@@ -1438,6 +1438,7 @@
      in AccessibleTree's viewport below; the toolbar, merge button, filter
      input and quick filter chips sit outside that tree, inside this region.
      The region intercepts Escape to clear the search and close the menu. -->
+<!-- Justified: the region only intercepts Escape bubbling from the search input and tree to clear the search and close the menu; it is not focusable itself, so no tabindex suppression is needed. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   bind:this={treeEl}
