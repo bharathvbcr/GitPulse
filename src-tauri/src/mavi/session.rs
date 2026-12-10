@@ -17,7 +17,7 @@ use super::wire::{self, Signal};
 use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -151,6 +151,13 @@ struct LineOutcome {
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
+/// Git ODB tree OIDs recorded at the start and end of one local Mavi turn.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnTrees {
+    pub start_tree_oid: String,
+    pub end_tree_oid: Option<String>,
+}
+
 struct Core {
     mode: String,
     ring: VecDeque<MaviEntry>,
@@ -165,6 +172,8 @@ struct Core {
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
     baseline: Option<Fingerprint>,
+    /// Per-turn Git ODB tree OIDs for local sessions (`turn -> (start_tree_oid, end_tree_oid)`).
+    turn_trees: HashMap<u32, TurnTrees>,
     /// The thread's remote directory is outside Git, so its turns have no
     /// fingerprint by design: no "not tracked" note each turn.
     no_repo: bool,
@@ -342,6 +351,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_trees: HashMap::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -483,6 +493,7 @@ impl Session {
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
+                turn_trees: HashMap::new(),
                 no_repo: false,
                 last_activity_ms: now,
                 exit: None,
@@ -900,6 +911,7 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let start_tree_oid = capture_local_turn_tree(&self.target);
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -914,7 +926,17 @@ impl Session {
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
-            core.turns
+            let turn = core.turns;
+            if let Some(tree_oid) = start_tree_oid {
+                core.turn_trees.insert(
+                    turn,
+                    TurnTrees {
+                        start_tree_oid: tree_oid,
+                        end_tree_oid: None,
+                    },
+                );
+            }
+            turn
         };
         let mut note = json!({
             "text": text.trim_end(),
@@ -1656,6 +1678,16 @@ impl Session {
         }
     }
 
+    /// Returns the recorded Git ODB start/end tree OIDs for `turn`, if any.
+    pub(crate) fn turn_trees(&self, turn: u32) -> Option<TurnTrees> {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .turn_trees
+            .get(&turn)
+            .cloned()
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1669,6 +1701,13 @@ impl Session {
         let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let end_tree_oid = capture_local_turn_tree(&target);
+            if let Some(tree_oid) = end_tree_oid {
+                let mut core = me.core.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = core.turn_trees.get_mut(&turn) {
+                    entry.end_tree_oid = Some(tree_oid);
+                }
+            }
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1689,6 +1728,19 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Captures a private-index Git ODB tree OID for a local Mavi worktree.
+/// Returns `None` for SSH remote threads (remote ODB writes are out of scope)
+/// or if capture cannot run (e.g. non-git directory or parked merge).
+fn capture_local_turn_tree(target: &MaviTarget) -> Option<String> {
+    let MaviTarget::Local { root } = target else {
+        return None;
+    };
+    let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+    crate::engine::turn_checkpoint::capture_worktree_tree(std::path::Path::new(root), &cfg)
+        .ok()
+        .map(|cap| cap.tree_oid)
 }
 
 /// What a turn starts from, given the fingerprint read before it: the

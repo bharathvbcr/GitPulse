@@ -143,6 +143,7 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(body).toContain('data-testid="mavi-change-open-explorer"');
     expect(body).toContain('data-testid="mavi-change-open-diff"');
     expect(body).toContain('data-testid="mavi-change-open-editor"');
+    expect(body).toContain('data-testid="embedded-diff-viewer"');
     expect(body).toContain("Open in Explorer");
     expect(body).toContain("Open in Diff");
     expect(body).toContain("Open in editor");
@@ -151,5 +152,56 @@ describe("MaviChanges cross-worktree actions", () => {
     expect(source).toContain("let canOpen = $derived(Boolean(root));");
     expect(source).not.toContain("root === $currentRepoPath");
     expect(source).toContain("openInPreferredEditor(root, change.path, { line })");
+    expect(source).not.toContain("MaviHunks");
+
+    // SSH remote threads display an explicit read-only HEAD fallback indicator
+    const remoteRender = render(MaviChanges, {
+      props: {
+        thread,
+        root: null,
+        sessionId: "sess-ssh",
+        remote: true,
+        focus: "src/app.ts",
+        onHide: () => {},
+      },
+    });
+    expect(remoteRender.body).toContain('data-testid="mavi-ssh-head-fallback-indicator"');
+  });
+
+  it("preserves compact preview in MaviApproval with an action to open the full diff", () => {
+    const editTool: ToolItem = {
+      kind: "tool",
+      id: "tool-edit-1",
+      turn: 1,
+      name: "Edit",
+      input: {
+        file_path: "/repo/src/main.ts",
+        old_string: "const x = 1;",
+        new_string: "const x = 2;",
+      },
+      partialInput: "",
+      status: "running",
+      result: "",
+      patch: null,
+      parentId: null,
+      approval: {
+        requestId: "req-edit-1",
+        state: "open",
+        reason: null,
+      },
+      background: false,
+      startedAt: null,
+    };
+
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: editTool,
+        root: "/repo",
+        onAnswer: async () => {},
+        onOpenFile: () => {},
+      },
+    });
+    expect(body).toContain('data-testid="mavi-approval-open-full-diff"');
+    expect(body).toContain("Open full diff");
   });
 });

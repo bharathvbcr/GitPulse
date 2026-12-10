@@ -79,7 +79,10 @@ export const maviClient = {
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
-  fileDiff: (id: string, path: string) => invoke<MaviFileDiff>("cmd_mavi_file_diff", { id, path }),
+  fileDiff: (id: string, path: string, turn?: number | null) =>
+    invoke<MaviFileDiff>("cmd_mavi_file_diff", turn !== undefined && turn !== null ? { id, path, turn } : { id, path }),
+  turnFileContent: (id: string, path: string, turn?: number | null) =>
+    invoke<string | null>("cmd_mavi_turn_file_content", { id, path, turn: turn ?? null }),
   sshHosts: () => invoke<string[]>("cmd_mavi_ssh_hosts"),
   sshProbe: (host: string, dir: string) => invoke<MaviProbe>("cmd_mavi_ssh_probe", { host, dir }),
   conversationCheck: (repoPath: string, conversationId: string) =>
