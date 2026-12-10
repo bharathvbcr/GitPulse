@@ -113,10 +113,8 @@ fn read_only_store_degrades_cleanly_to_in_memory_rate_governor() {
         std::fs::set_permissions(db_path.parent().unwrap(), dir_perms).unwrap();
     }
 
-    let degraded = ProviderScheduler::open_with_governor(
-        &db_path,
-        RateGovernor::new(Default::default()),
-    );
+    let degraded =
+        ProviderScheduler::open_with_governor(&db_path, RateGovernor::new(Default::default()));
     // Even if running as root in some containers where chmod 0444 is writable,
     // verify the scheduler operates cleanly without panicking and tracks state.
     let delay = degraded.record_rate_limit("codex", Some(Duration::from_secs(5)), Some("429"));
@@ -168,7 +166,14 @@ fn worktree_handoff_locking_prevents_concurrent_handoffs() {
 #[test]
 fn permission_mode_mapping_never_escalates_bypass_and_guards_ssh() {
     // Standard local modes map safely to Codex without acknowledgement.
-    for mode in ["inspect", "ask", "edit", "plan", "preapproved", "auto_review"] {
+    for mode in [
+        "inspect",
+        "ask",
+        "edit",
+        "plan",
+        "preapproved",
+        "auto_review",
+    ] {
         let mapped = map_permission_mode_for_fallback(mode, "codex", false, true)
             .expect("standard mode should map to codex");
         assert_eq!(mapped.mode, mode);

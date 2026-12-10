@@ -11,7 +11,9 @@
 //! in-memory [`RateGovernor`] behavior without failing callers.
 
 use super::intake;
-use super::rate_governor::{RateGovernor, RateLimitWait, RatePermit, DEFAULT_PROVIDER_MAX_CONCURRENT};
+use super::rate_governor::{
+    RateGovernor, RateLimitWait, RatePermit, DEFAULT_PROVIDER_MAX_CONCURRENT,
+};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -366,10 +368,7 @@ pub struct WorktreeHandoffGuard {
 
 impl Drop for WorktreeHandoffGuard {
     fn drop(&mut self) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.active_handoffs.remove(&self.worktree_root);
     }
 }
@@ -437,7 +436,10 @@ impl ProviderScheduler {
         match open_and_migrate_rw(&path) {
             Ok(conn) => {
                 if let Err(err) = load_state_from_conn(&conn, &mut inner) {
-                    log::warn!("provider_scheduler: failed to load state from {}: {err}", path.display());
+                    log::warn!(
+                        "provider_scheduler: failed to load state from {}: {err}",
+                        path.display()
+                    );
                     inner.degraded_in_memory = true;
                 }
             }
@@ -564,7 +566,10 @@ impl ProviderScheduler {
             rec.updated_at_ms = now;
             let rec_clone = rec.clone();
             persist_provider_record(&mut guard, &key, &rec_clone);
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -592,7 +597,10 @@ impl ProviderScheduler {
             rec.updated_at_ms = now;
             let rec_clone = rec.clone();
             persist_provider_record(&mut guard, &key, &rec_clone);
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -614,7 +622,10 @@ impl ProviderScheduler {
             rec.updated_at_ms = now;
             let rec_clone = rec.clone();
             persist_provider_record(&mut guard, &key, &rec_clone);
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -647,7 +658,10 @@ impl ProviderScheduler {
                     persist_meta(&mut guard, "global_paused", if paused { "1" } else { "0" });
                 }
             }
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -708,11 +722,7 @@ impl ProviderScheduler {
     }
 
     /// Toggles `auto_resume` for an existing thread's resume job.
-    pub fn set_thread_auto_resume(
-        &self,
-        thread_key: &str,
-        auto_resume: bool,
-    ) -> Option<ResumeJob> {
+    pub fn set_thread_auto_resume(&self, thread_key: &str, auto_resume: bool) -> Option<ResumeJob> {
         let job_id = format!("resume:{thread_key}");
         let now = now_ms();
         let (updated, snapshot, emitter) = {
@@ -751,7 +761,9 @@ impl ProviderScheduler {
         let (result, snapshot, emitter) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(job) = guard.jobs.get_mut(&job_id) else {
-                return Err(format!("No scheduled resume job found for thread '{thread_key}'."));
+                return Err(format!(
+                    "No scheduled resume job found for thread '{thread_key}'."
+                ));
             };
             if job.attempt >= job.max_attempts {
                 job.status = ResumeJobStatus::Exhausted;
@@ -814,7 +826,10 @@ impl ProviderScheduler {
                     persist_resume_job(&mut guard, &cloned);
                 }
             }
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -837,7 +852,10 @@ impl ProviderScheduler {
                 let cloned = job.clone();
                 persist_resume_job(&mut guard, &cloned);
             }
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -859,23 +877,23 @@ impl ProviderScheduler {
         let (snapshot, emitter) = {
             let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let defaults = default_fallback_policies();
-            let entry = guard
-                .policies
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    defaults.get(&key).cloned().unwrap_or(FallbackPolicy {
-                        primary_backend: key.clone(),
-                        auto_fallback_enabled: false,
-                        targets: Vec::new(),
-                    })
-                });
+            let entry = guard.policies.entry(key.clone()).or_insert_with(|| {
+                defaults.get(&key).cloned().unwrap_or(FallbackPolicy {
+                    primary_backend: key.clone(),
+                    auto_fallback_enabled: false,
+                    targets: Vec::new(),
+                })
+            });
             entry.auto_fallback_enabled = auto_fallback_enabled;
             if let Some(next_targets) = targets {
                 entry.targets = next_targets;
             }
             let policy_clone = entry.clone();
             persist_fallback_policy(&mut guard, &policy_clone, now);
-            (build_snapshot(&self.governor, &guard, now), guard.emitter.clone())
+            (
+                build_snapshot(&self.governor, &guard, now),
+                guard.emitter.clone(),
+            )
         };
 
         if let Some(emit) = emitter {
@@ -936,10 +954,7 @@ impl ProviderScheduler {
                     && !job.paused
                     && job.attempt < job.max_attempts
                     && job.resume_at_ms <= at_ms
-                    && !guard
-                        .providers
-                        .get(&job.provider)
-                        .is_some_and(|p| p.paused)
+                    && !guard.providers.get(&job.provider).is_some_and(|p| p.paused)
             })
             .cloned()
             .collect()
@@ -1220,7 +1235,10 @@ fn load_state_from_conn(conn: &Connection, inner: &mut SchedulerInner) -> Result
     Ok(())
 }
 
-fn with_rw_conn(inner: &mut SchedulerInner, op: impl FnOnce(&Connection) -> Result<(), rusqlite::Error>) {
+fn with_rw_conn(
+    inner: &mut SchedulerInner,
+    op: impl FnOnce(&Connection) -> Result<(), rusqlite::Error>,
+) {
     if inner.degraded_in_memory {
         return;
     }
@@ -1306,7 +1324,11 @@ fn persist_resume_job(inner: &mut SchedulerInner, job: &ResumeJob) {
     });
 }
 
-fn persist_fallback_policy(inner: &mut SchedulerInner, policy: &FallbackPolicy, updated_at_ms: u64) {
+fn persist_fallback_policy(
+    inner: &mut SchedulerInner,
+    policy: &FallbackPolicy,
+    updated_at_ms: u64,
+) {
     let targets_json = serde_json::to_string(&policy.targets).unwrap_or_else(|_| "[]".to_owned());
     with_rw_conn(inner, |conn| {
         conn.execute(
@@ -1315,7 +1337,11 @@ fn persist_fallback_policy(inner: &mut SchedulerInner, policy: &FallbackPolicy, 
              VALUES (?1, ?2, ?3, ?4)",
             params![
                 &policy.primary_backend,
-                if policy.auto_fallback_enabled { 1i64 } else { 0i64 },
+                if policy.auto_fallback_enabled {
+                    1i64
+                } else {
+                    0i64
+                },
                 &targets_json,
                 updated_at_ms as i64,
             ],

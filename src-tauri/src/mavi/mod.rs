@@ -1027,7 +1027,10 @@ fn default_true() -> bool {
 #[tauri::command(async)]
 pub async fn cmd_mavi_provider_quotas(
 ) -> Result<crate::workbench::provider_scheduler::ProviderQuotasSnapshot, IpcError> {
-    off_thread(move || Ok(crate::workbench::provider_scheduler::ProviderScheduler::shared().snapshot())).await
+    off_thread(move || {
+        Ok(crate::workbench::provider_scheduler::ProviderScheduler::shared().snapshot())
+    })
+    .await
 }
 
 /// Stops a rate-limited Mavi session cleanly and hands its worktree + context
@@ -1106,7 +1109,11 @@ fn fallback_handoff(
         }
     }
 
-    if let Some(thread_key) = request.thread_key.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(thread_key) = request
+        .thread_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         scheduler.cancel_resume(thread_key);
     }
 
@@ -1131,7 +1138,7 @@ fn fallback_handoff(
         .filter(|s| !s.is_empty())
     {
         if let Ok(new_session) = state.get(&summary.id) {
-            let _ = new_session.send(prompt, &[]);
+            new_session.send(prompt).map_err(CommandError::plain)?;
         }
     }
 

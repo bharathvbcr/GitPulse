@@ -1566,7 +1566,9 @@ impl Session {
             } => {
                 let now = now_ms();
                 let hint_ms = retry_after_ms.or_else(|| {
-                    reset_at_ms.and_then(|until| until.checked_sub(now)).filter(|ms| *ms > 0)
+                    reset_at_ms
+                        .and_then(|until| until.checked_sub(now))
+                        .filter(|ms| *ms > 0)
                 });
                 let hint = hint_ms.map(Duration::from_millis);
                 let provider = self.backend.as_provider_str();

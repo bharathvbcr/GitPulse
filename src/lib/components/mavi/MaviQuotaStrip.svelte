@@ -9,6 +9,7 @@
   import { maviStore } from "../../mavi/store.svelte";
   import { formatCooldownCountdown, providerRemainingMs } from "../../mavi/providerQuotas";
   import type { ProviderQuotaSnapshot, ProviderQuotasSnapshot } from "../../mavi/types";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { toastStore } from "../../stores/toastStore";
   import { LAYERS } from "../../ui/layers";
   import Toggle from "../Toggle.svelte";
@@ -32,12 +33,11 @@
   let openProvider = $state<string | null>(null);
   let busy = $state(false);
 
-  onMount(() => {
-    const timer = setInterval(() => {
+  onMount(() =>
+    createAdaptiveTimer(() => {
       nowMs = Date.now();
-    }, 1000);
-    return () => clearInterval(timer);
-  });
+    }, 1000),
+  );
 
   const effective = $derived(snapshot ?? maviStore.providerQuotas);
   const providers = $derived(effective?.providers ?? []);
@@ -90,7 +90,7 @@
 
 {#if providers.length > 0}
   <div
-    class="mavi-quota-strip relative flex items-center justify-between gap-3 px-4 shrink-0"
+    class="mavi-quota-strip bg-background relative flex items-center justify-between gap-3 px-4 shrink-0"
     data-testid="mavi-quota-strip"
     role="region"
     aria-label="Provider quotas"
@@ -220,7 +220,6 @@
 <style>
   .mavi-quota-strip {
     height: 36px;
-    background: var(--color-background);
     border-bottom: 1px solid var(--gp-edge-soft);
   }
   .mavi-quota-status {

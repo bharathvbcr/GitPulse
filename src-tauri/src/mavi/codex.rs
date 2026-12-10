@@ -365,8 +365,8 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             if let Some(hint) =
                 crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(msg)
             {
-                let retry_after_ms = (!hint.is_zero())
-                    .then(|| u64::try_from(hint.as_millis()).unwrap_or(u64::MAX));
+                let retry_after_ms =
+                    (!hint.is_zero()).then(|| u64::try_from(hint.as_millis()).unwrap_or(u64::MAX));
                 out.lines.push(
                     json!({
                         "type": "rate_limit_event",

@@ -49,6 +49,7 @@ pub(crate) fn governed_concurrency_limit(
         .clamp(MIN_QUEUE_CONCURRENCY, gov_cap))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn acquire_queue_dispatch_with(
     governor: &RateGovernor,
     provider: &str,

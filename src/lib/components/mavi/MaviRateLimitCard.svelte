@@ -8,6 +8,7 @@
   import { onMount } from "svelte";
   import { formatCooldownCountdown, type ActiveRateLimitView } from "../../mavi/providerQuotas";
   import type { FallbackTarget, MaviBackend } from "../../mavi/types";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
   let {
     rateLimit,
@@ -28,26 +29,20 @@
   let nowMs = $state(Date.now());
   let selectedIndex = $state(0);
 
-  onMount(() => {
-    const timer = setInterval(() => {
+  onMount(() =>
+    createAdaptiveTimer(() => {
       nowMs = Date.now();
-    }, 1000);
-    return () => clearInterval(timer);
-  });
+    }, 1000),
+  );
 
-  $effect(() => {
-    if (selectedIndex >= targets.length) {
-      selectedIndex = 0;
-    }
-  });
-
+  const effectiveIndex = $derived(selectedIndex < targets.length ? selectedIndex : 0);
   const remainingMs = $derived(
     rateLimit.resetAtMs !== null ? Math.max(0, rateLimit.resetAtMs - nowMs) : 0,
   );
   const countdownText = $derived(
     rateLimit.resetAtMs !== null ? formatCooldownCountdown(remainingMs) : "soon",
   );
-  const chosenTarget = $derived(targets[selectedIndex] ?? targets[0] ?? null);
+  const chosenTarget = $derived(targets[effectiveIndex] ?? null);
 </script>
 
 <section
@@ -117,7 +112,10 @@
           data-testid="mavi-rate-fallback-select"
           class="gp-select mavi-rate-select font-mono text-micro text-textPrimary"
           disabled={busy}
-          bind:value={selectedIndex}
+          value={effectiveIndex}
+          onchange={(event) => {
+            selectedIndex = Number(event.currentTarget.value);
+          }}
         >
           {#each targets as target, idx (`${target.backend}:${target.model ?? ""}`)}
             <option value={idx}>{target.label}</option>
