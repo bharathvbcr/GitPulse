@@ -87,10 +87,19 @@ export function workflowsMissingPermissions(dir) {
 }
 
 /**
+ * The SLSA Build Level 3 reusable generator contract requires calling an exact
+ * tagged release (`@vX.Y.Z`) rather than a commit SHA so `slsa-verifier` can
+ * match the trusted builder identity.
+ */
+const SLSA_GENERATOR_TAG_RE = /^slsa-framework\/slsa-github-generator\/\.github\/workflows\/generator_generic_slsa3\.yml@v\d+\.\d+\.\d+$/;
+
+/**
  * Every `uses:` ref that can be repointed under the workflow: a tag, a branch
- * or an abbreviated SHA. A local action (`./`) and a docker image have no such
- * ref. A tag is the hole: whoever controls the action's repository can move it,
- * and the next run executes that code with this job's token.
+ * or an abbreviated SHA. A local action (`./`), a docker image, and the exact
+ * semver-tagged SLSA generic generator workflow (required by `slsa-verifier`)
+ * are exempt. A tag on any other action is the hole: whoever controls the
+ * action's repository can move it, and the next run executes that code with
+ * this job's token.
  *
  * @param {string} yaml
  * @returns {string[]}
@@ -98,7 +107,7 @@ export function workflowsMissingPermissions(dir) {
 export function unpinnedActions(yaml) {
   return [...yaml.matchAll(/^\s*(?:- )?uses:\s+(\S+)/gm)]
     .map((match) => match[1])
-    .filter((ref) => !ref.startsWith("./") && !ref.startsWith("docker://"))
+    .filter((ref) => !ref.startsWith("./") && !ref.startsWith("docker://") && !SLSA_GENERATOR_TAG_RE.test(ref))
     .filter((ref) => !/@[0-9a-f]{40}$/.test(ref));
 }
 

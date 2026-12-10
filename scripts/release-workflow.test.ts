@@ -175,7 +175,21 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release before they pass", () => {
     // Release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual([
+      "preflight",
+      "tests",
+      "prepare",
+      "release",
+      "macos-frontend",
+      "macos-arch",
+      "macos-bundle",
+      "publish",
+      "prepare-supplements",
+      "provenance",
+      "sign-manifests",
+      "attest",
+      "verify",
+    ]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
@@ -216,7 +230,7 @@ describe("release workflow contracts", () => {
     expect(job("macos-bundle")).toContain("retention-days: 7");
     // publish and verify wait for the macOS installer as they wait for the matrix.
     expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "macos-bundle"]);
-    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest"]) {
+    for (const name of ["release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "prepare-supplements", "provenance", "sign-manifests", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -278,7 +292,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).not.toMatch(/^\s+releaseCommitish:/m);
   expect(release).toContain("uploadUpdaterJson: false");
 
-  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
+  const publish = job("publish");
   expect(publish).toContain("needs: [preflight, tests, prepare, release, macos-bundle]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
@@ -311,7 +325,11 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 
 it("pins third-party actions to the commit their tag resolved to", () => {
   const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+  const allowedNonSha = [
+    "./.github/workflows/sign-manifests.yml",
+    "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0",
+  ];
+  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use) && !allowedNonSha.includes(use));
   expect(floating).toEqual([]);
   for (const pin of [
     // The stable branch's head. That branch's action.yml defaults `toolchain`
@@ -332,8 +350,14 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(10);
+  expect(checkouts).toHaveLength(11);
   for (const step of checkouts) {
+    expect(step).toContain("persist-credentials: false");
+  }
+  const signManifestsWf = readFileSync(new URL("../.github/workflows/sign-manifests.yml", import.meta.url), "utf8");
+  const signCheckouts = signManifestsWf.split(/\n(?= {6}- )/).filter((step) => step.includes("uses: actions/checkout@"));
+  expect(signCheckouts.length).toBeGreaterThan(0);
+  for (const step of signCheckouts) {
     expect(step).toContain("persist-credentials: false");
   }
 });
@@ -345,7 +369,7 @@ it("does not run dependency scripts in compile jobs and splits contents:write in
   expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
   expect(release).not.toContain("run: bun install --frozen-lockfile\n");
 
-  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
+  const publish = job("publish");
   expect(publish).toContain("contents: write");
   expect(publish).not.toContain("bun install");
 });
@@ -404,13 +428,15 @@ it("opens the bundled installers in verify, with the tools the runner image alre
  */
 function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
-  const checksumsName = supplementNames("1.2.3").checksums;
+  const sups = supplementNames("1.2.3");
+  const excludedFromSums = new Set([sups.checksums, sups.checksumsSig, sups.spdxSig, sups.cargoSig, sups.provenance]);
+  const checksumsName = sups.checksums;
   const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
     formatChecksumsManifest(
       expectedAssetNames("1.2.3")
-        .filter((name) => name !== checksumsName)
+        .filter((name) => !excludedFromSums.has(name))
         .map((name) => ({ name, digest: rawDigest(name) })),
     ),
     "utf8",
@@ -482,19 +508,43 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
-  const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, tests, prepare, release, publish]");
-  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(attest).toContain(
+it("attaches checksums, SBOMs, detached signatures, and SLSA Level 3 provenance after every installer is published and before finalize", () => {
+  const prep = job("prepare-supplements");
+  expect(prep).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish]");
+  expect(prep).toContain("ref: ${{ needs.preflight.outputs.commit }}");
+  expect(prep).toContain(
     "uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4",
   );
-  expect(attest).toContain("upload-release-assets: false");
-  expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+  expect(prep).toContain("upload-release-assets: false");
+  expect(prep).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
+
+  const prov = job("provenance");
+  expect(prov).toContain("uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0");
+  expect(prov).toContain("id-token: write");
+  expect(prov).toContain("actions: read");
+  expect(prov).toContain("contents: read");
+  expect(prov).toContain("upload-assets: false");
+
+  const signManifests = job("sign-manifests");
+  expect(signManifests).toContain("uses: ./.github/workflows/sign-manifests.yml");
+  expect(signManifests).toContain("contents: read");
+  const signManifestsWf = readFileSync(new URL("../.github/workflows/sign-manifests.yml", import.meta.url), "utf8");
+  expect(signManifestsWf).toContain("environment: release-signing");
+  expect(signManifestsWf).toContain("no-cache: true");
+  expect(signManifestsWf).toContain("bun install --frozen-lockfile --ignore-scripts");
+  expect(signManifestsWf).toContain("RELEASE_MANIFEST_SIGNING_KEY");
+  expect(signManifestsWf).not.toContain("TAURI_SIGNING");
+
+  const attest = job("attest");
+  expect(attest).toContain("needs: [preflight, tests, prepare, release, macos-bundle, publish, prepare-supplements, sign-manifests, provenance]");
+  expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
+
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, prepare-supplements, sign-manifests, provenance, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
+  expect(verify).toContain('if [ "${{ needs.provenance.result }}" != "success" ]; then');
+  expect(verify).toContain('if [ "${{ needs.sign-manifests.result }}" != "success" ]; then');
 });
 
 it("gives the tests job headroom for the serial Rust suite and installs pinned devmap and manvi", () => {

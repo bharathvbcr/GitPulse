@@ -263,6 +263,7 @@ opencode.json
 *.db-shm
 *.rdb
 *.pem
+!scripts/release-manifest-pubkey.pem
 *.key
 *.cert
 *.crt

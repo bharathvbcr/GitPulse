@@ -227,26 +227,87 @@ check` → `advisories ok, bans ok, licenses ok, sources ok`, exit 0. Removing
 MPL-2.0 from the allow-list made `check licenses` fail with exit 4 and 10
 rejections, so the licence gate is live.
 
-### Release SBOMs and checksums
+### Release SBOMs, checksums, manifest signing, and SLSA Build Level 3 provenance
 
-A new `attest` job in `release.yml` runs after every platform has uploaded and
-before `verify`. It adds three assets, which the exact-asset manifest
-(`scripts/check-release-assets.mjs`) now requires:
+The release pipeline in `release.yml` runs four post-build attestation stages after every platform has uploaded its installers and before `verify`:
 
-- `Waylode_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
-  tree with installed `node_modules`. Syft's `bun.lock` reader alone produced
-  28 npm packages out of 179 locked entries, so the installed-package cataloger
-  is enabled. Locally (Syft 1.54.1) that gave 523 Cargo, about 110–120 npm, 41
-  GitHub Actions and 11 Go entries.
-- `Waylode_<v>_sbom.cargo.cdx.json`: `cargo cyclonedx --target all`
-  (CycloneDX 1.5; 550 components locally). The job fails if cargo rewrites
-  `Cargo.lock`.
-- `Waylode_<v>_SHA256SUMS.txt`: `sha256sum -c` format, one line per installer
-  and SBOM. Installer lines are GitHub's own `digest` for the stored bytes; SBOM
-  lines are hashed locally and must equal GitHub's digest after upload, or the
-  stage fails. A rerun replaces only these three files.
+1. **`prepare-supplements`**: generates both SBOMs and `Waylode_<v>_SHA256SUMS.txt` (combining GitHub's own stored installer digests with local SBOM digests) and outputs the base64-encoded SHA-256 subject list for SLSA provenance.
+2. **`provenance`**: calls `slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0` (pinned by exact semver tag as required by `slsa-verifier`) over the base64-encoded subjects of all installers and both SBOMs, producing `Waylode_<v>.intoto.jsonl`.
+3. **`sign-manifests`**: calls `.github/workflows/sign-manifests.yml` inside the dedicated `release-signing` GitHub Environment (`contents: read`, `persist-credentials: false`, `no-cache: true`, `bun install --frozen-lockfile --ignore-scripts`). It reads `RELEASE_MANIFEST_SIGNING_KEY` (and optional `RELEASE_MANIFEST_SIGNING_KEY_PASSWORD`) exclusively from the environment and emits detached ECDSA P-256 SHA-256 ASN.1 DER signatures (`.sig`) for `Waylode_<v>_SHA256SUMS.txt` and both SBOMs.
+4. **`attest`**: validates the provenance subject list and detached signatures against the pinned public key (`scripts/release-manifest-pubkey.pem`), uploads all seven supplement assets to the draft release, and digest-verifies every uploaded byte against GitHub's stored digest.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+The exact-asset manifest (`scripts/check-release-assets.mjs`) requires all seven supplement assets:
+
+- `Waylode_<v>_sbom.spdx.json` and `Waylode_<v>_sbom.spdx.json.sig`: Syft (`anchore/sbom-action`) over the checked-out tree with installed `node_modules` (installed-package cataloger enabled) plus its detached signature.
+- `Waylode_<v>_sbom.cargo.cdx.json` and `Waylode_<v>_sbom.cargo.cdx.json.sig`: `cargo cyclonedx --target all` (CycloneDX 1.5; fails if cargo rewrites `Cargo.lock`) plus its detached signature.
+- `Waylode_<v>_SHA256SUMS.txt` and `Waylode_<v>_SHA256SUMS.txt.sig`: `sha256sum -c` format covering every installer and both SBOMs, plus its detached signature.
+- `Waylode_<v>.intoto.jsonl`: SLSA Build Level 3 in-toto provenance attestation covering every installer and both SBOMs.
+
+#### Verifying the pinned manifest signing key fingerprint
+
+The public key used to verify `Waylode_<v>_SHA256SUMS.txt.sig` and the SBOM `.sig` files is committed at `scripts/release-manifest-pubkey.pem` (and embedded in `distribution/install.sh` and `distribution/install.ps1` in `GitPulse-labs`).
+
+Expected SHA-256 DER fingerprint:
+
+```text
+5fb232ccc2694be323f98aafd8722f9bc79d10d92e18f2c4686234fa937aeb06
+```
+
+Verify locally with either Node or OpenSSL:
+
+```bash
+node scripts/sign-release-manifests.mjs --fingerprint
+openssl pkey -pubin -in scripts/release-manifest-pubkey.pem -outform DER | sha256sum
+```
+
+#### Offline manifest and installer verification
+
+```bash
+# 1. Verify the detached signature of the checksums manifest (and optionally SBOMs)
+openssl dgst -sha256 -verify scripts/release-manifest-pubkey.pem \
+  -signature Waylode_<v>_SHA256SUMS.txt.sig \
+  Waylode_<v>_SHA256SUMS.txt
+
+# 2. Verify downloaded installers and SBOMs against the verified manifest
+sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt
+```
+
+#### SLSA Build Level 3 provenance verification (`slsa-verifier`)
+
+Verify any installer or SBOM against the release provenance using [`slsa-verifier`](https://github.com/slsa-framework/slsa-verifier):
+
+```bash
+# Verify a desktop installer (example: macOS universal DMG)
+slsa-verifier verify-artifact Waylode_<v>_universal.dmg \
+  --provenance-path Waylode_<v>.intoto.jsonl \
+  --source-uri github.com/bharathvbcr/GitPulse \
+  --source-tag v<v>
+
+# Verify an SBOM
+slsa-verifier verify-artifact Waylode_<v>_sbom.spdx.json \
+  --provenance-path Waylode_<v>.intoto.jsonl \
+  --source-uri github.com/bharathvbcr/GitPulse \
+  --source-tag v<v>
+```
+
+#### Release manifest signing key provisioning and rotation
+
+The manifest signing key is stored separately from the Tauri updater key (`TAURI_SIGNING_PRIVATE_KEY` is untouched and remains exclusively for in-app updates).
+
+1. **Generate a new ECDSA P-256 keypair offline**:
+   ```bash
+   openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -aes-256-cbc -out release-manifest-signing-key.pem
+   openssl pkey -in release-manifest-signing-key.pem -pubout -out scripts/release-manifest-pubkey.pem
+   openssl pkey -pubin -in scripts/release-manifest-pubkey.pem -outform DER | sha256sum
+   ```
+2. **Store the private key** in an offline hardware-backed password manager / HSM backup, and configure GitHub Actions Environment `release-signing` (protected by required reviewers and tag/release deployment branch policies) with:
+   - `RELEASE_MANIFEST_SIGNING_KEY`: the PKCS#8 PEM private key
+   - `RELEASE_MANIFEST_SIGNING_KEY_PASSWORD`: passphrase (required if the private key is encrypted)
+3. **Rotate the pinned public key** in a single coordinated PR across both repositories before cutting the next release:
+   - Replace `scripts/release-manifest-pubkey.pem` in `GitPulse` and `GitPulse-labs`.
+   - Update the embedded `PINNED_PUBKEY_PEM` in `GitPulse-labs/distribution/install.sh` and `$PinnedPublicKeyPem` in `GitPulse-labs/distribution/install.ps1`.
+   - Update the expected SHA-256 DER fingerprint in this document and announce the rotation in the release notes.
+   - Immediately remove the revoked key from the `release-signing` environment once the rotated release is verified.
 
 ### ARM release targets — decided yes
 

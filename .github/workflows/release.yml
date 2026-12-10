@@ -47,6 +47,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       commit: ${{ steps.identity.outputs.commit }}
+      version: ${{ steps.identity.outputs.version }}
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -69,6 +70,7 @@ jobs:
             exit 1
           fi
           echo "commit=$head" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
 
       # The version and changelog gates below need Node and Bun and no installed
       # dependency, so a wrong version or a missing changelog section stops the
@@ -1006,21 +1008,19 @@ jobs:
           }
           NODE
 
-  # Every installer is on the draft. Add the SHA-256 manifest and the two
-  # SBOMs, checked against GitHub's own asset digests, before finalize demands
-  # the complete set. release-state.mjs attest replaces its own earlier
-  # uploads on a rerun and never touches an installer.
-  attest:
-    name: Checksums & SBOMs
-    needs: [preflight, tests, prepare, release, publish]
+  # Generates both SBOMs and the canonical SHA-256 manifest in a read-only job
+  # with no signing key and no write token. Emits base64-encoded SHA-256 subjects
+  # for the isolated SLSA Level 3 generator and stages the supplements for
+  # `sign-manifests` and `attest`.
+  prepare-supplements:
+    name: Prepare Checksums & SBOMs
+    needs: [preflight, tests, prepare, release, macos-bundle, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
-      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+      contents: read
+    outputs:
+      hashes: ${{ steps.subjects.outputs.hashes }}
     steps:
       - name: Checkout Release Tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1054,6 +1054,13 @@ jobs:
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
 
+      - name: Download Built Installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
       - name: SPDX SBOM Of The Build Tree
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         env:
@@ -1061,7 +1068,7 @@ jobs:
         with:
           path: .
           format: spdx-json
-          output-file: ${{ runner.temp }}/sbom.spdx.json
+          output-file: ${{ runner.temp }}/supplements/Waylode_${{ needs.preflight.outputs.version }}_sbom.spdx.json
           upload-artifact: false
           upload-release-assets: false
 
@@ -1069,22 +1076,146 @@ jobs:
       # check refuses an SBOM of a lockfile cargo rewrote.
       - name: CycloneDX SBOM Of The Rust Graph
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           set -euo pipefail
           cargo cyclonedx --manifest-path src-tauri/Cargo.toml --format json --spec-version 1.5 --target all --override-filename waylode.cargo.cdx
           git diff --exit-code -- src-tauri/Cargo.lock
-          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/sbom.cargo.cdx.json"
+          mkdir -p "$RUNNER_TEMP/supplements"
+          mv src-tauri/waylode.cargo.cdx.json "$RUNNER_TEMP/supplements/Waylode_${RELEASE_VERSION}_sbom.cargo.cdx.json"
 
-      - name: Upload Checksums And SBOMs To The Draft
+      - name: Stage Canonical Checksums And SLSA Subjects
+        id: subjects
+        env:
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+          SUPPLEMENTS_DIR: ${{ runner.temp }}/supplements
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          node --input-type=module - <<'NODE'
+          import { createHash } from "node:crypto";
+          import { appendFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+          import path from "node:path";
+          import { expectedInstallerNames, supplementNames } from "./scripts/check-release-assets.mjs";
+          import { formatChecksumsManifest } from "./scripts/release-state.mjs";
+
+          const version = process.env.RELEASE_VERSION ?? "";
+          const assetsDir = process.env.ASSETS_DIR ?? "";
+          const supDir = process.env.SUPPLEMENTS_DIR ?? "";
+          const names = supplementNames(version);
+          const expected = expectedInstallerNames(version);
+          const actual = readdirSync(assetsDir).sort();
+          if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+            throw new Error(`Staged installer set mismatch.\nExpected: ${expected.join(", ")}\nActual:   ${actual.join(", ")}`);
+          }
+          const sha256File = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
+          const entries = [
+            ...actual.map((name) => ({ name, digest: `sha256:${sha256File(path.join(assetsDir, name))}` })),
+            { name: names.spdx, digest: `sha256:${sha256File(path.join(supDir, names.spdx))}` },
+            { name: names.cargo, digest: `sha256:${sha256File(path.join(supDir, names.cargo))}` },
+          ];
+          const sums = formatChecksumsManifest(entries);
+          writeFileSync(path.join(supDir, names.checksums), sums, "utf8");
+          const hashesB64 = Buffer.from(sums, "utf8").toString("base64");
+          appendFileSync(process.env.GITHUB_OUTPUT, `hashes=${hashesB64}\n`);
+          NODE
+
+      - name: Upload Prepared Supplements Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-supplements
+          path: ${{ runner.temp }}/supplements
+          if-no-files-found: error
+          retention-days: 1
+
+  # Isolated SLSA Build Level 3 provenance generator. Pinned to an exact tagged
+  # release as required by the slsa-verifier contract; holds no contents:write
+  # and no manifest signing key.
+  provenance:
+    name: Generate SLSA Level 3 Provenance
+    needs: [preflight, tests, prepare, release, macos-bundle, publish, prepare-supplements]
+    permissions:
+      actions: read
+      id-token: write
+      contents: read
+    uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
+    with:
+      base64-subjects: ${{ needs.prepare-supplements.outputs.hashes }}
+      provenance-name: Waylode_${{ needs.preflight.outputs.version }}.intoto.jsonl
+      upload-assets: false
+
+  # Signs SHA256SUMS.txt and both SBOMs inside the isolated `release-signing`
+  # GitHub Environment with contents:read and no cache.
+  sign-manifests:
+    name: Sign Release Manifests
+    needs: [preflight, tests, prepare, release, macos-bundle, publish, prepare-supplements]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sign-manifests.yml
+    with:
+      commit: ${{ needs.preflight.outputs.commit }}
+      version: ${{ needs.preflight.outputs.version }}
+
+  # Every installer is on the draft. Attach the SHA-256 manifest, both SBOMs,
+  # their detached signatures, and the SLSA Level 3 provenance bundle, checked
+  # against GitHub's own asset digests, before finalize demands the complete
+  # set. release-state.mjs attest replaces its own earlier uploads on a rerun
+  # and never touches an installer.
+  attest:
+    name: Attach Checksums, SBOMs, Signatures & Provenance
+    needs: [preflight, tests, prepare, release, macos-bundle, publish, prepare-supplements, sign-manifests, provenance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
+      RELEASE_ID: ${{ needs.prepare.outputs.release_id }}
+    steps:
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.preflight.outputs.commit }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download Prepared Supplements
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-supplements
+          path: ${{ runner.temp }}/supplements
+
+      - name: Download Detached Manifest Signatures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-manifest-signatures
+          path: ${{ runner.temp }}/signatures
+
+      - name: Download SLSA Level 3 Provenance
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Waylode_${{ needs.preflight.outputs.version }}.intoto.jsonl
+          path: ${{ runner.temp }}/provenance
+
+      - name: Upload Checksums, SBOMs, Signatures, And Provenance To The Draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
-          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/supplements/Waylode_${{ needs.preflight.outputs.version }}_sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/supplements/Waylode_${{ needs.preflight.outputs.version }}_sbom.cargo.cdx.json
+          RELEASE_PROVENANCE: ${{ runner.temp }}/provenance/Waylode_${{ needs.preflight.outputs.version }}.intoto.jsonl
+          RELEASE_SIG_CHECKSUMS: ${{ runner.temp }}/signatures/Waylode_${{ needs.preflight.outputs.version }}_SHA256SUMS.txt.sig
+          RELEASE_SIG_SPDX: ${{ runner.temp }}/signatures/Waylode_${{ needs.preflight.outputs.version }}_sbom.spdx.json.sig
+          RELEASE_SIG_CARGO: ${{ runner.temp }}/signatures/Waylode_${{ needs.preflight.outputs.version }}_sbom.cargo.cdx.json.sig
         run: node scripts/release-state.mjs attest
 
   verify:
     name: Verify Release Completeness
-    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]
+    needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, prepare-supplements, sign-manifests, provenance, attest]
     # Runs even when a platform leg failed — that is precisely the case this
     # job exists to report. Without it, `fail-fast: false` produces a draft
     # release that looks finished while silently missing a platform.
@@ -1118,6 +1249,9 @@ jobs:
           echo "macOS compile jobs aggregate result: ${{ needs.macos-arch.result }}"
           echo "macOS bundle job result: ${{ needs.macos-bundle.result }}"
           echo "publish job result: ${{ needs.publish.result }}"
+          echo "prepare-supplements job result: ${{ needs.prepare-supplements.result }}"
+          echo "sign-manifests job result: ${{ needs.sign-manifests.result }}"
+          echo "provenance job result: ${{ needs.provenance.result }}"
           echo "attest job result: ${{ needs.attest.result }}"
           if [ "${{ needs.preflight.result }}" != "success" ]; then
             echo "::error::Pre-flight checks concluded ${{ needs.preflight.result }}. No release was built for $RELEASE_TAG — do not publish it."
@@ -1143,8 +1277,20 @@ jobs:
             echo "::error::Draft installer upload concluded ${{ needs.publish.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
+          if [ "${{ needs.prepare-supplements.result }}" != "success" ]; then
+            echo "::error::Checksums or SBOM preparation concluded ${{ needs.prepare-supplements.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.sign-manifests.result }}" != "success" ]; then
+            echo "::error::Manifest signing concluded ${{ needs.sign-manifests.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
+          if [ "${{ needs.provenance.result }}" != "success" ]; then
+            echo "::error::SLSA Level 3 provenance generation concluded ${{ needs.provenance.result }}. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            exit 1
+          fi
           if [ "${{ needs.attest.result }}" != "success" ]; then
-            echo "::error::Checksums or SBOMs were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
+            echo "::error::Checksums, SBOMs, signatures, or provenance were not attached. The draft release for $RELEASE_TAG is INCOMPLETE — do not publish it."
             exit 1
           fi
 
