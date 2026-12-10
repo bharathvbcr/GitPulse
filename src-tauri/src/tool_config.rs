@@ -2009,6 +2009,14 @@ pub struct ToolConfig {
         skip_serializing_if = "VerifyStatusSettings::is_default"
     )]
     pub verify_status: VerifyStatusSettings,
+    /// Per-repository CI supervisor policies (watched branch globs, polling
+    /// priority, playbook mode, and declarative playbooks).
+    #[serde(
+        default,
+        deserialize_with = "lenient_ci_supervisor",
+        skip_serializing_if = "CiSupervisorSettings::is_default"
+    )]
+    pub ci_supervisor: CiSupervisorSettings,
     /// The host-load sensor's kill switch.
     #[serde(
         default,
@@ -2228,6 +2236,7 @@ impl Default for ToolConfig {
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
+            ci_supervisor: CiSupervisorSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
             host_load_hook_mode: HostLoadHookMode::default(),
@@ -2249,6 +2258,238 @@ impl Default for ToolConfig {
             unknown: serde_json::Map::new(),
         }
     }
+}
+
+/// Polling priority for a repository watched by `CiSupervisor`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CiPollingPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+/// How `CiSupervisor` handles matching playbooks on a branch.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CiPlaybookMode {
+    /// Emit Inbox and Task signals only; never run playbooks.
+    Passive,
+    /// Evaluate playbooks in proposal mode (notice/log only, never auto-launch).
+    #[default]
+    Proposal,
+    /// Dispatch fix lanes autonomously when the repository also holds `TrustScope::AutoFix`.
+    Autonomous,
+}
+
+/// Declarative per-branch-glob rule inside [`RepoCiPolicy`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiBranchRule {
+    /// Glob pattern matched against branch names without `refs/heads/` (e.g. `gitpulse/*`, `release/*`).
+    pub pattern: String,
+    #[serde(default)]
+    pub exclude: bool,
+    #[serde(default)]
+    pub mode: CiPlaybookMode,
+}
+
+/// Per-repository CI supervisor policy specifying watched/excluded branch globs,
+/// polling priority, playbook execution mode, and optional repo-scoped playbooks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoCiPolicy {
+    #[serde(default = "default_ci_policy_enabled")]
+    pub enabled: bool,
+    /// Branch globs to watch (without `refs/heads/`). Defaults to `["gitpulse/*"]`.
+    #[serde(default = "default_watched_branches")]
+    pub watched_branches: Vec<String>,
+    /// Branch globs to ignore even if matched by `watched_branches`.
+    #[serde(default)]
+    pub excluded_branches: Vec<String>,
+    /// Ordered per-branch-glob overrides (first matching rule wins).
+    #[serde(default)]
+    pub branch_rules: Vec<CiBranchRule>,
+    #[serde(default)]
+    pub polling_priority: CiPollingPriority,
+    #[serde(default)]
+    pub playbook_mode: CiPlaybookMode,
+    #[serde(default)]
+    pub playbooks: Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>,
+}
+
+fn default_ci_policy_enabled() -> bool {
+    true
+}
+
+fn default_watched_branches() -> Vec<String> {
+    vec!["gitpulse/*".to_string()]
+}
+
+impl Default for RepoCiPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            watched_branches: default_watched_branches(),
+            excluded_branches: Vec::new(),
+            branch_rules: Vec::new(),
+            polling_priority: CiPollingPriority::Normal,
+            playbook_mode: CiPlaybookMode::Proposal,
+            playbooks: Vec::new(),
+        }
+    }
+}
+
+impl RepoCiPolicy {
+    /// Returns true if `branch` (without `refs/heads/`) should be watched under this policy.
+    pub fn matches_branch(&self, branch: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let branch = branch
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch.trim());
+        if branch.is_empty() {
+            return false;
+        }
+        if self
+            .excluded_branches
+            .iter()
+            .any(|glob| branch_glob_matches(glob, branch))
+        {
+            return false;
+        }
+        for rule in &self.branch_rules {
+            if branch_glob_matches(&rule.pattern, branch) {
+                return !rule.exclude;
+            }
+        }
+        if self.watched_branches.is_empty() {
+            return false;
+        }
+        self.watched_branches
+            .iter()
+            .any(|glob| branch_glob_matches(glob, branch))
+    }
+
+    /// Returns the effective [`CiPlaybookMode`] for `branch`, or `None` if the branch is not watched.
+    pub fn mode_for_branch(&self, branch: &str) -> Option<CiPlaybookMode> {
+        if !self.matches_branch(branch) {
+            return None;
+        }
+        let branch = branch
+            .trim()
+            .strip_prefix("refs/heads/")
+            .unwrap_or(branch.trim());
+        for rule in &self.branch_rules {
+            if branch_glob_matches(&rule.pattern, branch) {
+                return (!rule.exclude).then_some(rule.mode);
+            }
+        }
+        Some(self.playbook_mode)
+    }
+}
+
+/// Glob matcher supporting `*` (any sequence of characters), `?` (single character),
+/// and `**` (recursive segments).
+pub fn branch_glob_matches(pattern: &str, value: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" || pat == "**" {
+        return true;
+    }
+    let p: Vec<char> = pat.chars().collect();
+    let v: Vec<char> = value.chars().collect();
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == v[vi]) {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' {
+                pi += 1;
+            }
+            star_idx = Some(pi);
+            match_idx = vi;
+        } else if let Some(si) = star_idx {
+            pi = si;
+            match_idx += 1;
+            vi = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Host-wide CI supervisor configuration persisted in `tools.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CiSupervisorSettings {
+    /// Per-repository policies keyed by canonical checkout path or host-qualified key (`{host}/{full_path}`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repositories: std::collections::BTreeMap<String, RepoCiPolicy>,
+    /// Global default auto-fix playbooks evaluated when a repository has no repo-specific playbooks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_playbooks: Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook>,
+}
+
+impl CiSupervisorSettings {
+    pub fn is_default(&self) -> bool {
+        self.repositories.is_empty() && self.default_playbooks.is_empty()
+    }
+
+    /// Resolves the policy for a checkout path or host-qualified repository key.
+    pub fn policy_for(&self, checkout: &str, repo_key: Option<&str>) -> RepoCiPolicy {
+        if let Some(key) = repo_key {
+            if let Some(policy) = self.repositories.get(key) {
+                return policy.clone();
+            }
+        }
+        if let Some(policy) = self.repositories.get(checkout) {
+            return policy.clone();
+        }
+        RepoCiPolicy::default()
+    }
+
+    /// Returns the effective playbooks for a repository (repo-specific first, then global defaults).
+    pub fn playbooks_for(
+        &self,
+        policy: &RepoCiPolicy,
+    ) -> Vec<crate::github::ci_watch_playbook::CiAutoFixPlaybook> {
+        if !policy.playbooks.is_empty() {
+            policy.playbooks.clone()
+        } else {
+            self.default_playbooks.clone()
+        }
+    }
+}
+
+fn lenient_ci_supervisor<'de, D>(deserializer: D) -> Result<CiSupervisorSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match serde_json::from_value::<CiSupervisorSettings>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(error) => {
+            log::warn!(
+                target: "tool_config",
+                "ignoring unreadable ci_supervisor block, keeping default CI policy: {error}"
+            );
+            Ok(CiSupervisorSettings::default())
+        }
+    }
+}
+
+/// Reads the current CI supervisor settings from `tools.json`, defaulting cleanly on error.
+pub fn ci_supervisor_settings() -> CiSupervisorSettings {
+    load().map(|cfg| cfg.ci_supervisor).unwrap_or_default()
 }
 
 /// Why a saved path cannot be used. Distinct from "nothing configured".

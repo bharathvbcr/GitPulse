@@ -189,6 +189,13 @@ pub struct GitHubContext {
 /// `FirebaseRolloutsReport`: without it, a poll that could not run is
 /// indistinguishable from a repository with no runs, and the panel would
 /// quietly replace real rows with a clean-looking empty state.
+fn default_github_host() -> String {
+    "github.com".to_string()
+}
+
+/// Hard cap on raw failure log bytes fetched from a forge before sanitization.
+pub(crate) const MAX_FAILURE_LOG_BYTES: usize = 128 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubRunsReport {
     pub available: bool,
@@ -196,6 +203,12 @@ pub struct GitHubRunsReport {
     /// other field is unknown rather than empty.
     pub checked: bool,
     pub cli_present: bool,
+    /// Canonical forge hostname (e.g. `github.com`, `gitlab.com`, `bitbucket.org`).
+    #[serde(default = "default_github_host")]
+    pub host: String,
+    /// Forge that produced this report; defaults to GitHub when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<forge::ForgeKind>,
     pub owner: String,
     pub repo: String,
     pub runs: Vec<WorkflowRunInfo>,
@@ -213,11 +226,19 @@ pub struct GitHubRunsReport {
 
 impl GitHubRunsReport {
     /// A report that answers nothing, and says so.
-    fn unavailable(cli_present: bool, remote: Option<&GitHubRepoRef>, error: String) -> Self {
+    pub(crate) fn unavailable(
+        cli_present: bool,
+        remote: Option<&GitHubRepoRef>,
+        error: String,
+    ) -> Self {
         GitHubRunsReport {
             available: false,
             checked: false,
             cli_present,
+            host: remote
+                .map(|r| r.host.clone())
+                .unwrap_or_else(default_github_host),
+            forge: Some(forge::ForgeKind::GitHub),
             owner: remote.map(|r| r.owner.clone()).unwrap_or_default(),
             repo: remote.map(|r| r.name.clone()).unwrap_or_default(),
             runs: Vec::new(),
@@ -226,6 +247,48 @@ impl GitHubRunsReport {
             went_red: Vec::new(),
         }
     }
+
+    /// A report for a non-GitHub forge that could not be read.
+    pub(crate) fn unavailable_for_forge(remote: &forge::ForgeRepoRef, error: String) -> Self {
+        GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            host: remote.host.clone(),
+            forge: Some(remote.kind),
+            owner: remote.owner.clone(),
+            repo: remote.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            error: Some(error),
+            went_red: Vec::new(),
+        }
+    }
+}
+
+/// Fetches bounded failed-step logs for a GitHub Actions workflow run via `gh run view --log-failed`.
+pub fn fetch_github_failure_log(
+    repo: &forge::ForgeRepoRef,
+    run_id: u64,
+) -> Result<String, CommandError> {
+    let remote = GitHubRepoRef {
+        host: repo.host.clone(),
+        owner: repo.owner.clone(),
+        name: repo.name.clone(),
+    };
+    let run_id_str = run_id.to_string();
+    let stdout = run_gh(
+        &remote,
+        &["run", "view", &run_id_str, "--log-failed"],
+        Duration::from_secs(30),
+        None,
+    )?;
+    let slice = if stdout.len() > MAX_FAILURE_LOG_BYTES {
+        &stdout[stdout.len() - MAX_FAILURE_LOG_BYTES..]
+    } else {
+        &stdout[..]
+    };
+    Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
 /// The workflow-run listing on its own, for the Remote panel's live poll. It
@@ -282,6 +345,8 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
             available: true,
             checked: true,
             cli_present: true,
+            host: remote.host.clone(),
+            forge: Some(forge::ForgeKind::GitHub),
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
             runs,

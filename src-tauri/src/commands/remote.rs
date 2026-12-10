@@ -195,6 +195,7 @@ pub async fn cmd_push(
             &args,
             super::staging::secret_policy(allow_secrets),
         )?;
+        crate::workbench::ci_watch::notify_push(&repo_path, branch.as_deref(), remote.as_deref());
         Ok(Guarded { policy, output })
     })
     .await

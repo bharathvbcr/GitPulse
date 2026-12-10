@@ -140,6 +140,25 @@ impl ForgeProvider for BitbucketProvider {
         }
         parse_bitbucket_comment(&resp.body)
     }
+
+    fn fetch_failure_log(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError> {
+        let steps_body = self.get_json(repo, &format!("pipelines/{run_id}/steps/?pagelen=20"))?;
+        let step_uuid = parse_bitbucket_failed_step_uuid(&steps_body)?;
+        let Some(uuid) = step_uuid else {
+            return Ok(String::new());
+        };
+        let clean_uuid = uuid.trim();
+        if clean_uuid.is_empty()
+            || clean_uuid
+                .chars()
+                .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '{' | '}')))
+        {
+            return Err(CommandError::from("Invalid Bitbucket pipeline step UUID"));
+        }
+        let log_body =
+            self.get_json(repo, &format!("pipelines/{run_id}/steps/{clean_uuid}/log"))?;
+        Ok(super::clamp_failure_log_bytes(&log_body))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +314,31 @@ struct BbCommentRaw {
     content: Option<BbCommentContent>,
     #[serde(default)]
     links: Option<BbLinks>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbPipelineStepRaw {
+    #[serde(default)]
+    uuid: String,
+    #[serde(default)]
+    state: Option<BbPipelineState>,
+}
+
+fn parse_bitbucket_failed_step_uuid(bytes: &[u8]) -> Result<Option<String>, CommandError> {
+    let page: BbPage<BbPipelineStepRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket pipeline steps JSON: {e}")))?;
+    let failed = page.values.into_iter().find(|step| {
+        step.state
+            .as_ref()
+            .and_then(|s| s.result.as_ref())
+            .is_some_and(|r| {
+                matches!(
+                    r.name.to_ascii_uppercase().as_str(),
+                    "FAILED" | "ERROR" | "EXPIRED"
+                )
+            })
+    });
+    Ok(failed.map(|step| step.uuid))
 }
 
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {

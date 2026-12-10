@@ -21,6 +21,21 @@ describe("CI notices from a host watcher", () => {
     const local = attention({ ...ciFailed, signal: { ...signal, source: "ci_local", url: null, workflow: "ci.local" } });
     expect(local.signal).toMatchObject({ source: "ci_local", url: null, workflow: "ci.local" });
   });
+  it("decodes gitlab, bitbucket, and autonomous playbook notices", () => {
+    for (const source of ["gitlab", "bitbucket"] as const) {
+      const notice = attention({ ...ciFailed, signal: { ...signal, source } });
+      expect(notice.signal?.source).toBe(source);
+    }
+    for (const [kind, title, kindOfSignal] of [
+      ["run_ci_autofix_dispatched", "Autonomous CI fix lane dispatched", "ci_autofix_dispatched"],
+      ["run_ci_autofix_skipped", "CI auto-fix playbook skipped", "ci_autofix_skipped"],
+      ["run_ci_autofix_exhausted", "CI auto-fix retry budget exhausted", "ci_autofix_exhausted"],
+    ] as const) {
+      const notice = attention({ ...ciFailed, kind, title, signal: { ...signal, kind: kindOfSignal } });
+      expect(notice.kind).toBe(kind);
+      expect(notice.signal?.kind).toBe(kindOfSignal);
+    }
+  });
   it("refuses a CI notice without its facts, and facts on a notice that has none", () => {
     const { signal: _omitted, ...bare } = ciFailed;
     expect(() => attention(bare)).toThrow();

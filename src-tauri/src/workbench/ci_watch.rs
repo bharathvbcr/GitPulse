@@ -45,28 +45,41 @@
 
 use super::intake;
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::github::ci_watch_playbook::{
+    CiAutoFixPlaybook, CiFailureEvent, CiFixLaneLaunchSpec, CiPlaybookEngine, PlaybookEvaluation,
+    PlaybookSkipReason,
+};
+use crate::github::forge::{ForgeKind, ForgeRepoRef};
 use crate::github::outcome::{Finished, RunOutcome};
 use crate::github::GitHubRunsReport;
+use crate::tool_config::{CiPlaybookMode, CiPollingPriority, RepoCiPolicy};
 use dc_store::Store;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// A run that ended this long ago is no longer waited on.
 pub(crate) const FINISHED_WINDOW_SECS: i64 = 2 * 60 * 60;
-/// How often a repository with a run in flight is asked.
+/// Sub-minute polling interval immediately after a push event.
+pub(crate) const PUSH_BURST_POLL: Duration = Duration::from_secs(10);
+/// Duration a repository stays in push-burst polling after a push event.
+pub(crate) const PUSH_BURST_WINDOW: Duration = Duration::from_secs(120);
+/// How often a repository with a run in flight is asked (Normal priority).
 pub(crate) const ACTIVE_POLL: Duration = Duration::from_secs(30);
-/// How often a watched repository with nothing in flight is asked.
+/// How often a watched repository with nothing in flight is asked (Normal priority).
 pub(crate) const IDLE_POLL: Duration = Duration::from_secs(120);
 /// The longest a failing repository waits between asks.
 pub(crate) const BACKOFF_MAX: Duration = Duration::from_secs(600);
 /// Repositories asked in one sweep.
 pub(crate) const POLLS_PER_SWEEP: usize = 2;
-/// `gh` calls the watcher makes across all repositories in one [`CALL_WINDOW`].
+/// Total forge API calls the supervisor makes across all repositories in one [`CALL_WINDOW`].
 pub(crate) const MAX_CALLS: usize = 40;
+/// Per-forge API calls allowed in one [`CALL_WINDOW`].
+pub(crate) const MAX_FORGE_CALLS: usize = 30;
 pub(crate) const CALL_WINDOW: Duration = Duration::from_secs(600);
 /// Results acted on per sweep.
 const FINISH_BATCH: usize = 32;
@@ -78,6 +91,152 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
 const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+const MAX_EVENT_QUEUE: usize = 256;
+
+/// Events that wake [`CiSupervisor`] immediately without waiting for the
+/// fallback sweep timer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CiEvent {
+    /// A git push completed in `repo_path`.
+    Push {
+        repo_path: String,
+        branch: Option<String>,
+        remote: Option<String>,
+    },
+    /// A local CI verification completed on an attempt branch.
+    LocalCiCompleted {
+        repo_path: String,
+        task_id: String,
+        run_id: String,
+        branch: String,
+        head_sha: String,
+        kind: String,
+        conclusion: String,
+        raw_log: String,
+    },
+    /// Generic wake signal.
+    Wake,
+}
+
+#[derive(Default)]
+struct EventBus {
+    queue: Mutex<VecDeque<CiEvent>>,
+    wake: Condvar,
+}
+
+impl EventBus {
+    fn push(&self, event: CiEvent) {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_EVENT_QUEUE {
+            guard.pop_front();
+        }
+        guard.push_back(event);
+        self.wake.notify_all();
+    }
+
+    fn drain(&self) -> Vec<CiEvent> {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain(..).collect()
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> Vec<CiEvent> {
+        let guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = if guard.is_empty() {
+            let (g, _) = self
+                .wake
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|e| e.into_inner());
+            g
+        } else {
+            guard
+        };
+        guard.drain(..).collect()
+    }
+}
+
+fn event_bus() -> &'static EventBus {
+    static BUS: OnceLock<EventBus> = OnceLock::new();
+    BUS.get_or_init(EventBus::default)
+}
+
+/// Signals the CI supervisor that a git push succeeded for `repo_path`, waking
+/// the supervisor immediately and accelerating polling for that repository.
+pub(crate) fn notify_push(repo_path: &str, branch: Option<&str>, remote: Option<&str>) {
+    event_bus().push(CiEvent::Push {
+        repo_path: repo_path.to_owned(),
+        branch: branch.map(str::to_owned),
+        remote: remote.map(str::to_owned),
+    });
+}
+
+/// Signals the CI supervisor that a local CI run completed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn notify_local_ci(
+    repo_path: &str,
+    task_id: &str,
+    run_id: &str,
+    branch: &str,
+    head_sha: &str,
+    kind: &str,
+    conclusion: &str,
+    raw_log: &str,
+) {
+    event_bus().push(CiEvent::LocalCiCompleted {
+        repo_path: repo_path.to_owned(),
+        task_id: task_id.to_owned(),
+        run_id: run_id.to_owned(),
+        branch: branch.to_owned(),
+        head_sha: head_sha.to_owned(),
+        kind: kind.to_owned(),
+        conclusion: conclusion.to_owned(),
+        raw_log: raw_log.to_owned(),
+    });
+}
+
+/// Wakes the CI supervisor thread immediately.
+#[allow(dead_code)]
+pub(crate) fn notify_wake() {
+    event_bus().push(CiEvent::Wake);
+}
+
+fn poll_intervals(priority: CiPollingPriority) -> (Duration, Duration) {
+    match priority {
+        CiPollingPriority::High => (Duration::from_secs(15), Duration::from_secs(60)),
+        CiPollingPriority::Normal => (ACTIVE_POLL, IDLE_POLL),
+        CiPollingPriority::Low => (Duration::from_secs(60), Duration::from_secs(240)),
+    }
+}
+
+fn canonical_path_string(path: &str) -> String {
+    Path::new(path)
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| path.to_owned())
+}
+
+fn parse_repo_key_to_forge_ref(key: &str) -> Option<ForgeRepoRef> {
+    let trimmed = key.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host, full_path) = match trimmed.split_once('/') {
+        Some((first, rest)) if first.contains('.') && !rest.is_empty() => (first, rest),
+        _ => ("github.com", trimmed),
+    };
+    let (owner, name) = full_path.rsplit_once('/')?;
+    if owner.is_empty() || name.is_empty() {
+        return None;
+    }
+    let kind = crate::github::forge::classify_forge_host(host, &[]).unwrap_or(ForgeKind::GitHub);
+    Some(ForgeRepoRef {
+        kind,
+        host: host.to_ascii_lowercase(),
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        full_path: full_path.to_owned(),
+    })
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,22 +317,32 @@ fn watch_set(store: &Store, now: i64) -> Result<(Vec<Candidate>, bool), Workbenc
     Ok((found, more))
 }
 
-/// The attempt a finished CI run belongs to: the one whose attempt branch is
-/// the branch GitHub says the run ran on.
+/// The attempt a finished CI run belongs to: the one whose branch is
+/// the branch the forge says the run ran on and that matches `policy`.
 ///
 /// Never by commit. A run's `head_oid` is the commit the attempt *started*
 /// from, not a tip it pushed, so CI on that commit is the base branch's own
 /// (main's push run, say) and is nobody's result here. The store holds no
 /// attempt tip, so branch is the only honest key.
+pub(crate) fn matching_with_policy<'a>(
+    candidates: &'a [Candidate],
+    run: &crate::github::WorkflowRunInfo,
+    policy: &RepoCiPolicy,
+) -> Option<&'a Candidate> {
+    if run.head_branch.is_empty() || !policy.matches_branch(&run.head_branch) {
+        return None;
+    }
+    candidates
+        .iter()
+        .find(|candidate| candidate.branch.as_deref() == Some(run.head_branch.as_str()))
+}
+
+#[cfg(test)]
 pub(crate) fn matching<'a>(
     candidates: &'a [Candidate],
     run: &crate::github::WorkflowRunInfo,
 ) -> Option<&'a Candidate> {
-    candidates.iter().find(|candidate| {
-        candidate.attempt
-            && !run.head_branch.is_empty()
-            && candidate.branch.as_deref() == Some(run.head_branch.as_str())
-    })
+    matching_with_policy(candidates, run, &RepoCiPolicy::default())
 }
 
 /// How long a repository that failed `failures` times in a row waits.
@@ -182,19 +351,38 @@ pub(crate) fn backoff(failures: u32) -> Duration {
     doubled.min(BACKOFF_MAX)
 }
 
-/// Everything the watcher reads from outside the store. Tests supply their own.
+/// Everything the supervisor reads from outside the store. Tests supply their own.
 pub(crate) trait Backend {
     /// `Ok(false)` is "not trusted"; `Err` is "could not tell".
     fn trusted(&self, checkout: &str) -> Result<bool, String>;
-    /// The `owner/repo` the checkout's remote names, read from git and never
-    /// from GitHub, so a finish can be attributed before this watcher has
-    /// asked the repository itself. `Ok(None)` is "the repository has no
-    /// GitHub remote"; `Err` is "could not tell". Each costs a `git`
-    /// process, so the caller asks rarely.
+    /// Whether the repository explicitly holds `TrustScope::AutoFix` to allow
+    /// autonomous fix-lane creation. Defaults to `Ok(false)`.
+    fn auto_fix_trusted(&self, _checkout: &str) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Host-qualified repository key (`{host}/{full_path}`) read from git,
+    /// never from the forge API. `Ok(None)` means no supported forge remote.
     fn remote(&self, checkout: &str) -> Result<Option<String>, String>;
-    /// One `gh` listing for the repository at `checkout`. It folds a checked
+    /// Full classified forge reference for `checkout`. Defaults to parsing [`Self::remote`].
+    fn forge_remote(&self, checkout: &str) -> Result<Option<ForgeRepoRef>, String> {
+        self.remote(checkout)
+            .map(|opt| opt.and_then(|key| parse_repo_key_to_forge_ref(&key)))
+    }
+    /// One forge CI listing for the repository at `checkout`. It folds a checked
     /// report into the shared baseline (`github::outcome`) before it returns.
     fn runs(&self, checkout: &str) -> GitHubRunsReport;
+    /// Fetches bounded raw failure logs for a failed run/pipeline. Defaults to empty.
+    fn failure_log(&self, _repo: &ForgeRepoRef, _run_id: u64) -> Result<String, String> {
+        Ok(String::new())
+    }
+    /// Resolves the per-repository CI policy. Defaults to [`RepoCiPolicy::default`].
+    fn policy(&self, _checkout: &str, _repo_key: Option<&str>) -> RepoCiPolicy {
+        RepoCiPolicy::default()
+    }
+    /// Resolves the active auto-fix playbooks for a repository policy.
+    fn playbooks(&self, policy: &RepoCiPolicy) -> Vec<CiAutoFixPlaybook> {
+        policy.playbooks.clone()
+    }
     /// The finishes the baseline has seen since the last call, oldest first.
     fn take_finished(&self, max: usize) -> Vec<Finished>;
     /// Finishes that were lost because nobody drained them in time.
@@ -242,12 +430,16 @@ pub(crate) struct RepoStatus {
 }
 
 struct Repo {
-    /// `owner/repo` once git or a listing has said so.
+    /// Host-qualified `{host}/{full_path}` once git or a listing has said so.
     remote: Option<String>,
+    /// Classified forge reference when available.
+    forge_ref: Option<ForgeRepoRef>,
     /// Not before this is the remote read from git again. A repository whose
     /// remote could not be found would otherwise cost a process every sweep.
     remote_retry: Instant,
     next_due: Instant,
+    /// When set and in the future, polling uses [`PUSH_BURST_POLL`].
+    push_boost_until: Option<Instant>,
     failures: u32,
     moving: bool,
     status: RepoStatus,
@@ -264,6 +456,12 @@ pub(crate) struct Report {
     /// Repositories whose listing turned capped this sweep (it was complete, or
     /// unread, the time before).
     pub newly_capped: usize,
+    /// Autonomous fix lanes dispatched during this sweep.
+    pub autofix_dispatched: usize,
+    /// Playbook evaluations skipped (proposal-only, untrusted, cooldown, or duplicate SHA).
+    pub autofix_skipped: usize,
+    /// Playbook evaluations halted because the retry budget was exhausted.
+    pub autofix_exhausted: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -281,13 +479,19 @@ struct WatchSet {
     capped: bool,
 }
 
-/// The watcher's memory between sweeps.
+/// The unified event-driven CI supervisor state between sweeps.
 #[derive(Default)]
-pub(crate) struct Watcher {
+pub(crate) struct CiSupervisor {
     watch: Option<WatchSet>,
     repos: HashMap<String, Repo>,
     calls: VecDeque<Instant>,
+    forge_calls: HashMap<ForgeKind, VecDeque<Instant>>,
     retry: VecDeque<Pending>,
+    /// Persisted playbook retry/cooldown/head-SHA engine hydrated from SQLite.
+    playbook_engine: CiPlaybookEngine,
+    playbook_loaded: bool,
+    /// Push boosts received before a repository entered `self.repos`.
+    pending_push_boosts: HashMap<String, Instant>,
     /// Finishes dropped upstream, as of the last sweep, so a change is reported once.
     dropped_seen: u64,
     /// Whether the watch set was cut off by the page bound, as of the last sweep.
@@ -298,6 +502,10 @@ pub(crate) struct Watcher {
     reported: Option<Option<String>>,
 }
 
+/// Backwards-compatible alias for [`CiSupervisor`] used by tests.
+#[cfg(test)]
+pub(crate) type Watcher = CiSupervisor;
+
 /// The subsystem name Diagnostics lists while CI cannot be read.
 const SUBSYSTEM: &str = "ci-watch";
 
@@ -307,7 +515,129 @@ const FEATURE_ID: &str = "bg:ci-watch";
 /// Diagnostics' reason while the watcher is turned off.
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
-impl Watcher {
+impl CiSupervisor {
+    /// Applies queued [`CiEvent`]s before a sweep: accelerates polling for pushed
+    /// repositories and evaluates playbooks for failed local CI events.
+    pub(crate) fn ingest_events(
+        &mut self,
+        events: &[CiEvent],
+        store: Option<&Store>,
+        backend: &dyn Backend,
+    ) -> Report {
+        let mut report = Report::default();
+        if events.is_empty() {
+            return report;
+        }
+        let now = backend.now();
+        for event in events {
+            match event {
+                CiEvent::Push { repo_path, .. } => {
+                    let canonical = canonical_path_string(repo_path);
+                    let boost_until = now + PUSH_BURST_WINDOW;
+                    self.pending_push_boosts
+                        .insert(canonical.clone(), boost_until);
+                    self.pending_push_boosts
+                        .insert(repo_path.clone(), boost_until);
+                    // Force a fresh watch-set read so a newly pushed branch is discovered immediately.
+                    self.watch = None;
+                    for (checkout, repo) in &mut self.repos {
+                        if checkout == repo_path
+                            || checkout == &canonical
+                            || canonical_path_string(checkout) == canonical
+                        {
+                            repo.next_due = now;
+                            repo.push_boost_until = Some(boost_until);
+                        }
+                    }
+                }
+                CiEvent::LocalCiCompleted {
+                    repo_path,
+                    task_id,
+                    run_id,
+                    branch,
+                    head_sha,
+                    kind,
+                    conclusion,
+                    raw_log,
+                } => {
+                    if kind == "ci_failed" {
+                        if let Some(store) = store {
+                            self.ensure_playbook_loaded(store);
+                            let canonical = canonical_path_string(repo_path);
+                            let repo_key = self
+                                .repos
+                                .get(&canonical)
+                                .or_else(|| self.repos.get(repo_path))
+                                .and_then(|r| r.remote.clone());
+                            let policy = backend.policy(&canonical, repo_key.as_deref());
+                            let candidate = Candidate {
+                                run_id: run_id.clone(),
+                                task_id: task_id.clone(),
+                                branch: Some(branch.clone()),
+                                attempt: branch.starts_with("gitpulse/"),
+                                checkout: canonical.clone(),
+                            };
+                            let run_info = crate::github::WorkflowRunInfo {
+                                id: 0,
+                                name: "ci.local".into(),
+                                title: "ci.local".into(),
+                                status: "completed".into(),
+                                conclusion: conclusion.clone(),
+                                head_branch: branch.clone(),
+                                url: String::new(),
+                                created_at: String::new(),
+                                started_at: String::new(),
+                                updated_at: String::new(),
+                                head_sha: head_sha.clone(),
+                                event: "ci_local".into(),
+                                outcome: RunOutcome::Failed,
+                            };
+                            let woke = self.evaluate_failure_playbook(
+                                store,
+                                backend,
+                                &canonical,
+                                &candidate,
+                                None,
+                                repo_key.as_deref().unwrap_or(&canonical),
+                                "ci_local",
+                                "ci.local",
+                                &run_info,
+                                Some(raw_log.clone()),
+                                &policy,
+                                &mut report,
+                            );
+                            if woke {
+                                backend.wake();
+                            }
+                        }
+                    }
+                }
+                CiEvent::Wake => {}
+            }
+        }
+        report
+    }
+
+    fn ensure_playbook_loaded(&mut self, store: &Store) {
+        if self.playbook_loaded {
+            return;
+        }
+        match self.playbook_engine.load_from_store(store) {
+            Ok(count) => {
+                if count > 0 {
+                    log::info!(
+                        target: "ci_supervisor",
+                        "loaded {count} persisted CI playbook retry record(s) from SQLite"
+                    );
+                }
+                self.playbook_loaded = true;
+            }
+            Err(err) => {
+                log::warn!(target: "ci_supervisor", "{err}");
+            }
+        }
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -391,6 +721,7 @@ impl Watcher {
             return report;
         }
         let now = backend.now();
+        self.ensure_playbook_loaded(store);
         let set = match self.watch.take() {
             Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
             _ => match watch_set(store, backend.unix_now()) {
@@ -414,11 +745,28 @@ impl Watcher {
         }
         let by_checkout = group_by_checkout(candidates);
         for (checkout, runs) in &by_checkout {
-            if runs.iter().any(|run| run.attempt) {
+            let existing_key = self.repos.get(checkout).and_then(|r| r.remote.as_deref());
+            let policy = backend.policy(checkout, existing_key);
+            let watched = runs.iter().any(|run| {
+                run.branch
+                    .as_deref()
+                    .is_some_and(|branch| policy.matches_branch(branch))
+            });
+            if watched {
+                let boost = self
+                    .pending_push_boosts
+                    .remove(checkout)
+                    .or_else(|| {
+                        self.pending_push_boosts
+                            .remove(&canonical_path_string(checkout))
+                    })
+                    .filter(|until| *until > now);
                 self.repos.entry(checkout.clone()).or_insert_with(|| Repo {
                     remote: None,
+                    forge_ref: None,
                     remote_retry: now,
                     next_due: now,
+                    push_boost_until: boost,
                     failures: 0,
                     moving: false,
                     status: RepoStatus {
@@ -440,11 +788,16 @@ impl Watcher {
                 Self::find_remote(checkout, repo, backend, now);
             }
         }
-        // A repository that lost its last attempt branch is no longer watched.
-        self.repos.retain(|checkout, _| {
-            by_checkout
-                .get(checkout)
-                .is_some_and(|runs| runs.iter().any(|run| run.attempt))
+        // A repository that lost its last watched branch is no longer watched.
+        self.repos.retain(|checkout, repo| {
+            let policy = backend.policy(checkout, repo.remote.as_deref());
+            by_checkout.get(checkout).is_some_and(|runs| {
+                runs.iter().any(|run| {
+                    run.branch
+                        .as_deref()
+                        .is_some_and(|branch| policy.matches_branch(branch))
+                })
+            })
         });
         let mut due: Vec<String> = self
             .repos
@@ -470,16 +823,17 @@ impl Watcher {
         report
     }
 
-    /// Reads the repository's GitHub remote from git, if the checkout is
+    /// Reads the repository's forge remote from git, if the checkout is
     /// trusted. Whatever the answer, the next read is an idle period away.
     fn find_remote(checkout: &str, repo: &mut Repo, backend: &dyn Backend, now: Instant) {
         repo.remote_retry = now + IDLE_POLL;
         if !Path::new(checkout).is_dir() || !matches!(backend.trusted(checkout), Ok(true)) {
             return;
         }
-        match backend.remote(checkout) {
+        match backend.forge_remote(checkout) {
             Ok(Some(found)) => {
-                repo.remote = Some(found);
+                repo.remote = Some(found.repository_key());
+                repo.forge_ref = Some(found);
                 if repo.status.state == WatchState::NoRemote {
                     repo.status.state = WatchState::Waiting;
                     repo.status.reason = String::new();
@@ -503,7 +857,7 @@ impl Watcher {
         }
     }
 
-    /// Asks one repository, unless it must not be asked. True when `gh` ran.
+    /// Asks one repository, unless it must not be asked. True when a forge call ran.
     fn poll(
         &mut self,
         checkout: &str,
@@ -564,7 +918,32 @@ impl Watcher {
                 repo,
                 WatchState::Throttled,
                 format!(
-                    "{MAX_CALLS} GitHub calls were made in the last {} minutes",
+                    "{MAX_CALLS} forge calls were made in the last {} minutes",
+                    CALL_WINDOW.as_secs() / 60
+                ),
+                ACTIVE_POLL,
+            );
+            return false;
+        }
+        let forge_kind = repo
+            .forge_ref
+            .as_ref()
+            .map(|r| r.kind)
+            .unwrap_or(ForgeKind::GitHub);
+        let per_forge = self.forge_calls.entry(forge_kind).or_default();
+        while per_forge
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= CALL_WINDOW)
+        {
+            per_forge.pop_front();
+        }
+        if per_forge.len() >= MAX_FORGE_CALLS {
+            defer(
+                repo,
+                WatchState::Throttled,
+                format!(
+                    "{MAX_FORGE_CALLS} {} calls were made in the last {} minutes",
+                    forge_kind.label(),
                     CALL_WINDOW.as_secs() / 60
                 ),
                 ACTIVE_POLL,
@@ -572,13 +951,22 @@ impl Watcher {
             return false;
         }
         self.calls.push_back(now);
+        per_forge.push_back(now);
         let report = backend.runs(checkout);
-        if !report.owner.is_empty() {
-            repo.remote = Some(crate::github::outcome::repository_key(
-                &report.owner,
-                &report.repo,
-            ));
+        if !report.owner.is_empty() && !report.repo.is_empty() {
+            let key = crate::github::outcome::report_repository_key(&report);
+            repo.remote = Some(key.clone());
+            if repo.forge_ref.is_none() {
+                repo.forge_ref = parse_repo_key_to_forge_ref(&key).map(|mut parsed| {
+                    if let Some(forge) = report.forge {
+                        parsed.kind = forge;
+                    }
+                    parsed
+                });
+            }
         }
+        let policy = backend.policy(checkout, repo.remote.as_deref());
+        let (active_interval, idle_interval) = poll_intervals(policy.polling_priority);
         if report.checked {
             repo.failures = 0;
             // Any run in flight in the repository keeps the ask frequent, not
@@ -595,13 +983,20 @@ impl Watcher {
                 log::warn!(target: "workbench", "ci watch {checkout}: the run listing is capped; a run that was moving and fell off the end can no longer be followed");
             }
             repo.status.capped = report.truncated;
-            repo.next_due = now + if repo.moving { ACTIVE_POLL } else { IDLE_POLL };
+            let next_wait = if repo.push_boost_until.is_some_and(|until| now < until) {
+                PUSH_BURST_POLL
+            } else if repo.moving {
+                active_interval
+            } else {
+                idle_interval
+            };
+            repo.next_due = now + next_wait;
         } else {
             repo.failures = repo.failures.saturating_add(1);
             let reason = report
                 .error
                 .clone()
-                .unwrap_or_else(|| "GitHub could not be read".into());
+                .unwrap_or_else(|| format!("{} could not be read", forge_kind.label()));
             defer(
                 repo,
                 WatchState::Unavailable,
@@ -641,28 +1036,71 @@ impl Watcher {
         // finish can exist for a repository this watcher would not have asked.
         let mut admitted: HashMap<String, bool> = HashMap::new();
         for mut item in work {
-            let in_repository: Vec<Candidate> = self
-                .repos
-                .iter()
-                .filter(|(checkout, repo)| {
-                    repo.remote.as_deref() == Some(item.finished.repository.as_str())
-                        && *admitted
-                            .entry((*checkout).clone())
-                            .or_insert_with(|| matches!(backend.trusted(checkout), Ok(true)))
-                })
-                .flat_map(|(checkout, _)| {
-                    candidates.iter().filter(move |c| &c.checkout == checkout)
-                })
-                .cloned()
-                .collect();
-            let Some(candidate) = matching(&in_repository, &item.finished.run) else {
+            let matched_repo: Option<(String, Option<ForgeRepoRef>, RepoCiPolicy, Candidate)> =
+                self.repos
+                    .iter()
+                    .filter(|(checkout, repo)| {
+                        repo.remote.as_deref() == Some(item.finished.repository.as_str())
+                            && *admitted
+                                .entry((*checkout).clone())
+                                .or_insert_with(|| matches!(backend.trusted(checkout), Ok(true)))
+                    })
+                    .find_map(|(checkout, repo)| {
+                        let policy = backend.policy(checkout, repo.remote.as_deref());
+                        let in_checkout: Vec<Candidate> = candidates
+                            .iter()
+                            .filter(|c| &c.checkout == checkout)
+                            .cloned()
+                            .collect();
+                        matching_with_policy(&in_checkout, &item.finished.run, &policy).map(
+                            |candidate| {
+                                (
+                                    checkout.clone(),
+                                    repo.forge_ref.clone(),
+                                    policy,
+                                    candidate.clone(),
+                                )
+                            },
+                        )
+                    });
+            let Some((checkout, forge_ref, policy, candidate)) = matched_repo else {
                 report.unmatched += 1;
                 continue;
             };
-            match record(store, candidate, &item.finished.run) {
+            let forge_kind = forge_ref
+                .as_ref()
+                .map(|r| r.kind)
+                .or_else(|| parse_repo_key_to_forge_ref(&item.finished.repository).map(|r| r.kind))
+                .unwrap_or(ForgeKind::GitHub);
+            let source = forge_kind.source_name();
+            match record_with_source(
+                store,
+                &candidate,
+                &item.finished.run,
+                source,
+                forge_kind.label(),
+            ) {
                 Ok(Recorded::New) => {
                     report.recorded += 1;
                     woke = true;
+                    if item.finished.run.outcome == RunOutcome::Failed {
+                        let workflow = normalized_workflow_name(&item.finished.run.name);
+                        let evaluated_wake = self.evaluate_failure_playbook(
+                            store,
+                            backend,
+                            &checkout,
+                            &candidate,
+                            forge_ref.as_ref(),
+                            &item.finished.repository,
+                            source,
+                            &workflow,
+                            &item.finished.run,
+                            None,
+                            &policy,
+                            report,
+                        );
+                        woke |= evaluated_wake;
+                    }
                 }
                 Ok(Recorded::Repeat) => report.already_recorded += 1,
                 Ok(Recorded::Unrecordable(why)) => {
@@ -682,6 +1120,287 @@ impl Watcher {
         }
         if woke {
             backend.wake();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_failure_playbook(
+        &mut self,
+        store: &Store,
+        backend: &dyn Backend,
+        checkout: &str,
+        candidate: &Candidate,
+        forge_ref: Option<&ForgeRepoRef>,
+        repo_key: &str,
+        source: &str,
+        workflow: &str,
+        run: &crate::github::WorkflowRunInfo,
+        preloaded_log: Option<String>,
+        policy: &RepoCiPolicy,
+        report: &mut Report,
+    ) -> bool {
+        let Some(mode) = policy.mode_for_branch(&run.head_branch) else {
+            return false;
+        };
+        if mode == CiPlaybookMode::Passive {
+            return false;
+        }
+        let playbooks = backend.playbooks(policy);
+        if playbooks.is_empty() {
+            return false;
+        }
+
+        let auto_fix_allowed = matches!(backend.auto_fix_trusted(checkout), Ok(true));
+        let observed_at_secs = u64::try_from(backend.unix_now().max(0)).unwrap_or(0);
+        let check_name = workflow.to_owned();
+
+        // Proposal mode or missing TrustScope::AutoFix must NEVER auto-launch a lane
+        // and must NEVER consume the persisted retry budget.
+        if mode == CiPlaybookMode::Proposal || !auto_fix_allowed {
+            let mut preview_engine = self.playbook_engine.clone();
+            preview_engine.playbooks = playbooks;
+            let preview_event = CiFailureEvent {
+                repo_path: repo_key.to_owned(),
+                run_id: run.id,
+                workflow_name: workflow.to_owned(),
+                check_name,
+                branch: run.head_branch.clone(),
+                head_sha: run.head_sha.clone(),
+                conclusion: run.conclusion.clone(),
+                outcome: run.outcome,
+                run_url: run.url.clone(),
+                raw_log: String::new(),
+                observed_at_secs,
+            };
+            if let PlaybookEvaluation::Trigger(spec) = preview_engine.evaluate(&preview_event) {
+                let (conclusion, reason) = if mode == CiPlaybookMode::Proposal {
+                    (
+                        "proposal_only",
+                        format!(
+                            "playbook '{}' matched in proposal mode; autonomous dispatch disabled by repository CI policy",
+                            spec.playbook_id
+                        ),
+                    )
+                } else {
+                    (
+                        "untrusted_autofix",
+                        format!(
+                            "playbook '{}' matched but repository does not hold TrustScope::AutoFix; falling back to proposal notice",
+                            spec.playbook_id
+                        ),
+                    )
+                };
+                log::info!(
+                    target: "ci_supervisor",
+                    "autofix_skipped repo={repo_key} branch={} playbook={} run_id={} reason={conclusion}",
+                    run.head_branch,
+                    spec.playbook_id,
+                    run.id
+                );
+                let _ = record_autofix_notice(
+                    store,
+                    candidate,
+                    source,
+                    workflow,
+                    run,
+                    "ci_autofix_skipped",
+                    conclusion,
+                    &format!("autofix-skip-{}-{conclusion}", run.id),
+                );
+                let _ = leave_block(
+                    store,
+                    &candidate.task_id,
+                    &format!(
+                        "--- CI auto-fix skipped on {} ({}) ---\nplaybook: {}\nreason: {}",
+                        run.head_branch,
+                        intake::timestamp(intake::now_millis()),
+                        spec.playbook_id,
+                        reason
+                    ),
+                );
+                report.autofix_skipped += 1;
+                return true;
+            }
+            return false;
+        }
+
+        // Autonomous mode + TrustScope::AutoFix granted: fetch bounded failure log
+        // and evaluate via the SQLite-backed playbook engine.
+        let raw_log = preloaded_log.unwrap_or_else(|| {
+            forge_ref
+                .and_then(|repo| match backend.failure_log(repo, run.id) {
+                    Ok(log) => Some(log),
+                    Err(err) => {
+                        log::warn!(
+                            target: "ci_supervisor",
+                            "failed to fetch failure log for {} run {}: {err}",
+                            repo.repository_key(),
+                            run.id
+                        );
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        });
+
+        let event = CiFailureEvent {
+            repo_path: repo_key.to_owned(),
+            run_id: run.id,
+            workflow_name: workflow.to_owned(),
+            check_name,
+            branch: run.head_branch.clone(),
+            head_sha: run.head_sha.clone(),
+            conclusion: run.conclusion.clone(),
+            outcome: run.outcome,
+            run_url: run.url.clone(),
+            raw_log,
+            observed_at_secs,
+        };
+        self.playbook_engine.playbooks = playbooks;
+        match self.playbook_engine.evaluate_and_persist(store, &event) {
+            PlaybookEvaluation::Trigger(spec) => {
+                match dispatch_fix_lane(store, candidate, checkout, &spec) {
+                    Ok(fix_run_id) => {
+                        log::info!(
+                            target: "ci_supervisor",
+                            "autofix_dispatched repo={repo_key} branch={} playbook={} fix_task={} fix_run={} attempt={}/{}",
+                            run.head_branch,
+                            spec.playbook_id,
+                            spec.task_id,
+                            fix_run_id,
+                            spec.attempt_number,
+                            spec.attempt_number + spec.remaining_retries
+                        );
+                        let _ = record_autofix_notice(
+                            store,
+                            candidate,
+                            source,
+                            workflow,
+                            run,
+                            "ci_autofix_dispatched",
+                            "dispatched",
+                            &format!("autofix-{}-{}", run.id, spec.attempt_number),
+                        );
+                        let _ = leave_block(
+                            store,
+                            &candidate.task_id,
+                            &format!(
+                                "--- CI auto-fix dispatched on {} ({}) ---\nplaybook: {}\nfix_task: {}\nfix_run: {}\nlauncher: {}\nattempt: {} (remaining: {})",
+                                run.head_branch,
+                                intake::timestamp(intake::now_millis()),
+                                spec.playbook_id,
+                                spec.task_id,
+                                fix_run_id,
+                                spec.launcher,
+                                spec.attempt_number,
+                                spec.remaining_retries
+                            ),
+                        );
+                        report.autofix_dispatched += 1;
+                        true
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            target: "ci_supervisor",
+                            "autofix_dispatch_failed repo={repo_key} branch={} playbook={}: {}: {}",
+                            run.head_branch,
+                            spec.playbook_id,
+                            err.code,
+                            err.message
+                        );
+                        let _ = record_autofix_notice(
+                            store,
+                            candidate,
+                            source,
+                            workflow,
+                            run,
+                            "ci_autofix_skipped",
+                            "dispatch_failed",
+                            &format!("autofix-failed-{}", run.id),
+                        );
+                        report.autofix_skipped += 1;
+                        true
+                    }
+                }
+            }
+            PlaybookEvaluation::Skip(PlaybookSkipReason::RetryBudgetExhausted {
+                attempts,
+                max_retries,
+            }) => {
+                log::warn!(
+                    target: "ci_supervisor",
+                    "autofix_exhausted repo={repo_key} branch={} run_id={} attempts={attempts}/{max_retries}",
+                    run.head_branch,
+                    run.id
+                );
+                let _ = record_autofix_notice(
+                    store,
+                    candidate,
+                    source,
+                    workflow,
+                    run,
+                    "ci_autofix_exhausted",
+                    "budget_exhausted",
+                    &format!("autofix-exhausted-{}", run.id),
+                );
+                let _ = leave_block(
+                    store,
+                    &candidate.task_id,
+                    &format!(
+                        "--- CI auto-fix retry budget exhausted on {} ({}) ---\nattempts: {attempts}/{max_retries}\nrun: {}",
+                        run.head_branch,
+                        intake::timestamp(intake::now_millis()),
+                        run.url
+                    ),
+                );
+                report.autofix_exhausted += 1;
+                true
+            }
+            PlaybookEvaluation::Skip(PlaybookSkipReason::CooldownActive { retry_after_secs }) => {
+                log::info!(
+                    target: "ci_supervisor",
+                    "autofix_skipped repo={repo_key} branch={} run_id={} reason=cooldown_active retry_after_secs={retry_after_secs}",
+                    run.head_branch,
+                    run.id
+                );
+                let _ = record_autofix_notice(
+                    store,
+                    candidate,
+                    source,
+                    workflow,
+                    run,
+                    "ci_autofix_skipped",
+                    "cooldown_active",
+                    &format!("autofix-cooldown-{}", run.id),
+                );
+                report.autofix_skipped += 1;
+                true
+            }
+            PlaybookEvaluation::Skip(PlaybookSkipReason::DuplicateHeadSha { head_sha }) => {
+                log::info!(
+                    target: "ci_supervisor",
+                    "autofix_skipped repo={repo_key} branch={} run_id={} reason=duplicate_head_sha head_sha={head_sha}",
+                    run.head_branch,
+                    run.id
+                );
+                let _ = record_autofix_notice(
+                    store,
+                    candidate,
+                    source,
+                    workflow,
+                    run,
+                    "ci_autofix_skipped",
+                    "duplicate_head_sha",
+                    &format!("autofix-dup-{}", run.id),
+                );
+                report.autofix_skipped += 1;
+                true
+            }
+            PlaybookEvaluation::Skip(
+                PlaybookSkipReason::NoMatchingPlaybook
+                | PlaybookSkipReason::NotAFailure { .. }
+                | PlaybookSkipReason::InvalidOrEmptyBranch,
+            ) => false,
         }
     }
 }
@@ -739,11 +1458,22 @@ fn kind_of(outcome: RunOutcome) -> Option<&'static str> {
 /// The log block a failure leaves on the task. Names the workflow, the run, the
 /// commit and the conclusion; it never carries the run's output, which can hold
 /// secrets a workflow printed.
+#[cfg(test)]
 pub(crate) fn failure_block(
     branch: &str,
     workflow: &str,
     run: &crate::github::WorkflowRunInfo,
     at_ms: i64,
+) -> String {
+    failure_block_for(branch, workflow, run, at_ms, "GitHub")
+}
+
+pub(crate) fn failure_block_for(
+    branch: &str,
+    workflow: &str,
+    run: &crate::github::WorkflowRunInfo,
+    at_ms: i64,
+    forge_label: &str,
 ) -> String {
     let line = |value: &str| {
         value
@@ -752,14 +1482,152 @@ pub(crate) fn failure_block(
             .collect::<String>()
     };
     format!(
-        "--- CI failed on {} ({}) ---\nworkflow: {}\nconclusion: {}\nrun: {}\nhead: {}\nThis is GitHub's result for the attempt's branch; open the run for its output.",
+        "--- CI failed on {} ({}) ---\nworkflow: {}\nconclusion: {}\nrun: {}\nhead: {}\nThis is {}'s result for the attempt's branch; open the run for its output.",
         line(branch),
         intake::timestamp(at_ms),
         line(workflow),
         line(&run.conclusion),
         line(&run.url),
         line(&run.head_sha),
+        line(forge_label),
     )
+}
+
+fn normalized_workflow_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        "workflow".to_owned()
+    } else {
+        name.chars().filter(|c| !c.is_control()).take(200).collect()
+    }
+}
+
+/// Records an autonomous-fix audit notice in the Inbox (`run_ci_autofix_dispatched`,
+/// `run_ci_autofix_skipped`, or `run_ci_autofix_exhausted`). Prefixes `workflow` with
+/// `"autofix:"` so it does not supersede the underlying `run_ci_failed` notice.
+#[allow(clippy::too_many_arguments)]
+fn record_autofix_notice(
+    store: &Store,
+    candidate: &Candidate,
+    source: &str,
+    workflow: &str,
+    run: &crate::github::WorkflowRunInfo,
+    kind: &str,
+    conclusion: &str,
+    external_id: &str,
+) -> Result<bool, WorkbenchError> {
+    let autofix_workflow: String = format!("autofix:{workflow}").chars().take(200).collect();
+    let head_sha = run.head_sha.trim().to_ascii_lowercase();
+    let usable_sha =
+        if [40, 64].contains(&head_sha.len()) && head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            head_sha
+        } else {
+            "0".repeat(40)
+        };
+    let mut input = json!({
+        "request_id": fresh_request_id(),
+        "run_id": candidate.run_id,
+        "task_id": candidate.task_id,
+        "source": source,
+        "external_id": external_id,
+        "kind": kind,
+        "conclusion": conclusion,
+        "workflow": autofix_workflow,
+        "branch": run.head_branch,
+        "head_sha": usable_sha,
+    });
+    if run.url.starts_with("https://")
+        && !run.url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        input["url"] = json!(run.url);
+    }
+    let answer = query(store, "signals.record", &input.to_string())?;
+    Ok(answer["recorded"] == true)
+}
+
+/// Creates the fix task and prepares an autonomous fix lane in `dc-store` from
+/// a [`CiFixLaneLaunchSpec`]. Returns the prepared `run_id`.
+fn dispatch_fix_lane(
+    store: &Store,
+    candidate: &Candidate,
+    checkout: &str,
+    spec: &CiFixLaneLaunchSpec,
+) -> Result<String, WorkbenchError> {
+    let parent_task = intake::get_item(store, &candidate.task_id)?
+        .ok_or_else(|| WorkbenchError::new("not_found", "Parent task no longer exists."))?;
+    let repository_id = parent_task["primary_repository_id"]
+        .as_str()
+        .ok_or_else(|| {
+            WorkbenchError::new(
+                "invalid_argument",
+                "Parent task has no primary_repository_id.",
+            )
+        })?
+        .to_owned();
+    let repo_doc = query(
+        store,
+        "repositories.get",
+        &json!({"id": repository_id}).to_string(),
+    )?;
+    let repo_revision = repo_doc["revision"].as_i64().unwrap_or(1);
+
+    query(
+        store,
+        "items.put",
+        &json!({
+            "id": spec.task_id,
+            "request_id": fresh_request_id(),
+            "expected_revision": 0,
+            "title": spec.task_title,
+            "description": spec.prompt,
+            "labels": spec.labels,
+            "acceptance_criteria": spec.acceptance_criteria,
+            "repository_ids": [repository_id],
+            "primary_repository_id": repository_id,
+        })
+        .to_string(),
+    )?;
+
+    let root = Path::new(checkout)
+        .canonicalize()
+        .unwrap_or_else(|_| Path::new(checkout).to_path_buf());
+    let git_dir = root.join(".git");
+    let fix_run_id = format!("run-{}", spec.task_id);
+    let head_oid = if [40, 64].contains(&spec.base_sha.len())
+        && spec.base_sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        spec.base_sha.to_ascii_lowercase()
+    } else {
+        "0".repeat(40)
+    };
+    let head_ref = format!("refs/heads/{}", spec.branch);
+    let provider = match spec.launcher.trim().to_ascii_lowercase().as_str() {
+        "claude" | "codex" | "grok" | "agy" => spec.launcher.trim().to_ascii_lowercase(),
+        _ => "claude".to_owned(),
+    };
+    query(
+        store,
+        "runs.prepare",
+        &json!({
+            "id": fix_run_id,
+            "request_id": fresh_request_id(),
+            "expected_revision": 0,
+            "task_id": spec.task_id,
+            "source_revision": 1,
+            "repository_id": repository_id,
+            "repository_revision": repo_revision,
+            "provider": provider,
+            "permission_mode": "ask",
+            "cwd": root,
+            "git_dir": git_dir,
+            "git_common_dir": git_dir,
+            "head_ref": head_ref,
+            "head_oid": head_oid,
+            "skip_checkout_occupancy": true,
+            "max_active_runs": 64,
+        })
+        .to_string(),
+    )?;
+    Ok(fix_run_id)
 }
 
 /// The agent attempt a checkout is the worktree of.
@@ -877,10 +1745,23 @@ pub(crate) fn record_local(
 }
 
 /// Tell the store, and on a new failure leave the log block.
+#[cfg(test)]
 fn record(
     store: &Store,
     candidate: &Candidate,
     run: &crate::github::WorkflowRunInfo,
+) -> Result<Recorded, WorkbenchError> {
+    record_with_source(store, candidate, run, "github", "GitHub")
+}
+
+/// Tell the store with an explicit forge `source` (`github`, `gitlab`, `bitbucket`),
+/// and on a new failure leave the log block.
+fn record_with_source(
+    store: &Store,
+    candidate: &Candidate,
+    run: &crate::github::WorkflowRunInfo,
+    source: &str,
+    forge_label: &str,
 ) -> Result<Recorded, WorkbenchError> {
     let Some(kind) = kind_of(run.outcome) else {
         return Ok(Recorded::Unrecordable(format!(
@@ -897,11 +1778,11 @@ fn record(
     }
     let head_sha = run.head_sha.trim().to_ascii_lowercase();
     if ![40, 64].contains(&head_sha.len()) || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(Recorded::Unrecordable(
-            "GitHub reported no usable head commit for the run".into(),
-        ));
+        return Ok(Recorded::Unrecordable(format!(
+            "{forge_label} reported no usable head commit for the run"
+        )));
     }
-    // The branch is what GitHub reported for the run, and it has to be the
+    // The branch is what the forge reported for the run, and it has to be the
     // attempt's: a signal must never name a branch the run was not on.
     let branch = run.head_branch.clone();
     if branch.is_empty() || candidate.branch.as_deref() != Some(branch.as_str()) {
@@ -910,20 +1791,12 @@ fn record(
             run.head_branch, candidate.branch
         )));
     }
-    let workflow = if run.name.trim().is_empty() {
-        "workflow".to_owned()
-    } else {
-        run.name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect()
-    };
+    let workflow = normalized_workflow_name(&run.name);
     let mut input = json!({
         "request_id": fresh_request_id(),
         "run_id": candidate.run_id,
         "task_id": candidate.task_id,
-        "source": "github",
+        "source": source,
         "external_id": run.id.to_string(),
         "kind": kind,
         "conclusion": conclusion,
@@ -941,7 +1814,7 @@ fn record(
         return Ok(Recorded::Repeat);
     }
     if run.outcome == RunOutcome::Failed {
-        let block = failure_block(&branch, &workflow, run, intake::now_millis());
+        let block = failure_block_for(&branch, &workflow, run, intake::now_millis(), forge_label);
         if let Err(error) = leave_block(store, &candidate.task_id, &block) {
             // The notice exists; only the card's log is missing. Retrying the
             // signal would find it recorded and skip the block, so say so here.
@@ -977,21 +1850,37 @@ pub(crate) struct HostBackend(pub WorkbenchState);
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
         crate::repository_trust::inspect(checkout)
-            // The CI watch runs `gh` in the checkout, which an inert repository
-            // does not cover: it needs a person's approval.
+            // The CI supervisor runs `gh` or forge API probes for the checkout,
+            // which an inert repository does not cover: it needs a person's approval.
             .map(|preview| preview.scope.runs_code())
             .map_err(|error| error.into_message())
     }
-    fn remote(&self, checkout: &str) -> Result<Option<String>, String> {
-        crate::github::discover_github_remote(checkout)
-            .map(|found| {
-                found.map(|found| crate::github::outcome::repository_key(&found.owner, &found.name))
-            })
+    fn auto_fix_trusted(&self, checkout: &str) -> Result<bool, String> {
+        crate::repository_trust::inspect(checkout)
+            .map(|preview| preview.scope.allows_auto_fix())
             .map_err(|error| error.into_message())
     }
+    fn remote(&self, checkout: &str) -> Result<Option<String>, String> {
+        crate::github::forge::discover_forge_remote(checkout)
+            .map(|found| found.map(|found| found.repository_key()))
+            .map_err(|error| error.into_message())
+    }
+    fn forge_remote(&self, checkout: &str) -> Result<Option<ForgeRepoRef>, String> {
+        crate::github::forge::discover_forge_remote(checkout).map_err(|error| error.into_message())
+    }
     fn runs(&self, checkout: &str) -> GitHubRunsReport {
-        // Not the panel's loader: that one moves the panel's own baseline.
-        crate::github::watch_workflow_runs_report(checkout)
+        // Unified multi-forge watch report (GitHub, GitLab, Bitbucket).
+        crate::github::forge::watch_forge_runs_report(checkout)
+    }
+    fn failure_log(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, String> {
+        crate::github::forge::fetch_forge_failure_log(repo, run_id)
+            .map_err(|error| error.into_message())
+    }
+    fn policy(&self, checkout: &str, repo_key: Option<&str>) -> RepoCiPolicy {
+        crate::tool_config::ci_supervisor_settings().policy_for(checkout, repo_key)
+    }
+    fn playbooks(&self, policy: &RepoCiPolicy) -> Vec<CiAutoFixPlaybook> {
+        crate::tool_config::ci_supervisor_settings().playbooks_for(policy)
     }
     fn take_finished(&self, max: usize) -> Vec<Finished> {
         crate::github::outcome::with_observer(|observer| observer.take_pending(max))
@@ -1051,23 +1940,39 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
-/// Start the watcher thread. A thread that fails to start costs automatic CI
-/// news only: the Remote panel still shows runs.
+/// Start the unified event-driven CI supervisor thread. A thread that fails to
+/// start costs automatic CI news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
+        let mut supervisor = CiSupervisor::default();
         // Its own connection, like the verification driver's: a sweep waits on
-        // `gh`, and the board's reads must not queue behind that.
+        // forge calls, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
             let open = watcher_store(&host, &mut held);
-            let report = watcher.tick(enabled, open, &backend);
+            let queued = event_bus().drain();
+            if enabled && !queued.is_empty() {
+                let event_report = supervisor.ingest_events(&queued, open, &backend);
+                if event_report != Report::default() {
+                    log::info!(target: "ci_supervisor", "ci supervisor events: {event_report:?}");
+                }
+            }
+            let report = supervisor.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            // Event-driven wait: wakes immediately on push or ci_local events,
+            // or falls back to SWEEP_PERIOD for adaptive timer checks.
+            let arrived = event_bus().wait_timeout(SWEEP_PERIOD);
+            if enabled && !arrived.is_empty() {
+                let open = watcher_store(&host, &mut held);
+                let event_report = supervisor.ingest_events(&arrived, open, &backend);
+                if event_report != Report::default() {
+                    log::info!(target: "ci_supervisor", "ci supervisor events: {event_report:?}");
+                }
+            }
         }
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");

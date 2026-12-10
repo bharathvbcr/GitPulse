@@ -143,15 +143,19 @@ export const ATTENTION_TITLES = {
   // `run_` kind because every reader holds the closed set run|enhancement|decision and requires the prefix.
   run_ci_passed: "Coding agent branch passed CI", run_ci_failed: "Coding agent branch failed CI",
   run_ci_cancelled: "Coding agent branch CI was canceled",
+  run_ci_autofix_dispatched: "Autonomous CI fix lane dispatched",
+  run_ci_autofix_skipped: "CI auto-fix playbook skipped",
+  run_ci_autofix_exhausted: "CI auto-fix retry budget exhausted",
 } as const;
 /** Where a CI result was observed. */
-export const CI_SOURCES = ["github", "ci_local"] as const;
+export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local"] as const;
 /**
  * The facts a CI notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
  * when the source gave none, and nothing here is output: the run's log never reaches the inbox.
  */
 export interface AttentionSignal {
-  source: (typeof CI_SOURCES)[number]; external_id: string; kind: "ci_passed" | "ci_failed" | "ci_cancelled";
+  source: (typeof CI_SOURCES)[number]; external_id: string;
+  kind: "ci_passed" | "ci_failed" | "ci_cancelled" | "ci_autofix_dispatched" | "ci_autofix_skipped" | "ci_autofix_exhausted";
   conclusion: string; workflow: string; branch: string; url: string | null; head_sha: string;
 }
 export interface Attention extends RecordVersion {
@@ -173,7 +177,14 @@ export interface UnreadAttention extends RecordVersion {
 }
 export type AttentionRow = Attention | UnreadAttention;
 export const UNREADABLE_TITLE = "A notice this version of Waylode cannot read";
-const SIGNAL_KIND_OF = { run_ci_passed: "ci_passed", run_ci_failed: "ci_failed", run_ci_cancelled: "ci_cancelled" } as const;
+const SIGNAL_KIND_OF = {
+  run_ci_passed: "ci_passed",
+  run_ci_failed: "ci_failed",
+  run_ci_cancelled: "ci_cancelled",
+  run_ci_autofix_dispatched: "ci_autofix_dispatched",
+  run_ci_autofix_skipped: "ci_autofix_skipped",
+  run_ci_autofix_exhausted: "ci_autofix_exhausted",
+} as const;
 function attentionSignal(value: unknown, kind: keyof typeof SIGNAL_KIND_OF): AttentionSignal {
   const raw = object(value), source = CI_SOURCES.find((s) => s === raw.source);
   const externalID = text(raw.external_id), conclusion = text(raw.conclusion), workflow = text(raw.workflow), branch = text(raw.branch);
@@ -198,7 +209,7 @@ export function attention(value: unknown): Attention {
       ![taskID, targetID].every((id) => /^[A-Za-z0-9_-]{1,128}$/.test(id)) || raw.title !== ATTENTION_TITLES[kind]) return invalid();
   // The CI kinds carry their facts and no other kind does: a signal on a run notice, or none on a CI one, is a
   // store this reader does not understand, and is refused like any other mismatch.
-  const ci = kind === "run_ci_passed" || kind === "run_ci_failed" || kind === "run_ci_cancelled" ? kind : null;
+  const ci = Object.hasOwn(SIGNAL_KIND_OF, kind) ? (kind as keyof typeof SIGNAL_KIND_OF) : null;
   if ((ci === null) !== (raw.signal === undefined)) return invalid();
   const signal = ci === null ? undefined : attentionSignal(raw.signal, ci);
   return { ...base, source_sequence: sequence, task_id: taskID, task_revision: taskRevision, target_type: target,

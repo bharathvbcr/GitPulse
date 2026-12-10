@@ -52,6 +52,8 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         available: false,
         checked: false,
         cli_present: false,
+        host: "github.com".to_string(),
+        forge: Some(crate::github::forge::ForgeKind::GitHub),
         owner: String::new(),
         repo: String::new(),
         runs: Vec::new(),
@@ -479,15 +481,30 @@ pub async fn cmd_ci_local(
         if let (Some(attempt), Some((kind, conclusion))) =
             (attempt, crate::ci_local::attempt_signal(&report))
         {
-            if let Err(error) = crate::workbench::ci_watch::record_local(
+            match crate::workbench::ci_watch::record_local(
                 &host,
                 &attempt,
                 kind,
                 conclusion,
                 &report.recorded_commit,
             ) {
-                report.signal_error =
-                    format!("the task was not told of this result: {}", error.message);
+                Ok(true) => {
+                    crate::workbench::ci_watch::notify_local_ci(
+                        &repo_path,
+                        &attempt.task_id,
+                        &attempt.run_id,
+                        &attempt.branch,
+                        &report.recorded_commit,
+                        kind,
+                        conclusion,
+                        "",
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    report.signal_error =
+                        format!("the task was not told of this result: {}", error.message);
+                }
             }
         }
         Ok::<_, CommandError>(report)
