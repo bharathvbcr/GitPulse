@@ -18,6 +18,10 @@ import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  STANDALONE_CRATES,
+  cargoArgsForMode,
+} from "./check-rust-crates.mjs";
+import {
   EXIT_SCRATCH_NOT_REMOVED,
   EXIT_TREE_UNSTABLE,
   GATES,
@@ -129,40 +133,37 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(cargo.some((line) => line.startsWith("cargo fmt"))).toBe(true);
     expect(cargo.some((line) => line.startsWith("cargo clippy"))).toBe(true);
     expect(cargo.some((line) => line.includes("llvm-cov"))).toBe(true);
-    const manifests = [
-      "src-tauri/Cargo.toml",
-      "crates/waylode-worktree/Cargo.toml",
-      "crates/waylode-gate-proxy/Cargo.toml",
-      "src-tauri/crates/waylode-vt/Cargo.toml",
-    ];
     for (const line of cargo) {
-      expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
+      expect(line).toContain("src-tauri/Cargo.toml");
     }
   });
 
-  // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt"])(
-    "builds and tests %s, which is not a src-tauri workspace member",
-    (crateDir) => {
-      const manifest = `${crateDir}/Cargo.toml`;
-      const crate = GATES.filter((gate) => gate.program === "cargo")
-        .map(commandLine)
-        .filter((line) => line.includes(manifest));
-      for (const verb of ["fmt", "clippy", "test"]) {
-        expect(crate.some((line) => line.startsWith(`cargo ${verb} `))).toBe(true);
-      }
-      // Locked, so the crate's own Cargo.lock is what CI resolves.
-      for (const line of crate.filter((l) => !l.startsWith("cargo fmt"))) {
-        expect(line).toContain("--locked");
-      }
-      // Each gate states the exact workflow step it covers, and ci.yml still has it.
-      const ci = workflow("ci.yml");
-      for (const gate of GATES.filter((g) => commandLine(g).includes(manifest))) {
-        for (const covered of gate.covers ?? []) expect(ci).toContain(covered);
-      }
-    },
-  );
+  // Standalone crates outside src-tauri are checked through the shared runner
+  // scripts so ci.yml, release.yml, and ci:local cannot drift.
+  it.each([
+    "crates/waylode-worktree",
+    "crates/waylode-gate-proxy",
+    "src-tauri/crates/waylode-vt",
+    "src-tauri/crates/waylode-protocol",
+  ])("builds and tests %s through the shared check:rust-crates:* gates", (crateDir) => {
+    const manifest = `${crateDir}/Cargo.toml`;
+    const entry = STANDALONE_CRATES.find((c) => c.dir === crateDir);
+    expect(entry).toBeDefined();
+    expect(entry?.manifest).toBe(manifest);
+
+    const ci = workflow("ci.yml");
+    for (const mode of ["fmt", "clippy", "test"] as const) {
+      const script = `bun run check:rust-crates:${mode}`;
+      expect(ci).toContain(script);
+      const gate = GATES.find((g) => commandLine(g) === script);
+      expect(gate, `missing ci:local gate for ${script}`).toBeDefined();
+      expect(gate?.covers).toContain(script);
+
+      const args = cargoArgsForMode(manifest, mode);
+      expect(args[0]).toBe(mode);
+      if (mode !== "fmt") expect(args).toContain("--locked");
+    }
+  });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");

@@ -100,6 +100,24 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run the full local gate suite before pushing:
+
+- `bun run ci:local` — runs all local repository, frontend, Rust, and standalone crate gates without stopping on the first failure.
+
+Standalone Rust crates (`crates/waylode-worktree`, `crates/waylode-gate-proxy`, `src-tauri/crates/waylode-vt`, `src-tauri/crates/waylode-protocol`) are checked together via:
+
+- `bun run check:rust-crates:fmt`
+- `bun run check:rust-crates:clippy`
+- `bun run check:rust-crates:test`
+
+To run checks directly against `waylode-protocol`:
+
+- `cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check`
+- `cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings`
+- `cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
