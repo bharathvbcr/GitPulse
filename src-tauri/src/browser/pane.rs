@@ -3,13 +3,13 @@
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
 use super::{
-    cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
-    MAX_URL_CHARS,
+    cap, policy, Bounds, BrowserError, BrowserPaneInfo, PageEvent, PaneEvent, MAX_PANES,
+    MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
@@ -18,11 +18,26 @@ use wry::{
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
 
+/// Mutable page metadata updated by native delegate callbacks without
+/// re-borrowing the thread-local `PANES` `RefCell`.
+struct PaneMeta {
+    url: String,
+    title: String,
+}
+
+struct PaneEntry {
+    webview: WebView,
+    /// Canonical worktree root (`find_git_root` + canonicalize) that owns this
+    /// pane, when known. Panes without an owner are never exposed to MCP reads.
+    repo_path: Option<String>,
+    meta: Arc<Mutex<PaneMeta>>,
+}
+
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
     // `Sync`, so the panes live in the main thread's own map and every entry
     // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    static PANES: RefCell<HashMap<String, PaneEntry>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -44,6 +59,7 @@ fn builder(
     id: &str,
     url: &str,
     bounds: Bounds,
+    meta: Arc<Mutex<PaneMeta>>,
     sink: Option<EventSink>,
 ) -> WebViewBuilder<'static> {
     let report = move |event: PageEvent, id: &str| {
@@ -59,6 +75,8 @@ fn builder(
     let (on_load, load_id) = (report.clone(), id.to_owned());
     let (on_title, title_id) = (report.clone(), id.to_owned());
     let (on_terminate, terminate_id) = (report, id.to_owned());
+    let load_meta = meta.clone();
+    let title_meta = meta;
     WebViewBuilder::new()
         .with_url(url)
         .with_bounds(rect(bounds))
@@ -82,6 +100,11 @@ fn builder(
         })
         .with_on_page_load_handler(move |event, url| {
             let url = cap(&url, MAX_URL_CHARS);
+            load_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .url
+                .clone_from(&url);
             let event = match event {
                 PageLoadEvent::Started => PageEvent::Loading { url },
                 PageLoadEvent::Finished => PageEvent::Loaded { url },
@@ -89,12 +112,13 @@ fn builder(
             on_load(event, &load_id);
         })
         .with_document_title_changed_handler(move |title| {
-            on_title(
-                PageEvent::Title {
-                    title: cap(&title, MAX_TITLE_CHARS),
-                },
-                &title_id,
-            );
+            let title = cap(&title, MAX_TITLE_CHARS);
+            title_meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .title
+                .clone_from(&title);
+            on_title(PageEvent::Title { title }, &title_id);
         })
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
@@ -113,8 +137,23 @@ pub fn open(
     bounds: Bounds,
     sink: Option<EventSink>,
 ) -> Result<(), BrowserError> {
+    open_for_repo(window, id, url, bounds, None, sink)
+}
+
+/// Opens pane `id` on `window` at `bounds`, showing `url`, recording its
+/// canonical owning worktree `repo_path` so MCP read tools can filter panes by
+/// worktree ownership. Main thread only.
+pub fn open_for_repo(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    url: &str,
+    bounds: Bounds,
+    repo_path: Option<String>,
+    sink: Option<EventSink>,
+) -> Result<(), BrowserError> {
     main_thread()?;
     let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
+    let initial_url = cap(url.as_str(), MAX_URL_CHARS);
     PANES.with(|panes| {
         {
             let panes = panes.borrow();
@@ -125,11 +164,15 @@ pub fn open(
                 return Err(BrowserError::TooMany);
             }
         }
+        let meta = Arc::new(Mutex::new(PaneMeta {
+            url: initial_url,
+            title: String::new(),
+        }));
         // tao's window handle is the window's *current* content view, read on
         // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
         // the pane lands beside Tauri's webview even after wry has replaced the
         // content view with its own parent view.
-        let webview = builder(id, url.as_str(), bounds, sink)
+        let webview = builder(id, url.as_str(), bounds, meta.clone(), sink)
             .build_as_child(window)
             .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
         {
@@ -138,7 +181,14 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneEntry {
+                webview,
+                repo_path,
+                meta,
+            },
+        );
         Ok(())
     })
 }
@@ -146,7 +196,70 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| f(&entry.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
+}
+
+/// Lists all open browser panes owned by canonical worktree `repo_path`, sorted
+/// by `pane_id`. Main thread only.
+pub fn list_panes_for_repo(repo_path: &str) -> Result<Vec<BrowserPaneInfo>, BrowserError> {
+    main_thread()?;
+    let mut out = PANES.with(|panes| {
+        panes
+            .borrow()
+            .iter()
+            .filter(|(_, entry)| entry.repo_path.as_deref() == Some(repo_path))
+            .map(|(pane_id, entry)| {
+                let meta = entry
+                    .meta
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                BrowserPaneInfo {
+                    pane_id: pane_id.clone(),
+                    url: meta.url.clone(),
+                    title: meta.title.clone(),
+                    repo_path: repo_path.to_owned(),
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    out.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+    Ok(out)
+}
+
+/// Verifies that pane `id` is open and owned by canonical worktree `repo_path`.
+/// Returns a uniform [`BrowserError::NotOpen`] whether the pane is absent or
+/// belongs to a different worktree, preventing cross-worktree existence leaks.
+/// Main thread only.
+pub fn pane_owned_by(id: &str, repo_path: &str) -> Result<(), BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| match panes.borrow().get(id) {
+        Some(entry) if entry.repo_path.as_deref() == Some(repo_path) => Ok(()),
+        _ => Err(BrowserError::NotOpen),
+    })
+}
+
+/// Updates the cached URL for pane `id` after a programmatic navigation.
+/// Main thread only.
+pub fn update_url(id: &str, url: &str) {
+    if main_thread().is_err() {
+        return;
+    }
+    let capped = cap(url, MAX_URL_CHARS);
+    PANES.with(|panes| {
+        if let Some(entry) = panes.borrow().get(id) {
+            entry
+                .meta
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .url = capped;
+        }
+    });
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,10 +291,10 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match entry {
+        Some(entry) => {
+            drop(entry);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
@@ -191,8 +304,8 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
+    let panes: Vec<PaneEntry> =
+        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, entry)| entry).collect());
     let count = panes.len();
     drop(panes);
     Ok(count)
