@@ -805,6 +805,15 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    if let crate::engine::gix_refs::GixRead::Ok(entries) =
+        crate::engine::gix_refs::read_worktree_entries(repo)?
+    {
+        return Ok(entries);
+    }
+    read_worktree_entries_cli(repo)
+}
+
+fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -818,6 +827,13 @@ pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, 
     Ok(parse_worktree_porcelain_z(&String::from_utf8_lossy(
         &run.stdout,
     )))
+}
+
+#[cfg(test)]
+pub(crate) fn read_worktree_entries_cli_for_test(
+    repo: &Path,
+) -> Result<Vec<ParsedWorktree>, CommandError> {
+    read_worktree_entries_cli(repo)
 }
 
 /// Parses `git worktree list --porcelain -z` output.
@@ -13780,7 +13796,9 @@ some-future-field whatever
         // The one lookup is the default base's: the remote HEAD symref is
         // what every computation of it starts with (git_reader's marker).
         assert!(
-            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD") == 1,
+            spawned_with(std::slice::from_ref(&root), "refs/remotes/origin/HEAD")
+                + crate::engine::gix_refs::read_log::count_in(&root, "refs/remotes/origin/HEAD")
+                == 1,
             "expected exactly one default-base lookup"
         );
         // And what it measures is what git measures.
@@ -14001,6 +14019,7 @@ some-future-field whatever
                 argv.iter().any(|a| a == "list") && argv.iter().any(|a| a == "--porcelain")
             })
             .count()
+            + crate::engine::gix_refs::read_log::count_in_all(root, "list", "--porcelain")
     }
 
     /// Whether a listing of `root` is gathering callers right now.
@@ -17464,6 +17483,7 @@ some-future-field whatever
                 .iter()
                 .filter(|argv| argv.iter().any(|a| a == needle))
                 .count()
+                + crate::engine::gix_refs::read_log::count_in(&root, needle)
         };
         crate::engine::ref_cache::eager(|| {
             let cold = list_worktrees(root.to_str().unwrap()).expect("list");

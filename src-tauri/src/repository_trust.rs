@@ -2545,6 +2545,7 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         .retain(|key, grant| {
             Some(key.as_path()) != repository.as_deref() && grant.approved.path != repo
         });
+    crate::engine::gix_pool::evict_repository(&repo, repository.as_deref());
     with_store_lock(root, || {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)

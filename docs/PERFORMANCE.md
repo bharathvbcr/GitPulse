@@ -3504,3 +3504,40 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-10: post-`gix` repository pool and in-process ref reads (`git_inprocess_reads`)
+
+Closes the open measurement gap from 2026-11-29 above ("The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated") after introducing the bounded, trust-gated `gix::ThreadSafeRepository` pool (`engine::gix_pool`), switching `engine::gix_status` to borrow pooled handles, and migrating `symbolic-ref`, simple `rev-parse`, non-measured `for-each-ref`, `remote`, and `worktree list --porcelain -z` reads in-process via `engine::gix_refs` with `git_cli` fallback.
+
+**Method.** Same fixture and refresh loop as 2026-11-06: `cargo bench --manifest-path src-tauri/Cargo.toml --bench git_inprocess_reads` (600 files, 61 commits, 18 worktrees, 120 branches, 30 tags; 12 counted refreshes after warm-up in idle and active scenarios; `GIT_TRACE2_EVENT` counts every git child). Built with `CARGO_PROFILE_BENCH_CODEGEN_UNITS=16 CARGO_PROFILE_BENCH_LTO=off` on a 4-CPU Linux host (load avg 2.8 on 4 CPUs, 0.7x). Counts are exact; wall times are for ranking on this host.
+
+### Idle (115 processes, 9.6 per refresh, 1,200.8 ms git wall over 12 refreshes; down from 715 / 59.6 per refresh)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `diff --no-ext-diff --no-textconv --shortstat` | 68 | 985.3 ms | 14.49 ms |
+| 2 | `config --list -z` | 29 | 35.2 ms | 1.22 ms |
+| 3 | `for-each-ref --format=%(HEAD)...` (with `%(ahead-behind:...)`) | 5 | 89.7 ms | 17.95 ms |
+| 4 | `tag -l --sort=-creatordate ...` (with `%(ahead-behind:...)`) | 5 | 40.6 ms | 8.12 ms |
+| 5 | `for-each-ref --format=%(refname)%00%(ahead-behind:...)` | 4 | 18.6 ms | 4.65 ms |
+
+Ref/HEAD/graph-read shapes (`symbolic-ref`, `rev-parse`, `for-each-ref`, `merge-base`, `rev-list`, `show-ref`, `remote`): **9 processes (7.8% of count, 108.3 ms / 9.0% of wall)**. `status`, `worktree`, `symbolic-ref`, `remote`, `rev-parse`, and non-measured `for-each-ref` are all **0**.
+
+### Active (205 processes, 17.1 per refresh, 1,913.3 ms git wall over 12 refreshes; down from 1,073 / 89.4 per refresh)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `diff --no-ext-diff --no-textconv --shortstat` | 85 | 1,173.2 ms | 13.80 ms |
+| 2 | `config --list -z` | 36 | 42.6 ms | 1.18 ms |
+| 3 | `for-each-ref --format=%(HEAD)...` (with `%(ahead-behind:...)`) | 12 | 217.9 ms | 18.16 ms |
+| 4 | `log --no-ext-diff ... -n200 --skip=0 --topo-order ... --all` | 12 | 101.9 ms | 8.49 ms |
+| 5 | `merge-base --is-ancestor` | 12 | 43.2 ms | 3.60 ms |
+
+By total wall time, ranks 4 and 5 are `tag -l --sort=-creatordate ...` (12 x 92.6 ms) and `rev-list --left-right --count` (12 x 50.2 ms).
+
+### Comparison against 2026-11-06 active baseline
+
+- **Total active processes:** 1,073 -> **205** (-80.9%); git wall time 35.0 s -> **1.9 s**.
+- **Active ref/HEAD/graph-read shapes (`REF_READS`):** 349 -> **60** (-82.8%), and the 60 remaining spawns are commit-graph walks explicitly kept on `git_cli` (`%(ahead-behind:...)`, `merge-base --is-ancestor`, `rev-list --left-right --count`).
+- **Migrated shapes in active refreshes:** `status` (456 -> **0**), `symbolic-ref --quiet` (132 -> **0**), non-measured `for-each-ref` (73 -> **0**), `remote` (60 -> **0**), `worktree --porcelain -z` (36 -> **0**), and `rev-parse` (**0**).
+
