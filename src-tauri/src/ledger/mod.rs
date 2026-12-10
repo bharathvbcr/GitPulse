@@ -1711,7 +1711,7 @@ fn dropped_registry() -> &'static DroppedRegistry {
     DROPPED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn record_dropped_append(repo_path: &str) {
+pub(crate) fn record_dropped_append(repo_path: &str) {
     let mut dropped = dropped_registry()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

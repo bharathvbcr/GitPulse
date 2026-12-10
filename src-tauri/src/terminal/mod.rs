@@ -5558,6 +5558,7 @@ pub(crate) fn spawn_at_with_isolation(
         spawned.id.clone(),
         ledger.1,
         agent_launcher(&spawned.shell).is_some(),
+        parent_terminal.clone(),
     );
     let parent_row_id = parent_terminal
         .as_deref()
@@ -6941,13 +6942,20 @@ fn record_session_spawn(
     session_id: String,
     args: Option<Vec<String>>,
     is_agent: bool,
+    parent_session_id: Option<String>,
 ) {
     let work = move || {
-        let actor_kind = if is_agent {
+        let parent_session_id = parent_session_id
+            .map(|parent| parent.trim().to_owned())
+            .filter(|parent| !parent.is_empty());
+        let actor_kind = if is_agent || parent_session_id.is_some() {
             crate::ledger::ActorKind::Agent
         } else {
             crate::ledger::ActorKind::Human
         };
+        let detail_json = parent_session_id
+            .as_ref()
+            .map(|parent| serde_json::json!({ "parent_session_id": parent }).to_string());
         let address = crate::ledger::bindings::repository_address(&repository).ok();
         let ledger_repo = address
             .as_ref()
@@ -6976,7 +6984,7 @@ fn record_session_spawn(
             before_ref: None,
             after_ref: None,
             duration_ms: None,
-            detail_json: None,
+            detail_json,
             event_stamp: None,
         });
     };

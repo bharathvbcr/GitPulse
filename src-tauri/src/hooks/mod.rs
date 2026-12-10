@@ -3000,6 +3000,14 @@ pub fn run_command_gate_with_policy(input: &HookInput, policy: &StrictHookPolicy
     command_gate_call_with_policy(input, policy, |job| within_budget(BUDGET, job))
 }
 
+/// Refusal returned by [`gate_child_command`] when policy denies or asks on
+/// an orchestrated child command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildCommandRefusal {
+    pub decision: &'static str,
+    pub reason: String,
+}
+
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
 /// initial `command`, `exec`, or `send` input line) using the exact same
 /// [`signal_guard`] and [`command_gate_with`] path as interactive `PreToolUse`
@@ -3021,8 +3029,13 @@ pub(crate) fn gate_child_command(
     cwd: &str,
     authorized_worktree_root: &std::path::Path,
     command: &str,
-) -> Result<Option<String>, String> {
-    worktree_command_guard::check(cwd, authorized_worktree_root, command)?;
+) -> Result<Option<String>, ChildCommandRefusal> {
+    worktree_command_guard::check(cwd, authorized_worktree_root, command).map_err(|reason| {
+        ChildCommandRefusal {
+            decision: "deny",
+            reason,
+        }
+    })?;
     let input = HookInput {
         hook_event_name: PRE_TOOL_USE.to_string(),
         cwd: cwd.to_string(),
@@ -3032,10 +3045,12 @@ pub(crate) fn gate_child_command(
     };
     let output = run_command_gate(&input);
     if let Some(specific) = &output.hook_specific_output {
-        if matches!(
-            specific.permission_decision,
-            Some(PermissionDecision::Deny | PermissionDecision::Ask)
-        ) {
+        let decision = match specific.permission_decision {
+            Some(PermissionDecision::Deny) => Some("deny"),
+            Some(PermissionDecision::Ask) => Some("ask"),
+            _ => None,
+        };
+        if let Some(decision) = decision {
             let base = specific
                 .permission_decision_reason
                 .as_deref()
@@ -3052,7 +3067,7 @@ pub(crate) fn gate_child_command(
                 None if !base.is_empty() => base.to_string(),
                 None => "command refused by GitPulse policy".to_string(),
             };
-            return Err(reason);
+            return Err(ChildCommandRefusal { decision, reason });
         }
     }
     Ok(output
@@ -18986,6 +19001,8 @@ done
 
         // 1. Out-of-bounds cwd is rejected.
         let err = gate_child_command(&outside_str, &wt, "echo hi").unwrap_err();
+        assert_eq!(err.decision, "deny");
+        let err = err.reason;
         assert!(err.contains("worktree_boundary_violation"), "{err}");
 
         // 2. Navigation or file/redirection arguments escaping the worktree are rejected.
@@ -19004,7 +19021,8 @@ done
             "../evil.sh",
         ] {
             let err = gate_child_command(&wt_str, &wt, escaping)
-                .expect_err(&format!("expected refusal for `{escaping}`"));
+                .expect_err(&format!("expected refusal for `{escaping}`"))
+                .reason;
             assert!(
                 err.contains("worktree_boundary_violation"),
                 "`{escaping}` -> {err}"
@@ -19601,7 +19619,8 @@ mod secret_gate_tests {
 
         let cwd = work.path().to_string_lossy().into_owned();
         let err = gate_child_command(&cwd, work.path(), "git commit -m \"from child\"")
-            .expect_err("gate_child_command must refuse staged secret");
+            .expect_err("gate_child_command must refuse staged secret")
+            .reason;
         assert!(err.contains("Commit blocked by the secret scan"), "{err}");
         assert!(err.contains("secret.txt:1"), "{err}");
         assert!(!err.contains(&token), "must not leak raw secret: {err}");
