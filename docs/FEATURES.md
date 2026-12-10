@@ -151,23 +151,24 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Pulse**: heatmap, rhythm, punch card, code age, DORA, hotspots, knowledge map and period compare.
 - **Coverage**: 7 formats parsed (LCOV, Cobertura, Go cover, Istanbul, SimpleCov, JaCoCo, Clover). A
   coverage.py `.coverage` database is detected but not parsed; the panel asks you to export `coverage.xml` or `lcov.info`.
-- **Health**: 13 sections (summary, plan, vulnerabilities, Dependabot, code scanning, secrets, issues,
-  outdated packages, packages, code graph, dead code, terminal incidents and host load).
+- **Health**: 11 sections (summary, plan, vulnerabilities, Dependabot, code scanning, secrets, issues,
+  outdated packages, packages, code graph and dead code).
 - **Secrets scan** runs in-process; Kingfisher is an optional second opinion on an explicit Rescan.
 - **Storage and hygiene**: commit-graph write, a cache inventory and a build cleaner. Two reclaim scopes ship on: build caches in idle linked worktrees, and agent scratch builds. Nothing in either scope is deleted until a person previews the current set with **Inspect saved roots**; a policy saved before that default changed shows the scopes on and still waits for a new preview. The per-directory uncommitted-work veto and stale-worktree removal stay off. See [Repository hygiene](REPOSITORY_HYGIENE.md).
+- **Host**: machine-wide host load, memory protection, and terminal incidents (including interrupted-session recovery) across every repository, available without waiting for a repository Health scan.
 
 ## 10. Load scheduler
 
 - **Memory-pressure governor**: refuses an agent launch (it is refused, not queued) under memory pressure, swap, compressor
   or low disk by default, and says which input; a human-only **Admit anyway** overrides it (it lasts two minutes, after a system dialog). The governor's pressure verdict in the command gate and its load line in the session brief have shipped.
-- **Pressure relief** (on `main`, not in beta.1; default on; macOS-tested): on sustained memory pressure it lowers the priority of running agent process trees. If pressure keeps rising it pauses (`SIGSTOP`) the heaviest build subtree of a Waylode-launched session in a trusted repository, and resumes it when memory recovers. **Health → Host load → Memory protection** shows it and lets you pause, resume or end a tree.
+- **Pressure relief** (on `main`, not in beta.1; default on; macOS-tested): on sustained memory pressure it lowers the priority of running agent process trees. If pressure keeps rising it pauses (`SIGSTOP`) the heaviest build subtree of a Waylode-launched session in a trusted repository, and resumes it when memory recovers. **Insights → Host → Memory protection** shows it and lets you pause, resume or end a tree.
 - **Load-gate hook** (Claude Code; beta.1 and `main`): refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode), plus a shared spawn budget for git.
 - **Build leases**: slots and a queue for heavy builds, a wrapper on the agent's `PATH` (sessions Waylode launched and Claude Code sessions with Waylode's hook; Unix), and the queue
   position on the terminal pill. A leased build turns incremental compilation off by default (`CARGO_INCREMENTAL=0`); **Settings → Agents → Host load** has **Turn incremental compilation off for leased builds**, and turning it off keeps incremental compilation. Nothing is deleted. See [Load governor](LOAD_GOVERNOR.md).
 - **Idle memory efficiency** (Settings → Agents): **Balanced** (the default) frees off-screen GPU contexts and repository caches when the window is unfocused or hidden, then hibernates the idle window after 10 minutes while shells and agent sessions stay alive in `waylode-ptyd`. **Off** keeps the window resident. **Aggressive** sheds sooner and hibernates under critical memory pressure.
 - **Idle agent sessions** are classified and can be parked with one click (Claude Code and Antigravity sessions Waylode launched).
 - **Resource profile** that sizes GPU contexts and caches to the machine.
-- **Host-load section** in Health, a pressure dot in the status bar, and a strip with CPU, GPU, memory,
+- **Host** section in Insights, a pressure dot in the status bar, and a strip with CPU, GPU, memory,
   thermal and storage indicators and a live-graph popover.
 
 ## 11. Terminal

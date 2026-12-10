@@ -140,6 +140,7 @@
   const loadCoverageViewer = () => import("./lib/components/CoverageViewer.svelte");
   const loadHealthPanel = () => import("./lib/components/HealthPanel.svelte");
   const loadStoragePanel = () => import("./lib/components/StoragePanel.svelte");
+  const loadHostPanel = () => import("./lib/components/HostPanel.svelte");
   const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
   const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
   const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
@@ -1982,6 +1983,7 @@
                     loadCoverage: loadCoverageViewer,
                     loadHealth: loadHealthPanel,
                     loadStorage: loadStoragePanel,
+                    loadHost: loadHostPanel,
                   }}
                 />
               {/if}
