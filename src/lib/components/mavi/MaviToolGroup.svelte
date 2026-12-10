@@ -9,6 +9,8 @@
   import { ChevronRight, LoaderCircle, TriangleAlert, FileCode2, Ban, Copy, Check } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { describeTool, isEditTool, toolPath, shortPath } from "../../mavi/rows";
+  import { elapsed } from "../../mavi/progress";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { copyText } from "../../desktop/clipboard";
   import MaviHunks from "./MaviHunks.svelte";
 
@@ -39,6 +41,22 @@
   let openCall = $state<string | null>(null);
   let copiedCallId = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let now = $state(Date.now());
+  let hasTimedRunning = $derived(
+    (running !== null && !running.background && running.startedAt !== null) ||
+      tools.some((t) => t.status === "running" && !t.background && t.startedAt !== null),
+  );
+  let runningElapsed = $derived(
+    running && !running.background && running.startedAt !== null ? elapsed(running.startedAt, now) : "",
+  );
+
+  $effect(() => {
+    if (!hasTimedRunning) return;
+    now = Date.now();
+    return createAdaptiveTimer(() => {
+      now = Date.now();
+    }, 1000);
+  });
 
   onDestroy(() => {
     if (copyTimer !== undefined) clearTimeout(copyTimer);
@@ -98,8 +116,11 @@
     {/if}
   </button>
   {#if running && !expanded}
-    <div class="mavi-live text-meta text-textMuted truncate">
-      <span class="animate-pulse">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+    <div class="mavi-live text-meta text-textMuted flex items-center gap-2 min-w-0">
+      <span class="animate-pulse truncate">{activity ?? `${running.name}: ${describeTool(running, root)}`}</span>
+      {#if runningElapsed}
+        <span class="ml-auto shrink-0 tabular-nums text-textMuted">{runningElapsed}</span>
+      {/if}
     </div>
   {/if}
   {#if editedFiles.length}
@@ -136,6 +157,9 @@
               >
                 {#if tool.status === "denied"}<Ban size={10} aria-hidden="true" />{/if}
                 {statusText}
+                {#if tool.status === "running" && !tool.background && tool.startedAt !== null}
+                  <span class="tabular-nums text-textMuted">{elapsed(tool.startedAt, now)}</span>
+                {/if}
               </span>
             {/if}
           </button>

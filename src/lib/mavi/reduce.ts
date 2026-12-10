@@ -463,6 +463,13 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
     case "task_summary":
       state.activity = str(line.detail);
       break;
+    case "status": {
+      const status = str(line.status);
+      if (status === "requesting") state.activity = "Requesting…";
+      else if (status === "compacting") state.activity = "Compacting context…";
+      else if (line.status === null) state.activity = null;
+      break;
+    }
     case "post_turn_summary": {
       const summary: TurnSummary = {
         category: str(line.status_category) ?? "",
@@ -660,6 +667,32 @@ function onMavi(state: ThreadState, line: Json): void {
   }
 }
 
+function formatRateLimitReset(raw: unknown): string | null {
+  const n = num(raw);
+  if (n !== null && n > 0) {
+    const ms = n < 1e12 ? n * 1000 : n;
+    return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  const s = str(raw)?.trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    }
+  }
+  return s;
+}
+
+function formatRateLimitNotice(info: Json): string {
+  const rawType = str(info.rateLimitType) ?? str(info.rate_limit_type) ?? str(info.limit_type);
+  const limitType = rawType?.trim().replaceAll("_", " ") || null;
+  const reset = formatRateLimitReset(info.resetsAt ?? info.resets_at ?? info.reset_at);
+  let text = limitType ? `The agent hit a usage limit (${limitType}).` : "The agent hit a usage limit.";
+  if (reset) text += ` Resets at ${reset}.`;
+  return text;
+}
+
 /**
  * Applies one line. Lines at or below `lastSeq` are skipped (replay overlap).
  * `at` is when the host received it (`MaviEntry.at_ms`), which dates the
@@ -701,9 +734,10 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
+      if (info && status && status !== "allowed" && status !== "allowed_warning") {
+        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: formatRateLimitNotice(info) });
       }
       return;
     }

@@ -463,3 +463,76 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("system/status and rate_limit_event", () => {
+  it("maps system/status requesting, compacting, and null into state.activity", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "requesting" }));
+    expect(state.activity).toBe("Requesting…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    // Unknown status leaves existing activity intact.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "custom_phase" }));
+    expect(state.activity).toBe("Compacting context…");
+
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: null }));
+    expect(state.activity).toBeNull();
+  });
+
+  it("enriches rate_limit_event notices with limit type and reset time when present", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }));
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning" } }));
+    expect(state.items).toHaveLength(0);
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected" } }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "The agent hit a usage limit.",
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", rateLimitType: "five_hour" },
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "The agent hit a usage limit (five hour).",
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", resetsAt: "3:00 PM" },
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "The agent hit a usage limit. Resets at 3:00 PM.",
+    });
+
+    const resetEpochSec = 1_765_382_400;
+    const expectedTime = new Date(resetEpochSec * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rejected", rate_limit_type: "seven_day", resets_at: resetEpochSec },
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: `The agent hit a usage limit (seven day). Resets at ${expectedTime}.`,
+    });
+  });
+});
