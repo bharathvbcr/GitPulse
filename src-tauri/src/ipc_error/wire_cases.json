@@ -54,5 +54,16 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "push_non_fast_forward",
+    "message": "To /tmp/origin.git\n ! [rejected]        feat/demo -> feat/demo (non-fast-forward)\nerror: failed to push some refs to '/tmp/origin.git'",
+    "detail": {
+      "branch": "feat/demo",
+      "remote": "origin",
+      "is_default": false,
+      "is_protected": false,
+      "stale_lease": false
+    }
   }
 ]

@@ -26,6 +26,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
+  import { isProtectedBranchName, openForcePushConfirm } from "../stores/pushRecoveryStore";
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import {
@@ -165,7 +166,32 @@
     }
   }
 
-  async function executeSubmitStack() {
+  function requestForcePushStack() {
+    const plan = stackPrPlan;
+    if (!plan || submitSyncing) return;
+    const toPush = plan.items.filter((item) => item.needsPush).map((item) => item.branch);
+    if (toPush.length === 0) return;
+    const branches = $repoStore.branches;
+    const isDefault = toPush.some((name) =>
+      branches.some((b) => !b.is_remote && b.name === name && b.is_default),
+    );
+    const isProtected =
+      isDefault || toPush.some((name) => isProtectedBranchName(name, false));
+    const target = repoStore.captureTarget();
+    openForcePushConfirm({
+      branch: toPush[0],
+      branches: toPush,
+      remote: "origin",
+      isDefault,
+      isProtected,
+      target,
+      onConfirmForce: async () => {
+        await executeSubmitStack(true);
+      },
+    });
+  }
+
+  async function executeSubmitStack(forcePush: boolean = false) {
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
     if (!repoPath || !plan || submitSyncing) return;
@@ -181,11 +207,15 @@
     try {
       for (const item of plan.items) {
         if (pushBeforeCreate && item.needsPush) {
-          submitProgress = `Pushing ${item.branch}…`;
+          submitProgress = `${forcePush ? "Force pushing (with lease)" : "Pushing"} ${item.branch}…`;
           // Through the store, which files the policy verdict and the action
-          // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
-          if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
+          // with the harness and offers a push past a secret-scan refusal or
+          // non-fast-forward recovery.
+          const pushed = await repoStore.push(undefined, item.branch, forcePush, target);
+          if (!pushed.ok) {
+            if (pushed.surfaced) return;
+            throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
+          }
           pushedCount += 1;
         }
         if (item.action === "create") {
@@ -764,6 +794,17 @@
         <div class="flex items-center justify-end gap-2">
           <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}>
             Close
+          </button>
+          <button
+            type="button"
+            class="gp-btn-danger"
+            data-size="sm"
+            disabled={submitSyncing || !pushBeforeCreate || !stackPrPlan.items.some((item) => item.needsPush)}
+            data-testid="stack-submit-force-push-btn"
+            onclick={() => requestForcePushStack()}
+          >
+            <ArrowUpFromLine size={11} />
+            <span>Force push with lease…</span>
           </button>
           <button
             type="button"

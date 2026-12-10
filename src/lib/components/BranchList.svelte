@@ -3,6 +3,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { currentRepoPath, repoStore, type BranchInfo, type TagInfo } from "../stores/repoStore";
   import { askConfirm, askText } from "../stores/modalStore";
+  import { isProtectedBranchName, openForcePushConfirm } from "../stores/pushRecoveryStore";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { offerBranchUndo } from "../repos/branchUndo";
@@ -1594,6 +1595,24 @@
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.push(undefined, name); }}>
           <Upload size={12} /> Push
+        </button>
+        <button
+          role="menuitem"
+          class="gp-menu-item text-danger"
+          onclick={() => {
+            const branch = b;
+            closeMenu();
+            openForcePushConfirm({
+              branch: branch.name,
+              remote: branch.remote_name ?? undefined,
+              isDefault: branch.is_default,
+              isProtected: isProtectedBranchName(branch.name, branch.is_default),
+              target: repoStore.captureTarget(),
+              pushBranch: branch.name,
+            });
+          }}
+        >
+          <Upload size={12} /> Force push with lease…
         </button>
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull

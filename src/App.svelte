@@ -170,12 +170,14 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadPushRecoveryModal = () => import("./lib/components/PushRecoveryModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
+  import { isPushRecoveryOpen, pushRecoveryState } from "./lib/stores/pushRecoveryStore";
   import {
     FolderOpen,
     Download,
@@ -260,6 +262,10 @@
     });
   };
   let isBranchCleanupOpen = $state(false);
+  let pushRecoveryMounted = $state(false);
+  $effect(() => {
+    if ($pushRecoveryState !== null) pushRecoveryMounted = true;
+  });
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -734,6 +740,7 @@
         isShortcutsOpen ||
         isDiagnosticsOpen ||
         isBranchCleanupOpen ||
+        isPushRecoveryOpen() ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
     });
@@ -2152,6 +2159,9 @@
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
       <PromptModal />
+      {#if pushRecoveryMounted}
+        <LazyMount load={loadPushRecoveryModal} name="Push recovery" />
+      {/if}
     </svelte:boundary>
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
