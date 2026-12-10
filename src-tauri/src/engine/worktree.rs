@@ -7789,7 +7789,13 @@ pub fn remove_worktree_with(
     }
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
-    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
+    let plain_target = plain_path_text(target_path);
+    let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_target)?;
+    // Release any native filesystem watch handles (and purge suspended manifest
+    // entries) before renaming or deleting the worktree directory so Windows
+    // ReadDirectoryChangesW handles do not block deletion and wake never
+    // re-watches a removed worktree.
+    crate::watcher::unwatch_and_forget_installed(&plain_target);
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);

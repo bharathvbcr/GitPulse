@@ -383,7 +383,8 @@ pub fn run() {
             // reaches the same teardown from `RunEvent::Exit`.
             {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
-                procguard::set_shutdown_hook(move || teardown::run(&terminals));
+                let watchers = app.state::<watcher::WatcherState>().inner().clone();
+                procguard::set_shutdown_hook(move || teardown::run(&terminals, &watchers));
             }
             // Run synchronously after single-instance ownership is established
             // and before hooks/MCP/terminals open, so filename migration never
@@ -1152,7 +1153,10 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                teardown::run(&app.state::<terminal::TerminalSessions>());
+                teardown::run(
+                    &app.state::<terminal::TerminalSessions>(),
+                    &app.state::<watcher::WatcherState>(),
+                );
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
             }

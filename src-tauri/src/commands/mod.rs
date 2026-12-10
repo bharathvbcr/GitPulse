@@ -40,7 +40,7 @@ use crate::graph::{
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
 use crate::stack::StackTreeEngine;
-use crate::watcher::{start_watch, unwatch, WatcherState};
+use crate::watcher::{start_watch, WatcherState};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, State};

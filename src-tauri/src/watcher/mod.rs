@@ -110,6 +110,18 @@ pub struct WatchSession {
     /// can re-register this live watch. `None` only for a slot reserved
     /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
+    /// Requested scope fallback when no native registration is attached (e.g.
+    /// synthetic slots in unit tests).
+    scope: WatchScope,
+}
+
+impl WatchSession {
+    fn requested_scope(&self) -> WatchScope {
+        self.registration
+            .as_ref()
+            .map(|reg| reg.scope())
+            .unwrap_or(self.scope)
+    }
 }
 
 impl Drop for WatchSession {
@@ -118,12 +130,66 @@ impl Drop for WatchSession {
     }
 }
 
+/// Explicit lifecycle state of [`WatcherState`].
+///
+/// - [`Self::Active`]: Normal operation; native watchers are live in `sessions`.
+/// - [`Self::Suspended`]: Desktop WebView is hibernated; all native watchers
+///   have been retired and their specs are preserved in the suspended manifest.
+/// - [`Self::ShuttingDown`]: Application exit has begun; all watchers are
+///   retired and new `start_watch` calls return early without starting threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WatcherLifecycleState {
+    #[default]
+    Active,
+    Suspended,
+    ShuttingDown,
+}
+
+/// Snapshot of a watched repository saved across hibernation so wake can
+/// re-register it with its original scope and aliases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuspendedWatchSpec {
+    pub path: String,
+    pub aliases: Vec<String>,
+    pub scope: WatchScope,
+}
+
+/// Summary returned by [`WatcherState::resume_all_with`] after rehydrating the
+/// suspended manifest on wake.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResumeReport {
+    /// Canonical paths successfully re-registered (or already live).
+    pub resumed: Vec<String>,
+    /// Manifest paths skipped because the directory vanished while hibernated.
+    pub vanished: Vec<String>,
+    /// Non-vanished registration failures `(path, error_message)`.
+    pub failed: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct LifecycleInner {
+    state: WatcherLifecycleState,
+    suspended: Vec<SuspendedWatchSpec>,
+}
+
+/// Default stagger between sequential watch registrations during wake on macOS,
+/// preventing `fseventsd` registration bursts when resuming up to 24 pooled tabs.
+#[cfg(target_os = "macos")]
+const RESUME_STAGGER: Duration = Duration::from_millis(25);
+#[cfg(not(target_os = "macos"))]
+const RESUME_STAGGER: Duration = Duration::ZERO;
+
 #[derive(Clone, Default)]
 pub struct WatcherState {
     /// Shared with each watch thread so it can reap its own session when the
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Lifecycle state and suspended manifest.
+    ///
+    /// Lock order: always acquire `lifecycle` BEFORE `sessions`, and never
+    /// hold either mutex across `retire_sessions` or native registration calls.
+    lifecycle: std::sync::Arc<Mutex<LifecycleInner>>,
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -309,6 +375,33 @@ impl WatcherState {
         Ok(crate::supervisor::lock_or_recover(&self.sessions))
     }
 
+    fn lock_lifecycle(&self) -> MutexGuard<'_, LifecycleInner> {
+        crate::supervisor::lock_or_recover(&self.lifecycle)
+    }
+
+    /// Current lifecycle state of this watcher manager.
+    pub fn lifecycle_state(&self) -> WatcherLifecycleState {
+        self.lock_lifecycle().state
+    }
+
+    /// Snapshot of the suspended watch manifest (non-empty only while
+    /// [`WatcherLifecycleState::Suspended`]).
+    pub fn suspended_manifest(&self) -> Vec<SuspendedWatchSpec> {
+        self.lock_lifecycle().suspended.clone()
+    }
+
+    /// Canonical repository paths currently recorded in the suspended manifest.
+    pub fn suspended_paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .lock_lifecycle()
+            .suspended
+            .iter()
+            .map(|spec| spec.path.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// The filter of the watch on `key` (a canonical repository path). A path
     /// with no session (never watched, failed to register, parked, evicted,
     /// unwatched, or reaped by its own loop) has none, which is the same answer
@@ -319,13 +412,262 @@ impl WatcherState {
     }
 
     /// Canonical paths of repositories currently watched in this app instance.
+    ///
+    /// While [`WatcherLifecycleState::Suspended`], returns the suspended
+    /// manifest paths so steward ticks running during hibernation still see
+    /// the user's open repositories.
     pub(crate) fn watched_roots(&self) -> Vec<String> {
-        let Ok(guard) = self.lock_sessions() else {
-            return Vec::new();
+        let lifecycle = self.lock_lifecycle();
+        match lifecycle.state {
+            WatcherLifecycleState::Active => {
+                let Ok(guard) = self.lock_sessions() else {
+                    return Vec::new();
+                };
+                let mut keys: Vec<String> = guard.keys().cloned().collect();
+                keys.sort();
+                keys
+            }
+            WatcherLifecycleState::Suspended => {
+                let mut keys: Vec<String> = lifecycle
+                    .suspended
+                    .iter()
+                    .map(|spec| spec.path.clone())
+                    .collect();
+                keys.sort();
+                keys
+            }
+            WatcherLifecycleState::ShuttingDown => Vec::new(),
+        }
+    }
+
+    /// Transitions `Active` -> `Suspended`, snapshots every active session's
+    /// canonical path, aliases, and [`WatchScope`] into the suspended manifest,
+    /// drains active sessions, and retires them off-lock within the 3-second
+    /// deadline.
+    ///
+    /// Idempotent when already `Suspended` or `ShuttingDown`. Must be called
+    /// from a background worker, never on the main UI thread.
+    pub fn suspend_all(&self) -> Result<(), String> {
+        let retired = {
+            let mut lifecycle = self.lock_lifecycle();
+            if lifecycle.state != WatcherLifecycleState::Active {
+                return Ok(());
+            }
+            lifecycle.state = WatcherLifecycleState::Suspended;
+            let mut sessions = self.lock_sessions()?;
+            let mut manifest = Vec::with_capacity(sessions.len());
+            let mut retired = Vec::with_capacity(sessions.len());
+            for (path, session) in sessions.drain() {
+                manifest.push(SuspendedWatchSpec {
+                    path,
+                    aliases: session.aliases.clone(),
+                    scope: session.requested_scope(),
+                });
+                retired.push(session);
+            }
+            manifest.sort_by(|a, b| a.path.cmp(&b.path));
+            lifecycle.suspended = manifest;
+            retired
         };
-        let mut keys: Vec<String> = guard.keys().cloned().collect();
-        keys.sort();
-        keys
+        retire_sessions(retired)
+    }
+
+    /// Transitions `Suspended` -> `Active` without rehydrating manifest entries.
+    /// Used by scan watches, whose watches are re-requested lazily by scans.
+    pub(crate) fn resume_without_rehydrating(&self) {
+        let mut lifecycle = self.lock_lifecycle();
+        if lifecycle.state == WatcherLifecycleState::Suspended {
+            lifecycle.state = WatcherLifecycleState::Active;
+            lifecycle.suspended.clear();
+        }
+    }
+
+    /// Clears the suspended manifest without changing lifecycle state.
+    pub(crate) fn clear_suspended_manifest(&self) {
+        self.lock_lifecycle().suspended.clear();
+    }
+
+    /// Transitions `Suspended` -> `Active` and re-registers every manifest
+    /// entry sequentially with `stagger` pacing between registrations, emitting
+    /// one coalesced [`ChangeKind::Unknown`] refresh per resumed repository.
+    ///
+    /// Missing or deleted paths are skipped gracefully and announced via
+    /// `on_gone`. Must be called from a background worker, never on the main
+    /// UI thread.
+    pub(crate) fn resume_all_with<F, G>(
+        &self,
+        stagger: Duration,
+        on_change: F,
+        on_gone: G,
+    ) -> ResumeReport
+    where
+        F: Fn(RepoChangedPayload) + Clone + Send + 'static,
+        G: Fn(RepoGonePayload) + Clone + Send + 'static,
+    {
+        let manifest = {
+            let mut lifecycle = self.lock_lifecycle();
+            if lifecycle.state != WatcherLifecycleState::Suspended {
+                return ResumeReport::default();
+            }
+            lifecycle.state = WatcherLifecycleState::Active;
+            std::mem::take(&mut lifecycle.suspended)
+        };
+
+        let mut report = ResumeReport::default();
+        let mut iter = manifest.into_iter().enumerate();
+        while let Some((idx, spec)) = iter.next() {
+            // Re-check lifecycle before each registration so a concurrent
+            // shutdown or re-hibernation stops promptly without leaking threads.
+            match self.lifecycle_state() {
+                WatcherLifecycleState::ShuttingDown => break,
+                WatcherLifecycleState::Suspended => {
+                    let mut lifecycle = self.lock_lifecycle();
+                    if lifecycle.state == WatcherLifecycleState::Suspended {
+                        upsert_suspended_spec(&mut lifecycle.suspended, spec);
+                        for (_, remaining) in iter {
+                            upsert_suspended_spec(&mut lifecycle.suspended, remaining);
+                        }
+                    }
+                    break;
+                }
+                WatcherLifecycleState::Active => {}
+            }
+
+            if idx > 0 && !stagger.is_zero() {
+                std::thread::sleep(stagger);
+                if self.lifecycle_state() != WatcherLifecycleState::Active {
+                    // Re-check after stagger sleep.
+                    if self.lifecycle_state() == WatcherLifecycleState::Suspended {
+                        let mut lifecycle = self.lock_lifecycle();
+                        if lifecycle.state == WatcherLifecycleState::Suspended {
+                            upsert_suspended_spec(&mut lifecycle.suspended, spec);
+                            for (_, remaining) in iter {
+                                upsert_suspended_spec(&mut lifecycle.suspended, remaining);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if !Path::new(&spec.path).exists() {
+                log::info!(
+                    target: "watcher",
+                    "skipping vanished repository during wake resume: {}",
+                    spec.path
+                );
+                report.vanished.push(spec.path.clone());
+                on_gone(RepoGonePayload { path: spec.path });
+                continue;
+            }
+
+            let gone_cb = on_gone.clone();
+            match start_watch_scoped(
+                self,
+                spec.path.clone(),
+                Some(spec.scope),
+                on_change.clone(),
+                gone_cb,
+            ) {
+                Ok(key) => {
+                    // Preserve any caller-supplied aliases recorded before hibernation.
+                    if let Ok(mut guard) = self.lock_sessions() {
+                        if let Some(session) = guard.get_mut(&key) {
+                            for alias in &spec.aliases {
+                                if !session.aliases.contains(alias) {
+                                    session.aliases.push(alias.clone());
+                                }
+                            }
+                        }
+                    }
+                    report.resumed.push(key.clone());
+                    on_change(RepoChangedPayload {
+                        path: key,
+                        change: RepoChange {
+                            kinds: vec![ChangeKind::Unknown],
+                            paths: Vec::new(),
+                            paths_truncated: false,
+                        },
+                    });
+                }
+                Err(error) => {
+                    if !Path::new(&spec.path).exists() {
+                        report.vanished.push(spec.path.clone());
+                        on_gone(RepoGonePayload { path: spec.path });
+                    } else {
+                        log::warn!(
+                            target: "watcher",
+                            "failed to resume watch for {}: {}",
+                            spec.path,
+                            error.message()
+                        );
+                        report.failed.push((spec.path, error.message().to_string()));
+                    }
+                }
+            }
+        }
+        report
+    }
+
+    /// Resumes all suspended watches for a Tauri desktop app after `main_ready`,
+    /// emitting `repo-changed` and `repo-gone` through `app`.
+    #[cfg(feature = "gui")]
+    pub fn resume_all<R: tauri::Runtime>(&self, app: &AppHandle<R>) -> ResumeReport {
+        let change_app = app.clone();
+        let gone_app = app.clone();
+        self.resume_all_with(
+            RESUME_STAGGER,
+            move |payload| {
+                if let Err(e) = change_app.emit("repo-changed", &payload) {
+                    log::warn!(
+                        target: "watcher",
+                        "repo-changed emit failed for {}: {e}",
+                        payload.path
+                    );
+                }
+            },
+            move |payload| {
+                if let Err(e) = gone_app.emit("repo-gone", &payload) {
+                    log::warn!(
+                        target: "watcher",
+                        "repo-gone emit failed for {}: {e}",
+                        payload.path
+                    );
+                }
+            },
+        )
+    }
+
+    /// Transitions to [`WatcherLifecycleState::ShuttingDown`], clears the
+    /// suspended manifest, drains all active sessions, and retires them within
+    /// the 3-second deadline. Idempotent; prevents any subsequent `start_watch`
+    /// from spawning new native threads.
+    pub fn shutdown_all(&self) -> Result<(), String> {
+        let retired = {
+            let mut lifecycle = self.lock_lifecycle();
+            lifecycle.state = WatcherLifecycleState::ShuttingDown;
+            lifecycle.suspended.clear();
+            let mut sessions = self.lock_sessions()?;
+            sessions.drain().map(|(_, session)| session).collect()
+        };
+        retire_sessions(retired)
+    }
+
+    /// Retires any active watch session matching `repo_path` AND purges any
+    /// matching entries from the suspended manifest so a deleted worktree is
+    /// never re-watched on wake.
+    pub fn unwatch_and_forget(&self, repo_path: &str) -> Result<(), String> {
+        let keys = watch_lookup_keys(repo_path);
+        let lexical = lexical_normalizations(repo_path);
+        let retired = {
+            let mut lifecycle = self.lock_lifecycle();
+            lifecycle
+                .suspended
+                .retain(|spec| !matches_spec(spec, &keys, &lexical));
+            let mut guard = self.lock_sessions()?;
+            drain_matching_sessions(&mut guard, &keys, &lexical)
+        };
+        retire_sessions(retired)
     }
 
     /// Drops a reserved slot only if it is still the session we inserted.
@@ -340,6 +682,98 @@ impl WatcherState {
         }
         Ok(())
     }
+}
+
+fn upsert_suspended_spec(manifest: &mut Vec<SuspendedWatchSpec>, incoming: SuspendedWatchSpec) {
+    if let Some(existing) = manifest.iter_mut().find(|spec| spec.path == incoming.path) {
+        for alias in incoming.aliases {
+            if !existing.aliases.contains(&alias) {
+                existing.aliases.push(alias);
+            }
+        }
+        existing.scope = incoming.scope;
+    } else if manifest.len() < MAX_WATCHES {
+        manifest.push(incoming);
+    }
+}
+
+fn upsert_suspended_watch(
+    manifest: &mut Vec<SuspendedWatchSpec>,
+    key: &str,
+    repo_path: &str,
+    scope: Option<WatchScope>,
+) -> Result<(), String> {
+    if let Some(existing) = manifest.iter_mut().find(|spec| spec.path == key) {
+        if !existing.aliases.iter().any(|alias| alias == repo_path) {
+            existing.aliases.push(repo_path.to_string());
+        }
+        if let Some(scope) = scope {
+            existing.scope = scope;
+        }
+        return Ok(());
+    }
+    if manifest.len() >= MAX_WATCHES {
+        return Err(format!("Too many watched repositories (max {MAX_WATCHES})"));
+    }
+    let mut aliases = vec![key.to_string()];
+    if repo_path != key {
+        aliases.push(repo_path.to_string());
+    }
+    manifest.push(SuspendedWatchSpec {
+        path: key.to_string(),
+        aliases,
+        scope: scope.unwrap_or_default(),
+    });
+    Ok(())
+}
+
+fn matches_spec(spec: &SuspendedWatchSpec, keys: &[String], lexical: &[String]) -> bool {
+    keys.iter().any(|k| k == &spec.path)
+        || lexical.iter().any(|candidate| {
+            &spec.path == candidate || spec.aliases.iter().any(|alias| alias == candidate)
+        })
+}
+
+fn drain_matching_sessions(
+    guard: &mut HashMap<String, WatchSession>,
+    keys: &[String],
+    lexical: &[String],
+) -> Vec<WatchSession> {
+    let mut retired = Vec::new();
+    // Pass 1: exact matches against map keys. Covers the healthy case where
+    // canonicalization still works.
+    for key in keys {
+        if let Some(session) = guard.remove(key) {
+            retired.push(session);
+        }
+    }
+    // Pass 2: post-deletion recovery. The directory is gone, so the
+    // canonicalize()/validate_repo() lookups above failed; fall back to
+    // lexical variants matched against both the map keys and every spelling
+    // recorded when each session was created.
+    let stale: Vec<String> = guard
+        .iter()
+        .filter(|(key, session)| {
+            lexical.iter().any(|candidate| {
+                *key == candidate || session.aliases.iter().any(|alias| alias == candidate)
+            })
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in stale {
+        if let Some(session) = guard.remove(&key) {
+            retired.push(session);
+        }
+    }
+    retired
+}
+
+pub(crate) use vouch::unwatch_and_forget_installed;
+
+/// Retires any active session and removes matching entries from the suspended
+/// manifest for `repo_path`.
+pub fn unwatch_and_forget(state: &WatcherState, repo_path: &str) -> Result<(), String> {
+    state.unwatch_and_forget(repo_path)
 }
 
 fn insert_watch_session(
@@ -369,6 +803,7 @@ fn insert_watch_session(
             aliases,
             filter: None,
             registration: None,
+            scope: WatchScope::default(),
         },
     );
     Ok(Some(stop))
@@ -1654,6 +2089,9 @@ where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
+    if state.lifecycle_state() == WatcherLifecycleState::ShuttingDown {
+        return Ok(repo_path);
+    }
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
     // A watch only reads: it registers OS watches on the work tree and the Git
@@ -1663,6 +2101,46 @@ where
     // everything that runs the repository's own code stay on `validate_repo`.
     let canonical = validate_repo_git_safe(&repo_path)?;
     let key = canonical.to_string_lossy().into_owned();
+
+    let existing = {
+        let mut lifecycle = state.lock_lifecycle();
+        match lifecycle.state {
+            WatcherLifecycleState::ShuttingDown => return Ok(key),
+            WatcherLifecycleState::Suspended => {
+                upsert_suspended_watch(&mut lifecycle.suspended, &key, &repo_path, scope)?;
+                return Ok(key);
+            }
+            WatcherLifecycleState::Active => {
+                let mut guard = state.lock_sessions()?;
+                match guard.get_mut(&key) {
+                    Some(session) => {
+                        if let Some(scope) = scope {
+                            session.scope = scope;
+                        }
+                        Some(session.registration.clone())
+                    }
+                    None => {
+                        if guard.len() >= MAX_WATCHES {
+                            return Err(format!(
+                                "Too many watched repositories (max {MAX_WATCHES})"
+                            )
+                            .into());
+                        }
+                        None
+                    }
+                }
+            }
+        }
+    };
+    if let Some(registration) = existing {
+        // A live watch: apply the scope now asked for, outside the sessions
+        // lock (it re-registers, which is an RPC to the file-event daemon).
+        if let (Some(registration), Some(scope)) = (registration, scope) {
+            registration.set_scope(scope);
+        }
+        return Ok(key);
+    }
+
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: resolve git directory");
     let git_dir = resolve_git_dir(&canonical)?;
@@ -1675,27 +2153,6 @@ where
     } else {
         Some(canonical.clone())
     };
-
-    let existing = {
-        let guard = state.lock_sessions()?;
-        match guard.get(&key) {
-            Some(session) => Some(session.registration.clone()),
-            None => {
-                if guard.len() >= MAX_WATCHES {
-                    return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
-                }
-                None
-            }
-        }
-    };
-    if let Some(registration) = existing {
-        // A live watch: apply the scope now asked for, outside the sessions
-        // lock (it re-registers, which is an RPC to the file-event daemon).
-        if let (Some(registration), Some(scope)) = (registration, scope) {
-            registration.set_scope(scope);
-        }
-        return Ok(key);
-    }
 
     // Linked worktrees keep refs/heads in the COMMON dir; watch it too so
     // checkouts made in any worktree refresh every view of the repo.
@@ -1724,20 +2181,43 @@ where
     eprintln!("watch setup {repo_path}: reserve and launch session");
     let (retired_tx, retired_rx) = std::sync::mpsc::channel();
     let stop = {
-        let mut guard = state.lock_sessions()?;
-        match insert_watch_session(
-            &mut guard,
-            &key,
-            std::slice::from_ref(&repo_path),
-            Some(retired_rx),
-        )? {
-            None => return Ok(key),
-            Some(stop) => {
-                if let Some(session) = guard.get_mut(&key) {
-                    session.filter = Some(watcher.filter());
-                    session.registration = Some(watcher.registration());
+        let mut lifecycle = state.lock_lifecycle();
+        match lifecycle.state {
+            WatcherLifecycleState::ShuttingDown => {
+                drop(lifecycle);
+                let _ = watcher.shutdown();
+                return Ok(key);
+            }
+            WatcherLifecycleState::Suspended => {
+                let res = upsert_suspended_watch(&mut lifecycle.suspended, &key, &repo_path, scope);
+                drop(lifecycle);
+                let _ = watcher.shutdown();
+                res?;
+                return Ok(key);
+            }
+            WatcherLifecycleState::Active => {
+                let mut guard = state.lock_sessions()?;
+                match insert_watch_session(
+                    &mut guard,
+                    &key,
+                    std::slice::from_ref(&repo_path),
+                    Some(retired_rx),
+                )? {
+                    None => {
+                        drop(guard);
+                        drop(lifecycle);
+                        let _ = watcher.shutdown();
+                        return Ok(key);
+                    }
+                    Some(stop) => {
+                        if let Some(session) = guard.get_mut(&key) {
+                            session.filter = Some(watcher.filter());
+                            session.registration = Some(watcher.registration());
+                            session.scope = scope.unwrap_or_default();
+                        }
+                        stop
+                    }
                 }
-                stop
             }
         }
     };
@@ -1859,35 +2339,11 @@ fn lexical_normalizations(repo_path: &str) -> Vec<String> {
 
 pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
     let keys = watch_lookup_keys(&repo_path);
-    let mut guard = state.lock_sessions()?;
-    let mut retired = Vec::new();
-    // Pass 1: exact matches against map keys. Covers the healthy case where
-    // canonicalization still works.
-    for key in keys {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
-        }
-    }
-    // Pass 2: post-deletion recovery. The directory is gone, so the
-    // canonicalize()/validate_repo() lookups above failed; fall back to
-    // lexical variants matched against both the map keys and every spelling
-    // recorded when each session was created.
     let lexical = lexical_normalizations(&repo_path);
-    let stale: Vec<String> = guard
-        .iter()
-        .filter(|(key, session)| {
-            lexical.iter().any(|candidate| {
-                key == &candidate || session.aliases.iter().any(|alias| alias == candidate)
-            })
-        })
-        .map(|(key, _)| key.clone())
-        .collect();
-    for key in stale {
-        if let Some(session) = guard.remove(&key) {
-            retired.push(session);
-        }
-    }
-    drop(guard);
+    let retired = {
+        let mut guard = state.lock_sessions()?;
+        drain_matching_sessions(&mut guard, &keys, &lexical)
+    };
     retire_sessions(retired)
 }
 
@@ -7134,5 +7590,314 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[test]
+    fn lifecycle_state_machine_transitions_and_guards() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.to_string_lossy().into_owned();
+
+        let state = WatcherState::default();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::Active);
+
+        // Start a watch while Active.
+        let key = start_watch_scoped(
+            &state,
+            path.clone(),
+            Some(WatchScope::Whole),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(key, path);
+        assert_eq!(state.watch_count().unwrap(), 1);
+        assert_eq!(state.watched_roots(), vec![path.clone()]);
+
+        // Active -> Suspended: retires native sessions, preserves manifest & scope.
+        state.suspend_all().unwrap();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::Suspended);
+        assert_eq!(state.watch_count().unwrap(), 0);
+        assert_eq!(state.watched_roots(), vec![path.clone()]);
+        let manifest = state.suspended_manifest();
+        assert_eq!(manifest.len(), 1);
+        assert_eq!(manifest[0].path, path);
+        assert_eq!(manifest[0].scope, WatchScope::Whole);
+
+        // Idempotent second suspend_all does not wipe manifest.
+        state.suspend_all().unwrap();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::Suspended);
+        assert_eq!(state.suspended_manifest().len(), 1);
+
+        // start_watch_scoped during Suspended updates manifest without spawning threads.
+        let dir2 = TempDir::new().unwrap();
+        git_init(dir2.path(), false);
+        let root2 = dir2.path().canonicalize().unwrap();
+        let path2 = root2.to_string_lossy().into_owned();
+        start_watch_scoped(
+            &state,
+            path2.clone(),
+            Some(WatchScope::Narrow),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            state.watch_count().unwrap(),
+            0,
+            "start_watch during Suspended must not spawn native backends"
+        );
+        let mut expected_roots = vec![path.clone(), path2.clone()];
+        expected_roots.sort();
+        assert_eq!(state.watched_roots(), expected_roots);
+
+        // Updating scope of an existing suspended manifest entry updates it in place.
+        start_watch_scoped(
+            &state,
+            path2.clone(),
+            Some(WatchScope::Whole),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let updated = state
+            .suspended_manifest()
+            .into_iter()
+            .find(|s| s.path == path2)
+            .unwrap();
+        assert_eq!(updated.scope, WatchScope::Whole);
+
+        // Suspended -> ShuttingDown clears manifest and rejects future start_watch.
+        state.shutdown_all().unwrap();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::ShuttingDown);
+        assert_eq!(state.watch_count().unwrap(), 0);
+        assert!(state.suspended_manifest().is_empty());
+        assert!(state.watched_roots().is_empty());
+
+        // Subsequent suspend_all or start_watch_scoped during ShuttingDown are no-ops.
+        state.suspend_all().unwrap();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::ShuttingDown);
+        start_watch_scoped(
+            &state,
+            path.clone(),
+            Some(WatchScope::Narrow),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            state.watch_count().unwrap(),
+            0,
+            "start_watch during ShuttingDown must not spawn native backends"
+        );
+    }
+
+    #[test]
+    fn suspend_and_resume_restores_scopes_and_emits_single_unknown_refresh() {
+        let dir_narrow = TempDir::new().unwrap();
+        git_init(dir_narrow.path(), false);
+        let root_narrow = dir_narrow.path().canonicalize().unwrap();
+        let path_narrow = root_narrow.to_string_lossy().into_owned();
+
+        let dir_whole = TempDir::new().unwrap();
+        git_init(dir_whole.path(), false);
+        let root_whole = dir_whole.path().canonicalize().unwrap();
+        let path_whole = root_whole.to_string_lossy().into_owned();
+
+        let state = WatcherState::default();
+        start_watch_scoped(
+            &state,
+            path_narrow.clone(),
+            Some(WatchScope::Narrow),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        start_watch_scoped(
+            &state,
+            path_whole.clone(),
+            Some(WatchScope::Whole),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(state.watch_count().unwrap(), 2);
+
+        state.suspend_all().unwrap();
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::Suspended);
+        assert_eq!(state.watch_count().unwrap(), 0);
+
+        let changes: Arc<Mutex<Vec<RepoChangedPayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let gone: Arc<Mutex<Vec<RepoGonePayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes_cb = changes.clone();
+        let gone_cb = gone.clone();
+
+        let report = state.resume_all_with(
+            Duration::ZERO,
+            move |payload| {
+                changes_cb.lock().unwrap().push(payload);
+            },
+            move |payload| {
+                gone_cb.lock().unwrap().push(payload);
+            },
+        );
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::Active);
+        assert_eq!(state.watch_count().unwrap(), 2);
+        assert!(report.vanished.is_empty());
+        assert!(report.failed.is_empty());
+        assert_eq!(report.resumed.len(), 2);
+
+        // Verify saved WatchScope was restored on each active session.
+        {
+            let guard = state.lock_sessions().unwrap();
+            assert_eq!(
+                guard.get(&path_narrow).unwrap().requested_scope(),
+                WatchScope::Narrow
+            );
+            assert_eq!(
+                guard.get(&path_whole).unwrap().requested_scope(),
+                WatchScope::Whole
+            );
+        }
+
+        // Verify exactly one coalesced ChangeKind::Unknown refresh per resumed repo.
+        let emitted = changes.lock().unwrap().clone();
+        let unknown_for_narrow = emitted
+            .iter()
+            .filter(|p| p.path == path_narrow && p.change.kinds == vec![ChangeKind::Unknown])
+            .count();
+        let unknown_for_whole = emitted
+            .iter()
+            .filter(|p| p.path == path_whole && p.change.kinds == vec![ChangeKind::Unknown])
+            .count();
+        assert_eq!(unknown_for_narrow, 1);
+        assert_eq!(unknown_for_whole, 1);
+        assert!(gone.lock().unwrap().is_empty());
+
+        state.shutdown_all().unwrap();
+    }
+
+    #[test]
+    fn resume_skips_vanished_repository_and_emits_repo_gone() {
+        let alive_dir = TempDir::new().unwrap();
+        git_init(alive_dir.path(), false);
+        let alive_path = alive_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let vanished_dir = TempDir::new().unwrap();
+        git_init(vanished_dir.path(), false);
+        let vanished_path = vanished_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let state = WatcherState::default();
+        start_watch_inner(&state, alive_path.clone(), |_| {}).unwrap();
+        start_watch_inner(&state, vanished_path.clone(), |_| {}).unwrap();
+        state.suspend_all().unwrap();
+        assert_eq!(state.watch_count().unwrap(), 0);
+
+        // Delete the second repository while hibernated.
+        drop(vanished_dir);
+        assert!(!Path::new(&vanished_path).exists());
+
+        let gone: Arc<Mutex<Vec<RepoGonePayload>>> = Arc::new(Mutex::new(Vec::new()));
+        let gone_cb = gone.clone();
+        let report = state.resume_all_with(
+            Duration::ZERO,
+            |_| {},
+            move |payload| {
+                gone_cb.lock().unwrap().push(payload);
+            },
+        );
+        assert_eq!(report.resumed, vec![alive_path.clone()]);
+        assert_eq!(report.vanished, vec![vanished_path.clone()]);
+        assert!(report.failed.is_empty());
+        assert_eq!(state.watch_count().unwrap(), 1);
+        let gone_events = gone.lock().unwrap().clone();
+        assert_eq!(gone_events.len(), 1);
+        assert_eq!(gone_events[0].path, vanished_path);
+
+        state.shutdown_all().unwrap();
+    }
+
+    #[test]
+    fn unwatch_and_forget_handles_active_and_suspended_states() {
+        let dir1 = TempDir::new().unwrap();
+        git_init(dir1.path(), false);
+        let path1 = dir1
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let dir2 = TempDir::new().unwrap();
+        git_init(dir2.path(), false);
+        let path2 = dir2
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let state = WatcherState::default();
+        start_watch_inner(&state, path1.clone(), |_| {}).unwrap();
+        start_watch_inner(&state, path2.clone(), |_| {}).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 2);
+
+        // Active state: unwatch_and_forget retires path1 immediately.
+        state.unwatch_and_forget(&path1).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 1);
+        assert_eq!(state.watched_roots(), vec![path2.clone()]);
+
+        // Suspended state: unwatch_and_forget purges path2 from the manifest so
+        // wake never re-watches it.
+        state.suspend_all().unwrap();
+        assert_eq!(state.watched_roots(), vec![path2.clone()]);
+        state.unwatch_and_forget(&path2).unwrap();
+        assert!(state.suspended_manifest().is_empty());
+        assert!(state.watched_roots().is_empty());
+
+        let report = state.resume_all_with(Duration::ZERO, |_| {}, |_| {});
+        assert!(report.resumed.is_empty());
+        assert!(report.vanished.is_empty());
+        assert_eq!(state.watch_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn shutdown_all_retires_active_sessions_within_budget_and_blocks_late_starts() {
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let state = WatcherState::default();
+        start_watch_inner(&state, path.clone(), |_| {}).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 1);
+
+        let started = Instant::now();
+        state.shutdown_all().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown_all must complete within the 3-second budget"
+        );
+        assert_eq!(state.lifecycle_state(), WatcherLifecycleState::ShuttingDown);
+        assert_eq!(state.watch_count().unwrap(), 0);
+
+        // Late watch creation must be rejected silently without spawning threads.
+        start_watch_inner(&state, path, |_| {}).unwrap();
+        assert_eq!(state.watch_count().unwrap(), 0);
     }
 }

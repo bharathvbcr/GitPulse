@@ -107,5 +107,8 @@ pub async fn cmd_unwatch_repo(
     repo_path: String,
 ) -> Result<(), IpcError> {
     let watcher_state = state.inner().clone();
-    off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
+    off_thread(move || {
+        crate::watcher::unwatch_and_forget(&watcher_state, &repo_path).map_err(CommandError::from)
+    })
+    .await
 }

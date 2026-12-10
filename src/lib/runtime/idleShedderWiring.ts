@@ -62,6 +62,7 @@ export interface WakePayload {
   wake_from_hibernation: boolean;
   snapshot: HibernationSnapshot | null;
   pending_events: PendingMainEvent[];
+  resumed_watch_paths?: string[];
 }
 
 /** Mirrors `IdleMemorySettings` in src-tauri/src/tool_config.rs (`cmd_idle_memory_settings`). */

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::terminal::{self, TerminalSessions};
+use crate::watcher::WatcherState;
 
 /// How long terminal shutdown may take before the sweep goes ahead without it.
 /// A PTY close waits out the hangup grace and a reap, all sessions at once;
@@ -20,14 +21,14 @@ pub const TERMINAL_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Stops everything this process started, once. A second caller (a signal
 /// during a normal quit) waits for the first rather than racing it.
-pub fn run(terminals: &TerminalSessions) {
+pub fn run(terminals: &TerminalSessions, watchers: &WatcherState) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // First: a quit has begun. Recorded now, not when teardown ends, because
         // a terminal wait or a procguard hook that wedges and is then killed
         // was still a quit somebody asked for, not a crash.
         crate::logging::crash::mark_clean_exit();
-        steps(terminals, TERMINAL_DEADLINE, || {
+        steps_with_watchers(terminals, Some(watchers), TERMINAL_DEADLINE, || {
             let sweep = crate::procguard::reap_all(crate::procguard::CHILD_GRACE);
             if sweep.is_complete() {
                 log::info!(target: "shutdown", "{}", sweep.describe());
@@ -40,13 +41,34 @@ pub fn run(terminals: &TerminalSessions) {
 
 /// The teardown with the procguard sweep injected, so a test can exercise the
 /// order without sweeping every child the test process owns.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: impl FnOnce()) {
+    steps_with_watchers(terminals, None, deadline, sweep);
+}
+
+/// [`steps`] with an explicit [`WatcherState`] so teardown retires all tab and
+/// scan watchers before stopping terminals and child processes.
+pub(crate) fn steps_with_watchers(
+    terminals: &TerminalSessions,
+    watchers: Option<&WatcherState>,
+    deadline: Duration,
+    sweep: impl FnOnce(),
+) {
     // First: a launch from here on must wait for this process to be gone and
     // take over, not hand its request to one that is leaving.
     #[cfg(all(target_os = "macos", feature = "gui"))]
     crate::desktop::launch::shutdown();
     // Before anything that can stall, so a hung terminal shutdown cannot lose it.
     crate::logging::performance::flush();
+    // Stop all native repository watchers and scan watches first so late watch
+    // requests are rejected and no watch threads or OS directory handles
+    // outlive application exit (bounded by the 3-second retirement deadline).
+    if let Some(watchers) = watchers {
+        if let Err(error) = watchers.shutdown_all() {
+            log::warn!(target: "watcher", "watcher shutdown incomplete: {error}");
+        }
+    }
+    crate::watcher::scan_watch::shutdown();
     // Anything the pressure relief stopped or slowed is continued and put back
     // before the terminals are closed: a hangup sent to a stopped process
     // stays pending until it is continued, and a terminal that "closed" would
@@ -114,5 +136,50 @@ fn stop_terminals(terminals: &TerminalSessions, deadline: Duration) {
             }
         },
         Err(error) => log::warn!(target: "terminal", "terminal shutdown did not start: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watcher::{start_watch_observed, WatcherLifecycleState, WatcherState};
+    use std::time::Instant;
+
+    #[test]
+    fn steps_with_watchers_shuts_down_watchers_and_blocks_late_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-b", "main", "."]);
+        crate::test_support::trust_repo(dir.path());
+        let repo_path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let terminals = TerminalSessions::default();
+        let watchers = WatcherState::default();
+        start_watch_observed(&watchers, repo_path.clone(), |_| {}, |_| {}).unwrap();
+        assert_eq!(watchers.watched_roots(), vec![repo_path.clone()]);
+
+        let started = Instant::now();
+        let mut swept = false;
+        steps_with_watchers(&terminals, Some(&watchers), Duration::from_secs(3), || {
+            swept = true;
+        });
+        assert!(swept);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "teardown watcher shutdown exceeded 3-second budget"
+        );
+        assert_eq!(
+            watchers.lifecycle_state(),
+            WatcherLifecycleState::ShuttingDown
+        );
+        assert!(watchers.watched_roots().is_empty());
+
+        // Late watch creation after teardown must not register a new session.
+        start_watch_observed(&watchers, repo_path, |_| {}, |_| {}).unwrap();
+        assert!(watchers.watched_roots().is_empty());
     }
 }

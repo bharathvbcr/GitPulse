@@ -280,11 +280,14 @@ pub async fn cmd_remove_worktree(
     target_path: String,
     force: bool,
     workbench: State<'_, crate::workbench::WorkbenchState>,
+    watcher: State<'_, crate::watcher::WatcherState>,
 ) -> Result<Guarded<crate::engine::worktree::WorktreeRemoval>, IpcError> {
     let workbench = workbench.inner().clone();
+    let watcher = watcher.inner().clone();
     off_thread(move || {
-        remove_worktree_guarded(
+        remove_worktree_guarded_with_watcher(
             &workbench,
+            Some(&watcher),
             &repo_path,
             &target_path,
             force,
@@ -301,8 +304,23 @@ pub(crate) type WorktreeGate<'a> =
     &'a dyn Fn(&str, &[&str]) -> Result<crate::harness::PolicyVerdict, String>;
 
 /// Body of [`cmd_remove_worktree`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remove_worktree_guarded(
     workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    target_path: &str,
+    force: bool,
+    gate: WorktreeGate<'_>,
+) -> Result<Guarded<crate::engine::worktree::WorktreeRemoval>, CommandError> {
+    remove_worktree_guarded_with_watcher(workbench, None, repo_path, target_path, force, gate)
+}
+
+/// [`remove_worktree_guarded`] with an explicit [`crate::watcher::WatcherState`]
+/// so active sessions and suspended manifest entries for `target_path` are
+/// retired before directory deletion.
+pub(crate) fn remove_worktree_guarded_with_watcher(
+    workbench: &crate::workbench::WorkbenchState,
+    watcher: Option<&crate::watcher::WatcherState>,
     repo_path: &str,
     target_path: &str,
     force: bool,
@@ -314,6 +332,15 @@ pub(crate) fn remove_worktree_guarded(
     let argv_owned = crate::engine::worktree::remove_worktree_argv(target_path, force);
     let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
     let policy = gate(repo_path, &refs)?;
+    if let Some(watcher) = watcher {
+        if let Err(error) = watcher.unwatch_and_forget(target_path) {
+            log::warn!(
+                target: "watcher",
+                "unwatch_and_forget before worktree removal failed for {target_path}: {error}"
+            );
+        }
+    }
+    crate::watcher::unwatch_and_forget_installed(target_path);
     let output = crate::engine::worktree::remove_worktree(repo_path, target_path, force)?;
     Ok(Guarded { policy, output })
 }
@@ -385,12 +412,15 @@ pub async fn cmd_worktree_merge_teardown(
     require_write_tree: Option<bool>,
     task_id: Option<String>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
+    watcher: State<'_, crate::watcher::WatcherState>,
 ) -> Result<Guarded<crate::engine::worktree::MergeTeardownResult>, MergeTeardownError> {
     let workbench = workbench.inner().clone();
+    let watcher = watcher.inner().clone();
     // The pool carries `String` errors; the typed one rides inside the `Ok`.
     off_thread(move || {
-        Ok(merge_teardown_guarded(
+        Ok(merge_teardown_guarded_with_watcher(
             &workbench,
+            Some(&watcher),
             &repo_path,
             &worktree_path,
             target_branch.as_deref(),
@@ -407,8 +437,39 @@ pub async fn cmd_worktree_merge_teardown(
 
 /// Body of [`cmd_worktree_merge_teardown`].
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn merge_teardown_guarded(
     workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    worktree_path: &str,
+    target_branch: Option<&str>,
+    is_squash: bool,
+    expected_tip: Option<&str>,
+    require_write_tree: bool,
+    task_id: Option<&str>,
+    judge: WorktreeGate<'_>,
+) -> Result<Guarded<crate::engine::worktree::MergeTeardownResult>, MergeTeardownError> {
+    merge_teardown_guarded_with_watcher(
+        workbench,
+        None,
+        repo_path,
+        worktree_path,
+        target_branch,
+        is_squash,
+        expected_tip,
+        require_write_tree,
+        task_id,
+        judge,
+    )
+}
+
+/// [`merge_teardown_guarded`] with an explicit [`crate::watcher::WatcherState`]
+/// so any active watch or suspended manifest entry for `worktree_path` is
+/// retired before directory deletion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_teardown_guarded_with_watcher(
+    workbench: &crate::workbench::WorkbenchState,
+    watcher: Option<&crate::watcher::WatcherState>,
     repo_path: &str,
     worktree_path: &str,
     target_branch: Option<&str>,
@@ -421,6 +482,17 @@ pub(crate) fn merge_teardown_guarded(
     // Before the merge, not only before the removal: merging a branch an
     // agent is still committing to takes half its work.
     workbench.refuse_if_in_use(worktree_path)?;
+    // Release native directory handles and purge suspended manifest entries
+    // before teardown removes the worktree directory.
+    if let Some(watcher) = watcher {
+        if let Err(error) = watcher.unwatch_and_forget(worktree_path) {
+            log::warn!(
+                target: "watcher",
+                "unwatch_and_forget before merge teardown failed for {worktree_path}: {error}"
+            );
+        }
+    }
+    crate::watcher::unwatch_and_forget_installed(worktree_path);
     // Each step is judged as it runs, with what runs (see the engine's
     // doc). The verdict reported is the merge's: the first mutation, and
     // the one the rest depend on.
@@ -2129,5 +2201,96 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn remove_worktree_guarded_unwatches_active_and_purges_suspended_manifest() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        crate::test_support::trust_repo(repo);
+
+        let wt_parent = tempfile::tempdir().expect("wt parent");
+        let wt_active = wt_parent.path().join("wt-active");
+        let wt_suspended = wt_parent.path().join("wt-suspended");
+        crate::test_support::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/active",
+                wt_active.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane/suspended",
+                wt_suspended.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&wt_active);
+        crate::test_support::trust_repo(&wt_suspended);
+
+        let active_key = wt_active
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let suspended_key = wt_suspended
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let watchers = crate::watcher::WatcherState::default();
+        crate::watcher::start_watch_observed(&watchers, active_key.clone(), |_| {}, |_| {})
+            .unwrap();
+        crate::watcher::start_watch_observed(&watchers, suspended_key.clone(), |_| {}, |_| {})
+            .unwrap();
+
+        let gate = |r: &str, argv: &[&str]| crate::harness::guard_command(r, argv);
+
+        // 1) Active state: removing wt_active unwatches it before directory deletion.
+        remove_worktree_guarded_with_watcher(
+            &workbench,
+            Some(&watchers),
+            repo.to_str().unwrap(),
+            &active_key,
+            true,
+            &gate,
+        )
+        .expect("remove active worktree");
+        assert!(!wt_active.exists());
+        assert_eq!(watchers.watched_roots(), vec![suspended_key.clone()]);
+
+        // 2) Suspended state: removing wt_suspended purges it from the suspended manifest.
+        watchers.suspend_all().unwrap();
+        assert_eq!(watchers.suspended_paths(), vec![suspended_key.clone()]);
+        remove_worktree_guarded_with_watcher(
+            &workbench,
+            Some(&watchers),
+            repo.to_str().unwrap(),
+            &suspended_key,
+            true,
+            &gate,
+        )
+        .expect("remove suspended worktree");
+        assert!(!wt_suspended.exists());
+        assert!(
+            watchers.suspended_manifest().is_empty(),
+            "deleted worktree must be purged from suspended manifest"
+        );
+        watchers.shutdown_all().unwrap();
     }
 }
