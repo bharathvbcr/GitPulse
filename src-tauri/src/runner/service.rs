@@ -9,7 +9,8 @@
 
 use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
-    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
+    self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotFilePage,
+    SnapshotReview,
 };
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
@@ -20,11 +21,14 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::remote_ops::{
+    self, BootstrapPlanRequest, BootstrapTool, BootstrapTrigger, LinuxArch,
+};
 use super::types::{
-    ApprovalList, ApprovalView, CloudVmView, DiscoveredHosts, DiscoveredSshHost,
-    DiscoveredTailscalePeer, EndedApproval, ProvisionBudgetView, RunnerAliasPreflight, RunnerProbe,
-    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
-    TeardownOutcome,
+    ApprovalList, ApprovalView, BootstrapOutcome, CloudVmView, DiscoveredHosts, DiscoveredSshHost,
+    DiscoveredTailscalePeer, EndedApproval, IncrementalSyncResult, ProvisionBudgetView,
+    RunnerAliasPreflight, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
+    SigninAccountView, StopOutcome, TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
@@ -33,8 +37,9 @@ use crate::engine::git_cli::{git_with_timeout, validate_repo};
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -67,8 +72,13 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a prompt may be.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
-/// A bundle bigger than this is not sent.
-pub const MAX_BUNDLE_BYTES: u64 = crate::engine::process::MAX_OUTPUT_BYTES as u64;
+/// A bundle bigger than this is not sent (256 MiB, matching `bundle::MAX_BUNDLE_BYTES`).
+pub const MAX_BUNDLE_BYTES: u64 = local_bundle::MAX_BUNDLE_BYTES;
+/// Chunk size used when streaming a bundle to a remote host (4 MiB per chunk,
+/// keeping memory bounded well below `MAX_OUTPUT_BYTES`).
+pub const BUNDLE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Default remote directory where consent-bootstrapped Linux helpers are installed.
+pub const DEFAULT_BOOTSTRAP_DIR: &str = "~/.waylode/bin";
 /// How often the retry/cleanup tick looks.
 pub const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const STARTUP_GRACE_MS: i64 = 2 * 60 * 1000;
@@ -333,10 +343,30 @@ enum TabKind {
     Later,
 }
 
+/// Request parameters for consent-gated static Linux helper bootstrap.
+pub struct BootstrapRequest<'a> {
+    pub runner_id: &'a str,
+    pub tool: BootstrapTool,
+    pub version: &'a str,
+    pub expected_sha256: &'a str,
+    pub binary_path: &'a Path,
+    pub install_dir: Option<&'a str>,
+    pub trigger: BootstrapTrigger,
+}
+
+/// Pre-checked local bundle metadata for streaming chunked upload without
+/// buffering the full bundle in RAM.
+struct PreparedBundle {
+    path: PathBuf,
+    #[allow(dead_code)]
+    size: u64,
+    sha256_hex: String,
+}
+
 /// What a start has ready before its first connection.
 struct LocalSend {
-    /// The bundle of unpublished work, when there is any.
-    bundle: Option<Vec<u8>>,
+    /// The bundle of unpublished work, when there is any (streamed from disk).
+    bundle: Option<PreparedBundle>,
     /// The text of `start.sh`.
     script: String,
     /// Whether any history is on a remote and so goes to the mirror by push.
@@ -752,7 +782,10 @@ impl RunnerService {
         .check(what)
     }
 
-    /// Writes `data` to `<home>/.waylode-runner/sessions/<sid>/<name>` (private).
+    /// Writes a control file (`start.sh` or `prompt.txt`, <= 16 MiB) to
+    /// `~/.waylode-runner/sessions/<sid>/<name>` using `remote_ops::plan_chunked_put`
+    /// with `0600` temp staging, SHA-256 verification, FIFO/symlink refusal, and
+    /// atomic rename.
     fn put_session_file(
         &self,
         env: &SshEnv,
@@ -761,17 +794,160 @@ impl RunnerService {
         name: &str,
         data: &[u8],
     ) -> Result<(), RunnerRefusal> {
-        let remote = format!(
-            "/bin/sh -c 'umask 077 && mkdir -p {dir} && cat > {dir}/{name}'",
-            dir = wire::session_dir(sid)
-        );
         // `sid` and `name` are fixed alphabets here; check rather than trust.
-        if !is_session_id(sid) || !matches!(name, "lane.bundle" | "start.sh" | "prompt.txt") {
+        if !is_session_id(sid) || !matches!(name, "start.sh" | "prompt.txt") {
             return Err(refuse(Code::UnknownSession, "That is not a session file."));
         }
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        ssh::run(env, &argv, Some(data), TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
-            .check("Uploading to the session folder")?;
+        let remote_path = format!("~/{}/{name}", wire::session_dir(sid));
+        let plan =
+            remote_ops::plan_chunked_put(&remote_path, data, remote_ops::DEFAULT_PUT_CHUNK_BYTES)?;
+        let mut payload = String::new();
+        for chunk in &plan.chunks {
+            payload.push_str(&chunk.payload_b64);
+            payload.push('\n');
+        }
+        let argv = ssh::batch_argv(env, alias, &plan.remote_receiver_script)?;
+        ssh::run(
+            env,
+            &argv,
+            Some(payload.as_bytes()),
+            TRANSFER_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Uploading to the session folder")?;
+        Ok(())
+    }
+
+    /// Streams a local bundle file up to `MAX_BUNDLE_BYTES` (256 MiB) to
+    /// `~/.waylode-runner/sessions/<sid>/lane.bundle` in bounded memory chunks
+    /// (`BUNDLE_CHUNK_BYTES`), staging to a `0600` temp file, refusing
+    /// FIFOs/symlinks/sockets/devices/directories, verifying exact SHA-256 on
+    /// the remote host, and atomically swapping into place.
+    fn put_session_bundle_streaming(
+        &self,
+        env: &SshEnv,
+        alias: &str,
+        sid: &str,
+        bundle: &PreparedBundle,
+    ) -> Result<(), RunnerRefusal> {
+        if !is_session_id(sid) {
+            return Err(refuse(Code::UnknownSession, "That is not a session file."));
+        }
+        let dir = wire::session_dir(sid);
+        let short_sha = &bundle.sha256_hex[..12.min(bundle.sha256_hex.len())];
+        let dir_shell = format!("$HOME/{dir}");
+        let target_shell = format!("$HOME/{dir}/lane.bundle");
+        let temp_shell = format!("$HOME/{dir}/.lane.bundle.{short_sha}.tmp");
+
+        // Stage 1: pre-open non-regular target guard and 0600 temp file creation.
+        let init_cmd = format!(
+            "exec sh -c {}",
+            sh_quote(&format!(
+                "set -eu; umask 077; \
+                 if [ -L \"{target_shell}\" ] || test -p \"{target_shell}\" || [ -S \"{target_shell}\" ] || [ -b \"{target_shell}\" ] || [ -c \"{target_shell}\" ] || [ -d \"{target_shell}\" ]; then \
+                   echo 'refusing non-regular bundle target' >&2; exit 2; \
+                 fi; \
+                 mkdir -p \"{dir_shell}\"; chmod 700 \"{dir_shell}\"; \
+                 rm -f \"{temp_shell}\"; : > \"{temp_shell}\"; chmod 600 \"{temp_shell}\""
+            ))?
+        );
+        let init_argv = ssh::batch_argv(env, alias, &init_cmd)?;
+        ssh::run(env, &init_argv, None, TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
+            .check("Staging the bundle on the runner")?;
+
+        // Stage 2: stream local file in bounded chunks without buffering the full bundle.
+        let mut file = open_regular_file_checked(&bundle.path)?;
+        let mut buf = vec![0u8; BUNDLE_CHUNK_BYTES];
+        let mut hasher = Sha256::new();
+        let append_cmd = format!(
+            "exec sh -c {}",
+            sh_quote(&format!(
+                "set -eu; umask 077; \
+                 if [ -L \"{temp_shell}\" ] || test -p \"{temp_shell}\" || [ ! -f \"{temp_shell}\" ]; then \
+                   echo 'refusing unsafe bundle temp file' >&2; exit 2; \
+                 fi; \
+                 cat >> \"{temp_shell}\""
+            ))?
+        );
+        let cleanup_temp = || {
+            if let Ok(rm_cmd) = sh_quote(&format!("rm -f \"{temp_shell}\"")) {
+                let cmd = format!("exec sh -c {rm_cmd}");
+                if let Ok(argv) = ssh::batch_argv(env, alias, &cmd) {
+                    let _ = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT);
+                }
+            }
+        };
+
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        cleanup_temp();
+                        return Err(refuse(
+                            Code::SnapshotRefused,
+                            "Could not read the bundle while streaming.",
+                        ));
+                    }
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            hasher.update(&buf[..filled]);
+            let append_argv = ssh::batch_argv(env, alias, &append_cmd)?;
+            if let Err(err) = ssh::run(
+                env,
+                &append_argv,
+                Some(&buf[..filled]),
+                TRANSFER_TIMEOUT,
+                ssh::MAX_OUTPUT,
+            )
+            .and_then(|run| run.check("Streaming bundle chunk to the runner"))
+            {
+                cleanup_temp();
+                return Err(err);
+            }
+        }
+
+        let streamed_sha = hex_encode(&hasher.finalize());
+        if streamed_sha != bundle.sha256_hex {
+            cleanup_temp();
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "The local bundle changed while streaming; upload aborted.",
+            ));
+        }
+
+        // Stage 3: verify exact SHA-256 on the remote host before atomic swap.
+        let expected_sha = &bundle.sha256_hex;
+        let finalize_cmd = format!(
+            "exec sh -c {}",
+            sh_quote(&format!(
+                "set -eu; umask 077; \
+                 if command -v sha256sum >/dev/null 2>&1; then \
+                   got=$(sha256sum \"{temp_shell}\" | awk '{{print $1}}'); \
+                 elif command -v shasum >/dev/null 2>&1; then \
+                   got=$(shasum -a 256 \"{temp_shell}\" | awk '{{print $1}}'); \
+                 else \
+                   rm -f \"{temp_shell}\"; echo 'no sha256 tool on remote' >&2; exit 3; \
+                 fi; \
+                 if [ \"$got\" != '{expected_sha}' ]; then \
+                   rm -f \"{temp_shell}\"; echo 'bundle sha256 mismatch' >&2; exit 4; \
+                 fi; \
+                 if [ -L \"{target_shell}\" ] || test -p \"{target_shell}\" || [ -S \"{target_shell}\" ] || [ -b \"{target_shell}\" ] || [ -c \"{target_shell}\" ] || [ -d \"{target_shell}\" ]; then \
+                   rm -f \"{temp_shell}\"; echo 'refusing non-regular bundle target' >&2; exit 2; \
+                 fi; \
+                 chmod 600 \"{temp_shell}\"; \
+                 mv -f \"{temp_shell}\" \"{target_shell}\""
+            ))?
+        );
+        let finalize_argv = ssh::batch_argv(env, alias, &finalize_cmd)?;
+        ssh::run(env, &finalize_argv, None, TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
+            .check("Verifying uploaded bundle SHA-256 on the runner")?;
         Ok(())
     }
 
@@ -2212,6 +2388,157 @@ impl RunnerService {
         Ok(view)
     }
 
+    /// Consent-gated static Linux helper bootstrap (`waylode-ptyd` or `devmap`)
+    /// built on `remote_ops::build_bootstrap_plan`. Always refuses
+    /// `BootstrapTrigger::BackgroundReconnect` and any unconsented call with
+    /// `Code::Declined` while keeping the runner's `tmux` fallback intact.
+    pub fn bootstrap_helper(
+        &self,
+        req: BootstrapRequest<'_>,
+    ) -> Result<BootstrapOutcome, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, req.runner_id)?.clone();
+        let tools = runner.tools.clone().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "No tool paths are recorded for this runner; probe it again.",
+            )
+        })?;
+        let probe = runner.last_probe.as_ref().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "Probe this runner before bootstrapping remote helpers.",
+            )
+        })?;
+        if probe.os.as_deref() != Some("Linux") {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "Static helper bootstrap is only supported on Linux runners; keeping tmux fallback.",
+            )
+            .into());
+        }
+        let arch = match probe.arch.as_deref() {
+            Some("x86_64" | "amd64") => LinuxArch::X86_64,
+            Some("aarch64" | "arm64") => LinuxArch::Aarch64,
+            _ => {
+                return Err(refuse(
+                    Code::InvalidConfig,
+                    "Unsupported Linux architecture for static helper bootstrap; keeping tmux fallback.",
+                )
+                .into())
+            }
+        };
+        let install_dir = req.install_dir.unwrap_or(DEFAULT_BOOTSTRAP_DIR);
+
+        // Background reconnect is always refused without showing any prompt or
+        // touching the network.
+        if req.trigger == BootstrapTrigger::BackgroundReconnect {
+            let plan_req = BootstrapPlanRequest {
+                tool: req.tool,
+                arch,
+                version: req.version.to_string(),
+                expected_sha256: req.expected_sha256.to_string(),
+                install_dir: install_dir.to_string(),
+                trigger: BootstrapTrigger::BackgroundReconnect,
+                user_consented: false,
+                tmux_fallback_path: tools.tmux.clone(),
+            };
+            remote_ops::build_bootstrap_plan(&plan_req)?;
+            unreachable!("BackgroundReconnect is always refused by build_bootstrap_plan");
+        }
+
+        let expected_sha = remote_ops::normalize_sha256_hex(req.expected_sha256)?;
+        let (_size, actual_sha) = stream_file_sha256(
+            req.binary_path,
+            crate::engine::process::MAX_OUTPUT_BYTES as u64,
+        )?;
+        if actual_sha != expected_sha {
+            return Err(refuse(
+                Code::RemoteFailed,
+                format!(
+                    "Local helper binary SHA-256 mismatch before upload: expected {expected_sha}, got {actual_sha}."
+                ),
+            )
+            .into());
+        }
+
+        let tool_name = req.tool.binary_name();
+        let target_triple = arch.target_triple();
+        let title = format!("Install {tool_name} on {}", plain(&runner.label, 80));
+        let message = format!(
+            "Install static Linux binary {tool_name} ({version}, {target_triple}) to {install_dir} \
+             on {} ({})?\n\nSHA-256: {expected_sha}\n\nDeclining keeps tmux fallback intact.",
+            plain(&runner.label, 80),
+            plain(&runner.target, 80),
+            version = plain(req.version, 64),
+        );
+        let consented = (self.deps().confirm)(&title, &message);
+
+        let plan = remote_ops::build_bootstrap_plan(&BootstrapPlanRequest {
+            tool: req.tool,
+            arch,
+            version: req.version.to_string(),
+            expected_sha256: expected_sha,
+            install_dir: install_dir.to_string(),
+            trigger: req.trigger,
+            user_consented: consented,
+            tmux_fallback_path: tools.tmux.clone(),
+        })?;
+
+        let mut binary_bytes = Vec::new();
+        let file = open_regular_file_checked(req.binary_path)?;
+        file.take((crate::engine::process::MAX_OUTPUT_BYTES as u64) + 1)
+            .read_to_end(&mut binary_bytes)
+            .map_err(|_| refuse(Code::RemoteFailed, "Failed to read local helper binary."))?;
+        if binary_bytes.len() > crate::engine::process::MAX_OUTPUT_BYTES {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "Helper binary exceeds maximum upload size.",
+            )
+            .into());
+        }
+        remote_ops::verify_sha256_bytes(&binary_bytes, &plan.expected_sha256)?;
+
+        let env = self.env_for(&runner);
+        let argv = ssh::batch_argv(&env, &runner.alias, &plan.install_script)?;
+        ssh::run(
+            &env,
+            &argv,
+            Some(&binary_bytes),
+            TRANSFER_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Bootstrapping remote helper")?;
+
+        let runner_id = runner.id.clone();
+        let installed_path = plan.remote_binary_path.clone();
+        let installed_tool = plan.tool;
+        self.update(|file| {
+            if let Some(r) = file.runners.iter_mut().find(|r| r.id == runner_id) {
+                if let Some(tools) = r.tools.as_mut() {
+                    match installed_tool {
+                        BootstrapTool::WaylodePtyd => {
+                            tools.waylode_ptyd = Some(installed_path.clone());
+                        }
+                        BootstrapTool::Devmap => {
+                            tools.devmap = Some(installed_path.clone());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+
+        Ok(BootstrapOutcome {
+            tool: plan.tool,
+            target_triple: plan.target_triple,
+            remote_binary_path: plan.remote_binary_path,
+            expected_sha256: plan.expected_sha256,
+            fallback: plan.fallback,
+        })
+    }
+
     /// Probes a registered runner again and stores what it found.
     pub fn probe(&self, runner_id: &str) -> Result<RunnerProbe, RunnerError> {
         self.gate(false)?;
@@ -3594,36 +3921,22 @@ impl RunnerService {
         has_prompt: bool,
         sign_in: SignIn,
     ) -> Result<LocalSend, RunnerError> {
-        let bundle_bytes = match built {
+        let bundle = match built {
             Some(built) => {
-                let size = std::fs::metadata(&built.bundle)
-                    .map_err(|_| refuse(Code::SnapshotRefused, "could not read the bundle"))?
-                    .len();
                 let limit = self.deps().max_bundle_bytes;
-                if size > limit {
-                    return Err(refuse(
-                        Code::SnapshotRefused,
-                        format!(
-                            "The unpublished work is {} MiB, over the {} MiB that can be sent. \
-                             Push the commits to a remote first; only what is not on a remote is \
-                             copied.",
-                            size.div_ceil(1024 * 1024),
-                            limit / (1024 * 1024)
-                        ),
-                    )
-                    .into());
-                }
-                Some(
-                    std::fs::read(&built.bundle)
-                        .map_err(|_| refuse(Code::SnapshotRefused, "could not read the bundle"))?,
-                )
+                let (size, sha256_hex) = stream_file_sha256(&built.bundle, limit)?;
+                Some(PreparedBundle {
+                    path: built.bundle.clone(),
+                    size,
+                    sha256_hex,
+                })
             }
             None => None,
         };
         let script = launch::start_script(tools, sid, launcher, flags, has_prompt, sign_in)?;
         let remotes = local_bundle::remote_tips(repo)?;
         Ok(LocalSend {
-            bundle: bundle_bytes,
+            bundle,
             script,
             has_remotes: !remotes.is_empty(),
         })
@@ -3658,8 +3971,8 @@ impl RunnerService {
         if local.has_remotes {
             self.push_remotes(repo, &env, alias, tools, repo_key)?;
         }
-        if let Some(bytes) = &local.bundle {
-            self.put_session_file(&env, alias, sid, "lane.bundle", bytes)?;
+        if let Some(bundle) = &local.bundle {
+            self.put_session_bundle_streaming(&env, alias, sid, bundle)?;
         }
         self.put_session_file(&env, alias, sid, "start.sh", local.script.as_bytes())?;
         if sign_in == SignIn::MacToken {
@@ -4189,37 +4502,7 @@ impl RunnerService {
             .to_str()
             .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
             .to_string();
-        if git_with_timeout(
-            &repo,
-            &hardened(&[
-                "--git-dir",
-                &bare,
-                "merge-base",
-                "--is-ancestor",
-                &session.head,
-                &fetched.tip,
-            ]),
-            Duration::from_secs(60),
-        )
-        .is_err()
-        {
-            return Err(refuse(
-                Code::SnapshotRefused,
-                "What the runner holds does not build on the commit the session started from, so \
-                 it was not brought back.",
-            )
-            .into());
-        }
-        let lane = format!("runners/{}/{}", runner.alias, session.id);
-        let (bundle, _manifest) = local_bundle::bundle_fetched(
-            &repo,
-            &fetched,
-            &lane,
-            &session.head,
-            &session.repo_key,
-            u64::try_from(self.now_ms()).unwrap_or(0),
-        )?;
-        let review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        let review = self.import_fetched_session_work(&repo, &runner, &session, &fetched, &bare)?;
 
         let (runner_id, sid, tree) = (runner.id.clone(), session.id.clone(), tree.clone());
         self.update(|file| {
@@ -4231,6 +4514,265 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    /// Imports fetched remote commits into `refs/gitpulse/quarantine/`, computing
+    /// the actual `merge-base` when `session.head` is no longer an ancestor
+    /// (e.g. after a remote rebase) and flagging the resulting `SnapshotReview`
+    /// as diverged instead of refusing.
+    fn import_fetched_session_work(
+        &self,
+        repo: &Path,
+        runner: &Runner,
+        session: &Session,
+        fetched: &local_bundle::Fetched,
+        bare: &str,
+    ) -> Result<SnapshotReview, RunnerError> {
+        let is_ancestor = git_with_timeout(
+            repo,
+            &hardened(&[
+                "--git-dir",
+                bare,
+                "merge-base",
+                "--is-ancestor",
+                &session.head,
+                &fetched.tip,
+            ]),
+            Duration::from_secs(60),
+        )
+        .is_ok();
+
+        let (base, diverged, divergence_note) = if is_ancestor {
+            (session.head.clone(), false, None)
+        } else {
+            let mb = git_out(
+                repo,
+                &["--git-dir", bare, "merge-base", &session.head, &fetched.tip],
+            )
+            .map(|out| out.trim().to_string())
+            .ok()
+            .filter(|oid| is_hex_oid(oid));
+            let Some(merge_base) = mb else {
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    "What the runner holds shares no common commit history with this repository, \
+                     so it was not brought back.",
+                )
+                .into());
+            };
+            let note = format!(
+                "Remote session history diverged or was rebased from {} (common ancestor {}). \
+                 Review carefully before accepting.",
+                short(&session.head),
+                short(&merge_base),
+            );
+            (merge_base, true, Some(note))
+        };
+
+        let lane = format!("runners/{}/{}", runner.alias, session.id);
+        let (bundle, _manifest) = local_bundle::bundle_fetched(
+            repo,
+            fetched,
+            &lane,
+            &base,
+            &session.repo_key,
+            u64::try_from(self.now_ms()).unwrap_or(0),
+        )?;
+        let mut review = local_bundle::import_into_quarantine(&session.repo_path, &bundle)?;
+        review.diverged = diverged;
+        review.divergence_note = divergence_note;
+        Ok(review)
+    }
+
+    /// Mid-session incremental sync: uses `collect.v1.sh` `peek` mode to inspect
+    /// live remote changes without touching the remote worktree, and when
+    /// `pull_checkpoint` is true and changes exist, snapshots and incrementally
+    /// fetches `refs/waylode/out/<sid>` into `refs/gitpulse/quarantine/`.
+    pub fn sync_incremental(
+        &self,
+        session_id: &str,
+        pull_checkpoint: bool,
+    ) -> Result<IncrementalSyncResult, RunnerError> {
+        self.gate(true)?;
+        let file = self.load()?;
+        let (runner, session) = Self::session_in(&file, session_id)?;
+        let (runner, session) = (runner.clone(), session.clone());
+        let tools = runner.tools.clone().ok_or_else(|| {
+            refuse(
+                Code::RunnerNotReady,
+                "No tool paths are recorded for this runner; probe it again.",
+            )
+        })?;
+        let repo = validate_repo(&session.repo_path)?;
+        if local_bundle::repo_key(&repo)? != session.repo_key {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "That repository is not the one the session came from.",
+            )
+            .into());
+        }
+
+        let env = self.env_for(&runner);
+        let peeked = self.run_script(
+            &env,
+            &runner.alias,
+            "Peeking at the remote checkout",
+            COLLECT,
+            &[&tools.git, &session.repo_key, &session.id, "peek"],
+            SCRIPT_TIMEOUT,
+        )?;
+        let answer = key_values(&peeked.stdout);
+        let (Some(tree), Some(head)) = (answer.get("tree"), answer.get("head")) else {
+            return Err(refuse(
+                Code::RemoteFailed,
+                "The runner did not report its current tree and head.",
+            )
+            .into());
+        };
+        if !is_hex_oid(tree) || !is_hex_oid(head) {
+            return Err(refuse(
+                Code::RemoteFailed,
+                "The runner's peek answer was not a valid tree and commit.",
+            )
+            .into());
+        }
+
+        let head_tree = git_out(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{}^{{tree}}", session.head),
+            ],
+        )
+        .ok()
+        .map(|s| s.trim().to_string());
+        let unchanged_since_start =
+            head == &session.head && head_tree.as_deref() == Some(tree.as_str());
+        let unchanged_since_last_sync = session.brought_back_tree.as_deref() == Some(tree.as_str());
+        let changed = !unchanged_since_start && !unchanged_since_last_sync;
+
+        if !pull_checkpoint || !changed {
+            return Ok(IncrementalSyncResult {
+                session_id: session.id,
+                head: head.clone(),
+                tree: tree.clone(),
+                changed,
+                checkpoint_ref: None,
+                review: None,
+            });
+        }
+
+        let collected = self.run_script(
+            &env,
+            &runner.alias,
+            "Collecting incremental checkpoint",
+            COLLECT,
+            &[&tools.git, &session.repo_key, &session.id, "snapshot"],
+            SCRIPT_TIMEOUT,
+        )?;
+        let snap = key_values(&collected.stdout);
+        let (Some(tip), Some(snap_tree)) = (snap.get("tip"), snap.get("tree")) else {
+            return Err(refuse(
+                Code::RemoteFailed,
+                "The runner did not say what it collected.",
+            )
+            .into());
+        };
+        if !is_hex_oid(tip) || !is_hex_oid(snap_tree) {
+            return Err(refuse(
+                Code::RemoteFailed,
+                "The runner's snapshot answer was not a valid commit and tree.",
+            )
+            .into());
+        }
+
+        // Seed git fetch negotiation with session.head and any prior quarantine
+        // ref for this session so only the incremental delta transfers.
+        let mut known = vec![session.head.clone()];
+        let quarantine_ref = format!(
+            "refs/gitpulse/quarantine/runners/{}/{}",
+            runner.alias, session.id
+        );
+        if let Ok(prev) = git_out(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{quarantine_ref}^{{commit}}"),
+            ],
+        ) {
+            let prev = prev.trim();
+            if is_hex_oid(prev) && !known.iter().any(|k| k == prev) {
+                known.push(prev.to_string());
+            }
+        }
+
+        let url = wire::mirror_url(&runner.alias, &session.repo_key);
+        let fetched = local_bundle::fetch_into_scratch(
+            &repo,
+            &url,
+            &ssh::git_ssh_command(&env)?,
+            &sh_quote(&tools.git_upload_pack)?,
+            &wire::out_ref(&session.id),
+            "fetched",
+            &known,
+        )
+        .map_err(|error| classify_git_transport(error.message()))?;
+        if &fetched.tip != tip {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "What was fetched is not what the runner said it collected.",
+            )
+            .into());
+        }
+        let bare = fetched
+            .bare
+            .to_str()
+            .ok_or_else(|| refuse(Code::SnapshotRefused, "temp path is not UTF-8"))?
+            .to_string();
+        let review = self.import_fetched_session_work(&repo, &runner, &session, &fetched, &bare)?;
+        let checkpoint_ref = review.quarantine_ref.clone();
+
+        let (runner_id, sid, recorded_tree) =
+            (runner.id.clone(), session.id.clone(), snap_tree.clone());
+        self.update(|file| {
+            if let Some(runner) = file.runners.iter_mut().find(|r| r.id == runner_id) {
+                if let Some(session) = runner.sessions.iter_mut().find(|s| s.id == sid) {
+                    session.brought_back_tree = Some(recorded_tree);
+                }
+            }
+            Ok(())
+        })?;
+
+        Ok(IncrementalSyncResult {
+            session_id: session.id,
+            head: head.clone(),
+            tree: snap_tree.clone(),
+            changed: true,
+            checkpoint_ref: Some(checkpoint_ref),
+            review: Some(review),
+        })
+    }
+
+    /// Returns a page of changed files from a quarantine ref for paginated review
+    /// past 500 changed files.
+    pub fn review_files_page(
+        &self,
+        repo_path: &str,
+        quarantine_ref: &str,
+        merge_base: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<SnapshotFilePage, RunnerError> {
+        self.gate(true)?;
+        Ok(local_bundle::list_quarantine_files(
+            repo_path,
+            quarantine_ref,
+            merge_base,
+            offset,
+            limit,
+        )?)
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks
@@ -4408,4 +4950,104 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+/// Pre-open `lstat` check that refuses symlinks, FIFOs, sockets, devices, and
+/// directories before opening a local file, then verifies via `fstat` that the
+/// opened descriptor is the same regular file (TOCTOU guard).
+fn open_regular_file_checked(path: &Path) -> Result<std::fs::File, RunnerRefusal> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        refuse(
+            Code::InvalidConfig,
+            "Could not inspect the local file before upload.",
+        )
+    })?;
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() {
+        return Err(refuse(
+            Code::InvalidConfig,
+            "Refusing to read a non-regular file (symlink, FIFO, device, socket, or directory).",
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|_| {
+        refuse(
+            Code::InvalidConfig,
+            "Could not open the local file for streaming upload.",
+        )
+    })?;
+    let fmeta = file.metadata().map_err(|_| {
+        refuse(
+            Code::InvalidConfig,
+            "Could not verify the opened file metadata.",
+        )
+    })?;
+    if !fmeta.file_type().is_file() {
+        return Err(refuse(
+            Code::InvalidConfig,
+            "Opened path is no longer a regular file.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != fmeta.dev() || meta.ino() != fmeta.ino() {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "Local file changed between pre-open check and open.",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Streams a regular local file in 64 KiB chunks to compute its exact byte
+/// length and lowercase hex SHA-256 without loading the file into RAM.
+fn stream_file_sha256(path: &Path, max_bytes: u64) -> Result<(u64, String), RunnerRefusal> {
+    let mut file = open_regular_file_checked(path)?;
+    let declared_len = file
+        .metadata()
+        .map_err(|_| refuse(Code::InvalidConfig, "Could not stat the local file."))?
+        .len();
+    if declared_len > max_bytes {
+        return Err(refuse(
+            Code::SnapshotRefused,
+            format!(
+                "The file is {} MiB, over the {} MiB streaming limit.",
+                declared_len / (1024 * 1024),
+                max_bytes / (1024 * 1024)
+            ),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            refuse(
+                Code::RemoteFailed,
+                "Failed while reading the local file for SHA-256 verification.",
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                format!(
+                    "The file exceeded the {} MiB streaming limit while reading.",
+                    max_bytes / (1024 * 1024)
+                ),
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok((total, hex))
 }

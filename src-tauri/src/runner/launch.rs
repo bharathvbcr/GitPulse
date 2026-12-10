@@ -338,6 +338,8 @@ mod tests {
             login_path: "/usr/local/bin:/usr/bin".into(),
             claude_version: None,
             claude_signed_in: None,
+            waylode_ptyd: None,
+            devmap: None,
         }
     }
 

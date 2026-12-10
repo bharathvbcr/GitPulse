@@ -22,15 +22,38 @@ main() {
   [ -d "$wt" ] || { echo "the session's checkout is gone" >&2; exit 5; }
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/wl-collect.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
+  cd "$wt"
+  real_index=$("$git" -c core.hooksPath=/dev/null rev-parse --git-path index 2>/dev/null || true)
   GIT_INDEX_FILE="$tmp/index"
   export GIT_INDEX_FILE
-  cd "$wt"
 
-  head=$("$git" rev-parse --verify HEAD)
-  "$git" read-tree HEAD
-  "$git" add -A
-  tree=$("$git" write-tree)
-  head_tree=$("$git" rev-parse --verify 'HEAD^{tree}')
+  head=$("$git" -c core.hooksPath=/dev/null rev-parse --verify HEAD)
+  "$git" -c core.hooksPath=/dev/null read-tree HEAD
+  "$git" -c core.hooksPath=/dev/null add -A
+  # Capture submodule gitlink (160000) pointers declared in .gitmodules without
+  # mutating the checkout's real index or executing hooks.
+  if [ -f .gitmodules ] && [ ! -L .gitmodules ]; then
+    "$git" -c core.hooksPath=/dev/null config -f .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+      | while IFS= read -r line; do
+          subpath=${line#* }
+          case "$subpath" in
+            ''|/*|..|../*|*/..|*/../*) continue ;;
+          esac
+          sub_oid=''
+          if [ -e "$subpath/.git" ] && [ ! -L "$subpath" ]; then
+            sub_oid=$("$git" -C "$subpath" -c core.hooksPath=/dev/null rev-parse --verify HEAD 2>/dev/null || true)
+          fi
+          if [ -z "$sub_oid" ] && [ -n "$real_index" ] && [ -f "$real_index" ]; then
+            sub_oid=$(GIT_INDEX_FILE="$real_index" "$git" -c core.hooksPath=/dev/null ls-files --stage -- "$subpath" 2>/dev/null \
+              | awk '$1 == "160000" { print $2; exit }')
+          fi
+          if [ -n "$sub_oid" ]; then
+            "$git" -c core.hooksPath=/dev/null update-index --add --cacheinfo "160000,$sub_oid,$subpath"
+          fi
+        done
+  fi
+  tree=$("$git" -c core.hooksPath=/dev/null write-tree)
+  head_tree=$("$git" -c core.hooksPath=/dev/null rev-parse --verify 'HEAD^{tree}')
 
   if [ "$mode" = peek ]; then
     printf 'tree=%s\nhead=%s\n' "$tree" "$head"

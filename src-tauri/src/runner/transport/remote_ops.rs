@@ -319,7 +319,7 @@ pub fn plan_chunked_put(
         "exec sh -c {}",
         sh_quote_posix(&format!(
             "set -eu; umask 077; \
-             if [ -L {quoted_target} ] || [ -p {quoted_target} ] || [ -S {quoted_target} ] || [ -b {quoted_target} ] || [ -c {quoted_target} ] || [ -d {quoted_target} ]; then \
+             if [ -L {quoted_target} ] || test -p {quoted_target} || [ -S {quoted_target} ] || [ -b {quoted_target} ] || [ -c {quoted_target} ] || [ -d {quoted_target} ]; then \
                echo 'refusing non-regular target' >&2; exit 2; \
              fi; \
              mkdir -p {quoted_parent}; \

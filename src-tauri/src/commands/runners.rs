@@ -1,11 +1,13 @@
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;
-use crate::runner::bundle::SnapshotReview;
+use crate::runner::bundle::{SnapshotFilePage, SnapshotReview};
 use crate::runner::provision::ProvisionRequest;
-use crate::runner::service::RunnerService;
+use crate::runner::service::{BootstrapRequest, RunnerService};
+use crate::runner::transport::remote_ops::{BootstrapTool, BootstrapTrigger};
 use crate::runner::types::{
-    ApprovalList, ApprovalView, DiscoveredHosts, ProvisionBudgetView, RunnerAliasPreflight,
+    ApprovalList, ApprovalView, BootstrapOutcome, DiscoveredHosts, IncrementalSyncResult,
+    ProvisionBudgetView, RunnerAliasPreflight,
     RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome,
     TeardownOutcome,
 };
@@ -307,6 +309,68 @@ pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview,
     off_thread(move || {
         RunnerService::global()
             .bring_back(&session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Peeks at live remote changes mid-session and optionally fetches an incremental
+/// checkpoint into local quarantine without stopping or mutating the remote session.
+#[tauri::command(async)]
+pub async fn cmd_runner_sync_incremental(
+    session_id: String,
+    pull_checkpoint: Option<bool>,
+) -> Result<IncrementalSyncResult, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .sync_incremental(&session_id, pull_checkpoint.unwrap_or(false))
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists a page of changed files for an imported quarantine ref without truncation.
+#[tauri::command(async)]
+pub async fn cmd_runner_review_files_page(
+    repo_path: String,
+    merge_base: String,
+    quarantine_ref: String,
+    offset: usize,
+    limit: usize,
+) -> Result<SnapshotFilePage, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .review_files_page(&repo_path, &quarantine_ref, &merge_base, offset, limit)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Consent-gated installation of a static Linux helper (`waylode-ptyd` or `devmap`)
+/// with SHA-256 verification and `tmux` fallback preserved on decline.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+pub async fn cmd_runner_bootstrap_helper(
+    runner_id: String,
+    tool: BootstrapTool,
+    version: String,
+    expected_sha256: String,
+    binary_path: String,
+    install_dir: Option<String>,
+    trigger: BootstrapTrigger,
+) -> Result<BootstrapOutcome, IpcError> {
+    off_thread(move || {
+        let bin = std::path::PathBuf::from(&binary_path);
+        RunnerService::global()
+            .bootstrap_helper(BootstrapRequest {
+                runner_id: &runner_id,
+                tool,
+                version: &version,
+                expected_sha256: &expected_sha256,
+                binary_path: &bin,
+                install_dir: install_dir.as_deref(),
+                trigger,
+            })
             .map_err(CommandError::from)
     })
     .await

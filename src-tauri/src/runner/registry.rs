@@ -124,6 +124,12 @@ pub struct Tools {
     /// not known (no `claude`, a timeout, any other exit code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_signed_in: Option<bool>,
+    /// Absolute path to `waylode-ptyd` on the runner when found by the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waylode_ptyd: Option<String>,
+    /// Absolute path to `devmap` on the runner when found by the probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devmap: Option<String>,
 }
 
 impl Tools {
@@ -574,6 +580,8 @@ mod tests {
             login_path: "/usr/local/bin:/usr/bin".into(),
             claude_version: None,
             claude_signed_in: None,
+            waylode_ptyd: None,
+            devmap: None,
         }
     }
 
