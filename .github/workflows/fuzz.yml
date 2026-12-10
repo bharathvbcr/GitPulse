@@ -69,8 +69,22 @@ jobs:
         with:
           workspaces: src-tauri/crates/waylode-protocol/fuzz
 
+      - name: Cache cargo-fuzz
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-0.13.2
+
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz --locked --version 0.13.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/cargo-fuzz"
+          if [ ! -x "$root/bin/cargo-fuzz" ]; then
+            cargo install cargo-fuzz --locked --version 0.13.2 --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/cargo-fuzz" --version
 
       - name: Fuzz ${{ matrix.target }}
         working-directory: src-tauri/crates/waylode-protocol

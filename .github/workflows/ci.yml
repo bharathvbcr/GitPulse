@@ -63,13 +63,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # The contract checkers are pure Node and run in well under a second,
       # so they gate the slow steps rather than trailing them: they catch
@@ -268,13 +263,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # tauri.conf.json's frontendDist is ../dist, which the Rust build embeds,
       # so the bundle has to exist before cargo runs.
@@ -410,13 +400,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # tauri.conf.json's frontendDist is ../dist, which the Rust build embeds,
       # so the bundle has to exist before cargo runs.
@@ -456,50 +441,10 @@ jobs:
 
       # Two tests drive a real `manvi` under its default gate, built from
       # Manvi at MANVI_REV with CGO_ENABLED=0 and cached on that SHA.
-      - name: Check out Manvi at MANVI_REV
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
       - name: Install manvi
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          # A native spelling, so the Rust test step's own PATH walk finds it on Windows.
-          if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/install-manvi
         with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          manvi-rev: ${{ env.MANVI_REV }}
 
       - name: Rust Unit & Integration Tests (nextest shard)
         if: ${{ !cancelled() }}
@@ -560,13 +505,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       - name: Frontend Vite Build
         run: bun run build
@@ -677,13 +617,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       - name: Frontend Vite Build
         run: bun run build
@@ -717,50 +652,10 @@ jobs:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
-      - name: Check out Manvi at MANVI_REV
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
       - name: Install manvi
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi.exe
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          bin_dir="$(cygpath -w "$root/bin")"
-          echo "$bin_dir" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/install-manvi
         with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          manvi-rev: ${{ env.MANVI_REV }}
 
       # Two ledger tests hold the ledger's write lock from a second process,
       # the real `sqlite3` CLI, and failed on Windows with "program not found":
@@ -840,13 +735,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       - name: Frontend Vite Build
         run: bun run build
@@ -923,13 +813,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # The Rust build embeds ../dist (see rust-test-linux).
       - name: Frontend Vite Build
@@ -1015,18 +900,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
-
-      # The Rust build embeds ../dist (see rust-test-linux).
-      - name: Frontend Vite Build
-        run: bun run build
-
       # The CLI the worktree-overlay and radar tests drive, as in rust-test-linux.
       - name: Cache devmap
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1046,7 +919,7 @@ jobs:
           "$root/bin/devmap" --version
 
       - name: Installed devmap matches the vendored schema
-        run: bun run check:vendor-schema
+        run: node scripts/check-vendor-schema.mjs
 
       - name: Keep the verified devmap build
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1063,49 +936,10 @@ jobs:
       # as in Manvi's own Windows release, and its policy decisions use Go's
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
-      - name: Check out Manvi at MANVI_REV
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        if: ${{ !cancelled() }}
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        if: ${{ !cancelled() }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
       - name: Install manvi
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/install-manvi
         with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          manvi-rev: ${{ env.MANVI_REV }}
 
       - name: Download the suite rust-build-macos built
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1191,13 +1025,8 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       - name: Frontend Vite Build
         run: bun run build
@@ -1367,11 +1196,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -1388,8 +1212,8 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # As release.yml: a beta's Linux leg bundles no .rpm, which the bundler
       # cannot build for an X.Y.Z-beta.N version.
@@ -1474,11 +1298,32 @@ jobs:
         with:
           toolchain: '1.100.0'
 
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: third_party/DevCouncil/rust/gusset-engine
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          key: ${{ env.DEVCOUNCIL_PIN }}-${{ env.GUSSET_PIN }}
+
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go/go.mod
           cache: false
+
+      - name: Cache Go modules and build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-gusset-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.mod') }}-${{ env.DEVCOUNCIL_PIN }}-${{ env.GUSSET_PIN }}
+          restore-keys: |
+            go-gusset-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go/go.mod') }}-
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7

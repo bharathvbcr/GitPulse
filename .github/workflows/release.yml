@@ -147,11 +147,6 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        with:
-          bun-version-file: package.json
-
       - name: Install System Dependencies (Linux)
         run: |
           sudo apt-get update
@@ -181,8 +176,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
           cache-on-failure: true
 
-      - name: Install Frontend Dependencies
-        run: bun install --frozen-lockfile
+      - name: Setup Bun and Install Dependencies
+        uses: ./.github/actions/setup-bun-cached
 
       # Hosted runners build the embedded reader; validate the vendored schema
       # before building the pinned external devmap CLI below.
@@ -247,45 +242,10 @@ jobs:
       # Two lib tests drive a real `manvi` under its default gate; build from
       # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail
       # with "No MANVI harness is installed".
-      - name: Check out Manvi at MANVI_REV
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
-      - name: Setup Go for Manvi
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
-          cache: false
-
-      - name: Cache manvi
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
-
       - name: Install manvi
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/manvi"
-          exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/$exe" --version
-
-      - name: Keep the manvi build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/install-manvi
         with:
-          path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          manvi-rev: ${{ env.MANVI_REV }}
 
       - name: Rust Cargo Format Check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
@@ -420,10 +380,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Setup Bun (cached)
+        uses: ./.github/actions/setup-bun-cached
         with:
-          bun-version-file: package.json
+          install: 'false'
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -590,10 +550,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Setup Bun (cached)
+        uses: ./.github/actions/setup-bun-cached
         with:
-          bun-version-file: package.json
+          install: 'false'
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
@@ -664,10 +624,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Setup Bun (cached)
+        uses: ./.github/actions/setup-bun-cached
         with:
-          bun-version-file: package.json
+          install: 'false'
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -817,10 +777,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Setup Bun (cached)
+        uses: ./.github/actions/setup-bun-cached
         with:
-          bun-version-file: package.json
+          install: 'false'
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -1033,10 +993,10 @@ jobs:
         with:
           node-version: 22
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - name: Setup Bun (cached)
+        uses: ./.github/actions/setup-bun-cached
         with:
-          bun-version-file: package.json
+          install: 'false'
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable

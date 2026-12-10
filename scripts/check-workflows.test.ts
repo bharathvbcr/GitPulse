@@ -140,9 +140,45 @@ describe("check:workflows", () => {
     expect(checkoutsPersistingCredentials(yaml)).toEqual([0, 2]);
   });
 
-  it("holds every workflow in this repository to every rule", () => {
+  it("holds every workflow and local composite action in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("applies supply-chain policy rules to local composite actions under .github/actions/*/action.yml", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-actions-policy-"));
+    try {
+      const workflowsDir = path.join(root, "workflows");
+      const actionDir = path.join(root, "actions", "bad-action");
+      mkdirSync(workflowsDir, { recursive: true });
+      mkdirSync(actionDir, { recursive: true });
+      writeFileSync(
+        path.join(workflowsDir, "ci.yml"),
+        "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/bad-action\n",
+      );
+      writeFileSync(
+        path.join(actionDir, "action.yml"),
+        [
+          "name: Bad Action",
+          "runs:",
+          "  using: composite",
+          "  steps:",
+          "    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
+          "    - uses: oven-sh/setup-bun@v2",
+          "    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2",
+          "    - shell: bash",
+          "      run: curl -fsSL https://example.com/install.sh | bash",
+        ].join("\n"),
+      );
+      const findings = workflowPolicyFindings(workflowsDir);
+      expect(findings).toHaveLength(4);
+      expect(findings.some((f) => f.includes("actions/bad-action/action.yml") && f.includes("oven-sh/setup-bun@v2"))).toBe(true);
+      expect(findings.some((f) => f.includes("actions/bad-action/action.yml") && f.includes("persist-credentials: false"))).toBe(true);
+      expect(findings.some((f) => f.includes("actions/bad-action/action.yml") && f.includes("names no tool"))).toBe(true);
+      expect(findings.some((f) => f.includes("actions/bad-action/action.yml") && f.includes("runs a download without checking it"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
@@ -306,6 +342,23 @@ describe("check:workflows", () => {
   it("builds the pinned manvi before every job that runs the lib suite", () => {
     const read = (name: string) =>
       readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
+    const action = readFileSync(
+      fileURLToPath(new URL("../.github/actions/install-manvi/action.yml", import.meta.url)),
+      "utf8",
+    );
+    // The composite action checks out MANVI_REV, fetches its pinned modules,
+    // puts the binary on PATH (using cygpath on Windows), and verifies --version.
+    const cacheRestore = action.indexOf("uses: actions/cache/restore@");
+    const checkout = action.indexOf('git -C "$src" checkout --quiet "$MANVI_REV"');
+    const fetchModules = action.indexOf('bash "$src/scripts/fetch-modules.sh"');
+    const verify = action.indexOf('"$root/bin/$exe" --version');
+    expect(cacheRestore, "install-manvi restores cache first").toBeGreaterThan(-1);
+    expect(checkout, "install-manvi checks Manvi out at MANVI_REV after cache restore").toBeGreaterThan(cacheRestore);
+    expect(fetchModules, "install-manvi runs fetch-modules.sh after checkout").toBeGreaterThan(checkout);
+    expect(verify, "install-manvi verifies binary version").toBeGreaterThan(fetchModules);
+    expect(action, "install-manvi converts Windows PATH via cygpath").toContain('cygpath -w "$root/bin"');
+    expect(action, "install-manvi appends to GITHUB_PATH").toContain('>> "$GITHUB_PATH"');
+
     const jobsOf = (text: string) => {
       const body = text.slice(text.search(/^jobs:\s*$/m));
       const jobs = new Map<string, string>();
@@ -326,24 +379,11 @@ describe("check:workflows", () => {
       for (const name of jobs) {
         const job = all.get(name);
         expect(job, `${file} ${name}`).toBeDefined();
-        const checkout = job!.indexOf('git -C "$src" checkout --quiet "$MANVI_REV"');
-        const install = job!.indexOf("- name: Install manvi");
+        const install = job!.indexOf("uses: ./.github/actions/install-manvi");
         const test = job!.search(testStep);
-        expect(checkout, `${file} ${name} checks Manvi out at MANVI_REV`).toBeGreaterThan(-1);
-        expect(install, `${file} ${name} installs manvi`).toBeGreaterThan(checkout);
+        expect(install, `${file} ${name} invokes install-manvi action`).toBeGreaterThan(-1);
         expect(test, `${file} ${name} runs its tests after manvi`).toBeGreaterThan(install);
-        // The pins Manvi's own commit names, never whatever sibling happens to exist.
-        expect(job!.slice(install, test)).toContain('bash "$src/scripts/fetch-modules.sh"');
-        const steps = job!.slice(install, test);
-        // On a Windows runner the directory goes on PATH in its native spelling:
-        // the Rust test step's own PATH walk drops a `/c/...` entry as not absolute.
-        if (name.includes("windows") || job!.includes("windows-latest")) {
-          expect(steps, `${file} ${name} puts manvi on PATH in Windows spelling`).toContain('cygpath -w "$root/bin"');
-          expect(steps).toContain('>> "$GITHUB_PATH"');
-        } else {
-          // Elsewhere the built binary's directory reaches GITHUB_PATH on one line.
-          expect(steps).toMatch(/"\$root\/bin"[^\n]*>> "\$GITHUB_PATH"/);
-        }
+        expect(job!.slice(install, test), `${file} ${name} passes MANVI_REV`).toContain("manvi-rev: ${{ env.MANVI_REV }}");
       }
     }
   });
@@ -358,7 +398,7 @@ describe("check:workflows", () => {
       const job = jobs.get(name);
       expect(job, name).toBeDefined();
       const install = job!.indexOf("- name: Install devmap");
-      const schema = job!.indexOf("run: bun run check:vendor-schema");
+      const schema = job!.search(/run: (?:bun run check:vendor-schema|node scripts\/check-vendor-schema\.mjs)/);
       const nextest = job!.indexOf("- name: Rust Unit & Integration Tests (nextest shard)");
       expect(install, `${name} installs devmap`).toBeGreaterThan(-1);
       expect(schema, `${name} verifies vendored schema after devmap`).toBeGreaterThan(install);
@@ -379,13 +419,15 @@ describe("check:workflows", () => {
     const at = heads.findIndex((head) => head[1] === "rust-test-windows");
     expect(at, "rust-test-windows exists").toBeGreaterThan(-1);
     const job = body.slice(heads[at].index, heads[at + 1]?.index ?? body.length);
+    const manvi = job.indexOf("uses: ./.github/actions/install-manvi");
     const step = job.indexOf("- name: Install sqlite3");
     const test = job.indexOf("- name: Rust Unit & Integration Tests (nextest shard)");
+    expect(manvi, "rust-test-windows installs manvi").toBeGreaterThan(-1);
     expect(step, "rust-test-windows installs sqlite3").toBeGreaterThan(-1);
     expect(test, "the tests run after sqlite3").toBeGreaterThan(step);
     // A step that fails skips every later one, so a feed outage here must not
     // take the manvi build down with it.
-    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(job.indexOf("- name: Keep the manvi build"));
+    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(manvi);
     const sqlite = job.slice(step, test);
     expect(sqlite).toContain("choco install sqlite");
     expect(sqlite, "retries").toMatch(/for \(\$i = 1; \$i -le \$attempts; \$i\+\+\)/);

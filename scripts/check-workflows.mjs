@@ -372,25 +372,65 @@ export function pipedDownloads(yaml) {
 }
 
 /**
- * Every rule over every workflow in `dir`, one line per finding.
+ * Local composite action manifests (`<actionsDir>/<name>/action.yml` or
+ * `action.yaml`), returned as `{ label, filePath }` entries in sorted order.
  *
- * @param {string} dir
+ * @param {string} actionsDir
+ * @returns {{ label: string, filePath: string }[]}
+ */
+export function compositeActionFiles(actionsDir) {
+  if (!existsSync(actionsDir)) return [];
+  /** @type {{ label: string, filePath: string }[]} */
+  const found = [];
+  for (const entry of readdirSync(actionsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!entry.isDirectory()) continue;
+    for (const filename of ["action.yml", "action.yaml"]) {
+      const filePath = path.join(actionsDir, entry.name, filename);
+      if (existsSync(filePath)) {
+        found.push({ label: `actions/${entry.name}/${filename}`, filePath });
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * Every supply-chain rule over a single YAML file's text, one line per finding.
+ *
+ * @param {string} label
+ * @param {string} text
  * @returns {string[]}
  */
-export function workflowPolicyFindings(dir) {
-  return workflowFiles(dir).flatMap((name) => {
-    const text = readFileSync(path.join(dir, name), "utf8");
-    return [
-      ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
-      ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
-      ...checkoutsPersistingCredentials(text).map(
-        (index) => `${name}: checkout #${index + 1} does not set persist-credentials: false`,
-      ),
-      ...installActionsWithoutTool(text).map(
-        (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
-      ),
-    ];
-  });
+function policyFindingsForFile(label, text) {
+  return [
+    ...pipedDownloads(text).map((line) => `${label}: runs a download without checking it (${line})`),
+    ...unpinnedActions(text).map((ref) => `${label}: ${ref} is not pinned to a 40-character commit SHA`),
+    ...checkoutsPersistingCredentials(text).map(
+      (index) => `${label}: checkout #${index + 1} does not set persist-credentials: false`,
+    ),
+    ...installActionsWithoutTool(text).map(
+      (index) => `${label}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
+    ),
+  ];
+}
+
+/**
+ * Every rule over every workflow in `dir` and every local composite action in
+ * `actionsDir` (defaulting to the sibling `actions/` directory of `dir`), one
+ * line per finding.
+ *
+ * @param {string} dir
+ * @param {string} [actionsDir]
+ * @returns {string[]}
+ */
+export function workflowPolicyFindings(dir, actionsDir = path.resolve(dir, "..", "actions")) {
+  const workflowFindings = workflowFiles(dir).flatMap((name) =>
+    policyFindingsForFile(name, readFileSync(path.join(dir, name), "utf8")),
+  );
+  const actionFindings = compositeActionFiles(actionsDir).flatMap(({ label, filePath }) =>
+    policyFindingsForFile(label, readFileSync(filePath, "utf8")),
+  );
+  return [...workflowFindings, ...actionFindings];
 }
 
 // ---------------------------------------------------------------------------

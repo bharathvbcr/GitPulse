@@ -311,7 +311,7 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 
 it("pins third-party actions to the commit their tag resolved to", () => {
   const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+  const floating = uses.filter((use) => !use.startsWith("./") && !/@[0-9a-f]{40}$/.test(use));
   expect(floating).toEqual([]);
   for (const pin of [
     // The stable branch's head. That branch's action.yml defaults `toolchain`

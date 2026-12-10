@@ -50,7 +50,9 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
 
       # The hygiene test pins GOTOOLCHAIN=local, so the Go on PATH is the Go
@@ -80,12 +82,28 @@ jobs:
           out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact storage::hygiene::tests::installed_go_cleans_only_the_reviewed_temporary_cache 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
+      - name: Cache Kani CBMC model checker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/gitpulse-ci/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ runner.arch }}-0.68.0
+
       - name: Install Kani CBMC model checker
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+          root="$HOME/.cache/gitpulse-ci/kani"
+          if [ ! -x "$root/bin/cargo-kani" ]; then
+            cargo install --locked kani-verifier --version 0.68.0 --root "$root"
+          fi
+          export PATH="$root/bin:$PATH"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          if [ ! -d "$HOME/.kani/kani-0.68.0" ]; then
+            cargo kani setup
+          fi
+          cargo kani --version
 
       - name: Kani bounded model checking (waylode-worktree)
         shell: bash

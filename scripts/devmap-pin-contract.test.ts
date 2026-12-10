@@ -43,7 +43,7 @@ export function devmapPinProblems(ci: string): string[] {
   for (const id of installing) {
     const job = jobText(ci, id);
     const install = job.indexOf("name: Install devmap");
-    const check = job.indexOf("bun run check:vendor-schema");
+    const check = job.search(/(?:bun run check:vendor-schema|node scripts\/check-vendor-schema\.mjs)/);
     if (check === -1) problems.push(`${id} installs devmap but never runs check:vendor-schema`);
     else if (check < install) problems.push(`${id} runs check:vendor-schema before it installs devmap`);
     // The restore and the save each name a key, and the two must both move with the pin.
