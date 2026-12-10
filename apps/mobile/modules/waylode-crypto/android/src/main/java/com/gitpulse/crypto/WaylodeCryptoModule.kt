@@ -46,6 +46,16 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("pinAccountIdentityKey") { identityPubEd25519B64: String ->
+            val pubBytes = Base64.decode(identityPubEd25519B64, Base64.DEFAULT)
+            WaylodeRustBridge.pinAccountIdentityKey(reactContext, pubBytes)
+        }
+
+        AsyncFunction("pinHostEd25519PubKey") { hostDeviceId: String, hostEd25519PubB64: String ->
+            val pubBytes = Base64.decode(hostEd25519PubB64, Base64.DEFAULT)
+            WaylodeRustBridge.pinHostEd25519PubKey(reactContext, hostDeviceId, pubBytes)
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

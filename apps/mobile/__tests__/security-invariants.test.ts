@@ -18,13 +18,18 @@ import {
 } from "../plugins/with-nse";
 import {
   __setWaylodeCryptoBindingForTests,
+  __setWaylodeJsiModuleForTests,
+  assertJsiBoundaryClean,
   assertNoRawKeyMaterial,
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  JSI_FORBIDDEN_KEY_BEARING_EXPORTS,
+  JSI_SAFE_ALLOWED_EXPORTS,
   WaylodeCrypto,
   type NativeWaylodeCryptoBinding,
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
+  type WaylodeJsiTurboModule,
 } from "../modules/waylode-crypto/src/index";
 import {
   ControlPlaneClient,
@@ -145,12 +150,15 @@ function makeMockBinding(
     async authenticateBiometricStepUp() {
       return { ok: true, attested_at_ms: Date.now() };
     },
+    async pinAccountIdentityKey() {},
+    async pinHostEd25519PubKey() {},
     ...overrides,
   };
 }
 
 afterEach(() => {
   __setWaylodeCryptoBindingForTests(null);
+  __setWaylodeJsiModuleForTests(null);
 });
 
 describe("Opus M1: No lock-screen Approve action exists anywhere", () => {
@@ -751,3 +759,281 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
   });
 });
+
+describe("UniFFI JSI TurboModule boundary & dual-binding hygiene", () => {
+  const REPO_ROOT = path.resolve(MOBILE_ROOT, "../..");
+
+  it("Rust uniffi_api.rs pub mod jsi exports ONLY stateless & opaque-handle ops, never key-bearing ops", () => {
+    const rustApi = fs.readFileSync(
+      path.join(REPO_ROOT, "src-tauri/crates/waylode-protocol/src/uniffi_api.rs"),
+      "utf8",
+    );
+    const jsiModStart = rustApi.indexOf("pub mod jsi {");
+    const nativeModStart = rustApi.indexOf("pub mod native {");
+    expect(jsiModStart).toBeGreaterThan(-1);
+    expect(nativeModStart).toBeGreaterThan(jsiModStart);
+
+    const jsiBlock = rustApi.slice(jsiModStart, nativeModStart);
+    const nativeBlock = rustApi.slice(nativeModStart);
+
+    for (const allowed of [
+      "hash_canonical",
+      "render_canonical_tool_input",
+      "hash_steering_text",
+      "tunnel_encrypt",
+      "tunnel_decrypt",
+      "tunnel_close",
+    ]) {
+      expect(jsiBlock).toContain(`pub fn ${allowed}(`);
+    }
+
+    for (const forbidden of [
+      "sign_relay_request",
+      "open_preview",
+      "seal_preview",
+      "tunnel_initiator_new",
+      "tunnel_responder_accept",
+      "tunnel_handshake_complete",
+      "verify_approval_decision",
+      "verify_steering_confirm",
+      "derive_ed25519_public",
+      "derive_x25519_public",
+    ]) {
+      expect(jsiBlock).not.toContain(`pub fn ${forbidden}(`);
+      expect(nativeBlock).toContain(`pub fn ${forbidden}(`);
+    }
+  });
+
+  it("assertJsiBoundaryClean rejects any JSI module exposing a key-bearing function", () => {
+    const cleanJsi: WaylodeJsiTurboModule = {
+      hashCanonical: () => "a".repeat(64),
+      renderCanonicalToolInput: (_t, json) => json,
+      hashSteeringText: () => "b".repeat(64),
+      tunnelEncrypt: (_sid, pt) => pt,
+      tunnelDecrypt: (_sid, ct) => ct,
+      tunnelClose: () => {},
+    };
+    expect(() =>
+      assertJsiBoundaryClean(cleanJsi as unknown as Record<string, unknown>),
+    ).not.toThrow();
+    expect(JSI_SAFE_ALLOWED_EXPORTS).toContain("tunnelEncrypt");
+    expect(JSI_FORBIDDEN_KEY_BEARING_EXPORTS).toContain("signRelayRequest");
+
+    for (const forbiddenName of JSI_FORBIDDEN_KEY_BEARING_EXPORTS) {
+      const poisoned = { ...cleanJsi, [forbiddenName]: () => {} };
+      expect(() => assertJsiBoundaryClean(poisoned)).toThrow(
+        /SECURITY VIOLATION \(Opus M2\).*must NEVER be exposed on the JSI TurboModule/,
+      );
+    }
+  });
+
+  it("WaylodeCrypto routes stateless hashing and tunnel frame ops over JSI without touching Expo bridge", async () => {
+    let bridgeCalls = 0;
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async hashCanonical() {
+          bridgeCalls += 1;
+          return "0".repeat(64);
+        },
+        async renderCanonicalToolInput() {
+          bridgeCalls += 1;
+          return "bridge";
+        },
+        async tunnelEncrypt() {
+          bridgeCalls += 1;
+          return "bridge-ct";
+        },
+        async tunnelDecrypt() {
+          bridgeCalls += 1;
+          return "bridge-pt";
+        },
+        async tunnelClose() {
+          bridgeCalls += 1;
+        },
+      }),
+    );
+
+    const closedSessions: string[] = [];
+    __setWaylodeJsiModuleForTests({
+      hashCanonical: (tool, json, cwd) => `jsi-hash:${tool}:${json}:${cwd}`,
+      renderCanonicalToolInput: (tool, json, cwd) => `${tool}:${json}:${cwd}`,
+      hashSteeringText: (text) => `jsi-steer:${text}`,
+      tunnelEncrypt: (_sid, pt) => new Uint8Array(pt.map((b) => b ^ 0x5a)),
+      tunnelDecrypt: (_sid, ct) => new Uint8Array(ct.map((b) => b ^ 0x5a)),
+      tunnelClose: (sid) => {
+        closedSessions.push(sid);
+      },
+    });
+
+    expect(await WaylodeCrypto.hashCanonical("Bash", '{"a":1}', "/tmp")).toBe(
+      'jsi-hash:Bash:{"a":1}:/tmp',
+    );
+    expect(await WaylodeCrypto.renderCanonicalToolInput("Bash", '{"cmd":"ls"}', "/tmp")).toBe(
+      'Bash:{"cmd":"ls"}:/tmp',
+    );
+
+    const plain = new Uint8Array([1, 2, 3, 4, 255]);
+    const ct = await WaylodeCrypto.tunnelEncryptBytes("sess-jsi-1", plain);
+    const pt = await WaylodeCrypto.tunnelDecryptBytes("sess-jsi-1", ct);
+    expect(Array.from(pt)).toEqual(Array.from(plain));
+
+    await WaylodeCrypto.tunnelClose("sess-jsi-1");
+    expect(closedSessions).toEqual(["sess-jsi-1"]);
+    expect(bridgeCalls).toBe(0);
+  });
+
+  it("WaylodeRustBridge.kt uses generated UniFFI bindings with zero external JNI stubs or silent UnsatisfiedLinkError catches", () => {
+    const kotlinBridge = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    expect(kotlinBridge).toContain("import uniffi.waylode_protocol.");
+    expect(kotlinBridge).not.toMatch(/\bexternal\s+fun\s+native/);
+    expect(kotlinBridge).not.toMatch(/catch\s*\([^)]*UnsatisfiedLinkError/);
+  });
+
+  it("build-rust-ffi.sh removes placeholder WaylodeProtocolFFI header fallback and enforces JSI symbol partitioning", () => {
+    const buildScript = fs.readFileSync(
+      path.join(MOBILE_ROOT, "scripts/build-rust-ffi.sh"),
+      "utf8",
+    );
+    expect(buildScript).not.toContain("PLACEHOLDER_HEADER");
+    expect(buildScript).toContain("uniffi-bindgen");
+    expect(buildScript).toContain("uniffi-bindgen-react-native");
+    expect(buildScript).toContain("verify_jsi_symbol_partition");
+  });
+
+  it("iOS NotificationService.swift stays Hermes/React-free and prefixes kSecAttrAccessGroup with AppIdentifierPrefix", () => {
+    const nseSwift = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
+      "utf8",
+    );
+    const nsePlist = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/Info.plist"),
+      "utf8",
+    );
+    const iosModule = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeCryptoModule.swift"),
+      "utf8",
+    );
+
+    expect(nseSwift).not.toMatch(/import\s+(React|Hermes|ExpoModulesCore)/);
+    expect(nseSwift).toContain("resolveKeychainAccessGroup");
+    expect(nseSwift).toContain("AppIdentifierPrefix");
+    expect(nsePlist).toContain("$(AppIdentifierPrefix)");
+    expect(iosModule).toContain("resolveKeychainAccessGroup");
+    expect(iosModule).toContain("AppIdentifierPrefix");
+  });
+});
+
+describe("Account identity & host Ed25519 key pinning", () => {
+  const VALID_PUB_B64 = Buffer.alloc(32, 0x2a).toString("base64");
+
+  it("validates 32-byte Ed25519 public keys before calling native pinAccountIdentityKey / pinHostEd25519PubKey", async () => {
+    const calls: string[] = [];
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async pinAccountIdentityKey(pub) {
+          calls.push(`account:${pub}`);
+        },
+        async pinHostEd25519PubKey(hostId, pub) {
+          calls.push(`host:${hostId}:${pub}`);
+        },
+      }),
+    );
+
+    await WaylodeCrypto.pinAccountIdentityKey(VALID_PUB_B64);
+    await WaylodeCrypto.pinHostEd25519PubKey("host-1", VALID_PUB_B64);
+    expect(calls).toEqual([`account:${VALID_PUB_B64}`, `host:host-1:${VALID_PUB_B64}`]);
+
+    await expect(
+      WaylodeCrypto.pinAccountIdentityKey(Buffer.alloc(16, 1).toString("base64")),
+    ).rejects.toThrow(/32 bytes/);
+    await expect(WaylodeCrypto.pinHostEd25519PubKey("", VALID_PUB_B64)).rejects.toThrow(
+      /Invalid hostDeviceId/,
+    );
+  });
+
+  it("parsePairingQrPayload validates optional pinned Ed25519 keys and pair.tsx invokes both pinning APIs", () => {
+    const baseQr = {
+      v: 1,
+      host_id: "host-1",
+      relay_url: "wss://relay.waylode.dev",
+      host_x25519_pub_b64: VALID_PUB_B64,
+      pairing_token: "abcdefghijklmnopqrstuvwxyz123456",
+      safety_code: "123-456",
+      expires_at_ms: Date.now() + 60_000,
+    };
+    const parsed = parsePairingQrPayload(
+      JSON.stringify({
+        ...baseQr,
+        account_identity_pub_ed25519_b64: VALID_PUB_B64,
+        host_ed25519_pub_b64: VALID_PUB_B64,
+      }),
+    );
+    expect(parsed.account_identity_pub_ed25519_b64).toBe(VALID_PUB_B64);
+    expect(parsed.host_ed25519_pub_b64).toBe(VALID_PUB_B64);
+
+    expect(() =>
+      parsePairingQrPayload(
+        JSON.stringify({
+          ...baseQr,
+          account_identity_pub_ed25519_b64: "short==",
+        }),
+      ),
+    ).toThrow(/base64 of exactly 32 bytes/);
+
+    const pairTsx = fs.readFileSync(path.join(MOBILE_ROOT, "app/pair.tsx"), "utf8");
+    expect(pairTsx).toContain("WaylodeCrypto.pinAccountIdentityKey");
+    expect(pairTsx).toContain("WaylodeCrypto.pinHostEd25519PubKey");
+  });
+});
+
+describe("OTA certificate on-disk verification & dev override guardrails", () => {
+  it("fails closed when release build is missing OTA certificate on disk", () => {
+    const missingPath = path.join(os.tmpdir(), `waylode-missing-ota-${Date.now()}.pem`);
+    const config = buildMobileAppConfig();
+    config.updates.codeSigningCertificate = missingPath;
+    expect(() =>
+      validateMobileAppConfig(config, {
+        isReleaseBuild: true,
+        requireCertOnDisk: true,
+      }),
+    ).toThrow(/missing on disk/);
+  });
+
+  it("rejects WAYLODE_OTA_DEV_OVERRIDE in production/release builds", () => {
+    const config = buildMobileAppConfig();
+    expect(() =>
+      validateMobileAppConfig(config, {
+        devOtaOverride: true,
+        isReleaseBuild: true,
+      }),
+    ).toThrow(/forbidden in release\/production builds/);
+  });
+
+  it("passes release validation when a real PEM certificate file exists on disk", () => {
+    const tmpCert = path.join(os.tmpdir(), `waylode-valid-ota-${Date.now()}.pem`);
+    fs.writeFileSync(
+      tmpCert,
+      "-----BEGIN CERTIFICATE-----\nMIIBFAKECERTDATA\n-----END CERTIFICATE-----\n",
+      "utf8",
+    );
+    try {
+      const config = buildMobileAppConfig();
+      config.updates.codeSigningCertificate = tmpCert;
+      expect(() =>
+        validateMobileAppConfig(config, {
+          isReleaseBuild: true,
+          requireCertOnDisk: true,
+        }),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(tmpCert, { force: true });
+    }
+  });
+});
+

@@ -6,15 +6,28 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import java.security.KeyStore
 import java.util.Arrays
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import uniffi.waylode_protocol.buildApprovalSigningBytes as uniffiBuildApprovalSigningBytes
+import uniffi.waylode_protocol.buildSteeringSigningBytes as uniffiBuildSteeringSigningBytes
+import uniffi.waylode_protocol.deriveEd25519Public as uniffiDeriveEd25519Public
+import uniffi.waylode_protocol.deriveX25519Public as uniffiDeriveX25519Public
+import uniffi.waylode_protocol.hashCanonical as uniffiHashCanonical
+import uniffi.waylode_protocol.hashSteeringText as uniffiHashSteeringText
+import uniffi.waylode_protocol.openPreview as uniffiOpenPreview
+import uniffi.waylode_protocol.renderCanonicalToolInput as uniffiRenderCanonicalToolInput
+import uniffi.waylode_protocol.signRelayRequest as uniffiSignRelayRequest
+import uniffi.waylode_protocol.tunnelClose as uniffiTunnelClose
+import uniffi.waylode_protocol.tunnelDecrypt as uniffiTunnelDecrypt
+import uniffi.waylode_protocol.tunnelEncrypt as uniffiTunnelEncrypt
+import uniffi.waylode_protocol.tunnelHandshakeComplete as uniffiTunnelHandshakeComplete
+import uniffi.waylode_protocol.tunnelInitiatorNew as uniffiTunnelInitiatorNew
+import uniffi.waylode_protocol.verifyApprovalDecision as uniffiVerifyApprovalDecision
 
 /**
- * Thin Kotlin bridge to `libwaylode_protocol.so` (src-tauri/crates/waylode-protocol UniFFI / JNI, Opus M4).
+ * Thin Kotlin bridge to `libwaylode_protocol.so` via generated UniFFI bindings (Opus M4).
  * Matches frozen `uniffi_api.rs` contract (board #18) 1:1.
  *
  * Security invariants (Opus M2 & #15):
@@ -22,28 +35,24 @@ import javax.crypto.spec.GCMParameterSpec
  * - Unwrapped secret bytes live strictly in native/JVM memory for the Rust call and are
  *   immediately zeroed via `Arrays.fill(secret, 0)`.
  * - Raw private key bytes NEVER cross the JS bridge.
+ * - Established Noise IK `TunnelSession` handles live in Rust's shared in-process registry keyed
+ *   by opaque `session_id` so JSI `tunnelEncrypt`/`tunnelDecrypt` can operate without Base64 churn.
  */
 object WaylodeRustBridge {
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
+    private const val PINNED_HOSTS_PREFS_NAME = "gitpulse_pinned_hosts"
+    private const val ACCOUNT_IDENTITY_PUB_KEY = "account_identity_pub_ed25519_v1"
     private const val GCM_TAG_BITS = 128
 
-    private val pendingHandshakes = ConcurrentHashMap<String, Long>()
-    private val tunnelHandles = ConcurrentHashMap<String, Long>()
+    fun nativeHashCanonical(toolName: String, toolInputJson: String, cwd: String): String =
+        uniffiHashCanonical(toolName, toolInputJson, cwd)
 
-    init {
-        try {
-            System.loadLibrary("waylode_protocol")
-        } catch (_: UnsatisfiedLinkError) {
-            // Native .so is built via `cargo ndk` during Android prebuild/CI.
-        }
-    }
+    fun nativeRenderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String): String =
+        uniffiRenderCanonicalToolInput(toolName, toolInputJson, cwd)
 
-    external fun nativeHashCanonical(toolName: String, toolInputJson: String, cwd: String): String
-    external fun nativeRenderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String): String
-
-    external fun nativeBuildApprovalSigningBytes(
+    fun nativeBuildApprovalSigningBytes(
         hostId: String,
         ticketId: String,
         inputSha256: String,
@@ -51,11 +60,19 @@ object WaylodeRustBridge {
         nonce: String,
         issuedAt: Long,
         expiresAt: Long,
-    ): ByteArray
+    ): ByteArray = uniffiBuildApprovalSigningBytes(
+        hostId = hostId,
+        ticketId = ticketId,
+        inputSha256 = inputSha256,
+        decision = decision,
+        nonce = nonce,
+        issuedAt = issuedAt,
+        expiresAt = expiresAt,
+    )
 
-    external fun nativeHashSteeringText(text: String): String
+    fun nativeHashSteeringText(text: String): String = uniffiHashSteeringText(text)
 
-    external fun nativeBuildSteeringSigningBytes(
+    fun nativeBuildSteeringSigningBytes(
         hostId: String,
         sessionKey: String,
         requestId: String,
@@ -64,9 +81,18 @@ object WaylodeRustBridge {
         nonce: String,
         issuedAt: Long,
         expiresAt: Long,
-    ): ByteArray
+    ): ByteArray = uniffiBuildSteeringSigningBytes(
+        hostId = hostId,
+        sessionKey = sessionKey,
+        requestId = requestId,
+        expectRoute = expectRoute,
+        textSha256 = textSha256,
+        nonce = nonce,
+        issuedAt = issuedAt,
+        expiresAt = expiresAt,
+    )
 
-    external fun nativeVerifyApprovalDecision(
+    fun nativeVerifyApprovalDecision(
         decisionJson: String,
         certJson: String,
         identityPubEd25519: ByteArray,
@@ -76,42 +102,77 @@ object WaylodeRustBridge {
         revocationsJson: String,
         minRevocationVersion: Long,
         nowSec: Long,
-    ): String
+    ): String = uniffiVerifyApprovalDecision(
+        decisionJson = decisionJson,
+        certJson = certJson,
+        identityPubEd25519 = identityPubEd25519,
+        expectedHostId = expectedHostId,
+        expectedTicketId = expectedTicketId,
+        expectedInputSha256 = expectedInputSha256,
+        revocationsJson = revocationsJson,
+        minRevocationVersion = minRevocationVersion.coerceAtLeast(0L).toULong(),
+        nowSec = nowSec,
+    )
 
-    external fun nativeOpenPreview(
+    fun nativeOpenPreview(
         sealedBytes: ByteArray,
         recipientX25519Secret: ByteArray,
         senderEd25519Pub: ByteArray,
         expectedSenderDeviceId: String,
-    ): ByteArray
+    ): ByteArray = uniffiOpenPreview(
+        sealedBytes = sealedBytes,
+        recipientX25519Secret = recipientX25519Secret,
+        senderEd25519Pub = senderEd25519Pub,
+        expectedSenderDeviceId = expectedSenderDeviceId,
+    )
 
-    external fun nativeSignRelayRequest(
+    fun nativeSignRelayRequest(
         deviceId: String,
         ed25519Seed: ByteArray,
         method: String,
         requestUri: String,
         timestampMs: Long,
         body: ByteArray,
-    ): Map<String, String>
+    ): Map<String, String> {
+        val headers = uniffiSignRelayRequest(
+            deviceId = deviceId,
+            ed25519Seed = ed25519Seed,
+            method = method,
+            requestUri = requestUri,
+            timestampMs = timestampMs,
+            body = body,
+        )
+        return mapOf(
+            "X-GitPulse-Device" to headers.device,
+            "X-GitPulse-Timestamp" to headers.timestamp,
+            "X-GitPulse-Signature" to headers.signature,
+        )
+    }
 
-    external fun nativeTunnelInitiatorNew(
-        localX25519Secret: ByteArray,
-        remoteCertJson: String,
-        identityPubEd25519: ByteArray,
-        revocationsJson: String,
-        minRevocationVersion: Long,
-        nowSec: Long,
-        streamId: String,
-        hostEpoch: Long,
-    ): Pair<Long, ByteArray>
+    fun nativeDeriveEd25519Public(secret: ByteArray): ByteArray = uniffiDeriveEd25519Public(secret)
 
-    external fun nativeTunnelHandshakeComplete(handshakeHandle: Long, msg2: ByteArray): Pair<Long, ByteArray>
-    external fun nativeTunnelHandshakeFree(handshakeHandle: Long)
-    external fun nativeTunnelEncrypt(handle: Long, plaintext: ByteArray): ByteArray
-    external fun nativeTunnelDecrypt(handle: Long, ciphertext: ByteArray): ByteArray
-    external fun nativeTunnelFree(handle: Long)
-    external fun nativeDeriveEd25519Public(secret: ByteArray): ByteArray
-    external fun nativeDeriveX25519Public(secret: ByteArray): ByteArray
+    fun nativeDeriveX25519Public(secret: ByteArray): ByteArray = uniffiDeriveX25519Public(secret)
+
+    fun pinAccountIdentityKey(context: Context, identityPubEd25519: ByteArray) {
+        require(identityPubEd25519.size == 32) {
+            "Account IdentityKey Ed25519 pubkey must be exactly 32 bytes"
+        }
+        wrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY, identityPubEd25519)
+    }
+
+    fun pinHostEd25519PubKey(context: Context, hostDeviceId: String, hostEd25519Pub: ByteArray) {
+        val trimmedId = hostDeviceId.trim()
+        require(trimmedId.isNotEmpty() && trimmedId.length <= 64) {
+            "Invalid hostDeviceId for Ed25519 pubkey pinning"
+        }
+        require(hostEd25519Pub.size == 32) {
+            "Host Ed25519 pubkey must be exactly 32 bytes"
+        }
+        val prefs = context.getSharedPreferences(PINNED_HOSTS_PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("ed25519_pub_$trimmedId", Base64.encodeToString(hostEd25519Pub, Base64.NO_WRAP))
+            .apply()
+    }
 
     fun openPreviewWithStoredIdentityKey(
         context: Context,
@@ -162,61 +223,47 @@ object WaylodeRustBridge {
     ): Pair<String, String> {
         val secret = unwrapIdentitySecret(context, "x25519_v1")
             ?: throw IllegalStateException("X25519 identity key not initialized")
-        val identityPub = unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+        val identityPub = unwrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY)
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
         return try {
-            val (handle, firstMessage) = nativeTunnelInitiatorNew(
-                secret,
-                remoteCertJson,
-                identityPub,
-                revocationsJson,
-                minRevocationVersion,
-                nowSec,
-                streamId,
-                hostEpoch,
+            val revOpt = revocationsJson.trim().takeIf { it.isNotEmpty() }
+            val initResult = uniffiTunnelInitiatorNew(
+                localX25519Secret = secret,
+                remoteCertJson = remoteCertJson,
+                identityPubEd25519 = identityPub,
+                revocationsJson = revOpt,
+                minRevocationVersion = minRevocationVersion.coerceAtLeast(0L).toULong(),
+                nowSec = nowSec,
+                streamId = streamId,
+                hostEpoch = hostEpoch.coerceAtLeast(0L).toULong(),
             )
-            val sessionId = UUID.randomUUID().toString()
-            pendingHandshakes[sessionId] = handle
-            sessionId to Base64.encodeToString(firstMessage, Base64.NO_WRAP)
+            initResult.sessionId to Base64.encodeToString(initResult.handshakeInit, Base64.NO_WRAP)
         } finally {
             Arrays.fill(secret, 0.toByte())
         }
     }
 
     fun tunnelHandshakeComplete(sessionId: String, msg2: ByteArray): String {
-        val handshakeHandle = pendingHandshakes.remove(sessionId)
-            ?: throw IllegalStateException("Noise IK pending handshake not found: $sessionId")
-        return try {
-            val (sessionHandle, handshakeHash) = nativeTunnelHandshakeComplete(handshakeHandle, msg2)
-            tunnelHandles[sessionId] = sessionHandle
-            Base64.encodeToString(handshakeHash, Base64.NO_WRAP)
-        } finally {
-            nativeTunnelHandshakeFree(handshakeHandle)
-        }
+        val handshakeHash = uniffiTunnelHandshakeComplete(sessionId, msg2)
+        return Base64.encodeToString(handshakeHash, Base64.NO_WRAP)
     }
 
     fun loadPinnedAccountIdentityPub(context: Context): ByteArray {
-        return unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+        return unwrapIdentitySecret(context, ACCOUNT_IDENTITY_PUB_KEY)
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
     }
 
     fun tunnelEncrypt(sessionId: String, plaintext: ByteArray): String {
-        val handle = tunnelHandles[sessionId]
-            ?: throw IllegalStateException("Noise IK tunnel session not found: $sessionId")
-        val ct = nativeTunnelEncrypt(handle, plaintext)
+        val ct = uniffiTunnelEncrypt(sessionId, plaintext)
         return Base64.encodeToString(ct, Base64.NO_WRAP)
     }
 
     fun tunnelDecrypt(sessionId: String, ciphertext: ByteArray): ByteArray {
-        val handle = tunnelHandles[sessionId]
-            ?: throw IllegalStateException("Noise IK tunnel session not found: $sessionId")
-        return nativeTunnelDecrypt(handle, ciphertext)
+        return uniffiTunnelDecrypt(sessionId, ciphertext)
     }
 
     fun tunnelClose(sessionId: String) {
-        pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
-        val handle = tunnelHandles.remove(sessionId) ?: return
-        nativeTunnelFree(handle)
+        uniffiTunnelClose(sessionId)
     }
 
     fun ensureWrappedIdentitySecret(context: Context, keyName: String): ByteArray {
