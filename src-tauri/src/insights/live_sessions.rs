@@ -71,6 +71,10 @@ const UNOBSERVABLE_KINDS: &[(&str, &str)] = &[
         "manvi",
         "Manvi keeps no registry of running sessions that GitPulse can read, so its live sessions cannot be counted",
     ),
+    (
+        "cursor",
+        "Cursor keeps no process-indexed registry of running sessions that GitPulse can read without a process scan, so its live sessions cannot be counted",
+    ),
 ];
 
 /// What one detector saw, before attribution to any repository.
@@ -194,11 +198,18 @@ pub(crate) fn observe() -> Observation {
         Ok(scanned) => {
             let reg = read_claude_registry_snapshot(&registries, None);
             let agy_snap = crate::workbench::conversation::discover_antigravity_sessions();
+            let codex_reg = read_codex_registry_snapshot(codex_sessions_dir().as_deref());
+            let cursor_reg =
+                read_cursor_registry_snapshot(cursor_workspace_storage_dir().as_deref());
+            let manvi_reg = read_manvi_registry_snapshot(manvi_sessions_dir_default().as_deref());
             from_scan_snapshot_with(
                 &scanned.scan.sessions,
                 scanned.scan.caller,
                 &reg,
                 &agy_snap,
+                &codex_reg,
+                &cursor_reg,
+                &manvi_reg,
                 &scanned.workspace_roots,
             )
         }
@@ -241,8 +252,47 @@ pub(crate) fn from_scan_with(
 ) -> Observation {
     let reg = read_claude_registry_snapshot(claude_sessions, None);
     let agy_snap = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+    let codex_reg = CodexRegistrySnapshot::default();
+    let cursor_reg = CursorRegistrySnapshot::default();
+    let manvi_reg = ManviRegistrySnapshot::default();
     let empty_roots = HashMap::new();
-    from_scan_snapshot_with(sessions, caller, &reg, &agy_snap, &empty_roots)
+    from_scan_snapshot_with(
+        sessions,
+        caller,
+        &reg,
+        &agy_snap,
+        &codex_reg,
+        &cursor_reg,
+        &manvi_reg,
+        &empty_roots,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn from_scan_with_provider_registries(
+    sessions: &[crate::sysload::AgentSession],
+    caller: Option<crate::sysload::CallerIdentity>,
+    claude_sessions: &[PathBuf],
+    codex_sessions: Option<&Path>,
+    cursor_storage: Option<&Path>,
+    manvi_sessions: Option<&Path>,
+) -> Observation {
+    let reg = read_claude_registry_snapshot(claude_sessions, None);
+    let agy_snap = crate::workbench::conversation::AntigravityDiscoverySnapshot::default();
+    let codex_reg = read_codex_registry_snapshot(codex_sessions);
+    let cursor_reg = read_cursor_registry_snapshot(cursor_storage);
+    let manvi_reg = read_manvi_registry_snapshot(manvi_sessions);
+    let empty_roots = HashMap::new();
+    from_scan_snapshot_with(
+        sessions,
+        caller,
+        &reg,
+        &agy_snap,
+        &codex_reg,
+        &cursor_reg,
+        &manvi_reg,
+        &empty_roots,
+    )
 }
 
 fn agy_birth_matches(
@@ -297,11 +347,15 @@ fn push_unique_paths(target: &mut Vec<String>, paths: impl IntoIterator<Item = S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn from_scan_snapshot_with(
     sessions: &[crate::sysload::AgentSession],
     caller: Option<crate::sysload::CallerIdentity>,
     reg: &ClaudeRegistrySnapshot,
     agy_snap: &crate::workbench::conversation::AntigravityDiscoverySnapshot,
+    codex_reg: &CodexRegistrySnapshot,
+    cursor_reg: &CursorRegistrySnapshot,
+    manvi_reg: &ManviRegistrySnapshot,
     proc_workspace_roots: &HashMap<i32, Vec<PathBuf>>,
 ) -> Observation {
     use crate::sysload::AgentKind;
@@ -434,6 +488,9 @@ fn from_scan_snapshot_with(
         }
     }
 
+    let mut claimed_codex_sids: HashSet<String> = HashSet::new();
+    let mut claimed_cursor_sids: HashSet<String> = HashSet::new();
+
     for session in sessions {
         let Some(seen) = kinds.iter_mut().find(|k| k.kind == session.kind.name()) else {
             continue;
@@ -446,20 +503,51 @@ fn from_scan_snapshot_with(
         // The entry describes this process only if the process was already
         // running when the entry was written; a later process on the same pid
         // is a reuse and inherits nothing from it.
-        let entry = reg.matching_entry(pid, session.start_us).map(|r| &r.entry);
+        let entry = (session.kind == AgentKind::Claude)
+            .then(|| reg.matching_entry(pid, session.start_us).map(|r| &r.entry))
+            .flatten();
         let agy_match = (session.kind == AgentKind::Antigravity)
             .then(|| agy_matched.get(&session.pid).copied())
             .flatten();
         let agy_brain_sid = (session.kind == AgentKind::Antigravity)
             .then(|| agy_brain_matched.get(&session.pid).copied())
             .flatten();
+        let codex_match = (session.kind == AgentKind::Codex)
+            .then(|| codex_reg.matching_entry(pid, cwd, session.start_us, &claimed_codex_sids))
+            .flatten();
+        if let Some(m) = codex_match {
+            claimed_codex_sids.insert(m.session_id.to_ascii_lowercase());
+        }
+        let cursor_match = (session.kind == AgentKind::Cursor)
+            .then(|| {
+                let roots = proc_workspace_roots
+                    .get(&session.pid)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                cursor_reg.matching_entry(cwd, roots, session.start_us, &claimed_cursor_sids)
+            })
+            .flatten();
+        if let Some(m) = cursor_match {
+            claimed_cursor_sids.insert(m.session_id.to_ascii_lowercase());
+        }
+        let manvi_match = (session.kind == AgentKind::Manvi)
+            .then(|| manvi_reg.matching_entry(pid, session.start_us))
+            .flatten();
         let session_id = entry
             .and_then(|e| nonempty(&e.session_id))
             .or_else(|| agy_match.map(|m| m.session_id.clone()))
-            .or_else(|| agy_brain_sid.map(str::to_string));
-        let registry_cwd = entry.map(|e| e.cwd.clone()).or_else(|| {
-            agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
-        });
+            .or_else(|| agy_brain_sid.map(str::to_string))
+            .or_else(|| codex_match.map(|m| m.session_id.clone()))
+            .or_else(|| cursor_match.map(|m| m.session_id.clone()))
+            .or_else(|| manvi_match.map(|m| m.session_id.clone()));
+        let registry_cwd = entry
+            .map(|e| e.cwd.clone())
+            .or_else(|| {
+                agy_match.and_then(|m| m.cwd.clone().or_else(|| m.workspace_paths.first().cloned()))
+            })
+            .or_else(|| codex_match.map(|m| m.cwd.clone()))
+            .or_else(|| cursor_match.map(|m| m.workspace_path.clone()))
+            .or_else(|| manvi_match.map(|m| m.cwd.clone()));
         let entrypoint = if let Some(e) = entry {
             e.entrypoint.clone()
         } else if let Some(m) = agy_match {
@@ -476,6 +564,10 @@ fn from_scan_snapshot_with(
             } else {
                 "cli".into()
             }
+        } else if let Some(m) = manvi_match {
+            m.entrypoint.clone()
+        } else if cursor_match.is_some() {
+            "ide".into()
         } else {
             String::new()
         };
@@ -727,7 +819,926 @@ pub(crate) fn observe_registries(
             ..KindObservation::default()
         });
     }
+    enrich_fallback_provider_registries(
+        &mut kinds,
+        codex_sessions_dir().as_deref(),
+        cursor_workspace_storage_dir().as_deref(),
+        manvi_sessions_dir_default().as_deref(),
+        alive,
+    );
     kinds
+}
+
+/// [`observe_registries`] with explicit Codex, Cursor, and Manvi registry
+/// directories for deterministic tests on fallback platforms.
+#[cfg(test)]
+pub(crate) fn observe_registries_with(
+    claude_sessions: &[PathBuf],
+    discovery_error: Option<&str>,
+    codex_sessions: Option<&Path>,
+    cursor_storage: Option<&Path>,
+    manvi_sessions: Option<&Path>,
+    alive: &dyn Fn(u32, u128) -> Liveness,
+) -> Observation {
+    let mut kinds = observe_registries(claude_sessions, discovery_error, alive);
+    for kind in &mut kinds {
+        if matches!(kind.kind.as_str(), "codex" | "cursor" | "manvi") {
+            kind.live.clear();
+            kind.unverified.clear();
+        }
+    }
+    enrich_fallback_provider_registries(
+        &mut kinds,
+        codex_sessions,
+        cursor_storage,
+        manvi_sessions,
+        alive,
+    );
+    kinds
+}
+
+fn enrich_fallback_provider_registries(
+    kinds: &mut [KindObservation],
+    codex_sessions: Option<&Path>,
+    cursor_storage: Option<&Path>,
+    manvi_sessions: Option<&Path>,
+    alive: &dyn Fn(u32, u128) -> Liveness,
+) {
+    let codex_reg = read_codex_registry_snapshot(codex_sessions);
+    if let Some(codex_kind) = kinds.iter_mut().find(|k| k.kind == "codex") {
+        for rec in &codex_reg.entries {
+            let Some(pid) = rec.pid.filter(|&p| p > 0) else {
+                continue;
+            };
+            let Some(ts_ns) = rec.reference_time_ns() else {
+                continue;
+            };
+            let instant = ts_ns.saturating_add(BIRTH_CLOCK_SLACK_NANOS);
+            if matches!(alive(pid, instant), Liveness::Alive)
+                && !codex_kind
+                    .live
+                    .iter()
+                    .any(|s| s.pid == pid && s.session_id.as_deref() == Some(&rec.session_id))
+            {
+                codex_kind.live.push(LiveSession {
+                    kind: "codex".into(),
+                    pid,
+                    entrypoint: "cli".into(),
+                    status: String::new(),
+                    cwd: rec.cwd.clone(),
+                    tree: None,
+                    run_id: None,
+                    parent_pid: None,
+                    session_id: Some(rec.session_id.clone()),
+                    proc_start: None,
+                    registry_cwd: Some(rec.cwd.clone()),
+                    start_us: rec.proc_start_ns.filter(|&ns| ns > 0).map(|ns| ns / 1_000),
+                    is_caller: false,
+                    ide_hosted: false,
+                    terminal_session_id: None,
+                });
+            }
+        }
+    }
+
+    let cursor_reg = read_cursor_registry_snapshot(cursor_storage);
+    if let Some(cursor_kind) = kinds.iter_mut().find(|k| k.kind == "cursor") {
+        for rec in &cursor_reg.entries {
+            let Some(pid) = rec.pid.filter(|&p| p > 0) else {
+                continue;
+            };
+            let Some(ts_ns) = rec.reference_time_ns() else {
+                continue;
+            };
+            let instant = ts_ns.saturating_add(BIRTH_CLOCK_SLACK_NANOS);
+            if matches!(alive(pid, instant), Liveness::Alive)
+                && !cursor_kind
+                    .live
+                    .iter()
+                    .any(|s| s.pid == pid && s.session_id.as_deref() == Some(&rec.session_id))
+            {
+                cursor_kind.live.push(LiveSession {
+                    kind: "cursor".into(),
+                    pid,
+                    entrypoint: "ide".into(),
+                    status: String::new(),
+                    cwd: rec.workspace_path.clone(),
+                    tree: None,
+                    run_id: None,
+                    parent_pid: None,
+                    session_id: Some(rec.session_id.clone()),
+                    proc_start: None,
+                    registry_cwd: Some(rec.workspace_path.clone()),
+                    start_us: rec.proc_start_ns.filter(|&ns| ns > 0).map(|ns| ns / 1_000),
+                    is_caller: false,
+                    ide_hosted: true,
+                    terminal_session_id: None,
+                });
+            }
+        }
+    }
+
+    let manvi_reg = read_manvi_registry_snapshot(manvi_sessions);
+    if let Some(manvi_kind) = kinds.iter_mut().find(|k| k.kind == "manvi") {
+        for rec in manvi_reg.entries.values() {
+            let Some(ts_ns) = rec.reference_time_ns() else {
+                continue;
+            };
+            let instant = ts_ns.saturating_add(BIRTH_CLOCK_SLACK_NANOS);
+            if matches!(alive(rec.pid, instant), Liveness::Alive)
+                && !manvi_kind
+                    .live
+                    .iter()
+                    .any(|s| s.pid == rec.pid && s.session_id.as_deref() == Some(&rec.session_id))
+            {
+                manvi_kind.live.push(LiveSession {
+                    kind: "manvi".into(),
+                    pid: rec.pid,
+                    entrypoint: rec.entrypoint.clone(),
+                    status: String::new(),
+                    cwd: rec.cwd.clone(),
+                    tree: None,
+                    run_id: None,
+                    parent_pid: None,
+                    session_id: Some(rec.session_id.clone()),
+                    proc_start: None,
+                    registry_cwd: Some(rec.cwd.clone()),
+                    start_us: rec.proc_start_ns.filter(|&ns| ns > 0).map(|ns| ns / 1_000),
+                    is_caller: false,
+                    ide_hosted: false,
+                    terminal_session_id: None,
+                });
+            }
+        }
+    }
+}
+
+/* ── Native provider session registries (Codex, Cursor, Manvi) ───────────── */
+
+/// Maximum subdirectories scanned when walking nested Codex rollout directories
+/// (`~/.codex/sessions/YYYY/MM/DD/*.jsonl`) or Cursor workspace storage hashes.
+const MAX_PROVIDER_WALK_DEPTH: usize = 4;
+/// Maximum `state.vscdb` file size opened for read-only Cursor state lookups.
+const MAX_CURSOR_VSCDB_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(not(test))]
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+fn codex_sessions_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home).join("sessions"));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        user_home_dir().map(|h| h.join(".codex").join("sessions"))
+    }
+}
+
+fn cursor_workspace_storage_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CURSOR_WORKSPACE_STORAGE_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("CURSOR_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("User").join("workspaceStorage"));
+    }
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        {
+            user_home_dir().map(|h| {
+                h.join("Library")
+                    .join("Application Support")
+                    .join("Cursor")
+                    .join("User")
+                    .join("workspaceStorage")
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::env::var_os("APPDATA")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .map(|app| app.join("Cursor").join("User").join("workspaceStorage"))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| user_home_dir().map(|h| h.join(".config")))
+                .map(|cfg| cfg.join("Cursor").join("User").join("workspaceStorage"))
+        }
+    }
+}
+
+fn manvi_sessions_dir_default() -> Option<PathBuf> {
+    crate::workbench::conversation::waylode_config_dir()
+        .map(|cfg| crate::workbench::conversation::manvi_sessions_dir(&cfg))
+}
+
+/// Validates process birth timestamp against a registry record's recorded
+/// `proc_start_ns` or wall-clock `timestamp_ms` using [`BIRTH_CLOCK_SLACK_NANOS`].
+/// A process that started strictly after the registry entry was written (beyond
+/// clock slack) is a PID reuse and must not inherit the old session ID.
+fn birth_matches_registry(
+    start_us: u64,
+    proc_start_ns: Option<u64>,
+    timestamp_ms: Option<u64>,
+) -> bool {
+    if start_us == 0 {
+        return true;
+    }
+    let start_ns = u128::from(start_us) * 1_000;
+    if let Some(ns) = proc_start_ns.filter(|&v| v > 0) {
+        return start_ns.abs_diff(u128::from(ns)) <= BIRTH_CLOCK_SLACK_NANOS;
+    }
+    if let Some(ms) = timestamp_ms.filter(|&v| v > 0) {
+        return start_ns <= u128::from(ms) * 1_000_000 + BIRTH_CLOCK_SLACK_NANOS;
+    }
+    false
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS(.fff)Z`) into epoch
+/// milliseconds without external date-parsing dependencies. Returns `None` on
+/// any unrecognised format so third-party schema changes fail open.
+fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let mut d = date_part.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time_part.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time_part, None),
+    };
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let millis: u64 = match frac {
+        Some(f) if !f.is_empty() => {
+            let digits: String = f.chars().take(3).collect();
+            let val: u64 = digits.parse().ok()?;
+            match digits.len() {
+                1 => val * 100,
+                2 => val * 10,
+                _ => val,
+            }
+        }
+        _ => 0,
+    };
+    // Howard Hinnant's civil-from-days inverse for UTC epoch seconds.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+fn json_timestamp_ms(value: Option<&serde_json::Value>) -> Option<u64> {
+    let val = value?;
+    if let Some(n) = val.as_u64() {
+        // Values under 10^11 are seconds since epoch; normalize to milliseconds.
+        return Some(if n > 0 && n < 100_000_000_000 {
+            n.saturating_mul(1_000)
+        } else {
+            n
+        });
+    }
+    val.as_str().and_then(parse_iso8601_utc_ms)
+}
+
+fn read_bounded_prefix(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(max_bytes + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > max_bytes {
+        // For JSONL rollouts, keep only the first complete line if it fits.
+        let first_nl = text.find('\n')?;
+        text.truncate(first_nl);
+    }
+    Some(text)
+}
+
+#[derive(Debug, Clone)]
+struct CodexRegistryRecord {
+    session_id: String,
+    cwd: String,
+    pid: Option<u32>,
+    started_at_ms: Option<u64>,
+    proc_start_ns: Option<u64>,
+    mtime_ms: Option<u64>,
+}
+
+impl CodexRegistryRecord {
+    fn reference_time_ms(&self) -> Option<u64> {
+        self.started_at_ms.or(self.mtime_ms)
+    }
+
+    fn reference_time_ns(&self) -> Option<u128> {
+        self.proc_start_ns
+            .filter(|&ns| ns > 0)
+            .map(u128::from)
+            .or_else(|| {
+                self.reference_time_ms()
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| u128::from(ms) * 1_000_000)
+            })
+    }
+}
+
+#[derive(Default)]
+struct CodexRegistrySnapshot {
+    entries: Vec<CodexRegistryRecord>,
+}
+
+impl CodexRegistrySnapshot {
+    fn matching_entry(
+        &self,
+        pid: u32,
+        cwd: &str,
+        start_us: u64,
+        claimed_sids: &HashSet<String>,
+    ) -> Option<&CodexRegistryRecord> {
+        // Pass 1: exact PID match with birth-clock reuse validation.
+        if let Some(best) = self
+            .entries
+            .iter()
+            .filter(|rec| {
+                rec.pid == Some(pid)
+                    && !claimed_sids.contains(&rec.session_id.to_ascii_lowercase())
+                    && birth_matches_registry(start_us, rec.proc_start_ns, rec.reference_time_ms())
+            })
+            .max_by(|a, b| {
+                a.reference_time_ms()
+                    .cmp(&b.reference_time_ms())
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+            })
+        {
+            return Some(best);
+        }
+        // Pass 2: rollout index entries without a PID matched by comparable cwd
+        // and birth-clock validation (rejecting stale prior rollouts).
+        let proc_cwd = comparable(cwd);
+        let candidates: Vec<&CodexRegistryRecord> = self
+            .entries
+            .iter()
+            .filter(|rec| {
+                rec.pid.is_none()
+                    && !claimed_sids.contains(&rec.session_id.to_ascii_lowercase())
+                    && comparable(&rec.cwd) == proc_cwd
+                    && birth_matches_registry(start_us, rec.proc_start_ns, rec.reference_time_ms())
+            })
+            .collect();
+        candidates.into_iter().max_by(|a, b| {
+            a.reference_time_ms()
+                .cmp(&b.reference_time_ms())
+                .then_with(|| b.session_id.cmp(&a.session_id))
+        })
+    }
+}
+
+fn collect_bounded_files(dir: &Path, depth: usize, extensions: &[&str], out: &mut Vec<PathBuf>) {
+    if depth > MAX_PROVIDER_WALK_DEPTH || out.len() >= MAX_REGISTRY_ENTRIES {
+        return;
+    }
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = read_dir.filter_map(Result::ok).map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if out.len() >= MAX_REGISTRY_ENTRIES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_bounded_files(&path, depth + 1, extensions, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| extensions.iter().any(|want| ext.eq_ignore_ascii_case(want)))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn parse_codex_record(path: &Path) -> Option<CodexRegistryRecord> {
+    let text = read_bounded_prefix(path, MAX_ENTRY_BYTES)?;
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let val: serde_json::Value = serde_json::from_str(first_line).ok()?;
+    let payload = val.get("payload").filter(|v| v.is_object());
+
+    let str_field = |obj: Option<&serde_json::Value>, keys: &[&str]| -> Option<String> {
+        let obj = obj?;
+        for key in keys {
+            if let Some(s) = obj.get(*key).and_then(serde_json::Value::as_str) {
+                if let Some(clean) = nonempty(s) {
+                    return Some(clean);
+                }
+            }
+        }
+        None
+    };
+
+    let session_id = str_field(payload, &["id", "session_id", "sessionId"])
+        .or_else(|| str_field(Some(&val), &["session_id", "sessionId", "id"]))?;
+    let cwd = str_field(payload, &["cwd", "workingDirectory"])
+        .or_else(|| str_field(Some(&val), &["cwd", "workingDirectory"]))?;
+    if !Path::new(&cwd).is_absolute() {
+        return None;
+    }
+    let pid = payload
+        .and_then(|p| p.get("pid"))
+        .or_else(|| val.get("pid"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let proc_start_ns = payload
+        .and_then(|p| p.get("proc_start_ns").or_else(|| p.get("procStartNs")))
+        .or_else(|| val.get("proc_start_ns").or_else(|| val.get("procStartNs")))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&v| v > 0);
+    let started_at_ms = json_timestamp_ms(
+        payload
+            .and_then(|p| {
+                p.get("startedAt")
+                    .or_else(|| p.get("started_at"))
+                    .or_else(|| p.get("timestamp"))
+            })
+            .or_else(|| {
+                val.get("startedAt")
+                    .or_else(|| val.get("started_at"))
+                    .or_else(|| val.get("timestamp"))
+            }),
+    );
+    let mtime_ms = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(system_time_ms);
+
+    Some(CodexRegistryRecord {
+        session_id,
+        cwd,
+        pid,
+        started_at_ms,
+        proc_start_ns,
+        mtime_ms,
+    })
+}
+
+fn read_codex_registry_snapshot(dir: Option<&Path>) -> CodexRegistrySnapshot {
+    let Some(dir) = dir else {
+        return CodexRegistrySnapshot::default();
+    };
+    let mut files = Vec::new();
+    collect_bounded_files(dir, 0, &["jsonl", "json"], &mut files);
+    let mut entries = Vec::new();
+    for path in files {
+        if let Some(rec) = parse_codex_record(&path) {
+            entries.push(rec);
+        }
+    }
+    CodexRegistrySnapshot { entries }
+}
+
+#[derive(Debug, Clone)]
+struct CursorRegistryRecord {
+    session_id: String,
+    workspace_path: String,
+    pid: Option<u32>,
+    updated_at_ms: Option<u64>,
+    proc_start_ns: Option<u64>,
+}
+
+impl CursorRegistryRecord {
+    fn reference_time_ns(&self) -> Option<u128> {
+        self.proc_start_ns
+            .filter(|&ns| ns > 0)
+            .map(u128::from)
+            .or_else(|| {
+                self.updated_at_ms
+                    .filter(|&ms| ms > 0)
+                    .map(|ms| u128::from(ms) * 1_000_000)
+            })
+    }
+}
+
+#[derive(Default)]
+struct CursorRegistrySnapshot {
+    entries: Vec<CursorRegistryRecord>,
+}
+
+impl CursorRegistrySnapshot {
+    fn matching_entry(
+        &self,
+        cwd: &str,
+        workspace_roots: &[PathBuf],
+        start_us: u64,
+        claimed_sids: &HashSet<String>,
+    ) -> Option<&CursorRegistryRecord> {
+        let mut proc_paths: Vec<PathBuf> = workspace_roots
+            .iter()
+            .map(|p| comparable(&p.to_string_lossy()))
+            .collect();
+        if cwd != "/" && !cwd.is_empty() {
+            proc_paths.push(comparable(cwd));
+        }
+        if proc_paths.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|rec| {
+                !claimed_sids.contains(&rec.session_id.to_ascii_lowercase())
+                    && birth_matches_registry(start_us, rec.proc_start_ns, rec.updated_at_ms)
+                    && {
+                        let ws = comparable(&rec.workspace_path);
+                        proc_paths
+                            .iter()
+                            .any(|p| p == &ws || p.starts_with(&ws) || ws.starts_with(p))
+                    }
+            })
+            .max_by(|a, b| {
+                a.updated_at_ms
+                    .cmp(&b.updated_at_ms)
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+            })
+    }
+}
+
+fn decode_file_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest
+    } else if Path::new(trimmed).is_absolute() {
+        return Some(trimmed.to_string());
+    } else {
+        return None;
+    };
+    let bytes = body.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                decoded.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let mut s = String::from_utf8(decoded).ok()?;
+    // Handle Windows file URIs like `file:///C:/repo` -> `C:/repo`.
+    if cfg!(windows) && s.starts_with('/') && s.as_bytes().get(2) == Some(&b':') {
+        s.remove(0);
+    }
+    if Path::new(&s).is_absolute() {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+type CursorExtractedSession = (String, Option<u64>, Option<u32>, Option<u64>);
+
+fn extract_cursor_session_from_json(val: &serde_json::Value) -> Option<CursorExtractedSession> {
+    let pid = val
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 0);
+    let proc_start_ns = val
+        .get("proc_start_ns")
+        .or_else(|| val.get("procStartNs"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&v| v > 0);
+
+    // 1. Direct composerData shape: `{ selectedComposerId, allComposers: [{ composerId, lastUpdatedAt, createdAt }] }`.
+    if let Some(composers) = val
+        .get("allComposers")
+        .and_then(serde_json::Value::as_array)
+    {
+        let selected = val
+            .get("selectedComposerId")
+            .and_then(serde_json::Value::as_str)
+            .and_then(nonempty);
+        let picked = selected
+            .as_deref()
+            .and_then(|sel| {
+                composers.iter().find(|c| {
+                    c.get("composerId")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|id| id == sel)
+                })
+            })
+            .or_else(|| {
+                composers.iter().max_by_key(|c| {
+                    json_timestamp_ms(
+                        c.get("lastUpdatedAt")
+                            .or_else(|| c.get("updatedAt"))
+                            .or_else(|| c.get("createdAt")),
+                    )
+                    .unwrap_or(0)
+                })
+            });
+        if let Some(c) = picked {
+            if let Some(id) = c
+                .get("composerId")
+                .or_else(|| c.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(nonempty)
+            {
+                let ts = json_timestamp_ms(
+                    c.get("lastUpdatedAt")
+                        .or_else(|| c.get("updatedAt"))
+                        .or_else(|| c.get("createdAt")),
+                );
+                return Some((id, ts, pid, proc_start_ns));
+            }
+        }
+        if let Some(sel) = selected {
+            return Some((sel, None, pid, proc_start_ns));
+        }
+    }
+
+    // 2. Chat tabs shape: `{ tabs: [{ chatId, lastSendTime }] }`.
+    if let Some(tabs) = val.get("tabs").and_then(serde_json::Value::as_array) {
+        if let Some(best) = tabs.iter().max_by_key(|t| {
+            json_timestamp_ms(t.get("lastSendTime").or_else(|| t.get("timestamp"))).unwrap_or(0)
+        }) {
+            if let Some(id) = best
+                .get("chatId")
+                .or_else(|| best.get("id"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(nonempty)
+            {
+                let ts =
+                    json_timestamp_ms(best.get("lastSendTime").or_else(|| best.get("timestamp")));
+                return Some((id, ts, pid, proc_start_ns));
+            }
+        }
+    }
+
+    // 3. Direct session/conversation object shape.
+    for key in [
+        "sessionId",
+        "session_id",
+        "conversationId",
+        "conversation_id",
+        "composerId",
+    ] {
+        if let Some(id) = val
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(nonempty)
+        {
+            let ts = json_timestamp_ms(
+                val.get("lastUpdatedAt")
+                    .or_else(|| val.get("updatedAt"))
+                    .or_else(|| val.get("startedAt"))
+                    .or_else(|| val.get("createdAt")),
+            );
+            return Some((id, ts, pid, proc_start_ns));
+        }
+    }
+    None
+}
+
+fn read_cursor_state_vscdb(vscdb_path: &Path) -> Option<CursorExtractedSession> {
+    let meta = std::fs::symlink_metadata(vscdb_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CURSOR_VSCDB_BYTES {
+        return None;
+    }
+    let mtime_ms = meta.modified().ok().and_then(system_time_ms);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(vscdb_path, flags).ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(50));
+    let mut stmt = conn
+        .prepare(
+            "SELECT value FROM ItemTable \
+             WHERE key IN ('composer.composerData', 'workbench.panel.aichat.view.aichat.chatdata') \
+             LIMIT 4",
+        )
+        .ok()?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+    for raw in rows.flatten() {
+        if raw.len() as u64 > MAX_ENTRY_BYTES * 8 {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some((sid, ts, pid, proc_start_ns)) = extract_cursor_session_from_json(&val) {
+            return Some((sid, ts.or(mtime_ms), pid, proc_start_ns));
+        }
+    }
+    None
+}
+
+fn read_cursor_workspace_entry(ws_dir: &Path) -> Option<CursorRegistryRecord> {
+    let ws_json = ws_dir.join("workspace.json");
+    let ws_text = read_bounded_prefix(&ws_json, MAX_ENTRY_BYTES)?;
+    let ws_val: serde_json::Value = serde_json::from_str(&ws_text).ok()?;
+    let raw_folder = ws_val
+        .get("folder")
+        .or_else(|| ws_val.get("workspace"))
+        .and_then(serde_json::Value::as_str)?;
+    let workspace_path = decode_file_uri(raw_folder)?;
+
+    // Prefer state.vscdb (native Cursor workspace storage), falling back to a
+    // JSON state file if present.
+    let vscdb_path = ws_dir.join("state.vscdb");
+    let parsed = read_cursor_state_vscdb(&vscdb_path).or_else(|| {
+        for name in ["state.json", "session.json"] {
+            let p = ws_dir.join(name);
+            let Some(text) = read_bounded_prefix(&p, MAX_ENTRY_BYTES) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let mtime_ms = std::fs::metadata(&p)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(system_time_ms);
+            if let Some((sid, ts, pid, proc_start_ns)) = extract_cursor_session_from_json(&val) {
+                return Some((sid, ts.or(mtime_ms), pid, proc_start_ns));
+            }
+        }
+        None
+    })?;
+
+    Some(CursorRegistryRecord {
+        session_id: parsed.0,
+        workspace_path,
+        pid: parsed.2,
+        updated_at_ms: parsed.1,
+        proc_start_ns: parsed.3,
+    })
+}
+
+fn read_cursor_registry_snapshot(dir: Option<&Path>) -> CursorRegistrySnapshot {
+    let Some(dir) = dir else {
+        return CursorRegistrySnapshot::default();
+    };
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return CursorRegistrySnapshot::default();
+    };
+    let mut dirs: Vec<PathBuf> = read_dir.filter_map(Result::ok).map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.truncate(MAX_REGISTRY_ENTRIES);
+    let mut entries = Vec::new();
+    for ws_dir in dirs {
+        let Ok(meta) = std::fs::symlink_metadata(&ws_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Some(rec) = read_cursor_workspace_entry(&ws_dir) {
+            entries.push(rec);
+        }
+    }
+    CursorRegistrySnapshot { entries }
+}
+
+/// One entry of Waylode's managed Manvi PID registry,
+/// `<waylode_config>/manvi-sessions/<pid>.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ManviRegistryEntry {
+    pub pid: u32,
+    #[serde(alias = "session_id", rename = "sessionId")]
+    pub session_id: String,
+    pub cwd: String,
+    #[serde(default, alias = "started_at", rename = "startedAt")]
+    pub started_at: u64,
+    #[serde(default, alias = "proc_start_ns", rename = "procStartNs")]
+    pub proc_start_ns: Option<u64>,
+    #[serde(default, alias = "proc_identity", rename = "procIdentity")]
+    pub proc_identity: Option<String>,
+    #[serde(default)]
+    pub entrypoint: String,
+}
+
+impl ManviRegistryEntry {
+    fn reference_time_ns(&self) -> Option<u128> {
+        self.proc_start_ns
+            .filter(|&ns| ns > 0)
+            .map(u128::from)
+            .or_else(|| (self.started_at > 0).then(|| u128::from(self.started_at) * 1_000_000))
+    }
+}
+
+#[derive(Default)]
+struct ManviRegistrySnapshot {
+    entries: HashMap<u32, ManviRegistryEntry>,
+}
+
+impl ManviRegistrySnapshot {
+    fn matching_entry(&self, pid: u32, start_us: u64) -> Option<&ManviRegistryEntry> {
+        self.entries.get(&pid).filter(|rec| {
+            birth_matches_registry(
+                start_us,
+                rec.proc_start_ns,
+                (rec.started_at > 0).then_some(rec.started_at),
+            )
+        })
+    }
+}
+
+fn read_manvi_entry(path: &Path) -> Option<ManviRegistryEntry> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_ENTRY_BYTES {
+        return None;
+    }
+    let text = read_bounded_prefix(path, MAX_ENTRY_BYTES)?;
+    let entry: ManviRegistryEntry = serde_json::from_str(&text).ok()?;
+    if entry.pid == 0
+        || nonempty(&entry.session_id).is_none()
+        || !Path::new(&entry.cwd).is_absolute()
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+fn read_manvi_registry_snapshot(dir: Option<&Path>) -> ManviRegistrySnapshot {
+    let Some(dir) = dir else {
+        return ManviRegistrySnapshot::default();
+    };
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return ManviRegistrySnapshot::default();
+    };
+    let mut paths: Vec<PathBuf> = read_dir
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths.truncate(MAX_REGISTRY_ENTRIES);
+    let mut out = ManviRegistrySnapshot::default();
+    for path in paths {
+        let Some(parsed) = read_manvi_entry(&path) else {
+            continue;
+        };
+        let replace = out
+            .entries
+            .get(&parsed.pid)
+            .is_none_or(|prev| parsed.started_at >= prev.started_at);
+        if replace {
+            out.entries.insert(parsed.pid, parsed);
+        }
+    }
+    out
 }
 
 fn read_claude_registry(dir: &Path, alive: &dyn Fn(u32, u128) -> Liveness) -> KindObservation {
@@ -1959,13 +2970,22 @@ fn assemble_sessions_report_with(
     };
 
     let obs = match scan {
-        Ok(ref scanned) => from_scan_snapshot_with(
-            &scanned.sessions,
-            scanned.caller,
-            reg,
-            agy_snap,
-            proc_workspace_roots,
-        ),
+        Ok(ref scanned) => {
+            let codex_reg = read_codex_registry_snapshot(codex_sessions_dir().as_deref());
+            let cursor_reg =
+                read_cursor_registry_snapshot(cursor_workspace_storage_dir().as_deref());
+            let manvi_reg = read_manvi_registry_snapshot(manvi_sessions_dir_default().as_deref());
+            from_scan_snapshot_with(
+                &scanned.sessions,
+                scanned.caller,
+                reg,
+                agy_snap,
+                &codex_reg,
+                &cursor_reg,
+                &manvi_reg,
+                proc_workspace_roots,
+            )
+        }
         Err(ref error) => failed_scan(error),
     };
     let mut facet = attribute_with(&obs, worktree_paths, locks, claim_rows);
@@ -3473,6 +4493,9 @@ mod tests {
             None,
             &reg,
             &agy_snap,
+            &CodexRegistrySnapshot::default(),
+            &CursorRegistrySnapshot::default(),
+            &ManviRegistrySnapshot::default(),
             &proc_roots,
         );
 
@@ -3787,5 +4810,332 @@ mod fixture_tests {
         let seen = fixture_observation(&path);
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
+    }
+}
+
+#[cfg(test)]
+mod provider_registry_tests {
+    use super::*;
+    use crate::sysload::{AgentKind, AgentSession};
+
+    fn make_scanned(kind: AgentKind, pid: i32, cwd: &Path, start_us: u64) -> AgentSession {
+        AgentSession {
+            kind,
+            pid,
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            start_us,
+            cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+            footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+            write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+            members: 1,
+            unreadable_members: 0,
+            ide_hosted: matches!(kind, AgentKind::Cursor | AgentKind::Antigravity),
+            terminal_session_id: None,
+        }
+    }
+
+    fn write_cursor_vscdb(dir: &Path, composer_json: &str) {
+        let db_path = dir.join("state.vscdb");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+            ("composer.composerData", composer_json),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_cursor_manvi_native_registries_populate_session_id_and_reject_pid_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let worktree_b = tmp.path().join("repo-lane");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&worktree_b).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let wt_b_str = worktree_b.to_string_lossy().into_owned();
+
+        // 1. Codex rollout index under ~/.codex/sessions/2026/10/12/*.jsonl
+        let codex_dir = tmp.path().join("codex-sessions");
+        let nested = codex_dir.join("2026/10/12");
+        std::fs::create_dir_all(&nested).unwrap();
+        let base_ms: u64 = 1_760_000_000_000;
+        std::fs::write(
+            nested.join("rollout-live.jsonl"),
+            format!(
+                "{}\n{{\"type\":\"turn\"}}\n",
+                serde_json::json!({
+                    "timestamp": base_ms,
+                    "type": "session_meta",
+                    "payload": {
+                        "id": "codex-live-sid-1",
+                        "cwd": repo_str,
+                        "pid": 41001,
+                        "startedAt": base_ms
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        // Stale PID reuse entry written well before the new process started.
+        std::fs::write(
+            nested.join("rollout-stale.jsonl"),
+            serde_json::json!({
+                "timestamp": base_ms,
+                "type": "session_meta",
+                "payload": {
+                    "id": "codex-stale-sid",
+                    "cwd": repo_str,
+                    "pid": 41002,
+                    "startedAt": base_ms
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 2. Cursor workspaceStorage/<hash>/workspace.json + state.vscdb
+        let cursor_dir = tmp.path().join("cursor-storage");
+        let ws_hash = cursor_dir.join("abc123");
+        std::fs::create_dir_all(&ws_hash).unwrap();
+        let folder_uri = if cfg!(windows) {
+            format!("file:///{}", repo_str.replace('\\', "/"))
+        } else {
+            format!("file://{repo_str}")
+        };
+        std::fs::write(
+            ws_hash.join("workspace.json"),
+            serde_json::json!({ "folder": folder_uri }).to_string(),
+        )
+        .unwrap();
+        write_cursor_vscdb(
+            &ws_hash,
+            &serde_json::json!({
+                "selectedComposerId": "cursor-composer-sid-1",
+                "allComposers": [{
+                    "composerId": "cursor-composer-sid-1",
+                    "lastUpdatedAt": base_ms
+                }]
+            })
+            .to_string(),
+        );
+
+        // 3. Manvi Waylode-managed PID registry (<waylode_config>/manvi-sessions/<pid>.json)
+        let manvi_dir = tmp.path().join("manvi-sessions");
+        std::fs::create_dir_all(&manvi_dir).unwrap();
+        let proc_start_ns: u64 = base_ms * 1_000_000;
+        std::fs::write(
+            manvi_dir.join("43001.json"),
+            serde_json::json!({
+                "pid": 43001,
+                "sessionId": "manvi-live-sid-1",
+                "cwd": repo_str,
+                "startedAt": base_ms,
+                "procStartNs": proc_start_ns,
+                "entrypoint": "cli"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            manvi_dir.join("43002.json"),
+            serde_json::json!({
+                "pid": 43002,
+                "sessionId": "manvi-stale-sid",
+                "cwd": repo_str,
+                "startedAt": base_ms,
+                "procStartNs": proc_start_ns,
+                "entrypoint": "cli"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let live_start_us = base_ms * 1_000;
+        // 30 seconds after the registry entry (> BIRTH_CLOCK_SLACK_NANOS = 5s) -> PID reuse.
+        let reused_start_us = (base_ms + 30_000) * 1_000;
+
+        let scanned = vec![
+            make_scanned(AgentKind::Codex, 41001, &repo, live_start_us),
+            make_scanned(AgentKind::Codex, 41002, &repo, reused_start_us),
+            make_scanned(AgentKind::Cursor, 42001, &repo, live_start_us),
+            make_scanned(AgentKind::Cursor, 42002, &repo, reused_start_us),
+            make_scanned(AgentKind::Manvi, 43001, &repo, live_start_us),
+            make_scanned(AgentKind::Manvi, 43002, &repo, reused_start_us),
+        ];
+
+        let obs = from_scan_with_provider_registries(
+            &scanned,
+            None,
+            &[],
+            Some(&codex_dir),
+            Some(&cursor_dir),
+            Some(&manvi_dir),
+        );
+
+        let find_sid = |kind: &str, pid: u32| -> Option<String> {
+            obs.iter()
+                .find(|k| k.kind == kind)
+                .and_then(|k| k.live.iter().find(|s| s.pid == pid))
+                .and_then(|s| s.session_id.clone())
+        };
+
+        assert_eq!(
+            find_sid("codex", 41001).as_deref(),
+            Some("codex-live-sid-1")
+        );
+        assert_eq!(
+            find_sid("codex", 41002),
+            None,
+            "reused Codex PID must not inherit stale session_id"
+        );
+
+        assert_eq!(
+            find_sid("cursor", 42001).as_deref(),
+            Some("cursor-composer-sid-1")
+        );
+        assert_eq!(
+            find_sid("cursor", 42002),
+            None,
+            "newer Cursor process must not inherit stale state"
+        );
+
+        assert_eq!(
+            find_sid("manvi", 43001).as_deref(),
+            Some("manvi-live-sid-1")
+        );
+        assert_eq!(
+            find_sid("manvi", 43002),
+            None,
+            "reused Manvi PID must not inherit stale session_id"
+        );
+
+        // Verify `owner_of_with_workspaces` attributes all three providers via their
+        // native `LiveSession.session_id` without any `lanes/peers.json`.
+        let roots = vec![
+            (repo_str.clone(), comparable(&repo_str)),
+            (wt_b_str.clone(), comparable(&wt_b_str)),
+        ];
+        let claims = vec![
+            super::super::claims::FileClaim {
+                source: super::super::claims::ClaimSource::Observed,
+                session_id: Some("codex-live-sid-1".into()),
+                run_id: None,
+                path: "src/a.rs".into(),
+                worktree: wt_b_str.clone(),
+                ts_ms: base_ms,
+                cwd: Some(wt_b_str.clone()),
+            },
+            super::super::claims::FileClaim {
+                source: super::super::claims::ClaimSource::Observed,
+                session_id: Some("cursor-composer-sid-1".into()),
+                run_id: None,
+                path: "src/b.rs".into(),
+                worktree: wt_b_str.clone(),
+                ts_ms: base_ms,
+                cwd: Some(wt_b_str.clone()),
+            },
+            super::super::claims::FileClaim {
+                source: super::super::claims::ClaimSource::Observed,
+                session_id: Some("manvi-live-sid-1".into()),
+                run_id: None,
+                path: "src/c.rs".into(),
+                worktree: wt_b_str.clone(),
+                ts_ms: base_ms,
+                cwd: Some(wt_b_str.clone()),
+            },
+        ];
+
+        for (kind, pid) in [("codex", 41001), ("cursor", 42001), ("manvi", 43001)] {
+            let session = obs
+                .iter()
+                .find(|k| k.kind == kind)
+                .unwrap()
+                .live
+                .iter()
+                .find(|s| s.pid == pid)
+                .unwrap();
+            assert_eq!(
+                owner_of_with_workspaces(session, &roots, &[], &claims, &[]),
+                Some(wt_b_str.as_str()),
+                "{kind} session must attribute to claimed worktree via native session_id"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_platform_reports_cursor_as_unknown_not_zero_and_reads_provider_registries() {
+        assert!(
+            UNOBSERVABLE_KINDS.iter().any(|(kind, _)| *kind == "cursor"),
+            "UNOBSERVABLE_KINDS must include cursor"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let seen = observe_with(Some(&claude_dir), &|_, _| Liveness::Alive);
+        let cursor = seen
+            .iter()
+            .find(|k| k.kind == "cursor")
+            .expect("cursor kind present");
+        assert!(
+            !cursor.ok,
+            "cursor must be reported unknown on fallback platforms"
+        );
+        assert!(
+            !cursor.error.is_empty(),
+            "cursor must carry an explicit reason"
+        );
+
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let base_ms: u64 = 1_760_000_000_000;
+
+        let manvi_dir = tmp.path().join("manvi");
+        std::fs::create_dir_all(&manvi_dir).unwrap();
+        std::fs::write(
+            manvi_dir.join("55001.json"),
+            serde_json::json!({
+                "pid": 55001,
+                "sessionId": "manvi-fallback-sid",
+                "cwd": repo_str,
+                "startedAt": base_ms,
+                "entrypoint": "cli"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let obs = observe_registries_with(
+            &[claude_dir],
+            None,
+            None,
+            None,
+            Some(&manvi_dir),
+            &|pid, _| {
+                if pid == 55001 {
+                    Liveness::Alive
+                } else {
+                    Liveness::Gone
+                }
+            },
+        );
+        let manvi = obs.iter().find(|k| k.kind == "manvi").unwrap();
+        assert_eq!(manvi.live.len(), 1);
+        assert_eq!(
+            manvi.live[0].session_id.as_deref(),
+            Some("manvi-fallback-sid")
+        );
+        let cursor_fb = obs.iter().find(|k| k.kind == "cursor").unwrap();
+        assert!(!cursor_fb.ok);
     }
 }

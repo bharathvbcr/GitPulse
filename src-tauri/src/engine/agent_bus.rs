@@ -12519,4 +12519,158 @@ mod tests {
             "absent fields stay absent: {written}"
         );
     }
+
+    #[test]
+    fn filter_live_lanes_with_peers_keeps_codex_cursor_and_manvi_lanes_via_native_session_id_without_peers_json(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let base_ms: u64 = 1_760_000_000_000;
+
+        let codex_dir = dir.path().join("codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("rollout.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "codex-lane-sid", "cwd": repo_str, "pid": 71001, "startedAt": base_ms }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cursor_dir = dir.path().join("cursor");
+        let ws = cursor_dir.join("ws1");
+        std::fs::create_dir_all(&ws).unwrap();
+        let uri = if cfg!(windows) {
+            format!("file:///{}", repo_str.replace('\\', "/"))
+        } else {
+            format!("file://{repo_str}")
+        };
+        std::fs::write(
+            ws.join("workspace.json"),
+            serde_json::json!({ "folder": uri }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("state.json"),
+            serde_json::json!({ "sessionId": "cursor-lane-sid", "lastUpdatedAt": base_ms })
+                .to_string(),
+        )
+        .unwrap();
+
+        let manvi_dir = dir.path().join("manvi");
+        std::fs::create_dir_all(&manvi_dir).unwrap();
+        std::fs::write(
+            manvi_dir.join("73001.json"),
+            serde_json::json!({
+                "pid": 73001,
+                "sessionId": "manvi-lane-sid",
+                "cwd": repo_str,
+                "startedAt": base_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let scanned = vec![
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Codex,
+                pid: 71001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: false,
+                terminal_session_id: None,
+            },
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Cursor,
+                pid: 72001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: true,
+                terminal_session_id: None,
+            },
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Manvi,
+                pid: 73001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: false,
+                terminal_session_id: None,
+            },
+        ];
+        let obs = crate::insights::live_sessions::from_scan_with_provider_registries(
+            &scanned,
+            None,
+            &[],
+            Some(&codex_dir),
+            Some(&cursor_dir),
+            Some(&manvi_dir),
+        );
+        let facet = crate::insights::live_sessions::attribute_with(
+            &obs,
+            std::slice::from_ref(&repo_str),
+            &[],
+            &[],
+        );
+        let live_sids: HashSet<String> = facet
+            .worktrees
+            .iter()
+            .flat_map(|wt| wt.sessions.iter())
+            .filter_map(|s| s.session_id.as_ref().map(|id| id.to_ascii_lowercase()))
+            .collect();
+
+        let make_lane = |agent: &str, sid: &str| AgentLaneClaim {
+            agent_id: agent.into(),
+            branch: "main".into(),
+            worktree_path: None,
+            sparse_cone: Vec::new(),
+            claimed_files: vec!["src/lib.rs".into()],
+            claimed_symbols: Vec::new(),
+            updated_at_ms: 1_000,
+            expires_at_ms: Some(2_000),
+            owner_pid: None,
+            owner_proc_start_ns: None,
+            owner_proc_identity: None,
+            session_id: Some(sid.into()),
+        };
+        let lanes = vec![
+            make_lane("codex", "codex-lane-sid"),
+            make_lane("cursor", "cursor-lane-sid"),
+            make_lane("manvi", "manvi-lane-sid"),
+            make_lane("dead", "missing-lane-sid"),
+        ];
+
+        let kept = filter_live_lanes_with_peers(lanes, &[], 9_999_999, &move |_| {
+            (live_sids.clone(), HashSet::new())
+        });
+        let kept_agents: Vec<&str> = kept.iter().map(|l| l.agent_id.as_str()).collect();
+        assert_eq!(kept_agents, vec!["codex", "cursor", "manvi"]);
+    }
 }

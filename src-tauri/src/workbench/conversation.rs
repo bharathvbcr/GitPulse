@@ -140,6 +140,12 @@ pub(crate) fn agy_workspaces_dir(waylode_config: &Path) -> PathBuf {
     waylode_config.join("agy-workspaces")
 }
 
+/// Directory storing Waylode-managed per-PID Manvi session registry files
+/// written at session start (`<waylode_config>/manvi-sessions`).
+pub(crate) fn manvi_sessions_dir(waylode_config: &Path) -> PathBuf {
+    waylode_config.join("manvi-sessions")
+}
+
 /// Canonical path `<waylode_config>/agy-workspaces/<uuid>.json` for
 /// `session_id`, or `None` when `session_id` is not a canonical UUID.
 pub(crate) fn agy_workspace_mapping_path(

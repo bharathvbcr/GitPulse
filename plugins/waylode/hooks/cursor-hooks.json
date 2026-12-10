@@ -8,6 +8,10 @@
     ],
     "postToolUse": [
       {
+        "command": "waylode-hook record-claim",
+        "timeout": 5
+      },
+      {
         "command": "waylode-hook peer-inbox",
         "timeout": 5
       }

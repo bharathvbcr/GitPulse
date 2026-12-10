@@ -111,17 +111,20 @@ where
     env_is_agy || args.into_iter().any(|arg| arg.as_ref() == "--host=agy")
 }
 
-fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
+fn strip_host_flags(raw_args: &[String]) -> (bool, bool, Vec<String>) {
     let mut flag_is_agy = false;
+    let mut flag_is_manvi = false;
     let mut args = Vec::with_capacity(raw_args.len());
     for arg in raw_args {
         if arg == "--host=agy" {
             flag_is_agy = true;
+        } else if arg == "--host=manvi" {
+            flag_is_manvi = true;
         } else {
             args.push(arg.clone());
         }
     }
-    (flag_is_agy, args)
+    (flag_is_agy, flag_is_manvi, args)
 }
 
 /// Runs one hook invocation and returns its exit code, which
@@ -138,9 +141,10 @@ fn decide() -> i32 {
     let _ = waylode_lib::procguard::install_signal_handlers();
 
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
+    let (flag_is_agy, flag_is_manvi, args) = strip_host_flags(&raw_args);
 
     let antigravity_env = flag_is_agy || hooks::is_antigravity_env();
+    let manvi_env = flag_is_manvi || hooks::is_manvi_env();
 
     let Some(subcommand) = args.first().cloned() else {
         // Exit 2, the host's "block", not 0: a host that does not know the
@@ -224,6 +228,9 @@ fn decide() -> i32 {
     }
     if !input.is_cursor {
         input.host = hooks::effective_host_kind(input.host, antigravity_env);
+        if input.host == hooks::HostKind::Claude && manvi_env {
+            input.host = hooks::HostKind::Manvi;
+        }
     }
 
     if worktree_hook {
@@ -1667,20 +1674,24 @@ mod tests {
             "only the exact flag counts"
         );
         assert_eq!(
-            strip_host_agy_flag(&vec_args(&["--host=agy", "peer-inbox"])),
-            (true, vec_args(&["peer-inbox"]))
+            strip_host_flags(&vec_args(&["--host=agy", "peer-inbox"])),
+            (true, false, vec_args(&["peer-inbox"]))
         );
         assert_eq!(
-            strip_host_agy_flag(&vec_args(&["peer-inbox", "--host=agy"])),
-            (true, vec_args(&["peer-inbox"]))
+            strip_host_flags(&vec_args(&["peer-inbox", "--host=agy"])),
+            (true, false, vec_args(&["peer-inbox"]))
         );
         assert_eq!(
-            strip_host_agy_flag(&vec_args(&["notify", "--host=agy", "permission_request"])),
-            (true, vec_args(&["notify", "permission_request"]))
+            strip_host_flags(&vec_args(&["notify", "--host=agy", "permission_request"])),
+            (true, false, vec_args(&["notify", "permission_request"]))
         );
         assert_eq!(
-            strip_host_agy_flag(&vec_args(&["peer-inbox"])),
-            (false, vec_args(&["peer-inbox"]))
+            strip_host_flags(&vec_args(&["--host=manvi", "record-claim"])),
+            (false, true, vec_args(&["record-claim"]))
+        );
+        assert_eq!(
+            strip_host_flags(&vec_args(&["peer-inbox"])),
+            (false, false, vec_args(&["peer-inbox"]))
         );
     }
 }

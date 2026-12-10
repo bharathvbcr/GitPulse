@@ -263,6 +263,7 @@ pub enum HostKind {
     Claude,
     Cursor,
     Antigravity,
+    Manvi,
 }
 
 /// Returns `true` when the environment explicitly identifies `gitpulse-hook` as
@@ -285,6 +286,14 @@ pub fn is_antigravity_env() -> bool {
                 || s.contains("/.gemini/config/plugins/waylode")
                 || s.contains("\\.gemini\\config\\plugins\\waylode")
         })
+}
+
+/// Returns `true` when the environment explicitly identifies `waylode-hook` as
+/// running under a Manvi host (`WAYLODE_HOST=manvi` or `WAYLODE_AGENT_KIND=manvi`).
+pub fn is_manvi_env() -> bool {
+    crate::env_compat::var_compat(HOST_ENV, LEGACY_HOST_ENV).as_deref() == Some("manvi")
+        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV).as_deref()
+            == Some("manvi")
 }
 
 /// Promotes a default `HostKind::Claude` payload to `HostKind::Antigravity` when
@@ -437,6 +446,8 @@ impl HookInput {
             HostKind::Cursor
         } else if is_antigravity_payload(value) {
             HostKind::Antigravity
+        } else if is_manvi_payload(value) {
+            HostKind::Manvi
         } else {
             HostKind::Claude
         };
@@ -447,14 +458,24 @@ impl HookInput {
         // tool's own published input schema rather than the hook reference's
         // `tool_input` table, which does not list it. Antigravity's `toolCall.args`
         // uses `Path` (`write_file`, `edit_file`) or `TargetFile` (`multi_edit`).
+        // Codex `apply_patch` embeds `*** Update File: <path>` headers in its patch
+        // text when no explicit `file_path` field is present.
         // Should any name move we derive no path and report a non-check, which
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
             string_at(tool_input, "notebook_path"),
+            string_at(tool_input, "path"),
+            string_at(tool_input, "target_file"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
+            string_at(tool_args, "AbsolutePath"),
             string_at(tool_args, "file_path"),
+            string_at(tool_args, "path"),
+            extract_apply_patch_paths(tool_input.or(tool_args))
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
         ]);
         let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
@@ -548,13 +569,13 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         string_at(tool_call, "name"),
     ]);
     match name.as_str() {
-        "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
-            Some(insights::IncomingEdit::WholeFile)
-        }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
-            input,
-            "old_string",
-        )])),
+        "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit"
+        | "create_file" => Some(insights::IncomingEdit::WholeFile),
+        "apply_patch" | "patch_file" => Some(insights::IncomingEdit::WholeFile),
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![first_non_empty([
+            string_at(input, "old_string"),
+            string_at(input, "old_str"),
+        ])])),
         "edit_file" | "replace_file_content" => {
             if let Some(chunks) = input
                 .and_then(|i| i.get("ReplacementChunks"))
@@ -717,6 +738,49 @@ fn is_cursor_payload(value: &Value) -> bool {
     value
         .get("cursor_version")
         .is_some_and(|version| !version.is_null())
+}
+
+fn is_manvi_payload(value: &Value) -> bool {
+    value
+        .get("manvi_version")
+        .is_some_and(|version| !version.is_null())
+        || string_at(Some(value), "host").eq_ignore_ascii_case("manvi")
+}
+
+/// Extracts file paths from Codex `apply_patch` headers (`*** Update File:`,
+/// `*** Add File:`, `*** Delete File:`, `*** Move to:`). Bounded to 64 paths.
+fn extract_apply_patch_paths(tool_input: Option<&Value>) -> Vec<String> {
+    const MAX_PATCH_PATHS: usize = 64;
+    let Some(input) = tool_input else {
+        return Vec::new();
+    };
+    let patch_text = input
+        .as_str()
+        .or_else(|| input.get("patch").and_then(Value::as_str))
+        .or_else(|| input.get("input").and_then(Value::as_str))
+        .or_else(|| input.get("diff").and_then(Value::as_str))
+        .or_else(|| input.get("raw").and_then(Value::as_str));
+    let Some(text) = patch_text else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let path = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"));
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing: &String| existing == p) {
+                out.push(p.to_string());
+                if out.len() >= MAX_PATCH_PATHS {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The one answer to "is this an Antigravity payload": the host's own
@@ -949,7 +1013,7 @@ impl HookOutput {
     /// Antigravity never accepts 0-byte stdout: silent passes render `"{}"`.
     pub fn render_for_host_kind(&self, host: HostKind, fallback_event: &str) -> Option<String> {
         match host {
-            HostKind::Claude => self.render(),
+            HostKind::Claude | HostKind::Manvi => self.render(),
             HostKind::Cursor => self.render_cursor(),
             HostKind::Antigravity => Some(self.render_antigravity(fallback_event)),
         }
@@ -5628,10 +5692,97 @@ fn report_agent_touched_file(input: &HookInput) {
 #[cfg(not(target_os = "macos"))]
 fn report_agent_touched_file(_input: &HookInput) {}
 
+/* ── Cross-platform post-edit claim recording (`record-claim`) ────────────── */
+
+/// Execution budget for `waylode-hook record-claim` so ungated hosts never stall.
+const RECORD_CLAIM_BUDGET: Duration = Duration::from_millis(250);
+
+/// Extracts `(owning_worktree_root, repo_relative_path)` pairs for every
+/// repo-owned file touched by a post-edit hook payload, cross-platform.
+pub(crate) fn extract_edit_claim_targets(input: &HookInput) -> Vec<(PathBuf, String)> {
+    if input.incoming.is_none()
+        || input.hook_event_name == "PostToolUseFailure"
+        || !input.error.trim().is_empty()
+        || input.cwd.trim().is_empty()
+    {
+        return Vec::new();
+    }
+    let Some(here) = find_git_root(Path::new(&input.cwd)) else {
+        return Vec::new();
+    };
+    let mut raw_paths = Vec::new();
+    if !input.file_path.trim().is_empty() {
+        raw_paths.push(input.file_path.trim().to_string());
+    }
+    for p in extract_apply_patch_paths(input.raw_tool_input.as_ref()) {
+        if !raw_paths.iter().any(|existing| existing == &p) {
+            raw_paths.push(p);
+        }
+    }
+    let mut targets = Vec::new();
+    for raw in raw_paths {
+        let abs = if Path::new(&raw).is_absolute() {
+            PathBuf::from(&raw)
+        } else {
+            Path::new(&input.cwd).join(&raw)
+        };
+        let Ok(file) = canonical_enough(&abs) else {
+            continue;
+        };
+        let resolved = match owning_checkout(&here, &file) {
+            Owner::Here(target) => Some((here.clone(), target)),
+            Owner::Elsewhere { root, target, .. } => Some((root, target)),
+            Owner::Unresolved {
+                nested_in_here: Some(target),
+                ..
+            } => Some((here.clone(), target)),
+            Owner::NoRepo
+            | Owner::Unresolved {
+                nested_in_here: None,
+                ..
+            } => None,
+        };
+        if let Some(pair) = resolved {
+            if !targets.contains(&pair) {
+                targets.push(pair);
+            }
+        }
+    }
+    targets
+}
+
+/// Records observed file claims for ungated hosts (Antigravity, Cursor, etc.)
+/// and post-edit hook invocations. Runs within [`RECORD_CLAIM_BUDGET`] (250 ms)
+/// and always returns [`HookOutput::silent`] so stdout stays silent.
+pub fn run_record_claim(input: &HookInput) -> HookOutput {
+    if input.session_id.trim().is_empty() {
+        return HookOutput::silent();
+    }
+    let owned = input.clone();
+    let _ = within_budget(RECORD_CLAIM_BUDGET, move || {
+        let targets = extract_edit_claim_targets(&owned);
+        if targets.is_empty() {
+            return;
+        }
+        let now = crate::insights::claims::now_ms();
+        for (root, rel_path) in targets {
+            let _ = crate::insights::claims::record_observed_with(
+                &root,
+                owned.session_id.trim(),
+                &rel_path,
+                &owned.cwd,
+                now,
+                false,
+            );
+        }
+    });
+    HookOutput::silent()
+}
+
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
     "session-brief",
@@ -5640,6 +5791,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
     "peer-inbox",
     "stop-or-notify",
     "permission-bridge",
+    "record-claim",
     // `worktree::CREATE` and `worktree::REMOVE`, spelled out because
     // `plugin-contract.test.ts` reads this list as literals.
     "worktree-create",
@@ -5673,6 +5825,9 @@ fn summary(name: &str) -> &'static str {
         "peer-inbox" => "Hand the agent the messages its peer sessions left for it",
         "stop-or-notify" => "Stop: deliver a waiting message, else notify",
         "permission-bridge" => "PermissionRequest: route the prompt to the app's permission queue",
+        "record-claim" => {
+            "PostToolUse: record observed file claims for edits without blocking stdout"
+        }
         "worktree-create" => {
             "WorktreeCreate: make the worktree and print its path (exit 75: use plain git)"
         }
@@ -5758,6 +5913,7 @@ pub fn dispatch(
         "peer-inbox" => Ok(run_peer_inbox(input)),
         "stop-or-notify" => run_stop_or_notify(input),
         "permission-bridge" => permission_bridge::dispatch_fallback(input),
+        "record-claim" => Ok(run_record_claim(input)),
         // Not a JSON answer: the worktree events take a path on stdout and an
         // exit code, so the binary runs them through `worktree::run` before it
         // gets here.
@@ -5891,6 +6047,7 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
         Some("claude") => "claude",
         _ if input.is_antigravity() => "agy",
         _ if input.host == HostKind::Cursor => "cursor",
+        _ if input.host == HostKind::Manvi => "manvi",
         _ => "claude",
     };
     let is_agy_ide_paths = is_agy_ide_path(&input.transcript_path)
@@ -6080,6 +6237,67 @@ fn persist_agy_workspace_mapping(
     }
 }
 
+/// Persists a Waylode-managed per-PID session registry entry for Manvi at
+/// `<waylode_config>/manvi-sessions/<pid>.json` so live session discovery
+/// populates `LiveSession.session_id` without relying on `lanes/peers.json`.
+fn persist_manvi_session_registry(
+    input: &HookInput,
+    provider: &str,
+    surface: &str,
+    pid: Option<u32>,
+    proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
+) {
+    if provider != "manvi" && input.host != HostKind::Manvi {
+        return;
+    }
+    let Some(pid) = pid.filter(|&p| p > 0) else {
+        return;
+    };
+    let sid = input.session_id.trim();
+    let cwd = input.cwd.trim();
+    if sid.is_empty() || cwd.is_empty() || !Path::new(cwd).is_absolute() {
+        return;
+    }
+    let Some(config_dir) = crate::workbench::conversation::waylode_config_dir() else {
+        return;
+    };
+    let dir = crate::workbench::conversation::manvi_sessions_dir(&config_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    let target = dir.join(format!("{pid}.json"));
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let entry = crate::insights::live_sessions::ManviRegistryEntry {
+        pid,
+        session_id: sid.to_string(),
+        cwd: cwd.to_string(),
+        started_at,
+        proc_start_ns,
+        proc_identity,
+        entrypoint: surface.to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&entry) {
+        let _ = ::devmap_query::write_atomic(&target, &bytes);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_hook_peer_on(
     root: &Path,
@@ -6159,6 +6377,14 @@ fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<
     let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
     let workspace_paths = merged_input_workspace_paths(input);
     persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
+    persist_manvi_session_registry(
+        input,
+        provider,
+        surface,
+        pid,
+        proc_start_ns,
+        proc_identity.clone(),
+    );
     upsert_hook_peer_on(
         root,
         input,
@@ -6177,6 +6403,14 @@ fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str)
     let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
     let workspace_paths = merged_input_workspace_paths(input);
     persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
+    persist_manvi_session_registry(
+        input,
+        provider,
+        surface,
+        pid,
+        proc_start_ns,
+        proc_identity.clone(),
+    );
     let mut primary_peer_id = None;
     for (idx, repo_root) in collect_trusted_hook_roots(input, Some(primary))
         .into_iter()
@@ -16758,5 +16992,413 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod provider_hook_adapter_tests {
+    use super::*;
+
+    fn init_trusted_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("src/agy.rs"), "pub fn agy() {}\n").unwrap();
+        std::fs::write(repo.join("src/cursor.rs"), "pub fn cursor() {}\n").unwrap();
+        std::fs::write(repo.join("src/codex.rs"), "pub fn codex() {}\n").unwrap();
+        std::fs::write(repo.join("src/manvi.rs"), "pub fn manvi() {}\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+        repo
+    }
+
+    #[test]
+    fn record_claim_records_observed_claims_for_agy_cursor_codex_and_manvi_and_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_trusted_repo(dir.path());
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let agy_payload = serde_json::json!({
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "hookEventName": "PostToolUse",
+            "workspacePaths": [repo_str],
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": repo.join("src/agy.rs").to_string_lossy() }
+            }
+        });
+        let cursor_payload = serde_json::json!({
+            "conversation_id": "22222222-2222-4222-8222-222222222222",
+            "cursor_version": "2.0.0",
+            "hook_event_name": "postToolUse",
+            "cwd": repo_str,
+            "tool_name": "StrReplace",
+            "tool_input": {
+                "file_path": repo.join("src/cursor.rs").to_string_lossy(),
+                "old_string": "cursor"
+            }
+        });
+        let codex_payload = serde_json::json!({
+            "session_id": "codex-session-claim-1",
+            "hook_event_name": "PostToolUse",
+            "cwd": repo_str,
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "patch": "*** Begin Patch\n*** Update File: src/codex.rs\n@@\n-pub fn codex() {}\n+pub fn codex() { }\n*** End Patch\n"
+            }
+        });
+        let manvi_payload = serde_json::json!({
+            "session_id": "manvi-session-claim-1",
+            "manvi_version": "0.5.0",
+            "hook_event_name": "PostToolUse",
+            "cwd": repo_str,
+            "tool_name": "edit_file",
+            "tool_input": {
+                "path": repo.join("src/manvi.rs").to_string_lossy(),
+                "Target": "manvi"
+            }
+        });
+
+        for (label, payload, expect_stdout_none) in [
+            ("agy", agy_payload, false),
+            ("cursor", cursor_payload, true),
+            ("codex", codex_payload, true),
+            ("manvi", manvi_payload, true),
+        ] {
+            let input = HookInput::from_value(&payload);
+            let out = dispatch("record-claim", None, &input).expect(label);
+            assert!(
+                out.is_silent(),
+                "{label} record-claim must return silent HookOutput"
+            );
+            let rendered = out.render_for_invocation("record-claim", &input);
+            if expect_stdout_none {
+                assert_eq!(
+                    rendered, None,
+                    "{label} record-claim must stay silent on stdout"
+                );
+            } else {
+                assert_eq!(rendered.as_deref(), Some("{}"));
+            }
+        }
+
+        // Failure and non-edit calls must record nothing.
+        let non_edit = HookInput::from_value(&serde_json::json!({
+            "session_id": "codex-read-only",
+            "hook_event_name": "PostToolUse",
+            "cwd": repo_str,
+            "tool_name": "Read",
+            "tool_input": { "file_path": repo.join("src/codex.rs").to_string_lossy() }
+        }));
+        assert!(dispatch("record-claim", None, &non_edit)
+            .unwrap()
+            .is_silent());
+
+        let read = crate::insights::claims::read_unified(&repo, crate::insights::claims::now_ms())
+            .expect("read claims");
+        let observed: Vec<(Option<&str>, &str)> = read
+            .rows
+            .iter()
+            .filter(|r| r.source == crate::insights::claims::ClaimSource::Observed)
+            .map(|r| (r.session_id.as_deref(), r.path.as_str()))
+            .collect();
+        assert!(
+            observed.contains(&(Some("11111111-1111-4111-8111-111111111111"), "src/agy.rs")),
+            "{observed:?}"
+        );
+        assert!(
+            observed.contains(&(
+                Some("22222222-2222-4222-8222-222222222222"),
+                "src/cursor.rs"
+            )),
+            "{observed:?}"
+        );
+        assert!(
+            observed.contains(&(Some("codex-session-claim-1"), "src/codex.rs")),
+            "{observed:?}"
+        );
+        assert!(
+            observed.contains(&(Some("manvi-session-claim-1"), "src/manvi.rs")),
+            "{observed:?}"
+        );
+        assert!(
+            !observed
+                .iter()
+                .any(|(sid, _)| *sid == Some("codex-read-only")),
+            "{observed:?}"
+        );
+    }
+
+    #[test]
+    fn manvi_host_kind_detection_and_pid_registry_round_trip() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("waylode-cfg");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_CONFIG_DIR", &cfg)
+            .remove(AGENT_KIND_ENV)
+            .remove(HOST_ENV);
+
+        let input = HookInput::from_value(&serde_json::json!({
+            "manvi_version": "0.5.0",
+            "session_id": "manvi-rt-sid-99",
+            "cwd": repo_str,
+            "hook_event_name": "SessionStart"
+        }));
+        assert_eq!(input.host, HostKind::Manvi);
+        assert_eq!(peer_provider_and_surface(&input).0, "manvi");
+        assert_eq!(
+            HookOutput::silent().render_for_host_kind(HostKind::Manvi, "PreToolUse"),
+            None
+        );
+
+        persist_manvi_session_registry(
+            &input,
+            "manvi",
+            "external_cli",
+            Some(54321),
+            Some(1_760_000_000_000_000_000),
+            None,
+        );
+        let reg_file = crate::workbench::conversation::manvi_sessions_dir(&cfg).join("54321.json");
+        assert!(
+            reg_file.is_file(),
+            "Manvi PID registry file must be written"
+        );
+        let parsed: crate::insights::live_sessions::ManviRegistryEntry =
+            serde_json::from_str(&std::fs::read_to_string(&reg_file).unwrap()).unwrap();
+        assert_eq!(parsed.pid, 54321);
+        assert_eq!(parsed.session_id, "manvi-rt-sid-99");
+        assert_eq!(parsed.cwd, repo_str);
+    }
+
+    #[test]
+    fn per_provider_hook_manifests_parse_and_reference_valid_subcommands() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode");
+
+        // 1. Codex hooks manifest
+        let codex_plugin: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".codex-plugin/plugin.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_plugin["hooks"].as_str(),
+            Some("./hooks/codex-hooks.json")
+        );
+
+        for rel in ["hooks/codex-hooks.json", "hooks/manvi-hooks.json"] {
+            let parsed: Value =
+                serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
+            let events = parsed["hooks"].as_object().expect(rel);
+            let mut saw_guard = false;
+            let mut saw_record_claim = false;
+            for (event, groups) in events {
+                for group in groups.as_array().unwrap() {
+                    for handler in group["hooks"].as_array().unwrap() {
+                        let cmd = handler["command"].as_str().unwrap();
+                        let words: Vec<&str> = cmd.split_whitespace().collect();
+                        assert_eq!(words[0], "waylode-hook", "{rel} {event}: {cmd}");
+                        let sub = if words[1].starts_with("--host=") {
+                            words[2]
+                        } else {
+                            words[1]
+                        };
+                        assert!(SUBCOMMANDS.contains(&sub), "{rel} {event}: unknown {sub}");
+                        if sub == "collision-guard" {
+                            saw_guard = true;
+                        }
+                        if sub == "record-claim" {
+                            saw_record_claim = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_guard, "{rel} must register collision-guard");
+            assert!(saw_record_claim, "{rel} must register record-claim");
+        }
+
+        // 2. Cursor hooks manifest
+        let cursor_hooks: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("hooks/cursor-hooks.json")).unwrap(),
+        )
+        .unwrap();
+        let post_cmds: Vec<&str> = cursor_hooks["hooks"]["postToolUse"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["command"].as_str().unwrap())
+            .collect();
+        assert!(
+            post_cmds.contains(&"waylode-hook record-claim"),
+            "{post_cmds:?}"
+        );
+
+        // 3. Antigravity hooks.json: PreToolUse stays disabled; PostToolUse records claims
+        let agy_hooks: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("hooks.json")).unwrap())
+                .unwrap();
+        let agy_root = agy_hooks["waylode"].as_object().unwrap();
+        assert!(!agy_root.contains_key("PreToolUse"));
+        let agy_post: Vec<&str> = agy_root["PostToolUse"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["command"].as_str().unwrap())
+            .collect();
+        assert!(
+            agy_post.contains(&"waylode-hook --host=agy record-claim"),
+            "{agy_post:?}"
+        );
+    }
+
+    #[test]
+    fn is_session_live_in_shared_matches_codex_cursor_and_manvi_from_native_registries_without_peers_json(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_trusted_repo(dir.path());
+        let repo_str = repo.to_string_lossy().into_owned();
+        let base_ms: u64 = 1_760_000_000_000;
+
+        let codex_dir = dir.path().join("codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("rollout.jsonl"),
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "codex-shared-1", "cwd": repo_str, "pid": 61001, "startedAt": base_ms }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cursor_dir = dir.path().join("cursor");
+        let ws = cursor_dir.join("ws1");
+        std::fs::create_dir_all(&ws).unwrap();
+        let uri = if cfg!(windows) {
+            format!("file:///{}", repo_str.replace('\\', "/"))
+        } else {
+            format!("file://{repo_str}")
+        };
+        std::fs::write(
+            ws.join("workspace.json"),
+            serde_json::json!({ "folder": uri }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("state.json"),
+            serde_json::json!({ "sessionId": "cursor-shared-1", "lastUpdatedAt": base_ms })
+                .to_string(),
+        )
+        .unwrap();
+
+        let manvi_dir = dir.path().join("manvi");
+        std::fs::create_dir_all(&manvi_dir).unwrap();
+        std::fs::write(
+            manvi_dir.join("63001.json"),
+            serde_json::json!({
+                "pid": 63001,
+                "sessionId": "manvi-shared-1",
+                "cwd": repo_str,
+                "startedAt": base_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let scanned = vec![
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Codex,
+                pid: 61001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: false,
+                terminal_session_id: None,
+            },
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Cursor,
+                pid: 62001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: true,
+                terminal_session_id: None,
+            },
+            crate::sysload::AgentSession {
+                kind: crate::sysload::AgentKind::Manvi,
+                pid: 63001,
+                cwd: Some(repo_str.clone()),
+                tree: None,
+                run_id: None,
+                parent_pid: None,
+                start_us: base_ms * 1_000,
+                cpu_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                footprint: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                write_rate: crate::sysload::Reading::Unavailable(crate::sysload::Why::Unsupported),
+                members: 1,
+                unreadable_members: 0,
+                ide_hosted: false,
+                terminal_session_id: None,
+            },
+        ];
+
+        let obs = crate::insights::live_sessions::from_scan_with_provider_registries(
+            &scanned,
+            None,
+            &[],
+            Some(&codex_dir),
+            Some(&cursor_dir),
+            Some(&manvi_dir),
+        );
+        let facet = crate::insights::live_sessions::attribute_with(
+            &obs,
+            std::slice::from_ref(&repo_str),
+            &[],
+            &[],
+        );
+        let shared = insights::SharedWorktree {
+            path: repo_str.clone(),
+            branch: Some("main".into()),
+            sessions: facet.worktrees[0].sessions.clone(),
+            files: Vec::new(),
+            scanned: true,
+            truncated: false,
+        };
+        let mut peers = None;
+        let mut agy_homes = None;
+        for sid in ["codex-shared-1", "cursor-shared-1", "manvi-shared-1"] {
+            assert!(
+                is_session_live_in_shared(&shared, &mut peers, &mut agy_homes, &repo, sid),
+                "{sid} must be detected as live in shared worktree without lanes/peers.json"
+            );
+        }
+        assert!(!is_session_live_in_shared(
+            &shared,
+            &mut peers,
+            &mut agy_homes,
+            &repo,
+            "unknown-session-id"
+        ));
     }
 }

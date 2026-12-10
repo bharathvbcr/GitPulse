@@ -1,0 +1,111 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|edit_file|write_file|apply_patch)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi collision-guard",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "^(Bash|shell|exec_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi command-gate",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi record-claim",
+            "timeout": 5,
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi notify tool_finished",
+            "timeout": 5,
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi peer-inbox",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi notify prompt_submitted",
+            "timeout": 5,
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi peer-inbox",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi notify turn_finished",
+            "timeout": 5,
+            "async": true
+          },
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi deliver",
+            "timeout": 1800,
+            "asyncRewake": true
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi session-brief",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi peer-inbox",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=manvi notify session_ended",
+            "timeout": 1
+          }
+        ]
+      }
+    ]
+  }
+}
