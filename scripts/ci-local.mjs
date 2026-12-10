@@ -69,17 +69,12 @@ import {
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { standaloneCrateGates } from "./check-standalone-crates.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const CARGO_MANIFEST = "src-tauri/Cargo.toml";
-// Its own workspace, Cargo.lock and target dir: not a member of src-tauri.
-const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
-// Likewise its own workspace, Cargo.lock and target dir.
-const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
-// A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
-const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -296,70 +291,9 @@ export const GATES = [
     scratch: [{ kind: "cargo-llvm-cov", manifest: CARGO_MANIFEST }],
     why: "ci.yml runs the suite across all three OSes as serial nextest shards (3 on Linux/macOS, 4 on Windows), while release.yml preflight, coverage.yml, and test-parallel.yml run in-process cargo test / cargo llvm-cov; here every test is its own process, four at a time. Instrumented on an 18-core Mac (2026-11-04, runs interleaved nextest, cargo test, nextest): 908 s and 813 s against 4,300 s, line coverage 90.5% both ways. What this cannot see, in-process CI suites still do: a test that fails only beside another in the same process, and the doctests",
   },
-  {
-    id: "worktree-fmt",
-    name: "Worktree crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", WORKTREE_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${WORKTREE_MANIFEST} -- --check`],
-  },
-  {
-    id: "worktree-clippy",
-    name: "Worktree crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${WORKTREE_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "worktree-tests",
-    name: "Worktree crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${WORKTREE_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-  },
-  {
-    id: "gate-proxy-fmt",
-    name: "Gate proxy crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", GATE_PROXY_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${GATE_PROXY_MANIFEST} -- --check`],
-  },
-  {
-    id: "gate-proxy-clippy",
-    name: "Gate proxy crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${GATE_PROXY_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "gate-proxy-tests",
-    name: "Gate proxy crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-  },
-  {
-    id: "vt-fmt",
-    name: "Terminal state crate format check",
-    program: "cargo",
-    args: ["fmt", "--manifest-path", VT_MANIFEST, "--", "--check"],
-    covers: [`cargo fmt --manifest-path ${VT_MANIFEST} -- --check`],
-  },
-  {
-    id: "vt-clippy",
-    name: "Terminal state crate lint (clippy)",
-    program: "cargo",
-    args: ["clippy", "--manifest-path", VT_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
-    covers: [`cargo clippy --manifest-path ${VT_MANIFEST} --locked --all-targets -- -D warnings`],
-  },
-  {
-    id: "vt-tests",
-    name: "Terminal state crate tests",
-    program: "cargo",
-    args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
-    covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
-    why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
-  },
+  // Standalone Rust crates outside the src-tauri Cargo workspace, loaded from
+  // scripts/standalone-crates.json so ci.yml, release.yml, and ci:local stay in lockstep.
+  ...standaloneCrateGates(),
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out
     // beside this repository, as go/go.mod's replaces do; without them the

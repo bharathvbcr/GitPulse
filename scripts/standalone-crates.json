@@ -1,0 +1,45 @@
+{
+  "crates": [
+    {
+      "name": "waylode-worktree",
+      "gatePrefix": "worktree",
+      "displayName": "Worktree crate",
+      "dir": "crates/waylode-worktree",
+      "manifest": "crates/waylode-worktree/Cargo.toml",
+      "os": ["linux", "macos"],
+      "needsDevmap": true,
+      "needsTauriDeps": true
+    },
+    {
+      "name": "waylode-gate-proxy",
+      "gatePrefix": "gate-proxy",
+      "displayName": "Gate proxy crate",
+      "dir": "crates/waylode-gate-proxy",
+      "manifest": "crates/waylode-gate-proxy/Cargo.toml",
+      "os": ["linux", "macos"],
+      "needsDevmap": false,
+      "needsTauriDeps": false
+    },
+    {
+      "name": "waylode-vt",
+      "gatePrefix": "vt",
+      "displayName": "Terminal state crate",
+      "dir": "src-tauri/crates/waylode-vt",
+      "manifest": "src-tauri/crates/waylode-vt/Cargo.toml",
+      "os": ["linux", "macos"],
+      "needsDevmap": false,
+      "needsTauriDeps": false,
+      "why": "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them"
+    },
+    {
+      "name": "waylode-protocol",
+      "gatePrefix": "protocol",
+      "displayName": "Protocol crate",
+      "dir": "src-tauri/crates/waylode-protocol",
+      "manifest": "src-tauri/crates/waylode-protocol/Cargo.toml",
+      "os": ["linux", "macos", "windows"],
+      "needsDevmap": false,
+      "needsTauriDeps": false
+    }
+  ]
+}
