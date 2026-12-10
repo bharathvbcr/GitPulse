@@ -153,6 +153,7 @@ const fixtureRepoCommands = {
   cmd_repo_operation: () => null, cmd_last_fetch_at: () => null,
   cmd_devcouncil_init: a => ({ repo: a.repoPath, state_dir: `${a.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false }),
   cmd_devmap_maybe_refresh: () => ({ decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null }),
+  cmd_markdown_render: a => ({ html: `<p>${String(a.text ?? "").replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
 };
 const page = (items, start = 0, limit = 200) => ({ ok: true, items: items.slice(start, start + limit), total: items.length, shown: items.slice(start, start + limit).length, has_more: start + limit < items.length, next_cursor: start + limit < items.length ? String(start + limit) : null });
 mockIPC(async (cmd, args) => {

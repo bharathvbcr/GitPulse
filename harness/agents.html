@@ -194,6 +194,7 @@
           ? { ok: true, repo_path: args.repoPath, peers: [...peerListing.peers, ...peerListing.hiddenPeers], peers_hidden: NO_HIDDEN_PEERS, handoffs: [] }
           : { ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] }),
         cmd_inbox_decompose_task: (args) => t5InboxHandler ? t5InboxHandler.decompose(args) : null,
+        cmd_markdown_render: (args) => ({ html: `<p>${String(args.text ?? "").replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`, headings: [], frontmatter: [], omittedBytes: 0 }),
         cmd_terminal_context: (args) => (
           args.sessionId === "pty-alpha"
             ? { process: "claude", busy: false, cwd: ALPHA, repo_dir: ".claude/worktrees/alpha" }

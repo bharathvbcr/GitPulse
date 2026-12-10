@@ -2,8 +2,10 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { STRESS_TIMEOUT_MS, expectWithinBudget, fastestCpuOf, fastestOf } from "../__tests__/perfBudget";
 import {
   MAX_RENDER_BYTES,
+  MAX_RENDER_CACHE_ENTRIES,
   EMPTY_RENDER,
   calculateDocumentStats,
+  clearMarkdownRenderCache,
   renderMarkDevMarkdown,
 } from "./markdevRender";
 
@@ -14,6 +16,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 beforeEach(() => {
   invoke.mockReset();
+  clearMarkdownRenderCache();
 });
 
 describe("markdevRender helpers", () => {
@@ -70,6 +73,66 @@ describe("markdevRender IPC", () => {
     const rendered = await renderMarkDevMarkdown("");
     expect(rendered).toEqual({ html: "", headings: [], frontmatter: [], omittedBytes: 0 });
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("caches location-free renders by source text to skip redundant IPC calls", async () => {
+    const answer = { html: "<p><strong>cached</strong></p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    invoke.mockResolvedValueOnce(answer);
+
+    const first = await renderMarkDevMarkdown("**cached**");
+    const second = await renderMarkDevMarkdown("**cached**");
+
+    expect(first).toEqual(answer);
+    expect(second).toEqual(answer);
+    expect(invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not cache failed IPC calls so retries can recover", async () => {
+    invoke.mockRejectedValueOnce(new Error("transient ipc failure"));
+    const answer = { html: "<p>recovered</p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    invoke.mockResolvedValueOnce(answer);
+
+    await expect(renderMarkDevMarkdown("retry me")).rejects.toThrow("transient ipc failure");
+    const recovered = await renderMarkDevMarkdown("retry me");
+    expect(recovered).toEqual(answer);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("bypasses the text-only cache when a file location is supplied", async () => {
+    const answer = { html: "<p>note</p>", headings: [], frontmatter: [], omittedBytes: 0 };
+    invoke.mockResolvedValue(answer);
+
+    await renderMarkDevMarkdown("same text", { repoPath: "/r", filePath: "a.md" });
+    await renderMarkDevMarkdown("same text", { repoPath: "/r", filePath: "a.md" });
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("evicts least-recently-used entries once the cache exceeds MAX_RENDER_CACHE_ENTRIES", async () => {
+    invoke.mockImplementation(async (_cmd: string, args: { text: string }) => ({
+      html: `<p>${args.text}</p>`,
+      headings: [],
+      frontmatter: [],
+      omittedBytes: 0,
+    }));
+
+    for (let i = 0; i < MAX_RENDER_CACHE_ENTRIES; i += 1) {
+      await renderMarkDevMarkdown(`msg-${i}`);
+    }
+    expect(invoke).toHaveBeenCalledTimes(MAX_RENDER_CACHE_ENTRIES);
+
+    // Promote msg-0 so msg-1 becomes the oldest entry.
+    await renderMarkDevMarkdown("msg-0");
+    expect(invoke).toHaveBeenCalledTimes(MAX_RENDER_CACHE_ENTRIES);
+
+    // Inserting one more evicts msg-1, while msg-0 stays cached.
+    await renderMarkDevMarkdown("msg-overflow");
+    expect(invoke).toHaveBeenCalledTimes(MAX_RENDER_CACHE_ENTRIES + 1);
+
+    await renderMarkDevMarkdown("msg-0");
+    expect(invoke).toHaveBeenCalledTimes(MAX_RENDER_CACHE_ENTRIES + 1);
+
+    await renderMarkDevMarkdown("msg-1");
+    expect(invoke).toHaveBeenCalledTimes(MAX_RENDER_CACHE_ENTRIES + 2);
   });
 });
 

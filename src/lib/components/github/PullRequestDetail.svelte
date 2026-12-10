@@ -13,6 +13,7 @@
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
+  import MarkdownBody from "../MarkdownBody.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
   import {
@@ -375,7 +376,9 @@
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-48 overflow-auto">
+        <MarkdownBody source={detail.body} class="text-meta text-textPrimary/90 font-sans leading-relaxed select-text" />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}

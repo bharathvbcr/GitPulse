@@ -50,6 +50,7 @@
   import { askConfirm } from "../stores/modalStore";
   import SettingToggle from "./SettingToggle.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
 
   let {
@@ -187,6 +188,7 @@
   let lastStart = 0;
   let editing = $state(false);
   let chooseFields = $state(false);
+  let proposalView = $state<"formatted" | "raw">("formatted");
   let revisionDraft = $state<Partial<Record<EnhancementField, string>>>({});
   let selecting = 0;
   let needsReconcile = $state(false);
@@ -887,7 +889,29 @@
          the picker always changes what is on screen. -->
     {#if proposal}
         <article aria-label="Enhancement review">
-          <h3>{labels[proposal.state]}</h3>
+          <div class="proposal-head">
+            <h3>{labels[proposal.state]}</h3>
+            {#if proposal.state === "ready" || proposal.state === "accepted" || proposal.state === "undone"}
+              <div class="gp-segmented" role="group" aria-label="Proposal view">
+                <button
+                  type="button"
+                  class="gp-seg-btn"
+                  data-testid="task-assist-view-formatted"
+                  aria-pressed={proposalView === "formatted"}
+                  data-active={proposalView === "formatted" ? "true" : "false"}
+                  onclick={() => { proposalView = "formatted"; }}
+                >Formatted</button>
+                <button
+                  type="button"
+                  class="gp-seg-btn"
+                  data-testid="task-assist-view-raw"
+                  aria-pressed={proposalView === "raw"}
+                  data-active={proposalView === "raw" ? "true" : "false"}
+                  onclick={() => { proposalView = "raw"; }}
+                >Raw</button>
+              </div>
+            {/if}
+          </div>
           <small>{proposal.provider} / {proposal.model} · source revision {proposal.source_revision}</small>
           {#if applyBlock}<p class="warn" role="status">{applyBlock}</p>{/if}
           <!-- A greyed-out Accept with no reason beside it is a refusal the
@@ -907,10 +931,28 @@
                   <Checkbox label={field === "title" ? "Title" : "Description"} checked={proposal.state === "ready" ? selected.includes(field) : proposal.accepted_fields.includes(field)} disabled={disabled || controlsLocked || proposal.state !== "ready" || lockedFields.includes(field)} onchange={(next) => toggleSelected(field, next)} />
                 </div>
                 {#if quick && !chooseFields}<h4>{field === "title" ? "Title" : "Description"}</h4>{/if}
-                <details open={!quick}><summary>Original task</summary><pre>{proposal.source[field]}</pre></details>
-                {#if proposal.edited_fields.includes(field)}<small>Original suggestion</small><pre>{proposal.original_proposed?.[field]}</pre>{/if}
+                <details open={!quick}>
+                  <summary>Original task</summary>
+                  {#if proposalView === "formatted"}
+                    <div class="proposal-block"><MarkdownBody source={proposal.source[field]} variant="compact" class="text-xs text-textPrimary select-text" /></div>
+                  {:else}
+                    <pre>{proposal.source[field]}</pre>
+                  {/if}
+                </details>
+                {#if proposal.edited_fields.includes(field)}
+                  <small>Original suggestion</small>
+                  {#if proposalView === "formatted"}
+                    <div class="proposal-block"><MarkdownBody source={proposal.original_proposed?.[field]} variant="compact" class="text-xs text-textPrimary select-text" /></div>
+                  {:else}
+                    <pre>{proposal.original_proposed?.[field]}</pre>
+                  {/if}
+                {/if}
                 <small>{proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}</small>
-                <pre class="suggestion">{proposal.proposed[field]}</pre>
+                {#if proposalView === "formatted"}
+                  <div class="proposal-block suggestion"><MarkdownBody source={proposal.proposed[field]} variant="compact" class="text-xs text-textPrimary select-text" /></div>
+                {:else}
+                  <pre class="suggestion">{proposal.proposed[field]}</pre>
+                {/if}
                 {#if editing}<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea class="gp-field-multi" bind:value={revisionDraft[field]} rows={field === "title" ? 2 : 5} maxlength={field === "title" ? 300 : 65536} disabled={acting || lockedFields.includes(field)}></textarea></label>{/if}
               </div>
             {/each}
@@ -973,10 +1015,13 @@
   .history-label{flex:1;min-width:8rem;margin:0}
   .history-label select{width:100%}
   .field-review{margin:12px 0}
+  .proposal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:14px 0 4px}
+  .proposal-head h3{margin:0}
   .check{margin:0}
   .advanced-hidden{display:none}
   h3{font-size:var(--text-sm);font-weight:600;margin:14px 0 4px}
   h4{font-size:var(--text-xs);font-weight:600;margin:10px 0 6px}
-  pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:170px;overflow:auto;font:var(--text-xs)/1.5 inherit;margin:4px 0 8px}
+  pre,.proposal-block{width:100%;padding:8px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);color:inherit;min-width:0;max-height:170px;overflow:auto;margin:4px 0 8px}
+  pre{white-space:pre-wrap;overflow-wrap:anywhere;font:var(--text-xs)/1.5 inherit}
   .suggestion{border-left:3px solid rgb(var(--c-accent))}
 </style>

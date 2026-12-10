@@ -81,6 +81,7 @@
     type AiGeneration,
   } from "../stores/harnessStore";
   import { copyText, createCopyFlash } from "../desktop/clipboard";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { coverageGap, formatHealthReport, formatDeadCodeStatus, observedTotal } from "../health/report";
   import {
     githubAlertsCache,
@@ -1663,7 +1664,7 @@
                   {/each}
                 </div>
               {:else}
-                <div class="whitespace-pre-wrap leading-relaxed text-textSecondary">{plan.text}</div>
+                <MarkdownBody source={plan.text} class="text-meta leading-relaxed text-textSecondary select-text" />
               {/if}
 
               <div class="pt-2 flex items-center justify-between gap-2 text-textMuted text-meta">

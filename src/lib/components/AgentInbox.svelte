@@ -75,6 +75,7 @@
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
   import {
@@ -1888,12 +1889,18 @@
             </div>
 
             <!-- Question/Prompt -->
-            <p class="ask-prompt">
-              {currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
-            </p>
+            <div class="ask-prompt">
+              <MarkdownBody
+                source={currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
+                variant="inline"
+                class="text-sm font-medium text-textPrimary select-text"
+              />
+            </div>
 
             {#if currentAsk.summary && currentAsk.ask_type !== "review"}
-              <p class="text-xs text-textMuted mb-3">{currentAsk.summary}</p>
+              <div class="mb-3">
+                <MarkdownBody source={currentAsk.summary} variant="inline" class="text-xs text-textMuted select-text" />
+              </div>
             {/if}
 
             <!-- Case 1: DECIDE -->
@@ -1962,7 +1969,9 @@
               </div>
 
               {#if currentAsk.notes}
-                <p class="text-xs text-textMuted italic mt-2">{currentAsk.notes}</p>
+                <div class="italic mt-2">
+                  <MarkdownBody source={currentAsk.notes} variant="inline" class="text-xs text-textMuted select-text" />
+                </div>
               {/if}
 
               <div class="ask-actions">
@@ -2016,7 +2025,7 @@
                 {#if currentAsk.summary}
                   <div class="review-summary">
                     <span class="field-label">Summary:</span>
-                    <p class="text-xs">{currentAsk.summary}</p>
+                    <MarkdownBody source={currentAsk.summary} variant="inline" class="text-xs text-textPrimary select-text" />
                   </div>
                 {/if}
                 {#if currentAsk.diff}
@@ -2118,7 +2127,9 @@
                       {/if}
                     </div>
                   {:else}
-                    <p class="message-text">{msg.body}</p>
+                    <div class="message-text">
+                      <MarkdownBody source={msg.body} variant="compact" class="text-xs text-textPrimary select-text" />
+                    </div>
                   {/if}
                 </div>
               </div>
@@ -2627,7 +2638,6 @@
     margin: 0;
     max-width: 110ch;
     font-size:var(--text-xs);
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
     line-height: 1.4;
   }
