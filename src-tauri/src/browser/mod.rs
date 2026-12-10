@@ -39,8 +39,12 @@
 //! - Loopback only: `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`, and
 //!   `about:blank`. wry asks the navigation handler for every frame's
 //!   navigations, so a remote iframe is refused too, and the refusal is
-//!   reported to the session. Subresources (`fetch`, images) are not
-//!   navigations and are not filtered here.
+//!   reported to the session. On macOS 14+, every pane also routes subresources
+//!   and outbound network requests (`fetch`, `XMLHttpRequest`, `sendBeacon`,
+//!   `WebSocket`, scripts, stylesheets, images) through an in-process
+//!   loopback-only egress proxy (`browser::proxy`) attached via
+//!   `WKWebsiteDataStore.proxyConfigurations`, blocking non-loopback hosts and
+//!   DNS rebinding before any outbound socket opens.
 //! - No new windows, no downloads.
 //! - A non-persistent data store per pane, so a page on the app's own dev
 //!   origin does not share GitPulse's localStorage or cookies.
@@ -57,6 +61,7 @@
 pub mod commands;
 pub mod local_servers;
 pub mod policy;
+pub mod proxy;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 mod pane;
@@ -64,8 +69,16 @@ mod pane;
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
     close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    snapshot_png, with_webview,
 };
+
+/// Where a pane reports what its page did.
+pub type EventSink = std::sync::Arc<dyn Fn(PaneEvent) + Send + Sync>;
+
+/// Stops all active per-pane loopback egress proxy listeners cleanly.
+pub fn shutdown_proxies() {
+    proxy::shutdown_all();
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -2010,6 +2023,9 @@ pub enum PageEvent {
     Title { title: String },
     /// A navigation (of the page or one of its frames) was refused by policy.
     Refused { url: String },
+    /// A subresource or outbound network request to a non-loopback host was
+    /// blocked by the pane's local egress proxy.
+    SubresourceBlocked { host: String },
     /// The OS web content process crashed or was terminated.
     Terminated,
     /// Nothing accepted a connection at the address a load was asked for.

@@ -16,6 +16,7 @@ const {
   browserIpc,
   computeElementCropBox,
   formatPickedElementReference,
+  isLoopbackUrl,
   isOccluded,
   lastAddress,
   normalizeAddress,
@@ -36,6 +37,7 @@ describe("page events from the backend", () => {
     expect(parsePageEvent({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" })).toEqual({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" });
     expect(parsePageEvent({ id: "t1", kind: "title", title: "Home" })).toEqual({ id: "t1", kind: "title", title: "Home" });
     expect(parsePageEvent({ id: "t1", kind: "refused", url: "https://example.com/" })).toEqual({ id: "t1", kind: "refused", url: "https://example.com/" });
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked", host: "example.com:443" })).toEqual({ id: "t1", kind: "subresource_blocked", host: "example.com:443" });
     expect(parsePageEvent({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" })).toEqual({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" });
   });
 
@@ -62,6 +64,8 @@ describe("page events from the backend", () => {
 
   it("ignores an unreachable event with no url", () => {
     expect(parsePageEvent({ id: "t1", kind: "unreachable" })).toBeNull();
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked" })).toBeNull();
+    expect(parsePageEvent({ id: "t1", kind: "subresource_blocked", host: "   " })).toBeNull();
   });
 
   it("says where nothing answered, by host and port, and what to do", () => {
@@ -177,6 +181,33 @@ describe("the address bar", () => {
     ["", ""],
   ])("reads %j as %j", (typed, url) => {
     expect(normalizeAddress(typed)).toBe(url);
+  });
+
+  it("validates loopback URLs for browser sessions and openOutside", () => {
+    for (const allowed of [
+      "http://localhost:3000/",
+      "https://LOCALHOST:5173/app",
+      "http://127.0.0.1:8080/",
+      "http://127.1.2.3/path",
+      "http://[::1]:4000/",
+    ]) {
+      expect(isLoopbackUrl(allowed), allowed).toBe(true);
+    }
+    for (const blocked of [
+      "https://example.com/",
+      "http://localhost.example.com/",
+      "http://evil.localhost/",
+      "http://0.0.0.0:5173/",
+      "http://10.0.0.1/",
+      "http://[::ffff:7f00:1]/",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "about:blank",
+      "not a url",
+      "",
+    ]) {
+      expect(isLoopbackUrl(blocked), blocked).toBe(false);
+    }
   });
 
   describe("the last address", () => {

@@ -2,27 +2,39 @@
 //! window's content, keyed by session id and owned by the main thread. See the
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
+use super::proxy::LoopbackProxy;
 use super::{
-    cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
+    cap, policy, Bounds, BrowserError, EventSink, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
     MAX_URL_CHARS,
 };
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    NewWindowResponse, PageLoadEvent, ProxyConfig, ProxyEndpoint, Rect, WebView, WebViewBuilder,
+    WebViewBuilderExtDarwin,
 };
 
-/// Where a pane reports what its page did.
-pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
+struct PaneEntry {
+    webview: WebView,
+    _proxy: Option<LoopbackProxy>,
+}
 
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
     // `Sync`, so the panes live in the main thread's own map and every entry
     // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    static PANES: RefCell<HashMap<String, PaneEntry>> = RefCell::new(HashMap::new());
+}
+
+/// `WKWebsiteDataStore.proxyConfigurations` requires macOS 14.0 or newer
+/// (`framework/wry/src/wkwebview/mod.rs`). Checking at runtime prevents an
+/// Objective-C KVC exception on macOS 13.
+fn macos_supports_proxy_config() -> bool {
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    version.majorVersion >= 14
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -45,6 +57,7 @@ fn builder(
     url: &str,
     bounds: Bounds,
     sink: Option<EventSink>,
+    proxy_port: Option<u16>,
 ) -> WebViewBuilder<'static> {
     let report = move |event: PageEvent, id: &str| {
         if let Some(sink) = &sink {
@@ -59,7 +72,7 @@ fn builder(
     let (on_load, load_id) = (report.clone(), id.to_owned());
     let (on_title, title_id) = (report.clone(), id.to_owned());
     let (on_terminate, terminate_id) = (report, id.to_owned());
-    WebViewBuilder::new()
+    let mut wb = WebViewBuilder::new()
         .with_url(url)
         .with_bounds(rect(bounds))
         // A non-persistent WKWebsiteDataStore: nothing shared with GitPulse's
@@ -99,9 +112,16 @@ fn builder(
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
         })
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+    if let Some(port) = proxy_port {
+        wb = wb.with_proxy_config(ProxyConfig::Http(ProxyEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port: port.to_string(),
+        }));
+    }
     // No download handler: wry cancels a navigation that asks to download
     // when none is installed (`wkwebview/navigation.rs`).
+    wb
 }
 
 /// Opens pane `id` on `window` at `bounds`, showing `url`, reporting its page
@@ -125,11 +145,29 @@ pub fn open(
                 return Err(BrowserError::TooMany);
             }
         }
+        let proxy = if macos_supports_proxy_config() {
+            Some(
+                LoopbackProxy::start(id.to_owned(), sink.clone()).map_err(|e| {
+                    BrowserError::Native(format!("could not start loopback egress proxy: {e}"))
+                })?,
+            )
+        } else {
+            static WARN_ONCE: Once = Once::new();
+            WARN_ONCE.call_once(|| {
+                log::warn!(
+                    target: "browser",
+                    "macOS 14.0+ is required for WKWebsiteDataStore.proxyConfigurations; \
+                     subresource egress proxy is disabled on this OS version"
+                );
+            });
+            None
+        };
+        let proxy_port = proxy.as_ref().map(LoopbackProxy::port);
         // tao's window handle is the window's *current* content view, read on
         // every call (`tao/src/platform_impl/macos/window.rs`, `ns_view`), so
         // the pane lands beside Tauri's webview even after wry has replaced the
         // content view with its own parent view.
-        let webview = builder(id, url.as_str(), bounds, sink)
+        let webview = builder(id, url.as_str(), bounds, sink, proxy_port)
             .build_as_child(window)
             .map_err(|e| BrowserError::Native(format!("could not build the webview: {e}")))?;
         {
@@ -138,7 +176,13 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneEntry {
+                webview,
+                _proxy: proxy,
+            },
+        );
         Ok(())
     })
 }
@@ -146,7 +190,13 @@ pub fn open(
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| f(&entry.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,10 +228,10 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match entry {
+        Some(entry) => {
+            drop(entry);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
@@ -191,8 +241,8 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
+    let panes: Vec<PaneEntry> =
+        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, entry)| entry).collect());
     let count = panes.len();
     drop(panes);
     Ok(count)
