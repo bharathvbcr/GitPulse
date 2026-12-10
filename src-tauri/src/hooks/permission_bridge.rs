@@ -81,7 +81,7 @@ struct PermissionRequestHookOutput {
     hook_specific_output: PermissionRequestSpecificOutput,
 }
 
-fn wait_limit(requested: Option<&str>) -> Duration {
+pub(crate) fn wait_limit(requested: Option<&str>) -> Duration {
     requested
         .and_then(|ms| ms.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
@@ -168,7 +168,7 @@ pub fn run(input: &HookInput) -> Option<String> {
     if !is_trusted_repo_cwd(&input.cwd) {
         return None;
     }
-    let wait = wait_limit(crate::env_compat::var_compat(WAIT_ENV, LEGACY_WAIT_ENV).as_deref());
+    let wait = wait_limit(super::ctx_env_compat(WAIT_ENV, LEGACY_WAIT_ENV).as_deref());
     let socket_path = default_socket_path()?;
     run_against_socket_with_trust_check(input, &socket_path, wait, is_trusted_repo_cwd)
 }

@@ -267,10 +267,10 @@ struct Budget {
     commands: usize,
 }
 
-type EnvFn = fn(&str) -> Option<String>;
+type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn process_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
+    super::ctx_env_var(name)
 }
 
 struct Pending {
@@ -287,7 +287,7 @@ struct Lexer<'a> {
     i: usize,
     depth: usize,
     budget: &'a mut Budget,
-    env: EnvFn,
+    env: EnvFn<'a>,
     pending: Vec<Pending>,
     /// The `( … )` groups open at this point, and the next id to hand out.
     groups: Vec<u32>,
@@ -298,7 +298,7 @@ fn parse_script(
     src: &str,
     depth: usize,
     budget: &mut Budget,
-    env: EnvFn,
+    env: EnvFn<'_>,
 ) -> Result<Vec<Pipeline>, String> {
     if depth > MAX_DEPTH {
         return Err(format!("commands nested more than {MAX_DEPTH} deep"));
@@ -879,7 +879,7 @@ fn substitutions(
     text: &str,
     depth: usize,
     budget: &mut Budget,
-    env: EnvFn,
+    env: EnvFn<'_>,
 ) -> Result<Vec<Vec<Pipeline>>, String> {
     if !text.contains("$(") && !text.contains('`') {
         return Ok(Vec::new());
@@ -1169,7 +1169,14 @@ fn contains_kill(command: &str) -> bool {
 
 /// Reads `command` and finds every invocation that sends a signal.
 pub(crate) fn plan(command: &str) -> Plan {
-    plan_with(command, process_env, Dialect::host())
+    plan_with(command, &process_env, Dialect::host())
+}
+
+/// Reads `command` using an explicit [`super::CallerContext`] environment
+/// snapshot rather than process-global `std::env`.
+pub(crate) fn plan_with_context(command: &str, ctx: &super::CallerContext) -> Plan {
+    let env_lookup = |name: &str| ctx.env_var(name);
+    plan_with(command, &env_lookup, Dialect::host())
 }
 
 /// Every simple command `command` runs, as its words after quoting: the
@@ -1186,7 +1193,7 @@ pub(super) fn command_words(command: &str) -> Option<Vec<Vec<String>>> {
         return None;
     }
     let mut budget = Budget { commands: 0 };
-    let script = parse_script(command, 0, &mut budget, process_env).ok()?;
+    let script = parse_script(command, 0, &mut budget, &process_env).ok()?;
     let mut out = Vec::new();
     collect_words(&script, &mut out);
     Some(out)
@@ -1203,7 +1210,7 @@ fn collect_words(script: &[Pipeline], out: &mut Vec<Vec<String>>) {
     }
 }
 
-fn plan_with(command: &str, env: EnvFn, dialect: Dialect) -> Plan {
+fn plan_with(command: &str, env: EnvFn<'_>, dialect: Dialect) -> Plan {
     let mut plan = Plan::default();
     if command.len() > MAX_COMMAND_BYTES {
         if contains_kill(command) {
@@ -1247,7 +1254,7 @@ fn plan_with(command: &str, env: EnvFn, dialect: Dialect) -> Plan {
 struct Cx<'a> {
     plan: &'a mut Plan,
     budget: &'a mut Budget,
-    env: EnvFn,
+    env: EnvFn<'a>,
     dialect: Dialect,
     /// What the line spells out as words, for the pid lists a `kill` is given.
     spelled: Spelled,
@@ -3907,11 +3914,21 @@ fn read_pidfile(path: &str) -> Result<i32, String> {
 
 /// Reads the process table and what `plan` needs beside it.
 pub(crate) fn gather(plan: &Plan) -> Result<Facts, String> {
+    let self_pid = super::active_caller_context()
+        .and_then(|ctx| ctx.caller_pid)
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or_else(|| i32::try_from(std::process::id()).unwrap_or(-1));
+    gather_with_self_pid(plan, self_pid)
+}
+
+/// Reads the process table with an explicit `self_pid` (the thin client's PID
+/// when executed inside the hook daemon).
+pub(crate) fn gather_with_self_pid(plan: &Plan, self_pid: i32) -> Result<Facts, String> {
     let table = signal_table()?;
     let mut facts = Facts {
         me_uid: table.me_uid,
         me_euid: effective_uid(),
-        self_pid: i32::try_from(std::process::id()).unwrap_or(-1),
+        self_pid,
         rows: table.rows,
         ..Facts::default()
     };
@@ -5160,10 +5177,18 @@ fn finish(plan: &Plan, verdicts: Vec<Verdict>) -> HookOutput {
 
 /// The answer for a plan: gathers what it needs, then decides.
 fn answer(plan: &Plan) -> HookOutput {
+    let self_pid = super::active_caller_context()
+        .and_then(|ctx| ctx.caller_pid)
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or_else(|| i32::try_from(std::process::id()).unwrap_or(-1));
+    answer_with_self_pid(plan, self_pid)
+}
+
+fn answer_with_self_pid(plan: &Plan, self_pid: i32) -> HookOutput {
     if !plan.needs_table() {
         return decide(plan, &Facts::default());
     }
-    match gather(plan) {
+    match gather_with_self_pid(plan, self_pid) {
         Ok(facts) => decide(plan, &facts),
         Err(why) => unread(plan, &why),
     }
@@ -5199,7 +5224,27 @@ fn unread(plan: &Plan, why: &str) -> HookOutput {
 /// planning as well as deciding: the host's own hook timeout is longer than
 /// this, and a host that times a guard out runs the command unguarded.
 pub(crate) fn run(input: &HookInput) -> HookOutput {
+    if let Some(ctx) = super::active_caller_context() {
+        return run_with_context(input, &ctx);
+    }
     guarded(&input.command, GUARD_BUDGET, plan, answer)
+}
+
+/// [`run`] with an explicit [`super::CallerContext`] so the guard expands
+/// `$HOME`/`$USER`/`$LOGNAME` from the caller's environment snapshot and
+/// evaluates process lineage from the caller's PID instead of the daemon's.
+pub(crate) fn run_with_context(input: &HookInput, ctx: &super::CallerContext) -> HookOutput {
+    let plan_ctx = ctx.clone();
+    let self_pid = ctx
+        .caller_pid
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or_else(|| i32::try_from(std::process::id()).unwrap_or(-1));
+    guarded(
+        &input.command,
+        GUARD_BUDGET,
+        move |cmd| plan_with_context(cmd, &plan_ctx),
+        move |p| answer_with_self_pid(p, self_pid),
+    )
 }
 
 /// [`run`] with its budget, planner and answerer named. One deadline spans
@@ -5302,8 +5347,8 @@ mod tests {
     /// The tests below that do not name a dialect read the macOS tools, so
     /// they mean the same on every host the suite runs on. The Linux tools
     /// are read with [`Dialect::Procps`] explicitly.
-    fn plan_with(command: &str, env: EnvFn) -> Plan {
-        super::plan_with(command, env, Dialect::Bsd)
+    fn plan_with(command: &str, env: fn(&str) -> Option<String>) -> Plan {
+        super::plan_with(command, &env, Dialect::Bsd)
     }
 
     fn parse_pgrep(args: &[Word], pkill: bool) -> Parsed<PgrepSpec> {
@@ -5442,12 +5487,12 @@ mod tests {
     }
 
     fn run_on(dialect: Dialect, command: &str, facts: &Facts) -> HookOutput {
-        decide(&super::plan_with(command, fake_env, dialect), facts)
+        decide(&super::plan_with(command, &fake_env, dialect), facts)
     }
 
     /// What the first invocation in `command` reaches, read as `dialect` does.
     fn pids_in(dialect: Dialect, command: &str, facts: &Facts) -> Vec<i32> {
-        let plan = super::plan_with(command, fake_env, dialect);
+        let plan = super::plan_with(command, &fake_env, dialect);
         let reach = match &plan.findings.first().map(|f| &f.sel) {
             Some(Sel::Pgrep(spec)) => eval_pgrep(spec, facts),
             Some(Sel::Killall(spec)) => eval_killall(spec, facts),
@@ -5461,7 +5506,7 @@ mod tests {
 
     /// The selection the first invocation in `command` was read as.
     fn sel_in(dialect: Dialect, command: &str) -> Option<Sel> {
-        super::plan_with(command, fake_env, dialect)
+        super::plan_with(command, &fake_env, dialect)
             .findings
             .into_iter()
             .next()

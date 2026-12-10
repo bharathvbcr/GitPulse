@@ -127,22 +127,14 @@ fn strip_host_agy_flag(raw_args: &[String]) -> (bool, Vec<String>) {
 /// Runs one hook invocation and returns its exit code, which
 /// [`hooks::diagnostic`] fixes at 0 for every outcome it reports.
 fn decide() -> i32 {
-    waylode_lib::logging::init();
-    waylode_lib::logging::install_panic_hook();
-    // A host that decides a hook has taken too long kills it, and the git or
-    // harness subprocess a check was in the middle of would otherwise carry
-    // on unattached. The cost is one pipe and one thread, well under the
-    // startup this file is written to protect. Not logged at startup like the
-    // servers do: stderr is the host's debug channel and a line on every
-    // matching tool call would drown the ones that matter.
-    let _ = waylode_lib::procguard::install_signal_handlers();
-
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (flag_is_agy, args) = strip_host_agy_flag(&raw_args);
 
     let antigravity_env = flag_is_agy || hooks::is_antigravity_env();
 
     let Some(subcommand) = args.first().cloned() else {
+        waylode_lib::logging::init_for_headless_tick();
+        waylode_lib::logging::install_panic_hook();
         // Exit 2, the host's "block", not 0: a host that does not know the
         // exec form's `args` field (the Windows settings copy uses it) would
         // start this binary with no arguments, and exit 0 there would read as
@@ -175,11 +167,21 @@ fn decide() -> i32 {
         return 0;
     }
 
+    #[cfg(unix)]
+    if subcommand == "daemon" {
+        return hooks::daemon::run_cli(&args[1..]);
+    }
+
     if subcommand == "term" {
+        waylode_lib::logging::init_for_headless_tick();
+        waylode_lib::logging::install_panic_hook();
+        let _ = waylode_lib::procguard::install_signal_handlers();
         return run_term_cli(&args[1..]);
     }
 
     if !SUBCOMMANDS.contains(&subcommand.as_str()) {
+        waylode_lib::logging::init_for_headless_tick();
+        waylode_lib::logging::install_panic_hook();
         log::warn!(target: "hook", "unknown hook subcommand {subcommand:?}; no decision");
         if antigravity_env {
             emit("{}\n".to_string());
@@ -187,22 +189,93 @@ fn decide() -> i32 {
         return 0;
     }
 
+    // `notify` takes the matcher's name as a second argument, because a
+    // `Notification` payload does not say which matcher routed it. It is taken
+    // first because it also decides whether stdin is read at all.
+    let argument = args.get(1).cloned();
+
+    // Thin-client fast path on Unix: route eligible subcommands to the
+    // persistent local-socket hook daemon BEFORE initializing durable logging
+    // (`waylode-hook.log.lock`), `procguard-shutdown` threads, or
+    // `BoundedOutput` writer threads.
+    #[cfg(unix)]
+    let cached_stdin: Option<Vec<u8>> = if hooks::daemon::is_eligible_subcommand(&subcommand) {
+        use std::os::unix::io::AsRawFd;
+        match hooks::daemon::try_remote_default(&subcommand, argument.as_deref(), flag_is_agy) {
+            hooks::daemon::ClientOutcome::Handled {
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                if !stderr.is_empty() {
+                    let _ = hooks::daemon::write_fd_bounded(
+                        io::stderr().as_raw_fd(),
+                        stderr.as_bytes(),
+                        std::time::Duration::from_secs(1),
+                    );
+                }
+                if !stdout.is_empty() {
+                    let _ = hooks::daemon::write_fd_bounded(
+                        io::stdout().as_raw_fd(),
+                        stdout.as_bytes(),
+                        std::time::Duration::from_secs(1),
+                    );
+                }
+                return exit_code;
+            }
+            hooks::daemon::ClientOutcome::TimedOut => {
+                if antigravity_env {
+                    let _ = hooks::daemon::write_fd_bounded(
+                        io::stdout().as_raw_fd(),
+                        b"{}\n",
+                        std::time::Duration::from_secs(1),
+                    );
+                }
+                return 0;
+            }
+            hooks::daemon::ClientOutcome::FallbackLocal {
+                cached_stdin,
+                spawn_daemon,
+            } => {
+                if spawn_daemon {
+                    hooks::daemon::maybe_spawn_detached_daemon();
+                }
+                cached_stdin
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let cached_stdin: Option<Vec<u8>> = None;
+
+    // Local one-shot fallback (or special-contract mode such as worktree hooks,
+    // or Windows): use lazy headless-tick logging so clean invocations avoid
+    // eager log-file locking, and install signal handlers once.
+    waylode_lib::logging::init_for_headless_tick();
+    waylode_lib::logging::install_panic_hook();
+    // A host that decides a hook has taken too long kills it, and the git or
+    // harness subprocess a check was in the middle of would otherwise carry
+    // on unattached. Not logged at startup like the servers do: stderr is the
+    // host's debug channel and a line on every matching tool call would drown
+    // the ones that matter.
+    let _ = waylode_lib::procguard::install_signal_handlers();
+
     // An unparseable payload is reported on stderr and dropped. Guessing at a
     // decision from input we could not read would be the worst of both worlds:
     // neither a check that ran nor an admission that one did not. Exiting 0
     // with no stdout leaves the host's own permission flow exactly as it was
     // (or `"{}"` on Antigravity, which never accepts empty stdout).
-    //
-    // `notify` takes the matcher's name as a second argument, because a
-    // `Notification` payload does not say which matcher routed it. It is taken
-    // first because it also decides whether stdin is read at all.
-    let argument = args.get(1).cloned();
     let worktree_hook =
         [hooks::worktree::CREATE, hooks::worktree::REMOVE].contains(&subcommand.as_str());
     if worktree_hook {
         hooks::worktree::begin();
     }
-    let mut input = match hooks::read_for(&subcommand, argument.as_deref(), io::stdin()) {
+    let read_result = match cached_stdin {
+        Some(bytes) => hooks::read_for(&subcommand, argument.as_deref(), io::Cursor::new(bytes)),
+        None => hooks::read_for(&subcommand, argument.as_deref(), io::stdin()),
+    };
+    let mut input = match read_result {
         Ok(input) => input,
         Err(error) => {
             log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");

@@ -57,6 +57,8 @@ use crate::harness::{self, PolicyStatus, ScopedVerdict};
 use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
+#[cfg(unix)]
+pub mod daemon;
 pub mod deliver;
 mod heavy_commands;
 pub mod lease_env;
@@ -122,6 +124,276 @@ pub const HOST_TIMEOUT_MARGIN: Duration = Duration::from_secs(2);
 
 static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// Environment variables captured from the thin-client hook process and sent to
+/// the persistent hook daemon so request execution is completely isolated from
+/// the daemon's own process environment.
+pub const CAPTURED_ENV_VARS: &[&str] = &[
+    HOST_ENV,
+    LEGACY_HOST_ENV,
+    AGENT_KIND_ENV,
+    LEGACY_AGENT_KIND_ENV,
+    "PLUGIN_ROOT",
+    crate::alerts::bridge::SESSION_ENV,
+    crate::alerts::bridge::LEGACY_SESSION_ENV,
+    crate::alerts::bridge::SOCKET_ENV,
+    crate::alerts::bridge::LEGACY_SOCKET_ENV,
+    crate::sysload::RUN_ID_ENV,
+    crate::sysload::LEGACY_RUN_ID_ENV,
+    deliver::EXTERNAL_OPT_IN_ENV,
+    deliver::LEGACY_EXTERNAL_OPT_IN_ENV,
+    deliver::WAIT_ENV,
+    deliver::LEGACY_WAIT_ENV,
+    permission_bridge::WAIT_ENV,
+    permission_bridge::LEGACY_WAIT_ENV,
+    "WAYLODE_LEASE_BIN",
+    "GITPULSE_LEASE_BIN",
+    "CLAUDE_ENV_FILE",
+    "ANTIGRAVITY_HOME",
+    crate::agent_env::ANTIGRAVITY_EDITOR_APP_ROOT,
+    "MAC_HEAVY_LABEL",
+    "HOME",
+    "USER",
+    "LOGNAME",
+];
+
+/// Caller-scoped process identity, environment snapshot, and deadline budget
+/// forwarded from a thin-client `waylode-hook` invocation to the persistent
+/// hook daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct CallerContext {
+    /// Thin-client process ID (`std::process::id()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_pid: Option<u32>,
+    /// Thin-client parent process ID (`getppid()` on Unix), preserving exact
+    /// ancestor-PID resolution in [`agent_pid_above_hook`] and [`signal_guard`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_ppid: Option<u32>,
+    /// Snapshot of hook-relevant environment variables from the caller process.
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// When `true`, environment lookups read strictly from [`Self::env`] and
+    /// never fall back to the daemon's process-global `std::env`.
+    #[serde(default)]
+    pub has_env_snapshot: bool,
+    /// Caller's working directory, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Monotonic order stamp captured at thin-client entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_seq: Option<u64>,
+    /// Remaining wall-clock budget in milliseconds from the caller's [`TOTAL_BUDGET`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_budget_ms: Option<u64>,
+}
+
+impl CallerContext {
+    /// Captures the current process's PID, PPID, working directory, entry
+    /// sequence, remaining [`TOTAL_BUDGET`], and hook-relevant environment
+    /// variables for forwarding to the hook daemon.
+    pub fn capture_current() -> Self {
+        let mut env = std::collections::BTreeMap::new();
+        for &key in CAPTURED_ENV_VARS {
+            if let Some(val) = std::env::var_os(key) {
+                if let Some(s) = val.to_str() {
+                    env.insert(key.to_string(), s.to_string());
+                }
+            }
+        }
+        #[cfg(unix)]
+        let caller_ppid = {
+            // SAFETY: `getppid` has no preconditions and cannot fail.
+            let ppid = unsafe { libc::getppid() };
+            (ppid > 0).then_some(ppid as u32)
+        };
+        #[cfg(not(unix))]
+        let caller_ppid = None;
+
+        let remaining_budget_ms =
+            remaining_total_budget().map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+
+        Self {
+            caller_pid: Some(std::process::id()),
+            caller_ppid,
+            env,
+            has_env_snapshot: true,
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
+            entry_seq: entry_seq(),
+            remaining_budget_ms,
+        }
+    }
+
+    /// Reads a single environment variable from this caller context. When
+    /// [`Self::has_env_snapshot`] is true, never falls back to `std::env`.
+    pub fn env_var(&self, key: &str) -> Option<String> {
+        if self.has_env_snapshot {
+            self.env.get(key).filter(|v| !v.is_empty()).cloned()
+        } else {
+            std::env::var(key).ok().filter(|v| !v.is_empty())
+        }
+    }
+
+    /// Reads a primary/legacy environment variable pair from this caller context.
+    pub fn env_compat(&self, primary: &str, legacy: &str) -> Option<String> {
+        if self.has_env_snapshot {
+            self.env
+                .get(primary)
+                .filter(|v| !v.is_empty())
+                .or_else(|| self.env.get(legacy).filter(|v| !v.is_empty()))
+                .cloned()
+        } else {
+            crate::env_compat::var_compat(primary, legacy)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RequestScope {
+    context: std::sync::Arc<CallerContext>,
+    /// Synthetic start instant computed so `TOTAL_BUDGET.saturating_sub(started.elapsed())`
+    /// equals the caller's remaining budget, or `None` when unbounded.
+    deadline: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static REQUEST_SCOPE: std::cell::RefCell<Option<RequestScope>> = const { std::cell::RefCell::new(None) };
+}
+
+struct RequestScopeGuard {
+    previous: Option<RequestScope>,
+}
+
+impl Drop for RequestScopeGuard {
+    fn drop(&mut self) {
+        REQUEST_SCOPE.with(|slot| {
+            *slot.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+fn enter_request_scope(scope: Option<RequestScope>) -> RequestScopeGuard {
+    let previous = REQUEST_SCOPE.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), scope));
+    RequestScopeGuard { previous }
+}
+
+fn current_request_scope() -> Option<RequestScope> {
+    REQUEST_SCOPE.with(|slot| slot.borrow().clone())
+}
+
+/// Runs `f` with `ctx` and an optional wall-clock `deadline` bound to the
+/// current thread (and propagated to any [`within_budget_typed`] worker threads
+/// spawned inside `f`).
+pub fn with_request_context<R>(
+    ctx: &CallerContext,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let effective_deadline = deadline.or_else(|| {
+        ctx.remaining_budget_ms
+            .map(|ms| std::time::Instant::now() + Duration::from_millis(ms).min(TOTAL_BUDGET))
+    });
+    let scope = RequestScope {
+        context: std::sync::Arc::new(ctx.clone()),
+        deadline: effective_deadline,
+    };
+    let _guard = enter_request_scope(Some(scope));
+    f()
+}
+
+/// What remains of [`TOTAL_BUDGET`] for the current process or active request.
+pub fn remaining_total_budget() -> Option<Duration> {
+    if let Some(deadline) =
+        REQUEST_SCOPE.with(|slot| slot.borrow().as_ref().and_then(|s| s.deadline))
+    {
+        return Some(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
+    STARTED
+        .get()
+        .copied()
+        .map(|started| TOTAL_BUDGET.saturating_sub(started.elapsed()))
+}
+
+/// Effective start instant for callers that pass `Option<Instant>` to budget
+/// helpers (`load_gate`, `record_op_by_app`): derives a synthetic start from
+/// the active request deadline when running inside the daemon.
+pub(crate) fn effective_started() -> Option<std::time::Instant> {
+    if let Some(deadline) =
+        REQUEST_SCOPE.with(|slot| slot.borrow().as_ref().and_then(|s| s.deadline))
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let elapsed = TOTAL_BUDGET.saturating_sub(remaining);
+        return std::time::Instant::now().checked_sub(elapsed);
+    }
+    STARTED.get().copied()
+}
+
+/// Reads an environment variable from the active [`CallerContext`] if one is
+/// bound to this thread, otherwise from `std::env`.
+pub(crate) fn ctx_env_var(name: &str) -> Option<String> {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.env_var(name);
+    }
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Reads an `OsString` environment variable from the active [`CallerContext`]
+/// if one is bound to this thread, otherwise from `std::env::var_os`.
+pub(crate) fn ctx_env_var_os(name: &str) -> Option<std::ffi::OsString> {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.env_var(name).map(std::ffi::OsString::from);
+    }
+    std::env::var_os(name)
+}
+
+/// Reads a primary/legacy environment variable pair from the active
+/// [`CallerContext`] if bound, otherwise via [`crate::env_compat::var_compat`].
+pub(crate) fn ctx_env_compat(primary: &str, legacy: &str) -> Option<String> {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.env_compat(primary, legacy);
+    }
+    crate::env_compat::var_compat(primary, legacy)
+}
+
+/// Reads a primary/legacy `OsString` pair from the active [`CallerContext`] if
+/// bound, otherwise via [`crate::env_compat::var_os_compat`].
+pub(crate) fn ctx_env_os_compat(primary: &str, legacy: &str) -> Option<std::ffi::OsString> {
+    if let Some(scope) = current_request_scope() {
+        return scope
+            .context
+            .env_compat(primary, legacy)
+            .map(std::ffi::OsString::from);
+    }
+    crate::env_compat::var_os_compat(primary, legacy)
+}
+
+/// Checks whether a primary/legacy boolean env var is truthy (`1`, `true`,
+/// `yes`, `on`), reading from the active [`CallerContext`] if bound.
+pub(crate) fn ctx_env_is_truthy_compat(primary: &str, legacy: &str) -> bool {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.env_compat(primary, legacy).is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+    }
+    crate::env_compat::is_truthy_compat(primary, legacy)
+}
+
+/// Caller's current working directory, preferring the active [`CallerContext`].
+pub(crate) fn ctx_current_dir() -> Option<PathBuf> {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.cwd.as_deref().map(PathBuf::from);
+    }
+    std::env::current_dir().ok()
+}
+
+/// Active caller context on the current thread, if any.
+pub(crate) fn active_caller_context() -> Option<std::sync::Arc<CallerContext>> {
+    current_request_scope().map(|s| s.context)
+}
+
 /// Starts the one deadline. Called first thing in `main`; later calls keep the
 /// first instant. A process that never calls it (the unit tests, the library
 /// embedded elsewhere) is bounded by [`BUDGET`] per wait only.
@@ -146,6 +418,9 @@ static ENTRY_SEQ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 /// The `seq` a report carries: the entry stamp, when there is a usable one.
 /// Zero is what a failed clock reads as, and orders nothing.
 fn entry_seq() -> Option<u64> {
+    if let Some(scope) = current_request_scope() {
+        return scope.context.entry_seq.filter(|seq| *seq > 0);
+    }
     #[cfg(unix)]
     {
         ENTRY_SEQ.get().copied().filter(|seq| *seq > 0)
@@ -158,6 +433,11 @@ fn entry_seq() -> Option<u64> {
 
 /// `budget`, cut to what is left of [`TOTAL_BUDGET`] since `started`.
 fn clamp_to_total(budget: Duration, started: Option<std::time::Instant>) -> Duration {
+    if let Some(deadline) =
+        REQUEST_SCOPE.with(|slot| slot.borrow().as_ref().and_then(|s| s.deadline))
+    {
+        return budget.min(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
     match started {
         Some(started) => budget.min(TOTAL_BUDGET.saturating_sub(started.elapsed())),
         None => budget,
@@ -275,10 +555,9 @@ pub const LEGACY_HOST_ENV: &str = "GITPULSE_HOST";
 /// running under an Antigravity plugin or hosted `agy` session, so early-exit /
 /// stdin-error paths still emit `"{}"` rather than 0-byte stdout.
 pub fn is_antigravity_env() -> bool {
-    crate::env_compat::var_compat(HOST_ENV, LEGACY_HOST_ENV).as_deref() == Some("antigravity")
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV).as_deref()
-            == Some("agy")
-        || std::env::var_os("PLUGIN_ROOT").is_some_and(|p| {
+    ctx_env_compat(HOST_ENV, LEGACY_HOST_ENV).as_deref() == Some("antigravity")
+        || ctx_env_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV).as_deref() == Some("agy")
+        || ctx_env_var_os("PLUGIN_ROOT").is_some_and(|p| {
             let s = p.to_string_lossy();
             s.contains("waylode-agy")
                 || s.contains("gitpulse-agy")
@@ -2605,6 +2884,13 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
     command_gate_call(input, |job| within_budget(BUDGET, job))
 }
 
+/// [`run_command_gate`] with an explicit [`CallerContext`] so daemon workers
+/// evaluate `signal_guard` and `load_gate` against the thin client's PID,
+/// environment snapshot, and remaining deadline rather than daemon globals.
+pub fn run_command_gate_with_context(input: &HookInput, ctx: &CallerContext) -> HookOutput {
+    with_request_context(ctx, None, || run_command_gate(input))
+}
+
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
 /// initial `command`, or `send` input line) using the exact same [`signal_guard`]
 /// and [`command_gate_with`] path as interactive `PreToolUse` hooks, with bypass
@@ -2689,7 +2975,13 @@ fn command_gate_call_with_steward(
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
-    let guard = under_bypass(input, signal_guard::run(input));
+    let guard = under_bypass(
+        input,
+        match active_caller_context() {
+            Some(ctx) => signal_guard::run_with_context(input, &ctx),
+            None => signal_guard::run(input),
+        },
+    );
     if signal_guard::refuses(&guard) {
         return guard;
     }
@@ -4502,7 +4794,7 @@ fn record_op_by_app(root: &str, input: &HookInput) -> OpRecordAttempt {
             OP_RECORD_REACH,
             crate::desktop::instance::OP_RECORD_DEADLINE,
         ),
-        STARTED.get().copied(),
+        effective_started(),
     )
 }
 
@@ -5412,10 +5704,9 @@ fn run_session_brief_with(
     let load_line = {
         let route = lease_wrapper::route_session(
             &input.session_id,
-            std::env::var_os("CLAUDE_ENV_FILE").as_deref(),
+            ctx_env_var_os("CLAUDE_ENV_FILE").as_deref(),
             crate::tool_config::default_config_dir().as_deref(),
-            crate::env_compat::var_os_compat(lease_wrapper::BIN_ENV, lease_wrapper::LEGACY_BIN_ENV)
-                .is_some(),
+            ctx_env_os_compat(lease_wrapper::BIN_ENV, lease_wrapper::LEGACY_BIN_ENV).is_some(),
         );
         format!("{load_line}; {}", route.describe())
     };
@@ -5472,8 +5763,7 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
         return;
     }
     let agent = if input.is_antigravity()
-        || crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
-            .is_some_and(|kind| kind == "agy")
+        || ctx_env_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV).is_some_and(|kind| kind == "agy")
     {
         "agy"
     } else {
@@ -5739,6 +6029,19 @@ pub fn identity() -> String {
 /// one, but not a hook subcommand: no host sends it and `dispatch` refuses it.
 pub const BINARY_MODES: [&str; 1] = ["lease"];
 
+/// [`dispatch`] with an explicit [`CallerContext`] and per-request deadline
+/// isolation, used by the persistent hook daemon so each concurrent request
+/// sees its own caller PID, parent PID, environment snapshot, and remaining
+/// [`TOTAL_BUDGET`].
+pub fn dispatch_with_context(
+    subcommand: &str,
+    argument: Option<&str>,
+    input: &HookInput,
+    ctx: &CallerContext,
+) -> Result<HookOutput, HookError> {
+    with_request_context(ctx, None, || dispatch(subcommand, argument, input))
+}
+
 /// Routes one parsed payload to its handler.
 ///
 /// An unknown subcommand is an `Err` for the binary to report on stderr; it is
@@ -5827,6 +6130,22 @@ fn agent_pid_above_hook(
 /// identity is recorded only when it describes the same observation as the start (see
 /// [`crate::workbench::process_birth::Stamp`]), so it is never paired with another process.
 fn parent_agent_process_identity() -> (Option<u32>, Option<u64>, Option<String>) {
+    if let Some(ctx) = active_caller_context() {
+        let Some(parent) = ctx.caller_ppid.filter(|&p| p > 1) else {
+            return (None, None, None);
+        };
+        let me = ctx.caller_pid.unwrap_or(parent);
+        let pid = agent_pid_above_hook(
+            me,
+            parent,
+            &crate::sysload::procscan::parent_of,
+            &crate::sysload::procscan::is_agent_process,
+        );
+        return match crate::workbench::process_birth::stamp(pid) {
+            Some(stamp) => (Some(pid), Some(stamp.start_ns), Some(stamp.identity)),
+            None => (Some(pid), None, None),
+        };
+    }
     if let Some((pid, start_ns, _kind)) =
         crate::sysload::procscan::ancestor_agent_process_identity()
     {
@@ -5870,7 +6189,7 @@ fn is_agy_ide_path(raw: &str) -> bool {
 }
 
 fn agy_home_looks_like_ide() -> bool {
-    std::env::var_os("ANTIGRAVITY_HOME").is_some_and(|raw| {
+    ctx_env_var_os("ANTIGRAVITY_HOME").is_some_and(|raw| {
         let s = raw.to_string_lossy();
         let trimmed = s.trim_end_matches(['/', '\\']);
         !trimmed.ends_with("antigravity-cli")
@@ -5879,7 +6198,7 @@ fn agy_home_looks_like_ide() -> bool {
 }
 
 fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) {
-    let env_kind = crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
+    let env_kind = ctx_env_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
         .map(|s| s.trim().to_ascii_lowercase());
     let provider = match env_kind.as_deref() {
         Some("codex") => "codex",
@@ -5899,7 +6218,7 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
     let surface = if session_env().is_some() {
         "terminal"
     } else if input.is_antigravity()
-        && (std::env::var_os(crate::agent_env::ANTIGRAVITY_EDITOR_APP_ROOT).is_some()
+        && (ctx_env_var_os(crate::agent_env::ANTIGRAVITY_EDITOR_APP_ROOT).is_some()
             || is_agy_ide_paths)
     {
         "ide"
@@ -6093,7 +6412,7 @@ fn upsert_hook_peer_on(
     workspace_paths: &[String],
 ) -> Option<String> {
     let branch = fast_head_branch(root);
-    let run_id = crate::env_compat::var_compat(
+    let run_id = ctx_env_compat(
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,
     )
@@ -6754,7 +7073,7 @@ const INJECTED_TRANSPORT: bool = true;
 /// The socket a report goes to: `GITPULSE_NOTIFY_SOCKET` when set, else the
 /// one in GitPulse's configuration directory (`None` with no such directory).
 fn socket_path_from_env() -> Option<std::path::PathBuf> {
-    match crate::env_compat::var_os_compat(
+    match ctx_env_os_compat(
         crate::alerts::bridge::SOCKET_ENV,
         crate::alerts::bridge::LEGACY_SOCKET_ENV,
     ) {
@@ -6869,7 +7188,7 @@ fn missed_reply(
 /// whitespace, path-traversal, bidi, or oversized `GITPULSE_SESSION_ID` neither
 /// stuffs an oversized report into the socket nor poisons `peers.json`.
 fn session_env() -> Option<String> {
-    crate::env_compat::var_compat(
+    ctx_env_compat(
         crate::alerts::bridge::SESSION_ENV,
         crate::alerts::bridge::LEGACY_SESSION_ENV,
     )
@@ -6994,7 +7313,7 @@ fn clip(text: &str, bytes: usize) -> &str {
 
 /// The JSON one report carries, matching `alerts::bridge::parse_report`.
 fn notify_payload(event: &crate::alerts::bridge::Event, input: &HookInput) -> String {
-    let agent = match crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV) {
+    let agent = match ctx_env_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV) {
         Some(kind)
             if crate::alerts::bridge::AGENTS
                 .iter()
@@ -7280,12 +7599,14 @@ fn within_budget_typed<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BudgetMiss> {
     let budget = clamp_to_total(budget, STARTED.get().copied());
+    let inherited_scope = current_request_scope();
     let (tx, rx) = mpsc::channel();
     // A send onto a dropped receiver is an error, not a panic, so the worker
     // outliving our patience cannot take the process down with it.
     thread::Builder::new()
         .name("gitpulse-hook-check".into())
         .spawn(move || {
+            let _scope_guard = inherited_scope.map(|s| enter_request_scope(Some(s)));
             #[cfg(test)]
             let started = crate::sysload::try_thread_cpu();
             let answer = work();

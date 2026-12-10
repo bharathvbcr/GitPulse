@@ -400,7 +400,7 @@ pub(super) fn brief_line(report: &SensorReport, snapshot: Option<&Snapshot>) -> 
 }
 
 fn is_heavy_lane_exempt() -> bool {
-    std::env::var_os("MAC_HEAVY_LABEL").is_some_and(|label| !label.is_empty())
+    super::ctx_env_var_os("MAC_HEAVY_LABEL").is_some_and(|label| !label.is_empty())
 }
 
 /// Active Manvi steward critical slowdown record for `cwd`, unless this call
@@ -445,7 +445,7 @@ pub(super) fn gather_live(cwd: &str) -> Gathered {
             lease: LeaseSource::Live,
             steward_throttle,
             relief,
-            terminal_session: crate::env_compat::var_compat(
+            terminal_session: super::ctx_env_compat(
                 crate::alerts::bridge::SESSION_ENV,
                 crate::alerts::bridge::LEGACY_SESSION_ENV,
             ),
@@ -464,11 +464,7 @@ pub(super) fn gather_live(cwd: &str) -> Gathered {
     live(
         availability_live(),
         exempt,
-        DiskFacts::from_settings(live_free_bytes(
-            cwd,
-            std::env::current_dir().ok(),
-            real_free,
-        )),
+        DiskFacts::from_settings(live_free_bytes(cwd, super::ctx_current_dir(), real_free)),
         steward_throttle,
         relief_live(),
     )
@@ -675,7 +671,7 @@ pub(super) fn judge_with_steward(
         input,
         gather,
         unclassified_steward,
-        super::STARTED.get().copied(),
+        super::effective_started(),
         |d| {
             if !d.is_zero() {
                 std::thread::sleep(d);
