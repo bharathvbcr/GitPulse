@@ -195,8 +195,6 @@ pub struct Built {
     #[allow(dead_code)]
     pub scratch: Scratch,
     pub bundle: PathBuf,
-    #[allow(dead_code)]
-    pub manifest: SnapshotManifest,
     pub commit: String,
 }
 
@@ -528,62 +526,6 @@ fn name_list(items: &[String]) -> String {
         text.push_str(&format!(" and {more} more"));
     }
     text
-}
-
-fn choose_base(repo: &Path, head: &str, remotes: &[String]) -> Result<String, LocalBundleError> {
-    if remotes.is_empty() {
-        return Ok(head.to_string());
-    }
-    let mut input = format!("{head}\n");
-    for tip in remotes {
-        input.push_str(&format!("^{tip}\n"));
-    }
-    let listing = git_with_stdin(
-        repo,
-        &hardened(&["rev-list", "--boundary", "--stdin"]),
-        input.as_bytes(),
-    )
-    .map_err(git_failed)?;
-    let listing = String::from_utf8_lossy(&listing);
-    let boundary: Vec<&str> = listing
-        .lines()
-        .filter_map(|line| line.strip_prefix('-'))
-        .map(str::trim)
-        .filter(|oid| is_hex_oid(oid))
-        .collect();
-    if boundary.is_empty() {
-        return Ok(head.to_string());
-    }
-    let mut ids = String::new();
-    for oid in &boundary {
-        ids.push_str(oid);
-        ids.push('\n');
-    }
-    let dated = git_with_stdin(
-        repo,
-        &hardened(&["log", "--no-walk=unsorted", "--format=%ct %H", "--stdin"]),
-        ids.as_bytes(),
-    )
-    .map_err(git_failed)?;
-    let dated = String::from_utf8_lossy(&dated);
-    let mut best: Option<(i64, &str)> = None;
-    for line in dated.lines() {
-        let Some((time, oid)) = line.split_once(' ') else {
-            continue;
-        };
-        let (Ok(time), true) = (time.parse::<i64>(), is_hex_oid(oid)) else {
-            continue;
-        };
-        let better = match best {
-            None => true,
-            Some((t, o)) => time > t || (time == t && oid < o),
-        };
-        if better {
-            best = Some((time, oid));
-        }
-    }
-    best.map(|(_, oid)| oid.to_string())
-        .ok_or_else(|| snapshot_refused("git did not describe the base commit"))
 }
 
 fn read_manifest(bundle: &Path) -> Result<SnapshotManifest, LocalBundleError> {
@@ -988,7 +930,6 @@ fn seed_skip_worktree(repo: &Path, index: &Path) -> Result<(), LocalBundleError>
 pub fn build_snapshot_into(
     repo: &Path,
     hidden: &str,
-    created_at_ms: u64,
     allow_empty: bool,
 ) -> Result<Option<Built>, LocalBundleError> {
     validate_ref_name(hidden).map_err(git_failed)?;
@@ -1000,7 +941,7 @@ pub fn build_snapshot_into(
         .map_err(git_failed)?
         .trim()
         .to_string();
-    let repo_key = repo_key(repo)?;
+    let _ = repo_key(repo)?;
     let branch = git_out(repo, &["symbolic-ref", "--short", "-q", "HEAD"])
         .ok()
         .map(|b| b.trim().to_string())
@@ -1008,7 +949,6 @@ pub fn build_snapshot_into(
         .unwrap_or_else(|| format!("detached-{}", &head[..12.min(head.len())]));
     validate_lane(repo, &branch).map_err(git_failed)?;
     let remotes = remote_tips(repo)?;
-    let base = choose_base(repo, &head, &remotes)?;
 
     let scratch = Scratch::new()?;
     let index = scratch.path().join("index");
@@ -1070,36 +1010,18 @@ pub fn build_snapshot_into(
 
     let built = (|| {
         check_for_secrets(repo, &commit, &remotes)?;
-        let bundle = bundle_in_scratch(repo, &scratch, &branch, &commit, &remotes)?;
-        let files = git_with_index(
-            repo,
-            &index,
-            &hardened(&["diff-tree", "-r", "--name-only", "-z", &base, &commit]),
-            b"",
-        )
-        .map_err(git_failed)?;
-        Ok::<_, LocalBundleError>((bundle, nul_split(&files).len()))
+        bundle_in_scratch(repo, &scratch, &branch, &commit, &remotes)
     })();
-    let (bundle, files_changed) = match built {
+    let bundle = match built {
         Ok(done) => done,
         Err(error) => {
             let _ = git_out(repo, &["update-ref", "-d", hidden]);
             return Err(error);
         }
     };
-    let manifest = SnapshotManifest {
-        format_version: FORMAT_VERSION,
-        source_repo_fingerprint: repo_key,
-        lane: branch,
-        base_oid: base,
-        tip_oid: commit.clone(),
-        created_at: crate::ledger::ids::iso8601_utc(created_at_ms),
-        files_changed: u32::try_from(files_changed).unwrap_or(u32::MAX),
-    };
     Ok(Some(Built {
         scratch,
         bundle,
-        manifest,
         commit,
     }))
 }

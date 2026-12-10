@@ -654,24 +654,9 @@ fn work_repos_of(
     ranked.into_iter().map(|(path, _, _)| path).collect()
 }
 
-/// The primary repository the work descendants of `pid` name, or `None` when
-/// no descendant yields repository evidence.
-#[allow(dead_code)]
-fn work_repo_of(
-    pid: i32,
-    children: &HashMap<i32, Vec<i32>>,
-    stop_pids: &std::collections::HashSet<i32>,
-    cwd_of: &dyn Fn(i32) -> Option<PathBuf>,
-    argv_of: &mut dyn FnMut(i32) -> Option<Vec<String>>,
-) -> Option<PathBuf> {
-    work_repos_of(pid, children, stop_pids, cwd_of, argv_of)
-        .into_iter()
-        .next()
-}
-
 /// The working directory and all discovered repository roots of each row, read
 /// once. The working directory is the OS's, except for an IDE-hosted session
-/// whose own directory is in no repository, which takes [`work_repo_of`] (and
+/// whose own directory is in no repository, which takes [`work_repos_of`] (and
 /// records every workspace root in `workspace_roots`). Reads arguments only,
 /// spawns nothing.
 fn session_cwds_and_roots(

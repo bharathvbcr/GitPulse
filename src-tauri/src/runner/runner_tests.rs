@@ -792,7 +792,7 @@ fn a_secret_in_the_working_tree_refuses_and_sends_nothing() {
 fn try_snapshot(
     repo: &Path,
 ) -> Result<Option<super::bundle::Built>, super::bundle::LocalBundleError> {
-    super::bundle::build_snapshot_into(repo, "refs/gitpulse/runner/test/env-names", 1, false)
+    super::bundle::build_snapshot_into(repo, "refs/gitpulse/runner/test/env-names", false)
 }
 
 /// The paths a built snapshot commit holds.

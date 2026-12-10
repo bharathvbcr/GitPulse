@@ -1552,17 +1552,6 @@ mod imp {
         }
     }
 
-    /// The `avg10` value of the `some` or `full` line of a PSI file.
-    #[allow(dead_code)]
-    pub(crate) fn psi_avg10(text: &str, kind: &str) -> Option<f64> {
-        let res = super::linux_pressure::parse_psi_resource(text)?;
-        match kind {
-            "some" => res.some.map(|m| m.avg10),
-            "full" => res.full.map(|m| m.avg10),
-            _ => None,
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn psi_level(text: &str) -> Option<Level> {
         let res = super::linux_pressure::parse_psi_resource(text)?;
