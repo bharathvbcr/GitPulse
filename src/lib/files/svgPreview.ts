@@ -1,4 +1,28 @@
-import { get, writable } from "svelte/store";
+import {
+  applyTextEdits,
+  escapeAttrValue,
+  findTagEnd,
+  isAsciiSpace,
+  isAttrNameStop,
+  type TextEdit,
+} from "./markupScan";
+import {
+  PREVIEW_SPLIT_HORIZONTAL_MIN_WIDTH,
+  PREVIEW_TOOLBAR_INLINE_MIN_WIDTH,
+  resolvePreviewLayout,
+  resolvePreviewSplitDirection,
+  type PreviewLayout,
+  type PreviewLayoutMode,
+  type PreviewSplitDirection,
+  type PreviewSplitLayoutChoice,
+  type PreviewToolbarLayout,
+} from "./previewLayout";
+import {
+  createPreviewModeStore,
+  MAX_PREVIEW_MODE_PATH,
+  PREVIEW_MODE_TTL_MS,
+  type PreviewViewModeRequest,
+} from "./previewModeStore";
 import {
   EXTERNAL_RESOURCE_URL_RE,
   isLocalAssetRef,
@@ -12,9 +36,9 @@ import type { FileBlob } from "./types";
 
 export type SvgViewMode = "preview" | "split" | "code";
 export type SvgCanvasSurface = "grid" | "dark-grid" | "light" | "dark";
-export type SvgSplitDirection = "horizontal" | "vertical";
-export type SvgToolbarLayout = "inline" | "stacked";
-export type SvgLayoutMode = "unmeasured" | "wide" | "compact";
+export type SvgSplitDirection = PreviewSplitDirection;
+export type SvgToolbarLayout = PreviewToolbarLayout;
+export type SvgLayoutMode = PreviewLayoutMode;
 export type SvgDimensionSource = "attributes" | "viewBox" | "default";
 export type SvgPreviewShortcutAction = "zoom-in" | "zoom-out" | "fit" | "actual" | "bounds";
 export type TerminalSvgTarget = TerminalFileTarget;
@@ -33,14 +57,14 @@ export const MAX_SVG_INLINED_IMAGES = 16;
 export const MAX_SVG_INLINED_IMAGE_BYTES = 256 * 1024;
 
 /** Maximum path length accepted for a mode-override navigation request. */
-export const MAX_SVG_MODE_PATH = 1024;
+export const MAX_SVG_MODE_PATH = MAX_PREVIEW_MODE_PATH;
 /** How long a one-shot SVG mode request remains collectable. */
-export const SVG_MODE_TTL_MS = 30_000;
+export const SVG_MODE_TTL_MS = PREVIEW_MODE_TTL_MS;
 
 /** Container width threshold for side-by-side vs stacked Split mode. */
-export const SVG_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
+export const SVG_SPLIT_HORIZONTAL_MIN_WIDTH = PREVIEW_SPLIT_HORIZONTAL_MIN_WIDTH;
 /** Container width threshold for inline vs stacked toolbar switcher. */
-export const SVG_TOOLBAR_INLINE_MIN_WIDTH = 560;
+export const SVG_TOOLBAR_INLINE_MIN_WIDTH = PREVIEW_TOOLBAR_INLINE_MIN_WIDTH;
 
 const DEFAULT_SVG_WIDTH = 300;
 const DEFAULT_SVG_HEIGHT = 150;
@@ -48,36 +72,11 @@ const MAX_FIT_AUTO_SCALE = 16;
 const LIGHT_CANVAS_INK = "#0f172a";
 const DARK_CANVAS_INK = "#f1f5f9";
 
-export interface SvgPreviewLayout {
-  readonly mode: SvgLayoutMode;
-  readonly splitDirection: SvgSplitDirection;
-  readonly toolbar: SvgToolbarLayout;
-}
+export type SvgPreviewLayout = PreviewLayout;
+export type SvgSplitLayoutChoice = PreviewSplitLayoutChoice;
 
 /** Resolves toolbar placement and split orientation from measured viewer width. */
-export function resolveSvgPreviewLayout(width: number): SvgPreviewLayout {
-  if (!Number.isFinite(width) || width <= 0) {
-    return {
-      mode: "unmeasured",
-      splitDirection: "horizontal",
-      toolbar: "inline",
-    };
-  }
-  const splitDirection: SvgSplitDirection =
-    width >= SVG_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: SvgToolbarLayout =
-    width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
-  return {
-    mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
-    splitDirection,
-    toolbar,
-  };
-}
-
-export interface SvgSplitLayoutChoice {
-  readonly direction: SvgSplitDirection;
-  readonly canToggle: boolean;
-}
+export const resolveSvgPreviewLayout: (width: number) => SvgPreviewLayout = resolvePreviewLayout;
 
 /**
  * Resolves the effective Split mode orientation from the measured viewer width
@@ -85,16 +84,10 @@ export interface SvgSplitLayoutChoice {
  * wide panes allow toggling between side-by-side (`horizontal`) and stacked
  * (`vertical`).
  */
-export function resolveSvgSplitDirection(
+export const resolveSvgSplitDirection: (
   width: number,
-  preferred: SvgSplitDirection = "horizontal",
-): SvgSplitLayoutChoice {
-  const canToggle = resolveSvgPreviewLayout(width).splitDirection === "horizontal";
-  return {
-    direction: canToggle ? preferred : "vertical",
-    canToggle,
-  };
-}
+  preferred?: SvgSplitDirection,
+) => SvgSplitLayoutChoice = resolvePreviewSplitDirection;
 
 /** True when `path` names an uncompressed SVG document (`.svg`). */
 export function isSvgFile(path: string | null | undefined): boolean {
@@ -312,146 +305,40 @@ export function resolveTerminalSvgCandidate(
 // One-shot right-click mode request & per-session remembered view mode store
 // ---------------------------------------------------------------------------
 
-export interface SvgViewModeRequest {
-  readonly repo: string | null;
-  readonly path: string;
-  readonly fallbackPath?: string;
-  readonly mode: SvgViewMode;
-  readonly at: number;
-  readonly nonce: number;
-}
+export type SvgViewModeRequest = PreviewViewModeRequest<SvgViewMode>;
 
-const pendingMode = writable<SvgViewModeRequest | null>(null);
-let nextModeNonce = 1;
+const svgModeStore = createPreviewModeStore<SvgViewMode>({
+  isSupportedFile: isSvgFile,
+  maxPathLength: MAX_SVG_MODE_PATH,
+  ttlMs: SVG_MODE_TTL_MS,
+});
 
 /** Subscribe-only view so mounted viewers react to right-click open requests. */
-export const svgViewModeRequest = { subscribe: pendingMode.subscribe };
-
-function normalizeRepoKey(repo: string | null | undefined): string | null {
-  if (!repo) return null;
-  const normalized = repo.trim().replace(/[\\/]+$/, "");
-  return normalized || null;
-}
-
-function normalizeRelativePath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
-
+export const svgViewModeRequest = svgModeStore.requestStore;
 /**
  * Records a one-shot request to open `path` in `mode` (`preview`, `split`, or `code`).
  * Carries a monotonic nonce so repeated right-clicks on an already-open file still apply.
  */
-export function requestSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: SvgViewMode,
-  now: number = Date.now(),
-  fallbackPath?: string,
-): boolean {
-  const cleanPath = normalizeRelativePath(path);
-  if (!cleanPath || cleanPath.length > MAX_SVG_MODE_PATH || !isSvgFile(cleanPath)) return false;
-  const cleanFallback = fallbackPath ? normalizeRelativePath(fallbackPath) : undefined;
-  pendingMode.set({
-    repo: normalizeRepoKey(repo),
-    path: cleanPath,
-    ...(cleanFallback && cleanFallback !== cleanPath && isSvgFile(cleanFallback)
-      ? { fallbackPath: cleanFallback }
-      : {}),
-    mode,
-    at: now,
-    nonce: nextModeNonce++,
-  });
-  return true;
-}
-
+export const requestSvgViewMode = svgModeStore.request;
 /** True when `request` is unexpired and names `(repo, path)`. */
-export function peekSvgViewModeMatch(
-  request: SvgViewModeRequest | null,
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): boolean {
-  if (!request || !path) return false;
-  if (now - request.at > SVG_MODE_TTL_MS) return false;
-  const cleanPath = normalizeRelativePath(path);
-  if (request.path !== cleanPath && request.fallbackPath !== cleanPath) return false;
-  const cleanRepo = normalizeRepoKey(repo);
-  if (request.repo && cleanRepo && request.repo !== cleanRepo) return false;
-  return true;
-}
-
+export const peekSvgViewModeMatch = svgModeStore.peekMatch;
 /**
  * Non-destructively matches a mode request for `(repo, path)` and returns its
  * `{ mode, nonce }`. Mounted viewers track their own `lastHandledNonce` so
  * concurrently mounted hosts (`FileViewer` + `TerminalFilePane`) never steal
  * a right-click request from one another while one is still loading its blob.
  */
-export function matchSvgViewMode(
-  request: SvgViewModeRequest | null,
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): { readonly mode: SvgViewMode; readonly nonce: number } | null {
-  if (!request) return null;
-  if (now - request.at > SVG_MODE_TTL_MS) return null;
-  if (!peekSvgViewModeMatch(request, repo, path, now)) return null;
-  return { mode: request.mode, nonce: request.nonce };
-}
-
+export const matchSvgViewMode = svgModeStore.match;
 /** Clears the pending mode request when it matches `(repo, path)` or has expired. */
-export function clearSvgViewModeIfMatches(
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): void {
-  const current = get(pendingMode);
-  if (!current) return;
-  if (now - current.at > SVG_MODE_TTL_MS || peekSvgViewModeMatch(current, repo, path, now)) {
-    pendingMode.set(null);
-  }
-}
-
+export const clearSvgViewModeIfMatches = svgModeStore.clearIfMatches;
 /** Clears any pending SVG mode request. For teardown and tests. */
-export function clearSvgViewMode(): void {
-  pendingMode.set(null);
-}
-
-const MAX_REMEMBERED_MODES = 64;
-const rememberedModes = new Map<string, SvgViewMode>();
-
-function rememberedModeKey(repo: string | null | undefined, path: string): string {
-  return `${normalizeRepoKey(repo) ?? ""}\0${normalizeRelativePath(path)}`;
-}
-
+export const clearSvgViewMode = svgModeStore.clear;
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
-export function rememberSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: SvgViewMode,
-): void {
-  if (!path) return;
-  const key = rememberedModeKey(repo, path);
-  if (rememberedModes.has(key)) rememberedModes.delete(key);
-  rememberedModes.set(key, mode);
-  if (rememberedModes.size > MAX_REMEMBERED_MODES) {
-    const oldest = rememberedModes.keys().next().value;
-    if (oldest !== undefined) rememberedModes.delete(oldest);
-  }
-}
-
+export const rememberSvgViewMode = svgModeStore.remember;
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
-export function recalledSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-): SvgViewMode | null {
-  if (!path) return null;
-  return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
-}
-
+export const recalledSvgViewMode = svgModeStore.recalled;
 /** Clears remembered SVG view modes. For tests. */
-export function clearRememberedSvgViewModes(): void {
-  rememberedModes.clear();
-}
+export const clearRememberedSvgViewModes = svgModeStore.clearRemembered;
 
 // ---------------------------------------------------------------------------
 // Blob text extraction & base64 data URI encoding
@@ -605,10 +492,6 @@ type XmlToken =
 
 const EXTERNAL_URL_RE = EXTERNAL_RESOURCE_URL_RE;
 
-function isAsciiSpace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-}
-
 function isTagNameStart(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
@@ -624,17 +507,6 @@ function isTagNameChar(code: number): boolean {
     code === 45 || // -
     code === 46 || // .
     code === 58 // :
-  );
-}
-
-function isAttrNameStop(code: number): boolean {
-  return (
-    isAsciiSpace(code) ||
-    code === 61 || // =
-    code === 62 || // >
-    code === 47 || // /
-    code === 34 || // "
-    code === 39 // '
   );
 }
 
@@ -687,14 +559,6 @@ function decodeXmlEntities(text: string): string {
       }
     },
   );
-}
-
-function escapeXmlAttrValue(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }
 
 function isLocalRef(raw: string): boolean {
@@ -1008,23 +872,6 @@ function countExternalCssRefs(css: string): number {
   }
 
   return count;
-}
-
-function findTagEnd(xml: string, from: number): number {
-  let quote = 0;
-  for (let i = from; i < xml.length; i++) {
-    const code = xml.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) quote = 0;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-    } else if (code === 62) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 function findDoctypeEnd(
@@ -2005,27 +1852,6 @@ export function analyzeSvgDocument(rawSvg: string): SvgDocumentStats {
   return inspectSvgTokens(rawSvg, tokens, byteCount, lineCount).stats;
 }
 
-interface TextEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly replacement: string;
-}
-
-function applyTextEdits(source: string, edits: readonly TextEdit[]): string {
-  if (edits.length === 0) return source;
-  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
-  let out = "";
-  let cursor = 0;
-  for (const edit of sorted) {
-    if (edit.start < cursor) continue;
-    out += source.slice(cursor, edit.start);
-    out += edit.replacement;
-    cursor = edit.end;
-  }
-  out += source.slice(cursor);
-  return out;
-}
-
 function attrRemovalRange(source: string, attr: ParsedAttr): { readonly start: number; readonly end: number } {
   let start = attr.nameStart;
   while (start > 0 && isAsciiSpace(source.charCodeAt(start - 1))) {
@@ -2237,7 +2063,7 @@ export function prepareSvgPreviewDocument(
           edits.push({
             start: attr.valueStart,
             end: attr.valueEnd,
-            replacement: `"${escapeXmlAttrValue(inlinedImages[attr.value])}"`,
+            replacement: `"${escapeAttrValue(inlinedImages[attr.value])}"`,
           });
         }
       }

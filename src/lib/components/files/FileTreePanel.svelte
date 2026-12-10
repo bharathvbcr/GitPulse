@@ -915,11 +915,15 @@
     }
   }
 
-  function openHtmlInMode(path: string, mode: HtmlViewMode) {
+  function openPreviewInMode<TMode extends HtmlViewMode | SvgViewMode>(
+    path: string,
+    mode: TMode,
+    requestMode: (repo: string | null | undefined, path: string, mode: TMode) => boolean,
+  ) {
     if (mode === "preview") {
       consumeReveal(path);
     }
-    requestHtmlViewMode(effectiveRepoPath, path, mode);
+    requestMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
       repoStore.setActiveTab("code", "explorer");
@@ -932,21 +936,12 @@
     closeContextMenu();
   }
 
+  function openHtmlInMode(path: string, mode: HtmlViewMode) {
+    openPreviewInMode(path, mode, requestHtmlViewMode);
+  }
+
   function openSvgInMode(path: string, mode: SvgViewMode) {
-    if (mode === "preview") {
-      consumeReveal(path);
-    }
-    requestSvgViewMode(effectiveRepoPath, path, mode);
-    if (isBrowseFolder && !supportsBrowseFolder) {
-      repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
-    } else if (typeof onSelectFile === "function") {
-      onSelectFile(path);
-    } else {
-      repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
-    }
-    closeContextMenu();
+    openPreviewInMode(path, mode, requestSvgViewMode);
   }
 
   function rowAction(row: FileRow) {

@@ -664,7 +664,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('openContextHtml(target, "preview"); }, { focusTerminal: false }');
     expect(source).toContain('openContextHtml(target, "split"); }, { focusTerminal: false }');
     expect(source).toContain('openContextHtml(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain("openContextPreview(target, mode, requestHtmlViewMode)");
+    expect(source).toContain("requestMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
   });
 
   it("gives .svg paths Preview hover verb parity and right-click Preview, Code & Preview, and SVG Code actions", () => {
@@ -680,7 +681,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('openContextSvg(target, "preview"); }, { focusTerminal: false }');
     expect(source).toContain('openContextSvg(target, "split"); }, { focusTerminal: false }');
     expect(source).toContain('openContextSvg(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain("openContextPreview(target, mode, requestSvgViewMode)");
+    expect(source).toContain("requestMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
   });
 });
 

@@ -41,6 +41,10 @@
   } from "../../files/fileSearchTarget";
   import type { FileBlob, LineEnding } from "../../files/types";
   import {
+    handleSplitSashKeydown as applySplitSashKeydown,
+    startSplitSashDrag,
+  } from "../../files/previewSplitSash";
+  import {
     clearSvgViewModeIfMatches,
     computeSvgDisplaySize,
     extractSvgBlobText,
@@ -789,33 +793,23 @@
 
   function startSplitDrag(event: PointerEvent, axis: "horizontal" | "vertical") {
     if (event.button !== 0 || !splitHostEl) return;
-    event.preventDefault();
     stopSplitDrag?.();
-    const host = splitHostEl;
-    isDraggingSplit = true;
-    const onMove = (moveEvent: PointerEvent) => {
-      const rect = host.getBoundingClientRect();
-      if (axis === "horizontal") {
-        if (rect.width <= 0) return;
-        const pct = ((moveEvent.clientX - rect.left) / rect.width) * 100;
-        splitRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      } else {
-        if (rect.height <= 0) return;
-        const pct = ((moveEvent.clientY - rect.top) / rect.height) * 100;
-        splitVerticalRatio = Math.max(25, Math.min(75, Math.round(pct * 10) / 10));
-      }
-    };
-    const cleanup = () => {
-      isDraggingSplit = false;
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      if (stopSplitDrag === cleanup) stopSplitDrag = null;
-    };
+    const cleanup = startSplitSashDrag({
+      event,
+      host: splitHostEl,
+      axis,
+      onRatioChange: (ratio) => {
+        if (axis === "horizontal") splitRatio = ratio;
+        else splitVerticalRatio = ratio;
+      },
+      onDragChange: (dragging) => {
+        isDraggingSplit = dragging;
+      },
+      onEnd: () => {
+        if (stopSplitDrag === cleanup) stopSplitDrag = null;
+      },
+    });
     stopSplitDrag = cleanup;
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
   }
 
   $effect(() => {
@@ -828,35 +822,11 @@
   });
 
   function handleSplitSashKeydown(event: KeyboardEvent, axis: "horizontal" | "vertical") {
-    if (axis === "horizontal") {
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        splitRatio = Math.max(25, splitRatio - 5);
-      } else if (event.key === "ArrowRight") {
-        event.preventDefault();
-        splitRatio = Math.min(75, splitRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitRatio = 75;
-      }
-    } else {
-      if (event.key === "ArrowUp") {
-        event.preventDefault();
-        splitVerticalRatio = Math.max(25, splitVerticalRatio - 5);
-      } else if (event.key === "ArrowDown") {
-        event.preventDefault();
-        splitVerticalRatio = Math.min(75, splitVerticalRatio + 5);
-      } else if (event.key === "Home") {
-        event.preventDefault();
-        splitVerticalRatio = 25;
-      } else if (event.key === "End") {
-        event.preventDefault();
-        splitVerticalRatio = 75;
-      }
-    }
+    const current = axis === "horizontal" ? splitRatio : splitVerticalRatio;
+    applySplitSashKeydown(event, axis, current, (next) => {
+      if (axis === "horizontal") splitRatio = next;
+      else splitVerticalRatio = next;
+    });
   }
 </script>
 

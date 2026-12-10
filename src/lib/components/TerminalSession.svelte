@@ -1364,12 +1364,22 @@
     }
   }
 
-  async function openContextHtml(target: TerminalHtmlTarget, mode: HtmlViewMode) {
+  async function openContextPreview<TMode extends HtmlViewMode | SvgViewMode>(
+    target: TerminalHtmlTarget | TerminalSvgTarget,
+    mode: TMode,
+    requestMode: (
+      repo: string | null | undefined,
+      path: string,
+      mode: TMode,
+      now?: number,
+      fallbackPath?: string,
+    ) => boolean,
+  ) {
     if (mode === "preview") {
       consumeReveal(target.path);
       if (target.fallbackPath) consumeReveal(target.fallbackPath);
     }
-    requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
+    requestMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
     const revealLine = mode === "preview" ? null : target.line;
     const revealColumn = mode === "preview" ? null : target.column;
     if (onOpenFileSplit?.(target.path, revealLine, revealColumn, target.fallbackPath)) {
@@ -1394,34 +1404,12 @@
     repoStore.setActiveTab("code", "explorer");
   }
 
+  async function openContextHtml(target: TerminalHtmlTarget, mode: HtmlViewMode) {
+    await openContextPreview(target, mode, requestHtmlViewMode);
+  }
+
   async function openContextSvg(target: TerminalSvgTarget, mode: SvgViewMode) {
-    if (mode === "preview") {
-      consumeReveal(target.path);
-      if (target.fallbackPath) consumeReveal(target.fallbackPath);
-    }
-    requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
-    const revealLine = mode === "preview" ? null : target.line;
-    const revealColumn = mode === "preview" ? null : target.column;
-    if (onOpenFileSplit?.(target.path, revealLine, revealColumn, target.fallbackPath)) {
-      return;
-    }
-    const state = get(repoStore);
-    const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
-    if (checkout && activePath !== checkout) {
-      let ready = false;
-      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
-      if (!openedRepo || !ready) {
-        warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${target.path}.`;
-        return;
-      }
-    } else if (!checkout && activePath !== repoPath) {
-      warning = "Switch to this terminal's repository to open its files.";
-      return;
-    }
-    clearExplorerBrowseFolder();
-    if (revealLine !== null) requestReveal(target.path, revealLine, revealColumn);
-    repoStore.selectFilePath(target.path);
-    repoStore.setActiveTab("code", "explorer");
+    await openContextPreview(target, mode, requestSvgViewMode);
   }
 
   /** Rows of history this session keeps: its kind's setting, see `terminalScrollbackFor`. */
