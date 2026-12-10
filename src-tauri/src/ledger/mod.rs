@@ -114,6 +114,7 @@ CREATE INDEX IF NOT EXISTS idx_events_session  ON events(session_id) WHERE sessi
 -- planner picks it for the binding and re-anchor queries, which it serves worse.
 CREATE INDEX IF NOT EXISTS idx_events_ts       ON events(ts_utc);
 CREATE INDEX IF NOT EXISTS idx_events_action   ON events(action) WHERE id > 0;
+CREATE INDEX IF NOT EXISTS idx_events_action_ts ON events(action, ts_utc, id) WHERE id > 0;
 CREATE INDEX IF NOT EXISTS idx_events_binding  ON events(worktree_path, ts_utc)
   WHERE action IN ('worktree.bind', 'worktree.unbind');
 CREATE TABLE IF NOT EXISTS ledger_family_imports (
@@ -3507,6 +3508,136 @@ pub fn query_readonly_page(
         return Ok(None);
     }
     read_events(repo_path, query, Access::ReadOnly, Some(max_bytes)).map(Some)
+}
+
+/// Projected `session.usage` row streamed by [`visit_readonly_usage_events`].
+///
+/// Only the fields needed for local spend aggregation are projected from SQLite
+/// so spend queries avoid allocating the other 12 `events` columns on every row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageEventRow {
+    pub id: i64,
+    pub ts_utc: String,
+    pub actor_kind: String,
+    pub actor_id: Option<String>,
+    pub session_id: Option<String>,
+    pub detail_json: Option<String>,
+}
+
+const READONLY_USAGE_EVENTS_SQL: &str =
+    "SELECT id, ts_utc, repo_path, actor_kind, actor_id, session_id, detail_json
+     FROM events
+     WHERE id > 0 AND action = 'session.usage' AND ts_utc >= ?1 AND ts_utc < ?2
+     ORDER BY ts_utc ASC, id ASC
+     LIMIT ?3";
+
+/// Streams `session.usage` events within `[since_ts, until_ts)` over a single
+/// read-only SQLite connection, validating repository ownership and applying
+/// the same per-field byte caps as [`LedgerEvent::bounded_recorded`].
+///
+/// Returns `Ok(None)` when the repository has no initialised ledger or no
+/// `events` table yet, matching [`query_readonly_page`]. Omits `INDEXED BY` so
+/// older ledgers opened read-only before a writable migration creates
+/// `idx_events_action_ts` fall back cleanly to `idx_events_action` or
+/// `idx_events_ts`.
+pub fn visit_readonly_usage_events(
+    repo_path: &str,
+    since_ts: &str,
+    until_ts: &str,
+    limit: usize,
+    mut visit: impl FnMut(UsageEventRow),
+) -> Result<Option<usize>, LedgerError> {
+    if !is_initialised(repo_path) {
+        return Ok(None);
+    }
+    let conn = match open_readonly_initialised(&ledger_path(repo_path)) {
+        Ok(conn) => conn,
+        Err(e) if e.code == "not_initialised" => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(test)]
+    tests::LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
+
+    let canonical_repo_path = canonical_repo(repo_path);
+    let stored_repo_path = redact::text(&canonical_repo_path);
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+
+    let mut stmt = conn
+        .prepare(READONLY_USAGE_EVENTS_SQL)
+        .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+    let mut rows = stmt
+        .query(params![since_ts, until_ts, limit_i64])
+        .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+
+    let mut prior: Option<Vec<String>> = None;
+    let mut visited = 0usize;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| LedgerError::new("row_failed", e.to_string()))?
+    {
+        let row_repo_path: String = row
+            .get(2)
+            .map_err(|e| LedgerError::new("row_failed", e.to_string()))?;
+        if row_repo_path != canonical_repo_path && row_repo_path != stored_repo_path {
+            if prior.is_none() {
+                prior = Some(anchor::aliases(&conn, &home_spellings(repo_path))?);
+            }
+            if !prior.iter().flatten().any(|path| *path == row_repo_path) {
+                return Err(LedgerError::new(
+                    "repository_mismatch",
+                    "the ledger contains an event attributed to a different repository",
+                ));
+            }
+        }
+        let usage_row = UsageEventRow {
+            id: row
+                .get(0)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+            ts_utc: row
+                .get(1)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+            actor_kind: row
+                .get(3)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+            actor_id: row
+                .get(4)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+            session_id: row
+                .get(5)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+            detail_json: row
+                .get(6)
+                .map_err(|e| LedgerError::new("row_failed", e.to_string()))?,
+        }
+        .bounded();
+        visit(usage_row);
+        visited += 1;
+    }
+    Ok(Some(visited))
+}
+
+#[cfg(test)]
+pub(crate) fn ledger_reads_count() -> usize {
+    tests::LEDGER_READS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn explain_usage_events_query(
+    conn: &Connection,
+    since_ts: &str,
+    until_ts: &str,
+    limit: usize,
+) -> Vec<String> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {READONLY_USAGE_EVENTS_SQL}"))
+        .expect("prepare usage plan");
+    stmt.query_map(params![since_ts, until_ts, limit_i64], |row| {
+        row.get::<_, String>(3)
+    })
+    .expect("usage plan")
+    .collect::<Result<_, _>>()
+    .expect("usage plan rows")
 }
 
 /// The `EXPLAIN QUERY PLAN` steps of [`EventQuery`]'s statement, for the test
