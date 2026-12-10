@@ -9,7 +9,7 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
 use crate::github::{
     is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
 };
@@ -362,14 +362,146 @@ pub fn pick_forge_remote(
     origin.or(first)
 }
 
-/// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated).
+/// Reads configured self-hosted GitLab hosts from `WAYLODE_GITLAB_HOSTS` (comma-separated)
+/// merged with hostnames persisted in app config (`tools.json`).
 pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
-    std::env::var("WAYLODE_GITLAB_HOSTS")
+    let mut hosts: Vec<String> = std::env::var("WAYLODE_GITLAB_HOSTS")
         .unwrap_or_default()
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && is_valid_forge_host(s))
-        .collect()
+        .collect();
+    for persisted in crate::tool_config::gitlab_hosts() {
+        let lower = persisted.trim().to_ascii_lowercase();
+        if !lower.is_empty()
+            && is_valid_forge_host(&lower)
+            && !hosts.iter().any(|existing| existing == &lower)
+        {
+            hosts.push(lower);
+        }
+    }
+    hosts
+}
+
+/// Connection and credential status for a GitLab host (write-only: never exposes token bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitLabConnectionStatus {
+    pub configured_hosts: Vec<String>,
+    pub host: String,
+    pub has_keychain_token: bool,
+    pub has_env_token: bool,
+}
+
+/// Normalizes and validates a user-entered GitLab hostname against syntax and SSRF rules.
+pub fn normalize_and_validate_gitlab_host(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::from("GitLab host cannot be empty"));
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if !is_valid_forge_host(&host) {
+        return Err(CommandError::from(format!(
+            "Invalid GitLab hostname '{raw}'"
+        )));
+    }
+    let probe_url = format!("https://{host}/api/v4");
+    validate_https_api_base(&probe_url)?;
+    Ok(host)
+}
+
+/// Inspects GitLab connection configuration and credential presence for `host` (default `gitlab.com`).
+pub fn gitlab_connection_status(
+    host: Option<&str>,
+) -> Result<GitLabConnectionStatus, CommandError> {
+    let resolved_host = match host.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => normalize_and_validate_gitlab_host(h)?,
+        None => "gitlab.com".to_string(),
+    };
+    let (has_keychain_token, has_env_token) = gitlab::GitLabProvider::token_status(&resolved_host);
+    Ok(GitLabConnectionStatus {
+        configured_hosts: configured_self_hosted_gitlab_hosts(),
+        host: resolved_host,
+        has_keychain_token,
+        has_env_token,
+    })
+}
+
+/// Persists a self-hosted GitLab host (when requested) and/or saves a personal access token
+/// to the OS Keychain without exposing the secret over IPC.
+pub fn save_gitlab_connection(
+    host: &str,
+    token: Option<&str>,
+    save_host: bool,
+) -> Result<GitLabConnectionStatus, CommandError> {
+    let normalized = normalize_and_validate_gitlab_host(host)?;
+    let clean_token = match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(raw) => Some(
+            validate_forge_token(raw)
+                .map_err(CommandError::from)?
+                .to_string(),
+        ),
+        None => None,
+    };
+
+    if save_host && normalized != "gitlab.com" {
+        crate::tool_config::add_gitlab_host(&normalized).map_err(CommandError::from)?;
+    }
+
+    if let Some(secret) = clean_token {
+        keychain::store_non_interactive(gitlab::GITLAB_KEYCHAIN_SERVICE, &normalized, &secret)
+            .map_err(CommandError::from)?;
+    }
+
+    gitlab_connection_status(Some(&normalized))
+}
+
+/// Removes a stored GitLab token from the OS Keychain and optionally removes the host from config.
+pub fn delete_gitlab_connection(
+    host: &str,
+    remove_host: bool,
+) -> Result<GitLabConnectionStatus, CommandError> {
+    let normalized = normalize_and_validate_gitlab_host(host)?;
+    keychain::delete_non_interactive(gitlab::GITLAB_KEYCHAIN_SERVICE, &normalized)
+        .map_err(CommandError::from)?;
+    if remove_host {
+        crate::tool_config::remove_gitlab_host(&normalized).map_err(CommandError::from)?;
+    }
+    gitlab_connection_status(Some(&normalized))
+}
+
+/// Checks out a GitLab merge request locally via `git fetch <remote> merge-requests/<iid>/head`.
+pub fn checkout_gitlab_mr(repo_path: &str, mr_iid: u64) -> Result<String, CommandError> {
+    if mr_iid == 0 {
+        return Err(CommandError::from(
+            "Merge request number must be greater than zero",
+        ));
+    }
+    let repo = validate_repo(repo_path)?;
+    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let named = pick_forge_remote(&stdout, &extra_hosts)
+        .filter(|r| r.repo.kind == ForgeKind::GitLab)
+        .ok_or_else(|| CommandError::from("No GitLab remote configured for this repository"))?;
+    if named.remote_name.is_empty() || named.remote_name.starts_with('-') {
+        return Err(CommandError::from("Invalid Git remote name"));
+    }
+
+    let refspec = format!("merge-requests/{mr_iid}/head");
+    let local_branch = format!("mr-{mr_iid}");
+    git_text_network(&repo, &["fetch", &named.remote_name, &refspec])?;
+    git_text(&repo, &["checkout", "-B", &local_branch, "FETCH_HEAD"])?;
+    Ok(format!(
+        "Checked out GitLab merge request !{mr_iid} on branch {local_branch}."
+    ))
 }
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
@@ -764,5 +896,26 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn normalizes_and_validates_gitlab_hosts_with_ssrf_guard() {
+        assert_eq!(
+            normalize_and_validate_gitlab_host("https://Git.Corp.Example/").unwrap(),
+            "git.corp.example"
+        );
+        assert_eq!(
+            normalize_and_validate_gitlab_host("gitlab.com").unwrap(),
+            "gitlab.com"
+        );
+        assert!(normalize_and_validate_gitlab_host("").is_err());
+        assert!(normalize_and_validate_gitlab_host("127.0.0.1").is_err());
+        assert!(normalize_and_validate_gitlab_host("localhost").is_err());
+        assert!(normalize_and_validate_gitlab_host("10.0.0.2").is_err());
+    }
+
+    #[test]
+    fn checkout_gitlab_mr_rejects_zero_iid() {
+        assert!(checkout_gitlab_mr("/nonexistent", 0).is_err());
     }
 }

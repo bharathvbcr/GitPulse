@@ -3,10 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const calls: string[] = [];
 let answer: () => unknown = () => ({ available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] });
+let discoveredForge: unknown = undefined;
+let forgeContextAnswer: (() => unknown) | null = null;
 
 vi.mock("./invoke", () => ({
   invoke: async (command: string) => {
     calls.push(command);
+    if (command === "cmd_forge_discover" && discoveredForge !== undefined) return discoveredForge;
+    if (command === "cmd_forge_load_context" && forgeContextAnswer) return forgeContextAnswer();
     if (command === "cmd_github_context") return answer();
     throw new Error(`no ${command} in this test`);
   },
@@ -28,6 +32,8 @@ beforeEach(() => {
   calls.length = 0;
   invalidateGitHubContext();
   answer = () => clean;
+  discoveredForge = undefined;
+  forgeContextAnswer = null;
 });
 
 describe("shared GitHub context read", () => {
@@ -253,5 +259,36 @@ describe("Work's GitHub read goes through the shared owner", () => {
       expect(projection.sources.github.detail).toContain("gh exploded");
     }
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+  });
+});
+
+describe("non-GitHub forge routing through readGitHubContext", () => {
+  it("detects a GitLab remote via cmd_forge_discover and loads via cmd_forge_load_context", async () => {
+    discoveredForge = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/platform",
+      name: "core",
+      full_path: "acme/platform/core",
+    };
+    const gitlabPayload = {
+      available: true,
+      owner: "acme/platform",
+      repo: "core",
+      html_url: "https://gitlab.com/acme/platform/core",
+      pull_requests: [],
+      issues: [],
+      workflow_runs: [],
+      releases: [],
+      warnings: [],
+      error: null,
+    };
+    forgeContextAnswer = () => gitlabPayload;
+
+    const result = await readGitHubContext("/gitlab-repo", { force: true });
+    expect(result).toBe(gitlabPayload);
+    expect(calls).toContain("cmd_forge_discover");
+    expect(calls).toContain("cmd_forge_load_context");
+    expect(calls).not.toContain("cmd_github_context");
   });
 });

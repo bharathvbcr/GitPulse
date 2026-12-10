@@ -1,4 +1,5 @@
 import { invoke } from "./invoke";
+import type { ForgeRepoRef } from "../forge/client";
 
 /**
  * One owner for `cmd_github_context`: four `gh` round trips, up to 45 s.
@@ -29,6 +30,7 @@ interface Entry {
 }
 
 const entries = new Map<string, Entry>();
+const forgeKinds = new Map<string, ForgeRepoRef | null>();
 
 /** True when a section of the payload could not be read, or the whole of it. */
 export function githubContextDegraded(payload: unknown): boolean {
@@ -70,8 +72,13 @@ export function sharedGitHubContext<T>(
 
 /** Forget one repository's answer, or all of them (a refresh the person asked for). */
 export function invalidateGitHubContext(repoPath?: string): void {
-  if (repoPath === undefined) entries.clear();
-  else entries.delete(repoPath);
+  if (repoPath === undefined) {
+    entries.clear();
+    forgeKinds.clear();
+  } else {
+    entries.delete(repoPath);
+    forgeKinds.delete(repoPath);
+  }
 }
 
 /**
@@ -88,7 +95,32 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
-/** The GitHub context for a repository, through the shared read. Read-only. */
+/** The GitHub or non-GitHub forge context for a repository, through the shared read. Read-only. */
 export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+  return sharedGitHubContext(
+    repoPath,
+    () => {
+      if (!options.force && forgeKinds.has(repoPath)) {
+        const cached = forgeKinds.get(repoPath);
+        if (cached && cached.kind !== "git_hub") {
+          return invoke<T>("cmd_forge_load_context", { repo: cached });
+        }
+        return invoke<T>("cmd_github_context", { repoPath });
+      }
+      return (async () => {
+        let discovered: ForgeRepoRef | null = null;
+        try {
+          discovered = await invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
+          forgeKinds.set(repoPath, discovered);
+        } catch {
+          // Fall back to GitHub context if forge discovery is unavailable.
+        }
+        if (discovered && discovered.kind !== "git_hub") {
+          return invoke<T>("cmd_forge_load_context", { repo: discovered });
+        }
+        return invoke<T>("cmd_github_context", { repoPath });
+      })();
+    },
+    options,
+  );
 }
