@@ -180,8 +180,11 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain('data-testid="file-ctx-html-code"');
     expect(source).toContain("Open as Preview");
     expect(source).toContain("Open Code &amp; Preview");
-    const helper = functionBody(source, "openHtmlInMode");
-    expect(helper).toContain("requestHtmlViewMode(effectiveRepoPath, path, mode)");
+    expect(source).toContain('openPreviewInMode(row.path, "preview", requestHtmlViewMode)');
+    expect(source).toContain('openPreviewInMode(row.path, "split", requestHtmlViewMode)');
+    expect(source).toContain('openPreviewInMode(row.path, "code", requestHtmlViewMode)');
+    const helper = functionBody(source, "openPreviewInMode");
+    expect(helper).toContain("requestViewMode(effectiveRepoPath, path, mode)");
     expect(helper).toContain("onSelectFile(path)");
   });
 
@@ -190,8 +193,11 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain('data-testid="file-ctx-svg-preview"');
     expect(source).toContain('data-testid="file-ctx-svg-split"');
     expect(source).toContain('data-testid="file-ctx-svg-code"');
-    const helper = functionBody(source, "openSvgInMode");
-    expect(helper).toContain("requestSvgViewMode(effectiveRepoPath, path, mode)");
+    expect(source).toContain('openPreviewInMode(row.path, "preview", requestSvgViewMode)');
+    expect(source).toContain('openPreviewInMode(row.path, "split", requestSvgViewMode)');
+    expect(source).toContain('openPreviewInMode(row.path, "code", requestSvgViewMode)');
+    const helper = functionBody(source, "openPreviewInMode");
+    expect(helper).toContain("requestViewMode(effectiveRepoPath, path, mode)");
     expect(helper).toContain("onSelectFile(path)");
   });
 

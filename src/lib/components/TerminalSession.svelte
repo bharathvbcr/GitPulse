@@ -423,15 +423,14 @@
     isCellInTerminalRange,
     requestHtmlViewMode,
     resolveTerminalHtmlCandidate,
-    type HtmlViewMode,
     type TerminalHtmlTarget,
   } from "../files/htmlPreview";
   import {
     requestSvgViewMode,
     resolveTerminalSvgCandidate,
-    type SvgViewMode,
     type TerminalSvgTarget,
   } from "../files/svgPreview";
+  import type { PreviewViewMode } from "../files/previewLayout";
   import { consumeReveal, requestReveal, requestTreeReveal } from "../files/revealRequests";
   import {
     clearExplorerBrowseFolder,
@@ -1364,42 +1363,22 @@
     }
   }
 
-  async function openContextHtml(target: TerminalHtmlTarget, mode: HtmlViewMode) {
+  async function openContextPreview(
+    target: TerminalHtmlTarget | TerminalSvgTarget,
+    mode: PreviewViewMode,
+    requestViewMode: (
+      repo: string | null | undefined,
+      path: string,
+      mode: PreviewViewMode,
+      now?: number,
+      fallbackPath?: string,
+    ) => boolean,
+  ) {
     if (mode === "preview") {
       consumeReveal(target.path);
       if (target.fallbackPath) consumeReveal(target.fallbackPath);
     }
-    requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
-    const revealLine = mode === "preview" ? null : target.line;
-    const revealColumn = mode === "preview" ? null : target.column;
-    if (onOpenFileSplit?.(target.path, revealLine, revealColumn, target.fallbackPath)) {
-      return;
-    }
-    const state = get(repoStore);
-    const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
-    if (checkout && activePath !== checkout) {
-      let ready = false;
-      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
-      if (!openedRepo || !ready) {
-        warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${target.path}.`;
-        return;
-      }
-    } else if (!checkout && activePath !== repoPath) {
-      warning = "Switch to this terminal's repository to open its files.";
-      return;
-    }
-    clearExplorerBrowseFolder();
-    if (revealLine !== null) requestReveal(target.path, revealLine, revealColumn);
-    repoStore.selectFilePath(target.path);
-    repoStore.setActiveTab("code", "explorer");
-  }
-
-  async function openContextSvg(target: TerminalSvgTarget, mode: SvgViewMode) {
-    if (mode === "preview") {
-      consumeReveal(target.path);
-      if (target.fallbackPath) consumeReveal(target.fallbackPath);
-    }
-    requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
+    requestViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath);
     const revealLine = mode === "preview" ? null : target.line;
     const revealColumn = mode === "preview" ? null : target.column;
     if (onOpenFileSplit?.(target.path, revealLine, revealColumn, target.fallbackPath)) {
@@ -4210,7 +4189,7 @@
         data-testid="terminal-ctx-html-preview"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "preview"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "preview", requestHtmlViewMode); }, { focusTerminal: false });
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4223,7 +4202,7 @@
         data-testid="terminal-ctx-html-split"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "split"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "split", requestHtmlViewMode); }, { focusTerminal: false });
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4236,7 +4215,7 @@
         data-testid="terminal-ctx-html-code"
         onclick={() => {
           const target = htmlTarget;
-          closeContextMenu(() => { void openContextHtml(target, "code"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "code", requestHtmlViewMode); }, { focusTerminal: false });
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />
@@ -4255,7 +4234,7 @@
         data-testid="terminal-ctx-svg-preview"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "preview"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "preview", requestSvgViewMode); }, { focusTerminal: false });
         }}
       >
         <Eye size={12} class="shrink-0 text-accent" />
@@ -4268,7 +4247,7 @@
         data-testid="terminal-ctx-svg-split"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "split"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "split", requestSvgViewMode); }, { focusTerminal: false });
         }}
       >
         <Columns size={12} class="shrink-0 text-accent" />
@@ -4281,7 +4260,7 @@
         data-testid="terminal-ctx-svg-code"
         onclick={() => {
           const target = svgTarget;
-          closeContextMenu(() => { void openContextSvg(target, "code"); }, { focusTerminal: false });
+          closeContextMenu(() => { void openContextPreview(target, "code", requestSvgViewMode); }, { focusTerminal: false });
         }}
       >
         <FileCode size={12} class="shrink-0 text-textMuted" />

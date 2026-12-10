@@ -1,5 +1,30 @@
-import { get, writable } from "svelte/store";
 import { logicalLineAt, type LinkBuffer } from "../terminal/links";
+import {
+  applyTextEdits,
+  escapeMarkupAttrValue as escapeAttrValue,
+  findTagEnd,
+  isAsciiSpace,
+  isAttrNameStop,
+  type TextEdit,
+} from "./markupScan";
+import {
+  PREVIEW_SPLIT_HORIZONTAL_MIN_WIDTH,
+  PREVIEW_TOOLBAR_INLINE_MIN_WIDTH,
+  resolvePreviewLayout,
+  resolvePreviewSplitDirection,
+  type PreviewLayout,
+  type PreviewLayoutMode,
+  type PreviewSplitDirection,
+  type PreviewSplitLayoutChoice,
+  type PreviewToolbarLayout,
+  type PreviewViewMode,
+} from "./previewLayout";
+import {
+  createPreviewModeStore,
+  DEFAULT_PREVIEW_MODE_MAX_PATH,
+  DEFAULT_PREVIEW_MODE_TTL_MS,
+  type PreviewViewModeRequest,
+} from "./previewModeStore";
 import {
   resolveRelativeRepoAsset,
   resolveTerminalFileCandidate,
@@ -11,7 +36,7 @@ import type { FileBlob } from "./types";
 
 export { resolveRelativeRepoAsset, utf8ByteLength };
 
-export type HtmlViewMode = "preview" | "split" | "code";
+export type HtmlViewMode = PreviewViewMode;
 export type HtmlViewportPreset = "responsive" | "desktop" | "tablet" | "mobile";
 export type HtmlCanvasSurface = "light" | "dark" | "grid";
 
@@ -45,9 +70,9 @@ export const MAX_INLINED_IMAGES = 24;
 export const MAX_INLINED_IMAGE_BYTES = 256 * 1024;
 
 /** Maximum path length accepted for a mode-override navigation request. */
-export const MAX_HTML_MODE_PATH = 1024;
+export const MAX_HTML_MODE_PATH = DEFAULT_PREVIEW_MODE_MAX_PATH;
 /** How long a one-shot HTML mode request remains collectable. */
-export const HTML_MODE_TTL_MS = 30_000;
+export const HTML_MODE_TTL_MS = DEFAULT_PREVIEW_MODE_TTL_MS;
 
 /**
  * Defense-in-depth CSP injected inside the sandboxed `srcdoc` document.
@@ -62,44 +87,18 @@ export const HTML_PREVIEW_SANDBOX_CSP =
   "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';";
 
 /** Container width threshold for side-by-side vs stacked Split mode. */
-export const HTML_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
+export const HTML_SPLIT_HORIZONTAL_MIN_WIDTH = PREVIEW_SPLIT_HORIZONTAL_MIN_WIDTH;
 /** Container width threshold for inline vs stacked toolbar switcher. */
-export const HTML_TOOLBAR_INLINE_MIN_WIDTH = 560;
+export const HTML_TOOLBAR_INLINE_MIN_WIDTH = PREVIEW_TOOLBAR_INLINE_MIN_WIDTH;
 
-export type HtmlSplitDirection = "horizontal" | "vertical";
-export type HtmlToolbarLayout = "inline" | "stacked";
-export type HtmlLayoutMode = "unmeasured" | "wide" | "compact";
-
-export interface HtmlPreviewLayout {
-  readonly mode: HtmlLayoutMode;
-  readonly splitDirection: HtmlSplitDirection;
-  readonly toolbar: HtmlToolbarLayout;
-}
+export type HtmlSplitDirection = PreviewSplitDirection;
+export type HtmlToolbarLayout = PreviewToolbarLayout;
+export type HtmlLayoutMode = PreviewLayoutMode;
+export type HtmlPreviewLayout = PreviewLayout;
+export type HtmlSplitLayoutChoice = PreviewSplitLayoutChoice;
 
 /** Resolves toolbar placement and split orientation from measured viewer width. */
-export function resolveHtmlPreviewLayout(width: number): HtmlPreviewLayout {
-  if (!Number.isFinite(width) || width <= 0) {
-    return {
-      mode: "unmeasured",
-      splitDirection: "horizontal",
-      toolbar: "inline",
-    };
-  }
-  const splitDirection: HtmlSplitDirection =
-    width >= HTML_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: HtmlToolbarLayout =
-    width >= HTML_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
-  return {
-    mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
-    splitDirection,
-    toolbar,
-  };
-}
-
-export interface HtmlSplitLayoutChoice {
-  readonly direction: HtmlSplitDirection;
-  readonly canToggle: boolean;
-}
+export const resolveHtmlPreviewLayout = resolvePreviewLayout;
 
 /**
  * Resolves the effective Split mode orientation from the measured viewer width
@@ -107,16 +106,7 @@ export interface HtmlSplitLayoutChoice {
  * wide panes allow toggling between side-by-side (`horizontal`) and stacked
  * (`vertical`) so full-width HTML layouts can be previewed cleanly while editing.
  */
-export function resolveHtmlSplitDirection(
-  width: number,
-  preferred: HtmlSplitDirection = "horizontal",
-): HtmlSplitLayoutChoice {
-  const canToggle = resolveHtmlPreviewLayout(width).splitDirection === "horizontal";
-  return {
-    direction: canToggle ? preferred : "vertical",
-    canToggle,
-  };
-}
+export const resolveHtmlSplitDirection = resolvePreviewSplitDirection;
 
 /** True when `path` names an HTML document (`.html`, `.htm`, or `.xhtml`). */
 export function isHtmlFile(path: string | null | undefined): boolean {
@@ -133,73 +123,26 @@ export function isHtmlFile(path: string | null | undefined): boolean {
   );
 }
 
-export interface HtmlViewModeRequest {
-  readonly repo: string | null;
-  readonly path: string;
-  readonly fallbackPath?: string;
-  readonly mode: HtmlViewMode;
-  readonly at: number;
-  readonly nonce: number;
-}
+export type HtmlViewModeRequest = PreviewViewModeRequest;
 
-const pendingMode = writable<HtmlViewModeRequest | null>(null);
-let nextModeNonce = 1;
+/** Isolated one-shot mode-request store and LRU mode cache for HTML previews. */
+export const htmlPreviewModeStore = createPreviewModeStore({
+  matchesPath: isHtmlFile,
+  maxPathLength: MAX_HTML_MODE_PATH,
+  ttlMs: HTML_MODE_TTL_MS,
+});
 
 /** Subscribe-only view so mounted viewers react to right-click open requests. */
-export const htmlViewModeRequest = { subscribe: pendingMode.subscribe };
-
-function normalizeRepoKey(repo: string | null | undefined): string | null {
-  if (!repo) return null;
-  const normalized = repo.trim().replace(/[\\/]+$/, "");
-  return normalized || null;
-}
-
-function normalizeRelativePath(path: string): string {
-  return path.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
+export const htmlViewModeRequest = htmlPreviewModeStore.request;
 
 /**
  * Records a one-shot request to open `path` in `mode` (`preview`, `split`, or `code`).
  * Carries a monotonic nonce so repeated right-clicks on an already-open file still apply.
  */
-export function requestHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: HtmlViewMode,
-  now: number = Date.now(),
-  fallbackPath?: string,
-): boolean {
-  const cleanPath = normalizeRelativePath(path);
-  if (!cleanPath || cleanPath.length > MAX_HTML_MODE_PATH || !isHtmlFile(cleanPath)) return false;
-  const cleanFallback = fallbackPath ? normalizeRelativePath(fallbackPath) : undefined;
-  pendingMode.set({
-    repo: normalizeRepoKey(repo),
-    path: cleanPath,
-    ...(cleanFallback && cleanFallback !== cleanPath && isHtmlFile(cleanFallback)
-      ? { fallbackPath: cleanFallback }
-      : {}),
-    mode,
-    at: now,
-    nonce: nextModeNonce++,
-  });
-  return true;
-}
+export const requestHtmlViewMode = htmlPreviewModeStore.requestViewMode;
 
 /** True when `request` is unexpired and names `(repo, path)`. */
-export function peekHtmlViewModeMatch(
-  request: HtmlViewModeRequest | null,
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): boolean {
-  if (!request || !path) return false;
-  if (now - request.at > HTML_MODE_TTL_MS) return false;
-  const cleanPath = normalizeRelativePath(path);
-  if (request.path !== cleanPath && request.fallbackPath !== cleanPath) return false;
-  const cleanRepo = normalizeRepoKey(repo);
-  if (request.repo && cleanRepo && request.repo !== cleanRepo) return false;
-  return true;
-}
+export const peekHtmlViewModeMatch = htmlPreviewModeStore.peekViewModeMatch;
 
 /**
  * Non-destructively matches a mode request for `(repo, path)` and returns its
@@ -207,76 +150,26 @@ export function peekHtmlViewModeMatch(
  * concurrently mounted hosts (`FileViewer` + `TerminalFilePane`) never steal
  * a right-click request from one another while one is still loading its blob.
  */
-export function matchHtmlViewMode(
-  request: HtmlViewModeRequest | null,
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): { readonly mode: HtmlViewMode; readonly nonce: number } | null {
-  if (!request) return null;
-  if (now - request.at > HTML_MODE_TTL_MS) return null;
-  if (!peekHtmlViewModeMatch(request, repo, path, now)) return null;
-  return { mode: request.mode, nonce: request.nonce };
-}
+export const matchHtmlViewMode = htmlPreviewModeStore.matchViewMode;
 
 /**
  * Clears the pending mode request when it targets `(repo, path)`.
  * Called when the user explicitly selects a mode button or a line-reveal
  * overrides preview so a superseded right-click request cannot replay later.
  */
-export function clearHtmlViewModeIfMatches(
-  repo: string | null | undefined,
-  path: string | null | undefined,
-  now: number = Date.now(),
-): void {
-  const current = get(pendingMode);
-  if (!current) return;
-  if (now - current.at > HTML_MODE_TTL_MS || peekHtmlViewModeMatch(current, repo, path, now)) {
-    pendingMode.set(null);
-  }
-}
+export const clearHtmlViewModeIfMatches = htmlPreviewModeStore.clearViewModeIfMatches;
 
 /** Clears any pending HTML mode request. For teardown and tests. */
-export function clearHtmlViewMode(): void {
-  pendingMode.set(null);
-}
-
-const MAX_REMEMBERED_MODES = 64;
-const rememberedModes = new Map<string, HtmlViewMode>();
-
-function rememberedModeKey(repo: string | null | undefined, path: string): string {
-  return `${normalizeRepoKey(repo) ?? ""}\0${normalizeRelativePath(path)}`;
-}
+export const clearHtmlViewMode = htmlPreviewModeStore.clearViewMode;
 
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
-export function rememberHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: HtmlViewMode,
-): void {
-  if (!path) return;
-  const key = rememberedModeKey(repo, path);
-  if (rememberedModes.has(key)) rememberedModes.delete(key);
-  rememberedModes.set(key, mode);
-  if (rememberedModes.size > MAX_REMEMBERED_MODES) {
-    const oldest = rememberedModes.keys().next().value;
-    if (oldest !== undefined) rememberedModes.delete(oldest);
-  }
-}
+export const rememberHtmlViewMode = htmlPreviewModeStore.rememberViewMode;
 
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
-export function recalledHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-): HtmlViewMode | null {
-  if (!path) return null;
-  return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
-}
+export const recalledHtmlViewMode = htmlPreviewModeStore.recalledViewMode;
 
 /** Clears remembered HTML view modes. For tests. */
-export function clearRememberedHtmlViewModes(): void {
-  rememberedModes.clear();
-}
+export const clearRememberedHtmlViewModes = htmlPreviewModeStore.clearRememberedViewModes;
 
 export interface HtmlDocumentStats {
   readonly title: string | null;
@@ -342,14 +235,6 @@ function decodeBasicEntities(text: string): string {
   );
 }
 
-function escapeAttrValue(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
 function sanitizeInlinedCss(css: string): string {
   return css.replace(/<\/(style)/gi, "<\\/$1");
 }
@@ -413,10 +298,6 @@ type HtmlToken =
       readonly attrs: readonly ParsedAttr[];
     };
 
-function isAsciiSpace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-}
-
 function isTagNameStart(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
@@ -428,39 +309,6 @@ function isTagNameChar(code: number): boolean {
     code === 45 || // -
     code === 58 // :
   );
-}
-
-function isAttrNameStop(code: number): boolean {
-  return (
-    isAsciiSpace(code) ||
-    code === 61 || // =
-    code === 62 || // >
-    code === 47 || // /
-    code === 34 || // "
-    code === 39 // '
-  );
-}
-
-/**
- * Finds the closing `>` of an opening tag starting at `from`, skipping over
- * double- and single-quoted attribute values so `alt="a > b"` never terminates
- * the tag prematurely.
- */
-function findTagEnd(html: string, from: number): number {
-  let quote = 0;
-  for (let i = from; i < html.length; i++) {
-    const code = html.charCodeAt(i);
-    if (quote !== 0) {
-      if (code === quote) quote = 0;
-      continue;
-    }
-    if (code === 34 || code === 39) {
-      quote = code;
-    } else if (code === 62) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 /**
@@ -946,27 +794,6 @@ export function analyzeHtmlDocument(html: string): HtmlDocumentStats {
     externalStylesheetCount,
     externalScriptCount,
   };
-}
-
-interface TextEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly replacement: string;
-}
-
-function applyTextEdits(source: string, edits: readonly TextEdit[]): string {
-  if (edits.length === 0) return source;
-  const sorted = [...edits].sort((a, b) => a.start - b.start);
-  let out = "";
-  let cursor = 0;
-  for (const edit of sorted) {
-    if (edit.start < cursor) continue;
-    out += source.slice(cursor, edit.start);
-    out += edit.replacement;
-    cursor = edit.end;
-  }
-  out += source.slice(cursor);
-  return out;
 }
 
 /**
