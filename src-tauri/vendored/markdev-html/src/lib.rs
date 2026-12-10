@@ -63,7 +63,7 @@ pub enum HTMLExportError {
 }
 
 /// Optional behaviour for [`render_document_with_options`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ExportOptions<'a> {
     /// The folder the note lives in. When set, local images referenced with
     /// Markdown image syntax are read, identified by their bytes, and copied
@@ -106,6 +106,28 @@ pub struct ExportOptions<'a> {
     /// Pictures past the budget keep their relative destination. Never more
     /// than [`MAX_EMBEDDED_TOTAL_BYTES`], whatever is asked.
     pub max_embedded_bytes: Option<usize>,
+    /// Whether audio and video embeds emit `<audio>` and `<video>` elements.
+    /// Defaults to `true` for standalone MarkDev exports. Embedders rendering
+    /// untrusted Markdown inside an application webview set this to `false` so
+    /// no inline media decoding occurs: valid `https:` media targets render as
+    /// external-link cards and local or disallowed targets render as static
+    /// placeholders.
+    pub allow_media_elements: bool,
+}
+
+impl Default for ExportOptions<'_> {
+    fn default() -> Self {
+        Self {
+            asset_base: None,
+            vault_root: None,
+            link_base: LinkBase::default(),
+            site: None,
+            file_access: FileAccess::default(),
+            remote_media: false,
+            max_embedded_bytes: None,
+            allow_media_elements: true,
+        }
+    }
 }
 
 /// Which files a render may read.
@@ -845,6 +867,7 @@ struct ExportContext {
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
     remote_media: bool,
+    allow_media_elements: bool,
 }
 
 impl ExportContext {
@@ -891,6 +914,7 @@ impl ExportContext {
             access: export.file_access,
             vault_canonical,
             remote_media: export.remote_media,
+            allow_media_elements: export.allow_media_elements,
         }
     }
 
@@ -1896,12 +1920,17 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             String::new()
         };
 
-        if obsidian::is_audio_target(destination) {
-            return format!(
-                "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
-            );
-        }
-        if obsidian::is_video_target(destination) {
+        let is_audio = obsidian::is_audio_target(destination);
+        let is_video = obsidian::is_video_target(destination);
+        if is_audio || is_video {
+            if !self.context.allow_media_elements {
+                return render_blocked_media_embed(destination, alt_text, title, is_audio);
+            }
+            if is_audio {
+                return format!(
+                    "<audio class=\"media-embed\" controls src=\"{href}\"{withheld}{title_attr}></audio>"
+                );
+            }
             return format!(
                 "<video class=\"media-embed\" controls src=\"{href}\"{withheld}{size_attrs}{title_attr}></video>"
             );
@@ -2492,6 +2521,107 @@ fn sanitize_destination<'a>(
     } else {
         CowStr::Borrowed("#")
     }
+}
+
+/// Validates an `https:` URL for an external media link card, returning
+/// `(trimmed_url, host)` when it is a well-formed `https://host...` URL
+/// without ASCII control characters, whitespace, or userinfo.
+fn valid_https_media_url(destination: &str) -> Option<(&str, &str)> {
+    let trimmed = destination.trim();
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let rest = trimmed
+        .get(..8)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .map(|_| &trimmed[8..])?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let addr = &after_open[..close];
+        if addr.is_empty() {
+            return None;
+        }
+        let after_bracket = &after_open[close + 1..];
+        if let Some(port) = after_bracket.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        } else if !after_bracket.is_empty() {
+            return None;
+        }
+        &authority[..=close + 1]
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+        if let Some(port) = port {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        host
+    };
+    Some((trimmed, host))
+}
+
+/// Renders an audio or video embed when [`ExportOptions::allow_media_elements`]
+/// is `false`: valid `https:` URLs become external-link cards and local or
+/// disallowed targets become static placeholder chips.
+fn render_blocked_media_embed(
+    destination: &str,
+    alt_text: &str,
+    title: &str,
+    is_audio: bool,
+) -> String {
+    let kind_label = if is_audio { "Audio" } else { "Video" };
+    let kind_attr = if is_audio { "audio" } else { "video" };
+    let clean_path = destination.trim().split(['#', '?']).next().unwrap_or("");
+    let filename = clean_path.rsplit(['/', '\\']).next().unwrap_or("");
+    let label = if !alt_text.trim().is_empty() {
+        alt_text.trim()
+    } else if !filename.is_empty() {
+        filename
+    } else {
+        kind_label
+    };
+    let escaped_label = escape_html(label);
+    if let Some((url, host)) = valid_https_media_url(destination) {
+        let escaped_url = escape_html(url);
+        let escaped_host = escape_html(host);
+        let title_attr = if title.is_empty() {
+            String::new()
+        } else {
+            format!(" title=\"{}\"", escape_html(title))
+        };
+        return format!(
+            "<a class=\"embed-link media-embed-link\" data-media-kind=\"{kind_attr}\" href=\"{escaped_url}\"{title_attr}><span class=\"media-embed-kind\">{kind_label}</span><span class=\"media-embed-label\">{escaped_label}</span><span class=\"media-embed-host\">{escaped_host}</span><span class=\"media-embed-action\">Open in browser</span></a>"
+        );
+    }
+    format!(
+        "<span class=\"gp-md-missing-media\" data-media-kind=\"{kind_attr}\" title=\"Inline media playback is disabled in repository Markdown.\">{escaped_label}</span>"
+    )
 }
 
 /// Whether `destination` is a network address — `http(s):` or a

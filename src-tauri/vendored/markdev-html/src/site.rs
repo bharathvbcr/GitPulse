@@ -105,6 +105,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
+            allow_media_elements: true,
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,

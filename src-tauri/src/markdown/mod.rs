@@ -148,6 +148,10 @@ fn render_with(text: &str, files: Option<(&Path, &Path)>) -> Result<Fragment, HT
             // `data-withheld-src`; the viewer loads one on click
             // (`markdownLinks.ts`).
             remote_media: false,
+            // Inline `<audio>` / `<video>` decoding is disabled for untrusted
+            // repository Markdown; valid https media targets become external
+            // link cards and local/disallowed targets become static chips.
+            allow_media_elements: false,
             max_embedded_bytes: Some(MAX_EMBEDDED_IMAGE_BYTES),
             ..Default::default()
         },
@@ -361,6 +365,77 @@ mod tests {
             rendered.contains("data-withheld-src=\"//cdn.example/p.png\""),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn inline_media_elements_are_never_emitted_and_remote_media_becomes_external_cards() {
+        let source = "\
+![Demo video](https://cdn.example.com/demos/walkthrough.mp4)
+
+![Podcast clip](https://media.example.org/episodes/ep1.mp3)
+
+![Local clip](assets/local.mp4)
+
+![[voice-note.mp3]]
+
+![Plain http](http://example.com/clip.mp4)
+
+![Scheme relative](//cdn.example.com/clip.mp4)
+
+![File url](file:///tmp/secret.mp4)
+
+![Script url](javascript:alert(1)//clip.mp4)
+";
+        let rendered = html(source);
+        let lower = rendered.to_ascii_lowercase();
+        assert!(!lower.contains("<audio"), "{rendered}");
+        assert!(!lower.contains("<video"), "{rendered}");
+
+        assert!(
+            rendered.contains(
+                "<a class=\"embed-link media-embed-link\" data-media-kind=\"video\" href=\"https://cdn.example.com/demos/walkthrough.mp4\">"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "<a class=\"embed-link media-embed-link\" data-media-kind=\"audio\" href=\"https://media.example.org/episodes/ep1.mp3\">"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("<span class=\"media-embed-host\">cdn.example.com</span>"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("<span class=\"media-embed-action\">Open in browser</span>"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "<span class=\"gp-md-missing-media\" data-media-kind=\"video\" title=\"Inline media playback is disabled in repository Markdown.\">Local clip</span>"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "<span class=\"gp-md-missing-media\" data-media-kind=\"audio\" title=\"Inline media playback is disabled in repository Markdown.\">voice-note.mp3</span>"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("href=\"http://example.com/clip.mp4\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("href=\"//cdn.example.com/clip.mp4\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("href=\"file:///tmp/secret.mp4\""),
+            "{rendered}"
+        );
+        assert!(!lower.contains("javascript:"), "{rendered}");
     }
 
     /// Hostile shapes at the byte cap each render, on a small stack, and

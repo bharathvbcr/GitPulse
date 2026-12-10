@@ -19,7 +19,7 @@
  * Chrome play different codecs. That frame is re-encoded like any image and
  * stored as the still, so a video wallpaper draws through the same image path
  * whenever it is not allowed to move. It plays from an object URL
- * (`media-src 'self' blob:`), muted, only when wallpaperMotion.ts says so.
+ * (`media-src blob:`), muted, only when wallpaperMotion.ts says so.
  */
 import { readable, writable, type Readable } from "svelte/store";
 
