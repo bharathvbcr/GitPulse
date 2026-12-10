@@ -10350,4 +10350,39 @@ pub(crate) mod tests {
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
     }
+
+    #[test]
+    fn gate_lines_refuses_remote_git_push_and_allows_dry_run_and_local_git() {
+        let repo = crate::test_support::git_repo();
+        let cwd = repo.path().to_string_lossy().into_owned();
+
+        let refused = [
+            "git push",
+            "git push origin feat/ok",
+            "git status\ngit push origin feat/ok",
+            "git commit -m ok && git push origin main",
+            "sh -c 'git push origin feat/ok'",
+            "bash -c 'git send-pack origin main'",
+        ];
+        for text in &refused {
+            let err = gate_lines(&cwd, text)
+                .expect_err(&format!("expected gate_lines to refuse `{text}`"));
+            assert!(
+                err.contains("push") || err.contains("send-pack"),
+                "expected refusal reason to name the push command for `{text}`, got `{err}`"
+            );
+        }
+
+        let permitted = [
+            "git push --dry-run origin feat/ok",
+            "git push -n origin feat/ok",
+            "git status\ngit commit -m local\ngit fetch origin main",
+        ];
+        for text in &permitted {
+            assert!(
+                gate_lines(&cwd, text).is_ok(),
+                "expected gate_lines to allow `{text}`"
+            );
+        }
+    }
 }
