@@ -87,6 +87,12 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The provider reported a usage / rate limit (`rate_limit_event` with
+    /// non-allowed status, or a synthetic `mavi_rate_limited` from Codex).
+    RateLimited {
+        reset_at_ms: Option<u64>,
+        retry_after_secs: Option<u64>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -100,6 +106,135 @@ fn sanitize_control_error(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.chars().take(MAX_CONTROL_ERROR_CHARS).collect())
+}
+
+fn parse_unix_timestamp_ms(value: &Value) -> Option<u64> {
+    let raw = match value {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f as u64)
+        }),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(n) = trimmed.parse::<u64>() {
+                Some(n)
+            } else {
+                parse_rfc3339_utc_ms(trimmed)
+            }
+        }
+        _ => None,
+    }?;
+    if raw == 0 {
+        return None;
+    }
+    // Values below 10^10 are Unix seconds (valid until year 2286); normalize to ms.
+    if raw < 10_000_000_000 {
+        raw.checked_mul(1000)
+    } else {
+        Some(raw)
+    }
+}
+
+/// Parses a basic RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z` or
+/// `+00:00`) into Unix milliseconds without pulling in a date crate.
+fn parse_rfc3339_utc_ms(input: &str) -> Option<u64> {
+    let body = input
+        .strip_suffix('Z')
+        .or_else(|| input.strip_suffix('z'))
+        .or_else(|| input.strip_suffix("+00:00"))?;
+    let (date, time) = body.split_once('T').or_else(|| body.split_once('t'))?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, frac) = match time.split_once('.') {
+        Some((h, f)) => (h, Some(f)),
+        None => (time, None),
+    };
+    let mut t = hms.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let minute: u64 = t.next()?.parse().ok()?;
+    let second: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let millis: u64 = match frac {
+        Some(f) if !f.is_empty() && f.chars().all(|c| c.is_ascii_digit()) => {
+            let padded = format!("{f}000");
+            padded[..3].parse().ok()?
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    secs.checked_mul(1000)?.checked_add(millis)
+}
+
+fn parse_retry_after_secs(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f.ceil() as u64)
+            })
+            .filter(|&s| s > 0),
+        Value::String(s) => s.trim().parse::<u64>().ok().filter(|&n| n > 0),
+        _ => None,
+    }
+}
+
+fn extract_rate_limit_timing(
+    primary: Option<&Value>,
+    fallback: &Value,
+) -> (Option<u64>, Option<u64>) {
+    let find_key = |keys: &[&str]| -> Option<&Value> {
+        for source in [primary, Some(fallback)].into_iter().flatten() {
+            for key in keys {
+                if let Some(val) = source.get(*key) {
+                    if !val.is_null() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let reset_at_ms = find_key(&[
+        "resume_at_ms",
+        "resetsAt",
+        "resets_at",
+        "reset_at",
+        "resetAt",
+    ])
+    .and_then(parse_unix_timestamp_ms);
+    let retry_after_secs = find_key(&[
+        "retry_after_secs",
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+        "retryAfter",
+    ])
+    .and_then(parse_retry_after_secs);
+    (reset_at_ms, retry_after_secs)
 }
 
 /// Classifies one complete line. A line that is not JSON is `None`. The page
@@ -208,6 +343,32 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             {
                 Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
                 None => Signal::None,
+            }
+        }
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info");
+            let status = info
+                .and_then(|v| v.get("status"))
+                .or_else(|| value.get("status"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match status {
+                Some(s) if s != "allowed" && s != "allowed_warning" => {
+                    let (reset_at_ms, retry_after_secs) = extract_rate_limit_timing(info, &value);
+                    Signal::RateLimited {
+                        reset_at_ms,
+                        retry_after_secs,
+                    }
+                }
+                _ => Signal::None,
+            }
+        }
+        "mavi_rate_limited" if value.get("state").is_none() => {
+            let (reset_at_ms, retry_after_secs) = extract_rate_limit_timing(None, &value);
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_secs,
             }
         }
         _ => Signal::None,
@@ -1994,6 +2155,61 @@ mod tests {
 
         assert_eq!(
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
+            Signal::None
+        );
+    }
+
+    #[test]
+    fn classify_rate_limit_events_and_timing() {
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).0,
+            Signal::None
+        );
+        assert_eq!(
+            classify(
+                r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#
+            )
+            .0,
+            Signal::None
+        );
+        // Unix seconds normalized to milliseconds.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1765324800}}"#).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_765_324_800_000),
+                retry_after_secs: None,
+            }
+        );
+        // Unix milliseconds kept as-is, plus retry_after_secs.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rate_limited","resets_at":1765324800123,"retry_after":45}}"#).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_765_324_800_123),
+                retry_after_secs: Some(45),
+            }
+        );
+        // ISO-8601 UTC timestamp.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":"2026-12-10T00:00:00Z"}}"#).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_796_860_800_000),
+                retry_after_secs: None,
+            }
+        );
+        // Synthetic Codex rate-limit line.
+        assert_eq!(
+            classify(r#"{"type":"mavi_rate_limited","retry_after_secs":60}"#).0,
+            Signal::RateLimited {
+                reset_at_ms: None,
+                retry_after_secs: Some(60),
+            }
+        );
+        // Host status line with `state` is not re-classified as a new signal.
+        assert_eq!(
+            classify(
+                r#"{"type":"mavi_rate_limited","state":"waiting","resume_at_ms":1765324800000}"#
+            )
+            .0,
             Signal::None
         );
     }

@@ -312,6 +312,19 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if is_error {
+                if let Some((reset_at_ms, retry_after_secs)) = detect_codex_rate_limit(params) {
+                    let mut rl = json!({ "backend": "codex" });
+                    if let Some(ms) = reset_at_ms {
+                        rl["reset_at_ms"] = json!(ms);
+                    }
+                    if let Some(secs) = retry_after_secs {
+                        rl["retry_after_secs"] = json!(secs);
+                    }
+                    out.lines
+                        .push(super::wire::synthetic("mavi_rate_limited", rl));
+                }
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -327,6 +340,151 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
     }
 
     out
+}
+
+/// Checks whether a Codex error text indicates a provider rate / usage limit
+/// and extracts an optional retry-after hint in seconds.
+fn detect_rate_limit_text(text: &str) -> Option<Option<u64>> {
+    let lower = text.to_ascii_lowercase();
+    let matched = lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("ratelimit")
+        || lower.contains("usage_limit")
+        || lower.contains("usage limit")
+        || lower.contains("usagelimit")
+        || lower.contains("too many requests")
+        || lower.contains("too_many_requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("error 429")
+        || lower.trim() == "429";
+    if !matched {
+        return None;
+    }
+    let retry_after_secs = parse_retry_after_from_text(&lower);
+    Some(retry_after_secs)
+}
+
+fn parse_retry_after_from_text(lower: &str) -> Option<u64> {
+    for prefix in ["retry-after", "retry after", "try again in", "retry in"] {
+        if let Some(tail) = lower.split(prefix).nth(1) {
+            let cleaned = tail.trim_start_matches([':', '=', ' ']);
+            let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    let rest = cleaned[digits.len()..].trim_start();
+                    let secs = if rest.starts_with("min")
+                        || rest.starts_with('m') && !rest.starts_with("ms")
+                    {
+                        n.saturating_mul(60)
+                    } else if rest.starts_with("ms") {
+                        n.div_ceil(1000)
+                    } else {
+                        n
+                    };
+                    if secs > 0 {
+                        return Some(secs);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspects a failed Codex `turn/completed` payload for rate-limit error codes,
+/// types, or phrases, returning `(reset_at_ms, retry_after_secs)` when matched.
+fn detect_codex_rate_limit(params: &Value) -> Option<(Option<u64>, Option<u64>)> {
+    let error_obj = params
+        .get("error")
+        .or_else(|| params.pointer("/turn/error"));
+    let mut texts: Vec<String> = Vec::new();
+    for ptr in [
+        "/error/code",
+        "/error/type",
+        "/error/message",
+        "/error/codexErrorInfo",
+        "/error/codex_error_info",
+        "/turn/error/code",
+        "/turn/error/type",
+        "/turn/error/message",
+        "/turn/error/codexErrorInfo",
+        "/turn/error/codex_error_info",
+        "/message",
+        "/reason",
+    ] {
+        if let Some(v) = params.pointer(ptr) {
+            if let Some(s) = v.as_str() {
+                texts.push(s.to_owned());
+            } else if let Some(n) = v.as_u64() {
+                if n == 429 {
+                    texts.push("429".to_owned());
+                }
+            } else if v.is_object() {
+                texts.push(v.to_string());
+            }
+        }
+    }
+    if let Some(s) = error_obj.and_then(Value::as_str) {
+        texts.push(s.to_owned());
+    }
+
+    let mut matched = false;
+    let mut text_retry: Option<u64> = None;
+    for t in &texts {
+        if let Some(hint) = detect_rate_limit_text(t) {
+            matched = true;
+            if text_retry.is_none() {
+                text_retry = hint;
+            }
+        }
+    }
+    if !matched {
+        return None;
+    }
+
+    let find_u64 = |keys: &[&str]| -> Option<u64> {
+        for container in [error_obj, Some(params)].into_iter().flatten() {
+            for key in keys {
+                if let Some(v) = container.get(*key) {
+                    if let Some(n) = v.as_u64().filter(|&n| n > 0) {
+                        return Some(n);
+                    }
+                    if let Some(f) = v.as_f64().filter(|f| f.is_finite() && *f > 0.0) {
+                        return Some(f.ceil() as u64);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let reset_at_ms = find_u64(&[
+        "resetsAt",
+        "resets_at",
+        "reset_at",
+        "resetAt",
+        "resume_at_ms",
+    ])
+    .map(|raw| {
+        if raw < 10_000_000_000 {
+            raw.saturating_mul(1000)
+        } else {
+            raw
+        }
+    });
+    let retry_after_secs = find_u64(&[
+        "retry_after_secs",
+        "retry_after_seconds",
+        "retryAfterSeconds",
+        "retry_after",
+        "retryAfter",
+    ])
+    .or(text_retry);
+
+    Some((reset_at_ms, retry_after_secs))
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -643,7 +801,17 @@ pub(crate) fn spawn_codex_driver(
                                     Some(tid);
                             }
                             Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                let err_text = err.to_string();
+                                let _ = msg_tx.send(super::session::Msg::Stderr(err_text.clone()));
+                                if let Some(retry_after_secs) = detect_rate_limit_text(&err_text) {
+                                    let mut rl = json!({ "backend": "codex" });
+                                    if let Some(secs) = retry_after_secs {
+                                        rl["retry_after_secs"] = json!(secs);
+                                    }
+                                    let _ = msg_tx.send(super::session::Msg::Line(
+                                        super::wire::synthetic("mavi_rate_limited", rl),
+                                    ));
+                                }
                                 let _ = msg_tx.send(super::session::Msg::Line(
                                     json!({
                                         "type": "result",
@@ -1099,6 +1267,49 @@ mod tests {
             Signal::PermissionRequest {
                 request_id: "tc-9".into()
             }
+        );
+    }
+
+    #[test]
+    fn codex_turn_completed_rate_limit_emits_synthetic_line() {
+        let notif = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "turn": {
+                    "status": "failed",
+                    "error": {
+                        "code": "usage_limit_exceeded",
+                        "message": "Usage limit reached. Try again in 45 seconds."
+                    }
+                }
+            }),
+        };
+        let translated = translate_codex_notification(&notif);
+        assert_eq!(translated.lines.len(), 2);
+        let prep_rl = wire::prepare(translated.lines[0].clone());
+        assert_eq!(
+            prep_rl.signal,
+            Signal::RateLimited {
+                reset_at_ms: None,
+                retry_after_secs: Some(45),
+            }
+        );
+        let prep_res = wire::prepare(translated.lines[1].clone());
+        assert_eq!(prep_res.signal, Signal::TurnEnded);
+
+        // Non-rate-limit failure should not emit mavi_rate_limited.
+        let other_fail = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "status": "failed",
+                "error": { "code": "internal_error", "message": "network socket closed" }
+            }),
+        };
+        let other = translate_codex_notification(&other_fail);
+        assert_eq!(other.lines.len(), 1);
+        assert_eq!(
+            wire::prepare(other.lines[0].clone()).signal,
+            Signal::TurnEnded
         );
     }
 }

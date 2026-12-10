@@ -35,6 +35,7 @@
     Sparkles,
     Square,
     SquareTerminal,
+    Timer,
     X,
   } from "@lucide/svelte";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
@@ -55,7 +56,8 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, formatCountdown, statusTone, targetLabel } from "../../mavi/threads";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -451,6 +453,49 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let rateLimit = $derived.by(() => {
+    if (!running) return null;
+    if (summary?.rate_limit) {
+      return {
+        resumeAtMs: summary.rate_limit.resume_at_ms,
+        attempt: summary.rate_limit.attempt,
+        maxAttempts: summary.rate_limit.max_attempts,
+      };
+    }
+    return thread?.rateLimit ?? null;
+  });
+  let rateLimitBusy = $state(false);
+  let countdownNow = $state(Date.now());
+  $effect(() => {
+    if (!rateLimit) return;
+    countdownNow = Date.now();
+    return createAdaptiveTimer(() => (countdownNow = Date.now()), 1000);
+  });
+  let countdownLabel = $derived(rateLimit ? formatCountdown(rateLimit.resumeAtMs, countdownNow) : "");
+
+  async function handleResumeNow() {
+    if (!record || rateLimitBusy) return;
+    rateLimitBusy = true;
+    try {
+      await maviStore.resumeNow(record.key);
+    } catch (error) {
+      toastStore.warning(`Couldn't resume now: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      rateLimitBusy = false;
+    }
+  }
+
+  async function handleCancelAutoResume() {
+    if (!record || rateLimitBusy) return;
+    rateLimitBusy = true;
+    try {
+      await maviStore.cancelAutoResume(record.key);
+    } catch (error) {
+      toastStore.warning(`Couldn't cancel auto-resume: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      rateLimitBusy = false;
+    }
+  }
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -775,10 +820,53 @@
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
         <MaviSharedContextBar threadKey={record.key} />
+        {#if rateLimit}
+          <div class="mavi-rate-limit-wrap">
+            <div class="mavi-lane">
+              <div
+                class="mavi-rate-limit flex items-center justify-between gap-2.5"
+                role="status"
+                aria-live="polite"
+                data-testid="mavi-rate-limit-banner"
+              >
+                <div class="flex items-center gap-2 min-w-0">
+                  <Timer size={14} class="text-warn shrink-0" aria-hidden="true" />
+                  <span class="text-xs text-textPrimary truncate">
+                    Auto-resuming in
+                    <span class="font-mono font-semibold text-warn tabular-nums">{countdownLabel}</span>
+                    <span class="text-textMuted"> · Retry {rateLimit.attempt} of {rateLimit.maxAttempts}</span>
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    class="gp-btn mavi-rate-limit-resume"
+                    data-size="sm"
+                    disabled={rateLimitBusy}
+                    onclick={handleResumeNow}
+                  >
+                    Resume now
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={rateLimitBusy}
+                    onclick={handleCancelAutoResume}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        {/if}
         {#key record.key}
           <MaviComposer
             bind:this={composerRef}
             {working}
+            placeholder={rateLimit ? "Send a message to cancel auto-resume and continue manually…" : undefined}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}
@@ -939,6 +1027,23 @@
   }
   .mavi-resume {
     padding: 12px 16px;
+  }
+  .mavi-rate-limit-wrap {
+    padding: 6px 0 0;
+  }
+  .mavi-rate-limit {
+    padding: 7px 12px;
+    border-radius: var(--gp-r-lg);
+    background: rgb(var(--c-warn) / 0.1);
+    border: 1px solid rgb(var(--c-warn) / 0.35);
+  }
+  .mavi-rate-limit-resume {
+    background: rgb(var(--c-warn) / 0.18);
+    border-color: rgb(var(--c-warn) / 0.35);
+    color: rgb(var(--c-warn));
+  }
+  .mavi-rate-limit-resume:hover:not(:disabled) {
+    background: rgb(var(--c-warn) / 0.28);
   }
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);

@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  formatCountdown,
+  readThreadRecords,
+  statusTone,
+  targetLabel,
+  THREADS_STORAGE_KEY,
+  threadStatus,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -94,7 +104,8 @@ describe("labels", () => {
   });
 
   it("gives every status a tone", () => {
-    expect(["needs_you", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
+    expect(["needs_you", "rate_limited", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
+      "warn",
       "warn",
       "accent",
       "accent",
@@ -104,5 +115,42 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("reports rate_limited status while countdown is active and formats countdowns", () => {
+    const rec = record("r1");
+    expect(
+      threadStatus(
+        rec,
+        {
+          phase: "idle",
+          last_activity_ms: 10,
+          background_tasks: 0,
+          exit_ok: false,
+          last_turn: "failed",
+          rate_limit: { resume_at_ms: 65_000, attempt: 1, max_attempts: 3 },
+        },
+        null,
+        false,
+      ),
+    ).toBe("rate_limited");
+    expect(
+      threadStatus(
+        rec,
+        {
+          phase: "ended",
+          last_activity_ms: 10,
+          background_tasks: 0,
+          exit_ok: false,
+          last_turn: "failed",
+          rate_limit: { resume_at_ms: 65_000, attempt: 1, max_attempts: 3 },
+        },
+        null,
+        false,
+      ),
+    ).toBe("failed");
+    expect(formatCountdown(100_000 + 272_000, 100_000)).toBe("04:32");
+    expect(formatCountdown(100_000 + 3_665_000, 100_000)).toBe("1:01:05");
+    expect(formatCountdown(90_000, 100_000)).toBe("00:00");
   });
 });

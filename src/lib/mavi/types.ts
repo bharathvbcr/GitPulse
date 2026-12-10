@@ -14,6 +14,13 @@ export type MaviBackend = "claude" | "codex" | "acp";
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
+/** Active rate-limit auto-resume state (`MaviRateLimit` in session.rs). */
+export interface MaviRateLimit {
+  readonly resume_at_ms: number;
+  readonly attempt: number;
+  readonly max_attempts: number;
+}
+
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
@@ -35,6 +42,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Present while the session is waiting to auto-resume after a provider rate limit. */
+  readonly rate_limit?: MaviRateLimit;
 }
 
 export interface MaviEntry {
@@ -219,6 +228,8 @@ export interface NoticeItem {
   readonly turn: number;
   readonly tone: "info" | "warn" | "error";
   readonly text: string;
+  /** Renders as a muted inline horizontal-rule divider instead of a boxed notice. */
+  readonly divider?: boolean;
 }
 
 export interface TurnSummary {
@@ -259,6 +270,12 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export interface ThreadRateLimit {
+  readonly resumeAtMs: number;
+  readonly attempt: number;
+  readonly maxAttempts: number;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -274,6 +291,8 @@ export interface ThreadState {
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
+  /** Active auto-resume countdown when the agent paused on a provider rate limit. */
+  rateLimit: ThreadRateLimit | null;
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;

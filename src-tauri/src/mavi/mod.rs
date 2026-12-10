@@ -517,7 +517,34 @@ fn start(
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
-                MaviTarget::Local { .. } => None,
+                MaviTarget::Local { root } => {
+                    let root_text = root.clone();
+                    let base_request = request.clone();
+                    let _ = args;
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |observed_conv_id, current_mode| {
+                            let mut req = base_request.clone();
+                            if let Some(id) = observed_conv_id {
+                                req.resume = Some(id.to_owned());
+                            }
+                            req.mode = current_mode.to_owned();
+                            let args = claude_args(&req)?;
+                            let (program, path) = resolve("claude")?;
+                            let mut command = command_for(&program, path);
+                            command.args(args).current_dir(&root_text);
+                            if let Some(owner) = owner_key_for(&req) {
+                                command.env(
+                                    crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
+                                    owner,
+                                );
+                            }
+                            Ok(command)
+                        });
+                    Some(session::ReconnectPolicy {
+                        delays: Vec::new(),
+                        factory,
+                    })
+                }
                 MaviTarget::Ssh { host, dir } => {
                     let host = host.clone();
                     let dir = dir.clone();
@@ -790,6 +817,26 @@ pub async fn cmd_mavi_stop(state: tauri::State<'_, MaviState>, id: String) -> Re
         Ok(())
     })
     .await
+}
+
+/// Cancels any active rate-limit auto-resume timer on a thread, leaving it idle.
+#[tauri::command(async)]
+pub async fn cmd_mavi_cancel_auto_resume(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.cancel_auto_resume()?)).await
+}
+
+/// Triggers an active rate-limit auto-resume timer immediately on a thread.
+#[tauri::command(async)]
+pub async fn cmd_mavi_resume_now(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || Ok(state.get(&id)?.resume_now()?)).await
 }
 
 /// Every thread this window's host knows, live or ended.

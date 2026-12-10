@@ -463,3 +463,91 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("rate limit auto-resume", () => {
+  it("replaces static rate_limit_event notice with reactive rateLimit state and a single inline pause divider", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "refactor", turn: 1 }), 1, 1_000_000);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "rate_limited", retryAfter: 90 },
+      }),
+      2,
+      1_000_500,
+    );
+
+    expect(state.rateLimit).toEqual({
+      resumeAtMs: 1_000_500 + 90_000,
+      attempt: 1,
+      maxAttempts: 3,
+    });
+    const dividers = state.items.filter((i) => i.kind === "notice" && i.divider === true);
+    expect(dividers).toHaveLength(1);
+    expect(dividers[0]).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "Paused on provider usage limit",
+      divider: true,
+    });
+
+    // Host waiting marker refines the countdown without duplicating the divider.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rate_limited",
+        state: "waiting",
+        resume_at_ms: 1_120_000,
+        attempt: 2,
+        max_attempts: 3,
+      }),
+      3,
+      1_000_600,
+    );
+    expect(state.rateLimit).toEqual({
+      resumeAtMs: 1_120_000,
+      attempt: 2,
+      maxAttempts: 3,
+    });
+    expect(state.items.filter((i) => i.kind === "notice" && i.divider === true)).toHaveLength(1);
+
+    // A failed result during rate limit keeps the countdown active.
+    applyLine(state, JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true }), 4, 1_000_700);
+    expect(state.rateLimit).not.toBeNull();
+
+    // Resuming clears rateLimit and logs the automatic continuation notice.
+    applyLine(state, JSON.stringify({ type: "mavi_rate_limited", state: "resuming", attempt: 2, max_attempts: 3 }), 5, 1_120_000);
+    expect(state.rateLimit).toBeNull();
+    applyLine(
+      state,
+      JSON.stringify({ type: "mavi_user", turn: 2, automatic: true, reason: "rate_limit_resume" }),
+      6,
+      1_120_050,
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "Resumed automatically after the usage limit cleared.",
+    });
+  });
+
+  it("clears rateLimit on cancel, manual user message, exit, and exhaustion", () => {
+    const cancelled = emptyThread();
+    applyLine(cancelled, JSON.stringify({ type: "mavi_rate_limited", state: "waiting", resume_at_ms: 50_000, attempt: 1, max_attempts: 3 }));
+    expect(cancelled.rateLimit).not.toBeNull();
+    applyLine(cancelled, JSON.stringify({ type: "mavi_rate_limited", state: "cancelled" }));
+    expect(cancelled.rateLimit).toBeNull();
+
+    const manual = emptyThread();
+    applyLine(manual, JSON.stringify({ type: "mavi_rate_limited", state: "waiting", resume_at_ms: 50_000, attempt: 1, max_attempts: 3 }));
+    applyLine(manual, JSON.stringify({ type: "mavi_user", text: "continue manually", turn: 2 }));
+    expect(manual.rateLimit).toBeNull();
+
+    const exhausted = emptyThread();
+    applyLine(exhausted, JSON.stringify({ type: "mavi_rate_limited", state: "waiting", resume_at_ms: 50_000, attempt: 3, max_attempts: 3 }));
+    applyLine(exhausted, JSON.stringify({ type: "mavi_rate_limited", state: "exhausted", attempt: 3, max_attempts: 3 }));
+    expect(exhausted.rateLimit).toBeNull();
+    expect(exhausted.items.at(-1)).toMatchObject({ kind: "notice", tone: "error" });
+  });
+});

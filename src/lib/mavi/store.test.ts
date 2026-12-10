@@ -68,6 +68,8 @@ vi.mock("./client", () => ({
     }),
     interrupt: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
+    cancelAutoResume: vi.fn(async (id: string) => summary(id, { phase: "idle", rate_limit: undefined })),
+    resumeNow: vi.fn(async (id: string) => summary(id, { phase: "working", rate_limit: undefined })),
   },
 }));
 
@@ -874,5 +876,46 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("holds queued messages while rate-limited and forwards cancelAutoResume / resumeNow", async () => {
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+    const key = await store.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "go" });
+
+    // Enter working, queue a follow-up, then hit a rate limit (phase=idle with rate_limit set).
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "queued follow-up");
+    expect(store.queues[key]).toEqual(["queued follow-up"]);
+
+    const sentBefore = host.sent.length;
+    host.status!(
+      summary("s1", {
+        phase: "idle",
+        rate_limit: { resume_at_ms: 1_800_000_000_000, attempt: 1, max_attempts: 3 },
+      }),
+    );
+    // Queue must stay held while rate_limit is active.
+    expect(host.sent.length).toBe(sentBefore);
+    expect(store.status(store.record(key)!)).toBe("rate_limited");
+
+    // Cancelling auto-resume clears rate_limit and invokes the host command.
+    await store.cancelAutoResume(key);
+    expect(maviClient.cancelAutoResume).toHaveBeenCalledWith("s1");
+    expect(store.summaries.s1?.rate_limit).toBeUndefined();
+    expect(store.timelines[key]?.rateLimit).toBeNull();
+
+    // Resume now triggers immediate continuation and clears rate_limit.
+    host.status!(
+      summary("s1", {
+        phase: "idle",
+        rate_limit: { resume_at_ms: 1_800_000_060_000, attempt: 2, max_attempts: 3 },
+      }),
+    );
+    expect(store.status(store.record(key)!)).toBe("rate_limited");
+    await store.resumeNow(key);
+    expect(maviClient.resumeNow).toHaveBeenCalledWith("s1");
+    expect(store.summaries.s1?.rate_limit).toBeUndefined();
+    expect(store.summaries.s1?.phase).toBe("working");
   });
 });

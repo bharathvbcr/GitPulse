@@ -49,6 +49,10 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
     match summary.phase {
         MaviPhase::Ended if summary.exit_ok => Standing::Ended,
         MaviPhase::Ended => Standing::Failed,
+        // While a thread is waiting on an active rate-limit auto-resume
+        // countdown, suppress "error" alerts; an error is raised only if
+        // retries are exhausted and `rate_limit` is cleared.
+        _ if summary.rate_limit.is_some() => Standing::Quiet,
         MaviPhase::Approval if summary.pending > 0 && questions_only => Standing::Question,
         MaviPhase::Approval if summary.pending > 0 => Standing::Permission,
         MaviPhase::Idle => match summary.last_turn.as_deref() {
@@ -199,6 +203,7 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            rate_limit: None,
         }
     }
 
@@ -392,5 +397,30 @@ mod tests {
 
     fn notice_place(summary: &MaviSummary) -> Option<String> {
         super::notice(summary, "error").and_then(|notice| notice.place)
+    }
+
+    #[test]
+    fn rate_limit_countdown_suppresses_error_until_exhausted() {
+        let mut waiting = summary(MaviPhase::Idle, 0, Some("failed"), false);
+        waiting.rate_limit = Some(super::super::session::MaviRateLimit {
+            resume_at_ms: 1_800_000_000_000,
+            attempt: 1,
+            max_attempts: 3,
+        });
+        let exhausted = summary(MaviPhase::Idle, 0, Some("failed"), false);
+
+        // While rate-limited (even with last_turn = "failed"), no "error" alert fires.
+        let events = run_with_ends(
+            &[
+                (summary(MaviPhase::Working, 0, None, false), false),
+                (waiting.clone(), false),
+                (summary(MaviPhase::Working, 0, None, false), false),
+                (waiting, false),
+                // Once retries are exhausted, rate_limit clears and "error" fires.
+                (exhausted, false),
+            ],
+            &[false, true, false, true, true],
+        );
+        assert_eq!(events, ["error"]);
     }
 }

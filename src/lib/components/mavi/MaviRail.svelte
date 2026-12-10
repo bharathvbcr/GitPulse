@@ -12,7 +12,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { STATUS_LABEL, STATUS_PRIORITY, formatCountdown, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -25,6 +25,23 @@
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
+
+  let hasRateLimited = $derived(maviStore.records.some((r) => maviStore.status(r) === "rate_limited"));
+  let countdownNow = $state(Date.now());
+  $effect(() => {
+    if (!hasRateLimited) return;
+    countdownNow = Date.now();
+    return createAdaptiveTimer(() => (countdownNow = Date.now()), 1000);
+  });
+
+  function rateLimitCountdown(record: ThreadRecord): string | null {
+    const resumeAtMs =
+      maviStore.summaryOf(record)?.rate_limit?.resume_at_ms ??
+      maviStore.timelines[record.key]?.rateLimit?.resumeAtMs ??
+      null;
+    if (resumeAtMs === null) return null;
+    return formatCountdown(resumeAtMs, countdownNow);
+  }
 
   let query = $state("");
 
@@ -249,8 +266,19 @@
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span
+                    class="block text-micro"
+                    class:text-warn={tone === "warn"}
+                    class:text-danger={tone === "danger"}
+                    class:text-textMuted={tone !== "warn" && tone !== "danger"}
+                    class:tabular-nums={status === "rate_limited"}
+                  >
+                    {#if status === "rate_limited"}
+                      {@const countdown = rateLimitCountdown(record)}
+                      {STATUS_LABEL[status]}{countdown ? ` · ${countdown}` : ""}
+                    {:else}
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    {/if}
                   </span>
                 </span>
               </button>

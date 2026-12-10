@@ -17,6 +17,7 @@
     Brain,
     ChevronRight,
     CircleCheck,
+    CirclePause,
     CircleStop,
     CircleX,
     Info,
@@ -414,16 +415,27 @@
             </div>
           {/if}
         {:else if row.item.kind === "notice"}
-          <div
-            class="mavi-row gp-notice whitespace-pre-wrap"
-            data-tone={row.item.tone === "error" ? "danger" : row.item.tone === "warn" ? "warn" : "info"}
-            role={row.item.tone === "error" ? "alert" : "status"}
-          >
-            <span class="inline-flex items-start gap-1.5">
-              {#if row.item.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
-              <span>{row.item.text}</span>
-            </span>
-          </div>
+          {#if row.item.divider}
+            <div class="mavi-row mavi-pause-divider flex items-center gap-3 text-micro text-textMuted" role="status">
+              <span class="mavi-pause-rule flex-1" aria-hidden="true"></span>
+              <span class="inline-flex items-center gap-1.5 shrink-0">
+                <CirclePause size={12} class="text-warn shrink-0" aria-hidden="true" />
+                <span>{row.item.text}</span>
+              </span>
+              <span class="mavi-pause-rule flex-1" aria-hidden="true"></span>
+            </div>
+          {:else}
+            <div
+              class="mavi-row gp-notice whitespace-pre-wrap"
+              data-tone={row.item.tone === "error" ? "danger" : row.item.tone === "warn" ? "warn" : "info"}
+              role={row.item.tone === "error" ? "alert" : "status"}
+            >
+              <span class="inline-flex items-start gap-1.5">
+                {#if row.item.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
+                <span>{row.item.text}</span>
+              </span>
+            </div>
+          {/if}
         {:else if row.item.kind === "turn_end"}
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
@@ -550,6 +562,13 @@
   .mavi-turn-end {
     padding-bottom: 8px;
     border-bottom: 1px dashed var(--gp-edge-soft);
+  }
+  .mavi-pause-divider {
+    padding: 4px 0;
+  }
+  .mavi-pause-rule {
+    height: 1px;
+    background: var(--gp-edge-soft);
   }
   .mavi-next {
     padding: 6px 10px;

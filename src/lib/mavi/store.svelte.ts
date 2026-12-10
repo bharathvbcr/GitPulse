@@ -446,7 +446,9 @@ class MaviStore {
       }
       // Status lines arrive often; storage is written only when a record moved.
       if (changed) this.#persist();
-      if (summary.phase === "idle" || summary.phase === "ready") void this.#flushQueue(record.key);
+      if ((summary.phase === "idle" || summary.phase === "ready") && !summary.rate_limit) {
+        void this.#flushQueue(record.key);
+      }
       if (summary.phase === "ended") this.#returnQueue(record.key);
     }
   }
@@ -905,6 +907,24 @@ class MaviStore {
   async stop(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.stop(record.sessionId);
+  }
+
+  async cancelAutoResume(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const summary = await maviClient.cancelAutoResume(record.sessionId);
+    if (summary) this.#onSummary(summary);
+    const tl = this.timelines[key];
+    if (tl && !summary?.rate_limit) tl.rateLimit = null;
+  }
+
+  async resumeNow(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const summary = await maviClient.resumeNow(record.sessionId);
+    if (summary) this.#onSummary(summary);
+    const tl = this.timelines[key];
+    if (tl && !summary?.rate_limit) tl.rateLimit = null;
   }
 
   async summarize(

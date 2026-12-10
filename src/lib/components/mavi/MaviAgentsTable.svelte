@@ -25,7 +25,7 @@
 
   function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" {
     if (status === "failed") return "danger";
-    if (status === "needs_you") return "warn";
+    if (status === "needs_you" || status === "rate_limited") return "warn";
     return "ok";
   }
 

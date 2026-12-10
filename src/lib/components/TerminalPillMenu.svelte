@@ -793,9 +793,9 @@
             title="Open this conversation in Mavi"
             onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
           >
-            <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />
+            <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' || thread.status === 'rate_limited' ? 'text-warn' : 'text-accent'}" />
             <span class="min-w-0 flex-1 truncate">{thread.title}</span>
-            <span class="gp-chip shrink-0" data-tone={thread.status === "needs_you" ? "warn" : thread.status === "failed" ? "danger" : "neutral"}>{STATUS_LABEL[thread.status]}</span>
+            <span class="gp-chip shrink-0" data-tone={thread.status === "needs_you" || thread.status === "rate_limited" ? "warn" : thread.status === "failed" ? "danger" : "neutral"}>{STATUS_LABEL[thread.status]}</span>
           </button>
         {/each}
       </div>

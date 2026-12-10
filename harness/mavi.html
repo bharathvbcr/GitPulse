@@ -164,8 +164,25 @@
     localStorage.removeItem("gitpulse_last_repo");
   }
 
+  const isRateLimited = scenario === "rate_limited";
+  const rateLimitResumeAtMs = Date.now() + 208_000;
   const sessionStates = new Map([
-    [MAIN_SESSION, { phase: scenario === "moved" ? "ended" : "approval", extra: scenario === "moved" ? { exit_ok: true } : {} }],
+    [
+      MAIN_SESSION,
+      {
+        phase: scenario === "moved" ? "ended" : isRateLimited ? "idle" : "approval",
+        extra:
+          scenario === "moved"
+            ? { exit_ok: true }
+            : isRateLimited
+              ? {
+                  pending: 0,
+                  last_turn: "failed",
+                  rate_limit: { resume_at_ms: rateLimitResumeAtMs, attempt: 1, max_attempts: 3 },
+                }
+              : {},
+      },
+    ],
     [DONE_SESSION, { phase: "idle", extra: { mode: "inspect", touched: [], cost_usd: 0.08 } }],
   ]);
   const sessionSummary = (id) => {
@@ -222,7 +239,24 @@
           return { entries: entries(history), next_seq: 999, summary: summary(MAIN_SESSION, "ready", { touched: [] }) };
         }
         const rawMain = isLong ? longMainLines() : mainLines();
-        if (args.id === MAIN_SESSION) return { entries: entries(scenario === "moved" ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })] : rawMain), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+        if (args.id === MAIN_SESSION) {
+          const lines =
+            scenario === "moved"
+              ? [...rawMain, JSON.stringify({ type: "mavi_exit", exit: "stopped by signal 15", ok: true, stderr: [] })]
+              : isRateLimited
+                ? [
+                    ...rawMain.filter((l) => !l.includes('"control_request"')),
+                    JSON.stringify({
+                      type: "mavi_rate_limited",
+                      state: "waiting",
+                      resume_at_ms: rateLimitResumeAtMs,
+                      attempt: 1,
+                      max_attempts: 3,
+                    }),
+                  ]
+                : rawMain;
+          return { entries: entries(lines), next_seq: 999, summary: sessionSummary(MAIN_SESSION) };
+        }
         return { entries: entries(doneLines()), next_seq: 99, summary: sessionSummary(DONE_SESSION) };
       }
       case "cmd_mavi_stop": {
@@ -233,11 +267,43 @@
           const prev = sessionStates.get(id) ?? { phase: "idle", extra: {} };
           sessionStates.set(id, {
             phase: "ended",
-            extra: { ...prev.extra, pending: 0, exit: "stopped by signal 15", exit_ok: true },
+            extra: { ...prev.extra, pending: 0, rate_limit: undefined, exit: "stopped by signal 15", exit_ok: true },
           });
           await emit("mavi-status", sessionSummary(id));
         }
         return null;
+      }
+      case "cmd_mavi_cancel_auto_resume": {
+        const id = args?.id;
+        if (!id) return null;
+        const prev = sessionStates.get(id) ?? { phase: "idle", extra: {} };
+        sessionStates.set(id, {
+          phase: "idle",
+          extra: { ...prev.extra, rate_limit: undefined },
+        });
+        const updated = sessionSummary(id);
+        await emit("mavi-event", {
+          id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_rate_limited", state: "cancelled" }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
+      }
+      case "cmd_mavi_resume_now": {
+        const id = args?.id;
+        if (!id) return null;
+        const prev = sessionStates.get(id) ?? { phase: "idle", extra: {} };
+        sessionStates.set(id, {
+          phase: "working",
+          extra: { ...prev.extra, rate_limit: undefined },
+        });
+        const updated = sessionSummary(id);
+        await emit("mavi-event", {
+          id,
+          entries: [{ seq: ++liveSeq, line: JSON.stringify({ type: "mavi_rate_limited", state: "resuming" }) }],
+        });
+        await emit("mavi-status", updated);
+        return updated;
       }
       case "cmd_mavi_summarize": {
         const request = args?.request ?? {};
