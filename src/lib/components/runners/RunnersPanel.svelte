@@ -44,6 +44,7 @@
     getProvisionStatus,
     getRunnerStatus,
     grantRunnerApproval,
+    isApprovalRefusalError,
     isProxyScanRefusal,
     listRunnerApprovals,
     parseBudgetCapCents,
@@ -54,6 +55,7 @@
     probeNotice,
     removeRunnerMacSigninToken,
     revokeRunnerApproval,
+    runnerApprovalState,
     saveRunnerMacSigninToken,
     setRunnerMacSignin,
     listRunnerSessions,
@@ -168,6 +170,8 @@
   let startAccount = $state("");
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
+  /** Local approval status for the runner currently selected in the Launch form. */
+  const startApprovalState = $derived(runnerApprovalState(approvals, approvalsPending, startRunnerId));
   let lastBringBack = $state<SnapshotReview | null>(null);
 
   // Cloud VMs config, preflight & setup drawer
@@ -525,9 +529,14 @@
         runId: started.session.run_id ?? started.session.id,
       });
       notice = `Started remote ${started.session.launcher} session ${started.session.id} (tab ${started.terminal.id}).`;
+      void refreshApprovals();
     } catch (err) {
       if (!tabScope.isCurrent(epoch)) return;
-      error = formatError(err);
+      const formatted = formatError(err);
+      error = formatted;
+      if (isApprovalRefusalError(formatted)) {
+        void refreshApprovals();
+      }
     } finally {
       if (tabScope.isCurrent(epoch)) busyId = null;
     }
@@ -1074,6 +1083,26 @@
             {/each}
           </select>
         </div>
+        {#if startApprovalState === "approved"}
+          <div class="text-micro text-textMuted flex items-center gap-1.5" data-testid="runner-start-approval-status">
+            <span class="gp-chip" data-tone="ok">Approved locally</span>
+            <span>Launch re-verifies host keys, SSH target, and remote folder identity before starting.</span>
+          </div>
+        {:else if startApprovalState === "unverified"}
+          <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-start-approval-status">
+            Approval for this runner couldn't be verified just now. Launch will re-check the host and refuse if it changed.
+          </div>
+        {:else if startApprovalState === "unapproved"}
+          <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-start-approval-status">
+            This runner has no valid local approval. Approve the host or folder under <strong>Approved hosts &amp; Mac sign-in</strong> above before starting a session.
+          </div>
+        {:else if startApprovalState === "unavailable"}
+          <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="runner-start-approval-status">
+            Local approvals couldn't be read, so launch will be refused until the approvals store is readable.
+          </div>
+        {:else if startApprovalState === "pending"}
+          <p class="text-micro text-textMuted" data-testid="runner-start-approval-status">Checking local approval…</p>
+        {/if}
         {#if startChoices.length > 0}
           <select
             class="gp-select"

@@ -588,6 +588,38 @@ export function startSigninChoices(
   return list.signin_accounts.map((a) => a.name);
 }
 
+/** Local approval status for a selected runner in the launch form. */
+export type RunnerApprovalState = "pending" | "unavailable" | "approved" | "unverified" | "unapproved";
+
+/**
+ * Summarizes whether `runnerId` has a local approval in `list`, so the launch
+ * form can show approval posture and direct unapproved runners to RunnerApprovals.
+ */
+export function runnerApprovalState(
+  list: ApprovalList | null,
+  pending: boolean,
+  runnerId: string,
+): RunnerApprovalState | null {
+  if (!runnerId) return null;
+  if (list === null) return pending ? "pending" : "unavailable";
+  const matches = list.approvals.filter((a) => a.runner_id === runnerId);
+  if (matches.some((a) => a.status === "valid")) return "approved";
+  if (matches.length > 0) return "unverified";
+  return "unapproved";
+}
+
+/**
+ * Whether a formatted runner error came from the launch approval gate (so the
+ * panel should refresh approvals to surface swept or ended records).
+ */
+export function isApprovalRefusalError(message: string): boolean {
+  return (
+    message.includes("[approval_required]") ||
+    message.includes("[approval_reask]") ||
+    message.includes("[host_key_changed]")
+  );
+}
+
 /** A blank account name means the unnamed token (null); anything else is sent trimmed. */
 function accountArg(account: string | null | undefined): string | null {
   return account?.trim() ? account.trim() : null;
