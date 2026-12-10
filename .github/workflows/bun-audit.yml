@@ -1,31 +1,27 @@
 name: Dependency audit
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
-# alerts or security PRs for transitive JS dependencies. The bun job covers
-# that. cargo-deny covers src-tauri: RustSec advisories (including unsound,
-# unmaintained and yanked crates), licences and sources, under
-# src-tauri/deny.toml. The weekly run catches advisories published against an
-# unchanged lockfile.
+# alerts or security PRs for transitive JS dependencies. The bun matrix covers
+# every JS lockfile in the repository. cargo-deny covers every Cargo manifest
+# (RustSec advisories including unsound, unmaintained and yanked crates,
+# licences and sources) under the shared src-tauri/deny.toml policy. The weekly
+# run catches advisories published against an unchanged lockfile.
 on:
   push:
     paths:
-      - "package.json"
-      - "bun.lock"
-      - "src-tauri/Cargo.toml"
-      - "src-tauri/Cargo.lock"
+      - "**/package.json"
+      - "**/bun.lock"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
       - "src-tauri/deny.toml"
-      - "src-tauri/framework/**/Cargo.toml"
-      - "src-tauri/vendored/**/Cargo.toml"
       - ".github/workflows/bun-audit.yml"
   pull_request:
     paths:
-      - "package.json"
-      - "bun.lock"
-      - "src-tauri/Cargo.toml"
-      - "src-tauri/Cargo.lock"
+      - "**/package.json"
+      - "**/bun.lock"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
       - "src-tauri/deny.toml"
-      - "src-tauri/framework/**/Cargo.toml"
-      - "src-tauri/vendored/**/Cargo.toml"
       - ".github/workflows/bun-audit.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -37,8 +33,16 @@ permissions:
 
 jobs:
   audit:
+    name: bun audit (${{ matrix.directory }})
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        directory:
+          - "."
+          - "apps/mobile"
+          - "packages/waylode-core"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -46,32 +50,48 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
-      # Two advisories are accepted, by id, because no release can clear them:
+      # Two advisories are accepted, by id, for the root package only:
       # - GHSA-gcqx-w48m-w2h4 (deepmerge mergeObject() prototype poisoning, low):
-      #   no patched version (4.3.1 is latest), only required in dev by
-      #   @sveltejs/vite-plugin-svelte.
+      #   no patched version (4.3.1 is latest), dev-only via @sveltejs/vite-plugin-svelte.
       # - GHSA-fc5q-39xc-vjpf (picomatch@4.0.7 ReDoS, high): no patched 4.0.x
-      #   release yet, only required in dev by vite/vitest/tinyglobby/svelte-check.
-      # Neither appears in `bun audit --prod` (0 across 29 prod packages) or in
-      # the built dist/. Every other advisory still fails this job.
+      #   release yet, dev-only via vite/vitest/tinyglobby/svelte-check.
+      # Neither appears in `bun audit --prod` or dist/. Every other advisory fails.
       # revisit by 2027-01-15, or as soon as deepmerge/picomatch publish fixes:
       # scripts/bun-audit-ignores-contract.test.ts fails after that date.
-      - name: bun audit
+      - name: bun audit (root)
+        if: matrix.directory == '.'
+        working-directory: ${{ matrix.directory }}
         run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+      - name: bun audit
+        if: matrix.directory != '.'
+        working-directory: ${{ matrix.directory }}
+        run: bun audit
 
   cargo-deny:
-    name: cargo deny (src-tauri)
+    name: cargo deny (${{ matrix.manifest-path }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest-path:
+          - "src-tauri/Cargo.toml"
+          - "crates/waylode-worktree/Cargo.toml"
+          - "crates/waylode-gate-proxy/Cargo.toml"
+          - "src-tauri/crates/waylode-vt/Cargo.toml"
+          - "src-tauri/crates/waylode-protocol/Cargo.toml"
+          - "src-tauri/crates/waylode-protocol/fuzz/Cargo.toml"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       # Fetches the RustSec database on every run, so the scheduled run is
-      # never judged against a stale copy.
+      # never judged against a stale copy. Every crate uses the shared policy
+      # in src-tauri/deny.toml.
       - name: cargo deny check
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          manifest-path: src-tauri/Cargo.toml
+          manifest-path: ${{ matrix.manifest-path }}
           command: check
           arguments: --all-features
+          command-arguments: --config src-tauri/deny.toml

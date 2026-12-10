@@ -100,6 +100,21 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Dependency audit commands
+
+`.github/workflows/bun-audit.yml` audits every tracked `bun.lock` and `Cargo.lock` in the repository, and `scripts/dependency-coverage-contract.test.ts` fails `bun run test` if a new lockfile is missing from either the workflow matrices or `.github/dependabot.yml`. To run the same checks locally across root and companion directories:
+
+- JavaScript (`bun audit`):
+  - Root: `bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf`
+  - Companion packages: `(cd apps/mobile && bun audit)` and `(cd packages/waylode-core && bun audit)`
+- Rust (`cargo deny` with the shared policy in `src-tauri/deny.toml`):
+  - `cargo deny --manifest-path src-tauri/Cargo.toml --all-features check --config src-tauri/deny.toml`
+  - `cargo deny --manifest-path crates/waylode-worktree/Cargo.toml --all-features check --config src-tauri/deny.toml`
+  - `cargo deny --manifest-path crates/waylode-gate-proxy/Cargo.toml --all-features check --config src-tauri/deny.toml`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --all-features check --config src-tauri/deny.toml`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --all-features check --config src-tauri/deny.toml`
+  - `cargo deny --manifest-path src-tauri/crates/waylode-protocol/fuzz/Cargo.toml --all-features check --config src-tauri/deny.toml`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
