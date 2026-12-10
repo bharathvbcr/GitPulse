@@ -93,4 +93,25 @@ describe("TaskBoard source contracts", () => {
     expect(source).not.toContain("</main>");
     expect(source).toContain('<section class="board-main" aria-label="Task board">');
   });
+
+  it("binds aria-controls conditionally and uses aria-expanded on panel disclosure buttons", () => {
+    expect(source).toContain('aria-expanded={initialized && showSearchHelp} aria-controls={initialized && showSearchHelp ? "task-search-help" : undefined}');
+    expect(source).toContain('aria-expanded={showArchive} aria-controls={showArchive ? "task-archive-dock" : undefined}');
+    expect(source).toContain('aria-expanded={initialized && showSuggest} aria-controls={initialized && showSuggest ? "task-suggest" : undefined}');
+    expect(source).toContain('aria-expanded={initialized && showOrganize} aria-controls={initialized && showOrganize ? "task-organize" : undefined}');
+    for (const id of ["task-search-help", "task-archive-dock", "task-suggest", "task-organize"]) {
+      expect(source, `static aria-controls="${id}" would dangle while panel is unmounted`).not.toContain(`aria-controls="${id}"`);
+    }
+  });
+
+  it("wraps ul.read-notes in a persistent status live region without overriding li roles", () => {
+    const statusRegion = source.match(/<div role="status" aria-live="polite" aria-atomic="false">[\s\S]*?<ul class="read-notes[\s\S]*?<\/ul>[\s\S]*?<\/div>/)?.[0];
+    expect(statusRegion, "ul.read-notes must be wrapped in a persistent polite status live region").toBeDefined();
+    const listMarkup = statusRegion?.match(/<ul class="read-notes[\s\S]*?<\/ul>/)?.[0] ?? "";
+    expect(listMarkup).toContain('data-testid="board-read-notes"');
+    expect(listMarkup).toContain('data-testid="board-verdicts-error"');
+    expect(listMarkup).toContain('data-testid="board-lineage-error"');
+    expect(listMarkup).toContain('data-testid="board-agents-error"');
+    expect(listMarkup, "<li> elements inside ul.read-notes must keep native listitem role").not.toContain('role="status"');
+  });
 });
