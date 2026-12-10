@@ -15,6 +15,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "SvgPreviewViewer.svelte"), "utf8");
+const shellSource = readFileSync(join(here, "SplitPreviewShell.svelte"), "utf8");
 const mediaSource = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
 
 afterEach(() => {
@@ -34,10 +35,10 @@ describe("SvgPreviewViewer contracts", () => {
     expect(source).not.toContain("{@html");
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
-    expect(source).toContain("use:fileSearchControl={previewSearchController}");
-    expect(source).toContain("REVEAL_TTL_MS");
+    expect(shellSource).toContain('aria-orientation="horizontal"');
+    expect(shellSource).toContain('aria-orientation="vertical"');
+    expect(shellSource).toContain("use:fileSearchControl={previewSearchController}");
+    expect(shellSource).toContain("REVEAL_TTL_MS");
   });
 
   it("opens externally via the validated shell gate, never the opener plugin", () => {
@@ -199,13 +200,20 @@ describe("SvgPreviewViewer contracts", () => {
   });
 
   it("forwards CodeViewer draft lifecycle and reveal props in both code and split modes", () => {
-    expect(source).toContain("<CodeViewer");
-    expect(source.match(/\{revealTarget\}/g)?.length).toBe(2);
-    expect(source.match(/\{onSendSelectionToAgent\}/g)?.length).toBe(2);
-    expect(source.match(/\{draftContent\}/g)?.length).toBe(2);
-    expect(source.match(/\{onSave\}/g)?.length).toBe(2);
-    expect(source.match(/\{onDraftChange\}/g)?.length).toBe(2);
-    expect(source.match(/\{onRequestDiscard\}/g)?.length).toBe(2);
+    expect(source).toContain("<SplitPreviewShell");
+    expect(source).toContain("{revealTarget}");
+    expect(source).toContain("{onSendSelectionToAgent}");
+    expect(source).toContain("{draftContent}");
+    expect(source).toContain("{onSave}");
+    expect(source).toContain("{onDraftChange}");
+    expect(source).toContain("{onRequestDiscard}");
+    expect(shellSource).toContain("<CodeViewer");
+    expect(shellSource.match(/\{revealTarget\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onSendSelectionToAgent\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{draftContent\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onSave\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onDraftChange\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onRequestDiscard\}/g)?.length).toBe(2);
   });
 
   it("renders legacy base64-backed SVGs in read-only mode and reports NUL bytes cleanly", () => {
@@ -226,7 +234,8 @@ describe("SvgPreviewViewer contracts", () => {
     });
     expect(fromB64.body).toContain('data-testid="svg-preview-img"');
     expect(fromB64.body).toContain("24 × 24 px");
-    expect(source.match(/readOnly=\{extracted\.fromBase64\}/g)?.length).toBe(2);
+    expect(source).toContain("readOnly={extracted.fromBase64}");
+    expect(shellSource.match(/\{readOnly\}/g)?.length).toBe(2);
 
     // Code mode on a text-backed SVG offers Edit, while a base64-backed SVG stays read-only (no Edit button)
     requestSvgViewMode("/repo", "legacy/editable.svg", "code");

@@ -661,10 +661,10 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('data-testid="terminal-ctx-html-code"');
     // Snapshot the Svelte 5 `{@const}` target before `closeContextMenu` clears `$state`
     expect(source).toContain("const target = htmlTarget;");
-    expect(source).toContain('openContextHtml(target, "preview"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextHtml(target, "split"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextHtml(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain('openContextPreview(target, "preview", requestHtmlViewMode); }, { focusTerminal: false }');
+    expect(source).toContain('openContextPreview(target, "split", requestHtmlViewMode); }, { focusTerminal: false }');
+    expect(source).toContain('openContextPreview(target, "code", requestHtmlViewMode); }, { focusTerminal: false }');
+    expect(source).toContain("requestViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
   });
 
   it("gives .svg paths Preview hover verb parity and right-click Preview, Code & Preview, and SVG Code actions", () => {
@@ -677,10 +677,10 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('data-testid="terminal-ctx-svg-code"');
     // Snapshot the Svelte 5 `{@const}` target before `closeContextMenu` clears `$state`
     expect(source).toContain("const target = svgTarget;");
-    expect(source).toContain('openContextSvg(target, "preview"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextSvg(target, "split"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextSvg(target, "code"); }, { focusTerminal: false }');
-    expect(source).toContain("requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+    expect(source).toContain('openContextPreview(target, "preview", requestSvgViewMode); }, { focusTerminal: false }');
+    expect(source).toContain('openContextPreview(target, "split", requestSvgViewMode); }, { focusTerminal: false }');
+    expect(source).toContain('openContextPreview(target, "code", requestSvgViewMode); }, { focusTerminal: false }');
+    expect(source).toContain("requestViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
   });
 });
 

@@ -91,8 +91,9 @@
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
-  import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
-  import { isSvgFile, requestSvgViewMode, type SvgViewMode } from "../../files/svgPreview";
+  import { isHtmlFile, requestHtmlViewMode } from "../../files/htmlPreview";
+  import { isSvgFile, requestSvgViewMode } from "../../files/svgPreview";
+  import type { PreviewViewMode } from "../../files/previewLayout";
   import { consumeReveal } from "../../files/revealRequests";
   import { newPathProblem, readFileWriteError, withAncestors } from "../../files/fileWrite";
   import Skeleton from "../Skeleton.svelte";
@@ -915,28 +916,19 @@
     }
   }
 
-  function openHtmlInMode(path: string, mode: HtmlViewMode) {
+  function openPreviewInMode(
+    path: string,
+    mode: PreviewViewMode,
+    requestViewMode: (
+      repo: string | null | undefined,
+      path: string,
+      mode: PreviewViewMode,
+    ) => boolean,
+  ) {
     if (mode === "preview") {
       consumeReveal(path);
     }
-    requestHtmlViewMode(effectiveRepoPath, path, mode);
-    if (isBrowseFolder && !supportsBrowseFolder) {
-      repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
-    } else if (typeof onSelectFile === "function") {
-      onSelectFile(path);
-    } else {
-      repoStore.selectFilePath(path);
-      repoStore.setActiveTab("code", "explorer");
-    }
-    closeContextMenu();
-  }
-
-  function openSvgInMode(path: string, mode: SvgViewMode) {
-    if (mode === "preview") {
-      consumeReveal(path);
-    }
-    requestSvgViewMode(effectiveRepoPath, path, mode);
+    requestViewMode(effectiveRepoPath, path, mode);
     if (isBrowseFolder && !supportsBrowseFolder) {
       repoStore.selectFilePath(path);
       repoStore.setActiveTab("code", "explorer");
@@ -2091,7 +2083,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-html-preview"
-          onclick={() => openHtmlInMode(row.path, "preview")}
+          onclick={() => openPreviewInMode(row.path, "preview", requestHtmlViewMode)}
         >
           <Eye size={13} class="text-accent" />
           <span>Open as Preview</span>
@@ -2101,7 +2093,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-html-split"
-          onclick={() => openHtmlInMode(row.path, "split")}
+          onclick={() => openPreviewInMode(row.path, "split", requestHtmlViewMode)}
         >
           <Columns size={13} class="text-accent" />
           <span>Open Code &amp; Preview</span>
@@ -2111,7 +2103,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-html-code"
-          onclick={() => openHtmlInMode(row.path, "code")}
+          onclick={() => openPreviewInMode(row.path, "code", requestHtmlViewMode)}
         >
           <FileCode size={13} class="text-textMuted" />
           <span>Open HTML Code</span>
@@ -2122,7 +2114,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-svg-preview"
-          onclick={() => openSvgInMode(row.path, "preview")}
+          onclick={() => openPreviewInMode(row.path, "preview", requestSvgViewMode)}
         >
           <Eye size={13} class="text-accent" />
           <span>Open as Preview</span>
@@ -2132,7 +2124,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-svg-split"
-          onclick={() => openSvgInMode(row.path, "split")}
+          onclick={() => openPreviewInMode(row.path, "split", requestSvgViewMode)}
         >
           <Columns size={13} class="text-accent" />
           <span>Open Code &amp; Preview</span>
@@ -2142,7 +2134,7 @@
           role="menuitem"
           class="gp-menu-item"
           data-testid="file-ctx-svg-code"
-          onclick={() => openSvgInMode(row.path, "code")}
+          onclick={() => openPreviewInMode(row.path, "code", requestSvgViewMode)}
         >
           <FileCode size={13} class="text-textMuted" />
           <span>Open SVG Code</span>

@@ -14,6 +14,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "HtmlPreviewViewer.svelte"), "utf8");
+const shellSource = readFileSync(join(here, "SplitPreviewShell.svelte"), "utf8");
 
 afterEach(() => {
   clearHtmlViewMode();
@@ -125,13 +126,20 @@ describe("HtmlPreviewViewer contracts", () => {
   });
 
   it("forwards CodeViewer draft lifecycle and reveal props in both code and split modes", () => {
-    expect(source).toContain("<CodeViewer");
-    expect(source.match(/\{revealTarget\}/g)?.length).toBe(2);
-    expect(source.match(/\{onSendSelectionToAgent\}/g)?.length).toBe(2);
-    expect(source.match(/\{draftContent\}/g)?.length).toBe(2);
-    expect(source.match(/\{onSave\}/g)?.length).toBe(2);
-    expect(source.match(/\{onDraftChange\}/g)?.length).toBe(2);
-    expect(source.match(/\{onRequestDiscard\}/g)?.length).toBe(2);
+    expect(source).toContain("<SplitPreviewShell");
+    expect(source).toContain("{revealTarget}");
+    expect(source).toContain("{onSendSelectionToAgent}");
+    expect(source).toContain("{draftContent}");
+    expect(source).toContain("{onSave}");
+    expect(source).toContain("{onDraftChange}");
+    expect(source).toContain("{onRequestDiscard}");
+    expect(shellSource).toContain("<CodeViewer");
+    expect(shellSource.match(/\{revealTarget\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onSendSelectionToAgent\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{draftContent\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onSave\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onDraftChange\}/g)?.length).toBe(2);
+    expect(shellSource.match(/\{onRequestDiscard\}/g)?.length).toBe(2);
   });
 
   it("delivers one right-click mode request to concurrently mounted FileViewer and TerminalFilePane hosts without stealing", () => {
@@ -176,13 +184,13 @@ describe("HtmlPreviewViewer contracts", () => {
   it("uses mx-auto framing without overflow-clipping items-center, skips digests on asset reads, and supports vertical split sashes", () => {
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
-    expect(source).toContain("use:fileSearchControl={previewSearchController}");
+    expect(shellSource).toContain('aria-orientation="horizontal"');
+    expect(shellSource).toContain('aria-orientation="vertical"');
+    expect(shellSource).toContain("use:fileSearchControl={previewSearchController}");
     expect(source).toContain("const iframeKey = $derived(`${repoPath ?? \"\"}\\0${filePath}\\0${refreshNonce}`);");
     expect(source).toContain("{#key iframeKey}");
-    expect(source).toContain("REVEAL_TTL_MS");
-    expect(source).toContain('data-testid="html-split-orientation-toggle"');
+    expect(shellSource).toContain("REVEAL_TTL_MS");
+    expect(shellSource).toContain('data-testid={`${prefix}-split-orientation-toggle`}');
   });
 
   it("renders the split orientation toggle button in split mode when pane width permits", () => {
