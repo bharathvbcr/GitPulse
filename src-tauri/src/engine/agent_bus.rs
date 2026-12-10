@@ -4193,11 +4193,20 @@ fn peer_provably_dead(p: &PeerRecord) -> bool {
 /// Computes default runtime capabilities for a peer when none were explicitly published.
 pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
     let provider = canonical_provider(&peer.provider);
+    let is_waylode_pty = matches!(peer.surface.as_str(), "terminal" | "managed")
+        || peer.terminal_session_id.is_some();
+    let is_shim_gated =
+        cfg!(unix) && is_waylode_pty && crate::hooks::guard_env::is_guarded_launcher(&provider);
+
     if provider == "agy" {
         PeerCapabilities {
             supports_idle_wake: false,
-            ungated: true,
-            gating_label: Some(crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()),
+            ungated: !is_shim_gated,
+            gating_label: Some(if is_shim_gated {
+                "shim_gated".to_string()
+            } else {
+                crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()
+            }),
             idle_wake_label: Some(
                 crate::workbench::agy_plugin::AGY_IDLE_WAKE_LABEL_QUEUED.to_string(),
             ),
@@ -4220,8 +4229,12 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
         let idle_wake = peer.auto_wake || peer.surface == "managed";
         PeerCapabilities {
             supports_idle_wake: idle_wake,
-            ungated: true,
-            gating_label: Some("ungated".to_string()),
+            ungated: !is_shim_gated,
+            gating_label: Some(if is_shim_gated {
+                "shim_gated".to_string()
+            } else {
+                "ungated".to_string()
+            }),
             idle_wake_label: Some(if idle_wake {
                 "Managed wake".to_string()
             } else {
@@ -12518,5 +12531,79 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn default_capabilities_distinguish_shim_gated_from_ungated_and_hook_gated() {
+        let make_peer = |provider: &str, surface: &str, terminal_sid: Option<&str>| PeerRecord {
+            peer_id: format!("{provider}:test"),
+            provider: provider.to_string(),
+            surface: surface.to_string(),
+            provider_session_id: None,
+            terminal_session_id: terminal_sid.map(str::to_string),
+            run_id: None,
+            worktree_path: "/tmp/repo".to_string(),
+            branch: None,
+            role: None,
+            turn_state: "idle".to_string(),
+            auto_wake: false,
+            pid: None,
+            proc_start_ns: None,
+            proc_identity: None,
+            transcript_path: None,
+            skills: Vec::new(),
+            status_note: None,
+            updated_at_ms: 0,
+            capabilities: None,
+            model: None,
+            availability: None,
+            current_task_id: None,
+            current_task_summary: None,
+            workspace_paths: Vec::new(),
+            artifact_dir: None,
+            agent_role: None,
+            profile_id: None,
+        };
+
+        // Claude stays hook_gated on every surface.
+        let claude = default_capabilities_for_peer(&make_peer("claude", "terminal", Some("t1")));
+        assert!(!claude.ungated);
+        assert_eq!(claude.gating_label.as_deref(), Some("hook_gated"));
+
+        // Waylode-launched codex / agy / grok PTYs are shim_gated on Unix.
+        for provider in ["codex", "agy", "grok"] {
+            let pty = default_capabilities_for_peer(&make_peer(provider, "terminal", Some("t2")));
+            let managed = default_capabilities_for_peer(&make_peer(provider, "managed", None));
+            if cfg!(unix) {
+                assert!(!pty.ungated, "{provider} terminal should not be ungated");
+                assert_eq!(
+                    pty.gating_label.as_deref(),
+                    Some("shim_gated"),
+                    "{provider} terminal should be shim_gated"
+                );
+                assert!(!managed.ungated, "{provider} managed should not be ungated");
+                assert_eq!(
+                    managed.gating_label.as_deref(),
+                    Some("shim_gated"),
+                    "{provider} managed should be shim_gated"
+                );
+            } else {
+                assert!(pty.ungated);
+                assert_eq!(pty.gating_label.as_deref(), Some("ungated"));
+            }
+        }
+
+        // External / IDE sessions not launched in a Waylode PTY stay ungated.
+        let agy_ide = default_capabilities_for_peer(&make_peer("agy", "ide", None));
+        assert!(agy_ide.ungated);
+        assert_eq!(agy_ide.gating_label.as_deref(), Some("ungated"));
+
+        let codex_ext = default_capabilities_for_peer(&make_peer("codex", "external_cli", None));
+        assert!(codex_ext.ungated);
+        assert_eq!(codex_ext.gating_label.as_deref(), Some("ungated"));
+
+        let cursor_ide = default_capabilities_for_peer(&make_peer("cursor", "ide", None));
+        assert!(cursor_ide.ungated);
+        assert_eq!(cursor_ide.gating_label.as_deref(), Some("ungated"));
     }
 }
