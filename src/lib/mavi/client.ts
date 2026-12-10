@@ -109,6 +109,8 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  cachedEvents: (threadKey: string) => invoke<MaviEntry[]>("cmd_mavi_cached_events", { threadKey }),
+  forgetCache: (threadKey: string) => invoke<void>("cmd_mavi_forget_cache", { threadKey }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

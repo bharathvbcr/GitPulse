@@ -262,6 +262,11 @@
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
             />
+            <Toggle
+              label="Auto-resume threads on launch"
+              checked={maviPrefs.autoResumeOnStartup}
+              onchange={(next) => (maviPrefs.autoResumeOnStartup = next)}
+            />
           </div>
         </div>
     </div>

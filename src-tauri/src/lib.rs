@@ -697,6 +697,8 @@ pub fn run() {
             mavi::cmd_mavi_backends,
             mavi::cmd_mavi_conversation_check,
             mavi::cmd_mavi_summarize,
+            mavi::cmd_mavi_cached_events,
+            mavi::cmd_mavi_forget_cache,
             workbench::cmd_workbench_request,
             workbench::cmd_workbench_register_repository,
             workbench::cmd_workbench_relink_repository,

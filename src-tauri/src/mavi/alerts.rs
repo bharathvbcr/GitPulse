@@ -205,6 +205,7 @@ mod tests {
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
             rate_limit: None,
+            reconnecting: false,
         }
     }
 

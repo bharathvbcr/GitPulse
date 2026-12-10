@@ -69,6 +69,8 @@ export interface MaviSummary {
   readonly last_turn: string | null;
   /** Active rate-limit cooldown metadata when `phase === "rate_limited"`. */
   readonly rate_limit?: MaviRateLimit | null;
+  /** True while a transient SSH transport drop is actively reconnecting. */
+  readonly reconnecting: boolean;
 }
 
 export interface MaviEntry {

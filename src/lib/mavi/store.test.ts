@@ -19,6 +19,10 @@ const host = vi.hoisted(() => {
     status: null as null | ((summary: unknown) => void),
     live: [] as unknown[],
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
+    cached: new Map<string, MaviEntry[]>(),
+    forgottenCache: [] as string[],
+    terminalHeld: new Set<string>(),
+    startError: null as null | ((request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => Error | null),
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
@@ -33,6 +37,7 @@ const host = vi.hoisted(() => {
 
 vi.mock("./client", () => ({
   MAVI_MODES: [],
+  MAVI_SSH_MODES: ["inspect", "ask", "edit"],
   onMaviEvents: async (handler: (id: string, entries: MaviEntry[]) => void) => {
     host.entries = handler;
     return () => {};
@@ -44,6 +49,8 @@ vi.mock("./client", () => ({
   maviClient: {
     list: vi.fn(async () => host.live),
     start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string; backend?: string }) => {
+      const err = host.startError?.(request);
+      if (err) throw err;
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
@@ -61,6 +68,11 @@ vi.mock("./client", () => ({
       entries: host.replays.get(id)?.entries ?? [],
       summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
     })),
+    cachedEvents: vi.fn(async (threadKey: string) => host.cached.get(threadKey) ?? []),
+    forgetCache: vi.fn(async (threadKey: string) => {
+      host.forgottenCache.push(threadKey);
+      host.cached.delete(threadKey);
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -103,6 +115,12 @@ vi.mock("./childTabs.svelte", () => ({
   }),
 }));
 
+vi.mock("./terminalGuard", () => ({
+  terminalHolding: vi.fn((convId: string) =>
+    host.terminalHeld.has(convId.toLowerCase()) ? { id: "term-1" } : null,
+  ),
+}));
+
 function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
   return {
     id,
@@ -122,6 +140,7 @@ function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
     exit: null,
     exit_ok: true,
     last_turn: null,
+    reconnecting: false,
     ...extra,
   } as MaviSummary;
 }
@@ -157,6 +176,10 @@ beforeEach(() => {
   host.status = null;
   host.live = [];
   host.replays.clear();
+  host.cached.clear();
+  host.forgottenCache = [];
+  host.terminalHeld.clear();
+  host.startError = null;
   host.nextId = 0;
   host.started = [];
   host.sent = [];
@@ -1307,5 +1330,167 @@ describe("maviStore rAF batching, LRU eviction, and summary cleanup", () => {
       launcherId: "opencode",
       resume: "acp-sess-7",
     });
+  });
+});
+
+describe("SSH reconnect, disk replay cache, and opt-in auto-resume", () => {
+  it("holds queued turns during SSH reconnect without error banners and flushes only after reconnected", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: { kind: "ssh", host: "devbox", dir: "/srv/app" },
+      mode: "ask",
+      firstMessage: "first",
+    });
+    const sessionId = store.record(key)!.sessionId!;
+    host.sent = [];
+
+    // Turn is running, user queues a follow-up prompt.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "working", reconnecting: false }));
+    await store.send(key, "queued before drop");
+    expect(store.queues[key]).toEqual(["queued before drop"]);
+
+    // Transient SSH disconnect: host sets phase="idle" AND reconnecting=true.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "idle", reconnecting: true }));
+    await Promise.resolve();
+    expect(host.sent).toHaveLength(0);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual(["queued before drop"]);
+
+    // User queues another prompt while reconnecting: queued without error.
+    await store.send(key, "queued during drop");
+    expect(host.sent).toHaveLength(0);
+    expect(store.errors[key]).toBeUndefined();
+    expect(store.queues[key]).toEqual(["queued before drop", "queued during drop"]);
+
+    // SSH reconnects: reconnecting becomes false -> queued turns flush as one turn.
+    host.status!(summary(sessionId, { target: { kind: "ssh", host: "devbox", dir: "/srv/app" }, phase: "idle", reconnecting: false }));
+    await vi.waitFor(() => expect(host.sent).toHaveLength(1));
+    expect(host.sent[0]!.text).toBe("queued before drop\n\nqueued during drop");
+    expect(store.queues[key]).toEqual([]);
+    expect(store.errors[key]).toBeUndefined();
+  });
+
+  it("loads cached timeline entries and mavi_turn_files immediately on relaunch and deletes cache on forget", async () => {
+    const store1 = await freshStore();
+    const key = await store1.create({ target: { kind: "local", repoPath: "/repo" }, mode: "ask", firstMessage: "Fix bug" });
+    const convId = "11111111-2222-3333-4444-555555555555";
+    host.status!(summary(store1.record(key)!.sessionId!, { conversation_id: convId, phase: "idle" }));
+
+    // Simulate app restart: host has no live sessions, but disk cache has saved entries.
+    host.live = [];
+    host.cached.set(key, [
+      { seq: 1, line: line({ type: "mavi_user", turn: 1, text: "Fix bug", at: 100 }), at_ms: 100 },
+      {
+        seq: 2,
+        line: line({
+          type: "mavi_turn_files",
+          turn: 1,
+          available: true,
+          partial: false,
+          moved: [{ path: "src/app.ts", code: " M" }],
+        }),
+        at_ms: 200,
+      },
+    ]);
+
+    const store2 = await freshStore();
+    await vi.waitFor(() => expect(store2.timelines[key]?.items.length).toBe(1));
+    expect(store2.timelines[key]!.items[0]).toMatchObject({ kind: "user", text: "Fix bug" });
+    expect(store2.timelines[key]!.turnFiles[1]?.moved).toEqual([{ path: "src/app.ts", code: " M" }]);
+
+    // Forgetting the thread deletes its disk replay cache.
+    store2.forget(key);
+    expect(host.forgottenCache).toContain(key);
+  });
+
+  it("auto-resumes eligible saved threads on startup when opted in, skipping terminal-held, disallowed SSH modes, and untrusted repos", async () => {
+    const convLocal = "11111111-1111-1111-1111-111111111111";
+    const convSshOk = "22222222-2222-2222-2222-222222222222";
+    const convSshBad = "33333333-3333-3333-3333-333333333333";
+    const convTerminal = "44444444-4444-4444-4444-444444444444";
+    const convUntrusted = "55555555-5555-5555-5555-555555555555";
+
+    storage.setItem(
+      "gitpulse.mavi.threads.v1",
+      JSON.stringify([
+        {
+          key: "k-local",
+          sessionId: null,
+          title: "Local ok",
+          target: { kind: "local", root: "/repo-a" },
+          mode: "edit",
+          model: null,
+          conversationId: convLocal,
+          createdAt: 1,
+          lastActivityAt: 500,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-ssh-ok",
+          sessionId: null,
+          title: "SSH ok",
+          target: { kind: "ssh", host: "devbox", dir: "/srv/app" },
+          mode: "ask",
+          model: null,
+          conversationId: convSshOk,
+          createdAt: 1,
+          lastActivityAt: 400,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-ssh-bad",
+          sessionId: null,
+          title: "SSH disallowed mode",
+          target: { kind: "ssh", host: "devbox", dir: "/srv/app2" },
+          mode: "bypass",
+          model: null,
+          conversationId: convSshBad,
+          createdAt: 1,
+          lastActivityAt: 300,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-terminal",
+          sessionId: null,
+          title: "Held in terminal",
+          target: { kind: "local", root: "/repo-b" },
+          mode: "ask",
+          model: null,
+          conversationId: convTerminal,
+          createdAt: 1,
+          lastActivityAt: 200,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "k-untrusted",
+          sessionId: null,
+          title: "Untrusted repo",
+          target: { kind: "local", root: "/untrusted" },
+          mode: "ask",
+          model: null,
+          conversationId: convUntrusted,
+          createdAt: 1,
+          lastActivityAt: 100,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    storage.setItem("gitpulse.mavi.prefs.v1", JSON.stringify({ autoResumeOnStartup: true }));
+    host.terminalHeld.add(convTerminal);
+    host.startError = (req) =>
+      req.repoPath === "/untrusted" ? new Error("Repository is not trusted.") : null;
+
+    await freshStore();
+    await vi.waitFor(() => expect(host.started).toHaveLength(2));
+
+    expect(host.started).toEqual([
+      expect.objectContaining({ repoPath: "/repo-a", mode: "edit", resume: convLocal, threadKey: "k-local" }),
+      expect.objectContaining({ host: "devbox", dir: "/srv/app", mode: "ask", resume: convSshOk, threadKey: "k-ssh-ok" }),
+    ]);
   });
 });
