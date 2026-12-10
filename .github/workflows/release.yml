@@ -360,13 +360,12 @@ jobs:
 
   release:
     name: Build (${{ matrix.platform }})
+    environment: release-signing
     permissions:
       contents: read
-    # Starts as soon as the tag is identified, beside the tests. It needs
-    # neither them nor the draft: it holds no token, reads only the tagged
-    # commit, and leaves its installers as workflow artifacts. `publish` is
-    # the job that needs both this one and the tests.
-    needs: [preflight]
+    # Waits for tests because this job runs in the protected release-signing
+    # environment with OS code-signing credentials.
+    needs: [preflight, tests]
     strategy:
       fail-fast: false
       matrix:
@@ -424,25 +423,12 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
+          no-cache: true
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: '1.100.0'
-
-      - name: Key the Rust cache to this runner image
-        shell: bash
-        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
-
-      - name: Rust Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
-          # A manual dispatch runs in the default branch's cache scope while building
-          # a tagged commit; only a tag push (cache scoped to its own ref) may save.
-          save-if: ${{ github.event_name == 'push' }}
-          cache-on-failure: true
 
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile --ignore-scripts
@@ -468,6 +454,11 @@ jobs:
       - name: Build Tauri Desktop Application
         id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        env:
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          WINDOWS_SIGN_THUMBPRINT: ${{ secrets.WINDOWS_SIGN_THUMBPRINT }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
         with:
           # No updater plugin is configured in tauri.conf.json, so there is no
           # latest.json to publish. v1 renamed the v0 updater-json input; the
@@ -520,6 +511,37 @@ jobs:
           }
           console.log("Staged installers:", fs.readdirSync(outDir).sort().join(", "));
           NODE
+
+      - name: Sign Linux Packages With GPG
+        if: ${{ startsWith(matrix.platform, 'ubuntu-') }}
+        shell: bash
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "GPG_PRIVATE_KEY not configured in environment; skipping Linux package GPG signing."
+            exit 0
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          export GNUPGHOME
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          key_id="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "sec" { print $5; exit }')"
+          for rpm in "$RUNNER_TEMP"/release-assets/*.rpm; do
+            [ -f "$rpm" ] || continue
+            if command -v rpmsign >/dev/null 2>&1; then
+              rpmsign --define "_gpg_name $key_id" --addsign "$rpm"
+            fi
+          done
+          for deb in "$RUNNER_TEMP"/release-assets/*.deb; do
+            [ -f "$deb" ] || continue
+            if command -v dpkg-sig >/dev/null 2>&1; then
+              dpkg-sig -k "$key_id" --sign builder "$deb"
+            fi
+          done
 
       - name: Upload Built Installers Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -783,9 +805,10 @@ jobs:
 
   macos-bundle:
     name: Build (macos-latest)
+    environment: release-signing
     permissions:
       contents: read
-    needs: [preflight, macos-arch]
+    needs: [preflight, tests, macos-arch]
     runs-on: macos-latest
     # 1.6 and 1.7 minutes in the two probe runs: nothing is compiled here.
     timeout-minutes: 30
@@ -821,6 +844,7 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
+          no-cache: true
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -864,6 +888,14 @@ jobs:
       # compiles nothing and needs no dist/. The extra arguments are the bundle
       # targets for this version (see "Bundle Targets For This Version").
       - name: Bundle Without Compiling
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           read -r -a extra <<< "$(node scripts/check-release-assets.mjs --bundle-args macos-latest)"
@@ -872,6 +904,29 @@ jobs:
 
       - name: Inspect macOS Universal App Bundle
         run: node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal
+
+      - name: Build And Sign macOS Enterprise PKG
+        env:
+          APPLE_INSTALLER_SIGNING_IDENTITY: ${{ secrets.APPLE_INSTALLER_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ secrets.APPLE_API_KEY_PATH }}
+        run: |
+          set -euo pipefail
+          version="$(node -p 'JSON.parse(require("node:fs").readFileSync("src-tauri/tauri.conf.json","utf8")).version')"
+          app="src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app"
+          pkg_dir="src-tauri/target/universal-apple-darwin/release/bundle/pkg"
+          mkdir -p "$pkg_dir"
+          pkg="$pkg_dir/Waylode_${version}_universal.pkg"
+          if [ -n "${APPLE_INSTALLER_SIGNING_IDENTITY:-}" ]; then
+            productbuild --component "$app" /Applications --sign "$APPLE_INSTALLER_SIGNING_IDENTITY" "$pkg"
+            if [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ] && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+              xcrun notarytool submit "$pkg" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+              xcrun stapler staple "$pkg"
+            fi
+          else
+            productbuild --component "$app" /Applications "$pkg"
+          fi
 
       # Prove LTO did not leak window-runtime symbols (RunObserver, tauri_runtime_wry)
       # into the release terminal daemon binary.
@@ -890,6 +945,9 @@ jobs:
           const dmg = path.join("src-tauri/target/universal-apple-darwin/release/bundle/dmg", `Waylode_${version}_universal.dmg`);
           if (!fs.existsSync(dmg)) throw new Error(`Missing macOS DMG: ${dmg}`);
           fs.copyFileSync(dmg, path.join(outDir, path.basename(dmg)));
+          const pkg = path.join("src-tauri/target/universal-apple-darwin/release/bundle/pkg", `Waylode_${version}_universal.pkg`);
+          if (!fs.existsSync(pkg)) throw new Error(`Missing macOS PKG: ${pkg}`);
+          fs.copyFileSync(pkg, path.join(outDir, path.basename(pkg)));
           const macosBundleDir = "src-tauri/target/universal-apple-darwin/release/bundle/macos";
           const appTar = path.join(outDir, `Waylode_${version}_universal.app.tar.gz`);
           execFileSync("tar", ["-czf", appTar, "-C", macosBundleDir, "Waylode.app"], {

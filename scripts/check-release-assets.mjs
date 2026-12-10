@@ -62,7 +62,11 @@ function rpmFor(version, rpm) {
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */
 export const PLATFORM_INSTALLERS = Object.freeze({
-  "macos-latest": (version) => [`Waylode_${version}_universal.dmg`, `Waylode_${version}_universal.app.tar.gz`],
+  "macos-latest": (version) => [
+    `Waylode_${version}_universal.dmg`,
+    `Waylode_${version}_universal.pkg`,
+    `Waylode_${version}_universal.app.tar.gz`,
+  ],
   "ubuntu-22.04": (version) => [
     ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, `Waylode_${version}_amd64.deb`,
   ],
