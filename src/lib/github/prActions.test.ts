@@ -75,6 +75,39 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("describes submit_pending_review and discard_pending_review confirmations", () => {
+    const submit = describePrAction(
+      {
+        kind: "submit_pending_review",
+        number: 7,
+        review_id: "PRR_1",
+        verdict: "approve",
+        body: "LGTM",
+        pending_count: 2,
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(submit.destructive).toBe(false);
+    expect(submit.message).toContain("2 pending inline comments will be published");
+    expect(submit.message).toContain("LGTM");
+    expect(submit.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const discard = describePrAction(
+      {
+        kind: "discard_pending_review",
+        number: 7,
+        review_id: "PRR_1",
+        pending_count: 2,
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(discard.destructive).toBe(true);
+    expect(discard.message).toContain("Discard your pending review on #7 Add search?");
+    expect(discard.message).toContain("2 pending draft comments on GitHub (acme/gitpulse)");
+  });
 });
 
 const opened: PrWorktreeOpened = {

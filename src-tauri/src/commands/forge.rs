@@ -198,6 +198,37 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches published review threads and any viewer-owned `PENDING` draft review
+/// for pull request `number` via GraphQL. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_state(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestReviewState, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_state(&repo_path, number)).await
+}
+
+/// Runs one GitHub pull request review GraphQL mutation (start pending review,
+/// add/edit/delete pending comment, submit/discard pending review, reply to
+/// thread, resolve/unresolve thread). The exact `gh api graphql` argv is built
+/// once, judged by `guard()`, and executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_mutation(
+    repo_path: String,
+    mutation: crate::github::PrReviewMutation,
+) -> Result<Guarded<crate::github::PrReviewMutationResult>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_review_mutation_argv(&remote, &mutation)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_review_mutation(&repo_path, &argv, &mutation)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

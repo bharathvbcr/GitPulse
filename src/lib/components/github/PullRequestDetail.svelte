@@ -25,6 +25,13 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import ReviewInspectorRail from "./ReviewInspectorRail.svelte";
+  import {
+    createPrReviewSession,
+    type PrReviewSession,
+    type PrReviewSessionState,
+  } from "../../github/prReviewSession";
+  import { PanelRightOpen } from "@lucide/svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -178,6 +185,33 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let inspectorOpen = $state(true);
+  let highlightedTarget = $state<{ filePath: string; line: number; token: number } | null>(null);
+
+  const reviewSession = $derived<PrReviewSession>(createPrReviewSession({ repoPath, number, slug }));
+  let reviewState = $state<PrReviewSessionState>({
+    phase: "idle",
+    pullRequestId: "",
+    remoteHeadOid: "",
+    expectedHeadOid: "",
+    headDrifted: false,
+    viewerLogin: "",
+    pendingReview: null,
+    threads: [],
+    error: null,
+    syncingIds: [],
+  });
+
+  $effect(() => {
+    const session = reviewSession;
+    const unsubscribe = session.subscribe((next) => {
+      reviewState = next;
+    });
+    return () => {
+      unsubscribe();
+      session.reset();
+    };
+  });
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -188,6 +222,44 @@
 
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  function jumpToDiffLine(filePath: string, line: number) {
+    highlightedTarget = { filePath, line, token: Date.now() };
+  }
+
+  async function handleSubmitPendingReview(verdict: PrReviewVerdict, body: string) {
+    if (busy || locked) return;
+    busy = true;
+    actionError = null;
+    try {
+      const outcome = await reviewSession.submitPendingReview(verdict, body, { pr: detail });
+      if (outcome.submitted) {
+        onChanged(outcome.message || "Submitted pending review.");
+        await load();
+      }
+    } catch (error) {
+      actionError = failure("submit", "the pending review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleDiscardPendingReview() {
+    if (busy || locked) return;
+    busy = true;
+    actionError = null;
+    try {
+      const outcome = await reviewSession.discardPendingReview({ pr: detail });
+      if (outcome.discarded) {
+        toastStore.success(outcome.message || "Discarded pending review.");
+        await load();
+      }
+    } catch (error) {
+      actionError = failure("discard", "the pending review", error);
+    } finally {
+      busy = false;
+    }
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
@@ -237,7 +309,10 @@
 
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void reviewSession.load(detail?.head_oid ?? "");
+    }
   }
 
   $effect(() => {
@@ -248,15 +323,23 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    highlightedTarget = null;
     return () => {
       diffGuard?.cancel();
     };
   });
 
   $effect(() => {
+    if (detail?.head_oid) {
+      reviewSession.setExpectedHeadOid(detail.head_oid);
+    }
+  });
+
+  $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+      void reviewSession.load(detail.head_oid);
     }
   });
 </script>
@@ -326,52 +409,105 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+        <div class="flex flex-col lg:flex-row gap-3 items-start">
+          <div class="min-w-0 flex-1 w-full space-y-2">
+            {#if !inspectorOpen}
+              <div class="flex justify-end">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="review-inspector-expand-btn"
+                  onclick={() => (inspectorOpen = true)}
+                >
+                  <PanelRightOpen size={12} />
+                  <span>
+                    Review Inspector{#if (reviewState.pendingReview?.comments.length ?? 0) > 0} ({reviewState.pendingReview?.comments.length} pending){/if}
+                  </span>
+                </button>
+              </div>
+            {/if}
+            {#if prComments.length > 0}
+              <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+                <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+                  {prComments.length} local agent note{prComments.length === 1 ? "" : "s"}
+                </span>
+                <span class="text-textMuted">Kept locally — never sent to GitHub</span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="primary"
+                  data-size="sm"
+                  disabled={sendingComments}
+                  data-testid="pr-send-review-comments"
+                  onclick={() => void sendPrCommentsToAgent("terminal")}
+                >
+                  Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={sendingComments}
+                  data-testid="pr-send-review-comments-mavi"
+                  onclick={() => void sendPrCommentsToAgent("mavi")}
+                >
+                  Send to Mavi
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn ml-auto"
+                  data-variant="ghost"
+                  data-size="sm"
+                  onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+                >
+                  Clear
+                </button>
+              </div>
+            {/if}
+            <UnifiedPatchView
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onRemoveComment={removePrComment}
+              pendingComments={reviewState.pendingReview?.comments ?? []}
+              reviewThreads={reviewState.threads}
+              hasPendingReview={reviewState.pendingReview !== null}
+              canGithubReview={open}
+              syncingIds={reviewState.syncingIds}
+              {highlightedTarget}
+              onAddGithubComment={(input) =>
+                reviewSession.addPendingComment({
+                  path: input.filePath,
+                  line: input.line,
+                  side: input.side,
+                  body: input.body,
+                })}
+              onEditPendingComment={(commentId, body) => reviewSession.editPendingComment(commentId, body)}
+              onDeletePendingComment={(commentId) => reviewSession.deletePendingComment(commentId)}
+              onReplyThread={(threadId, body) => reviewSession.replyToThread(threadId, body)}
+              onToggleResolveThread={(threadId, resolve) => reviewSession.toggleResolveThread(threadId, resolve)}
+            />
           </div>
-        {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+          {#if inspectorOpen}
+            <ReviewInspectorRail
+              {number}
+              state={reviewState}
+              {open}
+              busy={busy || locked}
+              onJumpToLine={jumpToDiffLine}
+              onSubmitPendingReview={handleSubmitPendingReview}
+              onDiscardPendingReview={handleDiscardPendingReview}
+              onRefresh={async () => {
+                await Promise.all([loadDiff(true), reviewSession.load(detail?.head_oid ?? "")]);
+              }}
+              onCollapse={() => (inspectorOpen = false)}
+            />
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}
