@@ -357,10 +357,13 @@ export interface WorktreeHooksConfig {
   post_create: string[];
   pre_merge: string[];
   post_merge: string[];
+  pre_remove: string[];
 }
 
 /**
- * The repository's `.gitpulse/hooks` file as the approval dialog shows it.
+ * The repository's worktree hooks file (`.waylode/hooks.*`, `.gitpulse/hooks.*`,
+ * `conductor.json`, `.conductor/settings.toml`, or `.cursor/worktrees.json`)
+ * as the approval dialog shows it.
  * Mirrors `engine::worktree_hooks::WorktreeHooksPreview`. `approved` is true
  * only for this exact text; any edit asks again.
  */

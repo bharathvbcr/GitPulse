@@ -4757,6 +4757,7 @@ pub fn add_worktree_configured(
         if run_hooks {
             let repo = validate_repo(repo_path)?;
             let branch_name = new_branch.unwrap_or("");
+            let root_worktree_path = plain_path_text(&repo.to_string_lossy());
             match run_repo_hooks(
                 &repo,
                 Path::new(&created.path),
@@ -4764,6 +4765,7 @@ pub fn add_worktree_configured(
                 &[
                     ("WAYLODE_BRANCH", branch_name),
                     ("WAYLODE_WORKTREE_PATH", &created.path),
+                    ("ROOT_WORKTREE_PATH", &root_worktree_path),
                     ("GITPULSE_BRANCH", branch_name),
                     ("GITPULSE_WORKTREE_PATH", &created.path),
                 ],
@@ -4939,6 +4941,7 @@ pub fn add_worktree_with_devmap(
     if run_hooks {
         let repo = validate_repo(repo_path)?;
         let branch_name = new_branch.unwrap_or("");
+        let root_worktree_path = plain_path_text(&repo.to_string_lossy());
         match run_repo_hooks(
             &repo,
             target,
@@ -4946,6 +4949,7 @@ pub fn add_worktree_with_devmap(
             &[
                 ("WAYLODE_BRANCH", branch_name),
                 ("WAYLODE_WORKTREE_PATH", &created.path),
+                ("ROOT_WORKTREE_PATH", &root_worktree_path),
                 ("GITPULSE_BRANCH", branch_name),
                 ("GITPULSE_WORKTREE_PATH", &created.path),
             ],
@@ -5782,6 +5786,7 @@ pub(crate) fn merge_and_teardown_configured(
     }
 
     // 2. Pre-merge hooks
+    let root_worktree_path = plain_path_text(&repo.to_string_lossy());
     let mut hook_notices: Vec<String> = Vec::new();
     hook_notices.extend(
         run_repo_hooks(
@@ -5791,6 +5796,7 @@ pub(crate) fn merge_and_teardown_configured(
             &[
                 ("WAYLODE_BRANCH", &branch),
                 ("WAYLODE_WORKTREE_PATH", &worktree.to_string_lossy()),
+                ("ROOT_WORKTREE_PATH", &root_worktree_path),
                 ("GITPULSE_BRANCH", &branch),
                 ("GITPULSE_WORKTREE_PATH", &worktree.to_string_lossy()),
             ],
@@ -5964,6 +5970,7 @@ pub(crate) fn merge_and_teardown_configured(
         &[
             ("WAYLODE_BRANCH", &branch),
             ("WAYLODE_TARGET_BRANCH", target),
+            ("ROOT_WORKTREE_PATH", &root_worktree_path),
             ("GITPULSE_BRANCH", &branch),
             ("GITPULSE_TARGET_BRANCH", target),
         ],
@@ -7779,13 +7786,45 @@ pub fn remove_worktree_with(
     // that needs the repository lock, and the lock's own re-check stays.
     validate_target_path(target_path)?;
     let target_identity = lane_identity(Path::new(&plain_path_text(target_path)));
-    if read_worktree_entries(&repo)?
+    let entries = read_worktree_entries(&repo)?;
+    if entries
         .first()
         .is_some_and(|primary| lane_identity(Path::new(&primary.path)) == target_identity)
     {
         return Err("Cannot remove the repository's primary checkout"
             .to_string()
             .into());
+    }
+    // Run approved `pre_remove` (or Conductor `archive`) hooks before quiescing
+    // DevMap or taking the repository mutation lock, matching `pre_merge` so
+    // teardown scripts cannot deadlock with writer locks and a failing hook
+    // stops removal before the checkout is deleted.
+    if let Some(entry) = entries
+        .iter()
+        .skip(1)
+        .find(|entry| lane_identity(Path::new(&entry.path)) == target_identity)
+    {
+        let entry_path = plain_path_text(&entry.path);
+        if Path::new(&entry_path).is_dir() {
+            let root_worktree_path = plain_path_text(&repo.to_string_lossy());
+            let branch_name = entry
+                .branch
+                .as_deref()
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .unwrap_or("");
+            run_repo_hooks(
+                &repo,
+                Path::new(&entry_path),
+                "pre_remove",
+                &[
+                    ("WAYLODE_BRANCH", branch_name),
+                    ("WAYLODE_WORKTREE_PATH", &entry_path),
+                    ("ROOT_WORKTREE_PATH", &root_worktree_path),
+                    ("GITPULSE_BRANCH", branch_name),
+                    ("GITPULSE_WORKTREE_PATH", &entry_path),
+                ],
+            )?;
+        }
     }
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
@@ -11940,6 +11979,123 @@ some-future-field whatever
         .unwrap();
         assert!(created.hook_notice.is_some());
         assert!(!changed.path().join("extra.marker").exists());
+    }
+
+    /// Worktree creation runs approved `.cursor/worktrees.json` setup hooks with
+    /// `ROOT_WORKTREE_PATH` pointing at the main repository checkout.
+    #[cfg(unix)]
+    #[test]
+    fn post_create_hook_receives_root_worktree_path_for_cursor_config() {
+        let (dir, _) = teardown_fixture(None);
+        std::fs::write(dir.path().join(".env.sample"), "KEY=VALUE\n").unwrap();
+        let cursor_cfg = r#"{"setup-worktree":["cp \"$ROOT_WORKTREE_PATH/.env.sample\" .env.copied && printf '%s' \"$ROOT_WORKTREE_PATH\" > root.txt"]}"#;
+        std::fs::create_dir_all(dir.path().join(".cursor")).unwrap();
+        std::fs::write(dir.path().join(".cursor/worktrees.json"), cursor_cfg).unwrap();
+        crate::engine::approve_worktree_hooks(dir.path(), cursor_cfg).unwrap();
+
+        let wt = tempfile::tempdir().unwrap();
+        let created = add_worktree_extended(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("feature-cursor"),
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!((created.hook_error, created.hook_notice), (None, None));
+        assert_eq!(
+            std::fs::read_to_string(wt.path().join(".env.copied")).unwrap(),
+            "KEY=VALUE\n"
+        );
+        let expected_root = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.path().join("root.txt")).unwrap(),
+            plain_path_text(&expected_root.to_string_lossy())
+        );
+    }
+
+    /// Worktree removal runs approved Conductor `archive` (`pre_remove`) hooks
+    /// before checkout deletion and aborts removal if the hook fails.
+    #[cfg(unix)]
+    #[test]
+    fn remove_worktree_runs_approved_pre_remove_and_aborts_on_failure() {
+        let (dir, _) = teardown_fixture(None);
+        let log_file = dir.path().join("archive.log");
+        let conductor_cfg = format!(
+            r#"{{"scripts":{{"archive":"printf '%s|%s' \"$ROOT_WORKTREE_PATH\" \"$WAYLODE_WORKTREE_PATH\" > '{}'"}}}}"#,
+            log_file.display()
+        );
+        std::fs::write(dir.path().join("conductor.json"), &conductor_cfg).unwrap();
+        crate::engine::approve_worktree_hooks(dir.path(), &conductor_cfg).unwrap();
+
+        let wt = tempfile::tempdir().unwrap();
+        let wt_path = wt.path().join("lane-archive");
+        add_worktree_extended(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            Some("feature-archive"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(wt_path.is_dir());
+
+        remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt_path.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            !wt_path.exists(),
+            "worktree should be deleted after pre_remove"
+        );
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let expected_root = plain_path_text(
+            &validate_repo(dir.path().to_str().unwrap())
+                .unwrap()
+                .to_string_lossy(),
+        );
+        assert!(
+            logged.starts_with(&format!("{expected_root}|")),
+            "expected ROOT_WORKTREE_PATH prefix in {logged}"
+        );
+
+        // A failing pre_remove hook aborts removal before deleting the checkout.
+        let failing_cfg = r#"{"scripts":{"archive":"echo archive broke >&2; exit 5"}}"#;
+        std::fs::write(dir.path().join("conductor.json"), failing_cfg).unwrap();
+        crate::engine::approve_worktree_hooks(dir.path(), failing_cfg).unwrap();
+
+        let wt_keep = wt.path().join("lane-keep");
+        add_worktree_extended(
+            dir.path().to_str().unwrap(),
+            wt_keep.to_str().unwrap(),
+            Some("feature-keep"),
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let err = remove_worktree(
+            dir.path().to_str().unwrap(),
+            wt_keep.to_str().unwrap(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("pre_remove") && err.contains("archive broke"),
+            "{err}",
+            err = err.message()
+        );
+        assert!(
+            wt_keep.is_dir(),
+            "failing pre_remove must leave worktree intact"
+        );
     }
 
     /// The target ref moves even when the main checkout is on another branch.

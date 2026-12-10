@@ -1061,7 +1061,7 @@
         onchange={(next) => (zeroCopyDevmap = next)}
       />
       <Checkbox
-        label="Run repository hooks (.gitpulse/hooks)"
+        label="Run repository hooks (.waylode/hooks, .gitpulse/hooks, conductor.json, .cursor/worktrees.json)"
         checked={runHooks}
         onchange={(next) => {
           runHooks = next;
@@ -1078,7 +1078,7 @@
             <p>This repository has no hooks file.</p>
           {:else}
             <p>
-              {hooksPreview.file} runs these as shell commands in the new worktree and when merging:
+              {hooksPreview.file} runs these as shell commands in the new worktree, when merging, and before removal:
             </p>
             <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
             {#if hooksPreview.approved}
