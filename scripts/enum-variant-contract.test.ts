@@ -80,10 +80,6 @@ const NO_TS_MIRROR = new Map<string, string>([
     "the reply on the local approval-broker socket to the `permission-bridge` hook process (a separate binary); it never crosses the Tauri IPC boundary",
   ],
   [
-    "ControlPlaneOwnerMode",
-    "written into `control-plane.lock` for the next lock holder to read; the frontend never sees the owner record",
-  ],
-  [
     "CodexApprovalPolicy",
     "the host-configured policy `wayloded` hands to `codex app-server` over JSON-RPC stdio; no IPC command carries it",
   ],
@@ -247,18 +243,6 @@ const NO_TS_MIRROR = new Map<string, string>([
   [
     "CowBackend",
     "rides in PlatformInfo inside the DiagnosticsBundle that desktop/diagnostics.rs serializes into the receipt's bundle_json string; the frontend copies or downloads that text and never parses it",
-  ],
-  [
-    "PlaybookSkipReason",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
-    "PlaybookEvaluation",
-    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
-  ],
-  [
-    "SecretCopyCategory",
-    "produced by leak_scan/worktree_include.rs scan_worktree_include, which only tests call; no command returns it to the frontend",
   ],
   [
     "SandboxBackend",
