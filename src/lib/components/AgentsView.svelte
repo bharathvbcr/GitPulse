@@ -63,7 +63,7 @@
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
-  import { createBoardAgents } from "../workbench/boardAgents";
+  import { liveRunsStore } from "../workbench/liveRuns";
   import { getTaskRun } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
@@ -121,7 +121,7 @@
   }
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const board = createBoardAgents();
+  const board = liveRunsStore;
   let now = $state(Date.now());
   /** Registered repositories, so a task names its repository and not its cwd. */
   const registered = createRegisteredRepositories();
@@ -733,7 +733,7 @@
 
   $effect(() => {
     if (!showing) return;
-    board.start();
+    const release = untrack(() => board.acquire());
     // The "x ago" clock stops while the window is hidden and catches up when
     // it returns, rather than waking the renderer every second behind it.
     const stopClock = createAdaptiveTimer(() => {
@@ -741,7 +741,7 @@
     }, 1000);
     return () => {
       stopClock();
-      board.stop();
+      release();
     };
   });
 

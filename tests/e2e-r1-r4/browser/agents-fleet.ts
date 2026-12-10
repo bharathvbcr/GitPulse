@@ -146,6 +146,9 @@ mockIPCWithEvents((cmd, args) => {
         next_cursor: null,
       });
     }
+    if (method === "runs.live_snapshot") {
+      return JSON.stringify({ ok: true, runs: [], complete: true, working_complete: true, pending: {} });
+    }
     if (method === "runs.list") {
       return JSON.stringify({ ok: true, items: [], total: 0, shown: 0, has_more: false, next_cursor: null });
     }

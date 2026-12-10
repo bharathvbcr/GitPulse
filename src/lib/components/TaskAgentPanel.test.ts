@@ -37,8 +37,8 @@ describe("the bell setting reaches the pane and the board without a reload", () 
 describe("the clock effect does not depend on what its own write rebuilds", () => {
   it("asks anyLive (a boolean), not the live array", () => {
     expect(source).toContain("const anyLive = $derived(live.length > 0);");
-    expect(source).toContain("if (!active || !anyLive) return;");
-    expect(source).not.toContain("if (!active || live.length === 0) return;");
+    expect(source).toContain("if (!tabActive || !anyLive) return;");
+    expect(source).not.toContain("if (!tabActive || live.length === 0) return;");
   });
 });
 
@@ -136,6 +136,32 @@ describe("TaskAgentPanel Resume conversation supports both Claude Code and Antig
     expect(source).toContain('(run.provider === "claude" || run.provider === "agy") && RESUMABLE.includes(run.state)');
     const resumeBtnMatches = source.match(/\(run\.provider === "claude" \|\| run\.provider === "agy"\) && RESUMABLE\.includes\(run\.state\)/g) ?? [];
     expect(resumeBtnMatches.length).toBe(2);
+  });
+});
+
+describe("shared live-runs store and hidden Agents tab gating", () => {
+  const editorSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TaskEditor.svelte"), "utf8");
+  const agentsViewSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
+
+  it("TaskBoard, AgentsView, and TaskAgentPanel share one liveRunsStore and issue zero duplicate live/pending polls", () => {
+    for (const text of [boardSource, agentsViewSource, source]) {
+      expect(text).toContain("liveRunsStore");
+      expect(text).not.toContain("createBoardAgents");
+    }
+    expect(source).not.toContain("listLiveTaskRuns");
+    expect(source).not.toContain("listPendingDecisions");
+    expect(source).not.toContain("TASK_RUN_POLL_MS");
+  });
+
+  it("TaskEditor passes tabActive so a hidden Agents tab pauses its 1s timer and history reads while keeping badges live", () => {
+    expect(editorSource).toContain('tabActive={active && tab === "agent"}');
+    expect(source).toContain("if (!active) return;");
+    expect(source).toContain("liveRunsStore.acquire()");
+    expect(source).toContain("if (!tabActive || !anyLive) return;");
+    expect(source).toContain("if (!tabActive) { historyLoader.reset(); return; }");
+    expect(source).toContain("if (loading || disposed || !tabActive) return;");
+    expect(source).toContain("$effect(() => { onCount?.(live.length); });");
+    expect(source).toContain("$effect(() => { onAttention?.(askingCount); });");
   });
 });
 

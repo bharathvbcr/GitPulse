@@ -96,6 +96,7 @@
         case "automation.put": Object.assign(automation, input, { revision: automation.revision + 1 }); return record(automation);
         case "notifications.settings.put": Object.assign(notifications, input, { revision: notifications.revision + 1 }); return record(notifications);
         case "enhancements.configuration": return JSON.stringify({ ok: true, provider: "fixture", model: "fixture-model", model_source: "fixture", providers: ["fixture"] });
+        case "runs.live_snapshot": return JSON.stringify({ ok: true, runs: [], complete: true, working_complete: true, pending: {} });
         case "attention.list": case "automation.list": case "runs.list": case "enhancements.list": return page([]);
         case "items.list": return page(tasks.filter(task => task.status === input.status && (!input.query || task.title.toLowerCase().includes(input.query.toLowerCase()))));
         case "items.get": return record(tasks.find(task => task.id === input.id));

@@ -235,6 +235,20 @@ mockIPC(async (cmd, args) => {
   switch (args.method) {
     case "repositories.list": { const result = JSON.stringify(page(repos)); return holdCatalog ? new Promise(resolve => heldCatalog.push(() => resolve(result))) : result; }
     case "repositories.get": return JSON.stringify({ok:true, item: repos.find(repo => repo.id === input.id)});
+    case "runs.live_snapshot": {
+      if (boardRunsFail) throw {code:"store_error", message:"Fixture runs are unavailable"};
+      const holdingStates = new Set(["prepared", "starting", "running", "unresolved"]);
+      const live = boardRuns.filter(run => holdingStates.has(run.state));
+      const pending = {};
+      for (const run of live) {
+        if (run.kind !== "managed" || !run.session_id) continue;
+        const all = boardDecisions.filter(item => item.run_id === run.id && item.state === "pending");
+        const page = all.slice(0, 30);
+        const count = page.filter(item => item.kind !== "change_review" && item.kind !== "merge_unreviewed" && item.actionable).length;
+        pending[run.id] = { count, more: all.length > 30 };
+      }
+      return JSON.stringify({ok:true, runs:live, complete:true, working_complete:true, pending});
+    }
     case "runs.list": {
       if (boardRunsFail) throw {code:"store_error", message:"Fixture runs are unavailable"};
       const items = boardRuns.filter(run => (!input.state || run.state === input.state) && (!input.task_id || run.task_id === input.task_id) && (!input.repository_id || run.repository_id === input.repository_id));

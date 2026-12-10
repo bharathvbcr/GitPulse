@@ -70,6 +70,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         cmd_workbench_request: ({ method, input }) => {
           const body = JSON.parse(input);
           if (method === "runs.get") return JSON.stringify({ ok: true, item: runs.get(body.id) });
+          if (method === "runs.live_snapshot") return JSON.stringify({ ok: true, runs: [], complete: true, working_complete: true, pending: {} });
           if (method === "runs.list") return JSON.stringify({ ok: true, items: [], shown: 0, total: 0, has_more: false, next_cursor: null });
           if (method === "runs.conversation") {
             const run = runs.get(body.id);
