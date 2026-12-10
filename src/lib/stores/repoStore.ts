@@ -721,6 +721,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let autoFetchPrefs: AutoFetchPrefs = loadAutoFetchPrefs();
 
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
+    if (mutationRunner.hasActiveGroup(path, "fetch")) {
+      return { status: "skipped", reason: "fetch already in progress" };
+    }
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
@@ -770,9 +773,25 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     }
   }
 
+  const currentPathStore = derived({ subscribe }, (state) => state.currentPath);
+  const activeActionGroups = derived(
+    [currentPathStore, mutationRunner.mutationActivity],
+    ([$currentPath, $activity]): ReadonlySet<MutationActionGroup> => {
+      const groups = new Set<MutationActionGroup>();
+      if (!$currentPath) return groups;
+      const kinds = $activity[$currentPath];
+      if (!kinds) return groups;
+      for (const kind of kinds) {
+        const group = actionGroupForKind(kind);
+        if (group) groups.add(group);
+      }
+      return groups;
+    },
+  );
+
   const store = {
     subscribe,
-    currentPath: derived({ subscribe }, (state) => state.currentPath),
+    currentPath: currentPathStore,
     statuses: field((state) => state.statuses),
     branches: field((state) => state.branches),
     openTabs: field((state) => state.openTabs),
@@ -785,6 +804,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     stagedCount: field((state) => state.stagedCount),
     commitDraft: commitDrafts,
     mutationActivity: mutationRunner.mutationActivity,
+    activeActionGroups,
     captureTarget: (): MutationTarget | null => {
       const session = activeSession();
       return session ? { tabId: session.id, path: session.path } : null;
@@ -864,12 +884,18 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
     commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80),
+        (path) => invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        { singleFlightGroup: "commit" },
       ),
     quickCommit: async (message: string, allowSecrets: boolean = false) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80),
+        (path) => invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        { singleFlightGroup: "commit" },
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
@@ -1248,7 +1274,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "fetch",
         remote ?? "origin",
         (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
-        { target },
+        { target, singleFlightGroup: "fetch" },
       ),
     pull: async (
       remote?: string,
@@ -1260,7 +1286,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
+        { target, singleFlightGroup: "pull" },
       ),
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
@@ -1350,7 +1376,11 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          {
+            target: at,
+            expected: allowSecrets ? undefined : secretScanRefused,
+            singleFlightGroup: "push",
+          },
         );
       return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
     },
@@ -1398,14 +1428,36 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       message?: string,
       stashOptions?: StashSaveOptions,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ): Promise<MutationOutcome> => {
+      const session =
+        target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
+      if (!session) {
+        return target === undefined
+          ? { ok: false, error: "No repository is open." }
+          : {
+              ok: false,
+              error: REPOSITORY_CHANGED,
+              refused: true,
+              surfaced: false,
+            };
+      }
+      if (session.statuses.length === 0) {
+        return {
+          ok: false,
+          error: "No local changes to stash.",
+          surfaced: false,
+        };
+      }
+      return runMutating(
         "stash",
         message ?? "",
         (path) =>
           invokeFn("cmd_stash_save", { repoPath: path, message, options: stashOptions }),
-        { target },
-      ),
+        target === undefined
+          ? { session, singleFlightGroup: "stash" }
+          : { target, singleFlightGroup: "stash" },
+      );
+    },
     stashPop: async (target?: MutationTarget | null) => {
       const session =
         target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
@@ -1444,6 +1496,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   };
 
   return store;
+}
+
+export type MutationActionGroup = "commit" | "fetch" | "pull" | "push" | "stash";
+
+/** Maps a recorded mutation kind to its UI/single-flight action group. */
+export function actionGroupForKind(kind: string): MutationActionGroup | null {
+  switch (kind) {
+    case "commit":
+      return "commit";
+    case "fetch":
+      return "fetch";
+    case "pull":
+    case "pull-rebase":
+      return "pull";
+    case "push":
+    case "push-force":
+      return "push";
+    case "stash":
+      return "stash";
+    default:
+      return null;
+  }
 }
 
 export const repoStore = createRepoStore();

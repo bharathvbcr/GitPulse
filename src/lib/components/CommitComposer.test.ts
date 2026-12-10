@@ -43,11 +43,35 @@ describe("CommitComposer", () => {
     expect(source).not.toContain('aria-describedby="commit-message-keys"');
   });
 
-  it("announces an AI-generation error but leaves the commit error to the toast", () => {
+  it("announces AI-generation and both commitError blocks with role=\"alert\"", () => {
     const ai = source.slice(source.indexOf("{#if aiError}"));
     expect(ai.slice(0, ai.indexOf("{/if}"))).toContain('<div role="alert"');
+    const secretBlock = source.slice(
+      source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
+      source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
+    );
+    expect(secretBlock).toContain('role="alert"');
     const commit = source.slice(source.indexOf("{:else if commitError}"));
-    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).not.toContain("role=");
+    expect(commit.slice(0, commit.indexOf("{:else if lastVerdict}"))).toContain('role="alert"');
+  });
+
+  it("guards duplicate commits and shows a spinning loader with Committing… while busy", () => {
+    expect(source).toContain("const activeActionGroups = repoStore.activeActionGroups;");
+    expect(source).toContain('let commitBusy = $derived(isCommitting || $activeActionGroups.has("commit"));');
+    expect(source).toContain("commitBusy || !commitMessage.trim() || conflictedCount > 0 || nothingToCommit");
+    const handleCommitBody = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitBody).toContain("if (commitBusy) return;");
+    const keydownBody = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    expect(keydownBody).toContain("if (commitBusy) return;");
+    expect(source).toContain('aria-busy={commitBusy ? "true" : undefined}');
+    expect(source).toContain("<span>Committing…</span>");
+    expect(source).toContain('<Loader size={12} class="animate-spin"');
   });
 
   it("returns focus to the message box when the identity prompt goes away", () => {
