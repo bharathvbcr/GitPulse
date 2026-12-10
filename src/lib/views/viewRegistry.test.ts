@@ -75,4 +75,12 @@ describe("viewRegistry", () => {
       "insights",
     ] satisfies ViewTab[]);
   });
+
+  it("clarifies per-repository Work -> Tasks as Repository Tasks and Mavi as Mavi (Repository Agents)", () => {
+    const tasks = VIEW_REGISTRY.work.sections?.find((section) => section.id === "tasks");
+    expect(tasks?.summary).toContain("Repository Tasks");
+    expect(tasks?.paletteCommand).toContain("Repository Tasks");
+    expect(VIEW_REGISTRY.mavi.summary).toContain("Mavi (Repository Agents)");
+    expect(VIEW_REGISTRY.mavi.paletteCommand).toContain("Mavi (Repository Agents)");
+  });
 });

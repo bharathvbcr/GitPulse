@@ -126,7 +126,12 @@ describe("ViewBar", () => {
     // Container queries on the row itself (HEADER_SPEC section 4).
     expect(source).toContain("@container");
     expect(source).toContain("@min-[1100px]:inline");
+    expect(source).toContain("@min-[1200px]:inline");
+    expect(source).not.toContain("@min-[1600px]:inline");
     expect(source).not.toMatch(/\b(sm|md|lg|xl):inline/);
+    const sectionTabs = readFileSync(new URL("./ViewSectionTabs.svelte", import.meta.url), "utf8");
+    expect(sectionTabs).toContain("@min-[960px]:inline");
+    expect(sectionTabs).not.toContain("@min-[1100px]:inline");
   });
 
   it("offers the row's width to the context bar and lets go on unmount", () => {

@@ -102,4 +102,12 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Symbols — Search");
     expect(body).toContain("Files — Search");
   });
+
+  it("distinguishes Agent Focus, Zen layout, and Mute alerts", () => {
+    const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(body).toContain("Toggle Agent Focus");
+    expect(body).toContain("Toggle Zen layout");
+    expect(body).toContain("Mute alerts");
+    expect(body).not.toContain("Toggle Zen mode");
+  });
 });
