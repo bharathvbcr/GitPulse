@@ -1730,6 +1730,8 @@ fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listen
         root,
         ledger: None,
         verifier: None,
+        wake_registry: None,
+        broker_socket: None,
         query_broker_socket: true,
     };
     let claimed = hook.try_claim_batch(SESSION, 8, now).unwrap();
@@ -2209,4 +2211,277 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
     assert!(after
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_socket_wait_does_zero_idle_scans_and_wakes_immediately_on_deposit() {
+    use crate::alerts::approval_broker::{
+        ApprovalBroker, ApprovalBrokerServer, MockPresenceProvider, TrustedApprovalKeyStore,
+        UserPresence, SOCKET_NAME,
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("gp-mb-sock-")
+        .tempdir()
+        .unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let mailbox_root = base.join("agent-mailbox");
+    let sock = base.join(SOCKET_NAME);
+    let ledger = Arc::new(HumanIssuanceLedger::new());
+    let wakes = Arc::new(MailboxWakeRegistry::new());
+
+    let broker = Arc::new(
+        ApprovalBroker::new(
+            "host-mb-idle",
+            mailbox_root.clone(),
+            Arc::new(MockPresenceProvider::new(UserPresence::Present)),
+            Arc::new(TrustedApprovalKeyStore::new()),
+        )
+        .with_human_ledger(ledger.clone())
+        .with_mailbox_wake_registry(wakes.clone())
+        .with_hold_ceiling(Duration::from_secs(30)),
+    );
+    let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+        .expect("bind broker socket");
+
+    let mailbox = Mailbox::with_isolated_ledger(mailbox_root, ledger)
+        .with_wake_registry(wakes)
+        .with_broker_socket(sock);
+
+    let wait_mb = mailbox.clone();
+    let waiter = std::thread::spawn(move || wait_mb.wait(SESSION, Duration::from_secs(5)));
+
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(2), || {
+            broker.active_mailbox_waiters() == 1
+        }),
+        "waiter should subscribe on approval-broker.sock"
+    );
+
+    // Snapshot disk scan & flock counters while the waiter is idle on the socket.
+    let scans_before = test_regular_files_calls();
+    let locks_before = test_lock_session_calls();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        test_regular_files_calls() - scans_before,
+        0,
+        "idle socket waiter must perform zero read_dir sweeps"
+    );
+    assert_eq!(
+        test_lock_session_calls() - locks_before,
+        0,
+        "idle socket waiter must acquire zero session flocks"
+    );
+    assert!(mailbox.listening(SESSION, SystemTime::now()));
+
+    // Deposit from control-plane owner: wakes waiter immediately and claims once.
+    let deposited_at = Instant::now();
+    mailbox
+        .deposit(SESSION, "sock-req-1", "instant wakeup", SystemTime::now())
+        .unwrap();
+    let outcome = waiter.join().unwrap().unwrap();
+    let wake_latency = deposited_at.elapsed();
+    assert_eq!(
+        outcome,
+        Wait::Message(Claim {
+            request_id: "sock-req-1".into(),
+            text: "instant wakeup".into(),
+        })
+    );
+    assert!(
+        wake_latency < crate::test_support::coverage_relaxed(Duration::from_millis(100)),
+        "expected fast socket deposit wakeup, got {wake_latency:?}"
+    );
+    assert_eq!(mailbox.status(SESSION, "sock-req-1"), Delivery::Claimed);
+    assert_eq!(mailbox.pending(SESSION), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn broker_socket_wakes_on_out_of_process_hint_and_epoch_bump() {
+    use crate::alerts::approval_broker::{
+        ApprovalBroker, ApprovalBrokerServer, MockPresenceProvider, TrustedApprovalKeyStore,
+        UserPresence, SOCKET_NAME,
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("gp-mb-hint-")
+        .tempdir()
+        .unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let mailbox_root = base.join("agent-mailbox");
+    let sock = base.join(SOCKET_NAME);
+    let broker_wakes = Arc::new(MailboxWakeRegistry::new());
+    let broker = Arc::new(
+        ApprovalBroker::new(
+            "host-mb-hint",
+            mailbox_root.clone(),
+            Arc::new(MockPresenceProvider::new(UserPresence::Present)),
+            Arc::new(TrustedApprovalKeyStore::new()),
+        )
+        .with_mailbox_wake_registry(broker_wakes)
+        .with_hold_ceiling(Duration::from_secs(30)),
+    );
+    let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+        .expect("bind broker socket");
+
+    // Waiter uses broker socket (like `waylode-hook deliver`).
+    let hook_mb = Mailbox::new(mailbox_root.clone())
+        .with_wake_registry(Arc::new(MailboxWakeRegistry::new()))
+        .with_broker_socket(sock.clone());
+    // Out-of-process depositor (like `waylode-mcp`) does NOT share broker's in-process
+    // wake registry, so it notifies via best-effort `hint_mailbox_wake` over the socket.
+    let mcp_mb = Mailbox::new(mailbox_root)
+        .with_wake_registry(Arc::new(MailboxWakeRegistry::new()))
+        .with_broker_socket(sock);
+
+    let wait_mb = hook_mb.clone();
+    let waiter = std::thread::spawn(move || wait_mb.wait(SESSION, Duration::from_secs(5)));
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(2),
+        || broker.active_mailbox_waiters() == 1
+    ));
+
+    let t0 = Instant::now();
+    mcp_mb
+        .deposit_with_provenance(
+            SESSION,
+            "peer-hint-1",
+            "hello from mcp",
+            EnvelopeProvenance::PeerAgent {
+                msg_id: "peer-hint-1".into(),
+                from_peer: "claude:peer".into(),
+                provider: "claude".into(),
+                branch: "main".into(),
+                thread_key: String::new(),
+                hop: 0,
+                max_hops: 2,
+                truncated_in_bus: false,
+                repo_root: String::new(),
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    let outcome = waiter.join().unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        Wait::Message(Claim {
+            request_id: "peer-hint-1".into(),
+            text: "hello from mcp".into(),
+        })
+    );
+    assert!(
+        t0.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(150)),
+        "expected fast out-of-process hint wake, got {:?}",
+        t0.elapsed()
+    );
+
+    // Epoch bump from another process wakes and displaces the waiting hook immediately.
+    let wait_mb2 = hook_mb.clone();
+    let waiter2 = std::thread::spawn(move || wait_mb2.wait(SESSION, Duration::from_secs(5)));
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(2),
+        || broker.active_mailbox_waiters() == 1
+    ));
+    let t1 = Instant::now();
+    mcp_mb.bump_turn_epoch(SESSION).unwrap();
+    let displaced = waiter2.join().unwrap().unwrap();
+    assert!(
+        matches!(displaced, Wait::Declined(ref why) if why.contains("newer turn")),
+        "expected epoch displacement, got {displaced:?}"
+    );
+    assert!(
+        t1.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(150)),
+        "expected fast epoch displacement wake, got {:?}",
+        t1.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_falls_back_cleanly_when_broker_socket_is_absent_or_closes_mid_wait() {
+    use crate::alerts::approval_broker::{
+        ApprovalBroker, ApprovalBrokerServer, MockPresenceProvider, TrustedApprovalKeyStore,
+        UserPresence, SOCKET_NAME,
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("gp-mb-fb-")
+        .tempdir()
+        .unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let mailbox_root = base.join("agent-mailbox");
+    let missing_sock = base.join("absent-broker.sock");
+    let ledger = Arc::new(HumanIssuanceLedger::new());
+
+    // 1. Absent socket: falls back to filesystem polling and delivers message.
+    let mb_absent = Mailbox::with_isolated_ledger(mailbox_root.clone(), ledger.clone())
+        .with_wake_registry(Arc::new(MailboxWakeRegistry::new()))
+        .with_broker_socket(missing_sock);
+    let wait_mb = mb_absent.clone();
+    let waiter = std::thread::spawn(move || wait_mb.wait(SESSION, Duration::from_secs(3)));
+    std::thread::sleep(Duration::from_millis(80));
+    mb_absent
+        .deposit(
+            SESSION,
+            "fb-absent",
+            "delivered via fallback",
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        waiter.join().unwrap().unwrap(),
+        Wait::Message(Claim {
+            request_id: "fb-absent".into(),
+            text: "delivered via fallback".into(),
+        })
+    );
+
+    // 2. Broker closes mid-wait: waiter falls back cleanly and still claims deposit.
+    let sock = base.join(SOCKET_NAME);
+    let wakes = Arc::new(MailboxWakeRegistry::new());
+    let broker = Arc::new(
+        ApprovalBroker::new(
+            "host-mb-fb",
+            mailbox_root.clone(),
+            Arc::new(MockPresenceProvider::new(UserPresence::Present)),
+            Arc::new(TrustedApprovalKeyStore::new()),
+        )
+        .with_human_ledger(ledger.clone())
+        .with_mailbox_wake_registry(wakes.clone())
+        .with_hold_ceiling(Duration::from_secs(30)),
+    );
+    let mut server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+        .expect("bind broker socket");
+
+    let mb_mid = Mailbox::with_isolated_ledger(mailbox_root, ledger)
+        .with_wake_registry(wakes)
+        .with_broker_socket(sock);
+    let wait_mb2 = mb_mid.clone();
+    let waiter2 = std::thread::spawn(move || wait_mb2.wait(SESSION, Duration::from_secs(3)));
+    assert!(crate::test_support::wait_until(
+        Duration::from_secs(2),
+        || broker.active_mailbox_waiters() == 1
+    ));
+
+    // Shut down the broker while the hook is blocked on the socket.
+    server.shutdown();
+
+    // Deposit after broker shutdown -> fallback filesystem loop claims it cleanly.
+    mb_mid
+        .deposit(
+            SESSION,
+            "fb-mid",
+            "survived broker shutdown",
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        waiter2.join().unwrap().unwrap(),
+        Wait::Message(Claim {
+            request_id: "fb-mid".into(),
+            text: "survived broker shutdown".into(),
+        })
+    );
 }

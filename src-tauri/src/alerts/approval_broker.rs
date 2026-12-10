@@ -21,9 +21,12 @@
 //! 3. **Zero same-UID resolution (P0-3 / #15):** `getpeereid`/`SO_PEERCRED`
 //!    only proves same UID, so a rogue agent's `Bash` tool can connect to the
 //!    Unix socket. Therefore the socket exposes **ONLY** `register_or_attach`,
-//!    `verify_human_issuance`, `query_status`, and `list_pending_tickets`.
-//!    There is **NO** socket op to resolve an approval or record a human
-//!    issuance; any such request is rejected as `forbidden_socket_op`.
+//!    `verify_human_issuance`, `wait_mailbox_event`, `hint_mailbox_wake`,
+//!    `query_status`, and `list_pending_tickets`.
+//!    There is **NO** socket op to resolve an approval, write mailbox payloads,
+//!    or record a human issuance; any such request is rejected as
+//!    `forbidden_socket_op`. `hint_mailbox_wake` is strictly an in-memory wake
+//!    signal (never writes disk or trusts client-supplied epochs).
 //!    Tickets resolve strictly via in-process Desktop calls or a verified
 //!    P-256 hardware signature delegated to the single audited crypto core
 //!    (`waylode-protocol::crypto::verify_approval_decision`) against a
@@ -52,7 +55,10 @@ pub use waylode_protocol::wire::{
 };
 use waylode_protocol::ProtocolError;
 
-use crate::agent_mailbox::{process_human_issuance_ledger, HumanIssuanceLedger};
+use crate::agent_mailbox::{
+    process_human_issuance_ledger, process_mailbox_wake_registry, HumanIssuanceLedger,
+    MailboxWakeEvent, MailboxWakeKind, MailboxWakeRegistry,
+};
 
 /// Socket file name inside Waylode's config directory (`0600` in `0700`).
 pub const SOCKET_NAME: &str = "approval-broker.sock";
@@ -825,12 +831,13 @@ fn wall_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Single-owner broker managing presence-gated approval tickets and read-only
-/// human-issuance verification.
+/// Single-owner broker managing presence-gated approval tickets, read-only
+/// human-issuance verification, and push mailbox wakeups.
 pub struct ApprovalBroker {
     host_id: String,
     mailbox_root: PathBuf,
     human_ledger: Option<Arc<HumanIssuanceLedger>>,
+    mailbox_wakes: Option<Arc<MailboxWakeRegistry>>,
     presence: Arc<dyn PresenceProvider>,
     keys: Arc<TrustedApprovalKeyStore>,
     repo_trust: Arc<dyn RepoTrustChecker>,
@@ -852,6 +859,7 @@ impl ApprovalBroker {
             host_id: host_id.into(),
             mailbox_root,
             human_ledger: None,
+            mailbox_wakes: None,
             presence,
             keys,
             repo_trust: Arc::new(RealRepoTrustChecker),
@@ -874,6 +882,20 @@ impl ApprovalBroker {
     pub(crate) fn with_human_ledger(mut self, ledger: Arc<HumanIssuanceLedger>) -> Self {
         self.human_ledger = Some(ledger);
         self
+    }
+
+    /// Attaches an isolated [`MailboxWakeRegistry`] for tests.
+    #[cfg(test)]
+    pub(crate) fn with_mailbox_wake_registry(mut self, registry: Arc<MailboxWakeRegistry>) -> Self {
+        self.mailbox_wakes = Some(registry);
+        self
+    }
+
+    fn wake_registry(&self) -> &MailboxWakeRegistry {
+        match &self.mailbox_wakes {
+            Some(registry) => registry.as_ref(),
+            None => process_mailbox_wake_registry(),
+        }
     }
 
     pub fn with_hold_ceiling(mut self, ceiling: Duration) -> Self {
@@ -993,6 +1015,62 @@ impl ApprovalBroker {
                 text_sha256,
             ),
         }
+    }
+
+    /// Read-only wait for a mailbox deposit, epoch bump, displacement, or
+    /// timeout for `session_id`, bounded globally to `MAX_WAITERS_TOTAL` (128).
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn wait_mailbox_event(
+        &self,
+        session_id: &str,
+        registered_epoch: u64,
+        since_seq: Option<u64>,
+        skip_disk_check: bool,
+        timeout: Duration,
+        peer_disconnected: impl FnMut() -> bool,
+    ) -> MailboxWakeEvent {
+        let clamped = timeout.min(self.hold_ceiling);
+        self.wake_registry().wait_for_event(
+            &self.mailbox_root,
+            session_id,
+            registered_epoch,
+            since_seq,
+            skip_disk_check,
+            clamped,
+            peer_disconnected,
+        )
+    }
+
+    /// Best-effort in-memory wake hint from an out-of-process depositor (such
+    /// as `waylode-mcp`) or epoch bumper. Never writes to disk, never modifies
+    /// the human issuance ledger, and never trusts a client-supplied epoch:
+    /// when `epoch_bump` is `true`, reads the authoritative `.epochs/<session>`
+    /// counter from `self.mailbox_root` before updating the in-memory epoch.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub(crate) fn hint_mailbox_wake(&self, session_id: &str, epoch_bump: bool) {
+        if epoch_bump {
+            let disk_epoch = crate::agent_mailbox::Mailbox::new(self.mailbox_root.clone())
+                .turn_epoch(session_id)
+                .unwrap_or(0);
+            self.wake_registry()
+                .notify_epoch_bump(&self.mailbox_root, session_id, disk_epoch);
+        } else {
+            self.wake_registry()
+                .notify_deposit(&self.mailbox_root, session_id);
+        }
+    }
+
+    /// Number of currently blocked `wait_mailbox_event` socket waiters.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub fn active_mailbox_waiters(&self) -> usize {
+        self.wake_registry().active_waiter_count()
+    }
+
+    /// Releases all blocked `wait_mailbox_event` waiters on broker shutdown so
+    /// handler threads exit promptly and clients fall back to disk polling.
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub fn release_all_mailbox_waiters(&self) {
+        self.wake_registry().shutdown();
     }
 
     /// Immediately releases all open held tickets back to their native terminal
@@ -1573,6 +1651,7 @@ fn accept_loop(
         }
     }
     broker.release_all_holds("broker_shutdown");
+    broker.release_all_mailbox_waiters();
 }
 
 #[cfg(unix)]
@@ -1676,6 +1755,78 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, broker: Arc<App
                 && broker.verify_human_issuance(session_id, request_id, text_sha256);
             write_json_line(&mut stream, &json!({"ok": true, "verified": verified}));
         }
+        "wait_mailbox_event" => {
+            let session_id = parsed
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Ok(session_key) = crate::agent_mailbox::session_key(session_id) else {
+                write_json_line(
+                    &mut stream,
+                    &json!({"ok": false, "error": "invalid_session_id"}),
+                );
+                return;
+            };
+            let registered_epoch = parsed
+                .get("registered_epoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let timeout_ms = parsed
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            let since_seq = parsed.get("since_seq").and_then(Value::as_u64);
+            let skip_disk_check = parsed
+                .get("skip_disk_check")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let probe = stream.try_clone().ok();
+            let wake = broker.wait_mailbox_event(
+                &session_key,
+                registered_epoch,
+                since_seq,
+                skip_disk_check,
+                Duration::from_millis(timeout_ms),
+                move || {
+                    probe
+                        .as_ref()
+                        .is_some_and(crate::local_socket::peer_hung_up_silently)
+                },
+            );
+            let event_name = match wake.kind {
+                MailboxWakeKind::Deposit => "deposit",
+                MailboxWakeKind::EpochBump => "epoch_changed",
+                MailboxWakeKind::Displaced => "displaced",
+                MailboxWakeKind::Timeout => "timeout",
+                MailboxWakeKind::Shutdown => "broker_shutdown",
+                MailboxWakeKind::AtCapacity => "at_capacity",
+            };
+            write_json_line(
+                &mut stream,
+                &json!({
+                    "ok": true,
+                    "event": event_name,
+                    "seq": wake.seq,
+                    "epoch": wake.epoch,
+                }),
+            );
+        }
+        "hint_mailbox_wake" => {
+            let session_id = parsed
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Ok(session_key) = crate::agent_mailbox::session_key(session_id) else {
+                write_json_line(
+                    &mut stream,
+                    &json!({"ok": false, "error": "invalid_session_id"}),
+                );
+                return;
+            };
+            let epoch_bump = parsed.get("kind").and_then(Value::as_str) == Some("epoch_bump");
+            broker.hint_mailbox_wake(&session_key, epoch_bump);
+            write_json_line(&mut stream, &json!({"ok": true}));
+        }
         "query_status" => {
             let status = broker.status();
             write_json_line(&mut stream, &json!({"ok": true, "status": status}));
@@ -1776,6 +1927,102 @@ pub fn verify_human_issuance_via_socket(
 ) -> bool {
     query_human_issuance_via_socket(socket_path, session_id, request_id, text_sha256)
         == IssuanceAnswer::Verified
+}
+
+/// Event returned by `wait_mailbox_event` over `approval-broker.sock`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxSocketEvent {
+    Deposit,
+    EpochChanged,
+    Displaced,
+    Timeout,
+    BrokerShutdown,
+    AtCapacity,
+}
+
+/// Decoded reply from `wait_mailbox_event` over `approval-broker.sock`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxSocketReply {
+    pub event: MailboxSocketEvent,
+    pub seq: u64,
+    pub epoch: u64,
+}
+
+/// Sends a read-only `wait_mailbox_event` request to `socket_path` and blocks
+/// until a deposit, epoch bump, displacement, shutdown, or `timeout` occurs.
+///
+/// The client intentionally keeps its write side open after writing the
+/// newline-terminated JSON request so the broker can detect hook exit via EOF
+/// (`MSG_PEEK`) and release the waiter slot immediately.
+#[cfg(unix)]
+pub fn wait_mailbox_event_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    registered_epoch: u64,
+    since_seq: Option<u64>,
+    skip_disk_check: bool,
+    timeout: Duration,
+) -> Result<MailboxSocketReply, String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("could not connect to approval broker: {e}"))?;
+    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let payload = json!({
+        "op": "wait_mailbox_event",
+        "session_id": session_id,
+        "registered_epoch": registered_epoch,
+        "timeout_ms": timeout_ms,
+        "since_seq": since_seq,
+        "skip_disk_check": skip_disk_check,
+    });
+    write_json_line(&mut stream, &payload);
+    let read_timeout = timeout.saturating_add(Duration::from_secs(2));
+    let raw = read_json_line(&mut stream, read_timeout)?;
+    if raw.is_empty() {
+        return Err("broker closed socket before replying".into());
+    }
+    let envelope: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("malformed broker reply: {e}"))?;
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = envelope
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("broker_rejected");
+        return Err(format!("broker refused wait_mailbox_event: {err}"));
+    }
+    let event = match envelope.get("event").and_then(Value::as_str) {
+        Some("deposit") => MailboxSocketEvent::Deposit,
+        Some("epoch_changed") => MailboxSocketEvent::EpochChanged,
+        Some("displaced") => MailboxSocketEvent::Displaced,
+        Some("timeout") => MailboxSocketEvent::Timeout,
+        Some("broker_shutdown") => MailboxSocketEvent::BrokerShutdown,
+        Some("at_capacity") => MailboxSocketEvent::AtCapacity,
+        other => return Err(format!("unknown mailbox event: {other:?}")),
+    };
+    let seq = envelope.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let epoch = envelope.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+    Ok(MailboxSocketReply { event, seq, epoch })
+}
+
+/// Sends a lightweight best-effort `hint_mailbox_wake` notification to
+/// `socket_path` so out-of-process depositors (e.g. `waylode-mcp`) or epoch
+/// bumpers wake subscribed `deliver` hooks without waiting for a fallback poll.
+/// Errors are silently ignored because on-disk files remain the source of truth.
+#[cfg(unix)]
+pub fn hint_mailbox_wake_via_socket(socket_path: &Path, session_id: &str, epoch_bump: bool) {
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(socket_path) else {
+        return;
+    };
+    let payload = json!({
+        "op": "hint_mailbox_wake",
+        "session_id": session_id,
+        "kind": if epoch_bump { "epoch_bump" } else { "deposit" },
+    });
+    write_json_line(&mut stream, &payload);
+    let _ = read_json_line(&mut stream, SHORT_QUERY_TIMEOUT);
 }
 
 /// [`query_human_issuance_via_socket`] against the default broker socket.
@@ -2498,5 +2745,190 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_mailbox_event_socket_wakes_on_deposit_epoch_displacement_and_enforces_cap() {
+        use crate::agent_mailbox::{MailboxWakeRegistry, MAX_WAITERS_TOTAL};
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::Builder::new()
+            .prefix("gp-mbw-")
+            .tempdir()
+            .unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let sock = base.join(SOCKET_NAME);
+        let mailbox_root = base.join("agent-mailbox");
+        let wakes = Arc::new(MailboxWakeRegistry::new());
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Present));
+        let keys = Arc::new(TrustedApprovalKeyStore::new());
+        let broker = Arc::new(
+            ApprovalBroker::new("host-mbw-1", mailbox_root.clone(), presence, keys)
+                .with_mailbox_wake_registry(wakes.clone())
+                .with_hold_ceiling(Duration::from_secs(30)),
+        );
+        let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+            .expect("bind broker socket");
+
+        let sid = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
+
+        // 1. Forbidden write ops are still rejected with forbidden_socket_op.
+        for rogue_op in [
+            json!({"op": "deposit", "session_id": sid, "text": "forged"}),
+            json!({"op": "write_mailbox", "session_id": sid, "text": "forged"}),
+            json!({"op": "resolve", "ticket_id": "t1", "decision": "allow_once"}),
+        ] {
+            let mut client = UnixStream::connect(&sock).unwrap();
+            write_json_line(&mut client, &rogue_op);
+            let raw = read_json_line(&mut client, Duration::from_secs(2)).unwrap();
+            let resp: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(resp["ok"], json!(false), "{rogue_op}");
+            assert_eq!(resp["error"], json!("forbidden_socket_op"), "{rogue_op}");
+        }
+
+        // 2. wait_mailbox_event wakes immediately on in-process notify_deposit.
+        let sock_wait = sock.clone();
+        let waiter = std::thread::spawn(move || {
+            wait_mailbox_event_via_socket(&sock_wait, sid, 0, None, false, Duration::from_secs(5))
+        });
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 1
+        ));
+        let t0 = Instant::now();
+        wakes.notify_deposit(&mailbox_root, sid);
+        let reply = waiter.join().unwrap().expect("wait reply");
+        assert_eq!(reply.event, MailboxSocketEvent::Deposit);
+        assert!(reply.seq >= 1);
+        assert!(
+            t0.elapsed() < crate::test_support::coverage_relaxed(Duration::from_millis(100)),
+            "expected fast socket wake, got {:?}",
+            t0.elapsed()
+        );
+
+        // 3. hint_mailbox_wake(epoch_bump) does NOT poison in-memory epoch when
+        //    on-disk epoch is still 0, so a subsequent waiter is not falsely displaced.
+        hint_mailbox_wake_via_socket(&sock, sid, true);
+        let timeout_reply = wait_mailbox_event_via_socket(
+            &sock,
+            sid,
+            0,
+            Some(reply.seq + 1),
+            false,
+            Duration::from_millis(30),
+        )
+        .expect("timeout reply");
+        assert_eq!(timeout_reply.event, MailboxSocketEvent::Timeout);
+        assert_eq!(timeout_reply.epoch, 0);
+
+        // 4. Third waiter on the same session displaces the oldest waiter cleanly.
+        let s1 = sock.clone();
+        let w1 = std::thread::spawn(move || {
+            wait_mailbox_event_via_socket(
+                &s1,
+                sid,
+                0,
+                Some(timeout_reply.seq),
+                true,
+                Duration::from_secs(5),
+            )
+        });
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 1
+        ));
+        let s2 = sock.clone();
+        let w2 = std::thread::spawn(move || {
+            wait_mailbox_event_via_socket(
+                &s2,
+                sid,
+                0,
+                Some(timeout_reply.seq),
+                true,
+                Duration::from_secs(5),
+            )
+        });
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 2
+        ));
+        let s3 = sock.clone();
+        let w3 = std::thread::spawn(move || {
+            wait_mailbox_event_via_socket(
+                &s3,
+                sid,
+                0,
+                Some(timeout_reply.seq),
+                true,
+                Duration::from_millis(150),
+            )
+        });
+        let r1 = w1.join().unwrap().expect("oldest waiter displaced");
+        assert_eq!(r1.event, MailboxSocketEvent::Displaced);
+        wakes.notify_deposit(&mailbox_root, sid);
+        let _ = w2.join().unwrap();
+        let _ = w3.join().unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 0
+        ));
+
+        // 5. Dropping a waiting hook's socket frees its broker waiter slot on EOF.
+        let mut eof_client = UnixStream::connect(&sock).unwrap();
+        write_json_line(
+            &mut eof_client,
+            &json!({
+                "op": "wait_mailbox_event",
+                "session_id": sid,
+                "registered_epoch": 0,
+                "timeout_ms": 10_000,
+                "since_seq": timeout_reply.seq + 10,
+                "skip_disk_check": true,
+            }),
+        );
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 1
+        ));
+        drop(eof_client);
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || broker.active_mailbox_waiters() == 0
+        ));
+
+        // 6. Global MAX_WAITERS_TOTAL (128) bound returns AtCapacity without blocking.
+        let cap_reg = Arc::new(MailboxWakeRegistry::new());
+        let cap_root = base.join("cap-mailbox");
+        let mut holders = Vec::with_capacity(MAX_WAITERS_TOTAL);
+        for i in 0..MAX_WAITERS_TOTAL {
+            let r = cap_reg.clone();
+            let root = cap_root.clone();
+            let s = format!("00000000-0000-4000-8000-{i:012}");
+            holders.push(std::thread::spawn(move || {
+                r.wait_for_event(&root, &s, 0, Some(0), true, Duration::from_secs(5), || {
+                    false
+                })
+            }));
+        }
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || cap_reg.active_waiter_count() == MAX_WAITERS_TOTAL
+        ));
+        let overflow = cap_reg.wait_for_event(
+            &cap_root,
+            "00000000-0000-4000-8000-999999999999",
+            0,
+            Some(0),
+            true,
+            Duration::from_secs(5),
+            || false,
+        );
+        assert_eq!(overflow.kind, MailboxWakeKind::AtCapacity);
+        cap_reg.shutdown();
+        for h in holders {
+            let _ = h.join();
+        }
+        assert_eq!(cap_reg.active_waiter_count(), 0);
     }
 }
