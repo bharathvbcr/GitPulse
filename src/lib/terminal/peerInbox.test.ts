@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
+const listen = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => listen(...args) }));
 
 import {
   fetchPeerInboxPending,
@@ -11,6 +13,8 @@ import {
   peerWakeMatchesTab,
   peerWakeSender,
   persistPeerAutoWake,
+  subscribePeerInbox,
+  type PeerWake,
 } from "./peerInbox";
 
 const wire = (over: Record<string, unknown> = {}) => ({
@@ -78,5 +82,120 @@ describe("peerInbox", () => {
     invoke.mockResolvedValue(true);
     await expect(persistPeerAutoWake("/r", "term-1", true)).resolves.toBe(true);
     expect(invoke).toHaveBeenCalledWith("cmd_peer_set_auto_wake", { repoPath: "/r", sessionId: "term-1", enabled: true });
+  });
+});
+
+describe("subscribePeerInbox", () => {
+  beforeEach(() => {
+    listen.mockReset();
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("registers one Tauri listen handler across subscribers, parses once per event, and tears down cleanly", async () => {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    const stop = vi.fn();
+    listen.mockImplementation(async (_event: string, cb: (event: { payload: unknown }) => void) => {
+      handler = cb;
+      return stop;
+    });
+
+    const receivedA: PeerWake[] = [];
+    const receivedB: PeerWake[] = [];
+    const unsubA = subscribePeerInbox((wake) => receivedA.push(wake));
+    const unsubB = subscribePeerInbox((wake) => receivedB.push(wake));
+
+    expect(listen).toHaveBeenCalledTimes(1);
+    expect(listen).toHaveBeenCalledWith("gitpulse-peer-inbox", expect.any(Function));
+    await Promise.resolve();
+
+    // Unparseable payload is ignored before notifying subscribers.
+    handler!({ payload: { invalid: true } });
+    expect(receivedA).toHaveLength(0);
+    expect(receivedB).toHaveLength(0);
+
+    // Valid payload fans out the same parsed wake to all subscribers.
+    handler!({ payload: wire({ msg_id: "m-shared" }) });
+    expect(receivedA).toHaveLength(1);
+    expect(receivedB).toHaveLength(1);
+    expect(receivedA[0]).toBe(receivedB[0]);
+    expect(receivedA[0]?.msgId).toBe("m-shared");
+
+    unsubA();
+    expect(stop).not.toHaveBeenCalled();
+
+    handler!({ payload: wire({ msg_id: "m-second" }) });
+    expect(receivedA).toHaveLength(1);
+    expect(receivedB).toHaveLength(2);
+
+    unsubB();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("isolates throwing and self-unsubscribing subscribers during fanout", async () => {
+    let handler: ((event: { payload: unknown }) => void) | null = null;
+    const stop = vi.fn();
+    listen.mockImplementation(async (_event: string, cb: (event: { payload: unknown }) => void) => {
+      handler = cb;
+      return stop;
+    });
+
+    let selfCalls = 0;
+    let siblingCalls = 0;
+    let unsubSelf = () => {};
+
+    const unsubThrow = subscribePeerInbox(() => {
+      throw new Error("tab handler failed");
+    });
+    unsubSelf = subscribePeerInbox(() => {
+      selfCalls += 1;
+      unsubSelf();
+    });
+    const unsubSibling = subscribePeerInbox(() => {
+      siblingCalls += 1;
+    });
+    await Promise.resolve();
+
+    expect(() => handler!({ payload: wire() })).not.toThrow();
+    expect(selfCalls).toBe(1);
+    expect(siblingCalls).toBe(1);
+
+    handler!({ payload: wire({ msg_id: "m2" }) });
+    expect(selfCalls).toBe(1);
+    expect(siblingCalls).toBe(2);
+
+    unsubThrow();
+    unsubSibling();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("immediately invokes late-resolving unlisten if the last subscriber unmounts before listen resolves", async () => {
+    let resolveListen!: (stop: () => void) => void;
+    const stop = vi.fn();
+    listen.mockImplementation(
+      () =>
+        new Promise<() => void>((resolve) => {
+          resolveListen = resolve;
+        }),
+    );
+
+    const unsub = subscribePeerInbox(() => {});
+    expect(listen).toHaveBeenCalledTimes(1);
+    unsub();
+    expect(stop).not.toHaveBeenCalled();
+
+    resolveListen(stop);
+    await Promise.resolve();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("is a no-op outside Tauri", () => {
+    vi.stubGlobal("window", {});
+    const unsub = subscribePeerInbox(() => {});
+    expect(listen).not.toHaveBeenCalled();
+    expect(() => unsub()).not.toThrow();
   });
 });
