@@ -919,3 +919,71 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("one-click worktree launch and busy-checkout guard", () => {
+  it("renders a one-click New Isolated Agent button beside + that provisions a worktree without askText", () => {
+    const plusIdx = source.indexOf("data-terminal-new");
+    const isolatedIdx = source.indexOf('data-testid="terminal-new-isolated-agent"');
+    expect(plusIdx).toBeGreaterThan(-1);
+    expect(isolatedIdx).toBeGreaterThan(plusIdx);
+
+    const launchFn = source.slice(
+      source.indexOf("async function launchIsolatedAgentTab("),
+      source.indexOf("async function resolveCheckoutGuardInWorktree("),
+    );
+    expect(launchFn).toContain("generateIsolatedWorktreeSlug(");
+    expect(launchFn).toContain("provisionSiblingWorktree(");
+    expect(launchFn).toContain("openCheckoutTab(");
+    expect(launchFn).not.toContain("askText(");
+  });
+
+  it("promotes New Isolated Agent above Split presets and moves Isolated Worktree Agent Split to the top of Split presets", () => {
+    const launcherMenu = source.slice(
+      source.indexOf('id="terminal-launcher-menu"'),
+      source.indexOf("{#if tabContextMenu && mode === \"shell\"}"),
+    );
+    const instantIdx = launcherMenu.indexOf('data-testid="terminal-launcher-new-isolated-agent"');
+    const splitHeaderIdx = launcherMenu.indexOf("Split presets");
+    const worktreeSplitIdx = launcherMenu.indexOf('data-testid="terminal-preset-worktree-agent"');
+    const shellPairIdx = launcherMenu.indexOf('data-testid="terminal-preset-shell-pair"');
+
+    expect(instantIdx).toBeGreaterThan(-1);
+    expect(splitHeaderIdx).toBeGreaterThan(instantIdx);
+    expect(worktreeSplitIdx).toBeGreaterThan(splitHeaderIdx);
+    expect(shellPairIdx).toBeGreaterThan(worktreeSplitIdx);
+  });
+
+  it("guards main-checkout agent launches and agent split presets while excluding plain shells", () => {
+    const openBesideFn = source.slice(
+      source.indexOf("async function openBeside("),
+      source.indexOf("async function closeListed("),
+    );
+    expect(openBesideFn).toContain("isAgentDockLauncher(launcher)");
+    expect(openBesideFn).toContain("guardMainCheckoutLaunch(");
+
+    const shellPairFn = source.slice(
+      source.indexOf("function openShellPairPreset()"),
+      source.indexOf("function launchAgentShellPairPreset("),
+    );
+    expect(shellPairFn).not.toContain("guardMainCheckoutLaunch(");
+
+    for (const fnName of [
+      "function openAgentShellPairPreset()",
+      "function openAgentDiffPreset()",
+      "function openPairSplit()",
+      "function openFullStackPreset()",
+    ]) {
+      const start = source.indexOf(fnName);
+      expect(start, fnName).toBeGreaterThan(-1);
+      const snippet = source.slice(start, start + 900);
+      expect(snippet, fnName).toContain("guardMainCheckoutLaunch(");
+    }
+
+    expect(source).toContain('data-testid="terminal-checkout-guard-banner"');
+    expect(source).toContain('data-testid="terminal-checkout-guard-worktree"');
+    expect(source).toContain("Open in New Worktree");
+    expect(source).toContain('data-testid="terminal-checkout-guard-share"');
+    expect(source).toContain("Share Main Worktree");
+  });
+});
+
