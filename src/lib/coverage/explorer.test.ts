@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
+import {
+  filterCoverageFiles,
+  missedLineBlocks,
+  moveMissedBlock,
+  coverageScanReasons,
+  coverageScanStatus,
+  metricCounts,
+  summarizeCoverageDirectories,
+  flattenCoverageTree,
+} from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
@@ -115,5 +124,164 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+
+  it("extracts metric counts for lines, branches, and functions while keeping unmeasured distinct from 0%", () => {
+    const rich: FileCoverageSummary = {
+      ...file("src/rich.ts", 8, 10),
+      branches_hit: 0,
+      branches_found: 4,
+      branch_percentage: 0,
+      functions_hit: 3,
+      functions_found: 4,
+      function_percentage: 75,
+    };
+    const lineOnly = file("src/go.go", 5, 10, "Go");
+
+    expect(metricCounts(rich, "lines")).toEqual({ hit: 8, found: 10, missed: 2, percentage: 80 });
+    expect(metricCounts(rich, "branches")).toEqual({ hit: 0, found: 4, missed: 4, percentage: 0 });
+    expect(metricCounts(rich, "functions")).toEqual({ hit: 3, found: 4, missed: 1, percentage: 75 });
+    expect(metricCounts(lineOnly, "branches")).toEqual({ hit: 0, found: 0, missed: 0, percentage: null });
+    expect(metricCounts(lineOnly, "functions")).toEqual({ hit: 0, found: 0, missed: 0, percentage: null });
+  });
+
+  it("filters and sorts by branch or function metric while placing unmeasured files last", () => {
+    const f1: FileCoverageSummary = {
+      ...file("src/a.ts", 9, 10),
+      branches_hit: 1,
+      branches_found: 4,
+      branch_percentage: 25,
+      functions_hit: 2,
+      functions_found: 2,
+      function_percentage: 100,
+    };
+    const f2: FileCoverageSummary = {
+      ...file("src/b.ts", 5, 10),
+      branches_hit: 3,
+      branches_found: 4,
+      branch_percentage: 75,
+      functions_hit: 0,
+      functions_found: 3,
+      function_percentage: 0,
+    };
+    const f3 = file("src/c.go", 2, 10, "Go");
+
+    expect(filterCoverageFiles([f1, f2, f3], "", "", "all", "coverage", "branches").map((f) => f.path)).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+      "src/c.go",
+    ]);
+    expect(filterCoverageFiles([f1, f2, f3], "", "", "missed", "missed", "branches").map((f) => f.path)).toEqual([
+      "src/a.ts",
+      "src/b.ts",
+    ]);
+    expect(filterCoverageFiles([f1, f2, f3], "", "", "below80", "coverage", "functions").map((f) => f.path)).toEqual([
+      "src/b.ts",
+    ]);
+  });
+
+  it("aggregates line, branch, and function totals for every folder prefix", () => {
+    const sample: FileCoverageSummary[] = [
+      {
+        ...file("src/lib/a.ts", 8, 10),
+        branches_hit: 2,
+        branches_found: 4,
+        branch_percentage: 50,
+        functions_hit: 1,
+        functions_found: 2,
+        function_percentage: 50,
+      },
+      {
+        ...file("src/lib/b.ts", 2, 10),
+        branches_hit: 4,
+        branches_found: 4,
+        branch_percentage: 100,
+        functions_hit: 2,
+        functions_found: 2,
+        function_percentage: 100,
+      },
+      file("src/go/main.go", 10, 10, "Go"),
+      file("README.md", 1, 1, "Markdown"),
+    ];
+
+    const dirs = summarizeCoverageDirectories(sample, "path", "lines");
+    expect(dirs.map((d) => d.path)).toEqual(["src", "src/go", "src/lib"]);
+
+    const srcLib = dirs.find((d) => d.path === "src/lib")!;
+    expect(srcLib.fileCount).toBe(2);
+    expect(srcLib.lines_hit).toBe(10);
+    expect(srcLib.lines_found).toBe(20);
+    expect(srcLib.percentage).toBe(50);
+    expect(srcLib.branches_hit).toBe(6);
+    expect(srcLib.branches_found).toBe(8);
+    expect(srcLib.branch_percentage).toBe(75);
+    expect(srcLib.functions_hit).toBe(3);
+    expect(srcLib.functions_found).toBe(4);
+    expect(srcLib.function_percentage).toBe(75);
+
+    const srcGo = dirs.find((d) => d.path === "src/go")!;
+    expect(srcGo.branches_found).toBe(0);
+    expect(srcGo.branch_percentage).toBeNull();
+    expect(srcGo.functions_found).toBe(0);
+    expect(srcGo.function_percentage).toBeNull();
+  });
+
+  it("flattens visible folder and file rows with expand/collapse and search auto-expand", () => {
+    const sample: FileCoverageSummary[] = [
+      file("src/api/auth.ts", 1, 10),
+      file("src/api/users.ts", 5, 10),
+      file("src/ui/App.svelte", 9, 10),
+      file("root.ts", 10, 10),
+    ];
+
+    const collapsed = flattenCoverageTree(sample, "coverage", "lines", new Set());
+    expect(collapsed.map((r) => `${r.key}:${r.depth}`)).toEqual([
+      "dir:src:0",
+      "file:root.ts:0",
+    ]);
+
+    const expandSrc = flattenCoverageTree(sample, "coverage", "lines", new Set(["src"]));
+    expect(expandSrc.map((r) => `${r.key}:${r.depth}`)).toEqual([
+      "dir:src:0",
+      "dir:src/api:1",
+      "dir:src/ui:1",
+      "file:root.ts:0",
+    ]);
+
+    const expandApi = flattenCoverageTree(sample, "coverage", "lines", new Set(["src", "src/api"]));
+    expect(expandApi.map((r) => `${r.key}:${r.depth}`)).toEqual([
+      "dir:src:0",
+      "dir:src/api:1",
+      "file:src/api/auth.ts:2",
+      "file:src/api/users.ts:2",
+      "dir:src/ui:1",
+      "file:root.ts:0",
+    ]);
+
+    const autoExpanded = flattenCoverageTree(sample, "path", "lines", new Set(), true);
+    expect(autoExpanded.filter((r) => r.kind === "file")).toHaveLength(4);
+    expect(autoExpanded.every((r) => r.kind !== "dir" || r.expanded)).toBe(true);
+  });
+
+  it("builds and flattens a 4,000-file directory tree synchronously within a tight budget", () => {
+    const many: FileCoverageSummary[] = [];
+    for (let i = 0; i < 4000; i++) {
+      const pkg = `pkg-${i % 20}`;
+      const mod = `mod-${Math.floor(i / 20) % 10}`;
+      many.push({
+        ...file(`packages/${pkg}/src/${mod}/file_${i}.ts`, i % 10, 10),
+        branches_hit: i % 4,
+        branches_found: 4,
+        branch_percentage: ((i % 4) / 4) * 100,
+        functions_hit: i % 2,
+        functions_found: 2,
+        function_percentage: ((i % 2) / 2) * 100,
+      });
+    }
+    const start = performance.now();
+    const rows = flattenCoverageTree(many, "coverage", "branches", new Set(["packages", "packages/pkg-0"]));
+    const elapsed = performance.now() - start;
+    expect(rows.length).toBeGreaterThan(20);
+    expect(elapsed).toBeLessThan(250);
   });
 });

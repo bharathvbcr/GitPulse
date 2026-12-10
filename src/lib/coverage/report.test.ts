@@ -1101,3 +1101,96 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageReport branch, function, and directory summaries", () => {
+  it("includes overall and per-language branch/function totals only when measured, plus lowest-covered directories", () => {
+    const report = representativeReport();
+    report.overall = {
+      lines_found: 500,
+      lines_hit: 410,
+      percentage: 82,
+      branches_found: 40,
+      branches_hit: 30,
+      branch_percentage: 75,
+      functions_found: 20,
+      functions_hit: 18,
+      function_percentage: 90,
+    };
+    report.languages = [
+      {
+        language: "TypeScript",
+        files: 2,
+        lines_found: 200,
+        lines_hit: 160,
+        percentage: 80,
+        color_hex: "#3178c6",
+        branches_found: 40,
+        branches_hit: 30,
+        branch_percentage: 75,
+        functions_found: 20,
+        functions_hit: 18,
+        function_percentage: 90,
+      },
+      {
+        language: "Go",
+        files: 1,
+        lines_found: 300,
+        lines_hit: 250,
+        percentage: 83.3,
+        color_hex: "#00add8",
+        branches_found: 0,
+        branches_hit: 0,
+        branch_percentage: null,
+        functions_found: 0,
+        functions_hit: 0,
+        function_percentage: null,
+      },
+    ];
+    report.files = [
+      file({
+        path: "src/api/auth.ts",
+        language: "TypeScript",
+        lines_hit: 10,
+        lines_found: 100,
+        percentage: 10,
+        branches_hit: 1,
+        branches_found: 10,
+        branch_percentage: 10,
+        functions_hit: 1,
+        functions_found: 5,
+        function_percentage: 20,
+      }),
+      file({
+        path: "src/ui/app.ts",
+        language: "TypeScript",
+        lines_hit: 90,
+        lines_found: 100,
+        percentage: 90,
+        branches_hit: 9,
+        branches_found: 10,
+        branch_percentage: 90,
+        functions_hit: 4,
+        functions_found: 5,
+        function_percentage: 80,
+      }),
+    ];
+
+    const text = formatCoverageReport(report, "/repos/acme");
+    expect(text).toContain(
+      "82.0% (410/500 lines) · 75.0% (30/40 branches) · 90.0% (18/20 functions)",
+    );
+    expect(text).toContain(
+      "TypeScript: 80.0% (160/200 lines, 2 files) · 75.0% (30/40 branches) · 90.0% (18/20 functions)",
+    );
+    // Line-only language omits branch/function suffixes.
+    expect(text).toContain("Go: 83.3% (250/300 lines, 1 files)");
+    expect(text).not.toContain("Go: 83.3% (250/300 lines, 1 files) ·");
+    // Lowest-covered directories appear worst-first with rolled-up branch/function metrics.
+    expect(text).toContain("LOWEST-COVERED DIRECTORIES (worst first, showing 3 of 3)");
+    expect(text).toContain(
+      "src/api/ (1 file): 10.0% (10/100 lines) · 10.0% (1/10 branches) · 20.0% (1/5 functions)",
+    );
+    expect(text.indexOf("src/api/")).toBeLessThan(text.indexOf("src/ (2 files)"));
+    expect(text.indexOf("src/ (2 files)")).toBeLessThan(text.indexOf("src/ui/"));
+  });
+});
