@@ -26,6 +26,7 @@ export type DevcouncilInAppPreset = "devmap" | "analysis";
 export type ToolLookup =
   | "explicit_env"
   | "saved_config"
+  | "bundled"
   | "path_search"
   | "missing"
   | "explicit_missing";
@@ -256,7 +257,12 @@ export function toolStatusSummary(status: ToolStatus): string {
   if (status.installed) {
     const where = status.path ?? "unknown path";
     const ver = status.version ? ` · ${status.version}` : "";
-    const via = status.lookup === "saved_config" ? " (saved config)" : "";
+    const via =
+      status.lookup === "bundled"
+        ? " (bundled)"
+        : status.lookup === "saved_config"
+          ? " (saved config)"
+          : "";
     return `${where}${via}${ver}`;
   }
   return status.reason ?? `${status.tool} is not installed`;

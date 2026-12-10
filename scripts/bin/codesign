@@ -18,6 +18,7 @@ set -euo pipefail
 self_dir=$(cd "$(dirname "$0")" && pwd -P)
 manifest="$self_dir/../../src-tauri/Cargo.toml"
 tauri_conf="$self_dir/../../src-tauri/tauri.conf.json"
+sidecars_conf="$self_dir/../../src-tauri/tauri.sidecars.conf.json"
 
 REAL_CODESIGN="${WAYLODE_REAL_CODESIGN:-${GITPULSE_REAL_CODESIGN:-}}"
 if [ -z "$REAL_CODESIGN" ]; then
@@ -49,6 +50,19 @@ declared_binaries() {
       in_bin = 0
     }
   ' "$manifest"
+  if [ -f "$sidecars_conf" ]; then
+    awk '
+      /"externalBin"/ { in_ext = 1; next }
+      in_ext && /\]/  { in_ext = 0 }
+      in_ext && /"[^"]+"/ {
+        line = $0
+        sub(/^[^"]*"/, "", line)
+        sub(/".*$/, "", line)
+        sub(/^.*\//, "", line)
+        if (line != "") print line
+      }
+    ' "$sidecars_conf"
+  fi
 }
 
 main_binary_name() {

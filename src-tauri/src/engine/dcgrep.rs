@@ -305,6 +305,10 @@ fn locate_binary_with_policy(
         return Ok(process::find_external_tool(&manvi_bin).map(|path| (path, false)));
     }
 
+    if let Some(bundled) = crate::tool_install::bundled_sidecar_binary("dcgrep") {
+        return Ok(Some((bundled.to_string_lossy().into_owned(), false)));
+    }
+
     if let Ok(bin_dir) = app_bin_dir_path() {
         let bundled = bin_dir.join(DCGREP_BIN_NAME);
         if is_executable_file(&bundled) {

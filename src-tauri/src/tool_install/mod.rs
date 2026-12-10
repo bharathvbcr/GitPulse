@@ -135,10 +135,92 @@ pub enum ToolLookup {
     ExplicitEnv,
     /// Binary path from persisted `tools.json`.
     SavedConfig,
+    /// Sidecar binary bundled beside the running Waylode executable.
+    Bundled,
     PathSearch,
     Missing,
     /// `GITPULSE_*_BIN` is set but does not name a file — search stopped.
     ExplicitMissing,
+}
+
+#[cfg(test)]
+static TEST_BUNDLED_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_bundled_dir(dir: Option<PathBuf>) {
+    *TEST_BUNDLED_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+}
+
+/// Whether `name` matches a bundled sidecar binary for `stem`: exact `<stem>`
+/// (or `<stem>.exe`), or Tauri's target-triple form `<stem>-<triple>[.exe]`.
+fn looks_like_sidecar_binary(name: &str, stem: &str) -> bool {
+    let trimmed = name.strip_suffix(".exe").unwrap_or(name);
+    trimmed == stem
+        || trimmed
+            .strip_prefix(stem)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+#[cfg(unix)]
+fn is_runnable_sidecar_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_runnable_sidecar_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Searches `dir` for a bundled sidecar executable matching `stem`, preferring
+/// the bare name (`<stem>` / `<stem>.exe`) before a target-triple-suffixed file.
+pub(crate) fn bundled_sidecar_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let exact = if cfg!(windows) {
+        dir.join(format!("{stem}.exe"))
+    } else {
+        dir.join(stem)
+    };
+    if is_runnable_sidecar_file(&exact) {
+        return Some(exact);
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| looks_like_sidecar_binary(name, stem))
+                && is_runnable_sidecar_file(path)
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+/// Resolves a sidecar executable bundled beside the running Waylode executable
+/// (e.g. `Waylode.app/Contents/MacOS/<stem>` on macOS, or the app install bin
+/// directory on Linux and Windows).
+pub(crate) fn bundled_sidecar_binary(stem: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_BUNDLED_DIR
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return bundled_sidecar_in_dir(&dir, stem);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    bundled_sidecar_in_dir(dir, stem)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1019,12 +1101,25 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
     }
 
     let resolved = match tool {
-        ExternalTool::Devmap => crate::devmap::cli::resolve_binary_uncached()
-            .ok()
-            .map(|r| (r.path, ToolLookup::PathSearch)),
-        ExternalTool::Manvi => {
-            crate::harness::sidecar::resolve_binary_uncached().map(|p| (p, ToolLookup::PathSearch))
-        }
+        ExternalTool::Devmap => crate::devmap::cli::resolve_binary_uncached().ok().map(|r| {
+            let lookup = match r.lookup {
+                crate::devmap::cli::DevmapLookup::Bundled => ToolLookup::Bundled,
+                _ => ToolLookup::PathSearch,
+            };
+            (r.path, lookup)
+        }),
+        ExternalTool::Manvi => crate::harness::sidecar::resolve_binary_uncached().map(|p| {
+            let is_bundled = bundled_sidecar_binary("manvi")
+                .map(|b| b.display().to_string())
+                .as_deref()
+                == Some(p.as_str());
+            let lookup = if is_bundled {
+                ToolLookup::Bundled
+            } else {
+                ToolLookup::PathSearch
+            };
+            (p, lookup)
+        }),
     };
 
     if let Some((path, lookup)) = resolved {
@@ -3449,5 +3544,155 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    struct BundledDirGuard;
+    impl Drop for BundledDirGuard {
+        fn drop(&mut self) {
+            set_test_bundled_dir(None);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecars_resolve_as_bundled_and_respect_precedence_and_disable() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let dir = TempDir::new().unwrap();
+        let bundled_dir = dir.path().join("Contents/MacOS");
+        fs::create_dir_all(&bundled_dir).unwrap();
+        let bundled_devmap = bundled_dir.join("devmap");
+        let bundled_manvi = bundled_dir.join("manvi");
+        write_executable(
+            &bundled_devmap,
+            "#!/bin/sh\necho 'devmap 0.3.0 (store schema 29)'\n",
+        );
+        write_executable(&bundled_manvi, "#!/bin/sh\necho 'manvi 0.1.0'\n");
+
+        let custom_devmap = dir.path().join("custom-devmap");
+        write_executable(
+            &custom_devmap,
+            "#!/bin/sh\necho 'devmap 0.4.0-custom (store schema 29)'\n",
+        );
+        let saved_devmap = dir.path().join("saved-devmap");
+        write_executable(
+            &saved_devmap,
+            "#!/bin/sh\necho 'devmap 0.3.5-saved (store schema 29)'\n",
+        );
+
+        let cfg = dir.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        set_test_bundled_dir(Some(bundled_dir.clone()));
+        let _bundled_guard = BundledDirGuard;
+
+        // 1. Clean environment (empty PATH, no overrides): both devmap and manvi resolve as Bundled.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .remove("WAYLODE_DEVMAP_BIN")
+                .remove("GITPULSE_DEVMAP_BIN")
+                .remove("WAYLODE_MANVI_BIN")
+                .remove("GITPULSE_MANVI_BIN")
+                .set("PATH", "")
+                .invalidating(crate::tool_config::invalidate_cache)
+                .invalidating(tool_capability::invalidate_all);
+
+            let devmap_status = resolve_status(ExternalTool::Devmap);
+            assert!(devmap_status.installed);
+            assert_eq!(devmap_status.lookup, ToolLookup::Bundled);
+            assert_eq!(
+                devmap_status.path.as_deref(),
+                Some(bundled_devmap.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                serde_json::to_string(&devmap_status.lookup).unwrap(),
+                "\"bundled\""
+            );
+
+            let resolved_cli = crate::devmap::cli::resolve_binary_uncached().unwrap();
+            assert_eq!(
+                resolved_cli.lookup,
+                crate::devmap::cli::DevmapLookup::Bundled
+            );
+
+            let manvi_status = resolve_status(ExternalTool::Manvi);
+            assert!(manvi_status.installed);
+            assert_eq!(manvi_status.lookup, ToolLookup::Bundled);
+            assert_eq!(
+                manvi_status.path.as_deref(),
+                Some(bundled_manvi.to_string_lossy().as_ref())
+            );
+
+            // 2. Explicit env override takes precedence over bundled sidecar.
+            let _env_override = crate::test_support::env::bind_env(&serial)
+                .set("WAYLODE_DEVMAP_BIN", &custom_devmap)
+                .invalidating(tool_capability::invalidate_all);
+            let override_status = resolve_status(ExternalTool::Devmap);
+            assert!(override_status.installed);
+            assert_eq!(override_status.lookup, ToolLookup::ExplicitEnv);
+            assert_eq!(
+                override_status.path.as_deref(),
+                Some(custom_devmap.to_string_lossy().as_ref())
+            );
+        }
+
+        // 3. Saved config in tools.json takes precedence over bundled sidecar.
+        {
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+                .remove("WAYLODE_DEVMAP_BIN")
+                .remove("GITPULSE_DEVMAP_BIN")
+                .remove("WAYLODE_MANVI_BIN")
+                .remove("GITPULSE_MANVI_BIN")
+                .set("PATH", "")
+                .invalidating(crate::tool_config::invalidate_cache)
+                .invalidating(tool_capability::invalidate_all);
+
+            crate::tool_config::set_binary(
+                ExternalTool::Devmap,
+                saved_devmap.to_string_lossy().as_ref(),
+            )
+            .unwrap();
+            let saved_status = resolve_status(ExternalTool::Devmap);
+            assert!(saved_status.installed);
+            assert_eq!(saved_status.lookup, ToolLookup::SavedConfig);
+            assert_eq!(
+                saved_status.path.as_deref(),
+                Some(saved_devmap.to_string_lossy().as_ref())
+            );
+
+            // 4. Disabling manvi suppresses the bundled sidecar cleanly.
+            crate::tool_config::set_disabled(ExternalTool::Manvi, true).unwrap();
+            let disabled_manvi = resolve_status(ExternalTool::Manvi);
+            assert!(!disabled_manvi.installed);
+            assert!(disabled_manvi.disabled);
+            assert!(disabled_manvi.path.is_none());
+            assert!(crate::harness::sidecar::resolve_binary_uncached().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_sidecar_in_dir_prefers_bare_name_and_supports_triple_suffix() {
+        let dir = TempDir::new().unwrap();
+        let non_exec = dir.path().join("devmap");
+        fs::write(&non_exec, "not executable").unwrap();
+        assert!(bundled_sidecar_in_dir(dir.path(), "devmap").is_none());
+
+        let suffixed = dir.path().join("devmap-x86_64-unknown-linux-gnu");
+        write_executable(&suffixed, "#!/bin/sh\necho ok\n");
+        assert_eq!(
+            bundled_sidecar_in_dir(dir.path(), "devmap"),
+            Some(suffixed.clone())
+        );
+
+        write_executable(&non_exec, "#!/bin/sh\necho ok\n");
+        assert_eq!(bundled_sidecar_in_dir(dir.path(), "devmap"), Some(non_exec));
     }
 }

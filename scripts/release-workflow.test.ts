@@ -648,3 +648,31 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
 });
+
+it("stages schema-verified DevCouncil and Manvi sidecars via platform Tauri overlays", () => {
+  const unixOverlay = JSON.parse(readFileSync(new URL("../src-tauri/tauri.sidecars.conf.json", import.meta.url), "utf8"));
+  const winOverlay = JSON.parse(readFileSync(new URL("../src-tauri/tauri.sidecars.windows.conf.json", import.meta.url), "utf8"));
+  expect(unixOverlay.bundle.externalBin).toEqual([
+    "binaries/devmap",
+    "binaries/dcstore",
+    "binaries/dcverify",
+    "binaries/dcgrep",
+    "binaries/manvi",
+  ]);
+  expect(winOverlay.bundle.externalBin).toEqual([
+    "binaries/devmap",
+    "binaries/dcstore",
+    "binaries/dcverify",
+    "binaries/dcgrep",
+  ]);
+
+  const release = job("release");
+  expect(release).toContain('config="src-tauri/tauri.sidecars.conf.json"');
+  expect(release).toContain('config="src-tauri/tauri.sidecars.windows.conf.json"');
+  expect(release).toContain("--config ${{ steps.sidecar_config.outputs.config }}");
+  expect(release).toContain("bun run check:vendor-schema -- --bin");
+
+  const bundle = job("macos-bundle");
+  expect(bundle).toContain("--config src-tauri/tauri.sidecars.conf.json");
+  expect(bundle).toContain("bun run check:vendor-schema -- --bin");
+});

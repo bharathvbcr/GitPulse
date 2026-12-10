@@ -84,6 +84,7 @@
   let cloneNote = $state<string | null>(null);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
+  let advancedOverrideOpen = $state(false);
 
   const isWindows = $derived($hostPlatform.os === "windows");
 
@@ -100,6 +101,13 @@
   const analysisComplete = $derived(
     $suite ? analysisComponents.length === 4 && analysisReadyCount === 4 : ($status?.devmap?.installed ?? false),
   );
+  const devmapBundled = $derived(
+    Boolean($status?.devmap?.installed && $status?.devmap?.lookup === "bundled"),
+  );
+  const manviBundled = $derived(
+    Boolean($status?.manvi?.installed && $status?.manvi?.lookup === "bundled"),
+  );
+  const allBundledReady = $derived(devmapBundled && manviBundled && analysisComplete);
   const recommendedReady = $derived(
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
@@ -269,7 +277,11 @@
                   data-tone={rowStatus.installed ? "ok" : "warn"}
                   data-kind="label"
                 >
-                  {rowStatus.installed ? "Ready" : "Not installed"}
+                  {rowStatus.installed
+                    ? rowStatus.lookup === "bundled"
+                      ? "Bundled · Ready"
+                      : "Ready"
+                    : "Not installed"}
                 </span>
               {/if}
             </button>
@@ -278,7 +290,7 @@
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
-        {#if $wizard.tool === "devmap"}
+        {#if $wizard.tool === "devmap" && !($wizard.step === "explain" && allBundledReady)}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
             <div class="grid gap-2 sm:grid-cols-3">
@@ -300,14 +312,20 @@
 
         {#if $wizard.step === "explain"}
           <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
-                <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+            <div class="flex flex-wrap items-start justify-between gap-2" data-testid={allBundledReady ? "setup-bundled-banner" : undefined}>
+              <div class="min-w-0 flex-1">
+                <div class="text-meta font-semibold text-textPrimary">
+                  {allBundledReady
+                    ? "Optional tools included with Waylode"
+                    : "Quick install — DevCouncil & Manvi"}
+                </div>
+                <p class="text-micro text-textMuted mt-0.5">
+                  {allBundledReady
+                    ? "DevCouncil Analysis suite and Manvi ship bundled inside Waylode and are ready offline with zero setup."
+                    : "Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click."}
                 </p>
               </div>
-              <div class="flex items-center gap-1.5">
+              <div class="flex items-center gap-1.5 shrink-0">
                 {#if $suite}
                   <span class="gp-chip text-micro" data-tone={analysisComplete ? "ok" : "warn"} data-kind="label">
                     Analysis {analysisReadyCount}/4
@@ -336,14 +354,27 @@
                 {/if}
               </div>
             {:else if recommendedReady}
-              <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
                 <span class="text-ok text-meta inline-flex items-center gap-1.5">
                   <Check size={13} />
-                  DevCouncil Analysis suite and Manvi are ready.
+                  {allBundledReady
+                    ? "All bundled binaries verified against current Waylode schemas."
+                    : "DevCouncil Analysis suite and Manvi are ready."}
                 </span>
-                <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("connect")}>
-                  Connect agent
-                </button>
+                <div class="flex items-center gap-1.5">
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("verify")}>
+                    Run verify
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn gp-btn-primary"
+                    data-size="sm"
+                    data-testid="setup-connect-agent"
+                    onclick={() => setWizardStep("connect")}
+                  >
+                    Connect agent
+                  </button>
+                </div>
               </div>
             {:else}
               <div class="flex flex-wrap items-center gap-2">
@@ -381,16 +412,22 @@
             {/if}
           </div>
 
-          <p class="text-meta text-textPrimary leading-relaxed">
-            Optional native binaries that extend Waylode locally — Waylode's core Git, Diff, and Worktree UI works without installing any of them.
-          </p>
+          {#if !allBundledReady}
+            <p class="text-meta text-textPrimary leading-relaxed">
+              Optional native binaries that extend Waylode locally — Waylode's core Git, Diff, and Worktree UI works without installing any of them.
+            </p>
+          {/if}
           <div class="grid gap-2.5">
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
                 <div class="flex items-center gap-1.5">
                   <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
-                    {$status?.devmap?.installed ? "Installed" : "Code map"}
+                    {devmapBundled
+                      ? "Bundled · Ready"
+                      : $status?.devmap?.installed
+                        ? "Installed"
+                        : "Code map"}
                   </span>
                   {#if !analysisComplete}
                     <button
@@ -405,9 +442,16 @@
                   {/if}
                 </div>
               </div>
+              {#if devmapBundled}
+                <p class="font-mono text-micro text-textMuted mt-0.5">
+                  DevMap, dcstore, dcverify, dcgrep · Offline ready
+                </p>
+              {/if}
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
                 Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
-                Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
+                {#if !devmapBundled}
+                  Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
+                {/if}
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
@@ -418,7 +462,11 @@
                 </div>
                 <div class="flex items-center gap-1.5">
                   <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
-                    {$status?.manvi?.installed ? "Installed" : "Policy & AI"}
+                    {manviBundled
+                      ? "Bundled · Ready"
+                      : $status?.manvi?.installed
+                        ? "Installed"
+                        : "Policy & AI"}
                   </span>
                   {#if !$status?.manvi?.installed}
                     <button
@@ -433,23 +481,60 @@
                   {/if}
                 </div>
               </div>
+              {#if manviBundled}
+                <p class="font-mono text-micro text-textMuted mt-0.5">
+                  manvi · Protocol verified · Offline ready
+                </p>
+              {/if}
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Provides commit/push/merge policy gates, managed agent runs, and local/cloud model orchestration via <span class="font-mono">manvi use local</span> or <span class="font-mono">manvi use cloud</span>.
-                Manvi resolves <span class="font-mono">dcstore</span> from <span class="font-mono">PATH</span> for workbench runs.
+                Provides commit, push, and merge policy gates, managed agent runs, and model orchestration.
+                {#if !manviBundled}
+                  Configure providers via <span class="font-mono">manvi use local</span> or <span class="font-mono">manvi use cloud</span>.
+                {/if}
               </p>
             </div>
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
-              <div class="font-medium text-textPrimary">Connect your agent (MCP)</div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="font-medium text-textPrimary">Connect your agent (MCP)</div>
+                <span class="gp-chip text-micro" data-tone="neutral" data-kind="label">Next step</span>
+              </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Links bundled <span class="font-mono">waylode-mcp</span> and <span class="font-mono">waylode-hook</span> into <span class="font-mono">~/.local/bin</span> for Claude Code, Codex, and Cursor without needing a Rust toolchain.
+                Links bundled <span class="font-mono">waylode-mcp</span> and <span class="font-mono">waylode-hook</span> into <span class="font-mono">~/.local/bin</span> for Claude Code, Codex, and Cursor.
               </p>
             </div>
           </div>
-          <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
-            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
-            {#if bundleInstallTip($hostPlatform.os)}
-              <p>{bundleInstallTip($hostPlatform.os)}</p>
+          <div class="pt-0.5">
+            <button
+              type="button"
+              class="w-full flex items-center justify-between gap-2 rounded-xl border border-edge bg-surfaceHover/25 hover:bg-surfaceHover/45 px-3.5 py-2 text-meta text-textMuted hover:text-textPrimary transition-colors"
+              aria-expanded={advancedOverrideOpen}
+              data-testid="setup-advanced-override"
+              onclick={() => (advancedOverrideOpen = !advancedOverrideOpen)}
+            >
+              <span>Advanced: use custom binary or local source checkout</span>
+              <ChevronRight
+                size={14}
+                class="shrink-0 transition-transform {advancedOverrideOpen ? 'rotate-90' : ''}"
+              />
+            </button>
+            {#if advancedOverrideOpen}
+              <div class="mt-2 rounded-xl border border-edge bg-surfaceHover/30 px-3.5 py-2.5 space-y-2 text-meta text-textMuted">
+                <p>
+                  Override bundled paths with <span class="font-mono">WAYLODE_DEVMAP_BIN</span> / <span class="font-mono">WAYLODE_MANVI_BIN</span>, saved paths in Settings, or local source builds in the Source and Install steps.
+                </p>
+                <p>Resolution order: explicit env → saved config → bundled binary → PATH. Source build fallback: Cargo / Go toolchain → local checkout.</p>
+                {#if bundleInstallTip($hostPlatform.os)}
+                  <p>{bundleInstallTip($hostPlatform.os)}</p>
+                {/if}
+                <div class="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("source")}>
+                    Open Source step
+                  </button>
+                  <button type="button" class="gp-btn" data-size="sm" onclick={() => setWizardStep("install")}>
+                    Open Install step
+                  </button>
+                </div>
+              </div>
             {/if}
           </div>
 
