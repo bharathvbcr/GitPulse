@@ -926,6 +926,14 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        if baseline_note != Some("no_repo") {
+            let _ = capture_local_turn_checkpoint(
+                &self.target,
+                &self.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+                turn,
+            );
+        }
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -1678,6 +1686,12 @@ impl Session {
                         "mavi_turn_files",
                         json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
                     );
+                    let _ = capture_local_turn_checkpoint(
+                        &target,
+                        &me.id,
+                        crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                        turn,
+                    );
                 }
                 Err(reason) => {
                     me.note(
@@ -1689,6 +1703,62 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Captures a local turn checkpoint under `refs/gitpulse/turns/` at a Mavi turn
+/// boundary. Remote SSH targets are out of scope and return `None`.
+fn capture_local_turn_checkpoint(
+    target: &MaviTarget,
+    session_id: &str,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    turn: u32,
+) -> Option<crate::engine::turn_checkpoint::CaptureResult> {
+    let MaviTarget::Local { root } = target else {
+        return None;
+    };
+    let label = match event {
+        crate::engine::turn_checkpoint::TurnEvent::TurnStart => format!("Mavi turn {turn} start"),
+        crate::engine::turn_checkpoint::TurnEvent::TurnEnd => format!("Mavi turn {turn}"),
+    };
+    let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+    let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event,
+            session_id: Some(session_id),
+            label: Some(&label),
+        },
+        &cfg,
+    );
+    crate::ledger::record_turn_checkpoint_event(
+        root,
+        Some(session_id),
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        cfg.now_ms,
+    );
+    Some(result)
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3326,5 +3396,57 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[test]
+    fn local_turn_checkpoint_captures_for_local_and_skips_ssh() {
+        use crate::engine::turn_checkpoint::{list_turn_checkpoints, CaptureOutcome, TurnEvent};
+
+        let ssh = MaviTarget::Ssh {
+            host: "devbox".into(),
+            dir: "/srv/repo".into(),
+        };
+        assert!(capture_local_turn_checkpoint(&ssh, "sess-ssh", TurnEvent::TurnEnd, 1).is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("hello.txt"), "v1\n").unwrap();
+        run_git(&["add", "hello.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        std::fs::write(root.join("hello.txt"), "v2\n").unwrap();
+        let local = MaviTarget::Local {
+            root: root.to_string_lossy().into_owned(),
+        };
+        let captured = capture_local_turn_checkpoint(&local, "sess-local", TurnEvent::TurnEnd, 1)
+            .expect("local target should run capture");
+        assert_eq!(captured.outcome, CaptureOutcome::Captured);
+        assert!(captured
+            .ref_name
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refs/gitpulse/turns/")));
+
+        let listed = list_turn_checkpoints(&root.to_string_lossy(), 10).unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].label, "Mavi turn 1");
+        assert_eq!(listed.entries[0].session_id.as_deref(), Some("sess-local"));
     }
 }

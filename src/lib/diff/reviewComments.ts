@@ -161,7 +161,44 @@ export function formatReviewCommentsForAgent(
 
 export interface ReviewCommentDispatchDeps {
   sendToTerminal: (text: string, checkout?: string) => Promise<boolean>;
-  sendToMavi: (text: string) => void;
+  sendToMavi: (text: string) => void | Promise<void>;
+}
+
+export interface MaviThreadTargetCandidate {
+  readonly key: string;
+  readonly target: { readonly kind: "local"; readonly root: string } | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
+}
+
+function normalizeRepoRoot(path: string | null | undefined): string {
+  return (path ?? "").replace(/\/+$/, "");
+}
+
+/**
+ * Resolves the Mavi thread key that should receive review comments directly
+ * via `maviStore.send`:
+ * 1. Explicit `activeThreadKey` when provided (e.g. embedded DiffViewer).
+ * 2. Otherwise, the open thread (`openKey`) if its local `root` matches `repoPath`.
+ * 3. Otherwise, the first local thread record whose `root` matches `repoPath`.
+ */
+export function resolveMaviThreadKeyForRepo(
+  repoPath: string | null | undefined,
+  activeThreadKey: string | null | undefined,
+  records: readonly MaviThreadTargetCandidate[],
+  openKey?: string | null,
+): string | null {
+  if (activeThreadKey && activeThreadKey.trim()) return activeThreadKey;
+  const normalized = normalizeRepoRoot(repoPath);
+  if (!normalized) return null;
+  if (openKey) {
+    const open = records.find((r) => r.key === openKey);
+    if (open && open.target.kind === "local" && normalizeRepoRoot(open.target.root) === normalized) {
+      return open.key;
+    }
+  }
+  const match = records.find(
+    (r) => r.target.kind === "local" && normalizeRepoRoot(r.target.root) === normalized,
+  );
+  return match?.key ?? null;
 }
 
 export async function dispatchReviewCommentsToAgent(
@@ -180,7 +217,7 @@ export async function dispatchReviewCommentsToAgent(
   });
   if (!text) return { sent: false, text: "" };
   if (options.target === "mavi") {
-    deps.sendToMavi(text);
+    await deps.sendToMavi(text);
     return { sent: true, text };
   }
   const ok = await deps.sendToTerminal(text, options.checkout);
