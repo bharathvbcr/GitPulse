@@ -149,6 +149,29 @@ pub fn run_relay_with_trust_anchor(
         return 0;
     }
 
+    #[cfg(unix)]
+    let _broker_guard = match crate::alerts::approval_broker::HostedApprovalBroker::try_start(
+        config_dir,
+        config_dir.join(crate::alerts::approval_broker::SOCKET_NAME),
+        crate::alerts::control_plane::ControlPlaneOwnerMode::Daemon,
+    ) {
+        Ok(Some(hosted)) => Some(hosted),
+        Ok(None) => {
+            log::info!(
+                target: "wayloded",
+                "approval broker socket already owned by another control-plane host"
+            );
+            None
+        }
+        Err(err) => {
+            log::warn!(
+                target: "wayloded",
+                "approval broker socket did not start: {err}"
+            );
+            None
+        }
+    };
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

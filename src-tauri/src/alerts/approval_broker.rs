@@ -52,7 +52,7 @@ pub use waylode_protocol::wire::{
 };
 use waylode_protocol::ProtocolError;
 
-use crate::agent_mailbox::{process_human_issuance_ledger, HumanIssuanceLedger};
+use crate::agent_mailbox::{process_human_issuance_ledger, HumanIssuanceLedger, IssuanceKind};
 
 /// Socket file name inside Waylode's config directory (`0600` in `0700`).
 pub const SOCKET_NAME: &str = "approval-broker.sock";
@@ -957,15 +957,52 @@ impl ApprovalBroker {
         text: &str,
         created_at_ms: u64,
     ) -> u64 {
+        self.record_authority_issuance(
+            IssuanceKind::HumanConfirmed,
+            session_id,
+            request_id,
+            text,
+            created_at_ms,
+        )
+    }
+
+    /// In-process only: records a `SystemSteward` mailbox issuance in this
+    /// owner's memory (NEVER exposed over any socket op).
+    pub fn record_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        created_at_ms: u64,
+    ) -> u64 {
+        self.record_authority_issuance(
+            IssuanceKind::SystemSteward,
+            session_id,
+            request_id,
+            text,
+            created_at_ms,
+        )
+    }
+
+    fn record_authority_issuance(
+        &self,
+        kind: IssuanceKind,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        created_at_ms: u64,
+    ) -> u64 {
         match &self.human_ledger {
-            Some(ledger) => ledger.record_scoped(
+            Some(ledger) => ledger.record_kind_scoped(
+                kind,
                 &self.mailbox_root,
                 session_id,
                 request_id,
                 text,
                 created_at_ms,
             ),
-            None => process_human_issuance_ledger().record_scoped(
+            None => process_human_issuance_ledger().record_kind_scoped(
+                kind,
                 &self.mailbox_root,
                 session_id,
                 request_id,
@@ -982,11 +1019,46 @@ impl ApprovalBroker {
         request_id: &str,
         text_sha256: &str,
     ) -> bool {
+        self.verify_authority_issuance(
+            IssuanceKind::HumanConfirmed,
+            session_id,
+            request_id,
+            text_sha256,
+        )
+    }
+
+    /// Read-only verification for `waylode-hook` `SystemSteward` checks.
+    pub fn verify_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        self.verify_authority_issuance(
+            IssuanceKind::SystemSteward,
+            session_id,
+            request_id,
+            text_sha256,
+        )
+    }
+
+    fn verify_authority_issuance(
+        &self,
+        kind: IssuanceKind,
+        session_id: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
         match &self.human_ledger {
-            Some(ledger) => {
-                ledger.verify_scoped(&self.mailbox_root, session_id, request_id, text_sha256)
-            }
-            None => process_human_issuance_ledger().verify_scoped(
+            Some(ledger) => ledger.verify_kind_scoped(
+                kind,
+                &self.mailbox_root,
+                session_id,
+                request_id,
+                text_sha256,
+            ),
+            None => process_human_issuance_ledger().verify_kind_scoped(
+                kind,
                 &self.mailbox_root,
                 session_id,
                 request_id,
@@ -1676,6 +1748,25 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, broker: Arc<App
                 && broker.verify_human_issuance(session_id, request_id, text_sha256);
             write_json_line(&mut stream, &json!({"ok": true, "verified": verified}));
         }
+        "verify_steward_issuance" => {
+            let session_id = parsed
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let request_id = parsed
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let text_sha256 = parsed
+                .get("text_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let verified = !session_id.is_empty()
+                && !request_id.is_empty()
+                && text_sha256.len() == 64
+                && broker.verify_steward_issuance(session_id, request_id, text_sha256);
+            write_json_line(&mut stream, &json!({"ok": true, "verified": verified}));
+        }
         "query_status" => {
             let status = broker.status();
             write_json_line(&mut stream, &json!({"ok": true, "status": status}));
@@ -1715,15 +1806,10 @@ pub enum IssuanceAnswer {
     NoBroker,
 }
 
-/// Sends a read-only `verify_human_issuance` query to `socket_path`.
-/// Any I/O error after connecting, or a malformed reply, is
-/// [`IssuanceAnswer::Refused`]. Only a socket nobody can be listening on is
-/// [`IssuanceAnswer::NoBroker`]: the file is missing, refuses connections, or
-/// its path is too long for `sun_path` (`InvalidInput`), so no broker could
-/// have bound it.
 #[cfg(unix)]
-pub fn query_human_issuance_via_socket(
+fn query_issuance_via_socket(
     socket_path: &Path,
+    op: &str,
     session_id: &str,
     request_id: &str,
     text_sha256: &str,
@@ -1744,7 +1830,7 @@ pub fn query_human_issuance_via_socket(
         Err(_) => return IssuanceAnswer::Refused,
     };
     let payload = json!({
-        "op": "verify_human_issuance",
+        "op": op,
         "session_id": session_id,
         "request_id": request_id,
         "text_sha256": text_sha256,
@@ -1763,6 +1849,28 @@ pub fn query_human_issuance_via_socket(
     } else {
         IssuanceAnswer::Refused
     }
+}
+
+/// Sends a read-only `verify_human_issuance` query to `socket_path`.
+/// Any I/O error after connecting, or a malformed reply, is
+/// [`IssuanceAnswer::Refused`]. Only a socket nobody can be listening on is
+/// [`IssuanceAnswer::NoBroker`]: the file is missing, refuses connections, or
+/// its path is too long for `sun_path` (`InvalidInput`), so no broker could
+/// have bound it.
+#[cfg(unix)]
+pub fn query_human_issuance_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    request_id: &str,
+    text_sha256: &str,
+) -> IssuanceAnswer {
+    query_issuance_via_socket(
+        socket_path,
+        "verify_human_issuance",
+        session_id,
+        request_id,
+        text_sha256,
+    )
 }
 
 /// [`query_human_issuance_via_socket`] as a verdict: `true` only when a broker
@@ -1789,6 +1897,144 @@ pub fn query_human_issuance_via_default_socket(
         return IssuanceAnswer::NoBroker;
     };
     query_human_issuance_via_socket(&path, session_id, request_id, text_sha256)
+}
+
+/// Sends a read-only `verify_steward_issuance` query to `socket_path`.
+#[cfg(unix)]
+pub fn query_steward_issuance_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    request_id: &str,
+    text_sha256: &str,
+) -> IssuanceAnswer {
+    query_issuance_via_socket(
+        socket_path,
+        "verify_steward_issuance",
+        session_id,
+        request_id,
+        text_sha256,
+    )
+}
+
+/// [`query_steward_issuance_via_socket`] as a verdict: `true` only when a
+/// broker verified the steward issuance.
+#[cfg(unix)]
+pub fn verify_steward_issuance_via_socket(
+    socket_path: &Path,
+    session_id: &str,
+    request_id: &str,
+    text_sha256: &str,
+) -> bool {
+    query_steward_issuance_via_socket(socket_path, session_id, request_id, text_sha256)
+        == IssuanceAnswer::Verified
+}
+
+/// [`query_steward_issuance_via_socket`] against the default broker socket.
+#[cfg(unix)]
+pub fn query_steward_issuance_via_default_socket(
+    session_id: &str,
+    request_id: &str,
+    text_sha256: &str,
+) -> IssuanceAnswer {
+    let Some(path) = default_socket_path() else {
+        return IssuanceAnswer::NoBroker;
+    };
+    query_steward_issuance_via_socket(&path, session_id, request_id, text_sha256)
+}
+
+/// Live control-plane approval broker paired with its `control-plane.lock`
+/// lease. Dropping stops the socket server and releases the lock.
+#[cfg(unix)]
+pub struct HostedApprovalBroker {
+    _lock: super::control_plane::ControlPlaneLock,
+    server: ApprovalBrokerServer,
+}
+
+#[cfg(unix)]
+impl HostedApprovalBroker {
+    /// Attempts to claim `control-plane.lock` in `config_dir` and bind
+    /// `socket_path` for read-only mailbox issuance verification (`HumanConfirmed`
+    /// and `SystemSteward`). Returns `Ok(None)` if another live control-plane
+    /// owner already holds `control-plane.lock`.
+    pub fn try_start(
+        config_dir: &Path,
+        socket_path: PathBuf,
+        mode: super::control_plane::ControlPlaneOwnerMode,
+    ) -> Result<Option<Self>, String> {
+        let Some(lock) =
+            super::control_plane::ControlPlaneLock::try_acquire(config_dir, mode, &socket_path)?
+        else {
+            return Ok(None);
+        };
+        let host_id = match mode {
+            super::control_plane::ControlPlaneOwnerMode::Desktop => "desktop",
+            super::control_plane::ControlPlaneOwnerMode::Daemon => "wayloded",
+        };
+        let broker = Arc::new(ApprovalBroker::new(
+            host_id,
+            config_dir.join("agent-mailbox"),
+            default_presence_provider(),
+            Arc::new(TrustedApprovalKeyStore::new()),
+        ));
+        let server = ApprovalBrokerServer::bind_and_start(socket_path, broker)?;
+        Ok(Some(Self {
+            _lock: lock,
+            server,
+        }))
+    }
+
+    pub fn shutdown(&mut self) {
+        self.server.shutdown();
+    }
+}
+
+#[cfg(unix)]
+fn default_broker_slot() -> &'static Mutex<Option<HostedApprovalBroker>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<HostedApprovalBroker>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Starts the process-global default `approval-broker.sock` listener for the
+/// Desktop control-plane host so cross-process `waylode-hook` invocations can
+/// verify `HumanConfirmed` and `SystemSteward` mailbox envelopes.
+///
+/// Idempotent: returns `Ok(true)` if this process owns and serves the socket,
+/// `Ok(false)` if another live control-plane owner already holds
+/// `control-plane.lock`.
+#[cfg(unix)]
+pub fn start_default_broker() -> Result<bool, String> {
+    let mut guard = default_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return Ok(true);
+    }
+    let config_dir = crate::tool_config::default_config_dir()
+        .ok_or_else(|| "Waylode configuration directory is unavailable".to_string())?;
+    let socket_path = default_socket_path().unwrap_or_else(|| config_dir.join(SOCKET_NAME));
+    match HostedApprovalBroker::try_start(
+        &config_dir,
+        socket_path,
+        super::control_plane::ControlPlaneOwnerMode::Desktop,
+    )? {
+        Some(hosted) => {
+            *guard = Some(hosted);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Stops the process-global default `approval-broker.sock` listener if running.
+#[cfg(unix)]
+pub fn stop_default_broker() {
+    let mut guard = default_broker_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(mut hosted) = guard.take() {
+        hosted.shutdown();
+    }
 }
 
 /// Sends a `register_or_attach` request from `waylode-hook permission-bridge`
@@ -2292,6 +2538,7 @@ mod tests {
             json!({"op": "resolve", "ticket_id": "host-sock-1:tkt-1", "decision": "allow_once"}),
             json!({"op": "approve", "ticket_id": "host-sock-1:tkt-1"}),
             json!({"op": "record_human_issuance", "session_id": "s", "request_id": "r", "text": "pwn"}),
+            json!({"op": "record_steward_issuance", "session_id": "s", "request_id": "r", "text": "pwn"}),
         ] {
             let mut client = UnixStream::connect(&sock).unwrap();
             write_json_line(&mut client, &rogue_op);
@@ -2300,7 +2547,7 @@ mod tests {
             assert_eq!(resp["ok"], json!(false), "{rogue_op}");
             assert_eq!(resp["error"], json!("forbidden_socket_op"), "{rogue_op}");
         }
-        assert_eq!(broker_arc.status().forbidden_socket_op_rejections, 3);
+        assert_eq!(broker_arc.status().forbidden_socket_op_rejections, 4);
 
         // 2. Hook connects and holds, then drops socket (Esc / Ctrl-C) -> cancels ticket.
         let mut hook_client = UnixStream::connect(&sock).unwrap();
@@ -2328,7 +2575,7 @@ mod tests {
         assert_eq!(late.status, ResolveStatus::NotApplied);
         assert_eq!(late.reason.as_deref(), Some("ticket_cancelled"));
 
-        // 3. Read-only human issuance verification works over socket, and rejects forgeries.
+        // 3. Read-only human & steward issuance verification works over socket, and rejects forgeries.
         let text = "approved by human in desktop ui";
         let hash = crate::agent_mailbox::text_sha256_hex(text);
         assert!(!verify_human_issuance_via_socket(
@@ -2347,11 +2594,41 @@ mod tests {
         assert!(verify_human_issuance_via_socket(
             &sock, "s-human", "req-1", &hash
         ));
+        assert!(
+            !verify_steward_issuance_via_socket(&sock, "s-human", "req-1", &hash),
+            "human issuance record must never verify as steward issuance"
+        );
         assert!(!verify_human_issuance_via_socket(
             &sock,
             "s-human",
             "req-1",
             &crate::agent_mailbox::text_sha256_hex("tampered text")
+        ));
+
+        let steward_text = "throttle heavy cargo builds";
+        let steward_hash = crate::agent_mailbox::text_sha256_hex(steward_text);
+        assert!(!verify_steward_issuance_via_socket(
+            &sock,
+            "s-steward",
+            "st-1",
+            &steward_hash
+        ));
+        broker_arc.record_steward_issuance("s-steward", "st-1", steward_text, 1000);
+        assert!(verify_steward_issuance_via_socket(
+            &sock,
+            "s-steward",
+            "st-1",
+            &steward_hash
+        ));
+        assert!(
+            !verify_human_issuance_via_socket(&sock, "s-steward", "st-1", &steward_hash),
+            "steward issuance record must never verify as human issuance"
+        );
+        assert!(!verify_steward_issuance_via_socket(
+            &sock,
+            "s-steward",
+            "st-1",
+            &crate::agent_mailbox::text_sha256_hex("tampered steward text")
         ));
     }
 

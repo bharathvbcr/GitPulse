@@ -207,6 +207,24 @@ pub trait ControlPlaneService: Send + Sync {
     /// Read-only check verifying a `HumanConfirmed` mailbox envelope.
     fn verify_human_issuance(&self, session_id: &str, request_id: &str, text_sha256: &str) -> bool;
 
+    /// Records a `SystemSteward` mailbox issuance strictly in the owner
+    /// process's memory (never via a Unix socket op).
+    fn record_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        created_at_ms: u64,
+    ) -> Result<u64, BrokerError>;
+
+    /// Read-only check verifying a `SystemSteward` mailbox envelope.
+    fn verify_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool;
+
     /// Updates whether a paired paid remote device is currently connected.
     fn set_remote_approval_active(&self, active: bool) -> Result<(), BrokerError>;
 
@@ -298,6 +316,28 @@ impl ControlPlaneService for InProcessControlPlane {
     fn verify_human_issuance(&self, session_id: &str, request_id: &str, text_sha256: &str) -> bool {
         self.broker
             .verify_human_issuance(session_id, request_id, text_sha256)
+    }
+
+    fn record_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text: &str,
+        created_at_ms: u64,
+    ) -> Result<u64, BrokerError> {
+        Ok(self
+            .broker
+            .record_steward_issuance(session_id, request_id, text, created_at_ms))
+    }
+
+    fn verify_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        self.broker
+            .verify_steward_issuance(session_id, request_id, text_sha256)
     }
 
     fn set_remote_approval_active(&self, active: bool) -> Result<(), BrokerError> {
@@ -395,6 +435,32 @@ impl ControlPlaneService for SocketControlPlaneClient {
 
     fn verify_human_issuance(&self, session_id: &str, request_id: &str, text_sha256: &str) -> bool {
         super::approval_broker::verify_human_issuance_via_socket(
+            &self.broker_socket,
+            session_id,
+            request_id,
+            text_sha256,
+        )
+    }
+
+    fn record_steward_issuance(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _text: &str,
+        _created_at_ms: u64,
+    ) -> Result<u64, BrokerError> {
+        Err(BrokerError::Io(
+            "recording steward issuance is forbidden over the Unix socket (Opus #15)".into(),
+        ))
+    }
+
+    fn verify_steward_issuance(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        text_sha256: &str,
+    ) -> bool {
+        super::approval_broker::verify_steward_issuance_via_socket(
             &self.broker_socket,
             session_id,
             request_id,
