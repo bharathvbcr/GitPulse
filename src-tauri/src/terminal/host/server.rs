@@ -355,6 +355,18 @@ impl Conn {
         self.outbox.push_high(header, payload)
     }
 
+    fn send_high_after(
+        &self,
+        header: HostFrame,
+        payload: Vec<u8>,
+        after_low_seq: u64,
+    ) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("the peer's connection is closed".into());
+        }
+        self.outbox.push_high_after(header, payload, after_low_seq)
+    }
+
     fn send_output(&self, header: HostFrame, payload: Vec<u8>) -> Result<bool, String> {
         if self.closed.load(Ordering::Acquire) {
             return Err("the peer's connection is closed".into());
@@ -515,14 +527,16 @@ impl Link {
         }
     }
 
-    fn update_role(&self, conn: &Arc<Conn>, new_role: ClientRole) {
+    fn update_role(&self, conn: &Arc<Conn>, new_role: ClientRole) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_controller = conn.role() == ClientRole::Controller;
         conn.set_role(new_role);
-        match new_role {
+        let should_detach_all = match new_role {
             ClientRole::Controller => {
                 if state.primary_controller.is_none() {
                     state.primary_controller = Some(conn.id);
                 }
+                false
             }
             ClientRole::Observer => {
                 if state.primary_controller == Some(conn.id) {
@@ -533,9 +547,19 @@ impl Link {
                         .map(|c| c.id)
                         .min();
                 }
+                let any_controller_left = state
+                    .connections
+                    .values()
+                    .any(|c| c.role() == ClientRole::Controller);
+                let detach = was_controller && !any_controller_left;
+                if detach {
+                    state.disconnecting = true;
+                }
+                detach
             }
-        }
+        };
         self.changed.notify_all();
+        should_detach_all
     }
 
     fn snapshot_peers(&self) -> Vec<Arc<Conn>> {
@@ -562,9 +586,13 @@ impl Link {
     }
 
     fn broadcast_output(&self, session: &str, data: Option<&[u8]>) -> Result<(), String> {
-        let peers = self.snapshot_peers();
+        let peers: Vec<Arc<Conn>> = self
+            .snapshot_peers()
+            .into_iter()
+            .filter(|peer| peer.role() == ClientRole::Controller)
+            .collect();
         if peers.is_empty() {
-            return Err("no Waylode app is connected".to_string());
+            return Err("no Waylode controller is connected".to_string());
         }
         let mut any_delivered = false;
         for peer in peers {
@@ -577,12 +605,16 @@ impl Link {
                         bytes.to_vec(),
                     )
                     .map(|_| ()),
-                None => peer.send_high(
-                    HostFrame::End {
-                        session: session.to_owned(),
-                    },
-                    Vec::new(),
-                ),
+                None => {
+                    let watermark = peer.outbox.current_low_seq();
+                    peer.send_high_after(
+                        HostFrame::End {
+                            session: session.to_owned(),
+                        },
+                        Vec::new(),
+                        watermark,
+                    )
+                }
             };
             if res.is_ok() {
                 any_delivered = true;
@@ -591,7 +623,7 @@ impl Link {
         if any_delivered {
             Ok(())
         } else {
-            Err("no live Waylode peer accepted terminal output".to_string())
+            Err("no live Waylode controller accepted terminal output".to_string())
         }
     }
 
@@ -1034,25 +1066,33 @@ impl Host {
                 max_bytes,
                 redact,
                 run_id,
-            } => json(match &self.transcripts {
-                Ok(transcripts) => transcripts.read(&session, max_bytes, redact, run_id.as_deref()),
-                Err(why) => TranscriptRead::Unreadable {
-                    reason: format!("this host could not open its transcript store: {why}"),
-                },
-            }),
+            } => {
+                let redact = redact || role == ClientRole::Observer;
+                json(match &self.transcripts {
+                    Ok(transcripts) => {
+                        transcripts.read(&session, max_bytes, redact, run_id.as_deref())
+                    }
+                    Err(why) => TranscriptRead::Unreadable {
+                        reason: format!("this host could not open its transcript store: {why}"),
+                    },
+                })
+            }
             Request::SubscribeTranscript { session } => {
                 if !crate::terminal::is_session_id(&session) {
                     return Err(format!("{session:?} is not a session id"));
                 }
-                let offset = match &self.transcripts {
-                    Ok(transcripts) => transcripts.current_offset(&session),
+                let transcripts = match &self.transcripts {
+                    Ok(transcripts) => transcripts,
                     Err(why) => {
                         return Err(format!(
                             "this host could not open its transcript store: {why}"
                         ));
                     }
                 };
+                // Register before reading `current_offset` so any advance racing
+                // with subscription setup is guaranteed to be pushed.
                 self.transcript_notifier.subscribe(conn.id, &session);
+                let offset = transcripts.current_offset(&session);
                 json(TranscriptSubscriptionAck { session, offset })
             }
             Request::UnsubscribeTranscript { session } => {
@@ -1065,18 +1105,21 @@ impl Host {
                 max_bytes,
                 redact,
                 run_id,
-            } => json(match &self.transcripts {
-                Ok(transcripts) => transcripts.read_range(
-                    &session,
-                    from_offset,
-                    max_bytes,
-                    redact,
-                    run_id.as_deref(),
-                ),
-                Err(why) => TranscriptRangeRead::Unreadable {
-                    reason: format!("this host could not open its transcript store: {why}"),
-                },
-            }),
+            } => {
+                let redact = redact || role == ClientRole::Observer;
+                json(match &self.transcripts {
+                    Ok(transcripts) => transcripts.read_range(
+                        &session,
+                        from_offset,
+                        max_bytes,
+                        redact,
+                        run_id.as_deref(),
+                    ),
+                    Err(why) => TranscriptRangeRead::Unreadable {
+                        reason: format!("this host could not open its transcript store: {why}"),
+                    },
+                })
+            }
             Request::Telemetry { session } => {
                 json(engine::session_telemetry(&self.engine, &session))
             }
@@ -1087,7 +1130,12 @@ impl Host {
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
-            Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::OrchestrationSnapshot => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not read orchestration snapshots".into());
+                }
+                json(engine::hosted_session_snapshot(&self.engine))
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -1106,6 +1154,9 @@ impl Host {
                 json(())
             }
             Request::Release { session } => {
+                if role == ClientRole::Observer {
+                    return Err("observer connections may not release a PTY master".into());
+                }
                 let hold = self
                     .holds
                     .lock()
@@ -1139,8 +1190,27 @@ impl Host {
                 Err("this connection has already introduced itself".into()),
             ),
             Request::SetRole { role } => {
-                self.link.update_role(conn, role);
-                conn.reply(id, json(role));
+                if conn.role() == ClientRole::Observer && role == ClientRole::Controller {
+                    return conn.reply(
+                        id,
+                        Err("observer connections may not promote themselves to controller".into()),
+                    );
+                }
+                let should_detach_all = self.link.update_role(conn, role);
+                if should_detach_all {
+                    let (host, reply_to) = (self.clone(), conn.clone());
+                    let queued = self.engine.control.spawn("role_demote_detach", move || {
+                        host.finish_last_controller_detach();
+                        reply_to.reply(id, json(role));
+                        Ok(())
+                    });
+                    if let Err(error) = queued {
+                        self.finish_last_controller_detach();
+                        conn.reply(id, Err(error));
+                    }
+                } else {
+                    conn.reply(id, json(role));
+                }
             }
             // Inline: a counter update under a short lock. Observers do not
             // credit the primary controller's flow window.
@@ -1312,6 +1382,10 @@ impl Host {
             return;
         }
 
+        self.finish_last_controller_detach();
+    }
+
+    fn finish_last_controller_detach(&self) {
         struct Finish<'a>(&'a Host);
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
@@ -1493,6 +1567,14 @@ fn finish_hello(
     if host.retire.load(Ordering::Acquire) {
         drop(state);
         conn.reply(id, Err(RETIRING.into()));
+        return false;
+    }
+    if role == ClientRole::Controller && state.disconnecting {
+        drop(state);
+        conn.reply(
+            id,
+            Err("The previous Waylode controller is still disconnecting; retry shortly.".into()),
+        );
         return false;
     }
     conn.set_role(role);

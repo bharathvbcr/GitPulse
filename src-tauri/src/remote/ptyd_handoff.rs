@@ -382,17 +382,20 @@ impl TranscriptPushObserver {
     }
 
     pub fn unsubscribe(&self, session: &str, timeout: Duration) -> Result<(), String> {
-        let _ = self.rpc(
+        let res = self.rpc(
             Request::UnsubscribeTranscript {
                 session: session.to_string(),
             },
             timeout,
-        )?;
+        );
+        // Always clear local subscription state, even on ambiguous RPC failures
+        // such as a timeout, so a later `sync_subscriptions` that desires this
+        // session will re-subscribe instead of assuming pushes remain active.
         self.subscribed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(session);
-        Ok(())
+        res.map(|_| ())
     }
 
     /// Synchronizes active subscriptions with `desired`.
