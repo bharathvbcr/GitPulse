@@ -57,10 +57,10 @@
   const PAGE_SIZE = 50;
 
   let repoPath = $derived($currentRepoPath);
-  let state = $derived($activeInvestigation);
-  let draft = $derived(state.draft);
-  let steps = $derived(state.steps);
-  let cursor = $derived(state.cursor);
+  let investigation = $derived($activeInvestigation);
+  let draft = $derived(investigation.draft);
+  let steps = $derived(investigation.steps);
+  let cursor = $derived(investigation.cursor);
   let canGoBack = $derived(cursor > 0);
   let canGoForward = $derived(cursor >= 0 && cursor < steps.length - 1);
 
@@ -177,7 +177,7 @@
 
   // Auto-run when deep-linked with autoRun: true.
   $effect(() => {
-    const nonce = state.pendingRunNonce;
+    const nonce = investigation.pendingRunNonce;
     const repo = repoPath;
     if (repo && nonce > lastRunNonce) {
       untrack(() => {
