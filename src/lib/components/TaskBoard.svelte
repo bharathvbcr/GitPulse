@@ -3032,7 +3032,7 @@
       </div>
     {/if}
   {/if}
-  <main class="board-main">
+  <section class="board-main" aria-label="Task board">
     <PageHeader {title} level={1}>
       {#snippet leading()}
         {#if !repositoryPath}
@@ -3502,7 +3502,7 @@
         {/each}
       </div>
     {/if}
-  </main>
+  </section>
   {#if drag}
     <!-- Portaled to body: the board's `.gp-pane` contains layout and paint,
          which makes it the containing block of `position: fixed`, and a

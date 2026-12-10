@@ -381,4 +381,10 @@ describe("ConflictEditor rendering", () => {
     expect(source).toContain('data-testid="whole-file-menu"');
     expect(source).toContain("{#if !parsedDoc || Boolean(wholeChoice)}");
   });
+
+  it("uses a named section rather than a nested <main> landmark", () => {
+    expect(source).not.toMatch(/<main\b/);
+    expect(source).not.toContain("</main>");
+    expect(source).toContain('<section class="editor-main" aria-label="Conflict editor">');
+  });
 });
