@@ -24,6 +24,12 @@
 import { get, readable, writable, type Readable } from "svelte/store";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
+import { isOfflineMode } from "../net/offlineMode";
+import {
+  cachedRemoteImageBlobUrl,
+  fetchRemoteImageBlobUrl,
+  resetRemoteImagesForTests,
+} from "../net/remoteImage";
 import { parseRemoteList } from "../repos/remotes";
 import { interfaceStore } from "../stores/interfaceStore";
 
@@ -179,9 +185,57 @@ export const githubAvatarsVersion: Readable<number> = readable(0, (set) =>
 
 // App-lifetime subscription: the store is a singleton and so is this module.
 let avatarsEnabled = get(interfaceStore).showGithubAvatars;
+let offlineEnabled = get(interfaceStore).offlineMode;
 interfaceStore.subscribe((prefs) => {
   avatarsEnabled = prefs.showGithubAvatars;
+  offlineEnabled = prefs.offlineMode;
 });
+
+const failedBlobUrls = new Set<string>();
+const pendingBlobUrls = new Set<string>();
+
+function ensureAvatarBlobLoaded(remoteUrl: string): void {
+  if (!avatarsEnabled || offlineEnabled || isOfflineMode()) return;
+  if (cachedRemoteImageBlobUrl("avatar", remoteUrl) !== null) return;
+  if (pendingBlobUrls.has(remoteUrl) || failedBlobUrls.has(remoteUrl)) return;
+  pendingBlobUrls.add(remoteUrl);
+  void fetchRemoteImageBlobUrl(remoteUrl, "avatar")
+    .then(() => {
+      versionStore.update((n) => n + 1);
+    })
+    .catch(() => {
+      failedBlobUrls.add(remoteUrl);
+    })
+    .finally(() => {
+      pendingBlobUrls.delete(remoteUrl);
+    });
+}
+
+async function prefetchAvatarBlobs(remoteUrls: Iterable<string>): Promise<boolean> {
+  if (!avatarsEnabled || offlineEnabled || isOfflineMode()) return false;
+  const unique = new Set<string>();
+  for (const url of remoteUrls) {
+    if (cachedRemoteImageBlobUrl("avatar", url) === null && !failedBlobUrls.has(url)) {
+      unique.add(url);
+    }
+  }
+  if (unique.size === 0) return false;
+  let loadedAny = false;
+  await Promise.all(
+    [...unique].map(async (url) => {
+      pendingBlobUrls.add(url);
+      try {
+        await fetchRemoteImageBlobUrl(url, "avatar");
+        loadedAny = true;
+      } catch {
+        failedBlobUrls.add(url);
+      } finally {
+        pendingBlobUrls.delete(url);
+      }
+    }),
+  );
+  return loadedAny;
+}
 
 function rememberUrl(email: string, url: string): boolean {
   if (urlByEmail.get(email) === url) return false;
@@ -203,10 +257,15 @@ function rememberUrl(email: string, url: string): boolean {
 export function avatarUrlFor(email: string | null | undefined): string | null {
   // The canvas asks once per drawn row when it rebuilds a tile; `get()` would
   // subscribe and unsubscribe each time, so read the live module copy.
-  if (!avatarsEnabled) return null;
+  if (!avatarsEnabled || offlineEnabled || isOfflineMode()) return null;
   const key = normalizeAuthorEmail(email);
   if (key === null) return null;
-  return noreplyAvatarUrl(key) ?? urlByEmail.get(key) ?? null;
+  const remoteUrl = noreplyAvatarUrl(key) ?? urlByEmail.get(key) ?? null;
+  if (remoteUrl === null) return null;
+  const cached = cachedRemoteImageBlobUrl("avatar", remoteUrl);
+  if (cached !== null) return cached;
+  ensureAvatarBlobLoaded(remoteUrl);
+  return null;
 }
 
 export interface AvatarRequestRow {
@@ -299,12 +358,17 @@ async function runBatch(repoPath: string, candidates: Map<string, string[]>): Pr
   }
   if (report.error !== null) reportFailure(repoPath, report.error);
   let changed = false;
+  const toFetch: string[] = [];
   for (const avatar of report.avatars) {
     const key = normalizeAuthorEmail(avatar.email);
     const url = sanitizeAvatarUrl(avatar.avatar_url);
-    if (key !== null && url !== null && rememberUrl(key, url)) changed = true;
+    if (key !== null && url !== null) {
+      if (rememberUrl(key, url)) changed = true;
+      toFetch.push(url);
+    }
   }
-  if (changed) versionStore.update((n) => n + 1);
+  const fetchedBlobs = await prefetchAvatarBlobs(toFetch);
+  if (changed || fetchedBlobs) versionStore.update((n) => n + 1);
   return leftover;
 }
 
@@ -317,7 +381,7 @@ export async function requestAuthorAvatars(
   repoPath: string,
   rows: readonly AvatarRequestRow[],
 ): Promise<void> {
-  if (!repoPath || !get(interfaceStore).showGithubAvatars) return;
+  if (!repoPath || !get(interfaceStore).showGithubAvatars || isOfflineMode()) return;
   if (isUnavailable(repoPath)) return;
   const candidates = collectCandidates(rows);
   if (candidates.size === 0) return;
@@ -338,7 +402,7 @@ export async function requestAuthorAvatars(
     }
     let work: Map<string, string[]> | null = candidates;
     while (work !== null && work.size > 0) {
-      if (isUnavailable(repoPath) || !avatarsEnabled) break;
+      if (isUnavailable(repoPath) || !avatarsEnabled || offlineEnabled || isOfflineMode()) break;
       const leftover = await runBatch(repoPath, work);
       const next: Map<string, string[]> = leftover;
       if (mine.pending !== null) {
@@ -363,5 +427,8 @@ export function resetGithubAvatarsForTests(): void {
   reportedFailures.clear();
   githubRemoteByRepo.clear();
   flights.clear();
+  failedBlobUrls.clear();
+  pendingBlobUrls.clear();
+  resetRemoteImagesForTests();
   versionStore.set(0);
 }

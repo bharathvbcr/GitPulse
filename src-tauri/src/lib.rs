@@ -76,6 +76,7 @@ pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
+pub mod offline;
 pub mod ops;
 pub mod output;
 mod pools;
@@ -85,6 +86,7 @@ mod pools;
 mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
+pub mod remote_image;
 pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
@@ -1075,6 +1077,9 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_get_offline_mode,
+            cmd_set_offline_mode,
+            cmd_fetch_remote_image,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

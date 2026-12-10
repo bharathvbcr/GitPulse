@@ -40,6 +40,34 @@ pub async fn cmd_check_app_update(
     .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
 }
 
+/// Returns the current global offline mode state, including whether
+/// `WAYLODE_OFFLINE=1` forced offline mode at process startup.
+#[tauri::command]
+pub fn cmd_get_offline_mode() -> crate::offline::OfflineModeStatus {
+    crate::offline::status()
+}
+
+/// Updates the runtime global offline mode preference synced from the frontend.
+/// `WAYLODE_OFFLINE=1` in the process environment still overrides `false`.
+#[tauri::command]
+pub fn cmd_set_offline_mode(enabled: bool) -> crate::offline::OfflineModeStatus {
+    crate::offline::set_offline_mode(enabled)
+}
+
+/// Fetches a bounded HTTPS image (opt-in GitHub avatar or clicked Markdown
+/// image) on behalf of the webview so `img-src` can stay `'self' data: blob:`.
+#[tauri::command(async)]
+pub async fn cmd_fetch_remote_image(
+    url: String,
+    kind: String,
+) -> Result<crate::remote_image::RemoteImagePayload, IpcError> {
+    off_thread(move || {
+        let parsed_kind = crate::remote_image::RemoteImageKind::parse(&kind)?;
+        crate::remote_image::fetch_remote_image(&url, parsed_kind)
+    })
+    .await
+}
+
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
 /// Off the main thread: it stats, canonicalizes and reads files, and a plain
 /// `#[tauri::command]` runs on the GUI thread.

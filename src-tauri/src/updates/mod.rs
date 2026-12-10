@@ -1196,6 +1196,9 @@ pub fn check_for_update(channel: Channel) -> UpdateCheck {
 
 /// [`check_for_update`] with an explicit `manual` flag (true for "Check now").
 pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCheck {
+    if let Err(err) = crate::offline::ensure_online("check for updates") {
+        return UpdateCheck::failed_on(channel, err.message().to_string());
+    }
     let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
     run_check(&CheckEnv::production(
         channel,

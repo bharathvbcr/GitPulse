@@ -2,6 +2,7 @@ import { get } from "svelte/store";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { diagnostics } from "../diagnostics/diagnostics";
+import { FETCH_REMOTE_IMAGE_COMMAND } from "../net/remoteImage";
 import { interfaceStore } from "../stores/interfaceStore";
 import {
   GITHUB_AUTHOR_AVATARS_COMMAND,
@@ -29,6 +30,7 @@ function report(over: Partial<AuthorAvatarReport> = {}): AuthorAvatarReport {
 
 let remotes: unknown;
 let avatarHandler: (args: { repoPath: string; authors: { email: string; oids: string[] }[] }) => unknown;
+let blobSeq = 0;
 
 function avatarCalls() {
   return mocked.mock.calls.filter((c) => c[0] === GITHUB_AUTHOR_AVATARS_COMMAND);
@@ -37,7 +39,11 @@ function avatarCalls() {
 beforeEach(() => {
   resetGithubAvatarsForTests();
   interfaceStore.reset();
+  interfaceStore.setShowGithubAvatars(true);
   mocked.mockReset();
+  blobSeq = 0;
+  vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:test-avatar-${++blobSeq}`);
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
   remotes = {
     remotes: [{ name: "origin", fetch_url: "https://github.com/acme/repo.git", push_url: null, has_credentials: false, tracking_branches: 1, is_default: true }],
     truncated: false,
@@ -46,6 +52,9 @@ beforeEach(() => {
   mocked.mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "cmd_list_remotes") return remotes;
     if (cmd === GITHUB_AUTHOR_AVATARS_COMMAND) return avatarHandler(args as never);
+    if (cmd === FETCH_REMOTE_IMAGE_COMMAND) {
+      return { contentType: "image/png", dataBase64: "iVBORw0KGgo=" };
+    }
     throw new Error(`unexpected command ${cmd}`);
   });
 });
@@ -126,12 +135,18 @@ describe("requestAuthorAvatars", () => {
     expect(avatarCalls()).toHaveLength(1);
   });
 
-  it("does nothing while the setting is off, and asks once it is on", async () => {
-    interfaceStore.setShowGithubAvatars(false);
+  it("does nothing by default or while offlineMode is on, and asks once opted in", async () => {
+    interfaceStore.reset();
     const rows = [{ id: oid(1), author_email: "ada@example.com" }];
     await requestAuthorAvatars(REPO, rows);
     expect(mocked).not.toHaveBeenCalled();
+
     interfaceStore.setShowGithubAvatars(true);
+    interfaceStore.setOfflineMode(true);
+    await requestAuthorAvatars(REPO, rows);
+    expect(mocked).not.toHaveBeenCalled();
+
+    interfaceStore.setOfflineMode(false);
     await requestAuthorAvatars(REPO, rows);
     expect(avatarCalls()).toHaveLength(1);
   });
@@ -162,7 +177,7 @@ describe("requestAuthorAvatars", () => {
         report({ avatars: [{ email: "a@example.com", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1?s=64" }] });
       await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "a@example.com" }]);
       expect(avatarCalls()).toHaveLength(2);
-      expect(avatarUrlFor("a@example.com")).toBe("https://avatars.githubusercontent.com/u/1?s=64");
+      expect(avatarUrlFor("a@example.com")).toMatch(/^blob:/);
     } finally {
       now.mockRestore();
     }
@@ -242,7 +257,7 @@ describe("requestAuthorAvatars", () => {
     const before = get(githubAvatarsVersion);
     expect(avatarUrlFor("ada@example.com")).toBeNull();
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
-    expect(avatarUrlFor("ADA@example.com")).toBe("https://avatars.githubusercontent.com/u/9?v=4&s=64");
+    expect(avatarUrlFor("ADA@example.com")).toMatch(/^blob:/);
     expect(get(githubAvatarsVersion)).toBeGreaterThan(before);
     // Global across repositories: no second lookup elsewhere.
     await requestAuthorAvatars("/work/other", [{ id: oid(2), author_email: "ada@example.com" }]);
@@ -262,12 +277,18 @@ describe("requestAuthorAvatars", () => {
     expect(avatarUrlFor("b@example.com")).toBeNull();
   });
 
-  it("avatarUrlFor is null with the setting off, even for noreply and cached emails", async () => {
+  it("avatarUrlFor is null with the setting off or offlineMode on, even for noreply and cached emails", async () => {
     avatarHandler = () =>
       report({ avatars: [{ email: "ada@example.com", login: "ada", avatar_url: "https://avatars.githubusercontent.com/u/9" }] });
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
-    expect(avatarUrlFor("ada@example.com")).not.toBeNull();
-    expect(avatarUrlFor("1+x@users.noreply.github.com")).not.toBeNull();
+    expect(avatarUrlFor("ada@example.com")).toMatch(/^blob:/);
+    // First call for noreply triggers async blob fetch; wait for it to land.
+    expect(avatarUrlFor("1+x@users.noreply.github.com")).toBeNull();
+    await vi.waitFor(() => expect(avatarUrlFor("1+x@users.noreply.github.com")).toMatch(/^blob:/));
+    interfaceStore.setOfflineMode(true);
+    expect(avatarUrlFor("ada@example.com")).toBeNull();
+    expect(avatarUrlFor("1+x@users.noreply.github.com")).toBeNull();
+    interfaceStore.setOfflineMode(false);
     interfaceStore.setShowGithubAvatars(false);
     expect(avatarUrlFor("ada@example.com")).toBeNull();
     expect(avatarUrlFor("1+x@users.noreply.github.com")).toBeNull();
