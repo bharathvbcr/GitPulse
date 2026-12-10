@@ -3986,7 +3986,10 @@ pub(in crate::terminal) fn engine_list_sessions(
                 shell: s.spawned.shell.clone(),
                 cwd: s.spawned.cwd.clone(),
                 repo: s.repo.to_string_lossy().into_owned(),
-                launcher: launcher_kind(&s.spawned.shell).map(str::to_owned),
+                launcher: s
+                    .child_launcher
+                    .clone()
+                    .or_else(|| launcher_kind(&s.spawned.shell).map(str::to_owned)),
                 run_id: s.tracked_run.clone(),
                 ending: s.dead.load(Ordering::Acquire),
                 // An ending session has no view to show it in: it is only ever
@@ -4963,6 +4966,10 @@ pub(crate) fn spawn_at_with_isolation(
     );
     let recorded_events = events.clone();
     let parent_terminal = request.parent_session_id.clone();
+    let spawn_launcher = request
+        .child_launcher
+        .clone()
+        .unwrap_or_else(|| launcher_label.to_owned());
     #[cfg(unix)]
     let started_res = state
         .host
@@ -4990,6 +4997,8 @@ pub(crate) fn spawn_at_with_isolation(
         spawned.id.clone(),
         ledger.1,
         agent_launcher(&spawned.shell).is_some(),
+        parent_terminal.clone(),
+        Some(spawn_launcher),
     );
     let parent_row_id = parent_terminal
         .as_deref()
@@ -6329,9 +6338,11 @@ fn record_session_spawn(
     session_id: String,
     args: Option<Vec<String>>,
     is_agent: bool,
+    parent_session_id: Option<String>,
+    launcher: Option<String>,
 ) {
     let work = move || {
-        let actor_kind = if is_agent {
+        let actor_kind = if is_agent || parent_session_id.is_some() {
             crate::ledger::ActorKind::Agent
         } else {
             crate::ledger::ActorKind::Human
@@ -6349,6 +6360,13 @@ fn record_session_spawn(
                 .ok()
                 .flatten()
         });
+        let detail_json = parent_session_id.as_ref().map(|parent| {
+            serde_json::json!({
+                "parent_session_id": parent,
+                "launcher": launcher.as_deref().unwrap_or("shell"),
+            })
+            .to_string()
+        });
         let _ = crate::ledger::record(crate::ledger::Draft {
             repo_path: ledger_repo,
             worktree_path,
@@ -6364,7 +6382,7 @@ fn record_session_spawn(
             before_ref: None,
             after_ref: None,
             duration_ms: None,
-            detail_json: None,
+            detail_json,
             event_stamp: None,
         });
     };

@@ -21,8 +21,8 @@ use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
-    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at_with_isolation, write_input_with_origin, InputOrigin, OutputSink,
+    Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -423,16 +423,16 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
 
 /// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
 /// running desktop GUI (backed directly by `waylode-ptyd`).
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct HeadlessOrchestrateUiSink;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 struct HeadlessSessionEvents {
     orchestration: Arc<OrchestrationRegistry>,
     session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
@@ -458,7 +458,7 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(any(target_os = "macos", test))]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
     fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
 
@@ -2991,6 +2991,90 @@ fn gate_lines(cwd: &str, text: &str) -> Result<(bool, Option<String>), String> {
     Ok((checked_all, combined))
 }
 
+struct OrchestratedCommandRecord {
+    repository: String,
+    child_session_id: Option<String>,
+    parent_session_id: String,
+    operation: &'static str,
+    command: String,
+    outcome: crate::ledger::Outcome,
+    gate_checked: bool,
+    gate_notice: Option<String>,
+    blocked_reason: Option<String>,
+    exit_code: Option<i32>,
+    error: Option<String>,
+}
+
+/// Records `session.command` on a background worker so slow SQLite locks never
+/// block orchestrated PTY spawns, execs, or sends. All caller-controlled text
+/// fields (`object`, `verdict_json`, `detail_json`) are redacted by
+/// [`crate::ledger::record`] before insert.
+fn record_orchestrated_command(record: OrchestratedCommandRecord) {
+    let work = move || {
+        let address = crate::ledger::bindings::repository_address(&record.repository).ok();
+        let ledger_repo = address
+            .as_ref()
+            .map(|address| address.anchor.clone())
+            .unwrap_or_else(|| record.repository.clone());
+        let worktree_path = address.as_ref().and_then(|address| {
+            (address.worktree != address.anchor).then(|| address.worktree.clone())
+        });
+        let task_id = address.and_then(|address| {
+            crate::ledger::bindings::resolve(&address.anchor, &address.worktree)
+                .ok()
+                .flatten()
+        });
+        let verdict_json = Some(
+            json!({
+                "gate_checked": record.gate_checked,
+                "gate_notice": record.gate_notice,
+                "blocked_reason": record.blocked_reason,
+            })
+            .to_string(),
+        );
+        let mut detail = serde_json::Map::new();
+        detail.insert(
+            "parent_session_id".into(),
+            Value::String(record.parent_session_id.clone()),
+        );
+        detail.insert(
+            "operation".into(),
+            Value::String(record.operation.to_owned()),
+        );
+        if let Some(code) = record.exit_code {
+            detail.insert("exit_code".into(), json!(code));
+        }
+        if let Some(err) = record.error {
+            detail.insert("error".into(), Value::String(err));
+        }
+        let _ = crate::ledger::record(crate::ledger::Draft {
+            repo_path: ledger_repo,
+            worktree_path,
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some(record.parent_session_id),
+            session_id: record.child_session_id,
+            task_id,
+            action: "session.command".to_string(),
+            object: Some(record.command),
+            argv_json: None,
+            outcome: Some(record.outcome),
+            verdict_json,
+            before_ref: None,
+            after_ref: None,
+            duration_ms: None,
+            detail_json: Some(Value::Object(detail).to_string()),
+            event_stamp: None,
+        });
+    };
+    if let Err(error) = crate::supervisor::spawn_once(
+        "orchestrate-command-ledger",
+        "terminal orchestrate ledger record",
+        work,
+    ) {
+        log::warn!(target: "terminal", "session.command was not recorded: {error}");
+    }
+}
+
 fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
     crate::repository_trust::require(Path::new(repo_path)).map_err(|e| e.into_message())?;
     let validated = validate_repo(repo_path).map_err(|e| e.into_message())?;
@@ -4111,7 +4195,25 @@ fn spawn_child_internal(
         }
         if let Some(cmd) = params.command {
             validate_child_input_bytes(&cmd)?;
-            let (checked, notice) = gate_lines(&resolved_cwd_str, &cmd)?;
+            let (checked, notice) = match gate_lines(&resolved_cwd_str, &cmd) {
+                Ok(gated) => gated,
+                Err(reason) => {
+                    record_orchestrated_command(OrchestratedCommandRecord {
+                        repository: spawn_repo_str.clone(),
+                        child_session_id: None,
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "spawn",
+                        command: cmd,
+                        outcome: crate::ledger::Outcome::Blocked,
+                        gate_checked: true,
+                        gate_notice: None,
+                        blocked_reason: Some(reason.clone()),
+                        exit_code: None,
+                        error: None,
+                    });
+                    return Err(reason);
+                }
+            };
             (None, None, Some(cmd), checked, notice)
         } else {
             (None, None, None, true, None)
@@ -4192,7 +4294,7 @@ fn spawn_child_internal(
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
-            repo_path: spawn_repo_str,
+            repo_path: spawn_repo_str.clone(),
             start_dir,
         },
         pty_rows,
@@ -4232,11 +4334,48 @@ fn spawn_child_internal(
     let _ = detach_session(state, &spawned.id);
 
     if let Some(cmd) = initial_shell_cmd {
-        let mut line = cmd;
+        let mut line = cmd.clone();
         if !line.ends_with('\n') {
             line.push('\n');
         }
-        write_input(state, &spawned.id, line.as_bytes())?;
+        match write_input_with_origin(
+            state,
+            &spawned.id,
+            line.as_bytes(),
+            InputOrigin::Orchestrator,
+        ) {
+            Ok(()) => {
+                record_orchestrated_command(OrchestratedCommandRecord {
+                    repository: spawn_repo_str.clone(),
+                    child_session_id: Some(spawned.id.clone()),
+                    parent_session_id: caller.parent_key().to_owned(),
+                    operation: "spawn",
+                    command: cmd,
+                    outcome: crate::ledger::Outcome::Ok,
+                    gate_checked,
+                    gate_notice: gate_notice.clone(),
+                    blocked_reason: None,
+                    exit_code: None,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                record_orchestrated_command(OrchestratedCommandRecord {
+                    repository: spawn_repo_str.clone(),
+                    child_session_id: Some(spawned.id.clone()),
+                    parent_session_id: caller.parent_key().to_owned(),
+                    operation: "spawn",
+                    command: cmd,
+                    outcome: crate::ledger::Outcome::Failed,
+                    gate_checked,
+                    gate_notice: gate_notice.clone(),
+                    blocked_reason: None,
+                    exit_code: None,
+                    error: Some(err.clone()),
+                });
+                return Err(err);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -5178,6 +5317,19 @@ pub(crate) fn execute_with_shell_reads(
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
                 Ok(gated) => gated,
                 Err(err) => {
+                    record_orchestrated_command(OrchestratedCommandRecord {
+                        repository: canonical_repo.clone(),
+                        child_session_id: Some(target_id.clone()),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "exec",
+                        command: command.clone(),
+                        outcome: crate::ledger::Outcome::Blocked,
+                        gate_checked: true,
+                        gate_notice: None,
+                        blocked_reason: Some(err.clone()),
+                        exit_code: None,
+                        error: None,
+                    });
                     if spawned_new {
                         let _ = close_child_internal(
                             state,
@@ -5215,9 +5367,29 @@ pub(crate) fn execute_with_shell_reads(
             let exec_tag = format!("gpexec_{}", &nonce[SESSION_TOKEN_PREFIX.len()..21]);
             let exit_after = !keep && spawned_new;
             let wire = encode_exec_wrapper(&command, &exec_tag, exit_after);
-            write_input(state, &target_id, wire.as_bytes())?;
+            if let Err(err) = write_input_with_origin(
+                state,
+                &target_id,
+                wire.as_bytes(),
+                InputOrigin::Orchestrator,
+            ) {
+                record_orchestrated_command(OrchestratedCommandRecord {
+                    repository: canonical_repo.clone(),
+                    child_session_id: Some(target_id.clone()),
+                    parent_session_id: caller.parent_key().to_owned(),
+                    operation: "exec",
+                    command: command.clone(),
+                    outcome: crate::ledger::Outcome::Failed,
+                    gate_checked,
+                    gate_notice: gate_notice.clone(),
+                    blocked_reason: None,
+                    exit_code: None,
+                    error: Some(err.clone()),
+                });
+                return Err(err);
+            }
 
-            let wait = wait_child_internal(
+            let wait = match wait_child_internal(
                 state,
                 caller.parent_key(),
                 &target_id,
@@ -5228,7 +5400,25 @@ pub(crate) fn execute_with_shell_reads(
                 Some(baseline_seq),
                 Some(&exec_tag),
                 false,
-            )?;
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    record_orchestrated_command(OrchestratedCommandRecord {
+                        repository: canonical_repo.clone(),
+                        child_session_id: Some(target_id.clone()),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "exec",
+                        command: command.clone(),
+                        outcome: crate::ledger::Outcome::Failed,
+                        gate_checked,
+                        gate_notice: gate_notice.clone(),
+                        blocked_reason: None,
+                        exit_code: None,
+                        error: Some(err.clone()),
+                    });
+                    return Err(err);
+                }
+            };
 
             let eff_max = max_lines.unwrap_or(DEFAULT_READ_LINES);
             let _ = state
@@ -5288,6 +5478,25 @@ pub(crate) fn execute_with_shell_reads(
             } else {
                 false
             };
+
+            let exec_outcome = if wait.timed_out || cmd_exit_code.is_some_and(|code| code != 0) {
+                crate::ledger::Outcome::Failed
+            } else {
+                crate::ledger::Outcome::Ok
+            };
+            record_orchestrated_command(OrchestratedCommandRecord {
+                repository: canonical_repo.clone(),
+                child_session_id: Some(target_id.clone()),
+                parent_session_id: caller.parent_key().to_owned(),
+                operation: "exec",
+                command,
+                outcome: exec_outcome,
+                gate_checked,
+                gate_notice: gate_notice.clone(),
+                blocked_reason: None,
+                exit_code: cmd_exit_code,
+                error: wait.timed_out.then(|| "exec timed out".to_owned()),
+            });
 
             Ok(json!({
                 "ok": true,
@@ -5800,7 +6009,25 @@ pub(crate) fn execute_with_shell_reads(
                 if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
                     (true, None)
                 } else {
-                    gate_lines(&effective_cwd, &input)?
+                    match gate_lines(&effective_cwd, &input) {
+                        Ok(gated) => gated,
+                        Err(reason) => {
+                            record_orchestrated_command(OrchestratedCommandRecord {
+                                repository: canonical_repo.clone(),
+                                child_session_id: Some(resolved_id.clone()),
+                                parent_session_id: caller.parent_key().to_owned(),
+                                operation: "send",
+                                command: input.clone(),
+                                outcome: crate::ledger::Outcome::Blocked,
+                                gate_checked: true,
+                                gate_notice: None,
+                                blocked_reason: Some(reason.clone()),
+                                exit_code: None,
+                                error: None,
+                            });
+                            return Err(reason);
+                        }
+                    }
                 };
 
             let baseline_seq = {
@@ -5821,6 +6048,16 @@ pub(crate) fn execute_with_shell_reads(
 
             let want_submit = submit.or(append_newline).unwrap_or(key_bytes.is_none());
             let allow_raw = allow_raw_multiline.unwrap_or(false);
+            let submitted_command = (!is_pure_interrupt
+                && (want_submit || input.contains('\n') || input.contains('\r')))
+            .then(|| {
+                if let Some(ref k) = key {
+                    format!("<key:{k}>")
+                } else {
+                    input.trim_end_matches(&['\r', '\n'][..]).to_owned()
+                }
+            })
+            .filter(|s| !s.is_empty());
 
             let (payload_bytes, submit_tail): (Vec<u8>, Option<&'static [u8]>) = if let Some(
                 kbytes,
@@ -5884,11 +6121,42 @@ pub(crate) fn execute_with_shell_reads(
                 }
             };
 
-            if let Ok(lane) = state.input_lane(&resolved_id) {
-                lane.run_blocking("terminal_orchestrate_send", run_write)?;
+            let write_res = if let Ok(lane) = state.input_lane(&resolved_id) {
+                lane.run_blocking("terminal_orchestrate_send", run_write)
             } else {
-                run_write()?;
+                run_write()
+            };
+            if let Some(cmd) = submitted_command {
+                match &write_res {
+                    Ok(()) => record_orchestrated_command(OrchestratedCommandRecord {
+                        repository: canonical_repo.clone(),
+                        child_session_id: Some(resolved_id.clone()),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "send",
+                        command: cmd,
+                        outcome: crate::ledger::Outcome::Ok,
+                        gate_checked,
+                        gate_notice: gate_notice.clone(),
+                        blocked_reason: None,
+                        exit_code: None,
+                        error: None,
+                    }),
+                    Err(err) => record_orchestrated_command(OrchestratedCommandRecord {
+                        repository: canonical_repo.clone(),
+                        child_session_id: Some(resolved_id.clone()),
+                        parent_session_id: caller.parent_key().to_owned(),
+                        operation: "send",
+                        command: cmd,
+                        outcome: crate::ledger::Outcome::Failed,
+                        gate_checked,
+                        gate_notice: gate_notice.clone(),
+                        blocked_reason: None,
+                        exit_code: None,
+                        error: Some(err.clone()),
+                    }),
+                }
             }
+            write_res?;
 
             Ok(json!({
                 "ok": true,
@@ -10349,5 +10617,454 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    fn wait_for_ledger_events(
+        repo: &str,
+        predicate: impl Fn(&[crate::ledger::LedgerEvent]) -> bool,
+    ) -> Vec<crate::ledger::LedgerEvent> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = crate::ledger::tail(repo, 0, 200).unwrap_or_default();
+            if predicate(&events) || Instant::now() >= deadline {
+                return events;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn spawn_exec_send_and_policy_denials_write_redacted_agent_ledger_rows() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91200-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz1234";
+        let spawn_cmd = format!("echo {secret}");
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some(spawn_cmd),
+                prompt: None,
+                title: Some("audit-child".into()),
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: Some("worker-audit".into()),
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn child shell");
+        let child_id = spawned["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+
+        // Policy denial via Spawn (blocked before child creation).
+        let unsafe_signal = "pkill -t ttys000 sleep".to_string();
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some(unsafe_signal.clone()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .is_err());
+
+        // Policy denial via Send.
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child_id.clone(),
+                input: unsafe_signal.clone(),
+                append_newline: Some(true),
+                submit: None,
+                allow_raw_multiline: None,
+                key: None,
+                if_idle: None,
+            },
+        )
+        .is_err());
+
+        // Allowed Send.
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child_id.clone(),
+                input: "echo send-ok".into(),
+                append_newline: Some(true),
+                submit: None,
+                allow_raw_multiline: None,
+                key: None,
+                if_idle: None,
+            },
+        )
+        .expect("send allowed command");
+
+        // Policy denial via Exec.
+        assert!(execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                command: unsafe_signal,
+                cwd: None,
+                title: None,
+                split: Some(false),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                max_lines: None,
+                keep_open: Some(true),
+            },
+        )
+        .is_err());
+
+        // Allowed Exec (ok) + Allowed Exec (non-zero exit -> failed).
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                command: "echo exec-ok".into(),
+                cwd: None,
+                title: None,
+                split: Some(false),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                max_lines: None,
+                keep_open: Some(true),
+            },
+        )
+        .expect("exec ok");
+
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                command: "(exit 7)".into(),
+                cwd: None,
+                title: None,
+                split: Some(false),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                max_lines: None,
+                keep_open: Some(true),
+            },
+        )
+        .expect("exec non-zero");
+
+        let events = wait_for_ledger_events(&repo, |ev| {
+            let spawns = ev
+                .iter()
+                .filter(|e| {
+                    e.action == "session.spawn" && e.session_id.as_deref() == Some(&child_id)
+                })
+                .count();
+            let cmds = ev.iter().filter(|e| e.action == "session.command").count();
+            spawns >= 1 && cmds >= 7
+        });
+
+        let spawn_row = events
+            .iter()
+            .find(|e| e.action == "session.spawn" && e.session_id.as_deref() == Some(&child_id))
+            .expect("session.spawn row for child shell");
+        assert_eq!(spawn_row.actor_kind, "agent");
+        let spawn_detail: Value =
+            serde_json::from_str(spawn_row.detail_json.as_deref().expect("spawn detail_json"))
+                .unwrap();
+        assert_eq!(spawn_detail["parent_session_id"], parent);
+        assert_eq!(spawn_detail["launcher"], "shell");
+
+        let cmds: Vec<&crate::ledger::LedgerEvent> = events
+            .iter()
+            .filter(|e| e.action == "session.command")
+            .collect();
+        assert!(
+            cmds.iter().all(|e| e.actor_kind == "agent"),
+            "all orchestrated commands must be ActorKind::Agent"
+        );
+
+        let spawn_cmd_row = cmds
+            .iter()
+            .find(|e| {
+                e.detail_json
+                    .as_deref()
+                    .is_some_and(|d| d.contains("\"operation\":\"spawn\""))
+                    && e.outcome == "ok"
+            })
+            .expect("spawn ok command row");
+        assert_eq!(spawn_cmd_row.session_id.as_deref(), Some(child_id.as_str()));
+        let obj = spawn_cmd_row.object.as_deref().unwrap_or_default();
+        assert!(
+            !obj.contains(secret),
+            "secret must be redacted before SQLite insert: {obj}"
+        );
+
+        assert!(
+            cmds.iter()
+                .any(|e| { e.outcome == "ok" && e.object.as_deref() == Some("echo send-ok") }),
+            "expected ok Send command row"
+        );
+        assert!(
+            cmds.iter()
+                .any(|e| { e.outcome == "ok" && e.object.as_deref() == Some("echo exec-ok") }),
+            "expected ok Exec command row"
+        );
+        assert!(
+            cmds.iter()
+                .any(|e| { e.outcome == "failed" && e.object.as_deref() == Some("(exit 7)") }),
+            "expected failed Exec command row for non-zero exit"
+        );
+        let blocked_count = cmds.iter().filter(|e| e.outcome == "blocked").count();
+        assert!(
+            blocked_count >= 3,
+            "expected blocked rows for Spawn, Send, and Exec denials, got {blocked_count}"
+        );
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
+
+    #[test]
+    fn spawn_and_exec_use_orchestrator_origin_and_preserve_human_input_and_prompt() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some("echo origin-spawn".into()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn child");
+        let child_id = spawned["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+
+        // Spawn's initial command must NOT stamp last_human_input_ms.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert_eq!(
+                rec.last_human_input_ms, None,
+                "Spawn initial command must use InputOrigin::Orchestrator"
+            );
+            assert!(
+                rec.last_agent_input_ms.is_some(),
+                "Spawn initial command should record last_agent_input_ms"
+            );
+        }
+
+        // Plant a standing human permission prompt on the child, then run Exec.
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            let mut tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tel.agent_prompt = Some(crate::terminal::AgentPrompt {
+                kind: "permission".into(),
+                detail: Some("Allow command?".into()),
+                since_ms: clock_ms(),
+            });
+        }
+
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: Some(child_id.clone()),
+                command: "echo origin-exec".into(),
+                cwd: None,
+                title: None,
+                split: Some(false),
+                timeout_ms: Some(5_000),
+                pattern: None,
+                max_lines: None,
+                keep_open: Some(true),
+            },
+        )
+        .expect("exec child");
+
+        {
+            let inner = state.orchestration.lock();
+            let rec = inner.sessions.get(&child_id).expect("child record");
+            assert_eq!(
+                rec.last_human_input_ms, None,
+                "Exec write must use InputOrigin::Orchestrator"
+            );
+            let tel = rec
+                .telemetry
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                tel.agent_prompt.is_some(),
+                "Exec write must not dismiss a standing human permission prompt"
+            );
+        }
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
+    }
+
+    #[test]
+    fn headless_ui_sink_records_ledger_and_exposes_parent_session_id_on_reconnect() {
+        let (_trusted, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = HeadlessOrchestrateUiSink;
+        let parent = "mcp-headless-client";
+
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: None,
+                caller_token: None,
+                external_caller_id: Some(parent.into()),
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some("echo headless-init".into()),
+                prompt: None,
+                title: Some("headless-worker".into()),
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: Some("hl-1".into()),
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("headless spawn");
+        let child_id = spawned["child_session_id"]
+            .as_str()
+            .expect("child_session_id")
+            .to_owned();
+
+        let events = wait_for_ledger_events(&repo, |ev| {
+            ev.iter()
+                .any(|e| e.action == "session.spawn" && e.session_id.as_deref() == Some(&child_id))
+                && ev.iter().any(|e| {
+                    e.action == "session.command" && e.session_id.as_deref() == Some(&child_id)
+                })
+        });
+        assert!(
+            events.iter().any(|e| {
+                e.action == "session.spawn"
+                    && e.session_id.as_deref() == Some(&child_id)
+                    && e.actor_kind == "agent"
+            }),
+            "headless spawn must record session.spawn as Agent"
+        );
+        assert!(
+            events.iter().any(|e| {
+                e.action == "session.command"
+                    && e.session_id.as_deref() == Some(&child_id)
+                    && e.actor_kind == "agent"
+                    && e.outcome == "ok"
+            }),
+            "headless spawn command must record session.command as Agent"
+        );
+
+        let listed = crate::terminal::list_sessions(&state).expect("list_sessions");
+        let child_listing = listed
+            .iter()
+            .find(|item| item.id == child_id)
+            .expect("active headless child must appear in list_sessions");
+        assert_eq!(child_listing.parent_session_id.as_deref(), Some(parent));
+        assert_eq!(child_listing.launcher.as_deref(), Some("shell"));
+
+        let _ = crate::terminal::kill_session(&state, &child_id, KillOrigin::Unspecified);
     }
 }

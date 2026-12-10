@@ -918,4 +918,10 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain('data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>');
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
+
+  it("includes orchestrated child shells in agentRowsHere and agentSessionsElsewhere via isSupervisedAgentSession", () => {
+    expect(source).toContain("isSupervisedAgentSession,");
+    expect(source).toContain(".filter((tab) => isSupervisedAgentSession(tab.launcher, tab.parentSessionId))");
+    expect(source).toContain("isSupervisedAgentSession(session.launcher, session.parentSessionId) &&");
+  });
 });
