@@ -4,6 +4,8 @@ export interface CoverageTotals {
   percentage: number;
 }
 
+export type CoverageCommandMode = "all" | "first_success";
+
 export interface CoverageFamilyStatus {
   family: string;
   languages: string[];
@@ -16,6 +18,8 @@ export interface CoverageFamilyStatus {
   tool_ready: boolean;
   tool_detail: string;
   duration_hint: string;
+  /** Execution mode for `suggested_commands`. Absent on older cached reports. */
+  command_mode?: CoverageCommandMode;
 }
 
 export interface CoverageArtifact {

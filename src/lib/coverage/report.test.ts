@@ -1101,3 +1101,43 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+it("joins sequential native and swift commands with 'then' instead of 'or'", () => {
+  const report = representativeReport();
+  report.families = [
+    family({
+      family: "native",
+      languages: ["C++"],
+      found: false,
+      command_mode: "all",
+      suggested_commands: [
+        "cmake -S . -B .gitpulse-cov",
+        "cmake --build .gitpulse-cov",
+      ],
+    }),
+    family({
+      family: "swift",
+      languages: ["Swift"],
+      found: false,
+      command_mode: "all",
+      suggested_commands: [
+        "swift test --enable-code-coverage",
+        "swift test --package-path SubPkg --enable-code-coverage",
+      ],
+    }),
+    family({
+      family: "javascript",
+      languages: ["TypeScript"],
+      found: false,
+      command_mode: "first_success",
+      suggested_commands: ["npm run coverage", "npx --no-install vitest run --coverage"],
+    }),
+  ];
+  const text = formatCoverageReport(report, "/repos/acme");
+  expect(text).toContain("run `cmake -S . -B .gitpulse-cov` then `cmake --build .gitpulse-cov`");
+  expect(text).toContain(
+    "run `swift test --enable-code-coverage` then `swift test --package-path SubPkg --enable-code-coverage`",
+  );
+  expect(text).toContain("run `npm run coverage` or `npx --no-install vitest run --coverage`");
+});
+

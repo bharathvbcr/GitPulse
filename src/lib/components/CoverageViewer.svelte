@@ -411,13 +411,14 @@
   );
   let missingPipelines = $derived.by<MissingCoveragePipeline[]>(() =>
     familyViews
+      .filter((view) => !view.found)
       .map((view) => view.pipeline)
       .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null),
   );
   /**
-   * The strip renders the families that still owe a report; the rest are
-   * summarised by count. Split here rather than in the template so the two
-   * halves cannot disagree about which family belongs to which.
+   * The strip renders the families that still owe a report; found families
+   * with planned commands get a Regenerate action, and any remaining found
+   * families are summarised by count.
    */
   let unfoundViews = $derived(familyViews.filter((view) => !view.found));
   let foundViews = $derived(familyViews.filter((view) => view.found));
@@ -428,6 +429,12 @@
    */
   let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
+  let regenerableFoundViews = $derived(
+    noCoverageFiles ? [] : foundViews.filter((view) => view.pipeline !== null),
+  );
+  let staticFoundViews = $derived(
+    noCoverageFiles ? [] : foundViews.filter((view) => view.pipeline === null),
+  );
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
   /**
@@ -1176,7 +1183,7 @@
 
   async function runCoverageFamily(familyName: string) {
     if (runningMissing || runningAll || anyScriptRunning || issueSubmitting) return;
-    const pipeline = missingPipelines.find((item) => item.family === familyName);
+    const pipeline = familyViews.find((view) => view.family === familyName)?.pipeline ?? null;
     if (!pipeline) return;
     runningMissing = true;
     const guard = beginOps();
@@ -1458,16 +1465,18 @@
      ready, so a chip can never stand in for a pipeline whose first step
      installs the tool the command needs. -->
 {#snippet commandChips(view: CoverageFamilyView)}
-  {#each view.commands as cmd (`${view.family}:${cmd}`)}
-    <button
-      type="button"
-      class="gp-btn min-w-0 max-w-full truncate font-mono"
-      data-size="sm"
-      title="Run with Manvi: {cmd}"
-      disabled={runControlsDisabled}
-      onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
-    >{cmd}</button>
-  {/each}
+  {#if !(view.family === "native" && view.pipeline?.mode === "all")}
+    {#each view.commands as cmd (`${view.family}:${cmd}`)}
+      <button
+        type="button"
+        class="gp-btn min-w-0 max-w-full truncate font-mono"
+        data-size="sm"
+        title="Run with Manvi: {cmd}"
+        disabled={runControlsDisabled}
+        onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
+      >{cmd}</button>
+    {/each}
+  {/if}
 {/snippet}
 
 
@@ -1663,13 +1672,13 @@
        whole strip carried no information and cost a band. The count moved
        into `unfoundViews`'s trailing summary, which keeps the found families
        and their expected paths one hover away. -->
-  {#if report && (stripFamilies.length > 0 || report.truncated || Object.keys(scriptStatuses).length > 0)}
+  {#if report && (stripFamilies.length > 0 || regenerableFoundViews.length > 0 || report.truncated || Object.keys(scriptStatuses).length > 0)}
     <div data-coverage-family-strip class="font-sans shrink-0">
       <!-- Wraps; it does not scroll. With `overflow-x-auto` a long reason on
            one family (Python's "No Python tests found …") pushed every family
            after it past the right edge, behind a scrollbar macOS hides, so the
            Rust row and its Run button were simply not on screen. -->
-      {#if stripFamilies.length > 0 || report.truncated}
+      {#if stripFamilies.length > 0 || regenerableFoundViews.length > 0 || report.truncated}
       <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
         {#each stripFamilies as view (view.family)}
           <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
@@ -1692,11 +1701,33 @@
             {@render commandChips(view)}
           </div>
         {/each}
-        {#if foundViews.length > 0}
+        {#each regenerableFoundViews as view (view.family)}
+          <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
+            <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
+            <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              title={view.durationHint || `Regenerate ${view.label} coverage artifacts with Manvi`}
+              disabled={runControlsDisabled}
+              onclick={() => void runCoverageFamily(view.family)}
+            >
+              {#if activeFamily === view.family}
+                <LoaderCircle size={11} class="animate-spin" />
+                Running…
+              {:else}
+                <RefreshCw size={10} />
+                Regenerate {view.label} coverage
+              {/if}
+            </button>
+          </div>
+        {/each}
+        {#if staticFoundViews.length > 0}
           <span
             class="shrink-0 text-faint"
-            title={foundViews.map((view) => `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`).join("\n")}
-          >{foundViews.length} other {foundViews.length === 1 ? "report" : "reports"} found</span>
+            title={staticFoundViews.map((view) => `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`).join("\n")}
+          >{staticFoundViews.length} other {staticFoundViews.length === 1 ? "report" : "reports"} found</span>
         {/if}
         {#if report.truncated}
           <!-- "scan capped" alone leaves the reader to assume the numbers on
@@ -1711,7 +1742,7 @@
       </div>
       {/if}
       {#if Object.keys(scriptStatuses).length > 0}
-        <div class="px-4 pb-1.5 space-y-0.5 max-h-24 overflow-auto {stripFamilies.length === 0 && !report.truncated ? 'pt-1.5' : ''}">
+        <div class="px-4 pb-1.5 space-y-0.5 max-h-24 overflow-auto {stripFamilies.length === 0 && regenerableFoundViews.length === 0 && !report.truncated ? 'pt-1.5' : ''}">
           {#if unsuccessfulScripts.length > 0}
             <div class="flex items-center justify-between gap-2 pb-0.5">
               <span class="gp-label">Unsuccessful coverage</span>
@@ -2063,14 +2094,14 @@
                     First installs: {#each setup as step, i (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{i < setup.length - 1 ? ", " : ""}{/each}
                   </p>
                 {/if}
-                {#if view.commands.length > 0}
+                {#if view.commands.length > 0 && !(view.family === "native" && view.pipeline?.mode === "all")}
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="text-meta text-textMuted shrink-0">Runs</span>
                     {@render commandChips(view)}
                   </div>
                 {:else}
                   <p class="text-meta text-textMuted">
-                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
+                    {setup.length > 0 ? "Then runs:" : "Runs:"} {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
                   </p>
                 {/if}
                 {#if view.durationHint}

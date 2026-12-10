@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  coverageCommandMode,
   coverageCommandsAreCumulative,
   coverageFamilyRunLabel,
   coverageFamilyViews,
@@ -184,7 +185,47 @@ describe("missingCoveragePipelines", () => {
     ]);
     expect(go[0]?.mode).toBe("all");
     expect(coverageCommandsAreCumulative("go")).toBe(true);
+    expect(coverageCommandsAreCumulative("native")).toBe(true);
+    expect(coverageCommandsAreCumulative("swift")).toBe(true);
     expect(coverageCommandsAreCumulative("javascript")).toBe(false);
+
+    // Explicit backend command_mode takes precedence over family name fallback.
+    expect(
+      coverageCommandMode(
+        family({ family: "javascript", command_mode: "all" }),
+      ),
+    ).toBe("all");
+    expect(
+      coverageCommandMode(
+        family({ family: "rust", command_mode: "first_success" }),
+      ),
+    ).toBe("first_success");
+
+    const native = missingCoveragePipelines([
+      family({
+        family: "native",
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -S . -B .gitpulse-cov",
+          "cmake --build .gitpulse-cov",
+          "ctest --test-dir .gitpulse-cov --output-on-failure",
+          "gcovr -r . .gitpulse-cov --lcov .gitpulse-cov/lcov.info",
+        ],
+      }),
+    ]);
+    expect(native[0]?.mode).toBe("all");
+
+    const swift = missingCoveragePipelines([
+      family({
+        family: "swift",
+        command_mode: "all",
+        suggested_commands: [
+          "swift test --enable-code-coverage",
+          "swift test --package-path SubPkg --enable-code-coverage",
+        ],
+      }),
+    ]);
+    expect(swift[0]?.mode).toBe("all");
   });
 
   it("does not invent setup when tool_ready is omitted", () => {
@@ -403,13 +444,23 @@ describe("coverageFamilyViews (one decision point)", () => {
     expect(ready.commands).toEqual([".venv/bin/python -m pytest --cov --cov-report=xml"]);
   });
 
-  it("offers nothing for a family that already has a report", () => {
-    const [view] = coverageFamilyViews([
-      family({ family: "go", found: true, tool_ready: true, suggested_commands: ["go test ./..."] }),
-    ]);
+  it("builds a regeneration pipeline for a found family while keeping missingCoveragePipelines limited to unfound families", () => {
+    const goFound = family({
+      family: "go",
+      found: true,
+      tool_ready: true,
+      command_mode: "all",
+      suggested_commands: ["go test ./... -coverprofile=coverage.out"],
+    });
+    const [view] = coverageFamilyViews([goFound]);
     expect(view.found).toBe(true);
-    expect(view.pipeline).toBeNull();
+    expect(view.pipeline).not.toBeNull();
+    expect(view.pipeline?.mode).toBe("all");
+    expect(view.pipeline?.steps).toEqual([
+      { family: "go", command: "go test ./... -coverprofile=coverage.out", kind: "generate" },
+    ]);
     expect(view.commands).toEqual([]);
+    expect(missingCoveragePipelines([goFound])).toEqual([]);
   });
 
   it("survives hostile family payloads without inventing an offer", () => {
