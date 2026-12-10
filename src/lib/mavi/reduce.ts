@@ -684,22 +684,32 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
   if (!json) return;
   const s = scratchOf(state);
   const type = str(json.type) ?? "";
-  if (type.startsWith("mavi_")) return onMavi(state, json);
+  if (type.startsWith("mavi_")) {
+    onMavi(state, json);
+    return;
+  }
   switch (type) {
     case "stream_event":
-      return onStreamEvent(state, json, s);
+      onStreamEvent(state, json, s);
+      return;
     case "assistant":
-      return onAssistant(state, json);
+      onAssistant(state, json);
+      return;
     case "user":
-      return onUser(state, json);
+      onUser(state, json);
+      return;
     case "control_request":
-      return onControlRequest(state, json);
+      onControlRequest(state, json);
+      return;
     case "control_cancel_request":
-      return onControlCancel(state, json);
+      onControlCancel(state, json);
+      return;
     case "result":
-      return onResult(state, json, s);
+      onResult(state, json, s);
+      return;
     case "system":
-      return onSystem(state, json, s);
+      onSystem(state, json, s);
+      return;
     case "rate_limit_event": {
       const status = str(obj(json.rate_limit_info)?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {

@@ -312,7 +312,7 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   const wanted = (): Partial<Record<ListenerKind, Registration>> => {
     const dismiss = config.dismiss ?? {};
     const pointer = dismiss.pointer ?? "pointerdown";
-    const escape = dismiss.escape ?? "none";
+    const escapeDismiss = dismiss.escape ?? "none";
     const registrations: Partial<Record<ListenerKind, Registration>> = {};
     if (pointer !== "none") {
       registrations.pointer = [pointer, onPointer, pointer === "pointerdown"];
@@ -320,8 +320,8 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
     if (dismiss.contextmenu) registrations.contextmenu = ["contextmenu", onContext, false];
     if (dismiss.scroll) registrations.scroll = ["scroll", onScroll, true];
     if (dismiss.resize) registrations.resize = ["resize", onResize, false];
-    if (escape !== "none") {
-      registrations.escape = ["keydown", onKey as EventListener, escape === "capture"];
+    if (escapeDismiss !== "none") {
+      registrations.escape = ["keydown", onKey as EventListener, escapeDismiss === "capture"];
     }
     return registrations;
   };

@@ -1,0 +1,81 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "ignoreUnknown": true,
+    "includes": [
+      "src/**/*.js",
+      "src/**/*.mjs",
+      "src/**/*.ts",
+      "src/**/*.tsx",
+      "scripts/**/*.js",
+      "scripts/**/*.mjs",
+      "scripts/**/*.ts",
+      "scripts/**/*.tsx",
+      "packages/waylode-core/**/*.js",
+      "packages/waylode-core/**/*.mjs",
+      "packages/waylode-core/**/*.ts",
+      "packages/waylode-core/**/*.tsx",
+      "apps/mobile/**/*.js",
+      "apps/mobile/**/*.mjs",
+      "apps/mobile/**/*.ts",
+      "apps/mobile/**/*.tsx",
+      "harness/**/*.js",
+      "harness/**/*.mjs",
+      "harness/**/*.ts",
+      "harness/**/*.tsx",
+      "tests/**/*.js",
+      "tests/**/*.mjs",
+      "tests/**/*.ts",
+      "tests/**/*.tsx",
+      "!**/*.svelte",
+      "!src/lib/motion/springs.generated.ts",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/build",
+      "!**/target",
+      "!**/coverage",
+      "!apps/mobile/.expo",
+      "!apps/mobile/android",
+      "!apps/mobile/ios"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120,
+    "lineEnding": "lf",
+    "includes": ["**", "!**/*.svelte"]
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "semicolons": "always",
+      "trailingCommas": "all"
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        "noNonNullAssertion": "off"
+      },
+      "suspicious": {
+        "noAssignInExpressions": "off",
+        "noControlCharactersInRegex": "off",
+        "noExportsInTest": "off",
+        "noTemplateCurlyInString": "off",
+        "useIterableCallbackReturn": "off"
+      }
+    }
+  },
+  "assist": {
+    "enabled": false
+  }
+}

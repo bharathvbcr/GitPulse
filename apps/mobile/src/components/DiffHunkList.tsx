@@ -61,20 +61,27 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
       <Text style={styles.code} numberOfLines={0}>
         {line.type !== "meta" && line.type !== "hdr" ? prefix : ""}
         {line.segments
-          ? line.segments.map((seg, idx) => (
-              <Text
-                key={idx}
-                style={
-                  seg.kind === "Added"
-                    ? styles.wordAdd
-                    : seg.kind === "Removed"
-                      ? styles.wordDel
-                      : undefined
-                }
-              >
-                {seg.text}
-              </Text>
-            ))
+          ? (() => {
+              let offset = 0;
+              return line.segments.map((seg) => {
+                const start = offset;
+                offset += seg.text.length;
+                return (
+                  <Text
+                    key={`${start}-${seg.kind}`}
+                    style={
+                      seg.kind === "Added"
+                        ? styles.wordAdd
+                        : seg.kind === "Removed"
+                          ? styles.wordDel
+                          : undefined
+                    }
+                  >
+                    {seg.text}
+                  </Text>
+                );
+              });
+            })()
           : line.content}
       </Text>
     </View>

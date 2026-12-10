@@ -367,7 +367,7 @@ export function extractSubtasksFromContent(
         continue;
       }
     }
-    const tail = item?.raw.at(-1)!.trim() ?? "";
+    const tail = item?.raw.at(-1)?.trim() ?? "";
     if (item && kind === null && !isListLine(trimmed) && !/[.!?]$/.test(tail) && carriesOn(tail, trimmed)) {
       // Hard-wrapped at the margin, as mail and terminals paste a long item.
       // An item that ended its sentence takes nothing more: merging the next

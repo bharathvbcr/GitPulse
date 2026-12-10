@@ -65,6 +65,8 @@ function body(source: string, from: number): string {
 function wireShapedTypesIn(source: string): string[] {
   const found: string[] = [];
   for (const match of source.matchAll(DECLARATION)) {
+    const after = (match.index ?? 0) + match[0].length;
+    if (match[0].endsWith("=") && !/^\s*\{/.test(source.slice(after))) continue;
     const fields = new Set(
       [...body(source, match.index ?? 0).matchAll(/^\s*(\w+_\w+)\s*\??\s*:/gm)].map((f) => f[1]),
     );

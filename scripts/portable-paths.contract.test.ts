@@ -24,7 +24,7 @@ const SKIP = new Set(["node_modules", "dist", ".git", "coverage", "target"]);
 const SOURCE = /\.(ts|mts|cts|mjs|cjs|js|svelte)$/;
 
 function sourceFiles(dir: string): string[] {
-  let entries;
+  let entries: string[];
   try {
     entries = readdirSync(dir);
   } catch {

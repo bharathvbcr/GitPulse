@@ -126,7 +126,7 @@
     <div class="min-w-0 flex-1">
       <p class="text-meta leading-snug">
         This repository was approved before Waylode covered worktrees, so only its main
-        checkout can be read. The others are left out of comparisons and collision checks.
+        worktree can be read. The others are left out of comparisons and collision checks.
       </p>
       <button
         type="button"

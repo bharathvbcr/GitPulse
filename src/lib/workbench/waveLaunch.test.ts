@@ -342,7 +342,7 @@ describe("a wave end to end against a fake sidecar", () => {
     expect(done.members.find((m) => m.taskId === "a")!.phase).toBe("held");
     expect(done.attempted).toEqual(expect.arrayContaining(["a", "b"]));
     const first = w.persisted.find((r) => r.members.some((m) => m.taskId === "a" && m.phase === "held"));
-    expect(first?.members.find((m) => m.taskId === "a")!.detail).toBe("Not launched: the host is under load");
+    expect(first?.members.find((m) => m.taskId === "a")?.detail).toBe("Not launched: the host is under load");
   });
 
   it("holds a run that exited non-zero or was cancelled, without verifying it", async () => {

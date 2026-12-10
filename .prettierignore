@@ -1,0 +1,10 @@
+node_modules/
+dist/
+build/
+target/
+coverage/
+src-tauri/
+apps/mobile/.expo/
+apps/mobile/android/
+apps/mobile/ios/
+src/lib/components/Logo.svelte

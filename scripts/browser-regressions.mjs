@@ -675,12 +675,12 @@ export function failedCheckNames(result, rows, minRows = MIN_VERDICT_ROWS) {
  * @param {string} message
  */
 export function annotation(title, message) {
-  const escape = (/** @type {string} */ text, /** @type {boolean} */ property) => {
+  const escapeAnnotation = (/** @type {string} */ text, /** @type {boolean} */ property) => {
     let out = text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
     if (property) out = out.replace(/:/g, "%3A").replace(/,/g, "%2C");
     return out;
   };
-  return `::error title=${escape(title, true)}::${escape(message, false)}`;
+  return `::error title=${escapeAnnotation(title, true)}::${escapeAnnotation(message, false)}`;
 }
 
 /** `--all` derives the run from BROWSER_HARNESSES so a new harness is guarded the

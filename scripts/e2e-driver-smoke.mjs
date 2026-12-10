@@ -826,6 +826,9 @@ async function runSmoke(opts) {
   };
 
   let exitCode = 0;
+  /** @type {unknown} */
+  let cleanupError;
+  let hasCleanupError = false;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let overallTimer;
   const overallTimeout = new Promise((_, reject) => {
@@ -1258,11 +1261,13 @@ async function runSmoke(opts) {
         if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
           console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
         } else {
-          throw error;
+          cleanupError = error;
+          hasCleanupError = true;
         }
       }
     }
   }
+  if (hasCleanupError) throw cleanupError;
   return exitCode;
 }
 

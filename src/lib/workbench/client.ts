@@ -402,6 +402,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
+// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: check:types requires exported interface WorkbenchError alongside class WorkbenchError
 export class WorkbenchError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
@@ -1060,7 +1061,7 @@ export async function putTask(input: Record<string, unknown>): Promise<Task> {
 export async function putWorkspace(input: Record<string, unknown>): Promise<Workspace> { return record(await request("workspaces.put", input), workspace); }
 
 function mutationOk(response: unknown): void {
-  if (object(response).ok !== true) return invalid();
+  if (object(response).ok !== true) invalid();
 }
 
 /** Both task action callers share the same deletion receipt validation. */

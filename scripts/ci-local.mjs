@@ -179,6 +179,20 @@ export const GATES = [
     covers: ["bun run check:brand-assets"],
   },
   {
+    id: "frontend-lint",
+    name: "Frontend lint (Biome)",
+    program: "bun",
+    args: ["run", "lint"],
+    covers: ["bun run lint"],
+  },
+  {
+    id: "frontend-format",
+    name: "Frontend format check (Biome + Prettier)",
+    program: "bun",
+    args: ["run", "format:check"],
+    covers: ["bun run format:check"],
+  },
+  {
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are

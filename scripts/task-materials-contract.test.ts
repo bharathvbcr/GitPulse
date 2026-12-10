@@ -24,12 +24,12 @@ describe("Tasks material coverage", () => {
 
   it("keeps the workspace save bar in sheet chrome instead of a sticky overlay", () => {
     const source = read("WorkspaceEditor");
-    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\{([^}]*)\}/)?.[1];
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\s*\{([^}]*)\}/)?.[1];
+    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\s*\{([^}]*)\}/)?.[1];
     expect(header).toBeDefined();
     expect(footer).toBeDefined();
-    expect(header).not.toContain("position:sticky");
-    expect(footer).not.toContain("position:sticky");
+    expect(header).not.toMatch(/position:\s*sticky/);
+    expect(footer).not.toMatch(/position:\s*sticky/);
     expect(footer).not.toMatch(/background(?:-color)?:/);
     expect(source).toContain('class="sheet-body"');
     expect(source).toMatch(/<\/div>\s*<footer>/);
@@ -44,9 +44,9 @@ describe("Tasks material coverage", () => {
 
   it("keeps the task save bar in sheet chrome instead of an opaque sticky overlay", () => {
     const source = read("TaskEditor");
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\s*\{([^}]*)\}/)?.[1];
     expect(footer).toBeDefined();
-    expect(footer).not.toContain("position:sticky");
+    expect(footer).not.toMatch(/position:\s*sticky/);
     expect(footer).not.toMatch(/background(?:-color)?:/);
     expect(source).toContain('form="task-editor-form-{id}"');
     expect(source).toMatch(/<TaskAgentPanel[\s\S]*?<\/div>\s*\{\/if\}\s*<\/div>\s*<footer>/);

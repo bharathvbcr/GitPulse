@@ -190,7 +190,7 @@ describe("native workbench boundary", () => {
     const settings = { ok: true, provider: "local", model: "qwen", model_source: "env", providers: ["local"] };
     native.mockResolvedValueOnce(JSON.stringify(settings));
     expect(await enhancementConfiguration(selection)).toMatchObject({ model: "qwen", model_source: "env" });
-    expect(JSON.parse(String((native.mock.calls[0]?.[1] as { input: string }).input))).toEqual({ model: selection });
+    expect(JSON.parse(String((native.mock.calls[0]?.[1] as { input: string } | undefined)?.input))).toEqual({ model: selection });
 
     const proposal = {
       id: "e", revision: 2, updated_at: 140, created_at: 135, expires_at: 255, task_id: item.id,
@@ -201,14 +201,14 @@ describe("native workbench boundary", () => {
     };
     native.mockResolvedValueOnce(JSON.stringify({ ok: true, item: proposal }));
     await changeEnhancement("enhancements.generate", { id: "e", request_id: "r", expected_revision: 1, ...selectionWire(selection) });
-    expect(JSON.parse(String((native.mock.calls[1]?.[1] as { input: string }).input))).toMatchObject({
+    expect(JSON.parse(String((native.mock.calls[1]?.[1] as { input: string } | undefined)?.input))).toMatchObject({
       id: "e", request_id: "r", expected_revision: 1, model: selection,
     });
   });
 });
 
 describe("schema 11 board calls", () => {
-  const sent = (call = 0) => JSON.parse(String((native.mock.calls[call]?.[1] as { input: string }).input));
+  const sent = (call = 0) => JSON.parse(String((native.mock.calls[call]?.[1] as { input: string } | undefined)?.input));
   const source = (id: string, outcome: string, detail: string | null = null) => ({ task_id: id, item_id: id, title: `Task ${id}`, outcome, copied_revision: 1, detail });
 
   it("sends the board read's filter and refuses a page that ignored it", async () => {

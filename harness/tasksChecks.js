@@ -286,7 +286,6 @@ mockIPC(async (cmd, args) => {
     }
     case "enhancements.wake": case "enhancements.worker": return JSON.stringify({ok:true, state:"disabled", reason:"", task_id:"", proposal_id:"", next_check_at:0});
     case "attention.list": return JSON.stringify(page(attentionRows));
-    case "runs.list": return JSON.stringify(page([]));
     // What Manvi's verification says about a card, as the host reads it from the
     // store. `verdicts` holds the cards that have one; every other card is "none".
     case "verifications.board": {

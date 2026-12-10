@@ -111,6 +111,14 @@ bun run test -- scripts/architecture-docs-contract.test.ts scripts/documented-co
 bun run ci:local
 ```
 
+For quick frontend lint and formatting checks while iterating:
+
+```sh
+bun run lint          # Biome static lint across JS/TS/TSX/MJS
+bun run format:check  # Biome + Prettier (.svelte) formatting check
+bun run format        # Auto-format JS/TS/TSX/MJS with Biome and .svelte with Prettier
+```
+
 This validates the current host. Run it before opening a pull request; the
 platform jobs in `.github/workflows/ci.yml` and `.github/workflows/coverage.yml`
 must still pass on their respective operating systems.
@@ -262,6 +270,8 @@ flowchart TD
 | Command | Purpose |
 | --- | --- |
 | `bun run check` | Runs `svelte-check` (TypeScript 6 compatibility API for Svelte) and stable TypeScript 7 `tsc` type validation on `tsconfig.node.json` |
+| `bun run lint` | Runs Biome static lint rules across `.js`, `.mjs`, `.ts`, and `.tsx` files in `src/`, `scripts/`, `packages/waylode-core/`, `apps/mobile/`, `harness/`, and `tests/` |
+| `bun run format:check` | Verifies formatting with Biome (JS/TS/TSX/MJS) and Prettier + `prettier-plugin-svelte` (`.svelte`); run `bun run format` to apply formatting |
 | `bun run test` | Runs the Vitest frontend unit and integration test suite (2,000+ tests) |
 | `bun run test:tz` | Runs local-time frontend tests (due dates, pulse metrics, commit cadence) across `America/New_York`, `Pacific/Auckland`, and `Asia/Kolkata` to catch timezone and DST regressions |
 | `bun run gusset:check` | Runs `go/cmd/gusset-check` (`Go 1.27.4`) against DevCouncil's umbrella archive when sibling `DevCouncil` and `gusset` checkouts are present |

@@ -5,7 +5,7 @@
  * too; this only says so before the save).
  */
 import type { DiskGuard, InputMode, Rule, Snapshot, Thresholds } from "../stores/hostLoadStore";
-import { valueOf } from "./hostLoad";
+import { readingValue } from "./hostLoad";
 
 /** The inputs that have a row of their own; the disk guards have theirs below. */
 export type InputId = Exclude<keyof Thresholds, "disk_auto" | "disk_guard">;
@@ -135,33 +135,33 @@ export function liveReading(id: InputId, snapshot: Snapshot | null): string | nu
   };
   switch (id) {
     case "swap": {
-      const used = valueOf(host.swap_used);
-      const memory = valueOf(host.memsize);
+      const used = readingValue(host.swap_used);
+      const memory = readingValue(host.memsize);
       if (used === null || memory === null || memory === 0) return gap(used === null ? host.swap_used : host.memsize);
       return `now ${(used / memory).toFixed(2)}x`;
     }
     case "compressor_segments": {
-      const segments = valueOf(host.compressor_segments);
+      const segments = readingValue(host.compressor_segments);
       if (segments === null) return gap(host.compressor_segments);
       if (segments.limit === 0) return "unreadable";
       return `now ${(segments.total / segments.limit).toFixed(2)}`;
     }
     case "load": {
-      const load = valueOf(host.load);
-      const cores = valueOf(host.cores);
+      const load = readingValue(host.load);
+      const cores = readingValue(host.cores);
       if (load === null || cores === null || cores.logical === 0) return gap(load === null ? host.load : host.cores);
       return `now ${(load[0] / cores.logical).toFixed(2)}`;
     }
     case "thermal": {
-      const state = valueOf(host.thermal);
+      const state = readingValue(host.thermal);
       return state === null ? gap(host.thermal) : `now ${state}`;
     }
     case "battery": {
-      const power = valueOf(host.power);
+      const power = readingValue(host.power);
       return power === null ? gap(host.power) : power === "battery" ? "now on battery" : "now on mains power";
     }
     case "disk": {
-      const free = valueOf(host.free_disk);
+      const free = readingValue(host.free_disk);
       return free === null ? gap(host.free_disk) : `now ${(free / GIB).toFixed(1)} GiB`;
     }
   }

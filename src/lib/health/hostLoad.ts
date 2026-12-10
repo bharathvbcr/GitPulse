@@ -31,7 +31,7 @@ import type {
 } from "../stores/hostLoadStore";
 
 /** The value of a reading, or `null` for any reason there is none. */
-export function valueOf<T>(reading: Reading<T> | null | undefined): T | null {
+export function readingValue<T>(reading: Reading<T> | null | undefined): T | null {
   return reading && reading.status === "value" ? reading.value : null;
 }
 
@@ -319,7 +319,7 @@ export interface FastestWriter {
 export function fastestWriter(sessions: AgentSession[], truncated: boolean): FastestWriter | null {
   let best: { session: AgentSession; rate: number } | null = null;
   for (const session of sessions) {
-    const rate = valueOf(session.write_rate);
+    const rate = readingValue(session.write_rate);
     if (rate === null || rate < FASTEST_WRITER_MIN_RATE) continue;
     if (best === null || rate > best.rate || (rate === best.rate && session.pid < best.session.pid)) {
       best = { session, rate };

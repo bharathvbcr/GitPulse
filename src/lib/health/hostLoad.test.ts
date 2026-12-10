@@ -24,7 +24,7 @@ import {
   refusalNotice,
   sensorStateLabel,
   statusChip,
-  valueOf,
+  readingValue,
 } from "./hostLoad";
 
 const pulse = (over: Partial<HostLoadPulse> = {}): HostLoadPulse => ({
@@ -75,8 +75,8 @@ describe("host-load wording", () => {
     expect(describeReading({ status: "unavailable", value: "not_yet" }, bytes)).toBe("pending");
     expect(describeReading({ status: "unavailable", value: "unsupported" }, bytes)).toBe("not measured here");
     expect(describeReading(null, bytes)).toBe("couldn't read");
-    expect(valueOf({ status: "unavailable", value: "failed" })).toBeNull();
-    expect(valueOf({ status: "value", value: 7 })).toBe(7);
+    expect(readingValue({ status: "unavailable", value: "failed" })).toBeNull();
+    expect(readingValue({ status: "value", value: 7 })).toBe(7);
   });
 
   it("names the sensor state and its age", () => {
