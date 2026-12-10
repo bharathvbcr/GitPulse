@@ -282,7 +282,6 @@
     PanelLeftOpen,
     PictureInPicture2,
     Send,
-    Trash2,
     WrapText,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
@@ -394,6 +393,16 @@
     type AddReviewCommentInput,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
+  import {
+    commentsForAnchoredLine,
+    composerTargetFromLine,
+    composerTargetFromSelection,
+    countReviewCommentsByFile,
+    type CommentComposerTarget,
+    type LineAnchor,
+  } from "../diff/reviewCommentAnchor";
+  import ReviewCommentComposer from "./diff/ReviewCommentComposer.svelte";
+  import ReviewCommentsDrawer from "./diff/ReviewCommentsDrawer.svelte";
   import { toastStore } from "../stores/toastStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import { isMacOS } from "../platform";
@@ -1117,30 +1126,13 @@
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
-  const reviewCommentsByFile = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const c of reviewComments) {
-      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
-    }
-    return counts;
-  });
-  let commentComposer = $state<{
-    filePath: string;
-    startLine: number;
-    endLine: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null>(null);
+  const reviewCommentsByFile = $derived(countReviewCommentsByFile(reviewComments));
+  let commentComposer = $state<CommentComposerTarget | null>(null);
   let commentDraftNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
 
-  function lineAnchorInfo(index: number): {
-    filePath: string;
-    lineNumber: number;
-    side: ReviewCommentSide;
-    snippet: string;
-  } | null {
+  function lineAnchorInfo(index: number): LineAnchor | null {
     const line = lines[index];
     if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
     const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
@@ -1154,32 +1146,17 @@
   function openCommentForLine(index: number): void {
     const info = lineAnchorInfo(index);
     if (!info) return;
-    commentComposer = {
-      filePath: info.filePath,
-      startLine: info.lineNumber,
-      endLine: info.lineNumber,
-      side: info.side,
-      snippet: info.snippet,
-    };
+    commentComposer = composerTargetFromLine(info);
     commentDraftNote = "";
   }
 
   function openCommentForSelection(): void {
     if (selectedLines.size === 0) return;
     const indices = [...selectedLines].sort((a, b) => a - b);
-    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
-    if (infos.length === 0) return;
-    const first = infos[0];
-    const sameFile = infos.filter((i) => i.filePath === first.filePath);
-    const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
-    const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
-    commentComposer = {
-      filePath: first.filePath,
-      startLine,
-      endLine,
-      side: first.side,
-      snippet: sameFile.map((i) => i.snippet).join("\n"),
-    };
+    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is LineAnchor => v !== null);
+    const target = composerTargetFromSelection(infos);
+    if (!target) return;
+    commentComposer = target;
     commentDraftNote = "";
   }
 
@@ -1203,13 +1180,7 @@
     if (reviewComments.length === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return commentsForAnchoredLine(reviewComments, info.filePath, info.lineNumber, info.side).length;
   }
 
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
@@ -3084,124 +3055,48 @@
 
   <!-- Anchored comment composer -->
   {#if commentComposer}
-    <div
-      class="shrink-0 bg-surface px-3 py-2.5 font-sans text-xs space-y-2"
-      data-testid="diff-comment-composer"
+    <ReviewCommentComposer
+      target={commentComposer}
+      bind:note={commentDraftNote}
+      onSubmit={submitReviewComment}
+      onCancel={() => (commentComposer = null)}
+    />
+  {/if}
+
+  <!-- Review comments drawer across files -->
+  {#if commentsDrawerOpen && reviewComments.length > 0}
+    <ReviewCommentsDrawer
+      comments={reviewComments}
+      onRemove={(id) => reviewCommentsStore.remove(reviewScopeKey, id)}
+      onClearAll={() => {
+        reviewCommentsStore.clearScope(reviewScopeKey);
+        commentsDrawerOpen = false;
+      }}
     >
-      <div class="flex items-center justify-between gap-2">
-        <span class="font-mono text-meta text-accent">
-          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
-        </span>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="ghost"
-          data-size="sm"
-          onclick={() => (commentComposer = null)}
-        >
-          Cancel
-        </button>
-      </div>
-      {#if commentComposer.snippet}
-        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
-      {/if}
-      <textarea
-        class="gp-field-multi w-full min-h-14 font-sans text-xs"
-        placeholder="Write review feedback for the agent…"
-        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
-        bind:value={commentDraftNote}
-        onkeydown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-            e.preventDefault();
-            submitReviewComment();
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            commentComposer = null;
-          }
-        }}
-      ></textarea>
-      <div class="flex items-center justify-end gap-2">
+      {#snippet actions()}
         <button
           type="button"
           class="gp-btn"
           data-variant="primary"
           data-size="sm"
-          disabled={!commentDraftNote.trim()}
-          data-testid="diff-comment-submit"
-          onclick={submitReviewComment}
+          disabled={sendingReviewComments}
+          onclick={() => void sendReviewComments("terminal")}
         >
-          Add comment
+          <Send size={12} />
+          <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
         </button>
-      </div>
-    </div>
-  {/if}
-
-  <!-- Review comments drawer across files -->
-  {#if commentsDrawerOpen && reviewComments.length > 0}
-    <div
-      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
-      data-testid="diff-review-comments-drawer"
-    >
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <span class="font-semibold text-textPrimary">
-          Anchored review comments ({reviewComments.length})
-        </span>
-        <div class="flex items-center gap-1.5">
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            onclick={() => void sendReviewComments("terminal")}
-          >
-            <Send size={12} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            disabled={sendingReviewComments}
-            data-testid="diff-send-review-comments-mavi"
-            onclick={() => void sendReviewComments("mavi")}
-          >
-            Send to Mavi
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-variant="ghost"
-            data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
-          >
-            Clear all
-          </button>
-        </div>
-      </div>
-      {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
-            </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
-          </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
-        </div>
-      {/each}
-    </div>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={sendingReviewComments}
+          data-testid="diff-send-review-comments-mavi"
+          onclick={() => void sendReviewComments("mavi")}
+        >
+          Send to Mavi
+        </button>
+      {/snippet}
+    </ReviewCommentsDrawer>
   {/if}
 
   <!-- Selection bar: only the action that applies to this side of the index. -->
