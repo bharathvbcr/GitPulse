@@ -13,9 +13,14 @@
 //! Claude Code tab with `--resume <id>` in the attempt's checkout.
 
 use super::{query, terminal_command::is_canonical_uuid, WorkbenchError, WorkbenchState};
+use notify::{Event as NotifyEvent, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// How many of Claude Code's per-project directories one answer will look in.
 /// One per checkout it has ever run in; a host past this is answered "could
@@ -970,12 +975,73 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
         let shown: String = bad.chars().take(64).collect();
         return Err(format!("{shown:?} is not a valid session id."));
     }
-    let configs = claude_config_dirs();
-    let agy_homes = antigravity_homes();
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    transcripts_with_index(global_transcript_index(), session_ids)
+}
+
+/// Resolves transcript presence for `session_ids` using `index` without
+/// scanning project directories when `index`'s filesystem watcher is healthy.
+pub(crate) fn transcripts_with_index(
+    index: &TranscriptIndex,
+    session_ids: &[String],
+) -> Result<Vec<ConversationTranscript>, String> {
+    if session_ids.len() > MAX_TRANSCRIPT_QUERIES {
+        return Err(format!(
+            "At most {MAX_TRANSCRIPT_QUERIES} conversations can be checked at once."
+        ));
+    }
+    if let Some(bad) = session_ids.iter().find(|id| !is_canonical_uuid(id)) {
+        let shown: String = bad.chars().take(64).collect();
+        return Err(format!("{shown:?} is not a valid session id."));
+    }
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snap = index.snapshot();
+    if !snap.degraded {
+        return Ok(session_ids
+            .iter()
+            .map(|session| {
+                let claude_res = snap.lookup_claude_transcript(session);
+                let found = match claude_res {
+                    Transcript::Found => Transcript::Found,
+                    _ if !snap.has_antigravity_homes => claude_res,
+                    _ => match snap.lookup_antigravity(session) {
+                        Transcript::Found => Transcript::Found,
+                        Transcript::Absent => claude_res,
+                        agy_unknown @ Transcript::Unknown(_) => {
+                            if matches!(claude_res, Transcript::Absent) {
+                                agy_unknown
+                            } else {
+                                claude_res
+                            }
+                        }
+                    },
+                };
+                answer(session, found)
+            })
+            .collect());
+    }
+    // Degraded watcher fallback: probe directories on demand, preserving
+    // `Transcript::Unknown` whenever a watched store cannot be read.
+    let configs = (index.inner.roots.claude_dirs)();
+    let agy_homes = (index.inner.roots.antigravity_homes)();
     Ok(session_ids
         .iter()
         .map(|session| {
-            let claude_res = search_claude_configs(&configs, session);
+            let claude_res = locate_claude_transcript_in_counted(
+                &configs,
+                session,
+                None,
+                &index.inner.read_dir_count,
+            );
+            let claude_res = match claude_res {
+                ClaudeTranscriptLocation::Found { .. } => Transcript::Found,
+                ClaudeTranscriptLocation::Absent => Transcript::Absent,
+                ClaudeTranscriptLocation::Unknown(why) => Transcript::Unknown(why),
+            };
             let found = match claude_res {
                 Transcript::Found => Transcript::Found,
                 _ if agy_homes.is_empty() => claude_res,
@@ -994,6 +1060,1016 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
             answer(session, found)
         })
         .collect())
+}
+
+/// Upper bound on top-level filesystem watch registrations held by one
+/// [`TranscriptIndex`]. Exceeding it degrades cleanly to on-demand probing
+/// rather than exhausting OS watch descriptors.
+const MAX_WATCH_ROOTS: usize = 128;
+
+/// Quiet window before running a full resync after watcher queue overflow or
+/// `$HOME/.claude-accounts` changes.
+const RESYNC_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Immutable point-in-time snapshot of all indexed Claude Code and Antigravity
+/// transcripts. Served lock-free on terminal lifecycle hot paths.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TranscriptIndexSnapshot {
+    /// Canonical lowercase session UUID -> `(project_dir_name, file_path)`.
+    claude: HashMap<String, Vec<(String, PathBuf)>>,
+    /// Canonical lowercase session UUID -> non-empty readable `.db`/`.pb` paths.
+    antigravity: HashMap<String, Vec<PathBuf>>,
+    /// Error from Claude config dir discovery or `projects` scan (including
+    /// `> MAX_PROJECTS`). Returned as `Transcript::Unknown` on cache miss.
+    claude_error: Option<String>,
+    /// Whether at least one Claude config directory was discovered.
+    has_claude_dirs: bool,
+    /// Error from Antigravity `conversations` scan. Returned as
+    /// `Transcript::Unknown` on cache miss.
+    antigravity_error: Option<String>,
+    /// Whether at least one Antigravity home directory was discovered.
+    has_antigravity_homes: bool,
+    /// Monotonic generation bumped whenever the indexed transcript set changes.
+    pub(crate) generation: u64,
+    /// True when the OS filesystem watcher could not be initialized, hit watch
+    /// limits, or reported an unrecoverable watch error. Callers fall back to
+    /// on-demand probing while degraded.
+    pub(crate) degraded: bool,
+    /// Diagnostic reason when `degraded` is true.
+    pub(crate) degraded_reason: Option<String>,
+}
+
+impl TranscriptIndexSnapshot {
+    pub(crate) fn lookup_claude(
+        &self,
+        session: &str,
+        checkout: Option<&Path>,
+    ) -> ClaudeTranscriptLocation {
+        let key = session.trim().to_ascii_lowercase();
+        if let Some(entries) = self.claude.get(&key) {
+            if !entries.is_empty() {
+                if checkout.is_none() {
+                    return ClaudeTranscriptLocation::Found {
+                        path: entries[0].1.clone(),
+                        in_checkout_project: true,
+                    };
+                }
+                let want_projects = checkout_project_names(checkout);
+                if let Some((_, path)) = entries
+                    .iter()
+                    .find(|(dir_name, _)| want_projects.iter().any(|w| w == dir_name))
+                {
+                    return ClaudeTranscriptLocation::Found {
+                        path: path.clone(),
+                        in_checkout_project: true,
+                    };
+                }
+                return ClaudeTranscriptLocation::Found {
+                    path: entries[0].1.clone(),
+                    in_checkout_project: false,
+                };
+            }
+        }
+        if let Some(err) = &self.claude_error {
+            return ClaudeTranscriptLocation::Unknown(err.clone());
+        }
+        if !self.has_claude_dirs {
+            return ClaudeTranscriptLocation::Unknown(
+                "no home directory to find Claude Code's in".into(),
+            );
+        }
+        ClaudeTranscriptLocation::Absent
+    }
+
+    pub(crate) fn lookup_claude_transcript(&self, session: &str) -> Transcript {
+        match self.lookup_claude(session, None) {
+            ClaudeTranscriptLocation::Found { .. } => Transcript::Found,
+            ClaudeTranscriptLocation::Absent => Transcript::Absent,
+            ClaudeTranscriptLocation::Unknown(why) => Transcript::Unknown(why),
+        }
+    }
+
+    pub(crate) fn lookup_antigravity(&self, session: &str) -> Transcript {
+        let key = session.trim().to_ascii_lowercase();
+        if self
+            .antigravity
+            .get(&key)
+            .is_some_and(|paths| !paths.is_empty())
+        {
+            return Transcript::Found;
+        }
+        if let Some(err) = &self.antigravity_error {
+            return Transcript::Unknown(err.clone());
+        }
+        if !self.has_antigravity_homes {
+            return Transcript::Unknown("no home directory to find Antigravity's in".into());
+        }
+        Transcript::Absent
+    }
+
+    pub(crate) fn lookup_provider(&self, provider: &str, session: &str) -> Transcript {
+        if provider == "agy" || provider == "antigravity" {
+            self.lookup_antigravity(session)
+        } else {
+            self.lookup_claude_transcript(session)
+        }
+    }
+}
+
+/// Directory discovery callbacks for [`TranscriptIndex`], injected in tests and
+/// bound to process environment in production.
+pub(crate) struct TranscriptIndexRoots {
+    pub(crate) claude_dirs: Arc<dyn Fn() -> ClaudeConfigDirs + Send + Sync>,
+    pub(crate) antigravity_homes: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
+    pub(crate) home_dir: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+}
+
+impl TranscriptIndexRoots {
+    pub(crate) fn system() -> Self {
+        Self {
+            claude_dirs: Arc::new(claude_config_dirs),
+            antigravity_homes: Arc::new(antigravity_homes),
+            home_dir: Arc::new(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+                    .map(PathBuf::from)
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct WatchedRoots {
+    /// Both raw and canonicalized `<config_dir>/projects` directories.
+    claude_projects: Vec<PathBuf>,
+    /// Both raw and canonicalized `<config_dir>` directories.
+    claude_configs: Vec<PathBuf>,
+    /// Both raw and canonicalized `<agy_home>/conversations` directories.
+    agy_conversations: Vec<PathBuf>,
+    /// Both raw and canonicalized `<agy_home>` directories.
+    agy_homes: Vec<PathBuf>,
+    /// Both raw and canonicalized `$HOME` directories (for `.claude-accounts` / `.claude-*`).
+    home_dirs: Vec<PathBuf>,
+}
+
+impl WatchedRoots {
+    fn from_discovery(
+        configs: &ClaudeConfigDirs,
+        agy_homes: &[PathBuf],
+        home: Option<&Path>,
+    ) -> Self {
+        let mut out = Self::default();
+        for dir in &configs.dirs {
+            push_raw_and_canon(&mut out.claude_configs, dir);
+            push_raw_and_canon(&mut out.claude_projects, &dir.join("projects"));
+        }
+        for home_dir in agy_homes {
+            push_raw_and_canon(&mut out.agy_homes, home_dir);
+            push_raw_and_canon(&mut out.agy_conversations, &home_dir.join("conversations"));
+        }
+        if let Some(h) = home {
+            push_raw_and_canon(&mut out.home_dirs, h);
+        }
+        out
+    }
+}
+
+fn push_raw_and_canon(list: &mut Vec<PathBuf>, path: &Path) {
+    if !list.iter().any(|p| p == path) {
+        list.push(path.to_path_buf());
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if !list.iter().any(|p| p == &canon) {
+            list.push(canon);
+        }
+    }
+}
+
+enum WatcherMsg {
+    Event(notify::Result<NotifyEvent>),
+    Shutdown,
+}
+
+struct TranscriptIndexInner {
+    snapshot: RwLock<Arc<TranscriptIndexSnapshot>>,
+    watched_roots: RwLock<WatchedRoots>,
+    listeners: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    roots: TranscriptIndexRoots,
+    read_dir_count: AtomicUsize,
+    resync_count: AtomicUsize,
+}
+
+impl TranscriptIndexInner {
+    fn notify_listeners(&self) {
+        let listeners = {
+            let guard = self
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.clone()
+        };
+        for listener in listeners {
+            listener();
+        }
+    }
+}
+
+/// Notify-driven in-memory index of Claude Code and Antigravity conversation
+/// transcripts.
+///
+/// Performs one bounded initial scan of Claude Code config directories and
+/// Antigravity homes, then keeps the in-memory map updated incrementally via
+/// OS filesystem events (`notify`). When the watcher cannot be initialized,
+/// hits OS watch limits, or watches an unsupported filesystem, the index marks
+/// itself degraded and falls back to on-demand disk probing while preserving
+/// `Transcript::Unknown` error semantics.
+pub(crate) struct TranscriptIndex {
+    inner: Arc<TranscriptIndexInner>,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
+    msg_tx: mpsc::Sender<WatcherMsg>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl TranscriptIndex {
+    /// Starts a live [`TranscriptIndex`] watching the process environment's
+    /// Claude Code config directories and Antigravity homes.
+    pub(crate) fn start() -> Self {
+        Self::start_with(TranscriptIndexRoots::system(), true, RESYNC_DEBOUNCE)
+    }
+
+    /// Starts a [`TranscriptIndex`] with injected directory resolvers and
+    /// configurable watcher initialization (used by tests to verify real
+    /// filesystem events, simulated overflows, and watcher-failure degradation).
+    pub(crate) fn start_with(
+        roots: TranscriptIndexRoots,
+        enable_watcher: bool,
+        resync_debounce: Duration,
+    ) -> Self {
+        let read_dir_count = AtomicUsize::new(0);
+        let (initial_snap, initial_watched, configs, agy_homes, home) =
+            scan_all_roots(&roots, &read_dir_count, 1, false, None);
+
+        let inner = Arc::new(TranscriptIndexInner {
+            snapshot: RwLock::new(Arc::new(initial_snap)),
+            watched_roots: RwLock::new(initial_watched),
+            listeners: Mutex::new(Vec::new()),
+            roots,
+            read_dir_count,
+            resync_count: AtomicUsize::new(1),
+        });
+
+        let (msg_tx, msg_rx) = mpsc::channel::<WatcherMsg>();
+        let mut watch_degraded: Option<String> = None;
+        let watcher = if enable_watcher {
+            let tx_cb = msg_tx.clone();
+            match notify::recommended_watcher(move |res| {
+                let _ = tx_cb.send(WatcherMsg::Event(res));
+            }) {
+                Ok(mut w) => {
+                    if let Err(err) =
+                        register_watches(&mut w, &configs, &agy_homes, home.as_deref())
+                    {
+                        log::warn!(
+                            target: "terminal",
+                            "transcript index watcher degraded to on-demand probing: {err}"
+                        );
+                        watch_degraded = Some(err);
+                        None
+                    } else {
+                        Some(w)
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("transcript watcher init failed: {err}");
+                    log::warn!(target: "terminal", "{msg}");
+                    watch_degraded = Some(msg);
+                    None
+                }
+            }
+        } else {
+            watch_degraded = Some("transcript watcher disabled".into());
+            None
+        };
+
+        if let Some(reason) = watch_degraded {
+            let mut snap_guard = inner
+                .snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut updated = (**snap_guard).clone();
+            updated.degraded = true;
+            updated.degraded_reason = Some(reason);
+            *snap_guard = Arc::new(updated);
+        }
+
+        let watcher_holder = Arc::new(Mutex::new(watcher));
+        let worker_inner = Arc::clone(&inner);
+        let worker_watcher = Arc::clone(&watcher_holder);
+        let worker = crate::supervisor::spawn_one_of_many(
+            "transcript-index-watcher",
+            "transcript index watcher",
+            move || {
+                run_transcript_index_loop(&worker_inner, &worker_watcher, msg_rx, resync_debounce);
+            },
+        )
+        .ok();
+
+        Self {
+            inner,
+            watcher: watcher_holder,
+            msg_tx,
+            worker: Mutex::new(worker),
+        }
+    }
+
+    /// Returns the latest immutable index snapshot.
+    pub(crate) fn snapshot(&self) -> Arc<TranscriptIndexSnapshot> {
+        self.inner
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the filesystem watcher is degraded and callers should fall back
+    /// to on-demand disk probing.
+    #[cfg(test)]
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.snapshot().degraded
+    }
+
+    /// Total `std::fs::read_dir` calls performed by this index (initial scan,
+    /// resyncs, and any degraded on-demand fallback probes).
+    #[cfg(test)]
+    pub(crate) fn read_dir_count(&self) -> usize {
+        self.inner.read_dir_count.load(Ordering::Acquire)
+    }
+
+    /// Total full scans/resyncs performed by this index.
+    #[cfg(test)]
+    pub(crate) fn resync_count(&self) -> usize {
+        self.inner.resync_count.load(Ordering::Acquire)
+    }
+
+    /// Registers a non-blocking callback invoked whenever the indexed
+    /// transcript set changes (e.g. to notify `SessionLedger`'s view dispatcher).
+    pub(crate) fn subscribe(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(listener);
+    }
+
+    /// Looks up a Claude Code transcript in memory when healthy, falling back
+    /// to on-demand disk probing when degraded.
+    #[cfg(test)]
+    pub(crate) fn lookup_claude(
+        &self,
+        session: &str,
+        checkout: Option<&Path>,
+    ) -> ClaudeTranscriptLocation {
+        let snap = self.snapshot();
+        if !snap.degraded {
+            return snap.lookup_claude(session, checkout);
+        }
+        let configs = (self.inner.roots.claude_dirs)();
+        locate_claude_transcript_in_counted(&configs, session, checkout, &self.inner.read_dir_count)
+    }
+
+    /// Looks up an Antigravity transcript in memory when healthy, falling back
+    /// to on-demand disk probing when degraded.
+    #[cfg(test)]
+    pub(crate) fn lookup_antigravity(&self, session: &str) -> Transcript {
+        let snap = self.snapshot();
+        if !snap.degraded {
+            return snap.lookup_antigravity(session);
+        }
+        let homes = (self.inner.roots.antigravity_homes)();
+        search_antigravity_homes(&homes, session)
+    }
+
+    /// Looks up a transcript for `provider` (`claude`, `agy`, `antigravity`)
+    /// from the in-memory index when healthy, or on-demand when degraded.
+    #[cfg(test)]
+    pub(crate) fn lookup_provider(&self, provider: &str, session: &str) -> Transcript {
+        if provider == "agy" || provider == "antigravity" {
+            self.lookup_antigravity(session)
+        } else {
+            match self.lookup_claude(session, None) {
+                ClaudeTranscriptLocation::Found { .. } => Transcript::Found,
+                ClaudeTranscriptLocation::Absent => Transcript::Absent,
+                ClaudeTranscriptLocation::Unknown(why) => Transcript::Unknown(why),
+            }
+        }
+    }
+
+    /// Explicit on-demand disk probe bypassing the cached snapshot (used by
+    /// `check_reopen` when the watcher reports degraded state).
+    pub(crate) fn probe_on_demand(&self, provider: &str, session: &str) -> Transcript {
+        if provider == "agy" || provider == "antigravity" {
+            let homes = (self.inner.roots.antigravity_homes)();
+            search_antigravity_homes(&homes, session)
+        } else {
+            let configs = (self.inner.roots.claude_dirs)();
+            match locate_claude_transcript_in_counted(
+                &configs,
+                session,
+                None,
+                &self.inner.read_dir_count,
+            ) {
+                ClaudeTranscriptLocation::Found { .. } => Transcript::Found,
+                ClaudeTranscriptLocation::Absent => Transcript::Absent,
+                ClaudeTranscriptLocation::Unknown(why) => Transcript::Unknown(why),
+            }
+        }
+    }
+
+    /// Simulates a watcher queue overflow error (tests).
+    #[cfg(test)]
+    pub(crate) fn inject_overflow(&self) {
+        let _ = self
+            .msg_tx
+            .send(WatcherMsg::Event(Err(notify::Error::generic(
+                "simulated watcher queue overflow",
+            ))));
+    }
+}
+
+impl Drop for TranscriptIndex {
+    fn drop(&mut self) {
+        if let Ok(mut w) = self.watcher.lock() {
+            let _ = w.take();
+        }
+        let _ = self.msg_tx.send(WatcherMsg::Shutdown);
+        if let Ok(mut handle) = self.worker.lock() {
+            if let Some(h) = handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Process-wide [`TranscriptIndex`] singleton shared by `SessionLedger::view`
+/// and `conversation::transcripts`.
+pub(crate) fn global_transcript_index() -> &'static Arc<TranscriptIndex> {
+    static GLOBAL: OnceLock<Arc<TranscriptIndex>> = OnceLock::new();
+    GLOBAL.get_or_init(|| Arc::new(TranscriptIndex::start()))
+}
+
+fn locate_claude_transcript_in_counted(
+    configs: &ClaudeConfigDirs,
+    session: &str,
+    checkout: Option<&Path>,
+    read_dir_count: &AtomicUsize,
+) -> ClaudeTranscriptLocation {
+    for dir in &configs.dirs {
+        let projects = dir.join("projects");
+        if projects.exists() {
+            read_dir_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    locate_claude_transcript_in(configs, session, checkout)
+}
+
+fn scan_all_roots(
+    roots: &TranscriptIndexRoots,
+    read_dir_count: &AtomicUsize,
+    generation: u64,
+    degraded: bool,
+    degraded_reason: Option<String>,
+) -> (
+    TranscriptIndexSnapshot,
+    WatchedRoots,
+    ClaudeConfigDirs,
+    Vec<PathBuf>,
+    Option<PathBuf>,
+) {
+    let configs = (roots.claude_dirs)();
+    let agy_homes = (roots.antigravity_homes)();
+    let home = (roots.home_dir)();
+    let watched = WatchedRoots::from_discovery(&configs, &agy_homes, home.as_deref());
+
+    let mut claude: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
+    let mut claude_error = configs.error.clone();
+
+    for dir in &configs.dirs {
+        let projects = dir.join("projects");
+        read_dir_count.fetch_add(1, Ordering::Relaxed);
+        let entries = match std::fs::read_dir(&projects) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                if claude_error.is_none() {
+                    claude_error = Some(error.to_string());
+                }
+                continue;
+            }
+        };
+        for (seen, entry) in entries.enumerate() {
+            if seen >= MAX_PROJECTS {
+                if claude_error.is_none() {
+                    claude_error = Some(format!(
+                        "more than {MAX_PROJECTS} Claude Code project directories"
+                    ));
+                }
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if claude_error.is_none() {
+                        claude_error = Some(error.to_string());
+                    }
+                    break;
+                }
+            };
+            let proj_path = entry.path();
+            let Some(proj_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            read_dir_count.fetch_add(1, Ordering::Relaxed);
+            match std::fs::read_dir(&proj_path) {
+                Ok(files) => {
+                    for file in files {
+                        let Ok(file) = file else { continue };
+                        let fpath = file.path();
+                        if let Some(sid) = claude_session_id_from_path(&fpath) {
+                            if fpath.is_file() {
+                                let list = claude.entry(sid).or_default();
+                                if !list.iter().any(|(_, existing)| existing == &fpath) {
+                                    list.push((proj_name.clone(), fpath));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if claude_error.is_none() {
+                        claude_error = Some(error.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut antigravity: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut antigravity_error: Option<String> = None;
+    for agy_home in &agy_homes {
+        let conv_dir = agy_home.join("conversations");
+        read_dir_count.fetch_add(1, Ordering::Relaxed);
+        let entries = match std::fs::read_dir(&conv_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                if antigravity_error.is_none() {
+                    antigravity_error = Some(error.to_string());
+                }
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if antigravity_error.is_none() {
+                        antigravity_error = Some(error.to_string());
+                    }
+                    continue;
+                }
+            };
+            let fpath = entry.path();
+            let Some(sid) = antigravity_session_id_from_path(&fpath) else {
+                continue;
+            };
+            match check_antigravity_file(&fpath) {
+                Ok(true) => {
+                    let list = antigravity.entry(sid).or_default();
+                    if !list.iter().any(|existing| existing == &fpath) {
+                        list.push(fpath);
+                    }
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    if antigravity_error.is_none() {
+                        antigravity_error = Some(why);
+                    }
+                }
+            }
+        }
+    }
+
+    let snap = TranscriptIndexSnapshot {
+        claude,
+        antigravity,
+        claude_error,
+        has_claude_dirs: !configs.dirs.is_empty(),
+        antigravity_error,
+        has_antigravity_homes: !agy_homes.is_empty(),
+        generation,
+        degraded,
+        degraded_reason,
+    };
+    (snap, watched, configs, agy_homes, home)
+}
+
+fn claude_session_id_from_path(path: &Path) -> Option<String> {
+    if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+        return None;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    is_canonical_uuid(stem).then(|| stem.to_ascii_lowercase())
+}
+
+fn antigravity_session_id_from_path(path: &Path) -> Option<String> {
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext != "db" && ext != "pb" {
+        return None;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    is_canonical_uuid(stem).then(|| stem.to_ascii_lowercase())
+}
+
+fn check_antigravity_file(path: &Path) -> Result<bool, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            if meta.len() == 0 {
+                return Ok(false);
+            }
+            match std::fs::File::open(path) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn register_watches(
+    watcher: &mut RecommendedWatcher,
+    configs: &ClaudeConfigDirs,
+    agy_homes: &[PathBuf],
+    home: Option<&Path>,
+) -> Result<(), String> {
+    let mut watched_paths: HashSet<PathBuf> = HashSet::new();
+    let mut add_watch = |path: &Path, mode: RecursiveMode| -> Result<(), String> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !watched_paths.insert(key) {
+            return Ok(());
+        }
+        if watched_paths.len() > MAX_WATCH_ROOTS {
+            return Err(format!(
+                "exceeded maximum transcript watch registrations ({MAX_WATCH_ROOTS})"
+            ));
+        }
+        watcher
+            .watch(path, mode)
+            .map_err(|e| format!("watch {} failed: {e}", path.display()))
+    };
+
+    if let Some(h) = home {
+        if h.is_dir() {
+            add_watch(h, RecursiveMode::NonRecursive)?;
+        }
+    }
+    for dir in &configs.dirs {
+        let projects = dir.join("projects");
+        if projects.is_dir() {
+            add_watch(&projects, RecursiveMode::Recursive)?;
+        } else if dir.is_dir() {
+            add_watch(dir, RecursiveMode::NonRecursive)?;
+        }
+    }
+    for agy_home in agy_homes {
+        let conv = agy_home.join("conversations");
+        if conv.is_dir() {
+            add_watch(&conv, RecursiveMode::NonRecursive)?;
+        } else if agy_home.is_dir() {
+            add_watch(agy_home, RecursiveMode::NonRecursive)?;
+        }
+    }
+    Ok(())
+}
+
+enum EventAction {
+    NoChange,
+    Updated,
+    ScheduleResync,
+}
+
+fn run_transcript_index_loop(
+    inner: &Arc<TranscriptIndexInner>,
+    watcher_holder: &Arc<Mutex<Option<RecommendedWatcher>>>,
+    rx: mpsc::Receiver<WatcherMsg>,
+    resync_debounce: Duration,
+) {
+    let mut resync_deadline: Option<Instant> = None;
+    loop {
+        let msg = match resync_deadline {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+        };
+
+        match msg {
+            Some(WatcherMsg::Shutdown) => break,
+            Some(WatcherMsg::Event(Err(err))) => {
+                log::warn!(
+                    target: "terminal",
+                    "transcript index watcher error (scheduling resync): {err}"
+                );
+                resync_deadline = Some(Instant::now() + resync_debounce);
+            }
+            Some(WatcherMsg::Event(Ok(event))) => {
+                if event.need_rescan() {
+                    resync_deadline = Some(Instant::now() + resync_debounce);
+                    continue;
+                }
+                match apply_fs_event(inner, &event) {
+                    EventAction::NoChange => {}
+                    EventAction::Updated => inner.notify_listeners(),
+                    EventAction::ScheduleResync => {
+                        resync_deadline = Some(Instant::now() + resync_debounce);
+                    }
+                }
+            }
+            None => {
+                // Debounce window elapsed: run full resync now.
+                resync_deadline = None;
+                perform_resync(inner, watcher_holder);
+            }
+        }
+    }
+}
+
+fn perform_resync(
+    inner: &Arc<TranscriptIndexInner>,
+    watcher_holder: &Arc<Mutex<Option<RecommendedWatcher>>>,
+) {
+    let prev = inner
+        .snapshot
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let (mut next_snap, next_watched, configs, agy_homes, home) = scan_all_roots(
+        &inner.roots,
+        &inner.read_dir_count,
+        prev.generation.saturating_add(1),
+        prev.degraded,
+        prev.degraded_reason.clone(),
+    );
+    inner.resync_count.fetch_add(1, Ordering::AcqRel);
+
+    if let Ok(mut w_guard) = watcher_holder.lock() {
+        if let Some(ref mut w) = *w_guard {
+            if let Err(err) = register_watches(w, &configs, &agy_homes, home.as_deref()) {
+                log::warn!(
+                    target: "terminal",
+                    "transcript index watcher degraded during resync: {err}"
+                );
+                next_snap.degraded = true;
+                next_snap.degraded_reason = Some(err);
+                *w_guard = None;
+            }
+        }
+    }
+
+    let changed = prev.claude != next_snap.claude
+        || prev.antigravity != next_snap.antigravity
+        || prev.claude_error != next_snap.claude_error
+        || prev.antigravity_error != next_snap.antigravity_error
+        || prev.degraded != next_snap.degraded;
+    if !changed {
+        next_snap.generation = prev.generation;
+    }
+
+    *inner
+        .watched_roots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next_watched;
+    *inner
+        .snapshot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next_snap);
+
+    if changed {
+        inner.notify_listeners();
+    }
+}
+
+fn apply_fs_event(inner: &TranscriptIndexInner, event: &NotifyEvent) -> EventAction {
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(_) | EventKind::Any
+    ) {
+        return EventAction::NoChange;
+    }
+
+    let watched = inner
+        .watched_roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+
+    // Check whether any path affects config-dir discovery or watched roots.
+    for path in &event.paths {
+        if is_resync_trigger_path(path, &watched) {
+            return EventAction::ScheduleResync;
+        }
+    }
+
+    let prev = inner
+        .snapshot
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut next = (*prev).clone();
+    let mut changed = false;
+
+    for path in &event.paths {
+        if let Some((proj_dir, sid)) = match_claude_transcript_path(path, &watched) {
+            let exists = path.is_file();
+            changed |= update_claude_entry(&mut next.claude, &sid, &proj_dir, path, exists);
+            continue;
+        }
+        if is_claude_project_dir_path(path, &watched) {
+            // A project subdirectory was removed or renamed.
+            if !path.is_dir() {
+                changed |= remove_claude_prefix(&mut next.claude, path);
+            } else if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+                return EventAction::ScheduleResync;
+            }
+            continue;
+        }
+        if let Some(sid) = match_antigravity_transcript_path(path, &watched) {
+            let exists = check_antigravity_file(path).unwrap_or(false);
+            changed |= update_antigravity_entry(&mut next.antigravity, &sid, path, exists);
+        }
+    }
+
+    if !changed {
+        return EventAction::NoChange;
+    }
+    next.generation = prev.generation.saturating_add(1);
+    *inner
+        .snapshot
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
+    EventAction::Updated
+}
+
+fn is_resync_trigger_path(path: &Path, watched: &WatchedRoots) -> bool {
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        if watched.home_dirs.iter().any(|h| h == parent)
+            && (name == ".claude-accounts" || name == ".claude" || name.starts_with(".claude-"))
+        {
+            return true;
+        }
+        if name == "projects" && watched.claude_configs.iter().any(|c| c == parent) {
+            return true;
+        }
+        if name == "conversations" && watched.agy_homes.iter().any(|h| h == parent) {
+            return true;
+        }
+    }
+    watched.claude_projects.iter().any(|p| p == path)
+        || watched.agy_conversations.iter().any(|c| c == path)
+}
+
+fn match_claude_transcript_path(path: &Path, watched: &WatchedRoots) -> Option<(String, String)> {
+    let sid = claude_session_id_from_path(path)?;
+    for projects_root in &watched.claude_projects {
+        if let Ok(rel) = path.strip_prefix(projects_root) {
+            let mut comps = rel.components();
+            let proj = comps.next()?.as_os_str().to_str()?.to_owned();
+            let _file = comps.next()?;
+            if comps.next().is_none() {
+                return Some((proj, sid));
+            }
+        }
+    }
+    None
+}
+
+fn is_claude_project_dir_path(path: &Path, watched: &WatchedRoots) -> bool {
+    for projects_root in &watched.claude_projects {
+        if let Ok(rel) = path.strip_prefix(projects_root) {
+            let mut comps = rel.components();
+            if comps.next().is_some() && comps.next().is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_antigravity_transcript_path(path: &Path, watched: &WatchedRoots) -> Option<String> {
+    let sid = antigravity_session_id_from_path(path)?;
+    let parent = path.parent()?;
+    if watched.agy_conversations.iter().any(|c| c == parent) {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+fn update_claude_entry(
+    map: &mut HashMap<String, Vec<(String, PathBuf)>>,
+    sid: &str,
+    proj_dir: &str,
+    path: &Path,
+    exists: bool,
+) -> bool {
+    let canon = std::fs::canonicalize(path).ok();
+    if exists {
+        let list = map.entry(sid.to_owned()).or_default();
+        let already = list.iter().any(|(_, existing)| {
+            existing == path
+                || canon
+                    .as_ref()
+                    .is_some_and(|c| std::fs::canonicalize(existing).ok().as_ref() == Some(c))
+        });
+        if already {
+            return false;
+        }
+        list.push((proj_dir.to_owned(), path.to_path_buf()));
+        true
+    } else if let Some(list) = map.get_mut(sid) {
+        let before = list.len();
+        list.retain(|(pdir, existing)| {
+            !(existing == path || (pdir == proj_dir && existing.file_name() == path.file_name()))
+        });
+        let removed = list.len() != before;
+        if list.is_empty() {
+            map.remove(sid);
+        }
+        removed
+    } else {
+        false
+    }
+}
+
+fn remove_claude_prefix(
+    map: &mut HashMap<String, Vec<(String, PathBuf)>>,
+    dir_path: &Path,
+) -> bool {
+    let dir_name = dir_path.file_name().and_then(|n| n.to_str());
+    let mut changed = false;
+    map.retain(|_, list| {
+        let before = list.len();
+        list.retain(|(pdir, existing)| {
+            !(existing.starts_with(dir_path) || dir_name.is_some_and(|name| pdir == name))
+        });
+        if list.len() != before {
+            changed = true;
+        }
+        !list.is_empty()
+    });
+    changed
+}
+
+fn update_antigravity_entry(
+    map: &mut HashMap<String, Vec<PathBuf>>,
+    sid: &str,
+    path: &Path,
+    exists: bool,
+) -> bool {
+    if exists {
+        let list = map.entry(sid.to_owned()).or_default();
+        if list.iter().any(|existing| existing == path) {
+            return false;
+        }
+        list.push(path.to_path_buf());
+        true
+    } else if let Some(list) = map.get_mut(sid) {
+        let before = list.len();
+        list.retain(|existing| !(existing == path || existing.file_name() == path.file_name()));
+        let removed = list.len() != before;
+        if list.is_empty() {
+            map.remove(sid);
+        }
+        removed
+    } else {
+        false
+    }
 }
 
 fn answer(session: &str, found: Transcript) -> ConversationTranscript {
@@ -1289,8 +2365,16 @@ pub(super) fn find(state: &WorkbenchState, input: &str) -> Result<Value, Workben
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, judge, search, transcripts, Transcript, MAX_TRANSCRIPT_QUERIES};
+    use super::{
+        answer, antigravity_homes_in, config_dirs_in, judge, search, transcripts,
+        transcripts_with_index, Transcript, TranscriptIndex, TranscriptIndexRoots,
+        MAX_TRANSCRIPT_QUERIES,
+    };
     use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     const ID: &str = "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c11";
     const THREAD: &str = "0b7d4e2a-91c3-4f6e-8a2d-5c4b3a291e70";
@@ -1905,5 +2989,211 @@ mod tests {
 
         drop(ide_lock);
         drop(cli_lock);
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        pred()
+    }
+
+    fn test_roots_for(home: PathBuf) -> TranscriptIndexRoots {
+        let h1 = home.clone();
+        let h2 = home.clone();
+        let h3 = home;
+        TranscriptIndexRoots {
+            claude_dirs: Arc::new(move || config_dirs_in(None, None, None, Some(&h1))),
+            antigravity_homes: Arc::new(move || antigravity_homes_in(None, Some(&h2))),
+            home_dir: Arc::new(move || Some(h3.clone())),
+        }
+    }
+
+    #[test]
+    fn transcript_index_tracks_create_delete_rename_and_performs_zero_read_dir_after_warmup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let proj = home.join(".claude").join("projects").join("-repo-a");
+        let agy_conv = home
+            .join(".gemini")
+            .join("antigravity")
+            .join("conversations");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&agy_conv).unwrap();
+
+        let id_initial = "11111111-1111-4111-8111-111111111111";
+        let id_created = "22222222-2222-4222-8222-222222222222";
+        let id_renamed = "33333333-3333-4333-8333-333333333333";
+        let id_agy = "44444444-4444-4444-8444-444444444444";
+
+        std::fs::write(proj.join(format!("{id_initial}.jsonl")), "{}\n").unwrap();
+
+        let index =
+            TranscriptIndex::start_with(test_roots_for(home), true, Duration::from_millis(30));
+        assert!(
+            !index.is_degraded(),
+            "watcher should initialize cleanly on local tempdir"
+        );
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let n_clone = Arc::clone(&notifications);
+        index.subscribe(Arc::new(move || {
+            n_clone.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        let warm_read_dirs = index.read_dir_count();
+        assert!(
+            warm_read_dirs > 0,
+            "initial scan should read directories once"
+        );
+
+        // Repeated lookups via transcripts_with_index must perform zero read_dir calls.
+        for _ in 0..5 {
+            let res =
+                transcripts_with_index(&index, &[id_initial.to_string(), id_created.to_string()])
+                    .unwrap();
+            assert_eq!(res[0].transcript, "found");
+            assert_eq!(res[1].transcript, "absent");
+        }
+        assert_eq!(
+            index.read_dir_count(),
+            warm_read_dirs,
+            "healthy TranscriptIndex must perform zero read_dir calls on hot lookups"
+        );
+
+        // Create a Claude transcript file and wait for the watcher to index it.
+        let created_path = proj.join(format!("{id_created}.jsonl"));
+        std::fs::write(&created_path, "{\"role\":\"user\"}\n").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.lookup_provider("claude", id_created) == Transcript::Found
+            }),
+            "watcher should index newly created Claude transcript"
+        );
+        assert!(notifications.load(Ordering::Acquire) >= 1);
+
+        // Rename the transcript file to a new session UUID.
+        let renamed_path = proj.join(format!("{id_renamed}.jsonl"));
+        std::fs::rename(&created_path, &renamed_path).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.lookup_provider("claude", id_created) == Transcript::Absent
+                    && index.lookup_provider("claude", id_renamed) == Transcript::Found
+            }),
+            "watcher should reflect transcript rename"
+        );
+
+        // Delete the renamed transcript file.
+        std::fs::remove_file(&renamed_path).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.lookup_provider("claude", id_renamed) == Transcript::Absent
+            }),
+            "watcher should reflect transcript deletion"
+        );
+
+        // Create and delete an Antigravity transcript (.db).
+        let agy_path = agy_conv.join(format!("{id_agy}.db"));
+        std::fs::write(&agy_path, b"sqlite-bytes").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.lookup_provider("agy", id_agy) == Transcript::Found
+            }),
+            "watcher should index newly created Antigravity transcript"
+        );
+        std::fs::remove_file(&agy_path).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.lookup_provider("agy", id_agy) == Transcript::Absent
+            }),
+            "watcher should reflect Antigravity transcript deletion"
+        );
+
+        // Even after incremental create/rename/delete events, no full read_dir scan ran.
+        assert_eq!(
+            index.read_dir_count(),
+            warm_read_dirs,
+            "incremental file events must not trigger full directory scans"
+        );
+    }
+
+    #[test]
+    fn transcript_index_recovers_from_simulated_overflow_and_claude_accounts_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let proj = home.join(".claude").join("projects").join("-repo-a");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let index = TranscriptIndex::start_with(
+            test_roots_for(home.clone()),
+            true,
+            Duration::from_millis(25),
+        );
+        assert!(!index.is_degraded());
+        let initial_resyncs = index.resync_count();
+
+        // Simulate an event lost to watcher overflow by writing a file in an
+        // unwatched external account config dir and injecting an overflow error.
+        let extra_cfg = tmp.path().join("extra-claude-seat");
+        let extra_proj = extra_cfg.join("projects").join("-repo-b");
+        std::fs::create_dir_all(&extra_proj).unwrap();
+        let seat_id = "55555555-5555-4555-8555-555555555555";
+        std::fs::write(extra_proj.join(format!("{seat_id}.jsonl")), "{}\n").unwrap();
+
+        // Point $HOME/.claude-accounts at the extra seat config directory.
+        let accounts_file = home.join(".claude-accounts");
+        std::fs::write(&accounts_file, format!("work {}\n", extra_cfg.display())).unwrap();
+        index.inject_overflow();
+
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                index.resync_count() > initial_resyncs
+                    && index.lookup_provider("claude", seat_id) == Transcript::Found
+            }),
+            "simulated watcher overflow and .claude-accounts update should trigger debounced resync"
+        );
+    }
+
+    #[test]
+    fn transcript_index_watcher_init_failure_degrades_gracefully_and_preserves_unknown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().to_path_buf();
+        let claude_dir = home.join(".claude");
+        let projects = claude_dir.join("projects");
+        let proj = projects.join("-repo-a");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let sid_present = "66666666-6666-4666-8666-666666666666";
+        let sid_missing = "77777777-7777-4777-8777-777777777777";
+
+        // `enable_watcher = false` simulates watcher initialization failure.
+        let index =
+            TranscriptIndex::start_with(test_roots_for(home), false, Duration::from_millis(25));
+        assert!(index.is_degraded());
+
+        // Writing a file after startup must still be discovered via on-demand probing.
+        std::fs::write(proj.join(format!("{sid_present}.jsonl")), "{}\n").unwrap();
+        let res =
+            transcripts_with_index(&index, &[sid_present.to_string(), sid_missing.to_string()])
+                .unwrap();
+        assert_eq!(res[0].transcript, "found");
+        assert_eq!(res[1].transcript, "absent");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig = std::fs::metadata(&projects).unwrap().permissions();
+            std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let probe = transcripts_with_index(&index, &[sid_missing.to_string()]).unwrap();
+            std::fs::set_permissions(&projects, orig).unwrap();
+            assert_eq!(
+                probe[0].transcript, "unknown",
+                "unreadable projects directory must preserve Transcript::Unknown"
+            );
+            assert!(probe[0].reason.is_some());
+        }
     }
 }

@@ -95,7 +95,7 @@ pub async fn cmd_terminal_spawn(
                         .record_reopen_failure(row_id, message.clone())
                         .is_some()
                     {
-                        state.session_ledger().emit_view(&app);
+                        state.session_ledger().schedule_view_emit(&app);
                     }
                 }
                 return Err(CommandError::plain(message));
@@ -151,7 +151,7 @@ pub async fn cmd_terminal_spawn(
                         .record_reopen_failure(row_id, error.message().to_owned())
                         .is_some()
                     {
-                        state.session_ledger().emit_view(&app);
+                        state.session_ledger().schedule_view_emit(&app);
                     }
                 }
                 return Err(error);
@@ -466,7 +466,7 @@ pub async fn cmd_terminal_kill(
     })
     .await?;
     if outcome == crate::terminal::KillOutcome::Killed && ledger.mark_user_closed(&session_id) {
-        ledger.emit_view(&app);
+        ledger.schedule_view_emit(&app);
     }
     Ok(outcome)
 }
@@ -782,7 +782,9 @@ pub async fn cmd_terminal_session_ledger_dismiss(
         let changed = state.session_ledger().dismiss(&row_id);
         let view = state.session_ledger().view();
         if changed {
-            state.session_ledger().emit_view(&app);
+            state
+                .session_ledger()
+                .schedule_view_emit_with_snapshot(&app, view.clone());
         }
         Ok(view)
     })
@@ -805,7 +807,7 @@ pub async fn cmd_terminal_session_ledger_reopen_check(
             .check_reopen(&row_id)
             .map_err(CommandError::plain)?;
         if !checked.offer.resumable {
-            state.session_ledger().emit_view(&app);
+            state.session_ledger().schedule_view_emit(&app);
         }
         Ok(checked)
     })
@@ -863,7 +865,7 @@ pub async fn cmd_terminal_set_title(
             user_named.unwrap_or(false),
         );
         if offer_changed {
-            state.session_ledger().emit_view(&app);
+            state.session_ledger().schedule_view_emit(&app);
         }
         Ok(changed)
     })

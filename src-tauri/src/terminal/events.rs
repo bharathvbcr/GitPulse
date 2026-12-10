@@ -91,7 +91,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     }
 
     fn session_recorded(&self) {
-        self.session_ledger.emit_view(&self.app);
+        self.session_ledger.schedule_view_emit(&self.app);
     }
 
     fn host_adopted(&self) {
@@ -108,7 +108,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                     return;
                 };
                 if terminals.retry_session_ledger_reconcile().is_some() {
-                    terminals.session_ledger().emit_view(&app);
+                    terminals.session_ledger().schedule_view_emit(&app);
                 }
             },
         );
@@ -131,7 +131,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 "cwd": ended.cwd,
             }),
         );
-        if self.session_ledger.record_exit(
+        let ledger_changed = self.session_ledger.record_exit(
             &ended.payload.id,
             session_ledger::ExitFacts {
                 ended_by_gitpulse: ended.ended_by_gitpulse,
@@ -140,9 +140,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 error: ended.payload.error.as_deref(),
                 reaped: ended.payload.reaped,
             },
-        ) {
-            self.session_ledger.emit_view(&self.app);
-        }
+        );
         incident::report_exit(
             &self.incidents,
             &self.app,
@@ -153,6 +151,9 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
         );
         if let Err(e) = self.app.emit("terminal-exit", ended.payload) {
             log::warn!(target: "terminal", "failed to emit terminal-exit event: {e}");
+        }
+        if ledger_changed {
+            self.session_ledger.schedule_view_emit(&self.app);
         }
     }
 }
