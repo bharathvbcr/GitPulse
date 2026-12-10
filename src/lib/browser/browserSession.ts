@@ -167,20 +167,24 @@ export type PageEvent =
 export type HistoryStep = "back" | "forward" | "reload";
 
 export const browserIpc = {
-  open: (id: string, url: string, bounds: PaneBounds) => invoke<void>("cmd_browser_open", { id, url, bounds }),
+  open: (id: string, url: string, bounds: PaneBounds, repoPath: string) =>
+    invoke<void>("cmd_browser_open", { id, url, bounds, repoPath }),
   setBounds: (id: string, bounds: PaneBounds) => invoke<void>("cmd_browser_set_bounds", { id, bounds }),
   setVisible: (id: string, visible: boolean) => invoke<void>("cmd_browser_set_visible", { id, visible }),
-  navigate: (id: string, url: string) => invoke<void>("cmd_browser_navigate", { id, url }),
-  go: (id: string, to: HistoryStep) => invoke<void>("cmd_browser_go", { id, to }),
+  navigate: (id: string, url: string, repoPath: string) =>
+    invoke<void>("cmd_browser_navigate", { id, url, repoPath }),
+  go: (id: string, to: HistoryStep, repoPath: string) => invoke<void>("cmd_browser_go", { id, to, repoPath }),
   close: (id: string) => invoke<void>("cmd_browser_close", { id }),
-  snapshot: (id: string) => invoke<string>("cmd_browser_snapshot", { id }),
-  snapshotPreview: (id: string) => invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id }),
+  snapshot: (id: string, repoPath: string) => invoke<string>("cmd_browser_snapshot", { id, repoPath }),
+  snapshotPreview: (id: string, repoPath: string) =>
+    invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id, repoPath }),
   inspectPoint: (
     id: string,
     x: number,
     y: number,
     viewportWidth: number,
     viewportHeight: number,
+    repoPath: string,
     options?: {
       stackIndex?: number;
       ancestorDepth?: number;
@@ -196,6 +200,7 @@ export const browserIpc = {
       y,
       viewportWidth,
       viewportHeight,
+      repoPath,
       ...(options?.stackIndex !== undefined ? { stackIndex: options.stackIndex } : {}),
       ...(options?.ancestorDepth !== undefined ? { ancestorDepth: options.ancestorDepth } : {}),
       ...(options?.selector !== undefined ? { selector: options.selector } : {}),

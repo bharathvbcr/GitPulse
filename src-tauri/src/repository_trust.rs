@@ -588,6 +588,63 @@ pub(crate) fn resolve_registered_worktree(base_root: &Path, candidate: &str) -> 
     Some(cand_id.checkout.path)
 }
 
+/// A verified, trusted, non-bare registered Git worktree and its canonical
+/// per-worktree and common Git directories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AuthorizedWorktree {
+    pub(crate) worktree_root: PathBuf,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
+    pub(crate) worktree_key: DirectoryKey,
+    pub(crate) common_dir_key: DirectoryKey,
+}
+
+/// Validates explicit repository trust (`require`) and registered non-bare
+/// worktree membership (`resolve_registered_worktree`), returning the canonical
+/// worktree root, verified non-symlink per-worktree `git_dir`, `common_dir`,
+/// and their in-process [`DirectoryKey`]s.
+///
+/// Trust is checked first so untrusted repositories always fail with
+/// [`REQUIRED`] (`REPOSITORY_TRUST_REQUIRED`). Bare repositories, symlinked
+/// `.git` entries, forged `gitdir` backpointers, and symlinked `git_dir`
+/// targets are rejected.
+pub(crate) fn authorize_registered_worktree(
+    repo_path: &str,
+) -> Result<AuthorizedWorktree, CommandError> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain("Repository path is required"));
+    }
+    require(Path::new(trimmed))?;
+    let id = identity(trimmed)?;
+    let worktree_root =
+        resolve_registered_worktree(&id.checkout.path, trimmed).ok_or_else(|| {
+            CommandError::plain(
+            "Repository path must be a registered non-bare worktree with a non-symlink .git entry",
+        )
+        })?;
+    let git_dir_meta = fs::symlink_metadata(&id.git_dir.path).map_err(|e| {
+        CommandError::plain(format!(
+            "Cannot inspect worktree Git directory {}: {e}",
+            id.git_dir.path.display()
+        ))
+    })?;
+    if git_dir_meta.file_type().is_symlink() || !git_dir_meta.is_dir() {
+        return Err(CommandError::plain(
+            "Worktree Git directory must be a non-symlink directory",
+        ));
+    }
+    let worktree_key = directory_key(&worktree_root)?;
+    let common_dir_key = directory_key(&id.common_dir.path)?;
+    Ok(AuthorizedWorktree {
+        worktree_root,
+        git_dir: id.git_dir.path,
+        common_dir: id.common_dir.path,
+        worktree_key,
+        common_dir_key,
+    })
+}
+
 /// Where a repository's approval is stored.
 ///
 /// The filename is FNV-1a 64 over the path's OS bytes. These hashes are only
@@ -2549,6 +2606,24 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         forget_records(root, repository.as_deref(), &repo)?;
         forget_unreadable_named(root, repository.as_deref(), &repo)
     })?;
+    if let Some(resolved) = &resolved {
+        let removed_dirs =
+            crate::terminal::scratch_media::remove_repository_artifacts(&resolved.common_dir.path);
+        if resolved.git_dir.path != resolved.common_dir.path {
+            let _ =
+                crate::terminal::scratch_media::remove_worktree_artifacts(&resolved.git_dir.path);
+        }
+        if removed_dirs > 0 {
+            log::info!(
+                target: "trust",
+                "removed {removed_dirs} studio-artifacts directory(s) on trust revocation for {}",
+                resolved.common_dir.path.display()
+            );
+        }
+        if let Ok(common_dir_key) = directory_key(&resolved.common_dir.path) {
+            crate::browser::close_for_repository_async(common_dir_key);
+        }
+    }
     log::info!(
         target: "trust",
         "repository trust revoked (now always asks): repository={}",
