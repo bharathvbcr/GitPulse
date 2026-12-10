@@ -14,6 +14,7 @@
  *    against HEAD on request.
  */
 import type { MaviHunk, ThreadState, ToolItem } from "./types";
+import type { FilePatch, UnifiedDiffLine } from "../diff/patchBuilder";
 import { isEditTool, shortPath, toolPath } from "./rows";
 
 /**
@@ -316,4 +317,58 @@ export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean 
     else if (line.startsWith("\\")) continue;
   }
   return { hunks, binary };
+}
+
+/**
+ * Converts a single `MaviHunk` for `filePath` into a backend `FilePatch` with
+ * every addition/deletion line selected so `cmd_mavi_revert_hunk` can build
+ * and apply its reverse patch to the local worktree.
+ */
+export function maviHunkToFilePatch(filePath: string, hunk: MaviHunk): FilePatch {
+  let o = hunk.oldStart;
+  let n = hunk.newStart;
+  const lines: UnifiedDiffLine[] = [];
+  for (const raw of hunk.lines) {
+    if (raw.startsWith("+")) {
+      lines.push({
+        line_type: "Addition",
+        new_line_no: n,
+        content: raw.slice(1),
+        is_selected: true,
+      });
+      n += 1;
+    } else if (raw.startsWith("-")) {
+      lines.push({
+        line_type: "Deletion",
+        old_line_no: o,
+        content: raw.slice(1),
+        is_selected: true,
+      });
+      o += 1;
+    } else {
+      lines.push({
+        line_type: "Context",
+        old_line_no: o,
+        new_line_no: n,
+        content: raw.length ? raw.slice(1) : "",
+        is_selected: false,
+      });
+      o += 1;
+      n += 1;
+    }
+  }
+  return {
+    old_path: filePath,
+    new_path: filePath,
+    hunks: [
+      {
+        old_start: hunk.oldStart === 0 && hunk.newStart > 0 ? hunk.newStart : hunk.oldStart,
+        old_lines: hunk.oldLines,
+        new_start: hunk.newStart,
+        new_lines: hunk.newLines,
+        header: `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`,
+        lines,
+      },
+    ],
+  };
 }

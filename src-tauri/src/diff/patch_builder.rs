@@ -851,4 +851,48 @@ mod tests {
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
     }
+
+    /// Real git: building a reverse patch for the second hunk of a two-hunk
+    /// working-tree edit and applying it via `git apply --unidiff-zero --recount -`
+    /// keeps the first hunk and reverts only the second hunk.
+    #[test]
+    fn selective_reverse_patch_reverts_only_target_hunk_in_worktree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"], None);
+        git_in(p, &["config", "core.autocrlf", "false"], None);
+        // Working tree after two agent edits: hunk 1 changed line 1, hunk 2 changed line 7.
+        let edited = "ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\neight\n";
+        std::fs::write(p.join("app.txt"), edited).unwrap();
+
+        let second_hunk = FilePatch {
+            old_path: "app.txt".to_string(),
+            new_path: "app.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 6,
+                old_lines: 3,
+                new_start: 6,
+                new_lines: 3,
+                header: "@@ -6,3 +6,3 @@".to_string(),
+                lines: vec![
+                    line(DiffLineType::Context, "six", false),
+                    line(DiffLineType::Deletion, "seven", true),
+                    line(DiffLineType::Addition, "SEVEN", true),
+                    line(DiffLineType::Context, "eight", false),
+                ],
+            }],
+        };
+
+        assert!(PatchBuilder::validate_file_patch(&second_hunk).is_ok());
+        let reverse_patch = PatchBuilder::build_selective_patch(&second_hunk, false);
+        let apply = ["apply", "--unidiff-zero", "--recount", "-"];
+        let out = git_in(p, &apply, Some(&reverse_patch));
+        assert!(
+            out.status.success(),
+            "{reverse_patch}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let after = std::fs::read_to_string(p.join("app.txt")).unwrap();
+        assert_eq!(after, "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
+    }
 }

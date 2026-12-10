@@ -12,12 +12,20 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose, SendHorizontal, MessageSquare } from "@lucide/svelte";
+  import { changedTurns, collectChanges, describeCode, maviHunkToFilePatch, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { maviStore } from "../../mavi/store.svelte";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
-  import MaviHunks from "./MaviHunks.svelte";
+  import {
+    dispatchReviewCommentsToAgent,
+    formatReviewCommentsForAgent,
+    reviewCommentsStore,
+    type ReviewComment,
+  } from "../../diff/reviewComments";
+  import MaviHunks, { type MaviInlineCommentInput } from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { toastStore } from "../../stores/toastStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
 
@@ -25,6 +33,8 @@
     thread,
     root,
     sessionId,
+    threadKey = null,
+    isRemote = false,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
@@ -32,6 +42,8 @@
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    threadKey?: string | null;
+    isRemote?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
@@ -71,9 +83,9 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId || (!force && fetched[key] !== undefined)) return;
     fetched[key] = "loading";
     try {
       const diff = await maviClient.fileDiff(sessionId, change.path);
@@ -157,6 +169,124 @@
     not_applied: "Not applied",
     moved: "",
   };
+
+  let reviewScopeKey = $derived(threadKey ? `mavi:${threadKey}` : null);
+  let threadComments = $derived<ReviewComment[]>(
+    reviewScopeKey ? ($reviewCommentsStore[reviewScopeKey] ?? []) : [],
+  );
+  let sendingComments = $state(false);
+
+  let keptByGroup = $state<Record<string, Set<number>>>({});
+  let revertedByGroup = $state<Record<string, Set<number>>>({});
+  let revertingTarget = $state<{ groupKey: string; hunkIndex: number } | null>(null);
+  let revertError = $state<Record<string, string>>({});
+
+  let revertDisabled = $derived(isRemote || !sessionId);
+  let revertDisabledReason = $derived(
+    isRemote
+      ? "Reverting hunks in a remote SSH session is not supported."
+      : !sessionId
+        ? "Resume this thread to revert hunks."
+        : "",
+  );
+
+  function commentsForFile(path: string): ReviewComment[] {
+    return threadComments.filter((c) => c.filePath === path);
+  }
+
+  function addInlineComment(filePath: string, input: MaviInlineCommentInput): void {
+    if (!reviewScopeKey) return;
+    reviewCommentsStore.add({
+      scopeKey: reviewScopeKey,
+      filePath,
+      startLine: input.startLine,
+      endLine: input.endLine,
+      side: input.side,
+      snippet: input.snippet,
+      note: input.note,
+    });
+  }
+
+  function removeInlineComment(id: string): void {
+    if (!reviewScopeKey) return;
+    reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  async function sendCommentsToThread(): Promise<void> {
+    if (!reviewScopeKey || !threadKey || threadComments.length === 0 || sendingComments) return;
+    sendingComments = true;
+    try {
+      let pendingSend: Promise<void> | null = null;
+      const res = await dispatchReviewCommentsToAgent(
+        threadComments,
+        { target: "mavi", label: "Mavi changes" },
+        {
+          sendToTerminal: async () => false,
+          sendToMavi: (text) => {
+            pendingSend = maviStore.send(threadKey, text);
+          },
+        },
+      );
+      if (pendingSend) await pendingSend;
+      if (res.sent) {
+        reviewCommentsStore.clearScope(reviewScopeKey);
+        toastStore.success("Sent review comments to thread.");
+      }
+    } catch (err) {
+      toastStore.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      sendingComments = false;
+    }
+  }
+
+  function insertCommentsIntoDraft(): void {
+    if (!reviewScopeKey || !threadKey || threadComments.length === 0) return;
+    const formatted = formatReviewCommentsForAgent(threadComments, { label: "Mavi changes" });
+    if (!formatted) return;
+    const existing = maviStore.drafts[threadKey]?.trim();
+    const next = existing ? `${existing}\n\n${formatted}` : formatted;
+    maviStore.setDraft(threadKey, next);
+    reviewCommentsStore.clearScope(reviewScopeKey);
+  }
+
+  function clearThreadComments(): void {
+    if (!reviewScopeKey) return;
+    reviewCommentsStore.clearScope(reviewScopeKey);
+  }
+
+  function toggleKeepHunk(groupKey: string, hunkIndex: number): void {
+    const next = new Set(keptByGroup[groupKey] ?? []);
+    if (next.has(hunkIndex)) next.delete(hunkIndex);
+    else next.add(hunkIndex);
+    keptByGroup = { ...keptByGroup, [groupKey]: next };
+  }
+
+  async function revertHunk(
+    change: FileChange,
+    groupKey: string,
+    hunkIndex: number,
+    hunk: MaviHunk,
+  ): Promise<void> {
+    if (!sessionId || isRemote || revertingTarget) return;
+    revertingTarget = { groupKey, hunkIndex };
+    const { [change.path]: _, ...restErrors } = revertError;
+    revertError = restErrors;
+    try {
+      const filePatch = maviHunkToFilePatch(change.path, hunk);
+      await maviClient.revertHunk(sessionId, filePatch);
+      const nextReverted = new Set(revertedByGroup[groupKey] ?? []);
+      nextReverted.add(hunkIndex);
+      revertedByGroup = { ...revertedByGroup, [groupKey]: nextReverted };
+      await loadPatch(change, true);
+      toastStore.success(`Reverted hunk in ${change.path}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      revertError = { ...revertError, [change.path]: msg };
+      toastStore.error(msg);
+    } finally {
+      revertingTarget = null;
+    }
+  }
 </script>
 
 <aside class="mavi-changes flex flex-col min-h-0 h-full" aria-label="Changes">
@@ -228,6 +358,11 @@
             <span class="min-w-0 flex-1 truncate text-xs">
               <span class="text-textMuted">{parts.dir}</span><span class="text-textPrimary font-medium">{parts.name}</span>
             </span>
+            {#if commentsForFile(change.path).length > 0}
+              <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title="Anchored review comments">
+                <MessageSquare size={10} aria-hidden="true" /> {commentsForFile(change.path).length}
+              </span>
+            {/if}
             {#if STATE_LABEL[change.latestState]}
               <span class="text-micro shrink-0" class:text-warn={change.latestState === "proposed"} class:text-textMuted={change.latestState !== "proposed"}>{STATE_LABEL[change.latestState]}</span>
             {/if}
@@ -240,22 +375,45 @@
             {/if}
           </button>
           {#if open}
+            {@const fileComments = commentsForFile(change.path)}
             <div class="mavi-file-body">
+              {#if revertError[change.path]}
+                <p class="gp-notice text-meta mb-2" data-tone="danger" role="alert">{revertError[change.path]}</p>
+              {/if}
               {#if change.attributed}
                 {#each change.edits as edit (edit.toolId)}
+                  {@const groupKey = `edit:${change.path}:${edit.toolId}`}
+                  {@const canAct = edit.state === "applied" && !edit.fromInput}
                   <div class="text-micro text-textMuted mb-1.5 mt-2.5 flex items-center gap-1.5">
                     <span class="font-medium text-textPrimary">{edit.toolName}</span>
                     {#if wholeThread}<span>· turn {edit.turn}</span>{/if}
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <MaviHunks
+                      hunks={edit.hunks}
+                      numbered={!edit.fromInput}
+                      maxLines={400}
+                      filePath={change.path}
+                      comments={fileComments}
+                      onAddComment={reviewScopeKey && !edit.fromInput ? (input) => addInlineComment(change.path, input) : undefined}
+                      onRemoveComment={reviewScopeKey ? removeInlineComment : undefined}
+                      hunkActions={canAct}
+                      {revertDisabled}
+                      {revertDisabledReason}
+                      keptHunks={keptByGroup[groupKey]}
+                      revertedHunks={revertedByGroup[groupKey]}
+                      revertingHunk={revertingTarget?.groupKey === groupKey ? revertingTarget.hunkIndex : null}
+                      onToggleKeep={canAct ? (idx) => toggleKeepHunk(groupKey, idx) : undefined}
+                      onRevertHunk={canAct ? (idx, hunk) => void revertHunk(change, groupKey, idx, hunk) : undefined}
+                    />
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
                 {/each}
               {:else}
                 {@const patch = fetched[patchKey(change)]}
+                {@const groupKey = `patch:${patchKey(change)}`}
                 <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
@@ -266,7 +424,22 @@
                 {:else if patch.hunks.length === 0}
                   <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
+                  <MaviHunks
+                    hunks={patch.hunks}
+                    maxLines={400}
+                    filePath={change.path}
+                    comments={fileComments}
+                    onAddComment={reviewScopeKey ? (input) => addInlineComment(change.path, input) : undefined}
+                    onRemoveComment={reviewScopeKey ? removeInlineComment : undefined}
+                    hunkActions={true}
+                    {revertDisabled}
+                    {revertDisabledReason}
+                    keptHunks={keptByGroup[groupKey]}
+                    revertedHunks={revertedByGroup[groupKey]}
+                    revertingHunk={revertingTarget?.groupKey === groupKey ? revertingTarget.hunkIndex : null}
+                    onToggleKeep={(idx) => toggleKeepHunk(groupKey, idx)}
+                    onRevertHunk={(idx, hunk) => void revertHunk(change, groupKey, idx, hunk)}
+                  />
                   {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
                 {/if}
               {/if}
@@ -310,6 +483,47 @@
       {/each}
     </ul>
   </div>
+
+  {#if threadComments.length > 0}
+    <div class="mavi-review-bar shrink-0 flex flex-wrap items-center gap-1.5" data-testid="mavi-review-bar">
+      <span class="gp-chip" data-kind="count" data-tone="accent" data-testid="mavi-review-count">
+        {threadComments.length} comment{threadComments.length === 1 ? "" : "s"}
+      </span>
+      <span class="ml-auto"></span>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        data-testid="mavi-review-clear"
+        onclick={clearThreadComments}
+      >
+        Clear
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        disabled={!threadKey}
+        data-testid="mavi-review-insert-draft"
+        onclick={insertCommentsIntoDraft}
+      >
+        Insert into draft
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="primary"
+        data-size="sm"
+        disabled={!threadKey || !sessionId || sendingComments}
+        data-testid="mavi-review-send"
+        onclick={() => void sendCommentsToThread()}
+      >
+        <SendHorizontal size={11} aria-hidden="true" /> {sendingComments ? "Sending…" : "Send to thread"}
+      </button>
+    </div>
+  {/if}
 </aside>
 
 <style>
@@ -340,5 +554,10 @@
   }
   .mavi-file-body {
     padding: 4px 12px 12px 33px;
+  }
+  .mavi-review-bar {
+    padding: 8px 12px;
+    background: rgb(var(--c-surface) / 0.95);
+    border-top: 1px solid var(--gp-edge);
   }
 </style>

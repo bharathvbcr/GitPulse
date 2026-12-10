@@ -885,6 +885,44 @@ pub async fn cmd_mavi_file_diff(
     .await
 }
 
+/// Reverts a single hunk from a local Mavi thread's working tree.
+///
+/// Validates the incoming [`FilePatch`] before building the reverse patch,
+/// enforces the file write policy gate via [`crate::harness::guard_file`] on
+/// every non-`/dev/null` path, and applies the reverse patch under the
+/// repository mutation lock. Remote SSH sessions are refused explicitly.
+#[tauri::command(async)]
+pub async fn cmd_mavi_revert_hunk(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    file_patch: crate::diff::patch_builder::FilePatch,
+) -> Result<(), IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        let root = match &session.target {
+            MaviTarget::Local { root } => root.as_str(),
+            MaviTarget::Ssh { .. } => {
+                return Err(CommandError::plain(
+                    "Reverting a hunk is only supported for local worktrees.",
+                ));
+            }
+        };
+        crate::diff::patch_builder::PatchBuilder::validate_file_patch(&file_patch)?;
+        crate::engine::process::mark_user_action(root);
+        if file_patch.new_path != "/dev/null" {
+            crate::harness::guard_file(root, &file_patch.new_path, "modify")?;
+        }
+        if file_patch.old_path != "/dev/null" && file_patch.old_path != file_patch.new_path {
+            crate::harness::guard_file(root, &file_patch.old_path, "modify")?;
+        }
+        let reverse_patch =
+            crate::diff::patch_builder::PatchBuilder::build_selective_patch(&file_patch, false);
+        crate::engine::git_writer::GitWriter::apply_patch_to_worktree(root, &reverse_patch)
+    })
+    .await
+}
+
 /// A path the page holds (absolute, from a tool call, or relative, from the
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
