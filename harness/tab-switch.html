@@ -1147,10 +1147,10 @@
           {
             const row1 = $("header");
             const row2 = $('nav[aria-label="Views"]');
-            const workspace = $$('[role="tablist"][aria-label="Workspace"]');
-            check("header: exactly one Workspace tablist, in row 1, holding the surfaces and the repository tabs", () =>
+            const workspace = $$('nav[aria-label="Workspace"]');
+            check("header: exactly one Workspace nav landmark, in row 1, holding the surfaces and the repository items", () =>
               workspace.length === 1 && row1.contains(workspace[0]) && !row2.contains(workspace[0]) &&
-              $$('[data-surface-tab]', workspace[0]).length === 3 && $$('[role="tab"][data-tab-id]', workspace[0]).length >= 2);
+              $$('[data-surface-tab]', workspace[0]).length === 3 && $$('button[data-tab-id]', workspace[0]).length >= 2);
             check("header: the Views landmark holds the switcher, the Terminal pill and Refresh, and row 1 holds none of them", () =>
               !!row2 && row2.contains($("[data-view-group]")) && !!$('[data-testid="terminal-pill"]', row2) &&
               !!$('[data-testid="viewbar-refresh"]', row2) && !$("[data-view-group]", row1) && !$('[data-testid="terminal-pill"]', row1));
@@ -1187,9 +1187,9 @@
               repoOnly().every((el) => el.inert === true && getComputedStyle(el).display === "none") &&
               text($('[data-viewbar-surface="fleet"]', row2)) === "Fleet" &&
               !$("[data-page-search]", row2).closest("[inert]") && $("[data-page-search]", row2).getBoundingClientRect().width > 0);
-            check("header: the Workspace tablist has one selected tab, Fleet, and Fleet is the one roving stop", () => {
-              const tabs = $$('[role="tab"]', workspace[0]);
-              return tabs.filter((el) => el.getAttribute("aria-selected") === "true").map((el) => el.dataset.surfaceTab).join() === "fleet" &&
+            check("header: the Workspace nav has one current item, Fleet, and Fleet is the one roving stop", () => {
+              const tabs = $$('[data-surface-tab], button[data-tab-id]', workspace[0]);
+              return tabs.filter((el) => el.getAttribute("aria-current") === "page").map((el) => el.dataset.surfaceTab).join() === "fleet" &&
                 tabs.filter((el) => el.tabIndex === 0).length === 1 && $('[data-surface-tab="fleet"]').tabIndex === 0;
             });
             interfaceStore.setGlobalSurface("repository");

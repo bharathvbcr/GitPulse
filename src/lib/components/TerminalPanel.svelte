@@ -5681,10 +5681,8 @@
           {/if}
           <button
             type="button"
-            role="tab"
             id={`terminal-tab-${tab.id}`}
-            aria-controls={`terminal-pane-${tab.id}`}
-            aria-selected={isActiveTab}
+            aria-current={isActiveTab ? "true" : undefined}
             tabindex={isActiveTab ? 0 : -1}
             draggable={!isRenamingThisTab}
             ondragstart={(event) => {
@@ -5742,16 +5740,16 @@
           </button>
         </div>
       {/snippet}
-      <!-- Justified: role=tablist is a container here, not a widget that takes focus;
-           the focusable items are the tab buttons inside it. Its drag handlers only
-           accept a drop on the empty strip (event.target === currentTarget). -->
+      <!-- Justified: role=toolbar is a container here, not a widget that takes focus;
+           the focusable items are the session buttons and controls inside it. Its drag
+           handlers only accept a drop on the empty strip (event.target === currentTarget). -->
       <!-- svelte-ignore a11y_interactive_supports_focus -->
       <div
         bind:this={tabScroller}
         data-terminal-tab-scroller
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
         class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
-        role="tablist"
+        role="toolbar"
         aria-label="Terminal sessions"
         ondragover={(event) => {
           if (event.target !== event.currentTarget) return;
@@ -5796,6 +5794,8 @@
           {@const groupAtt = groupAttentions[segment.group.id]}
           {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
           <div
+            role="group"
+            aria-label={segLabel}
             data-testid="terminal-tab-group"
             data-group-id={segment.group.id}
             data-group-active={isGroupActive ? "true" : "false"}

@@ -99,4 +99,30 @@ describe("every tablist in the app implements the pattern it announces", () => {
     expect(source).toContain("onkeydown={onKeydown}");
     expect(source).toContain('event.key === "ArrowDown"');
   });
+
+  it("announces the workspace strip as a nav landmark with aria-current and roving keys", () => {
+    // The Workspace bar mixes surface buttons, collapsible group headers,
+    // dirty previews, stack switchers, and close buttons — nesting non-tab
+    // controls inside role="tablist" violates aria-required-children.
+    const source = read("RepoTabBar.svelte");
+    expect(source).toMatch(/<nav\b[^>]*aria-label="Workspace"/s);
+    expect(source).toContain('aria-current={spec.open ? "page" : undefined}');
+    expect(source).toContain('aria-current={tab.isActive && viewingRepo ? "page" : undefined}');
+    expect(source).toContain('aria-current={info.hasActiveTab && viewingRepo ? "page" : undefined}');
+    expect(source).toContain("handleTablistKeydown");
+    expect(source).not.toContain('role="tablist"');
+    expect(source).not.toContain('role="tab"');
+  });
+
+  it("announces the terminal sessions strip as a toolbar with aria-current and split groups", () => {
+    // The Terminal sessions strip hosts split-open buttons, close buttons,
+    // inline rename inputs, and split-group badges alongside session buttons,
+    // so it is a toolbar with grouped split pairs rather than a tablist.
+    const source = read("TerminalPanel.svelte");
+    expect(source).toMatch(/role="toolbar"\s+aria-label="Terminal sessions"/);
+    expect(source).toContain('aria-current={isActiveTab ? "true" : undefined}');
+    expect(source).toMatch(/role="group"\s+aria-label=\{segLabel\}/);
+    expect(source).not.toContain('role="tablist"');
+    expect(source).not.toContain('role="tab"');
+  });
 });

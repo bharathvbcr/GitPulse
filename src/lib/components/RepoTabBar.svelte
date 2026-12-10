@@ -9,7 +9,7 @@
   import { bindHorizontalWheel } from "../dom/overflowHint";
   import { isTauri } from "../platform";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { nextRovingIndex, type RovingKey } from "../dom/rovingFocus";
+  import { handleTablistKeydown } from "../dom/tablist";
   import { classifyShortcut, shouldSkipWebviewShortcut } from "../ui/webviewShortcuts";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
@@ -149,8 +149,8 @@
   // hovered unit; null means "no allowed insertion point" and hides the bar.
   let dropTarget = $state<{ unit: string; before: boolean } | null>(null);
   let scroller: HTMLDivElement | undefined = $state();
-  /** The title bar's one tablist: surfaces and repositories. */
-  let tablist: HTMLDivElement | undefined = $state();
+  /** The title bar's workspace navigation: surfaces and repositories. */
+  let tablist: HTMLElement | undefined = $state();
   let moveAnnouncement = $state("");
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const identity = (path: string) => identityKey(path, pathOpts);
@@ -567,7 +567,7 @@
   function onContext(e: MouseEvent, id: string) {
     e.preventDefault();
     menuOpener = e.currentTarget instanceof HTMLElement
-      ? e.currentTarget.querySelector<HTMLElement>('[role="tab"]')
+      ? e.currentTarget.querySelector<HTMLElement>("button[data-tab-id]")
       : null;
     menu = { x: e.clientX, y: e.clientY, id };
     menuPage = "root";
@@ -878,7 +878,7 @@
   }
 
   function focusTabById(id: string) {
-    const tabs = scroller?.querySelectorAll<HTMLElement>('[role="tab"][data-tab-id]') ?? [];
+    const tabs = scroller?.querySelectorAll<HTMLElement>("button[data-tab-id]") ?? [];
     const match = Array.from(tabs).find((el) => el.dataset.tabId === id);
     match?.focus();
   }
@@ -928,7 +928,7 @@
     const focusId = info.current.id;
     window.setTimeout(() => {
       const head = scroller?.querySelector<HTMLElement>(`[data-stack-head="${CSS.escape(info.key)}"]`);
-      (open ? scroller?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(focusId)}"]`) : head)?.focus();
+      (open ? scroller?.querySelector<HTMLElement>(`button[data-tab-id="${CSS.escape(focusId)}"]`) : head)?.focus();
     }, 0);
   }
 
@@ -985,26 +985,23 @@
       return;
     }
     if (e.ctrlKey || e.altKey || e.metaKey) return;
-    const key = e.key as RovingKey;
-    if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
     // One roving set across the surfaces and the repositories: the title bar
-    // is one tablist, so Left/Right pass from Tasks into the first repository.
+    // is one workspace nav, so Left/Right pass from Tasks into the first repository.
     const tabs =
       tablist?.querySelectorAll<HTMLElement>(
         "[data-surface-tab], [data-tab-index], [data-group-head], [data-stack-head]",
       ) ?? [];
-    if (tabs.length === 0) return;
     const current = Array.from(tabs).findIndex((el) => el === document.activeElement);
-    const next = nextRovingIndex(current, tabs.length, key);
-    if (next === null) return;
+    const move = handleTablistKeydown(e.key, current, tabs.length);
+    if (!move) return;
     e.preventDefault();
-    tabs[next]?.focus();
+    tabs[move.index]?.focus();
   }
 
   async function closeTabFromKeyboard(id: string, index: number) {
     await repoStore.closeTab(id);
     window.setTimeout(() => {
-      const tabs = scroller?.querySelectorAll<HTMLElement>("[data-tab-index], [data-stack-head][role='tab']") ?? [];
+      const tabs = scroller?.querySelectorAll<HTMLElement>("[data-tab-index], [data-stack-head][data-tab-id]") ?? [];
       (tabs[Math.min(index, tabs.length - 1)] ?? scroller)?.focus();
     }, 0);
   }
@@ -1310,9 +1307,8 @@
   <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
     <button
       type="button"
-      role="tab"
       class="flex items-center gap-1.5 flex-1 bg-transparent border-0 p-0 text-inherit font-medium"
-      aria-selected={spec.open}
+      aria-current={spec.open ? "page" : undefined}
       aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}
       tabindex={spec.open || fallbackStop === spec.id ? 0 : -1}
       data-surface-tab={spec.id}
@@ -1368,8 +1364,9 @@
 
 {#snippet groupHead(info?: GroupHeaderItem)}
   {#if info}
+    <!-- Justified: drag-and-drop wrapper around the group header button. -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
-      role="presentation"
       class="group relative flex items-center shrink-0"
       data-group-header={info.group}
       ondragover={(e) => onGroupDragOver(e, info.group, info.isCollapsed)}
@@ -1444,8 +1441,9 @@
   {@const index = item.index}
   {@const colorInfo = tabColorInfo(tab)}
   {@const dropHere = dropTarget?.unit === `tab:${tab.id}`}
+  <!-- Justified: drag, hover-card, and context-menu wrapper around the repo button. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    role="presentation"
     data-tab-id={tab.id}
     data-tab-shell-index={index}
     data-drop-unit
@@ -1487,10 +1485,9 @@
       ></span>
     {/if}
     <button
-    type="button"
-    role="tab"
+      type="button"
       tabindex={tab.isActive && viewingRepo ? 0 : -1}
-      aria-selected={tab.isActive && viewingRepo}
+      aria-current={tab.isActive && viewingRepo ? "page" : undefined}
       aria-keyshortcuts="Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight"
       data-active-repo={tab.isActive ? "true" : "false"}
       data-tab-index={index}
@@ -1607,8 +1604,9 @@
   <!-- One header for every checkout of a repository. Folded, it is a tab for
        the checkout it shows plus a switcher for the rest; unfolded, it is a
        label in front of the checkouts' own tabs. -->
+  <!-- Justified: drag and context-menu wrapper around the stack buttons. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
-    role="presentation"
     data-stack-shell={info.key}
     data-drop-unit
     data-drop-stack={info.key}
@@ -1659,9 +1657,8 @@
       {/if}
       <button
         type="button"
-        role="tab"
         tabindex={info.hasActiveTab && viewingRepo ? 0 : -1}
-        aria-selected={info.hasActiveTab && viewingRepo}
+        aria-current={info.hasActiveTab && viewingRepo ? "page" : undefined}
         aria-label={stackAriaLabel(info)}
         aria-keyshortcuts="Enter ArrowDown + Control+Shift+ArrowLeft Control+Shift+ArrowRight"
         data-stack-head={info.key}
@@ -1752,13 +1749,14 @@
 {/snippet}
 
   <!-- Row 1 of the header (HEADER_SPEC section 2). The window's title bar
-       hosts this: the surfaces and the repositories are one tablist with one
-       selected tab and one roving stop; Open, the drag zone and the workspace
-       actions follow it. -->
+       hosts this: the surfaces and the repositories are one Workspace nav
+       landmark with one current item and one roving stop; Open, the drag zone
+       and the workspace actions follow it. -->
   <div class="relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-xs" data-repo-strip>
-    <div
+    <!-- Justified: delegated roving-focus keydown handler for the buttons inside the nav. -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <nav
       bind:this={tablist}
-      role="tablist"
       tabindex="-1"
       aria-label="Workspace"
       data-workspace-tablist
@@ -1812,11 +1810,12 @@
     {#if !hideTabStrip}
       <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
       <div class="relative min-w-0 max-w-full shrink self-stretch">
+      <!-- Justified: drag-over/drop and empty-strip context-menu surface. -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
         bind:this={scroller}
         class="gp-header-scroll h-full flex items-center gap-1 min-w-0 py-1"
         data-repo-strip-scroller
-        role="presentation"
         ondragover={onScrollerDragOver}
         ondrop={onScrollerDrop}
         oncontextmenu={onStripContext}
@@ -1840,7 +1839,7 @@
       <ScrollCue target={scroller} axis="x" diffuse />
       </div>
     {/if}
-    </div>
+    </nav>
 
     {#if !hideTabStrip && overflowUnits.length > 0}
       <!-- Only when the strip hides something: a menu of the units that are
