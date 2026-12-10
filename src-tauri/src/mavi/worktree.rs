@@ -379,7 +379,7 @@ pub(crate) fn file_diff(root: &Path, path: &str) -> Result<(String, bool), Strin
         (_, bytes, cut) = run_capped("git", &args, Some(root), STATUS_DEADLINE, MAX_DIFF_BYTES)?;
     }
     let text = String::from_utf8_lossy(&bytes);
-    Ok((dc_redact::redact_secrets(&text), cut))
+    Ok((crate::ledger::redact::text(&text), cut))
 }
 
 #[cfg(test)]
@@ -577,5 +577,40 @@ mod tests {
         assert_eq!(print.paths["a"].len, Some(2));
         assert_eq!(print.paths["ab"].len, None);
         assert!(print.partial);
+    }
+
+    #[test]
+    fn file_diff_redacts_multiline_pem_private_key_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        std::fs::write(root.join("key.pem"), "placeholder\n").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "init"]);
+
+        for (label, line1, line2) in [
+            ("RSA", "rsa_wt_diff_body_1", "rsa_wt_diff_body_2"),
+            ("EC", "ec_wt_diff_body_1", "ec_wt_diff_body_2"),
+            (
+                "OPENSSH",
+                "openssh_wt_diff_body_1",
+                "openssh_wt_diff_body_2",
+            ),
+        ] {
+            let pem = format!(
+                "-----BEGIN {label} PRIVATE KEY-----\n{line1}\n{line2}\n-----END {label} PRIVATE KEY-----\n"
+            );
+            std::fs::write(root.join("key.pem"), format!("before\n{pem}after\n")).unwrap();
+            let (patch, _) = file_diff(root, "key.pem").unwrap();
+            assert!(
+                !patch.contains(line1) && !patch.contains(line2),
+                "{label} PEM body leaked in worktree file_diff: {patch}"
+            );
+            assert!(
+                patch.contains("<private key redacted>"),
+                "expected placeholder in worktree file_diff for {label} PEM: {patch}"
+            );
+        }
     }
 }
