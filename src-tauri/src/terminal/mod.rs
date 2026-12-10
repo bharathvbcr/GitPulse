@@ -7467,6 +7467,11 @@ pub fn run_terminal(
 /// against that purpose, and every accepted command reaches the MANVI command
 /// gate (not only Git). The allowlist remains authoritative because host
 /// posture can demote a sidecar allowlist miss to an allow.
+/// Maximum LCOV payload captured from `llvm-cov export` before writing to
+/// `<pkg>/lcov.info`. Matches the coverage scanner's default artifact cap so
+/// large Swift packages are not truncated by the interactive terminal tail cap.
+const LLVM_COV_EXPORT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 pub fn run_manvi_action(
     repo_path: &str,
     args: &[String],
@@ -7476,7 +7481,55 @@ pub fn run_manvi_action(
     validate_manvi_action(args, action_kind)?;
     let repo = validate_repo(repo_path)?;
     validate_manvi_paths(&repo, args, action_kind)?;
-    run_terminal_inner(repo_path, args, timeout_secs, Some(action_kind))
+    let lcov_output = if action_kind == ManviActionKind::CoverageGenerator {
+        llvm_cov_export_output_rel(args)
+            .map(|rel| {
+                let dest = sandbox_join_canonical(&repo, &rel).map_err(|e| {
+                    CommandError::from(format!(
+                        "MANVI {} action refused: export path '{}' escapes the open repository: {e}",
+                        action_kind.label(),
+                        rel
+                    ))
+                })?;
+                Ok::<(String, std::path::PathBuf), CommandError>((rel, dest))
+            })
+            .transpose()?
+    } else {
+        None
+    };
+
+    let capture_cap = if lcov_output.is_some() {
+        LLVM_COV_EXPORT_MAX_BYTES
+    } else {
+        TERMINAL_TAIL_CAP_BYTES
+    };
+    let mut result = run_terminal_inner_with_cap(
+        repo_path,
+        args,
+        timeout_secs,
+        Some(action_kind),
+        capture_cap,
+    )?;
+
+    if let Some((output_rel, dest)) = lcov_output {
+        if !result.timed_out && result.exit_code == Some(0) {
+            if result.truncated {
+                return Err(format!(
+                    "llvm-cov export exceeded the {LLVM_COV_EXPORT_MAX_BYTES}-byte capture limit; refusing to write truncated {output_rel}"
+                )
+                .into());
+            }
+            let byte_len = result.stdout_tail.len();
+            std::fs::write(&dest, result.stdout_tail.as_bytes()).map_err(|e| {
+                CommandError::from(format!(
+                    "Failed to write Swift LCOV report {output_rel}: {e}"
+                ))
+            })?;
+            result.stdout_tail = format!("Wrote {output_rel} ({byte_len} bytes)");
+        }
+    }
+
+    Ok(result)
 }
 
 fn run_terminal_inner(
@@ -7484,6 +7537,22 @@ fn run_terminal_inner(
     args: &[String],
     timeout_secs: Option<u64>,
     manvi_action: Option<ManviActionKind>,
+) -> Result<TerminalRunResult, CommandError> {
+    run_terminal_inner_with_cap(
+        repo_path,
+        args,
+        timeout_secs,
+        manvi_action,
+        TERMINAL_TAIL_CAP_BYTES,
+    )
+}
+
+fn run_terminal_inner_with_cap(
+    repo_path: &str,
+    args: &[String],
+    timeout_secs: Option<u64>,
+    manvi_action: Option<ManviActionKind>,
+    capture_cap_bytes: usize,
 ) -> Result<TerminalRunResult, CommandError> {
     if args.is_empty() {
         return Err("No command provided".into());
@@ -7538,7 +7607,7 @@ fn run_terminal_inner(
         Some(&repo),
         timeout,
         &[],
-        TERMINAL_TAIL_CAP_BYTES,
+        capture_cap_bytes,
     );
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -8096,6 +8165,112 @@ fn gcovr_coverage_allowed(args: &[String]) -> bool {
         && rest.len() == 5
 }
 
+/// Validates a repository-relative Swift package prefix (either empty for the
+/// repository root or `<dir>/` with safe path segments).
+fn swift_prefix_is_safe(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some(dir) = prefix.strip_suffix('/') else {
+        return false;
+    };
+    !dir.is_empty()
+        && !has_parent_or_absolute_path(dir)
+        && dir
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Validates a Swift test binary path under `<prefix>.build/debug/` for
+/// `llvm-cov export`. Accepts both the Linux `.xctest` binary and the macOS
+/// `.xctest/Contents/MacOS/<Name>PackageTests` bundle executable.
+fn swift_test_binary_matches_prefix(binary: &str, prefix: &str) -> bool {
+    let Some(after_prefix) = binary.strip_prefix(prefix) else {
+        return false;
+    };
+    let Some(after_debug) = after_prefix.strip_prefix(".build/debug/") else {
+        return false;
+    };
+    let valid_pkg = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            && !name.starts_with('.')
+            && !name.contains("..")
+    };
+    if let Some(pkg) = after_debug.strip_suffix("PackageTests.xctest") {
+        return valid_pkg(pkg);
+    }
+    if let Some((bundle, exec)) = after_debug.split_once(".xctest/Contents/MacOS/") {
+        if let Some(pkg) = bundle.strip_suffix("PackageTests") {
+            return valid_pkg(pkg) && exec == bundle;
+        }
+    }
+    false
+}
+
+/// `llvm-cov export -format=lcov -instr-profile=<prefix>.build/debug/codecov/default.profdata <binary>`.
+///
+/// Pinned to the exact LCOV export shape the Swift planner emits: no arbitrary
+/// `-object`, no `-ignore-filename-regex` injection, no shell metacharacters,
+/// and the profdata and test binary must share one safe repository-relative
+/// Swift package prefix.
+fn llvm_cov_export_output_rel(args: &[String]) -> Option<String> {
+    if args.len() != 5 {
+        return None;
+    }
+    if normalized_program(&args[0]) != "llvm-cov" {
+        return None;
+    }
+    if args[1] != "export" || args[2] != "-format=lcov" {
+        return None;
+    }
+    let profdata = args[3].strip_prefix("-instr-profile=")?;
+    let prefix = profdata.strip_suffix(".build/debug/codecov/default.profdata")?;
+    if !swift_prefix_is_safe(prefix) {
+        return None;
+    }
+    if !swift_test_binary_matches_prefix(&args[4], prefix) {
+        return None;
+    }
+    Some(format!("{prefix}lcov.info"))
+}
+
+fn llvm_cov_export_allowed(args: &[String]) -> bool {
+    llvm_cov_export_output_rel(args).is_some()
+}
+
+/// `dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib`.
+///
+/// Pinned to the exact LCOV formatting flags the Dart planner emits so `dart run`
+/// cannot execute arbitrary scripts or write files outside `coverage/lcov.info`.
+fn dart_format_coverage_allowed(args: &[String]) -> bool {
+    if args.get(1).map(String::as_str) != Some("run")
+        || args.get(2).map(String::as_str) != Some("coverage:format_coverage")
+    {
+        return false;
+    }
+    let rest: Vec<&str> = args.iter().skip(3).map(String::as_str).collect();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut saw_lcov = false;
+    let mut saw_in = false;
+    let mut saw_out = false;
+    for arg in rest {
+        match arg {
+            "--lcov" => saw_lcov = true,
+            "--in=coverage" => saw_in = true,
+            "--out=coverage/lcov.info" => saw_out = true,
+            "--packages=.dart_tool/package_config.json" | "--report-on=lib" => {}
+            _ => return false,
+        }
+    }
+    saw_lcov && saw_in && saw_out
+}
+
 /// `npm install --save-dev @vitest/coverage-v8`.
 ///
 /// A project devDependency, not a host mutation — but still a write to
@@ -8427,11 +8602,14 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
             ) && command_is_one_of(args, &["test"])
         }
+        "llvm-cov" => kind == ManviActionKind::CoverageGenerator && llvm_cov_export_allowed(args),
         "dart" => {
             matches!(
                 kind,
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
-            ) && command_is_one_of(args, &["test"])
+            ) && (command_is_one_of(args, &["test"])
+                || (kind == ManviActionKind::CoverageGenerator
+                    && dart_format_coverage_allowed(args)))
         }
         // C/C++: configure and build an INSTRUMENTED tree in a directory
         // GitPulse owns, run its tests, and turn the gcov data into lcov.
@@ -8487,6 +8665,7 @@ pub(crate) fn validate_manvi_paths(
         "-B",
         "--build",
         "--test-dir",
+        "--results-directory",
     ];
     const PREFIX_PATH_FLAGS: &[&str] = &[
         "--manifest-path=",
@@ -8500,6 +8679,12 @@ pub(crate) fn validate_manvi_paths(
         "--ignore=",
         "-coverprofile=",
         "--coverage=",
+        "--results-directory=",
+        "-instr-profile=",
+        "--in=",
+        "--out=",
+        "--packages=",
+        "--report-on=",
     ];
 
     let program_raw = args.first().map(String::as_str).unwrap_or_default();
@@ -8516,13 +8701,41 @@ pub(crate) fn validate_manvi_paths(
         if repo_local_program(&normalized_program(program_raw)) == Some("python") {
             validate_venv_interpreter(repo, relative, kind)?;
         } else {
-            let wrapper = sandbox_join_canonical(repo, relative).map_err(|e| {
-                format!(
-                    "MANVI {} action refused: wrapper '{}' escapes the open repository: {e}",
-                    kind.label(),
-                    program_raw
-                )
-            })?;
+            let wrapper = match sandbox_join_canonical(repo, relative) {
+                Ok(path) if path.is_file() || !program_raw.starts_with(".\\") => path,
+                Ok(_) | Err(_) if program_raw.starts_with(".\\") => {
+                    let win_candidate = match relative {
+                        "gradlew" => Some("gradlew.bat"),
+                        "mvnw" => Some("mvnw.cmd"),
+                        _ => None,
+                    };
+                    if let Some(win_rel) = win_candidate {
+                        sandbox_join_canonical(repo, win_rel).map_err(|e| {
+                            format!(
+                                "MANVI {} action refused: wrapper '{}' escapes the open repository: {e}",
+                                kind.label(),
+                                program_raw
+                            )
+                        })?
+                    } else {
+                        sandbox_join_canonical(repo, relative).map_err(|e| {
+                            format!(
+                                "MANVI {} action refused: wrapper '{}' escapes the open repository: {e}",
+                                kind.label(),
+                                program_raw
+                            )
+                        })?
+                    }
+                }
+                Ok(path) => path,
+                Err(e) => {
+                    return Err(format!(
+                        "MANVI {} action refused: wrapper '{}' escapes the open repository: {e}",
+                        kind.label(),
+                        program_raw
+                    ));
+                }
+            };
             if !wrapper.is_file() {
                 return Err(format!(
                     "MANVI {} action refused: wrapper '{}' is not a repository file",
@@ -8534,6 +8747,15 @@ pub(crate) fn validate_manvi_paths(
     }
 
     let mut path_values: Vec<&str> = Vec::new();
+    // `llvm-cov export` takes the instrumented test binary as its positional
+    // fifth argument; validate its canonical containment alongside `-instr-profile=`.
+    if normalized_program(program_raw) == "llvm-cov"
+        && args.get(1).map(String::as_str) == Some("export")
+    {
+        if let Some(binary) = args.get(4) {
+            path_values.push(binary);
+        }
+    }
     let mut index = 1usize;
     while index < args.len() {
         let arg = &args[index];
@@ -15440,5 +15662,180 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[test]
+    fn manvi_allowlist_pins_llvm_cov_export_and_validates_paths() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        let root_linux = s(&[
+            "llvm-cov",
+            "export",
+            "-format=lcov",
+            "-instr-profile=.build/debug/codecov/default.profdata",
+            ".build/debug/DemoKitPackageTests.xctest",
+        ]);
+        let root_macos = s(&[
+            "llvm-cov",
+            "export",
+            "-format=lcov",
+            "-instr-profile=.build/debug/codecov/default.profdata",
+            ".build/debug/DemoKitPackageTests.xctest/Contents/MacOS/DemoKitPackageTests",
+        ]);
+        let nested = s(&[
+            "llvm-cov",
+            "export",
+            "-format=lcov",
+            "-instr-profile=Packages/DemoKit/.build/debug/codecov/default.profdata",
+            "Packages/DemoKit/.build/debug/DemoKitPackageTests.xctest",
+        ]);
+        for cmd in [&root_linux, &root_macos, &nested] {
+            validate_manvi_action(cmd, ManviActionKind::CoverageGenerator)
+                .expect("pinned llvm-cov export must be allowed");
+            assert!(
+                validate_manvi_action(cmd, ManviActionKind::Health).is_err(),
+                "llvm-cov export must only be allowed for coverage generation"
+            );
+        }
+
+        // Rejected shapes: wrong format, mismatched prefix, path escape, extra args.
+        for bad in [
+            s(&[
+                "llvm-cov",
+                "export",
+                "-format=json",
+                "-instr-profile=.build/debug/codecov/default.profdata",
+                ".build/debug/DemoKitPackageTests.xctest",
+            ]),
+            s(&[
+                "llvm-cov",
+                "export",
+                "-format=lcov",
+                "-instr-profile=a/.build/debug/codecov/default.profdata",
+                "b/.build/debug/DemoKitPackageTests.xctest",
+            ]),
+            s(&[
+                "llvm-cov",
+                "export",
+                "-format=lcov",
+                "-instr-profile=../.build/debug/codecov/default.profdata",
+                "../.build/debug/DemoKitPackageTests.xctest",
+            ]),
+            s(&[
+                "llvm-cov",
+                "export",
+                "-format=lcov",
+                "-instr-profile=.build/debug/codecov/default.profdata",
+                ".build/debug/DemoKitPackageTests.xctest",
+                "--extra",
+            ]),
+        ] {
+            assert!(
+                validate_manvi_action(&bad, ManviActionKind::CoverageGenerator).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join(".build/debug/codecov")).unwrap();
+        std::fs::write(repo.join(".build/debug/codecov/default.profdata"), b"").unwrap();
+        std::fs::write(repo.join(".build/debug/DemoKitPackageTests.xctest"), b"").unwrap();
+        validate_manvi_paths(&repo, &root_linux, ManviActionKind::CoverageGenerator)
+            .expect("contained llvm-cov paths must pass");
+    }
+
+    #[test]
+    fn manvi_allowlist_pins_dart_format_coverage_and_validates_paths() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let valid = s(&[
+            "dart",
+            "run",
+            "coverage:format_coverage",
+            "--lcov",
+            "--in=coverage",
+            "--out=coverage/lcov.info",
+            "--packages=.dart_tool/package_config.json",
+            "--report-on=lib",
+        ]);
+        validate_manvi_action(&valid, ManviActionKind::CoverageGenerator)
+            .expect("pinned dart format_coverage must be allowed");
+        assert!(validate_manvi_action(&valid, ManviActionKind::Health).is_err());
+
+        for bad in [
+            s(&["dart", "run", "evil:script"]),
+            s(&[
+                "dart",
+                "run",
+                "coverage:format_coverage",
+                "--lcov",
+                "--in=coverage",
+                "--out=/tmp/lcov.info",
+                "--packages=.dart_tool/package_config.json",
+                "--report-on=lib",
+            ]),
+            s(&[
+                "dart",
+                "run",
+                "coverage:format_coverage",
+                "--lcov",
+                "--in=../coverage",
+                "--out=coverage/lcov.info",
+                "--packages=.dart_tool/package_config.json",
+                "--report-on=lib",
+            ]),
+        ] {
+            assert!(
+                validate_manvi_action(&bad, ManviActionKind::CoverageGenerator).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(repo.join("coverage")).unwrap();
+        std::fs::create_dir_all(repo.join(".dart_tool")).unwrap();
+        std::fs::create_dir_all(repo.join("lib")).unwrap();
+        std::fs::write(repo.join(".dart_tool/package_config.json"), "{}").unwrap();
+        validate_manvi_paths(&repo, &valid, ManviActionKind::CoverageGenerator)
+            .expect("contained dart format_coverage paths must pass");
+    }
+
+    #[test]
+    fn manvi_paths_validate_dotnet_results_directory_and_windows_wrappers() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+
+        let dotnet_ok = s(&[
+            "dotnet",
+            "test",
+            "--collect:XPlat Code Coverage",
+            "--results-directory",
+            "TestResults",
+        ]);
+        validate_manvi_action(&dotnet_ok, ManviActionKind::CoverageGenerator).unwrap();
+        validate_manvi_paths(&repo, &dotnet_ok, ManviActionKind::CoverageGenerator).unwrap();
+
+        let dotnet_escape = s(&[
+            "dotnet",
+            "test",
+            "--collect:XPlat Code Coverage",
+            "--results-directory",
+            "../outside",
+        ]);
+        assert!(
+            validate_manvi_paths(&repo, &dotnet_escape, ManviActionKind::CoverageGenerator)
+                .is_err()
+        );
+
+        std::fs::write(repo.join("gradlew.bat"), "@echo off\n").unwrap();
+        std::fs::write(repo.join("mvnw.cmd"), "@echo off\n").unwrap();
+        let gradlew_win = s(&[r".\gradlew", "test", "jacocoTestReport"]);
+        let mvnw_win = s(&[r".\mvnw", "verify"]);
+        validate_manvi_action(&gradlew_win, ManviActionKind::CoverageGenerator).unwrap();
+        validate_manvi_paths(&repo, &gradlew_win, ManviActionKind::CoverageGenerator).unwrap();
+        validate_manvi_action(&mvnw_win, ManviActionKind::CoverageGenerator).unwrap();
+        validate_manvi_paths(&repo, &mvnw_win, ManviActionKind::CoverageGenerator).unwrap();
     }
 }

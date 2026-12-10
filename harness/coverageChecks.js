@@ -80,7 +80,7 @@ export async function runCoverageChecks(ctx) {
   });
   const family = (name, label, over = {}) => ({
     family: name, languages: [label], color_hex: "#888888", expected_formats: ["lcov"], expected_paths: [`${name}/lcov.info`],
-    found: false, suggested_commands: [], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", ...over,
+    found: false, suggested_commands: [], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", command_mode: name === "rust" || name === "go" ? "all" : "first_success", ...over,
   });
   const empty = (families, over = {}) => ({
     families, files: [], languages: [], artifacts: [], overall: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, ...over,
@@ -260,16 +260,19 @@ export async function runCoverageChecks(ctx) {
 
     // ---- Generating a missing report: setup, alternatives, verification -----
     const js = family("javascript", "JavaScript", { tool_ready: false, tool_detail: "npm is not installed", setup_commands: ["npm install"], suggested_commands: ["npm run cov-a", "npm run cov-b"] });
+    const pyReady = family("python", "Python", { suggested_commands: ["pytest --cov --cov-report=xml"] });
     const go = family("go", "Go", { suggested_commands: ["go -C a test ./...", "go -C b test ./..."] });
     const generatorJournal = () => journal("coverage-script");
 
-    await enter([js, go]);
+    await enter([js, pyReady, go]);
     ok("a family whose toolchain is missing still offers the install-then-generate run",
       () => !!byText("Run JavaScript coverage") && flat(card("javascript")).includes("First installs: npm install"));
     ok("and offers no bare command chip that would skip the install",
       () => ![...card("javascript").querySelectorAll("button")].some(node => node.title.startsWith("Run with Manvi:")));
-    ok("a ready toolchain offers its commands as chips beside the family run",
-      () => [...card("go").querySelectorAll("button")].some(node => node.title === "Run with Manvi: go -C a test ./..."));
+    ok("a ready first_success toolchain offers its commands as chips beside the family run",
+      () => [...card("python").querySelectorAll("button")].some(node => node.title === "Run with Manvi: pytest --cov --cov-report=xml"));
+    ok("a multi-step sequential pipeline hides standalone command chips",
+      () => ![...card("go").querySelectorAll("button")].some(node => node.title.startsWith("Run with Manvi:")));
     knobs.runHandler = scripted({ "npm run cov-b": { produces: "javascript", out: "b measured" } });
     let journaled = generatorJournal().length;
     let scansBefore = scans();
@@ -738,12 +741,12 @@ export async function runCoverageChecks(ctx) {
       () => runs.length === 0 && rowText('npm run "unclosed').includes("failed") && generatorJournal().length === journaled + 1
         && generatorJournal().at(-1).ok === false && get(diagnostics).some(entry => entry.source === "coverage" && entry.message.includes("Invalid coverage command")),
       () => [runs.length, rowText('npm run "unclosed')]);
-    await enter([go]);
+    await enter([pyReady]);
     knobs.runHandler = scripted({});
     scanBase = scans();
-    [...card("go").querySelectorAll("button")].find(node => node.title === "Run with Manvi: go -C a test ./...").click();
+    [...card("python").querySelectorAll("button")].find(node => node.title === "Run with Manvi: pytest --cov --cov-report=xml").click();
     await settle();
-    ok("running one command by its chip runs only that command, then rescans", () => argvs().join("|") === "go -C a test ./..." && scans() > scanBase, () => [argvs(), scans() - scanBase]);
+    ok("running one command by its chip runs only that command, then rescans", () => argvs().join("|") === "pytest --cov --cov-report=xml" && scans() > scanBase, () => [argvs(), scans() - scanBase]);
 
     // ---- Filing a coverage issue -----------------------------------------------
     resetKnobs();

@@ -248,6 +248,52 @@ describe("formatCoverageReport", () => {
     expect(text).toContain("`npm run coverage` or `npx --no-install vitest run --coverage`");
   });
 
+  it("joins sequential native, swift, and dart pipelines with 'then' via command_mode", () => {
+    const report = representativeReport();
+    report.families = [
+      family({
+        family: "native",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug",
+          "cmake --build build-cov",
+          "ctest --test-dir build-cov --output-on-failure",
+          "gcovr --root . --xml build-cov/cobertura.xml",
+        ],
+      }),
+      family({
+        family: "swift",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "swift test --enable-code-coverage",
+          "llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest",
+        ],
+      }),
+      family({
+        family: "dart",
+        found: false,
+        command_mode: "all",
+        suggested_commands: [
+          "dart test --coverage=coverage",
+          "dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib",
+        ],
+      }),
+    ];
+
+    const text = formatCoverageReport(report, "/repo");
+    expect(text).toContain(
+      "`cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug` then `cmake --build build-cov` then `ctest --test-dir build-cov --output-on-failure` then `gcovr --root . --xml build-cov/cobertura.xml`",
+    );
+    expect(text).toContain(
+      "`swift test --enable-code-coverage` then `llvm-cov export -format=lcov -instr-profile=.build/debug/codecov/default.profdata .build/debug/AppPackageTests.xctest`",
+    );
+    expect(text).toContain(
+      "`dart test --coverage=coverage` then `dart run coverage:format_coverage --lcov --in=coverage --out=coverage/lcov.info --packages=.dart_tool/package_config.json --report-on=lib`",
+    );
+  });
+
   it("renders hostile percentages as 0.0%", () => {
     for (const bad of [Number.NaN, -1, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY]) {
       const report = representativeReport();

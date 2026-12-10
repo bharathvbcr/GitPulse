@@ -44,6 +44,17 @@ describe("tokenizeCommand", () => {
     expect(tokenizeCommand("echo a\\&b")).toEqual({ ok: true, argv: ["echo", "a&b"] });
   });
 
+  it("preserves Windows relative executable prefixes like .\\gradlew and .\\mvnw", () => {
+    expect(tokenizeCommand(".\\gradlew test jacocoTestReport")).toEqual({
+      ok: true,
+      argv: [".\\gradlew", "test", "jacocoTestReport"],
+    });
+    expect(tokenizeCommand(".\\mvnw verify")).toEqual({
+      ok: true,
+      argv: [".\\mvnw", "verify"],
+    });
+  });
+
   it("inside double quotes escapes only the sh-legal set", () => {
     expect(tokenizeCommand('echo "a\\"b"')).toEqual({ ok: true, argv: ["echo", 'a"b'] });
     expect(tokenizeCommand("echo \"a\\nb\"")).toEqual({ ok: true, argv: ["echo", "a\\nb"] });
