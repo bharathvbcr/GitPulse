@@ -7700,6 +7700,7 @@ mod tests {
                 total_edges: Some(29940),
                 reason: None,
             },
+            coverage: None,
             deadline_expired: false,
             duration_ms: 12,
             stages_ms: Default::default(),

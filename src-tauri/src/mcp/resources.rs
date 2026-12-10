@@ -131,6 +131,11 @@ const FACETS: &[Facet] = &[
         title: "Change blast radius",
         description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
     },
+    Facet {
+        name: "coverage",
+        title: "Repository test coverage",
+        description: "Compact repository-level test coverage summary: overall totals, per-language splits, artifact health and staleness counts, toolchain plans, and top uncovered files (capped). Requires an explicitly trusted repository.",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -520,9 +525,16 @@ pub fn insights_document(repo: &str) -> Value {
 /// and scans only the missing/partial facet locally under deadline instead of
 /// discarding the entire app snapshot.
 pub fn insights_document_partial(repo: &str) -> Value {
+    insights_document_partial_with_options(repo, false)
+}
+
+/// Like [`insights_document_partial`], with opt-in repository test coverage
+/// scanning when `include_coverage` is `true`. When `false`, coverage scanning
+/// is skipped completely so default calls add zero latency overhead.
+pub fn insights_document_partial_with_options(repo: &str, include_coverage: bool) -> Value {
     let asking = std::time::Instant::now();
     let facets = ask_app_facets(repo);
-    insights_document_from_facets(repo, asking, facets)
+    insights_document_from_facets_with_options(repo, asking, facets, include_coverage)
 }
 
 pub(crate) fn insights_document_from_facets(
@@ -530,12 +542,34 @@ pub(crate) fn insights_document_from_facets(
     started: std::time::Instant,
     facets_result: Result<crate::insights::AppFacets, String>,
 ) -> Value {
+    insights_document_from_facets_with_options(repo, started, facets_result, false)
+}
+
+fn attach_coverage(repo: &str, snapshot: &mut crate::insights::InsightsSnapshot) {
+    let started = std::time::Instant::now();
+    let facet = crate::insights::CoverageFacet::scan(repo);
+    let cov_ms = started.elapsed().as_millis() as u64;
+    snapshot.coverage = Some(facet);
+    snapshot.stages_ms.coverage = Some(cov_ms);
+    snapshot.duration_ms = snapshot.duration_ms.saturating_add(cov_ms);
+}
+
+fn insights_document_from_facets_with_options(
+    repo: &str,
+    started: std::time::Instant,
+    facets_result: Result<crate::insights::AppFacets, String>,
+    include_coverage: bool,
+) -> Value {
     let fallback = |why: String| {
         let asked_ms = started.elapsed().as_millis() as u64;
         log::debug!(target: "mcp", "insights: scanning here, the app did not: {why}");
         let mut snapshot = crate::insights::snapshot(repo);
         snapshot.stages_ms.app_ask = Some(asked_ms);
+        // The whole call, as on the served path, whose clock starts at the ask.
         snapshot.duration_ms = snapshot.duration_ms.saturating_add(asked_ms);
+        if include_coverage {
+            attach_coverage(repo, &mut snapshot);
+        }
         unserved_document(&snapshot, &why)
     };
     let facets = match facets_result {
@@ -549,7 +583,12 @@ pub(crate) fn insights_document_from_facets(
         crate::insights::SNAPSHOT_DEADLINE,
         facets,
     ) {
-        Ok(snapshot) => served_document(&snapshot, age_ms),
+        Ok(mut snapshot) => {
+            if include_coverage {
+                attach_coverage(repo, &mut snapshot);
+            }
+            served_document(&snapshot, age_ms)
+        }
         Err(why) => fallback(why),
     }
 }
@@ -708,6 +747,23 @@ fn features_facet() -> Value {
     json!({ "disabled": view.disabled, "unreadable": view.unreadable })
 }
 
+fn coverage_document(repo: &str) -> Result<Value, ReadError> {
+    let report = crate::analyzer::coverage::CoverageScanner::scan(repo)
+        .map_err(|error| ReadError::Internal(error.into_message()))?;
+    let summary = crate::insights::CoverageFacet::from_report(report);
+    Ok(json!({
+        "repo_path": repo,
+        "ok": summary.ok,
+        "overall": summary.overall,
+        "languages": summary.languages,
+        "artifacts": summary.artifacts,
+        "families": summary.families,
+        "files": summary.files,
+        "truncated": summary.truncated,
+        "limit_notices": summary.limit_notices,
+    }))
+}
+
 pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
     match facet {
         "insights" => Ok(insights_document(repo)),
@@ -776,6 +832,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "blast" => Ok(json!(crate::codeintel::blast::blast_report(
             repo, None, None, None
         ))),
+        "coverage" => coverage_document(repo),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")
@@ -1315,5 +1372,91 @@ mod tests {
             "{fallback}"
         );
         assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
+    }
+
+    #[test]
+    fn coverage_template_is_advertised_and_reads_compact_json_for_trusted_repo() {
+        assert!(
+            templates().iter().any(|t| {
+                t["name"] == "coverage" && t["uriTemplate"] == "waylode://coverage{+repo_path}"
+            }),
+            "coverage template missing from templates()"
+        );
+
+        let (dir, repo) = trusted_repo();
+        let src_dir = dir.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let mut lcov = String::new();
+        let file_count = crate::insights::COVERAGE_FILES_CAP + 5;
+        for idx in 0..file_count {
+            let rel = format!("src/mod_{idx:03}.rs");
+            std::fs::write(dir.path().join(&rel), "pub fn a() {}\npub fn b() {}\n").unwrap();
+            let hits_second = usize::from(idx >= 2);
+            lcov.push_str(&format!(
+                "SF:{rel}\nDA:1,1\nDA:2,{hits_second}\nend_of_record\n"
+            ));
+        }
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"cov_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo, "add", "."])
+            .status()
+            .unwrap()
+            .success());
+        let cov_dir = dir.path().join("coverage");
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        std::fs::write(cov_dir.join("lcov.info"), &lcov).unwrap();
+
+        let uri = format!("waylode://coverage{}", uri::encode_path(&repo));
+        let contents = read(&uri).expect("trusted coverage resource read");
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0]["mimeType"], "application/json");
+        let text = contents[0]["text"].as_str().unwrap();
+        assert!(text.len() < MAX_DOCUMENT_BYTES);
+        let doc: Value = serde_json::from_str(text).expect("valid JSON");
+        assert_eq!(doc["ok"], true, "{doc}");
+        assert!(
+            doc["overall"]["lines_found"].as_u64().unwrap_or(0) > 0,
+            "{doc}"
+        );
+        assert!(!doc["languages"].as_array().unwrap().is_empty(), "{doc}");
+        assert!(!doc["artifacts"].as_array().unwrap().is_empty(), "{doc}");
+        assert!(!doc["families"].as_array().unwrap().is_empty(), "{doc}");
+        let files = doc["files"].as_array().unwrap();
+        assert_eq!(files.len(), crate::insights::COVERAGE_FILES_CAP, "{doc}");
+        // Lowest coverage files come first.
+        assert_eq!(files[0]["path"], "src/mod_000.rs", "{doc}");
+        assert_eq!(doc["truncated"], true, "{doc}");
+        assert!(
+            doc["limit_notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["kept"] == crate::insights::COVERAGE_FILES_CAP
+                    && n["total"] == file_count),
+            "{doc}"
+        );
+    }
+
+    #[test]
+    fn coverage_resource_requires_explicit_repository_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", &repo])
+            .status()
+            .unwrap()
+            .success());
+        let uri = format!("waylode://coverage{}", uri::encode_path(&repo));
+        let err = read(&uri).expect_err("untrusted repo must be refused");
+        assert!(matches!(err, ReadError::Internal(_)), "{err:?}");
+        assert!(
+            err.message().contains("REPOSITORY_TRUST_REQUIRED"),
+            "{}",
+            err.message()
+        );
     }
 }

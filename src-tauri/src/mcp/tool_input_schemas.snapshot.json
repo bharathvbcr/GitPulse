@@ -2332,6 +2332,10 @@
   "waylode_insights": {
     "additionalProperties": false,
     "properties": {
+      "include_coverage": {
+        "description": "Include a compact repository test coverage summary (overall totals, language splits, artifact health, toolchain plans, and top uncovered files). Default false; requires repository trust, degrading gracefully to coverage.ok=false on inert-only or untrusted repositories",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
