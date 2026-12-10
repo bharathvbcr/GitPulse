@@ -223,6 +223,7 @@ pub async fn cmd_campaign_create(
                 error: None,
                 started_at_ms: None,
                 finished_at_ms: None,
+                cost_usd: 0.0,
             });
         }
         let dag = CampaignDag {
@@ -231,6 +232,8 @@ pub async fn cmd_campaign_create(
             repo_path: repo.to_string_lossy().into_owned(),
             base_oid,
             max_concurrency: max_parallel,
+            max_budget_usd: super::dag::DEFAULT_CAMPAIGN_MAX_BUDGET_USD,
+            node_timeout_ms: super::dag::DEFAULT_CAMPAIGN_NODE_TIMEOUT_MS,
             nodes: dag_nodes,
             created_at_ms: ms,
             updated_at_ms: ms,

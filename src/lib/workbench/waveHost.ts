@@ -33,6 +33,8 @@ import { describeError } from "../ui/copy/describeFailure";
 /** `work.verify.task` can take minutes; a verdict still `running` after this is reported as such, never trusted. */
 const VERIFY_WAIT_MS = 20 * 60_000;
 const VERIFY_POLL_MS = 3_000;
+/** Default aggregate USD spend ceiling across a wave's members before new launches stop. */
+const DEFAULT_WAVE_MAX_BUDGET_USD = 25;
 /** The host's own bound on verifications in flight (`verification_driver.rs` `MAX_ACTIVE`); a wave keeps to it. */
 export const HOST_VERIFY_LIMIT = 2;
 
@@ -68,8 +70,16 @@ export function readSuggestion(answer: TaskSuggestions): Suggestion {
   };
 }
 
+function reportedCostUsd(run: TaskRun): number | undefined {
+  const raw = typeof run.total_cost_usd === "number" ? run.total_cost_usd : run.cost_usd;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : undefined;
+}
+
 function readRun(run: TaskRun): RunRead {
-  return { state: run.state, exitCode: run.exit_code, cwd: run.cwd, reason: run.reason };
+  const costUsd = reportedCostUsd(run);
+  return costUsd === undefined
+    ? { state: run.state, exitCode: run.exit_code, cwd: run.cwd, reason: run.reason }
+    : { state: run.state, exitCode: run.exit_code, cwd: run.cwd, reason: run.reason, costUsd };
 }
 
 /** The checkout a wave launches from: the repository's first open tab, else the folder beside its common dir. */
@@ -130,8 +140,22 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
   return partial.length ? { held, partial: partial.join("; ") } : { held };
 }
 
-export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number): Promise<WaveDeps> {
+export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number, maxBudgetUsd: number = DEFAULT_WAVE_MAX_BUDGET_USD): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
+  const budgetCapUsd = typeof maxBudgetUsd === "number" && Number.isFinite(maxBudgetUsd) && maxBudgetUsd > 0 ? maxBudgetUsd : DEFAULT_WAVE_MAX_BUDGET_USD;
+  const spendByRun = new Map<string, number>();
+  const totalSpentUsd = () => {
+    let sum = 0;
+    for (const amount of spendByRun.values()) sum += amount;
+    return sum;
+  };
+  const recordSpend = (runId: string, run: TaskRun) => {
+    const cost = reportedCostUsd(run);
+    if (cost !== undefined) {
+      const prev = spendByRun.get(runId) ?? 0;
+      if (cost > prev) spendByRun.set(runId, cost);
+    }
+  };
   return {
     pollMs: 2_500,
     verifyLimit: HOST_VERIFY_LIMIT,
@@ -163,6 +187,10 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       }
     },
     launch: async (taskId, ids, signal) => {
+      const spent = totalSpentUsd();
+      if (spent >= budgetCapUsd) {
+        throw new Error(`Wave budget cap reached ($${spent.toFixed(2)} / $${budgetCapUsd.toFixed(2)} USD); no further members will be launched.`);
+      }
       // The provider the person last chose when it can be supervised, else Claude; never bypass, which is acknowledged afresh on every launch.
       const saved = get(interfaceStore).taskHandoff;
       const latest = await bounded(getTask(taskId), undefined, undefined, signal);
@@ -176,10 +204,15 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       // Ends the wait on a stop; the run it was starting is left to its agent, like any started run.
       const started = await stoppable(startPreparedAttempt(run), signal);
       if (!started.ok) throw new Error(started.error);
+      recordSpend(ids.runId, started.run);
       return readRun(started.run);
     },
     getRun: async (runId, signal) => {
-      try { return readRun(await stoppable(getTaskRun(runId), signal)); }
+      try {
+        const fetched = await stoppable(getTaskRun(runId), signal);
+        recordSpend(runId, fetched);
+        return readRun(fetched);
+      }
       catch (cause) { if (cause instanceof WorkbenchError && cause.code === "not_found") return null; throw cause; }
     },
     verify: async (taskId, signal, post) => {
@@ -266,12 +299,12 @@ function adopt(runner: WaveRunner): WaveRunner {
   return runner;
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }): Promise<WaveRunner> {
+export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; maxBudgetUsd?: number }): Promise<WaveRunner> {
   if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
   const found = await findActiveWave(taskApi);
   if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
   if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)));
+  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority, input.maxBudgetUsd)));
 }
 
 /** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */
@@ -280,5 +313,5 @@ export async function resumeActiveWave(): Promise<{ runner: WaveRunner | null; c
   const found = await findActiveWave(taskApi);
   if (!found.record) return { runner: null, complete: found.complete };
   const persist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
-  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority))), complete: found.complete };
+  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority, found.record.maxBudgetUsd))), complete: found.complete };
 }

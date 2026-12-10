@@ -25,6 +25,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MIN_RACE_CANDIDATES: usize = 2;
 /// Maximum candidate lanes permitted in a single Best-of-N race.
 pub const MAX_RACE_CANDIDATES: usize = 8;
+/// Default aggregate USD spend ceiling for a Best-of-N race.
+pub const DEFAULT_RACE_MAX_BUDGET_USD: f64 = 25.0;
+/// Default per-candidate wall-clock timeout in milliseconds (45 minutes).
+pub const DEFAULT_CANDIDATE_TIMEOUT_MS: u64 = 45 * 60 * 1_000;
+
+fn default_race_max_budget_usd() -> f64 {
+    DEFAULT_RACE_MAX_BUDGET_USD
+}
+
+fn default_candidate_timeout_ms() -> u64 {
+    DEFAULT_CANDIDATE_TIMEOUT_MS
+}
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -231,6 +243,8 @@ pub struct CandidateLane {
     pub metrics: CandidateMetrics,
     pub score: CandidateScore,
     pub error: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
 }
 
 /// One ranked row in a [`ComparisonMatrix`].
@@ -278,7 +292,29 @@ pub struct BestOfNRace {
     pub created_at_ms: u64,
     pub status: RaceStatus,
     pub winner_id: Option<String>,
+    #[serde(default = "default_race_max_budget_usd")]
+    pub max_budget_usd: f64,
+    #[serde(default = "default_candidate_timeout_ms")]
+    pub candidate_timeout_ms: u64,
     pub candidates: Vec<CandidateLane>,
+}
+
+impl BestOfNRace {
+    /// Returns cumulative reported USD spend across all candidates in this race.
+    pub fn total_spent_usd(&self) -> f64 {
+        self.candidates
+            .iter()
+            .filter_map(|c| {
+                let cost = c.metrics.cost_usd;
+                (cost.is_finite() && cost > 0.0).then_some(cost)
+            })
+            .sum()
+    }
+
+    /// Returns true once cumulative reported spend reaches `max_budget_usd`.
+    pub fn is_budget_exhausted(&self) -> bool {
+        self.total_spent_usd() >= self.max_budget_usd
+    }
 }
 
 /// Outcome of retiring one losing candidate worktree and branch.
@@ -381,7 +417,7 @@ impl BestOfNCoordinator {
     }
 
     /// Creates `N` isolated candidate worktrees stacked on the repository's
-    /// current HEAD branch/commit.
+    /// current HEAD branch/commit using default budget and timeout ceilings.
     pub fn create_race(
         &self,
         repo_path: &str,
@@ -389,6 +425,30 @@ impl BestOfNCoordinator {
         prompt: &str,
         specs: &[BestOfNCandidateSpec],
         worktree_parent_dir: Option<&Path>,
+    ) -> Result<BestOfNRace, CommandError> {
+        self.create_race_with_limits(
+            repo_path,
+            title,
+            prompt,
+            specs,
+            worktree_parent_dir,
+            DEFAULT_RACE_MAX_BUDGET_USD,
+            DEFAULT_CANDIDATE_TIMEOUT_MS,
+        )
+    }
+
+    /// Creates `N` isolated candidate worktrees with explicit aggregate budget
+    /// (`max_budget_usd`) and per-candidate wall-clock timeout (`candidate_timeout_ms`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_race_with_limits(
+        &self,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+        max_budget_usd: f64,
+        candidate_timeout_ms: u64,
     ) -> Result<BestOfNRace, CommandError> {
         let title = title.trim();
         let prompt = prompt.trim();
@@ -406,6 +466,16 @@ impl BestOfNCoordinator {
             return Err(CommandError::plain(format!(
                 "Best-of-N requires between {MIN_RACE_CANDIDATES} and {MAX_RACE_CANDIDATES} candidates."
             )));
+        }
+        if !max_budget_usd.is_finite() || max_budget_usd <= 0.0 {
+            return Err(CommandError::plain(
+                "Best-of-N max_budget_usd must be a finite value greater than 0.",
+            ));
+        }
+        if candidate_timeout_ms == 0 {
+            return Err(CommandError::plain(
+                "Best-of-N candidate_timeout_ms must be greater than 0.",
+            ));
         }
 
         let repo = validate_repo(repo_path)?;
@@ -503,6 +573,7 @@ impl BestOfNCoordinator {
                         metrics: initial_metrics,
                         score: initial_score,
                         error: None,
+                        started_at_ms: None,
                     });
                 }
                 Err(err) => {
@@ -528,6 +599,8 @@ impl BestOfNCoordinator {
             created_at_ms,
             status: RaceStatus::Running,
             winner_id: None,
+            max_budget_usd,
+            candidate_timeout_ms,
             candidates,
         };
         self.races
@@ -565,6 +638,88 @@ impl BestOfNCoordinator {
             .get(race_id)
             .cloned()
             .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))
+    }
+
+    /// Marks a `Provisioned` candidate lane as `Running`, refusing to launch if
+    /// cumulative reported spend has already reached `max_budget_usd`.
+    pub fn start_candidate(
+        &self,
+        race_id: &str,
+        candidate_id: &str,
+        now_ms: u64,
+    ) -> Result<BestOfNRace, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        if race.is_budget_exhausted() {
+            return Err(CommandError::plain(format!(
+                "Best-of-N race '{race_id}' budget cap reached (${:.2} / ${:.2} USD); cannot start candidate '{candidate_id}'.",
+                race.total_spent_usd(),
+                race.max_budget_usd
+            )));
+        }
+        let cand = race
+            .candidates
+            .iter_mut()
+            .find(|c| c.id == candidate_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
+        if cand.status != CandidateStatus::Provisioned {
+            return Err(CommandError::plain(format!(
+                "Candidate '{candidate_id}' is {}, expected provisioned.",
+                cand.status.as_str()
+            )));
+        }
+        cand.status = CandidateStatus::Running;
+        cand.started_at_ms = Some(now_ms);
+        Ok(race.clone())
+    }
+
+    /// Marks any `Running` candidate whose elapsed wall-clock time has reached
+    /// `candidate_timeout_ms` as `Failed`.
+    pub fn expire_timed_out_candidates(
+        &self,
+        race_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        let timeout_ms = race.candidate_timeout_ms;
+        let mut expired = Vec::new();
+        for cand in &mut race.candidates {
+            if cand.status == CandidateStatus::Running {
+                if let Some(start) = cand.started_at_ms {
+                    let elapsed = now_ms.saturating_sub(start);
+                    if elapsed >= timeout_ms {
+                        cand.metrics.duration_ms = elapsed;
+                        cand.status = CandidateStatus::Failed;
+                        cand.error = Some(format!("Candidate timed out after {timeout_ms}ms."));
+                        cand.score = score_candidate(&cand.metrics);
+                        expired.push(cand.id.clone());
+                    }
+                }
+            }
+        }
+        if !expired.is_empty()
+            && race.candidates.iter().all(|c| {
+                matches!(
+                    c.status,
+                    CandidateStatus::Completed | CandidateStatus::Failed
+                )
+            })
+            && race.status == RaceStatus::Running
+        {
+            race.status = RaceStatus::ReadyForSelection;
+        }
+        Ok(expired)
     }
 
     /// Records a candidate's execution outcome (duration, USD spend, optional error)
@@ -1311,5 +1466,76 @@ mod tests {
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn stops_starting_candidates_once_aggregate_spend_reaches_max_budget_usd_and_enforces_timeout()
+    {
+        let (_dir, root) = init_repo();
+        let wt_parent = root.join(".races-budget-test");
+        let coordinator = BestOfNCoordinator::new();
+
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Claude".into(),
+                provider: "claude".into(),
+                model: None,
+            },
+            BestOfNCandidateSpec {
+                label: "Codex".into(),
+                provider: "codex".into(),
+                model: None,
+            },
+            BestOfNCandidateSpec {
+                label: "Grok".into(),
+                provider: "grok".into(),
+                model: None,
+            },
+        ];
+
+        let race = coordinator
+            .create_race_with_limits(
+                &root.to_string_lossy(),
+                "Budget & timeout test",
+                "Test caps",
+                &specs,
+                Some(&wt_parent),
+                4.0,
+                10_000,
+            )
+            .expect("create race with limits");
+
+        // Start cand-1 and let it time out.
+        coordinator
+            .start_candidate(&race.id, "cand-1", 1_000)
+            .expect("start cand-1");
+        assert!(coordinator
+            .expire_timed_out_candidates(&race.id, 5_000)
+            .unwrap()
+            .is_empty());
+        let expired = coordinator
+            .expire_timed_out_candidates(&race.id, 11_000)
+            .unwrap();
+        assert_eq!(expired, vec!["cand-1".to_string()]);
+        let after_timeout = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(after_timeout.candidates[0].status, CandidateStatus::Failed);
+
+        // Start cand-2 and record spend equal to max_budget_usd ($4.00).
+        coordinator
+            .start_candidate(&race.id, "cand-2", 12_000)
+            .expect("start cand-2");
+        coordinator
+            .record_candidate_run(&race.id, "cand-2", 2_000, 4.0, None)
+            .expect("record cand-2 spend");
+
+        // cand-3 must be refused because aggregate spend reached max_budget_usd.
+        let err = coordinator
+            .start_candidate(&race.id, "cand-3", 15_000)
+            .expect_err("cand-3 must be refused after budget exhaustion");
+        let err_msg = err.into_message();
+        assert!(
+            err_msg.contains("budget cap reached"),
+            "unexpected error: {err_msg}"
+        );
     }
 }

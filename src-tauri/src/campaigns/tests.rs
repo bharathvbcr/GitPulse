@@ -25,6 +25,8 @@ fn make_dag(nodes: Vec<CampaignNode>, max_concurrency: usize) -> CampaignDag {
         repo_path: "/tmp/repo".to_string(),
         base_oid: "0123456789abcdef0123456789abcdef01234567".to_string(),
         max_concurrency,
+        max_budget_usd: DEFAULT_CAMPAIGN_MAX_BUDGET_USD,
+        node_timeout_ms: DEFAULT_CAMPAIGN_NODE_TIMEOUT_MS,
         nodes,
         created_at_ms: 1_000,
         updated_at_ms: 1_000,
@@ -266,6 +268,8 @@ fn saves_and_loads_supervisor_in_git_common_dir() {
         repo_path: repo_path.to_string(),
         base_oid: head.to_string(),
         max_concurrency: 2,
+        max_budget_usd: DEFAULT_CAMPAIGN_MAX_BUDGET_USD,
+        node_timeout_ms: DEFAULT_CAMPAIGN_NODE_TIMEOUT_MS,
         nodes: vec![
             CampaignNode::new("a1", "task-1", vec![], "claude", NodeRole::Author),
             CampaignNode::new(
@@ -364,4 +368,61 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
         "URL password leaked!"
     );
     assert!(!dc_redact::contains_secret(&serialized));
+}
+
+#[test]
+fn stops_launching_nodes_when_aggregate_spend_reaches_max_budget_usd() {
+    let mut dag = make_dag(
+        vec![
+            CampaignNode::new("a1", "t1", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("a2", "t2", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("v1", "t3", vec!["a1".into()], "codex", NodeRole::Verifier),
+        ],
+        2,
+    );
+    dag.max_budget_usd = 5.0;
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid dag");
+
+    sup.start_node("a1", 1_000).expect("start a1");
+    let spent = sup.record_node_cost("a1", 5.0, 2_000).expect("record cost");
+    assert_eq!(spent, 5.0);
+    sup.complete_node("a1", true, None, None, 2_100)
+        .expect("complete a1");
+
+    // Budget is exhausted ($5.00 / $5.00), so no further nodes may start.
+    assert!(sup.ready_nodes().is_empty());
+    let err = sup
+        .start_node("a2", 2_200)
+        .expect_err("a2 must be refused once budget is exhausted");
+    assert!(matches!(err, CampaignDagError::BudgetExceeded { .. }));
+    let err_v = sup
+        .start_node("v1", 2_300)
+        .expect_err("v1 must be refused once budget is exhausted");
+    assert!(matches!(err_v, CampaignDagError::BudgetExceeded { .. }));
+}
+
+#[test]
+fn expires_running_nodes_past_node_timeout_ms_and_blocks_dependents() {
+    let mut dag = make_dag(
+        vec![
+            CampaignNode::new("a1", "t1", vec![], "claude", NodeRole::Author),
+            CampaignNode::new("v1", "t2", vec!["a1".into()], "codex", NodeRole::Verifier),
+        ],
+        2,
+    );
+    dag.node_timeout_ms = 10_000;
+    let mut sup = CampaignDagSupervisor::new(dag).expect("valid dag");
+
+    sup.start_node("a1", 1_000).expect("start a1");
+    assert!(sup.expire_timed_out_nodes(5_000).unwrap().is_empty());
+
+    let expired = sup.expire_timed_out_nodes(11_000).unwrap();
+    assert_eq!(expired, vec!["a1".to_string()]);
+    assert_eq!(sup.dag.nodes[0].status, NodeStatus::Failed);
+    assert!(sup.dag.nodes[0]
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("timed out"));
+    assert_eq!(sup.dag.nodes[1].status, NodeStatus::Blocked);
 }

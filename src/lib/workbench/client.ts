@@ -99,6 +99,9 @@ export interface TaskRun extends RecordVersion {
   git_dir?: string; git_common_dir?: string;
   /** The model fields this attempt was launched with; null when it used the launcher's own default. */
   model_choice?: RecordedModelChoice | null;
+  /** Reported USD spend for this run, when provided by the provider/host. */
+  cost_usd?: number | null;
+  total_cost_usd?: number | null;
 }
 /**
  * A run's model fields as the store records them, e.g. `{ model: "opus", effort: "high" }`:

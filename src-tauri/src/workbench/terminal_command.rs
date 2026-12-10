@@ -1747,6 +1747,9 @@ pub(crate) fn launch_env(run_id: Option<&str>) -> [(&'static str, Option<String>
 /// in `serve.managedTurn`.
 pub(crate) const COMPLETION: &str = "Carry out the saved task within the selected permission mode. When every acceptance criterion is met and your verification passed, mark the task done with the waylode_complete_task tool, using the id on the brief's Task: line and a short summary of what changed and how you verified it; if anything is unfinished or needs a person's judgement, use status review instead and say what remains.";
 
+pub(crate) const DEFAULT_CLAUDE_MAX_TURNS: &str = "50";
+pub(crate) const DEFAULT_CLAUDE_MAX_BUDGET_USD: &str = "10.00";
+
 pub(super) fn arguments(
     provider: &str,
     mode: &str,
@@ -1797,6 +1800,12 @@ pub(super) fn arguments(
                     .ok_or_else(|| error("file_error", "Task brief path is not Unicode."))?;
                 args.extend(["--add-dir".into(), dir.into()]);
             }
+            args.extend([
+                "--max-turns".into(),
+                DEFAULT_CLAUDE_MAX_TURNS.into(),
+                "--max-budget-usd".into(),
+                DEFAULT_CLAUDE_MAX_BUDGET_USD.into(),
+            ]);
             // `--add-dir` takes any number of values, so without the separator
             // it would swallow the prompt as a second directory.
             args.push("--".into());
@@ -1867,6 +1876,46 @@ mod permission_default_tests {
         assert!(
             out.iter().position(|a| a == "--permission-mode").unwrap() < separator,
             "a permission flag after `--` is prompt text, not a permission"
+        );
+    }
+
+    #[test]
+    fn claude_terminal_arguments_include_turn_and_budget_ceilings_before_separator() {
+        let extras = super::Extras {
+            run_id: Some("0d235a3d-03cf-44a9-ad04-effb59321456"),
+            brief_dir: Some(std::path::Path::new("/tmp/briefs")),
+            launch: Default::default(),
+        };
+        let out = super::arguments(
+            "claude",
+            "ask",
+            false,
+            "/tmp/repo",
+            std::path::Path::new("/tmp/briefs/brief.md"),
+            &extras,
+        )
+        .expect("claude arguments should build");
+        let separator = out
+            .iter()
+            .position(|a| a == "--")
+            .expect("claude arguments must include `--` before prompt");
+        let turns_at = out
+            .iter()
+            .position(|a| a == "--max-turns")
+            .expect("--max-turns must be present");
+        assert_eq!(out[turns_at + 1], super::DEFAULT_CLAUDE_MAX_TURNS);
+        assert!(
+            turns_at + 1 < separator,
+            "--max-turns must appear before `--`"
+        );
+        let budget_at = out
+            .iter()
+            .position(|a| a == "--max-budget-usd")
+            .expect("--max-budget-usd must be present");
+        assert_eq!(out[budget_at + 1], super::DEFAULT_CLAUDE_MAX_BUDGET_USD);
+        assert!(
+            budget_at + 1 < separator,
+            "--max-budget-usd must appear before `--`"
         );
     }
 

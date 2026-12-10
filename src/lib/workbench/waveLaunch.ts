@@ -40,7 +40,9 @@ export const MAX_WAVE_SIZE = 5;
 export const DEFAULT_WAVES = 3;
 export const MAX_WAVES = 5;
 /** How long one member may take from launch to a verdict before it is held. */
-export const MEMBER_DEADLINE_MS = 6 * 60 * 60_000;
+export const MEMBER_DEADLINE_MS = 45 * 60_000;
+/** Default aggregate USD spend ceiling across a wave's members before new launches stop. */
+export const DEFAULT_WAVE_MAX_BUDGET_USD = 25;
 /** Most task ids a wave remembers having attempted. */
 export const MAX_ATTEMPTED = 200;
 
@@ -86,6 +88,10 @@ export interface WaveRecord {
   acceptUnchecked?: boolean;
   /** The Suggest next panel's priority filter the wave asks with, kept so a restart asks the same. Absent is any priority. */
   maxPriority?: number;
+  /** Aggregate USD spend ceiling for this wave; absent falls back to DEFAULT_WAVE_MAX_BUDGET_USD. */
+  maxBudgetUsd?: number;
+  /** Cumulative reported USD spend across runs observed by this wave. */
+  spentUsd?: number;
 }
 
 export interface Candidate { id: string; title: string }
@@ -97,7 +103,7 @@ export interface Candidate { id: string; title: string }
  */
 export interface Suggestion { candidates: Candidate[]; unread: string; unchecked: number }
 export interface VerdictRead { state: string; stale: boolean; head: string | null }
-export interface RunRead { state: string; exitCode: number | null; cwd: string; reason: string }
+export interface RunRead { state: string; exitCode: number | null; cwd: string; reason: string; costUsd?: number }
 /** What a merge did: the line to show, and the target's tip before it and after it (null when git could not say). */
 export interface MergeRead { message: string; beforeOid: string; afterOid: string | null }
 /** A verification of the merged checkout: the range from `base` (a tip before a merge) to `head` (the tip now). */
@@ -333,8 +339,9 @@ function validPriority(value: unknown): value is number {
 }
 
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
-  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
+export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number; maxBudgetUsd?: number }, deps: WaveDeps): Promise<WaveRunner> {
+  const maxBudgetUsd = typeof input.maxBudgetUsd === "number" && Number.isFinite(input.maxBudgetUsd) && input.maxBudgetUsd > 0 ? input.maxBudgetUsd : DEFAULT_WAVE_MAX_BUDGET_USD;
+  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true, maxBudgetUsd, spentUsd: 0 };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
   return drive(record, deps, true);
 }
@@ -361,6 +368,20 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   const abort = new AbortController();
   const limiter = new Limiter(Math.max(1, Math.floor(deps.verifyLimit) || 1));
   const inflight = new Map<string, Promise<void>>();
+  const effectiveMaxBudgetUsd = typeof record.maxBudgetUsd === "number" && Number.isFinite(record.maxBudgetUsd) && record.maxBudgetUsd > 0 ? record.maxBudgetUsd : DEFAULT_WAVE_MAX_BUDGET_USD;
+  const spendByRun = new Map<string, number>();
+  const baseSpentUsd = typeof record.spentUsd === "number" && Number.isFinite(record.spentUsd) && record.spentUsd > 0 ? record.spentUsd : 0;
+  const totalSpentUsd = () => {
+    let observed = 0;
+    for (const v of spendByRun.values()) observed += v;
+    return Math.max(baseSpentUsd, observed);
+  };
+  const recordSpend = (runId: string, run: RunRead | null) => {
+    if (!run || typeof run.costUsd !== "number" || !Number.isFinite(run.costUsd) || run.costUsd < 0) return;
+    const prev = spendByRun.get(runId) ?? 0;
+    if (run.costUsd > prev) spendByRun.set(runId, run.costUsd);
+  };
+  const budgetExhausted = () => totalSpentUsd() >= effectiveMaxBudgetUsd;
   // A verification that settled badly (its record could not be written) is the wave's failure; the loop rethrows it.
   const fatal: { raised: boolean; cause: unknown } = { raised: false, cause: undefined };
   let cancelled = false;
@@ -384,6 +405,14 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
   const stopTerminal = (state: WaveState, note: string) => settle((m) => m, state, note);
 
   const launchBatch = async (): Promise<boolean> => {
+    if (budgetExhausted()) {
+      await save({
+        state: "halted",
+        spentUsd: totalSpentUsd(),
+        note: `Wave budget cap reached ($${totalSpentUsd().toFixed(2)} / $${effectiveMaxBudgetUsd.toFixed(2)} USD); no further task was launched.`,
+      });
+      return false;
+    }
     // A parked operation or unreadable main checkout is not this wave's to build on;
     // dirty-path disjointness is checked in Rust when each member lands.
     let blocker: string;
@@ -442,8 +471,19 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     if (m.phase === "launching") {
       // A run recorded before a restart is adopted; only an absent one is prepared (with the same ids).
       let run = await deps.getRun(m.runId, abort.signal);
+      recordSpend(m.runId, run);
       if (!run) {
-        try { run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal); }
+        if (budgetExhausted()) {
+          await update(m.taskId, {
+            phase: "held",
+            detail: `Not launched: wave budget cap reached ($${totalSpentUsd().toFixed(2)} / $${effectiveMaxBudgetUsd.toFixed(2)} USD).`,
+          });
+          return;
+        }
+        try {
+          run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal);
+          recordSpend(m.runId, run);
+        }
         catch (cause) {
           // A stop ends the wait, not the run it may have prepared; the member is left to be marked stopped.
           if (cancelled) return;
@@ -454,6 +494,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     }
     if (m.phase === "running") {
       const run = await deps.getRun(m.runId, abort.signal);
+      recordSpend(m.runId, run);
       if (!run) { await update(m.taskId, { phase: "held", detail: "The run is no longer in the store." }); return; }
       if (run.cwd && run.cwd !== m.cwd) { await update(m.taskId, { cwd: run.cwd }); return; }
       if (!RUN_ENDED.has(run.state)) {

@@ -244,6 +244,10 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = vec![
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
+        "--max-turns".to_owned(),
+        crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_TURNS.to_owned(),
+        "--max-budget-usd".to_owned(),
+        crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_BUDGET_USD.to_owned(),
     ];
     // A remote agent never gets the switch that lets a live control request
     // move it into bypass: the mode refusal is Waylode's, this is the agent's
@@ -1007,6 +1011,34 @@ mod tests {
             .position(|a| a == "--append-system-prompt")
             .expect("the agent guidance is appended to the system prompt");
         assert_eq!(args[at + 1], wire::AGENT_GUIDANCE);
+    }
+
+    #[test]
+    fn claude_args_always_includes_max_turns_and_max_budget_usd() {
+        let assert_ceilings = |args: &[String]| {
+            let turns_at = args
+                .iter()
+                .position(|a| a == "--max-turns")
+                .expect("--max-turns must be present");
+            assert_eq!(
+                args[turns_at + 1],
+                crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_TURNS
+            );
+            let budget_at = args
+                .iter()
+                .position(|a| a == "--max-budget-usd")
+                .expect("--max-budget-usd must be present");
+            assert_eq!(
+                args[budget_at + 1],
+                crate::workbench::terminal_command::DEFAULT_CLAUDE_MAX_BUDGET_USD
+            );
+        };
+        assert_ceilings(&claude_args(&request("ask", false)).unwrap());
+        let mut remote = request("inspect", false);
+        remote.host = Some("devbox".into());
+        remote.dir = Some("/srv/app".into());
+        assert_ceilings(&claude_args(&remote).unwrap());
+        assert_ceilings(&reconnect_args(&remote, None, "inspect").unwrap());
     }
 
     #[test]
