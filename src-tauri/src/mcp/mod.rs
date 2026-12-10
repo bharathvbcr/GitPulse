@@ -2841,7 +2841,26 @@ fn collision_risk_output() -> Value {
                 "description": "Registered, unlocked worktrees whose directory no longer exists (git lists them as prunable). They hold no files, so they cannot collide: they are neither failed nor unscanned and do not set `truncated`. `git worktree prune` clears them. A locked worktree whose directory is gone may be on a volume that is not mounted, so it counts in `failed_worktrees` instead."
             },
             "truncated": { "type": "boolean" },
-            "items": { "type": "array" },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "entity": {
+                            "type": ["object", "null"],
+                            "properties": {
+                                "kind": { "type": "string" },
+                                "stale": {
+                                    "type": "boolean",
+                                    "description": "True when entity verification failed because the DevMap index head_sha did not match git HEAD."
+                                }
+                            },
+                            "additionalProperties": true
+                        }
+                    },
+                    "additionalProperties": true
+                }
+            },
             "shared_worktree_files": { "type": "integer" },
             "shared_worktrees": { "type": "array" },
             "sessions_ok": { "type": "boolean" },
@@ -5708,19 +5727,53 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
-/// Returns true when a serialized `CollisionRisk` payload contains any
-/// overlapping item whose `entity` verdict fell back due to a stale DevMap index.
-fn collision_risk_has_stale_entity(val: &Value) -> bool {
-    val.get("items")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|item| {
-                item.get("entity")
-                    .and_then(|e| e.get("stale"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            })
+/// Collects the distinct worktree paths that participate in any overlapping
+/// `CollisionRisk` item whose `entity` verdict fell back due to a stale DevMap
+/// index, falling back to `fallback_repo` if a stale item lists no worktrees.
+fn stale_collision_worktrees(val: &Value, fallback_repo: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return targets;
+    };
+    let mut saw_stale = false;
+    for item in items {
+        let is_stale = item
+            .get("entity")
+            .and_then(|e| e.get("stale"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_stale {
+            continue;
+        }
+        saw_stale = true;
+        if let Some(worktrees) = item.get("worktrees").and_then(Value::as_array) {
+            for wt in worktrees {
+                if let Some(path) = wt.get("path").and_then(Value::as_str) {
+                    if !path.is_empty() && !targets.iter().any(|t| t == path) {
+                        targets.push(path.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if saw_stale && targets.is_empty() {
+        targets.push(fallback_repo.to_string());
+    }
+    targets
+}
+
+/// Resolves the anchor worktree path whose CSR graph `scan_parallel_agent_radar`
+/// reads, falling back to `repo_path` when worktree discovery fails.
+fn resolve_radar_anchor_path(repo_path: &str) -> String {
+    crate::engine::worktree::list_worktrees_lite(repo_path)
+        .ok()
+        .and_then(|worktrees| {
+            worktrees
+                .into_iter()
+                .find(|w| !w.is_bare && w.is_main)
+                .map(|w| w.path)
         })
+        .unwrap_or_else(|| repo_path.to_string())
 }
 
 #[cfg(test)]
@@ -5734,13 +5787,35 @@ fn scheduled_devmap_refresh_count(repo_path: &str) -> usize {
     guard.iter().filter(|p| p.as_str() == repo_path).count()
 }
 
+static IN_FLIGHT_DEVMAP_REFRESHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+struct InFlightRefreshGuard(String);
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_DEVMAP_REFRESHES.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
 /// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, true)` on a
 /// background thread when a read-only MCP tool detects a stale DevMap index.
 ///
-/// Never blocks the MCP response (even for `PROBE_GRACE`), never mutates git or
-/// task state, and relies on `devmap::live`'s cooldown and `LiveBuildSlot` guards
-/// to deduplicate concurrent or repeated triggers.
+/// Coalesces per-repository in-flight refresh threads so repeated stale calls
+/// cannot accumulate OS threads, never blocks the MCP response (even for
+/// `PROBE_GRACE`), never mutates git or task state, and logs spawn or refresh
+/// failures for operators.
 fn schedule_stale_devmap_refresh(repo_path: &str) {
+    if crate::devmap::live::process_is_short_lived() {
+        log::debug!(
+            "waylode-mcp skipping background devmap refresh for {repo_path} in short-lived one-shot process"
+        );
+        return;
+    }
     let repo = repo_path.to_string();
     #[cfg(test)]
     {
@@ -5749,11 +5824,32 @@ fn schedule_stale_devmap_refresh(repo_path: &str) {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(repo.clone());
     }
-    let _ = std::thread::Builder::new()
+    let inflight = IN_FLIGHT_DEVMAP_REFRESHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(repo.clone()) {
+            return;
+        }
+    }
+    let spawn_repo = repo.clone();
+    if let Err(err) = std::thread::Builder::new()
         .name("waylode-mcp-devmap-refresh".into())
         .spawn(move || {
-            let _ = crate::devmap::live::start_refresh(&repo, true);
-        });
+            let _guard = InFlightRefreshGuard(spawn_repo.clone());
+            let outcome = crate::devmap::live::start_refresh(&spawn_repo, true);
+            if let Some(reason) = outcome.reason.as_deref() {
+                log::warn!(
+                    "waylode-mcp devmap refresh for {spawn_repo} finished with {:?}: {reason}",
+                    outcome.decision
+                );
+            }
+        })
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&repo);
+        log::warn!("waylode-mcp failed to spawn devmap refresh thread for {repo}: {err}");
+    }
 }
 
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
@@ -5815,8 +5911,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     retry,
                 )
             });
-            if collision_risk_has_stale_entity(&out) {
-                schedule_stale_devmap_refresh(&a.repo_path);
+            for stale_repo in stale_collision_worktrees(&out, &a.repo_path) {
+                schedule_stale_devmap_refresh(&stale_repo);
             }
             Ok(out)
         }
@@ -7251,7 +7347,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             if report.csr_stale {
-                schedule_stale_devmap_refresh(&a.repo_path);
+                let anchor_repo = resolve_radar_anchor_path(&a.repo_path);
+                schedule_stale_devmap_refresh(&anchor_repo);
             }
             Ok(json!({
                 "ok": true,

@@ -7239,18 +7239,28 @@ pub fn scan_parallel_agent_radar(
     let csr_generation = csr_opt.as_ref().map(|(_, g, _)| *g);
     let csr_head_sha = csr_opt.as_ref().and_then(|(_, _, sha)| sha.clone());
     let anchor_head = GitReader::head_id(&anchor_path.to_string_lossy()).ok();
-    let csr_stale = match (csr_head_sha.as_deref(), anchor_head.as_deref()) {
-        (Some(csr_sha), Some(head)) => !csr_sha.eq_ignore_ascii_case(head),
-        _ => false,
+    let csr_stale = if csr_graph_available {
+        match (csr_head_sha.as_deref(), anchor_head.as_deref()) {
+            (Some(csr_sha), Some(head)) => !csr_sha.eq_ignore_ascii_case(head),
+            _ => true,
+        }
+    } else {
+        false
     };
     if csr_stale {
-        let csr_sha_display = csr_head_sha.as_deref().unwrap_or("unknown");
-        let head_display = anchor_head.as_deref().unwrap_or("unknown");
+        let error = match (csr_head_sha.as_deref(), anchor_head.as_deref()) {
+            (Some(csr_sha), Some(head)) => format!(
+                "CSR graph is stale (indexed head_sha {csr_sha} != anchor HEAD {head}); semantic conflict edges may lag recent commits"
+            ),
+            (csr_sha, head) => format!(
+                "CSR graph freshness could not be verified (indexed head_sha {}, anchor HEAD {}); semantic conflict edges may lag recent commits",
+                csr_sha.unwrap_or("unknown"),
+                head.unwrap_or("unknown")
+            ),
+        };
         scan_errors.push(RadarScanError {
             worktree: anchor_path.to_string_lossy().into_owned(),
-            error: format!(
-                "CSR graph is stale (indexed head_sha {csr_sha_display} != anchor HEAD {head_display}); semantic conflict edges may lag recent commits"
-            ),
+            error,
         });
     }
 

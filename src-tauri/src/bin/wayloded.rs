@@ -399,10 +399,26 @@ fn scheduled_devmap_refresh_count(repo_path: &str) -> usize {
         .count()
 }
 
-/// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, true)` on a
-/// detached background thread so `wayloded` keeps DevMap fresh in headless
-/// sessions without delaying the catch-up cycle or failing when `devmap` is absent.
-fn schedule_devmap_refresh(repo_path: &str) {
+static IN_FLIGHT_DEVMAP_REFRESHES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+struct InFlightRefreshGuard(String);
+
+impl Drop for InFlightRefreshGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = IN_FLIGHT_DEVMAP_REFRESHES.get() {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&self.0);
+        }
+    }
+}
+
+/// Schedules a non-blocking `devmap::live::start_refresh(&repo_path, repo_changed)`
+/// on a detached background thread so `wayloded` keeps DevMap fresh in headless
+/// sessions without delaying the catch-up cycle, piling up threads, or failing
+/// when `devmap` is absent.
+fn schedule_devmap_refresh(repo_path: &str, repo_changed: bool) {
     let repo = repo_path.to_string();
     #[cfg(test)]
     {
@@ -411,11 +427,32 @@ fn schedule_devmap_refresh(repo_path: &str) {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.push(repo.clone());
     }
-    let _ = std::thread::Builder::new()
+    let inflight = IN_FLIGHT_DEVMAP_REFRESHES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(repo.clone()) {
+            return;
+        }
+    }
+    let spawn_repo = repo.clone();
+    if let Err(err) = std::thread::Builder::new()
         .name("wayloded-devmap-refresh".into())
         .spawn(move || {
-            let _ = waylode_lib::devmap::live::start_refresh(&repo, true);
-        });
+            let _guard = InFlightRefreshGuard(spawn_repo.clone());
+            let outcome = waylode_lib::devmap::live::start_refresh(&spawn_repo, repo_changed);
+            if let Some(reason) = outcome.reason.as_deref() {
+                log::warn!(
+                    "wayloded devmap refresh for {spawn_repo} finished with {:?}: {reason}",
+                    outcome.decision
+                );
+            }
+        })
+    {
+        let mut guard = inflight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&repo);
+        log::warn!("wayloded failed to spawn devmap refresh thread for {repo}: {err}");
+    }
 }
 
 fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
@@ -466,9 +503,10 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
     let caught = ingest::catch_up_into(&address.anchor, &address.worktree);
     let status = ledger::status(&address.anchor);
     // Keep DevMap fresh in headless sessions without blocking the daemon cycle:
-    // `start_refresh` checks freshness, cooldown, and `LiveBuildSlot`, and
-    // returns cleanly if the `devmap` CLI binary is absent.
-    schedule_devmap_refresh(&address.worktree);
+    // pass `repo_changed = caught.recorded > 0` so quiet polling cycles still
+    // probe and rebuild stale indexes without forcing unnecessary rebuilds on
+    // fresh indexes.
+    schedule_devmap_refresh(&address.worktree, caught.recorded > 0);
     CycleReport {
         repo: repo.to_string(),
         cycle,

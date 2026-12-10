@@ -1652,11 +1652,29 @@ pub(super) fn open_verified_stacked_csr(
         .map_err(|e| CommandError::from(format!("Failed to open CSR graph: {e}")))
 }
 
+/// Reads the recorded `head_sha` only when `store`'s latest generation matches
+/// the `gen` opened by the CSR reader both before and after the query, so a
+/// concurrent DevMap build publishing a newer generation cannot pair an older
+/// CSR reader with the newer generation's `head_sha`.
+fn head_sha_for_csr_generation(store: &devmap_store::Store, gen: u64) -> Option<String> {
+    let before = store.latest_generation_id().ok().flatten()?;
+    if u64::from(before) != gen {
+        return None;
+    }
+    let sha = store.latest_generation_head_sha().ok().flatten()?;
+    let after = store.latest_generation_id().ok().flatten()?;
+    if u64::from(after) != gen {
+        return None;
+    }
+    Some(sha)
+}
+
 /// Opens the mmap [`devmap_store::CsrGraphReader`] for `repo`, preferring the
 /// verified `StackedStore` base snapshot in sparse checkouts (`F2`).
 ///
 /// Returns `(reader, generation, indexed_head_sha)` where `indexed_head_sha` is
-/// the git `HEAD` SHA recorded for the store generation (or `StackedBaseMeta.base_head_sha`).
+/// the git `HEAD` SHA recorded for the opened CSR generation (or `StackedBaseMeta.base_head_sha`),
+/// or `None` if the generation's `head_sha` could not be matched to `generation`.
 pub(crate) fn open_worktree_or_anchor_csr(
     repo: &Path,
 ) -> Option<(devmap_store::CsrGraphReader, u64, Option<String>)> {
@@ -1665,7 +1683,7 @@ pub(crate) fn open_worktree_or_anchor_csr(
         if let Ok(store) = super::open_local_indexed_store(repo) {
             if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
                 let gen = reader.generation();
-                let head_sha = store.latest_generation_head_sha().ok().flatten();
+                let head_sha = head_sha_for_csr_generation(&store, gen);
                 return Some((reader, gen, head_sha));
             }
         }
@@ -1677,16 +1695,13 @@ pub(crate) fn open_worktree_or_anchor_csr(
                 let head_sha = meta
                     .base_head_sha
                     .clone()
-                    .or_else(|| base_store.latest_generation_head_sha().ok().flatten());
+                    .or_else(|| head_sha_for_csr_generation(&base_store, gen));
                 return Some((reader, gen, head_sha));
             }
             Ok(None) => {
                 if let Ok(Some(reader)) = base_store.open_latest_csr_sidecar() {
                     let gen = reader.generation();
-                    let head_sha = base_store
-                        .latest_generation_head_sha()
-                        .ok()
-                        .flatten()
+                    let head_sha = head_sha_for_csr_generation(&base_store, gen)
                         .or_else(|| meta.base_head_sha.clone());
                     return Some((reader, gen, head_sha));
                 }
@@ -1698,7 +1713,7 @@ pub(crate) fn open_worktree_or_anchor_csr(
         if let Ok(store) = super::open_local_indexed_store(repo) {
             if let Ok(Some(reader)) = store.open_latest_csr_sidecar() {
                 let gen = reader.generation();
-                let head_sha = store.latest_generation_head_sha().ok().flatten();
+                let head_sha = head_sha_for_csr_generation(&store, gen);
                 return Some((reader, gen, head_sha));
             }
         }
