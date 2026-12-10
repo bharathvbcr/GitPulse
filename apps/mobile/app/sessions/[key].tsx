@@ -1,13 +1,21 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useMemo } from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
+import { FlashList } from "@shopify/flash-list";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
-import { DiffHunkList } from "@/components/DiffHunkList";
+import {
+  DiffEmptyState,
+  DiffRowItem,
+  flattenDiffFiles,
+  type DiffListRow,
+} from "@/components/DiffHunkList";
+import { ScreenContainer } from "@/components/ScreenContainer";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTargets } from "@/theme/tokens";
 
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
@@ -17,12 +25,17 @@ export default function SessionDetailScreen() {
   const decodedKey = key ? decodeURIComponent(key) : "";
   const session = state.sessions.find((s) => s.session_key === decodedKey);
 
+  const diffRows = useMemo<DiffListRow[]>(
+    () => flattenDiffFiles(session?.diff_files ?? []),
+    [session?.diff_files],
+  );
+
   if (!session) {
     return (
-      <View style={styles.emptyWrap}>
+      <ScreenContainer style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Session Not Found</Text>
         <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
-      </View>
+      </ScreenContainer>
     );
   }
 
@@ -31,15 +44,19 @@ export default function SessionDetailScreen() {
     session.pending_approval_ids.includes(t.ticket_id),
   );
 
-  return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+  const listHeader = (
+    <View>
       <View style={styles.headerCard}>
         <View style={styles.rowBetween}>
-          <Text style={styles.repoLabel}>{session.repo_label}</Text>
-          <Text style={styles.harness}>{session.harness.toUpperCase()}</Text>
+          <Text style={styles.repoLabel} numberOfLines={1}>
+            {session.repo_label}
+          </Text>
+          <View style={styles.harnessPill}>
+            <Text style={styles.harness}>{session.harness.toUpperCase()}</Text>
+          </View>
         </View>
         <Text style={styles.title}>{session.title}</Text>
-        <Text style={styles.meta}>
+        <Text style={styles.meta} numberOfLines={2}>
           {session.branch ?? "detached"} • {session.worktree_path}
         </Text>
 
@@ -80,7 +97,7 @@ export default function SessionDetailScreen() {
                 })
               }
             >
-              <Text style={styles.approvalTitle}>
+              <Text style={styles.approvalTitle} numberOfLines={1}>
                 {ticket.tool_name} • {ticket.input_sha256.slice(0, 12)}…
               </Text>
               <Text style={styles.approvalSub}>Tap to open native approval sheet</Text>
@@ -91,20 +108,37 @@ export default function SessionDetailScreen() {
 
       {session.blast_radius && <BlastRadiusCard summary={session.blast_radius} />}
 
-      <View style={styles.section}>
-        <Text style={styles.sectionTitle}>Uncommitted Diff Hunks (FlashList)</Text>
-        <DiffHunkList files={session.diff_files ?? []} />
-      </View>
+      <Text style={styles.sectionTitle}>Uncommitted Diff Hunks</Text>
+    </View>
+  );
 
-      <SteeringBar session={session} />
-    </ScrollView>
+  return (
+    <ScreenContainer keyboardAvoiding edges={["left", "right"]}>
+      <View style={styles.listWrap}>
+        <FlashList
+          data={diffRows}
+          keyExtractor={(item: DiffListRow) => item.id}
+          renderItem={({ item }: { item: DiffListRow }) => <DiffRowItem row={item} />}
+          ListHeaderComponent={listHeader}
+          ListEmptyComponent={DiffEmptyState}
+          contentContainerStyle={styles.listContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        />
+      </View>
+      <SteeringBar session={session} docked />
+    </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg, paddingBottom: 48 },
-  emptyWrap: { flex: 1, backgroundColor: colors.bg, justifyContent: "center", padding: spacing.xl },
+  listWrap: { flex: 1 },
+  listContent: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.lg,
+    paddingBottom: spacing.lg,
+  },
+  emptyWrap: { justifyContent: "center", padding: spacing.xl },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800" },
   emptyBody: { color: colors.textMuted, fontSize: 13, marginTop: 6 },
   headerCard: {
@@ -115,28 +149,49 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  repoLabel: { color: colors.text, fontSize: 17, fontWeight: "800" },
-  harness: { color: colors.accent, fontSize: 12, fontWeight: "800" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  repoLabel: { flexShrink: 1, color: colors.text, fontSize: 17, fontWeight: "800" },
+  harnessPill: {
+    flexShrink: 0,
+    backgroundColor: colors.accent,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  harness: {
+    color: colors.onAccent,
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    fontWeight: "800",
+  },
   title: { color: colors.text, fontSize: 14, marginTop: 4 },
-  meta: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  meta: { color: colors.textDim, fontFamily: fonts.mono, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   ptyBtn: {
     marginTop: spacing.md,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.sm,
-    paddingVertical: spacing.sm + 2,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
     alignItems: "center",
   },
-  ptyBtnText: { color: colors.accent, fontSize: 13, fontWeight: "700" },
+  ptyBtnText: { color: colors.accent, fontSize: 13, fontWeight: "700", textAlign: "center" },
   section: { marginBottom: spacing.md },
   sectionTitle: {
     fontSize: 12,
     fontWeight: "800",
     color: colors.textMuted,
     textTransform: "uppercase",
+    letterSpacing: 0.4,
     marginBottom: spacing.sm,
   },
   approvalPill: {

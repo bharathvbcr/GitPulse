@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import { ScreenContainer } from "@/components/ScreenContainer";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTargets } from "@/theme/tokens";
 
 /**
  * Approval Queue Detail & Native Hardware-Signed Sheet Trigger (Opus M1, M2, M3, P0-4).
@@ -26,7 +27,7 @@ export default function ApprovalTicketScreen() {
 
   if (!ticket) {
     return (
-      <View style={styles.emptyWrap}>
+      <ScreenContainer style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
         <Text style={styles.emptyBody}>
           This approval request was already resolved locally on desktop, cancelled (user returned
@@ -35,7 +36,7 @@ export default function ApprovalTicketScreen() {
         <Pressable style={styles.backBtn} onPress={() => router.back()}>
           <Text style={styles.btnText}>Return to Inbox</Text>
         </Pressable>
-      </View>
+      </ScreenContainer>
     );
   }
 
@@ -52,7 +53,7 @@ export default function ApprovalTicketScreen() {
   const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenContainer scroll contentContainerStyle={styles.content}>
       <View style={styles.card}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
@@ -86,7 +87,7 @@ export default function ApprovalTicketScreen() {
           disabled={busy}
           onPress={handleOpenNativeSheet}
         >
-          <Text style={styles.btnText}>
+          <Text style={styles.launchBtnText}>
             {busy
               ? "Waiting for Biometric Signature..."
               : "Inspect Full Payload & Decide (Native Sheet)"}
@@ -114,24 +115,24 @@ export default function ApprovalTicketScreen() {
           </View>
         )}
       </View>
-    </ScrollView>
+    </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg },
   emptyWrap: {
-    flex: 1,
-    backgroundColor: colors.bg,
     justifyContent: "center",
     padding: spacing.xl,
   },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
   backBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.surfaceElevated,
     paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.md,
     alignItems: "center",
   },
@@ -152,7 +153,7 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: 4,
   },
-  metaRow: { color: colors.textMuted, fontFamily: "Courier", fontSize: 12 },
+  metaRow: { color: colors.textMuted, fontFamily: fonts.mono, fontSize: 12 },
   securityNotice: {
     marginTop: spacing.md,
     backgroundColor: colors.infoBg,
@@ -165,13 +166,17 @@ const styles = StyleSheet.create({
   securityText: { color: colors.text, fontSize: 12, lineHeight: 18 },
   launchBtn: {
     marginTop: spacing.lg,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.success,
     paddingVertical: spacing.md + 2,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.md,
     alignItems: "center",
   },
   disabled: { opacity: 0.5 },
   btnText: { color: colors.text, fontWeight: "800", fontSize: 15 },
+  launchBtnText: { color: colors.onSuccess, fontWeight: "800", fontSize: 15, textAlign: "center" },
   outcomeBox: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,

@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
+import { ScreenContainer } from "@/components/ScreenContainer";
 import {
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTargets } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
   const { state, deviceKeys, revokeDevice } = useControlPlane();
@@ -29,7 +30,12 @@ export default function PairAndDevicesScreen() {
   };
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenContainer
+      scroll
+      keyboardAvoiding
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={styles.content}
+    >
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
@@ -71,7 +77,7 @@ export default function PairAndDevicesScreen() {
               setScannerOpen(true);
             }}
           >
-            <Text style={styles.btnText}>Scan Desktop Pairing QR</Text>
+            <Text style={styles.primaryBtnText}>Scan Desktop Pairing QR</Text>
           </Pressable>
         ) : (
           <View style={styles.cameraWrap}>
@@ -116,7 +122,9 @@ export default function PairAndDevicesScreen() {
                 setPendingPair(null);
               }}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.confirmBtnText}>
+                Safety Code Matches — Complete Pairing
+              </Text>
             </Pressable>
           </View>
         )}
@@ -136,10 +144,12 @@ export default function PairAndDevicesScreen() {
           state.pairedDevices.map((device) => (
             <View key={device.device_id} style={styles.deviceRow}>
               <View style={styles.deviceInfo}>
-                <Text style={styles.deviceName}>
+                <Text style={styles.deviceName} numberOfLines={1}>
                   {device.name} ({device.kind})
                 </Text>
-                <Text style={styles.mono}>{device.device_id}</Text>
+                <Text style={styles.mono} numberOfLines={1}>
+                  {device.device_id}
+                </Text>
                 <Text style={styles.hint}>
                   {device.revoked ? "REVOKED" : device.hardware_backed ? "Hardware P-256" : "Software/TEE"}
                 </Text>
@@ -156,12 +166,11 @@ export default function PairAndDevicesScreen() {
           ))
         )}
       </View>
-    </ScrollView>
+    </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg, paddingBottom: 48 },
   card: {
     backgroundColor: colors.surface,
@@ -178,42 +187,57 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     marginBottom: spacing.sm,
   },
-  mono: { fontFamily: "Courier", fontSize: 12, color: colors.text, marginBottom: 3 },
+  mono: { fontFamily: fonts.mono, fontSize: 12, color: colors.text, marginBottom: 3 },
   hint: { fontSize: 12, color: colors.textMuted, marginTop: 4, lineHeight: 17 },
   primaryBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.accent,
     paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
     marginBottom: spacing.sm,
   },
   secondaryBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
     paddingVertical: spacing.sm + 2,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
     marginTop: spacing.xs,
   },
   cancelBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.danger,
     paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
     marginTop: spacing.xs,
   },
   confirmBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.success,
     paddingVertical: spacing.md,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
     marginTop: spacing.sm,
   },
   btnText: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  primaryBtnText: { color: colors.onAccent, fontWeight: "800", fontSize: 14 },
+  confirmBtnText: { color: colors.onSuccess, fontWeight: "800", fontSize: 14 },
   cameraWrap: { marginBottom: spacing.sm },
   camera: { height: 220, borderRadius: radii.md, overflow: "hidden" },
   input: {
+    minHeight: touchTargets.minHeight,
     backgroundColor: colors.bg,
     borderWidth: 1,
     borderColor: colors.border,
@@ -232,7 +256,7 @@ const styles = StyleSheet.create({
   },
   safetyTitle: { color: colors.info, fontWeight: "800", fontSize: 13 },
   safetyCode: {
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 26,
     fontWeight: "800",
     color: colors.text,
@@ -245,13 +269,18 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
     paddingVertical: spacing.sm,
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
-  deviceInfo: { flex: 1 },
+  deviceInfo: { flex: 1, flexShrink: 1 },
   deviceName: { color: colors.text, fontWeight: "700", fontSize: 14 },
   revokeBtn: {
+    flexShrink: 0,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
+    alignItems: "center",
     backgroundColor: colors.dangerBg,
     borderWidth: 1,
     borderColor: colors.danger,

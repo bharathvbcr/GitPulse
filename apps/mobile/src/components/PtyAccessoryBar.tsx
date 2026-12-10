@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { colors, radii, spacing } from "../theme/tokens";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, fonts, radii, spacing, touchTargets } from "../theme/tokens";
 
 export interface PtyAccessoryBarProps {
   readonly enabled: boolean;
@@ -19,9 +20,16 @@ const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
 
 export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
   const [ctrlArmed, setCtrlArmed] = useState(false);
+  const insets = useSafeAreaInsets();
 
   return (
-    <View style={[styles.bar, !enabled && styles.barDisabled]}>
+    <View
+      style={[
+        styles.bar,
+        { paddingBottom: spacing.sm + insets.bottom },
+        !enabled && styles.barDisabled,
+      ]}
+    >
       <Pressable
         style={[styles.key, ctrlArmed && styles.keyArmed]}
         disabled={!enabled}
@@ -52,7 +60,8 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: spacing.xs,
-    padding: spacing.sm,
+    paddingHorizontal: spacing.sm,
+    paddingTop: spacing.sm,
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.border,
@@ -61,6 +70,10 @@ const styles = StyleSheet.create({
     opacity: 0.35,
   },
   key: {
+    minHeight: touchTargets.minHeight,
+    minWidth: touchTargets.minHeight,
+    justifyContent: "center",
+    alignItems: "center",
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
@@ -74,7 +87,7 @@ const styles = StyleSheet.create({
   },
   keyText: {
     color: colors.text,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 12,
     fontWeight: "700",
   },

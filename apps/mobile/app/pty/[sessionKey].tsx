@@ -5,8 +5,9 @@ import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
+import { ScreenContainer } from "@/components/ScreenContainer";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, radii, spacing, touchTargets } from "@/theme/tokens";
 
 /**
  * Quarantined xterm-compatible terminal viewport HTML.
@@ -122,7 +123,7 @@ export default function PtyDrawerScreen() {
       : 0;
 
   return (
-    <View style={styles.screen}>
+    <ScreenContainer edges={["left", "right"]}>
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
@@ -148,7 +149,7 @@ export default function PtyDrawerScreen() {
             style={styles.relockBtn}
             onPress={() => setBiometricAttestedAtMs(null)}
           >
-            <Text style={styles.unlockBtnText}>Lock Back to Read-Only</Text>
+            <Text style={styles.relockBtnText}>Lock Back to Read-Only</Text>
           </Pressable>
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
@@ -172,12 +173,11 @@ export default function PtyDrawerScreen() {
           sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
         }}
       />
-    </View>
+    </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
   banner: {
     padding: spacing.md,
     borderBottomWidth: 1,
@@ -188,19 +188,28 @@ const styles = StyleSheet.create({
   bannerBody: { color: colors.textMuted, fontSize: 12, marginTop: 4, lineHeight: 17 },
   unlockBtn: {
     marginTop: spacing.sm,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.warning,
     paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
   },
   relockBtn: {
     marginTop: spacing.sm,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
     paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
   },
   unlockBtnText: { color: colors.bg, fontWeight: "800", fontSize: 13 },
+  relockBtnText: { color: colors.text, fontWeight: "800", fontSize: 13 },
   error: { color: colors.danger, fontSize: 12, marginTop: spacing.xs },
   webview: { flex: 1, backgroundColor: "#020617" },
 });

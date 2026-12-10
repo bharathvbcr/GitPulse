@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type {
   SessionSnapshot,
   SteeringConfirmResp,
   SteeringPreviewResp,
 } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
-import { colors, radii, spacing } from "../theme/tokens";
+import { colors, fonts, radii, spacing, touchTargets } from "../theme/tokens";
 
 function makeRequestId(): string {
   return `steer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -17,8 +18,15 @@ function makeRequestId(): string {
  * Carries `expect_route` and idempotent `request_id`, and displays honest
  * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions.
  */
-export function SteeringBar({ session }: { session: SessionSnapshot }) {
+export function SteeringBar({
+  session,
+  docked = false,
+}: {
+  session: SessionSnapshot;
+  docked?: boolean;
+}) {
   const { previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
+  const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<SteeringPreviewResp | null>(null);
   const [receipt, setReceipt] = useState<SteeringConfirmResp | null>(null);
@@ -76,10 +84,15 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   };
 
   return (
-    <View style={styles.container}>
+    <View
+      style={[
+        docked ? styles.dockedContainer : styles.container,
+        docked && { paddingBottom: spacing.md + insets.bottom },
+      ]}
+    >
       <Text style={styles.label}>2-Step Confirmed Steering</Text>
       <TextInput
-        style={styles.input}
+        style={[styles.input, docked && styles.dockedInput]}
         value={draft}
         onChangeText={(next: string) => {
           setDraft(next);
@@ -96,7 +109,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           onPress={handlePreview}
           disabled={!draft.trim() || busy}
         >
-          <Text style={styles.btnText}>
+          <Text style={styles.primaryBtnText}>
             {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
           </Text>
         </Pressable>
@@ -120,7 +133,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
               <Text style={styles.btnText}>Edit</Text>
             </Pressable>
             <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
-              <Text style={styles.btnText}>
+              <Text style={styles.confirmBtnText}>
                 {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
               </Text>
             </Pressable>
@@ -149,6 +162,13 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginTop: spacing.md,
   },
+  dockedContainer: {
+    backgroundColor: colors.surface,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+  },
   label: {
     fontSize: 12,
     fontWeight: "800",
@@ -164,12 +184,19 @@ const styles = StyleSheet.create({
     color: colors.text,
     padding: spacing.sm,
     minHeight: 68,
+    maxHeight: 120,
     fontSize: 14,
+  },
+  dockedInput: {
+    minHeight: touchTargets.minHeight,
   },
   primaryBtn: {
     marginTop: spacing.sm,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.accent,
-    paddingVertical: spacing.md,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
   },
@@ -179,6 +206,16 @@ const styles = StyleSheet.create({
   btnText: {
     color: colors.text,
     fontWeight: "700",
+    fontSize: 14,
+  },
+  primaryBtnText: {
+    color: colors.onAccent,
+    fontWeight: "800",
+    fontSize: 14,
+  },
+  confirmBtnText: {
+    color: colors.onSuccess,
+    fontWeight: "800",
     fontSize: 14,
   },
   previewCard: {
@@ -201,7 +238,7 @@ const styles = StyleSheet.create({
   },
   reqId: {
     marginTop: spacing.xs,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 11,
     color: colors.textDim,
   },
@@ -212,15 +249,21 @@ const styles = StyleSheet.create({
   },
   cancelBtn: {
     flex: 1,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.border,
     paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
   },
   confirmBtn: {
     flex: 2,
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
     backgroundColor: colors.success,
     paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.md,
     borderRadius: radii.sm,
     alignItems: "center",
   },

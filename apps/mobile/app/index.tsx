@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useRouter } from "expo-router";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { ProbeGapCard } from "@/components/ProbeGapCard";
+import { ScreenContainer } from "@/components/ScreenContainer";
 import { SubagentTree } from "@/components/SubagentTree";
 import {
   deriveCapabilityBadges,
@@ -10,7 +11,7 @@ import {
   type SessionSnapshot,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTargets } from "@/theme/tokens";
 
 type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
 
@@ -44,15 +45,15 @@ export default function UnifiedInboxScreen() {
   }, [state.sessions, filter]);
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenContainer scroll contentContainerStyle={styles.content}>
       {/* Connection & Header Bar */}
       <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
+        <View style={styles.topStatus}>
+          <Text style={styles.connStatus} numberOfLines={1}>
             Relay: {state.connectionState.toUpperCase()}
             {state.resyncing ? " • RESYNCING" : ""}
           </Text>
-          <Text style={styles.epochMeta}>
+          <Text style={styles.epochMeta} numberOfLines={1}>
             epoch {state.hostEpoch} • seq {state.lastSeq}
           </Text>
         </View>
@@ -83,8 +84,13 @@ export default function UnifiedInboxScreen() {
           ]}
         >
           <View style={styles.bannerHeader}>
-            <Text style={styles.bannerTitle}>{banner.title}</Text>
-            <Pressable onPress={() => dismissBanner(banner.id)}>
+            <Text style={styles.bannerTitle} numberOfLines={2}>
+              {banner.title}
+            </Text>
+            <Pressable
+              style={styles.dismissBtn}
+              onPress={() => dismissBanner(banner.id)}
+            >
               <Text style={styles.dismiss}>Dismiss</Text>
             </Pressable>
           </View>
@@ -110,13 +116,15 @@ export default function UnifiedInboxScreen() {
               }
             >
               <View style={styles.rowBetween}>
-                <Text style={styles.ticketTool}>{ticket.tool_name}</Text>
+                <Text style={styles.ticketTool} numberOfLines={1}>
+                  {ticket.tool_name}
+                </Text>
                 <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
               </View>
               <Text style={styles.ticketSummary} numberOfLines={2}>
                 {ticket.summary ?? ticket.cwd}
               </Text>
-              <Text style={styles.ticketHash}>
+              <Text style={styles.ticketHash} numberOfLines={1}>
                 sha256: {ticket.input_sha256.slice(0, 16)}… • Tap to inspect full bytes
               </Text>
             </Pressable>
@@ -182,14 +190,16 @@ export default function UnifiedInboxScreen() {
                 }
               >
                 <View style={styles.rowBetween}>
-                  <Text style={styles.repoName}>{session.repo_label}</Text>
+                  <Text style={styles.repoName} numberOfLines={1}>
+                    {session.repo_label}
+                  </Text>
                   <Text style={styles.harnessTag}>
                     {session.harness.toUpperCase()} • {session.presence}
                   </Text>
                 </View>
 
                 <Text style={styles.sessionTitle}>{session.title}</Text>
-                <Text style={styles.branchText}>
+                <Text style={styles.branchText} numberOfLines={1} ellipsizeMode="middle">
                   {session.branch ?? "detached"} • {session.worktree_path}
                 </Text>
 
@@ -212,23 +222,31 @@ export default function UnifiedInboxScreen() {
           })
         )}
       </View>
-    </ScrollView>
+    </ScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
   content: { padding: spacing.lg, paddingBottom: 48 },
   topBar: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
     marginBottom: spacing.md,
   },
+  topStatus: {
+    flexShrink: 1,
+    minWidth: 140,
+  },
   connStatus: { fontSize: 12, fontWeight: "800", color: colors.accent },
-  epochMeta: { fontSize: 11, fontFamily: "Courier", color: colors.textDim },
-  topActions: { flexDirection: "row", gap: spacing.sm },
+  epochMeta: { fontSize: 11, fontFamily: fonts.mono, color: colors.textDim },
+  topActions: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   smallBtn: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
+    alignItems: "center",
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
@@ -247,9 +265,24 @@ const styles = StyleSheet.create({
   bannerWarn: { backgroundColor: colors.warningBg, borderColor: colors.warning },
   bannerError: { backgroundColor: colors.dangerBg, borderColor: colors.danger },
   bannerInfo: { backgroundColor: colors.infoBg, borderColor: colors.info },
-  bannerHeader: { flexDirection: "row", justifyContent: "space-between", marginBottom: 4 },
-  bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
-  dismiss: { color: colors.textMuted, fontSize: 12 },
+  bannerHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: 4,
+  },
+  bannerTitle: { flex: 1, flexShrink: 1, color: colors.text, fontWeight: "800", fontSize: 13 },
+  dismissBtn: {
+    minHeight: touchTargets.minHeight,
+    minWidth: touchTargets.minHeight,
+    justifyContent: "center",
+    alignItems: "center",
+    paddingHorizontal: spacing.sm,
+    marginVertical: -spacing.xs,
+    marginRight: -spacing.xs,
+  },
+  dismiss: { color: colors.textMuted, fontSize: 12, fontWeight: "700" },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
   section: { marginTop: spacing.md },
   sectionTitle: {
@@ -268,19 +301,22 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.sm,
   },
-  ticketTool: { color: colors.warning, fontWeight: "800", fontSize: 15 },
-  ticketHarness: { color: colors.textMuted, fontWeight: "700", fontSize: 11 },
+  ticketTool: { flexShrink: 1, color: colors.warning, fontWeight: "800", fontSize: 15 },
+  ticketHarness: { flexShrink: 0, color: colors.textMuted, fontWeight: "700", fontSize: 11 },
   ticketSummary: { color: colors.text, fontSize: 13, marginTop: 4 },
-  ticketHash: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11, marginTop: 6 },
+  ticketHash: { color: colors.textMuted, fontFamily: fonts.mono, fontSize: 11, marginTop: 6 },
   filterScroll: { marginTop: spacing.sm },
   filterRow: { gap: spacing.xs },
   filterChip: {
+    minHeight: touchTargets.minHeight,
+    justifyContent: "center",
+    alignItems: "center",
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.pill,
     paddingHorizontal: spacing.md,
-    paddingVertical: 6,
+    paddingVertical: spacing.xs,
   },
   filterChipActive: { backgroundColor: colors.infoBg, borderColor: colors.accent },
   filterText: { color: colors.textMuted, fontSize: 12, fontWeight: "600" },
@@ -293,11 +329,16 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  repoName: { color: colors.text, fontWeight: "800", fontSize: 15 },
-  harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  repoName: { flexShrink: 1, color: colors.text, fontWeight: "800", fontSize: 15 },
+  harnessTag: { flexShrink: 0, color: colors.accent, fontSize: 11, fontWeight: "700" },
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
-  branchText: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  branchText: { color: colors.textDim, fontFamily: fonts.mono, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {

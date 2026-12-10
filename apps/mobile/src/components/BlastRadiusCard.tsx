@@ -1,12 +1,14 @@
 import { StyleSheet, Text, View } from "react-native";
 import type { BlastRadiusSummary } from "../protocol/types";
-import { colors, radii, spacing } from "../theme/tokens";
+import { colors, fonts, radii, spacing } from "../theme/tokens";
 
 export function BlastRadiusCard({ summary }: { summary: BlastRadiusSummary }) {
   return (
     <View style={styles.card}>
       <Text style={styles.title}>DevMap Blast Radius</Text>
-      <Text style={styles.symbol}>{summary.target_symbol}</Text>
+      <Text style={styles.symbol} numberOfLines={1}>
+        {summary.target_symbol}
+      </Text>
 
       <View style={styles.statsRow}>
         <Text style={styles.stat}>
@@ -64,14 +66,17 @@ const styles = StyleSheet.create({
   },
   symbol: {
     marginTop: 2,
-    fontFamily: "Courier",
+    flexShrink: 1,
+    fontFamily: fonts.mono,
     fontSize: 14,
     fontWeight: "700",
     color: colors.text,
   },
   statsRow: {
     flexDirection: "row",
-    gap: spacing.lg,
+    flexWrap: "wrap",
+    columnGap: spacing.lg,
+    rowGap: spacing.xs,
     marginTop: spacing.sm,
     marginBottom: spacing.sm,
   },
@@ -97,7 +102,7 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   fileRow: {
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 11,
     color: colors.textMuted,
     marginTop: 2,
