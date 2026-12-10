@@ -27,7 +27,7 @@ export interface SiblingWorktreePlan {
 export interface CreateAgentWorktreeOutcome {
   ok: boolean;
   path?: string;
-  error?: string;
+  error?: string | null;
 }
 
 export type CreateAgentWorktreeFn = (
