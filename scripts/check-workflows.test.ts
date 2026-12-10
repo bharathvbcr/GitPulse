@@ -8,6 +8,7 @@ import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
+  concurrencyFindings,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
@@ -1276,5 +1277,153 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+  });
+});
+
+describe("check:workflows concurrency policy", () => {
+  it("requires a top-level concurrency mapping with a non-empty group", () => {
+    const missing = ["on: pull_request", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(missing)).toEqual([
+      expect.stringContaining("missing top-level `concurrency`"),
+    ]);
+
+    const shorthand = ["on: pull_request", "concurrency: my-group", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(shorthand)).toEqual([
+      expect.stringContaining("top-level `concurrency` must be a mapping"),
+    ]);
+
+    const missingGroup = ["on: pull_request", "concurrency:", "  cancel-in-progress: true", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(missingGroup)).toEqual([
+      expect.stringContaining("`concurrency.group` must be a non-empty string"),
+    ]);
+
+    const emptyGroup = ["on: pull_request", "concurrency:", '  group: ""', "  cancel-in-progress: true", "jobs:", "  a:", "    runs-on: ubuntu-latest"].join("\n");
+    expect(concurrencyFindings(emptyGroup)).toEqual([
+      expect.stringContaining("`concurrency.group` must be a non-empty string"),
+    ]);
+  });
+
+  it("rejects unconditional cancel-in-progress: true on push workflows", () => {
+    const pushMapping = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(pushMapping)).toEqual([
+      expect.stringContaining("must not be literal `true` on a `push` workflow"),
+    ]);
+
+    for (const onLine of ["on: push", "on: [push, pull_request]", "on:\n  - push\n  - workflow_dispatch"]) {
+      const yaml = [
+        onLine,
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        "  cancel-in-progress: true",
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      expect(concurrencyFindings(yaml), onLine).toHaveLength(1);
+    }
+
+    for (const cancelValue of ["true", "True", "'true'", "${{ true }}"]) {
+      const yaml = [
+        "on: push",
+        "concurrency:",
+        "  group: ${{ github.workflow }}-${{ github.ref }}",
+        `  cancel-in-progress: ${cancelValue}`,
+        "jobs:",
+        "  a:",
+        "    runs-on: ubuntu-latest",
+      ].join("\n");
+      expect(concurrencyFindings(yaml), cancelValue).toHaveLength(1);
+    }
+  });
+
+  it("allows pull_request-scoped cancel-in-progress and false on push workflows, and true on non-push workflows", () => {
+    const scopedPush = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(scopedPush)).toEqual([]);
+
+    const serializedPush = [
+      "on:",
+      "  push:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: false",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(serializedPush)).toEqual([]);
+
+    const prOnly = [
+      "on:",
+      "  pull_request:",
+      "    branches: [main]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(prOnly)).toEqual([]);
+  });
+
+  it("requires github.event.pull_request.number in concurrency.group for pull_request_target workflows", () => {
+    const missingPrNumber = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(missingPrNumber)).toEqual([
+      expect.stringContaining("github.event.pull_request.number"),
+    ]);
+
+    const withPrNumber = [
+      "on:",
+      "  pull_request_target:",
+      "    types: [opened, synchronize]",
+      "concurrency:",
+      "  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+      "  cancel-in-progress: true",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+    ].join("\n");
+    expect(concurrencyFindings(withPrNumber)).toEqual([]);
+  });
+
+  it("passes workflowPolicyFindings for all 13 workflows in .github/workflows/", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    expect(workflowFiles(dir)).toHaveLength(13);
+    expect(workflowPolicyFindings(dir)).toEqual([]);
   });
 });

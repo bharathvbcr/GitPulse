@@ -12,6 +12,10 @@ on:
   branch_protection_rule:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 # Fail closed: read-only by default; the one job below adds what it needs.
 permissions: read-all
 

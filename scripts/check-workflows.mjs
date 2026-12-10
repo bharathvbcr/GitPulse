@@ -389,6 +389,7 @@ export function workflowPolicyFindings(dir) {
       ...installActionsWithoutTool(text).map(
         (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
       ),
+      ...concurrencyFindings(text).map((issue) => `${name}: ${issue}`),
     ];
   });
 }
@@ -811,6 +812,100 @@ const isMap = (node) => node instanceof Map;
 
 /** @param {YamlNode | undefined} node @returns {boolean} */
 const isLiteralFalse = (node) => node !== undefined && !Array.isArray(node) && !(node instanceof Map) && node.kind === "scalar" && !node.quoted && node.value === "false";
+
+/** @param {YamlNode | undefined} node @returns {boolean} */
+const isLiteralTrue = (node) => {
+  if (node === undefined || Array.isArray(node) || node instanceof Map || node.kind !== "scalar") return false;
+  const trimmed = node.value.trim();
+  return trimmed.toLowerCase() === "true" || /^\$\{\{\s*true\s*\}\}$/i.test(trimmed);
+};
+
+/**
+ * Trigger names declared under a workflow's `on:` key.
+ *
+ * @param {Map<string, YamlNode>} root
+ * @returns {Set<string>}
+ */
+function workflowTriggers(root) {
+  /** @type {Set<string>} */
+  const triggers = new Set();
+  const on = root.get("on");
+  if (!on) return triggers;
+  if (isMap(on)) {
+    for (const key of on.keys()) triggers.add(key);
+  } else if (Array.isArray(on)) {
+    for (const item of on) {
+      if (!Array.isArray(item) && !isMap(item) && item.kind === "scalar" && item.value.trim() !== "") {
+        triggers.add(item.value.trim());
+      }
+    }
+  } else if (on.kind === "scalar") {
+    if (on.value.trim() !== "") triggers.add(on.value.trim());
+  } else if (on.kind === "flow" && on.items) {
+    for (const item of on.items) {
+      if (item.trim() !== "") triggers.add(item.trim());
+    }
+  }
+  return triggers;
+}
+
+/**
+ * Static concurrency policy checks for a workflow YAML document:
+ * - requires a top-level `concurrency` mapping with a non-empty `group`;
+ * - rejects literal `cancel-in-progress: true` on workflows with a `push` trigger
+ *   (so branch pushes do not cancel in-flight runs required by the release gate);
+ * - requires `github.event.pull_request.number` in `concurrency.group` for
+ *   `pull_request_target` workflows (where `github.ref` is the base branch).
+ *
+ * @param {string} yaml
+ * @returns {string[]}
+ */
+export function concurrencyFindings(yaml) {
+  /** @type {YamlNode} */
+  let root;
+  try {
+    root = parseWorkflowYaml(yaml);
+  } catch (error) {
+    if (!(error instanceof YamlError)) throw error;
+    return [`cannot be parsed for concurrency policy (${error.message})`];
+  }
+  if (!isMap(root)) return ["top-level workflow document is not a mapping"];
+
+  /** @type {string[]} */
+  const findings = [];
+  const concurrency = root.get("concurrency");
+  if (concurrency === undefined) {
+    findings.push("missing top-level `concurrency` mapping with a non-empty `group`");
+    return findings;
+  }
+  if (!isMap(concurrency)) {
+    findings.push("top-level `concurrency` must be a mapping with a non-empty `group`");
+    return findings;
+  }
+
+  const groupNode = concurrency.get("group");
+  const group =
+    groupNode !== undefined && !Array.isArray(groupNode) && !isMap(groupNode) && groupNode.kind === "scalar"
+      ? groupNode.value.trim()
+      : "";
+  if (group === "") {
+    findings.push("`concurrency.group` must be a non-empty string");
+  }
+
+  const triggers = workflowTriggers(root);
+  if (triggers.has("push") && isLiteralTrue(concurrency.get("cancel-in-progress"))) {
+    findings.push(
+      "`concurrency.cancel-in-progress` must not be literal `true` on a `push` workflow; use `${{ github.event_name == 'pull_request' }}` or `false`",
+    );
+  }
+  if (triggers.has("pull_request_target") && group !== "" && !group.includes("github.event.pull_request.number")) {
+    findings.push(
+      "`concurrency.group` must include `github.event.pull_request.number` on a `pull_request_target` workflow because `github.ref` is the base branch",
+    );
+  }
+
+  return findings;
+}
 
 /** Condition text of an `if:` node, whitespace-folded, with one `${{ }}` wrapper removed. */
 function conditionText(/** @type {YamlNode} */ node) {
