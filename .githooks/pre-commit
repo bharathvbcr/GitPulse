@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
-# Refuse a commit whose author or committer is a test fixture.
+# Refuse a commit whose author or committer is a test fixture, then run fast
+# staged-file-scoped guardrail checks (workflow lint, Rust formatting, IPC
+# contract, strict design lint, and coverage/terminal type contracts).
 #
 # A fixture identity written into this checkout's local user.name or
 # user.email makes every later commit look like the fixture. `git var` is the
@@ -9,8 +11,9 @@
 # pre-merge-commit runs this file for merges, and pre-push refuses a fixture
 # commit that reached the branch by any other route.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git commit --no-verify
+# Installed automatically by `bun install` (prepare -> scripts/setup-git-hooks.mjs)
+# or manually with:  git config core.hooksPath .githooks
+# Bypassed with:     git commit --no-verify
 
 set -euo pipefail
 
@@ -38,3 +41,120 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+# Merge commits delegate here via pre-merge-commit (before MERGE_HEAD is written
+# on clean merges) or run pre-commit with MERGE_HEAD present (after conflict
+# resolution / --no-commit). Keep blocking fixture identities without failing
+# merges on unrelated staged files.
+if [ "${GITPULSE_PRE_MERGE_COMMIT:-0}" = "1" ] || git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+  exit 0
+fi
+
+repo_root=$(git rev-parse --show-toplevel)
+staged_files=$(git diff --cached --name-only --diff-filter=ACMR)
+[ -z "$staged_files" ] && exit 0
+
+run_workflows=0
+run_fmt_src_tauri=0
+run_fmt_worktree=0
+run_fmt_gate_proxy=0
+run_fmt_vt=0
+run_ipc=0
+run_design_lint=0
+run_types=0
+
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
+
+  case "$file" in
+    .github/workflows/*.yml | .github/workflows/*.yaml)
+      run_workflows=1
+      ;;
+  esac
+
+  case "$file" in
+    src-tauri/crates/waylode-vt/*.rs)
+      run_fmt_vt=1
+      ;;
+    src-tauri/*.rs)
+      run_fmt_src_tauri=1
+      ;;
+    crates/waylode-worktree/*.rs)
+      run_fmt_worktree=1
+      ;;
+    crates/waylode-gate-proxy/*.rs)
+      run_fmt_gate_proxy=1
+      ;;
+  esac
+
+  case "$file" in
+    src-tauri/src/lib.rs | src-tauri/capabilities/default.json | src/*.ts | src/*.svelte)
+      run_ipc=1
+      ;;
+  esac
+
+  case "$file" in
+    src/*.svelte | src/*.ts | src/*.css)
+      run_design_lint=1
+      ;;
+  esac
+
+  case "$file" in
+    src-tauri/src/analyzer/coverage.rs | src/lib/coverage/types.ts | src-tauri/src/terminal/mod.rs | src/lib/terminal/runResult.ts)
+      run_types=1
+      ;;
+  esac
+done <<< "$staged_files"
+
+run_check() {
+  local label=$1 fix_hint=$2
+  shift 2
+  local rc=0
+  (cd "$repo_root" && "$@") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "pre-commit: $label failed (exit $rc)." >&2
+    echo "Fix or inspect with:  $fix_hint" >&2
+    echo "Bypass for a deliberate exception:  git commit --no-verify" >&2
+    exit "$rc"
+  fi
+}
+
+if [ "$run_workflows" -eq 1 ] && [ -f "$repo_root/scripts/check-workflows.mjs" ]; then
+  run_check "workflow lint" "bun run check:workflows" \
+    node scripts/check-workflows.mjs
+fi
+
+if [ "$run_fmt_src_tauri" -eq 1 ] && [ -f "$repo_root/src-tauri/Cargo.toml" ]; then
+  run_check "Rust formatting (src-tauri)" "cargo fmt --manifest-path src-tauri/Cargo.toml --all" \
+    cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+fi
+
+if [ "$run_fmt_worktree" -eq 1 ] && [ -f "$repo_root/crates/waylode-worktree/Cargo.toml" ]; then
+  run_check "Rust formatting (crates/waylode-worktree)" "cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml --all" \
+    cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml --all -- --check
+fi
+
+if [ "$run_fmt_gate_proxy" -eq 1 ] && [ -f "$repo_root/crates/waylode-gate-proxy/Cargo.toml" ]; then
+  run_check "Rust formatting (crates/waylode-gate-proxy)" "cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml --all" \
+    cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml --all -- --check
+fi
+
+if [ "$run_fmt_vt" -eq 1 ] && [ -f "$repo_root/src-tauri/crates/waylode-vt/Cargo.toml" ]; then
+  run_check "Rust formatting (src-tauri/crates/waylode-vt)" "cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --all" \
+    cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --all -- --check
+fi
+
+if [ "$run_ipc" -eq 1 ] && [ -f "$repo_root/scripts/check-ipc-contract.mjs" ]; then
+  run_check "IPC contract" "bun run check:ipc" \
+    node scripts/check-ipc-contract.mjs
+fi
+
+if [ "$run_design_lint" -eq 1 ] && [ -f "$repo_root/scripts/design-lint.mjs" ]; then
+  run_check "design lint" "bun run design:gate" \
+    node scripts/design-lint.mjs --strict
+fi
+
+if [ "$run_types" -eq 1 ] && [ -f "$repo_root/scripts/check-coverage-types.mjs" ]; then
+  run_check "coverage/terminal type contract" "bun run check:types" \
+    node scripts/check-coverage-types.mjs
+fi

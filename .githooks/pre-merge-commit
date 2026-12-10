@@ -7,4 +7,4 @@
 # Installed with:  git config core.hooksPath .githooks
 # Bypassed with:   git merge --no-verify
 
-exec "$(dirname "$0")/pre-commit" "$@"
+GITPULSE_PRE_MERGE_COMMIT=1 exec "$(dirname "$0")/pre-commit" "$@"
