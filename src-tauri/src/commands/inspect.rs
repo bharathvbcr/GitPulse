@@ -284,6 +284,8 @@ pub async fn cmd_write_file_content(
                 sandbox_save_edited_text
             };
             let output = save(&repo_path, &file_path, &content, expected_base.as_deref())?;
+            crate::engine::document_buffer::global_document_buffer_service()
+                .refresh_path(&repo_path, &file_path);
             Ok(Guarded { policy, output })
         })())
     })
@@ -342,6 +344,133 @@ pub async fn cmd_get_file_blame(
 #[tauri::command(async)]
 pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcError> {
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_tree_window(
+    request: crate::engine::workspace_tree::TreeWindowRequest,
+) -> Result<crate::engine::workspace_tree::TreeWindowResponse, IpcError> {
+    off_thread(move || {
+        let cancel_token = request.cancel_token.clone();
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::workspace_tree::global_workspace_tree_service()
+            .get_tree_window(&request, &|| cancel.is_cancelled());
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_toggle_tree_dir(
+    repo_path: String,
+    action: crate::engine::workspace_tree::TreeToggleAction,
+    dir_path: Option<String>,
+) -> Result<bool, IpcError> {
+    off_thread(move || {
+        crate::engine::workspace_tree::global_workspace_tree_service().toggle_dir(
+            &repo_path,
+            action,
+            dir_path.as_deref(),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_query_workspace_files(
+    repo_path: String,
+    query: String,
+    limit: Option<usize>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::workspace_tree::WorkspaceFileQueryResult, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::workspace_tree::global_workspace_tree_service().query_files(
+            &repo_path,
+            &query,
+            limit.unwrap_or(200),
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_evict_workspace_tree(repo_path: String) -> Result<bool, IpcError> {
+    off_thread(move || {
+        let evicted_tree = crate::engine::workspace_tree::global_workspace_tree_service()
+            .evict_repo(&repo_path);
+        let closed_docs = crate::engine::document_buffer::global_document_buffer_service()
+            .close_repo_documents(&repo_path);
+        Ok(evicted_tree || closed_docs > 0)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_open_document(
+    repo_path: String,
+    file_path: String,
+    folder_mode: Option<bool>,
+) -> Result<crate::engine::document_buffer::OpenDocumentResponse, IpcError> {
+    off_thread(move || {
+        crate::engine::document_buffer::global_document_buffer_service().open_document(
+            &repo_path,
+            &file_path,
+            folder_mode.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_document_lines(
+    handle_id: u64,
+    start_line: usize,
+    count: usize,
+) -> Result<crate::engine::document_buffer::DocumentLinesResponse, IpcError> {
+    off_thread(move || {
+        crate::engine::document_buffer::global_document_buffer_service()
+            .get_lines(handle_id, start_line, count)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_search_document(
+    handle_id: u64,
+    query: String,
+    case_sensitive: Option<bool>,
+    regex: Option<bool>,
+    max_matches: Option<usize>,
+    cancel_token: Option<String>,
+) -> Result<crate::engine::document_buffer::DocumentSearchResponse, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::engine::document_buffer::global_document_buffer_service().search(
+            handle_id,
+            &query,
+            case_sensitive.unwrap_or(false),
+            regex.unwrap_or(false),
+            max_matches,
+            &|| cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        result
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_close_document(handle_id: u64) -> Result<bool, IpcError> {
+    off_thread(move || {
+        Ok(crate::engine::document_buffer::global_document_buffer_service()
+            .close_document(handle_id))
+    })
+    .await
 }
 
 #[tauri::command(async)]

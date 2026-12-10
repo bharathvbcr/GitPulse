@@ -27,7 +27,16 @@ import { recordEditorDrafts } from "./editorDraftRegistry";
 import { getFolderFileBlob, isExplorerBrowseFolder } from "./explorerFolder";
 import { readFileWriteError, saveBase, UnbasedDraft } from "./fileWrite";
 import { editorFileSaveQueue, fileSaveKey } from "./serialSave";
+import {
+  closeDocumentBuffer,
+  openDocumentBuffer,
+  type ViewportDocumentInfo,
+} from "./documentBufferClient";
 import type { FileBlob, SavedFile } from "./types";
+
+export type LoadedFileBlob = FileBlob & {
+  viewport_document?: ViewportDocumentInfo | null;
+};
 
 /** Unsaved editor content for one document. */
 export interface DocumentDraft {
@@ -58,7 +67,7 @@ export interface OpenDocument {
   /** Normalized (see `normalizeDocumentPath`). */
   readonly path: string;
   /** What was last read from, or written to, disk. Null until a read lands, and after a failed one. */
-  readonly blob: FileBlob | null;
+  readonly blob: LoadedFileBlob | null;
   readonly loading: boolean;
   readonly error: string | null;
   readonly draft: DocumentDraft | null;
@@ -69,7 +78,7 @@ export interface OpenDocument {
 }
 
 export type DocumentLoad =
-  | { status: "loaded"; blob: FileBlob }
+  | { status: "loaded"; blob: LoadedFileBlob }
   | { status: "failed"; error: string }
   /** A newer read, or the document's unloading, took over before this one landed. */
   | { status: "superseded" };
@@ -194,6 +203,10 @@ function settle(repo: string, path: string): void {
   const key = documentKey(repo, path);
   const doc = documents.get(key);
   if (!doc || doc.draft || (holders.get(key)?.size ?? 0) > 0) return;
+  const handleId = doc.blob?.viewport_document?.handle_id;
+  if (typeof handleId === "number") {
+    void closeDocumentBuffer(handleId).catch(() => {});
+  }
   const next = new Map(documents);
   next.delete(key);
   latestRead.delete(key);
@@ -300,6 +313,48 @@ export function loadDocument(
     } catch (err: unknown) {
       if (latestRead.get(key) !== token) return { status: "superseded" };
       const error = formatError(err);
+      const isOversizedError =
+        /too large|exceeds.*(?:8\s*m|limit)|maximum.*size/i.test(error);
+      if (isOversizedError) {
+        try {
+          const opened = await openDocumentBuffer(repo, target, useFolderMode);
+          if (latestRead.get(key) !== token) {
+            void closeDocumentBuffer(opened.handle_id).catch(() => {});
+            return { status: "superseded" };
+          }
+          if (!opened.is_binary) {
+            const blob: LoadedFileBlob = {
+              path: opened.path,
+              is_binary: false,
+              is_image: false,
+              mime: "text/plain",
+              text: "",
+              base64: null,
+              invalid_utf8_bytes: opened.invalid_utf8_bytes,
+              eol: opened.eol,
+              disk_base: opened.disk_base,
+              viewport_document: {
+                handle_id: opened.handle_id,
+                line_count: opened.line_count,
+                byte_size: opened.byte_size,
+                editable: opened.editable,
+                edit_blocked_reason: opened.edit_blocked_reason,
+              },
+            };
+            patch(repo, target, (doc) => ({
+              ...doc,
+              blob,
+              loading: false,
+              error: null,
+              readOnly: useFolderMode,
+            }));
+            return { status: "loaded", blob };
+          }
+          void closeDocumentBuffer(opened.handle_id).catch(() => {});
+        } catch {
+          // Fall through to surface the original load error.
+        }
+      }
       patch(repo, target, (doc) => ({
         ...doc,
         blob: null,

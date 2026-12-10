@@ -1,9 +1,11 @@
 <script lang="ts" generics="T">
   import type { Snippet } from "svelte";
   import {
-    clampScrollTop,
+    computeScaledScroll,
     computeWindow,
     ensureNonEmptyWindow,
+    windowTranslateY,
+    type VirtualWindow,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -61,6 +63,8 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /** Notifies viewport-backed consumers whenever the visible row window moves. */
+    onWindowChange?: (win: VirtualWindow, viewportHeight: number) => void;
   }
 
   let {
@@ -75,29 +79,29 @@
     row,
     class: className = "",
     scrollCue = false,
+    onWindowChange,
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
-  // Render from the clamped anchor: when the list shrinks under a deep
-  // scroll (whitespace collapse, file switch), the raw bindable sits past
-  // the content for a frame until the browser's async clamp round-trips.
-  // Window AND translate both derive from the clamped value so the tail
-  // paints immediately, and ensureNonEmptyWindow absorbs the residual float
-  // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
-  let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  // Render from the clamped (and when >10M px, scaled) anchor so million-row
+  // trees and 250k+ line files never overflow browser CSS height limits.
+  let scrollGeom = $derived(computeScaledScroll(scrollTop, viewportHeight, total, rowHeight));
   let win = $derived(
     ensureNonEmptyWindow(
-      computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
+      computeWindow(scrollGeom.logicalScrollTop, viewportHeight, total, rowHeight, overscan),
       total,
       rowHeight,
       viewportHeight
     )
   );
+  let translateY = $derived(windowTranslateY(win.start, rowHeight, scrollTop, scrollGeom));
+
+  $effect(() => {
+    onWindowChange?.(win, viewportHeight);
+  });
 
   let keyedRows = $derived(
     key && items
@@ -133,10 +137,10 @@
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {scrollGeom.spacerHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {translateY}px, 0);"
       >
         {#if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}
