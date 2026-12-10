@@ -3,6 +3,7 @@ name = "waylode-protocol-fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license = "MIT OR Apache-2.0"
 description = "cargo-fuzz targets for the untrusted-input parsers of waylode-protocol"
 
 [package.metadata]

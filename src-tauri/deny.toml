@@ -65,6 +65,14 @@ allow = [
 ]
 confidence-threshold = 0.9
 
+# libfuzzer-sys is used only by the unpublished cargo-fuzz harness in
+# src-tauri/crates/waylode-protocol/fuzz; its LLVM/libFuzzer C++ runtime is
+# under the permissive NCSA license (`(MIT OR Apache-2.0) AND NCSA`). Scoped
+# to this crate alone rather than widening the global `allow` list.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
 [bans]
 # Duplicate versions are reported, not gated: the Windows and GTK families
 # each carry several generations that only their upstreams can converge.
