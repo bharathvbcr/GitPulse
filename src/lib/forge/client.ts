@@ -1,5 +1,11 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  GitHubContext,
+  PageMeta,
+  PullRequestInfo,
+  WorkflowRunInfo,
+} from "../github/types";
+import type { IssueInfo } from "../ops/model";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +23,18 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Sections supported by `cmd_forge_load_page`. */
+export type ForgePageSection = "pull_requests" | "issues" | "pipelines";
+
+/** Wire shape of `cmd_forge_load_page`. */
+export interface ForgeSectionPage {
+  section: ForgePageSection;
+  pull_requests: PullRequestInfo[];
+  issues: IssueInfo[];
+  workflow_runs: WorkflowRunInfo[];
+  page: PageMeta;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -67,6 +85,23 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function loadForgePage(
+  repo: ForgeRepoRef,
+  section: ForgePageSection,
+  pageSize = 50,
+  cursor: string | null = null,
+): Promise<ForgeSectionPage> {
+  const bounded = Number.isFinite(pageSize)
+    ? Math.max(1, Math.min(50, Math.trunc(pageSize)))
+    : 50;
+  return invoke<ForgeSectionPage>("cmd_forge_load_page", {
+    repo,
+    section,
+    pageSize: bounded,
+    cursor: cursor?.trim() ? cursor.trim() : null,
+  });
 }
 
 export function postForgeNote(

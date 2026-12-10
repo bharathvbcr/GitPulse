@@ -10,8 +10,9 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    capture_gh_api, discover_github_remote, gh_api_error_message, gh_cli_reported_present,
+    gh_unavailable_reason, parse_rest_page_cursor, probe_gh_cli, GitHubRepoRef, PageMeta,
+    PagedList, MAX_GH_ERROR_BYTES, MAX_PAGE_SIZE,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -44,6 +45,8 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub page: PageMeta,
     pub error: Option<String>,
 }
 
@@ -54,6 +57,7 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            page: PageMeta::default(),
             error,
         }
     }
@@ -70,7 +74,77 @@ struct GhWorkflow {
     state: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GhWorkflowsApiPage {
+    #[serde(default)]
+    total_count: u64,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
+}
+
+fn map_gh_workflow(wf: GhWorkflow) -> WorkflowInfo {
+    WorkflowInfo {
+        id: wf.id,
+        name: if wf.name.trim().is_empty() {
+            // A workflow file with no top-level `name:` falls back to
+            // its file name in the UI; empty would render as nothing.
+            workflow_file_label(&wf.path)
+        } else {
+            wf.name
+        },
+        path: wf.path,
+        state: wf.state,
+    }
+}
+
+pub fn parse_workflow_api_page(
+    stdout: &[u8],
+    page_number: u64,
+    page_size: usize,
+) -> Result<PagedList<WorkflowInfo>, String> {
+    let parsed: GhWorkflowsApiPage = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflow output: {error}"))?;
+    let items: Vec<WorkflowInfo> = parsed.workflows.into_iter().map(map_gh_workflow).collect();
+    let loaded_so_far = page_number
+        .saturating_sub(1)
+        .saturating_mul(page_size as u64)
+        .saturating_add(items.len() as u64);
+    let has_next_page = !items.is_empty() && parsed.total_count > loaded_so_far;
+    let next_cursor = if has_next_page {
+        Some(page_number.saturating_add(1).to_string())
+    } else {
+        None
+    };
+    Ok(PagedList {
+        items,
+        page: PageMeta {
+            total_count: Some(parsed.total_count),
+            has_next_page,
+            next_cursor,
+        },
+    })
+}
+
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    page_size: usize,
+    cursor: Option<&str>,
+) -> Result<PagedList<WorkflowInfo>, CommandError> {
+    let clamped = page_size.clamp(1, MAX_PAGE_SIZE);
+    let page_number = parse_rest_page_cursor(cursor)?;
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={clamped}&page={page_number}",
+        remote.owner, remote.name
+    );
+    let out = capture_gh_api(remote, &endpoint, GH_CALL_TIMEOUT)?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    parse_workflow_api_page(&out.stdout, page_number, clamped).map_err(CommandError::from)
+}
+
 /// Leading argv for `gh workflow list`, before the repo-pinning flags.
+#[cfg(test)]
 fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "workflow",
@@ -94,21 +168,7 @@ pub fn parse_workflow_list(
     let truncated = workflows.len() > display_limit;
     workflows.truncate(display_limit);
     Ok((
-        workflows
-            .into_iter()
-            .map(|wf| WorkflowInfo {
-                id: wf.id,
-                name: if wf.name.trim().is_empty() {
-                    // A workflow file with no top-level `name:` falls back to
-                    // its file name in the UI; empty would render as nothing.
-                    workflow_file_label(&wf.path)
-                } else {
-                    wf.name
-                },
-                path: wf.path,
-                state: wf.state,
-            })
-            .collect(),
+        workflows.into_iter().map(map_gh_workflow).collect(),
         truncated,
     ))
 }
@@ -118,21 +178,10 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
+#[allow(dead_code)]
 pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
-    let mut args = workflow_list_leading_args(&fetch_limit);
-    args.extend(super::gh_repo_flags(remote));
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[])?;
-    if !stdout.success {
-        let err = crate::engine::process::byte_tail(&stdout.stderr, MAX_GH_ERROR_BYTES);
-        return Err(if err.is_empty() {
-            format!("gh exited {}", stdout.status_code).into()
-        } else {
-            err.trim().to_string().into()
-        });
-    }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    let paged = list_workflows_page(remote, WORKFLOW_DISPLAY_LIMIT, None)?;
+    Ok((paged.items, paged.page.has_next_page))
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -292,12 +341,13 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+    match list_workflows_page(&remote, WORKFLOW_DISPLAY_LIMIT, None) {
+        Ok(paged) => WorkflowsReport {
             available: true,
             cli_present: true,
-            workflows,
-            truncated,
+            workflows: paged.items,
+            truncated: paged.page.has_next_page,
+            page: paged.page,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
@@ -443,5 +493,48 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn parse_workflow_api_page_reports_total_and_next_cursor() {
+        let body = serde_json::json!({
+            "total_count": 75,
+            "workflows": [
+                {
+                    "id": 101,
+                    "name": "CI",
+                    "path": ".github/workflows/ci.yml",
+                    "state": "active"
+                },
+                {
+                    "id": 102,
+                    "name": "",
+                    "path": ".github/workflows/release.yml",
+                    "state": "active"
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let page1 = parse_workflow_api_page(&raw, 1, 2).unwrap();
+        assert_eq!(page1.items.len(), 2);
+        assert_eq!(page1.items[0].name, "CI");
+        assert_eq!(page1.items[1].name, "release.yml");
+        assert_eq!(page1.page.total_count, Some(75));
+        assert!(page1.page.has_next_page);
+        assert_eq!(page1.page.next_cursor.as_deref(), Some("2"));
+
+        // Final page when loaded reaches total_count has no next cursor.
+        let last_body = serde_json::json!({
+            "total_count": 2,
+            "workflows": [
+                { "id": 101, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active" },
+                { "id": 102, "name": "Lint", "path": ".github/workflows/lint.yml", "state": "active" }
+            ]
+        });
+        let last =
+            parse_workflow_api_page(&serde_json::to_vec(&last_body).unwrap(), 1, 50).unwrap();
+        assert_eq!(last.page.total_count, Some(2));
+        assert!(!last.page.has_next_page);
+        assert_eq!(last.page.next_cursor, None);
     }
 }

@@ -35,12 +35,14 @@ const GH_FIELDS: Record<string, string[]> = {
   pr: "additions assignees author autoMergeRequest baseRefName baseRefOid body changedFiles closed closedAt closingIssuesReferences comments commits createdAt deletions files fullDatabaseId headRefName headRefOid headRepository headRepositoryOwner id isCrossRepository isDraft labels latestReviews maintainerCanModify mergeCommit mergeStateStatus mergeable mergedAt mergedBy milestone number potentialMergeCommit projectCards projectItems reactionGroups reviewDecision reviewRequests reviews state statusCheckRollup title updatedAt url".split(" "),
 };
 
-/** Each listing: where its argv is built, and the struct that parses the reply. */
+/**
+ * Each `gh ... --json` listing: where its argv is built, and the struct that parses the reply.
+ * (`list_issues_page` and `list_pull_requests_page` now use GraphQL cursor pagination;
+ * `list_workflow_runs_page` uses REST `/actions/runs` pagination.)
+ */
 const LISTINGS = [
-  { subcommand: "issue", fn: "list_issues", source: "github/mod.rs", struct: "GhIssue" },
   { subcommand: "issue", fn: "issue_view_leading_args", source: "github/mod.rs", struct: "GhIssueDetail" },
   { subcommand: "issue", fn: "issue_search_leading_args", source: "github/mod.rs", struct: "GhIssueDetail" },
-  { subcommand: "run", fn: "list_workflow_runs", source: "github/mod.rs", struct: "GhWorkflowRun" },
   {
     subcommand: "workflow",
     fn: "workflow_list_leading_args",

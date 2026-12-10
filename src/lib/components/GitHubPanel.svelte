@@ -64,7 +64,18 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    GitHubPageSection,
   } from "../github/types";
+  import {
+    appendUniqueByKey,
+    formatLoadedCount,
+    formatLoadMoreLabel,
+    formatTotalChip,
+    hasMoreRemoteItems,
+    loadGitHubPage,
+    MAX_PAGE_SIZE,
+    mergePolledRuns,
+  } from "../github/pagination";
   import {
     canCancelRun,
     canRerunRun,
@@ -195,6 +206,10 @@
   // --- Run actions (re-run / cancel) ---
   let busyRunAction = $state<string | null>(null);
 
+  // --- On-demand cursor pagination ---
+  let loadingMore = $state<Partial<Record<GitHubPageSection, boolean>>>({});
+  let loadMoreError = $state<Partial<Record<GitHubPageSection, string | null>>>({});
+
   // --- CI:local ---
   let ciRunning = $state(false);
   let ciReport = $state<CiLocalReport | null>(null);
@@ -251,10 +266,36 @@
    * transport error never replaces real rows with an empty list.
    */
   const runsFromPoll = $derived(liveRuns?.checked === true);
-  const runs = $derived(runsFromPoll ? (liveRuns?.runs ?? []) : (ctx?.workflow_runs ?? []));
-  const runsTruncated = $derived(
-    runsFromPoll ? (liveRuns?.truncated ?? false) : (ctx?.runs_truncated ?? false),
+  const runs = $derived(
+    runsFromPoll
+      ? mergePolledRuns(liveRuns?.runs ?? [], ctx?.workflow_runs ?? [])
+      : (ctx?.workflow_runs ?? []),
   );
+  const runsPage = $derived.by(() => {
+    if (!runsFromPoll) return ctx?.runs_page;
+    const pollPage = liveRuns?.page;
+    const ctxPage = ctx?.runs_page;
+    // Keep the cursor from extra loaded pages while picking up fresh total_count from page 1.
+    if (ctxPage && (ctx?.workflow_runs.length ?? 0) > (liveRuns?.runs.length ?? 0)) {
+      return {
+        ...ctxPage,
+        total_count: pollPage?.total_count ?? ctxPage.total_count,
+      };
+    }
+    return pollPage ?? ctxPage;
+  });
+  const runsTruncated = $derived(
+    runsPage
+      ? runsPage.has_next_page
+      : runsFromPoll
+        ? (liveRuns?.truncated ?? false)
+        : (ctx?.runs_truncated ?? false),
+  );
+  const prsHasMore = $derived(hasMoreRemoteItems(ctx?.prs_page, ctx?.prs_truncated));
+  const issuesHasMore = $derived(hasMoreRemoteItems(ctx?.issues_page, ctx?.issues_truncated));
+  const workflowsHasMore = $derived(hasMoreRemoteItems(workflows?.page, workflows?.truncated));
+  const runsHasMore = $derived(hasMoreRemoteItems(runsPage, runsTruncated));
+  const releasesHasMore = $derived(hasMoreRemoteItems(ctx?.releases_page, ctx?.releases_truncated));
   /**
    * Whether the source the rows on screen actually came from ran.
    *
@@ -575,7 +616,85 @@
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    loadMoreError = {};
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+  }
+
+  async function loadMoreSection(section: GitHubPageSection) {
+    const repo = $repoStore.currentPath;
+    if (!repo || loadingMore[section]) return;
+    const cursor =
+      section === "pull_requests"
+        ? (ctx?.prs_page?.next_cursor ?? null)
+        : section === "issues"
+          ? (ctx?.issues_page?.next_cursor ?? null)
+          : section === "workflows"
+            ? (workflows?.page?.next_cursor ?? null)
+            : section === "workflow_runs"
+              ? (runsPage?.next_cursor ?? null)
+              : (ctx?.releases_page?.next_cursor ?? null);
+    if (!cursor) return;
+
+    loadingMore = { ...loadingMore, [section]: true };
+    loadMoreError = { ...loadMoreError, [section]: null };
+    try {
+      const next = await loadGitHubPage(repo, section, MAX_PAGE_SIZE, cursor);
+      if ($repoStore.currentPath !== repo) return;
+      if (section === "workflows") {
+        if (!workflows) return;
+        const merged: WorkflowsReport = {
+          ...workflows,
+          workflows: appendUniqueByKey(workflows.workflows, next.workflows, (w) => w.id),
+          page: next.page,
+          truncated: next.page.has_next_page,
+        };
+        workflows = merged;
+        workflowsExpanded = true;
+        workflowsCache.set(repo, merged);
+      } else if (ctx) {
+        let updated: GitHubContext = ctx;
+        if (section === "pull_requests") {
+          updated = {
+            ...ctx,
+            pull_requests: appendUniqueByKey(ctx.pull_requests, next.pull_requests, (pr) => pr.number),
+            prs_page: next.page,
+            prs_truncated: next.page.has_next_page,
+          };
+        } else if (section === "issues") {
+          updated = {
+            ...ctx,
+            issues: appendUniqueByKey(ctx.issues, next.issues, (i) => i.number),
+            issues_page: next.page,
+            issues_truncated: next.page.has_next_page,
+          };
+        } else if (section === "workflow_runs") {
+          updated = {
+            ...ctx,
+            workflow_runs: appendUniqueByKey(runs, next.workflow_runs, (r) => r.id),
+            runs_page: next.page,
+            runs_truncated: next.page.has_next_page,
+          };
+          liveRuns = null;
+          runsExpanded = true;
+        } else if (section === "releases") {
+          updated = {
+            ...ctx,
+            releases: appendUniqueByKey(ctx.releases, next.releases, (r) => r.tag_name || r.name),
+            releases_page: next.page,
+            releases_truncated: next.page.has_next_page,
+          };
+          latestReleaseOnly = false;
+        }
+        ctx = updated;
+        ctxCache.set(repo, updated);
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        loadMoreError = { ...loadMoreError, [section]: formatError(err) };
+      }
+    } finally {
+      loadingMore = { ...loadingMore, [section]: false };
+    }
   }
 
   /**
@@ -677,6 +796,8 @@
       actionNotice = null;
       actionError = null;
       backgroundError = null;
+      loadingMore = {};
+      loadMoreError = {};
       // Dispatch ref is repo-scoped: default to the checked-out branch.
       dispatchRef = branch ?? "";
       if (!repo) {
@@ -1171,11 +1292,18 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if ctx.pull_requests.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatTotalChip(ctx.pull_requests.length, ctx.prs_page, ctx.prs_truncated)}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {ctx.pull_requests.length}{prsHasMore ? " loaded" : ""}
                 </span>
               {/if}
               <button
@@ -1243,7 +1371,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{candidate === "all" && prsHasMore ? formatTotalChip(prCounts.all, ctx.prs_page, ctx.prs_truncated) : prCounts[candidate]}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1263,6 +1391,11 @@
                 </button>
               {/if}
             </div>
+            {#if prFilterOn && prsHasMore}
+              <div class="mb-2 text-micro text-textMuted">
+                Filtering {formatLoadedCount(ctx.pull_requests.length, ctx.prs_page, ctx.prs_truncated, "pull requests")} — load more below to search older items.
+              </div>
+            {/if}
 
             {#if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
@@ -1270,7 +1403,9 @@
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint={prsHasMore
+                  ? `${formatLoadedCount(ctx.pull_requests.length, ctx.prs_page, ctx.prs_truncated, "open pull requests")} (filter applies to loaded items).`
+                  : `${ctx.pull_requests.length} open pull requests are loaded.`}
                 compact
                 action={{ label: "Clear filter", onClick: clearPrFilter }}
               />
@@ -1361,15 +1496,37 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if prsHasMore}
+              <div class="mt-2 flex flex-col gap-1">
+                <button
+                  type="button"
+                  class="gp-btn w-full"
+                  data-size="sm"
+                  data-testid="github-load-more-prs"
+                  disabled={Boolean(loadingMore.pull_requests) || !ctx.prs_page?.next_cursor}
+                  onclick={() => void loadMoreSection("pull_requests")}
+                >
+                  {#if loadingMore.pull_requests}<LoaderCircle size={12} class="animate-spin" />{/if}
+                  <span>{formatLoadMoreLabel(ctx.pull_requests.length, ctx.prs_page, MAX_PAGE_SIZE, "pull requests")}</span>
+                </button>
+                {#if loadMoreError.pull_requests}
+                  <div class="text-danger text-meta" role="alert">{loadMoreError.pull_requests}</div>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if ctx.issues.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatTotalChip(ctx.issues.length, ctx.issues_page, ctx.issues_truncated)}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1383,6 +1540,11 @@
               </label>
             {/if}
           </div>
+          {#if issueQuery.trim() !== "" && issuesHasMore}
+            <div class="mb-2 text-micro text-textMuted">
+              Filtering {formatLoadedCount(ctx.issues.length, ctx.issues_page, ctx.issues_truncated, "issues")} — load more below to search older items.
+            </div>
+          {/if}
           <IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>
             {#snippet children(rowAction)}
           {#if c.issues_error}
@@ -1436,8 +1598,23 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+          {#if issuesHasMore}
+            <div class="mt-2 flex flex-col gap-1">
+              <button
+                type="button"
+                class="gp-btn w-full"
+                data-size="sm"
+                data-testid="github-load-more-issues"
+                disabled={Boolean(loadingMore.issues) || !c.issues_page?.next_cursor}
+                onclick={() => void loadMoreSection("issues")}
+              >
+                {#if loadingMore.issues}<LoaderCircle size={12} class="animate-spin" />{/if}
+                <span>{formatLoadMoreLabel(c.issues.length, c.issues_page, MAX_PAGE_SIZE, "issues")}</span>
+              </button>
+              {#if loadMoreError.issues}
+                <div class="text-danger text-meta" role="alert">{loadMoreError.issues}</div>
+              {/if}
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1625,14 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && workflows.workflows.length > 0}
+              <span class="gp-chip" data-kind="count" data-tone="neutral">
+                {formatTotalChip(workflows.workflows.length, workflows.page, workflows.truncated)}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1511,10 +1695,26 @@
               class="mt-2"
               total={workflows.workflows.length}
               noun="workflows"
+              hasMoreRemote={workflowsHasMore}
               bind:expanded={workflowsExpanded}
             />
-            {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+            {#if workflowsHasMore}
+              <div class="mt-2 flex flex-col gap-1">
+                <button
+                  type="button"
+                  class="gp-btn w-full"
+                  data-size="sm"
+                  data-testid="github-load-more-workflows"
+                  disabled={Boolean(loadingMore.workflows) || !workflows.page?.next_cursor}
+                  onclick={() => void loadMoreSection("workflows")}
+                >
+                  {#if loadingMore.workflows}<LoaderCircle size={12} class="animate-spin" />{/if}
+                  <span>{formatLoadMoreLabel(workflows.workflows.length, workflows.page, MAX_PAGE_SIZE, "workflows")}</span>
+                </button>
+                {#if loadMoreError.workflows}
+                  <div class="text-danger text-meta" role="alert">{loadMoreError.workflows}</div>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
@@ -1536,7 +1736,14 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if runs.length > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatTotalChip(runs.length, runsPage, runsTruncated)}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1678,11 +1885,27 @@
               class="mt-2"
               total={visibleRuns.length}
               noun="runs"
+              hasMoreRemote={runsHasMore}
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {#if runsHasMore}
+            <div class="mt-2 flex flex-col gap-1">
+              <button
+                type="button"
+                class="gp-btn w-full"
+                data-size="sm"
+                data-testid="github-load-more-runs"
+                disabled={Boolean(loadingMore.workflow_runs) || !runsPage?.next_cursor}
+                onclick={() => void loadMoreSection("workflow_runs")}
+              >
+                {#if loadingMore.workflow_runs}<LoaderCircle size={12} class="animate-spin" />{/if}
+                <span>{formatLoadMoreLabel(runs.length, runsPage, MAX_PAGE_SIZE, "runs")}</span>
+              </button>
+              {#if loadMoreError.workflow_runs}
+                <div class="text-danger text-meta" role="alert">{loadMoreError.workflow_runs}</div>
+              {/if}
+            </div>
           {/if}
         </section>
 
@@ -1691,7 +1914,9 @@
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
               {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+                <span class="gp-chip" data-kind="count" data-tone="neutral">
+                  {formatTotalChip(ctx.releases.length, ctx.releases_page, ctx.releases_truncated)}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1764,8 +1989,23 @@
                 </div>
               {/each}
             </div>
-            {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+            {#if releasesHasMore}
+              <div class="mt-2 flex flex-col gap-1">
+                <button
+                  type="button"
+                  class="gp-btn w-full"
+                  data-size="sm"
+                  data-testid="github-load-more-releases"
+                  disabled={Boolean(loadingMore.releases) || !ctx.releases_page?.next_cursor}
+                  onclick={() => void loadMoreSection("releases")}
+                >
+                  {#if loadingMore.releases}<LoaderCircle size={12} class="animate-spin" />{/if}
+                  <span>{formatLoadMoreLabel(ctx.releases.length, ctx.releases_page, MAX_PAGE_SIZE, "releases")}</span>
+                </button>
+                {#if loadMoreError.releases}
+                  <div class="text-danger text-meta" role="alert">{loadMoreError.releases}</div>
+                {/if}
+              </div>
             {/if}
           {/if}
           <ReleasePublish

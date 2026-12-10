@@ -4,12 +4,14 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
+use crate::github::{parse_rest_page_cursor, PageMeta, PagedList, MAX_PAGE_SIZE};
 use crate::ipc_error::CommandError;
 use http::Method;
 use serde::Deserialize;
+use std::collections::HashMap;
 use url::Url;
 
 pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
@@ -52,8 +54,48 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
-        let url = Self::project_endpoint(repo, suffix)?;
+    /// Validates a GitLab cursor URL against SSRF and host-pinning rules.
+    pub fn validate_next_url(repo: &ForgeRepoRef, raw: &str) -> Result<Url, CommandError> {
+        let parsed = validate_https_api_base(raw)?;
+        let host = parsed.host_str().unwrap_or("");
+        if !host.eq_ignore_ascii_case(&repo.host) {
+            return Err(CommandError::from(format!(
+                "Refusing GitLab pagination URL pointing to untrusted host '{host}'"
+            )));
+        }
+        Ok(parsed)
+    }
+
+    fn resolve_page_url(
+        repo: &ForgeRepoRef,
+        base_suffix: &str,
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<Url, CommandError> {
+        let clamped = page_size.clamp(1, MAX_PAGE_SIZE);
+        if let Some(raw_cursor) = cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            if raw_cursor.contains("://") {
+                return Self::validate_next_url(repo, raw_cursor);
+            }
+            let page = parse_rest_page_cursor(Some(raw_cursor))?;
+            let sep = if base_suffix.contains('?') { '&' } else { '?' };
+            return Self::project_endpoint(
+                repo,
+                &format!("{base_suffix}{sep}per_page={clamped}&page={page}"),
+            );
+        }
+        let sep = if base_suffix.contains('?') { '&' } else { '?' };
+        Self::project_endpoint(
+            repo,
+            &format!("{base_suffix}{sep}per_page={clamped}&page=1"),
+        )
+    }
+
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        url: Url,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref tok) = token {
@@ -72,7 +114,28 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+}
+
+/// Extracts GitLab REST v4 pagination metadata from response headers (`x-total`, `x-next-page`).
+/// When GitLab omits `x-total` (e.g. projects with >10,000 items), `total_count` stays `None`.
+pub fn parse_gitlab_page_meta(headers: &HashMap<String, String>) -> PageMeta {
+    let total_count = headers
+        .get("x-total")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u64>().ok());
+    let next_cursor = headers
+        .get("x-next-page")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty() && v.parse::<u64>().is_ok_and(|n| n >= 1))
+        .map(ToString::to_string);
+    let has_next_page = next_cursor.is_some();
+    PageMeta {
+        total_count,
+        has_next_page,
+        next_cursor,
     }
 }
 
@@ -84,19 +147,46 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<PagedList<ForgePullRequest>, CommandError> {
+        let url = Self::resolve_page_url(repo, "merge_requests?state=opened", page_size, cursor)?;
+        let resp = self.get_response(repo, url)?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        Ok(PagedList {
+            items,
+            page: parse_gitlab_page_meta(&resp.headers),
+        })
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<PagedList<ForgePipelineRun>, CommandError> {
+        let url = Self::resolve_page_url(repo, "pipelines", page_size, cursor)?;
+        let resp = self.get_response(repo, url)?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        Ok(PagedList {
+            items,
+            page: parse_gitlab_page_meta(&resp.headers),
+        })
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        page_size: usize,
+        cursor: Option<&str>,
+    ) -> Result<PagedList<ForgeIssue>, CommandError> {
+        let url = Self::resolve_page_url(repo, "issues?state=opened", page_size, cursor)?;
+        let resp = self.get_response(repo, url)?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        Ok(PagedList {
+            items,
+            page: parse_gitlab_page_meta(&resp.headers),
+        })
     }
 
     fn post_note(
@@ -381,5 +471,78 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn extracts_gitlab_pagination_headers_including_omitted_total() {
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("x-total".to_string(), "142".to_string());
+        headers.insert("x-next-page".to_string(), "2".to_string());
+        let meta = parse_gitlab_page_meta(&headers);
+        assert_eq!(meta.total_count, Some(142));
+        assert!(meta.has_next_page);
+        assert_eq!(meta.next_cursor.as_deref(), Some("2"));
+
+        // GitLab omits x-total above 10,000 items; total_count must remain None while
+        // x-next-page still signals additional pages.
+        let mut large_headers = std::collections::HashMap::new();
+        large_headers.insert("x-next-page".to_string(), "3".to_string());
+        let large_meta = parse_gitlab_page_meta(&large_headers);
+        assert_eq!(large_meta.total_count, None);
+        assert!(large_meta.has_next_page);
+        assert_eq!(large_meta.next_cursor.as_deref(), Some("3"));
+
+        // Empty x-next-page indicates final page.
+        let mut final_headers = std::collections::HashMap::new();
+        final_headers.insert("x-total".to_string(), "42".to_string());
+        final_headers.insert("x-next-page".to_string(), "".to_string());
+        let final_meta = parse_gitlab_page_meta(&final_headers);
+        assert_eq!(final_meta.total_count, Some(42));
+        assert!(!final_meta.has_next_page);
+        assert_eq!(final_meta.next_cursor, None);
+    }
+
+    #[test]
+    fn validates_gitlab_next_urls_and_clamps_page_size() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+
+        // Valid same-host HTTPS cursor URL passes.
+        let ok = GitLabProvider::validate_next_url(
+            &repo,
+            "https://gitlab.com/api/v4/projects/acme%2Fapp/merge_requests?page=2&per_page=50",
+        );
+        assert!(ok.is_ok());
+
+        // Cross-host, non-HTTPS, loopback, and embedded-credentials URLs are rejected.
+        for bad in [
+            "http://gitlab.com/api/v4/projects/acme%2Fapp/merge_requests?page=2",
+            "https://evil.example.com/api/v4/projects/acme%2Fapp/merge_requests?page=2",
+            "https://127.0.0.1/api/v4/projects/acme%2Fapp/merge_requests?page=2",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://user:pass@gitlab.com/api/v4/projects/acme%2Fapp/merge_requests?page=2",
+        ] {
+            assert!(
+                GitLabProvider::validate_next_url(&repo, bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+
+        // Page size is bounded to MAX_PAGE_SIZE (50).
+        let base = GitLabProvider::project_endpoint(&repo, "merge_requests").unwrap();
+        let resolved =
+            GitLabProvider::resolve_page_url(&repo, base, &[("state", "opened")], 999, Some("2"))
+                .unwrap();
+        let query: std::collections::HashMap<String, String> = resolved
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(query.get("per_page").map(String::as_str), Some("50"));
+        assert_eq!(query.get("page").map(String::as_str), Some("2"));
     }
 }

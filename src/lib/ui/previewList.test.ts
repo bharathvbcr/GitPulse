@@ -111,4 +111,10 @@ describe("expandLabel", () => {
     expect(expandLabel(20, false, "")).toBe("Show all 20 items");
     expect(expandLabel(20, false, "   ")).toBe("Show all 20 items");
   });
+
+  it("qualifies the count as loaded when more remote items remain behind a cursor", () => {
+    expect(expandLabel(50, false, "workflows", true)).toBe("Show all 50 loaded workflows");
+    expect(expandLabel(20, false, "runs", true)).toBe("Show all 20 loaded runs");
+    expect(expandLabel(50, true, "workflows", true)).toBe("Show fewer");
+  });
 });
