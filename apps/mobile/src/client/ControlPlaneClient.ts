@@ -7,7 +7,7 @@ import {
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
-  derivePairingSafetyCode,
+  deriveDevicePairingSafetyCode,
   type ApprovalResolvedEvent,
   type ApprovalTicket,
   type BannerAlert,
@@ -620,7 +620,7 @@ export class ControlPlaneClient {
    * locally derived safety code against `(host_x25519_pub_b64, device_x25519_pub_b64)`.
    */
   async submitPairingEnrollment(req: PairingEnrollmentRequest): Promise<PairingEnrollmentResult> {
-    const expectedSafetyCode = derivePairingSafetyCode(
+    const expectedSafetyCode = deriveDevicePairingSafetyCode(
       req.host_x25519_pub_b64,
       req.device_x25519_pub_b64,
     );

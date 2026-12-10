@@ -27,6 +27,45 @@ pub const APPROVAL_SIGNING_DOMAIN: &[u8] = b"gitpulse-approval/v1\n";
 /// every `SignedSteeringConfirm` (Opus review #23).
 pub const STEERING_SIGNING_DOMAIN: &[u8] = b"gitpulse-steering/v1\n";
 
+/// Domain prefix used by both desktop and mobile to deterministically derive the
+/// 6-digit pairing safety code (`NNN-NNN`) from `(host_id, host_x25519_pub)`.
+pub const PAIRING_SAFETY_CODE_DOMAIN: &[u8] = b"waylode-pairing-safety-code/v1\n";
+
+/// Deterministically derives a 6-digit pairing safety code (`NNN-NNN`) from
+/// `host_id` and the host's 32-byte static X25519 public key.
+///
+/// Both desktop (`wayloded` / Tauri) and mobile (`apps/mobile`) compute:
+/// `SHA-256("waylode-pairing-safety-code/v1\n" || utf8(host_id) || "\n" || host_x25519_pub)`
+/// and format `u32::from_be_bytes(digest[0..4]) % 1_000_000` as `NNN-NNN`.
+pub fn derive_pairing_safety_code(host_id: &str, host_x25519_pub: &[u8; 32]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(PAIRING_SAFETY_CODE_DOMAIN);
+    hasher.update(host_id.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(host_x25519_pub);
+    let digest = hasher.finalize();
+    let num = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{:03}-{:03}", num / 1000, num % 1000)
+}
+
+/// Decodes a canonical standard-base64 32-byte X25519 public key and derives the
+/// deterministic 6-digit pairing safety code (`NNN-NNN`).
+pub fn derive_pairing_safety_code_b64(host_id: &str, host_x25519_pub_b64: &str) -> Result<String> {
+    use base64::Engine as _;
+    if host_id.trim().is_empty() {
+        return Err(ProtocolError::InvalidInput(
+            "host_id must be non-empty".to_string(),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(host_x25519_pub_b64.trim())
+        .map_err(|e| ProtocolError::Malformed(format!("host_x25519_pub_b64: {e}")))?;
+    let key: [u8; 32] = decoded.try_into().map_err(|_| {
+        ProtocolError::Malformed("host_x25519_pub_b64 must decode to exactly 32 bytes".to_string())
+    })?;
+    Ok(derive_pairing_safety_code(host_id, &key))
+}
+
 /// Maximum nesting depth accepted during canonicalization to prevent stack abuse.
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -496,4 +535,31 @@ pub fn hex_decode<const N: usize>(text: &str) -> Result<[u8; N]> {
         *slot = (hi << 4) | lo;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod safety_code_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn pairing_safety_code_is_deterministic_and_formatted() {
+        let pub_bytes = [7u8; 32];
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pub_bytes);
+        let code1 = derive_pairing_safety_code("mac-1", &pub_bytes);
+        let code2 = derive_pairing_safety_code_b64("mac-1", &pub_b64).unwrap();
+        assert_eq!(code1, code2);
+        assert_eq!(code1.len(), 7);
+        assert_eq!(code1.as_bytes()[3], b'-');
+
+        // Different host_id or different key must derive a different code.
+        let other_host = derive_pairing_safety_code("mac-2", &pub_bytes);
+        let other_key = derive_pairing_safety_code("mac-1", &[8u8; 32]);
+        assert_ne!(code1, other_host);
+        assert_ne!(code1, other_key);
+
+        // Rejects empty host_id or wrong-length base64.
+        assert!(derive_pairing_safety_code_b64("", &pub_b64).is_err());
+        assert!(derive_pairing_safety_code_b64("mac-1", "AAAA").is_err());
+    }
 }

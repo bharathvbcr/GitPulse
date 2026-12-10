@@ -2073,3 +2073,234 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+// ---------------------------------------------------------------------------
+// 8. Noise IK handshake dispatch (`noise_ik_init` -> `noise_ik_resp` +
+//    immediate `inbox_snapshot`) & supervised relay loop
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tunnel_accepts_noise_ik_init_replies_with_noise_ik_resp_and_emits_inbox_snapshot() {
+    use super::tunnel::{NoiseIkInitFrame, RelayWireMessage};
+
+    let now = now_secs();
+    let (_, identity_pub, _, mobile_x_secret, mobile_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x44u8; 32];
+    let host_x_secret = [0x55u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let host_mgr = HostNoiseManager::new("host-mac-1", 1);
+    let stream_id = host_mgr.stream_id();
+    let mut initiator = NoiseHandshake::new_initiator_pinned(
+        &mobile_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let init_bytes = initiator.write_message(&[]).unwrap();
+    let cert_json = serde_json::to_vec(&mobile_cert).unwrap();
+
+    let init_frame = RelayWireMessage::NoiseIkInit(NoiseIkInitFrame {
+        v: 1,
+        stream_id: stream_id.clone(),
+        from_device: mobile_cert.device_id.clone(),
+        to_devices: vec!["host-mac-1".into()],
+        handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&init_bytes),
+        certificate_b64: base64::engine::general_purpose::STANDARD.encode(&cert_json),
+    });
+
+    let expected_stream_id = stream_id.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut rx) = ws.split();
+
+        // Send noise_ik_init from the mobile companion.
+        sink.send(Message::Text(serde_json::to_string(&init_frame).unwrap()))
+            .await
+            .unwrap();
+
+        // 1. Expect noise_ik_resp back from the host.
+        let resp_msg = rx.next().await.unwrap().unwrap();
+        let resp_text = resp_msg.into_text().unwrap();
+        let resp_wire: RelayWireMessage = serde_json::from_str(&resp_text).unwrap();
+        let resp_bytes = match resp_wire {
+            RelayWireMessage::NoiseIkResp(resp) => {
+                assert_eq!(resp.v, 1);
+                assert_eq!(resp.stream_id, expected_stream_id);
+                assert_eq!(resp.from_device, "host-mac-1");
+                assert_eq!(resp.to_devices, vec!["mob-iphone-1".to_string()]);
+                base64::engine::general_purpose::STANDARD
+                    .decode(&resp.handshake_resp_b64)
+                    .unwrap()
+            }
+            other => panic!("expected noise_ik_resp, got {other:?}"),
+        };
+
+        let _ = initiator.read_message(&resp_bytes).unwrap();
+        let mut mobile_transport = initiator.into_transport().unwrap();
+
+        // 2. Expect immediate encrypted inbox_snapshot OuterFrame.
+        let snap_msg = rx.next().await.unwrap().unwrap();
+        let snap_text = snap_msg.into_text().unwrap();
+        let outer: OuterFrame = serde_json::from_str(&snap_text).unwrap();
+        assert_eq!(outer.stream_id, expected_stream_id);
+        assert_eq!(outer.from_device, "host-mac-1");
+        assert_eq!(outer.to_devices, vec!["mob-iphone-1".to_string()]);
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .unwrap();
+        let pt = mobile_transport.decrypt(&ct).unwrap();
+        let event: ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
+        match event {
+            ControlPlaneEvent::InboxSnapshot { open_approvals, .. } => {
+                assert_eq!(open_approvals.len(), 1);
+                assert_eq!(open_approvals[0].ticket_id, "tk-noise-1");
+            }
+            other => panic!("expected InboxSnapshot, got {other:?}"),
+        }
+
+        // Cleanly close with 4003 to end the test session.
+        sink.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "done".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![ApprovalTicket {
+        ticket_id: "tk-noise-1".into(),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-noise-1".into(),
+        dedup_key: "sess-noise-1:1234".into(),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "echo ok" }),
+        cwd: "/repo".into(),
+        input_sha256: "0".repeat(64),
+        summary: Some("echo ok".into()),
+        repo_label: Some("gitpulse".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    }]);
+    let (_tx, rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot_provider,
+        None,
+        None,
+        rx,
+    )
+    .await;
+
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::RevokedOrDowngraded(_)));
+}
+
+#[tokio::test]
+async fn relay_supervisor_stops_without_reconnect_on_4003_and_keychain_locked() {
+    use super::tunnel::NoopEnrollmentApprover;
+    use super::{run_relay_supervisor, SupervisorExit};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x45u8; 32];
+    let host_x_secret = [0x55u8; 32];
+
+    // 1. Locked keychain stops immediately without opening any socket.
+    let state_dir_locked = tempfile::tempdir().unwrap();
+    let locked_trust = InMemoryTrustAnchor::locked("login keychain locked");
+    let rev_arc_locked = Arc::new(Mutex::new(rev_cache.clone()));
+    let mgr_arc_locked = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_tx1, rx1) = watch::channel(false);
+    let exit_locked = run_relay_supervisor(
+        state_dir_locked.path(),
+        "ws://127.0.0.1:9",
+        "host-mac-1",
+        &locked_trust,
+        &rev_arc_locked,
+        &mgr_arc_locked,
+        &snap,
+        &NoopEnrollmentApprover,
+        rx1,
+    )
+    .await;
+    assert!(matches!(exit_locked, SupervisorExit::KeychainLocked(_)));
+
+    // 2. Relay close 4003 stops supervisor after 1 connection (zero reconnects).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&accepts);
+    let srv = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        accepts_clone.fetch_add(1, Ordering::SeqCst);
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "revoked".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let unlocked = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 1)));
+    let (_tx2, rx2) = watch::channel(false);
+    let exit_4003 = run_relay_supervisor(
+        state_dir.path(),
+        &format!("ws://{addr}"),
+        "host-mac-1",
+        &unlocked,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        &NoopEnrollmentApprover,
+        rx2,
+    )
+    .await;
+    srv.await.unwrap();
+    assert!(matches!(exit_4003, SupervisorExit::RevokedOrDowngraded(_)));
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn relay_ws_to_http_base_maps_schemes_and_rejects_unknown() {
+    use super::tunnel::relay_ws_to_http_base;
+
+    assert_eq!(
+        relay_ws_to_http_base("wss://relay.gitpulse.dev/").unwrap(),
+        "https://relay.gitpulse.dev"
+    );
+    assert_eq!(
+        relay_ws_to_http_base("ws://127.0.0.1:8787").unwrap(),
+        "http://127.0.0.1:8787"
+    );
+    assert!(relay_ws_to_http_base("ftp://relay.example").is_err());
+}

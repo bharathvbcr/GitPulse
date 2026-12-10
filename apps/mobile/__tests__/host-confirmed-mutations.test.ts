@@ -14,7 +14,7 @@ import {
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
 import {
-  derivePairingSafetyCode,
+  deriveDevicePairingSafetyCode,
   describeApprovalResolution,
   type ApprovalTicket,
   type PairedDeviceInfo,
@@ -432,11 +432,11 @@ describe("Unified host-confirmed mutation state machine", () => {
   it("derives deterministic pairing safety codes locally and verifies relay enrollment", async () => {
     const hostPub = Buffer.alloc(32, 7).toString("base64");
     const devPub = Buffer.alloc(32, 11).toString("base64");
-    const code1 = derivePairingSafetyCode(hostPub, devPub);
-    const code2 = derivePairingSafetyCode(hostPub, devPub);
+    const code1 = deriveDevicePairingSafetyCode(hostPub, devPub);
+    const code2 = deriveDevicePairingSafetyCode(hostPub, devPub);
     expect(code1).toMatch(/^\d{3}-\d{3}$/);
     expect(code1).toBe(code2);
-    expect(derivePairingSafetyCode(hostPub, Buffer.alloc(32, 12).toString("base64"))).not.toBe(
+    expect(deriveDevicePairingSafetyCode(hostPub, Buffer.alloc(32, 12).toString("base64"))).not.toBe(
       code1,
     );
 
@@ -628,7 +628,7 @@ describe("Unified host-confirmed mutation state machine", () => {
     const pairSrc = fs.readFileSync(path.join(MOBILE_ROOT, "app/pair.tsx"), "utf8");
     expect(pairSrc).not.toContain("DeviceCertificate v2 enrollment queued");
     expect(pairSrc).toContain("derivePairingSafetyCode");
-    expect(pairSrc).toContain("submitPairingEnrollment");
+    expect(pairSrc).toContain("pairHost(");
 
     const ptySrc = fs.readFileSync(path.join(MOBILE_ROOT, "app/pty/[sessionKey].tsx"), "utf8");
     expect(ptySrc).toContain("try {");
