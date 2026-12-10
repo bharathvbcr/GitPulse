@@ -193,6 +193,38 @@ describe("linkTaskToIssue", () => {
     expect(result.ok).toBe(false);
     expect(put).not.toHaveBeenCalled();
   });
+
+  it("registers a github_sync link when sync metadata names a GitHub repository", async () => {
+    const put = vi.fn(async (input: Record<string, unknown>) => task({ revision: 4, labels: input.labels as string[] }));
+    const linkSync = vi.fn(async () => ({
+      id: "sync-12",
+      revision: 1,
+      task_id: "t1",
+      repo_slug: "acme/waylode",
+      issue_number: 12,
+      issue_url: "https://github.com/acme/waylode/issues/12",
+      outbound_opt_in: false,
+      last_seen: null,
+      pending_proposal: null,
+      last_dismissed_digest: null,
+      created_at: 1,
+      updated_at: 1,
+    }));
+    const result = await linkTaskToIssue(
+      task(),
+      12,
+      { put, linkSync },
+      { issueUrl: "https://github.com/acme/waylode/issues/12" },
+    );
+    expect(result.ok).toBe(true);
+    expect(linkSync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        task_id: "t1",
+        repo_slug: "acme/waylode",
+        issue_number: 12,
+      }),
+    );
+  });
 });
 
 describe("taskIssueConfirmation", () => {

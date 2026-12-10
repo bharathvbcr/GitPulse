@@ -20,6 +20,8 @@
 import { outcomeUnknown } from "../async/deferral";
 import { clipUtf8 } from "../terminal/agentPromptText";
 import { explainError, putTask, taskDraft, taskWrite, type Task, type TaskCard } from "./client";
+import { linkGitHubIssue } from "./githubSync";
+import { parseGitHubRepoSlug } from "./githubSyncPoller";
 import { issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 
@@ -136,10 +138,20 @@ export function linkedLabels(
  * resolving: the issue already exists either way, and the caller must be
  * able to say truthfully whether the task now points at it.
  */
+export interface TaskIssueSyncOptions {
+  repoSlug?: string | null;
+  issueUrl?: string | null;
+  outboundOptIn?: boolean;
+}
+
 export async function linkTaskToIssue(
   task: Task,
   issueNumber: number,
-  io: { put: (input: Record<string, unknown>) => Promise<Task> } = { put: putTask },
+  io: {
+    put: (input: Record<string, unknown>) => Promise<Task>;
+    linkSync?: typeof linkGitHubIssue;
+  } = { put: putTask },
+  sync?: TaskIssueSyncOptions,
 ): Promise<{ ok: true; task: Task } | { ok: false; reason: string }> {
   const next = linkedLabels(task.labels, issueNumber);
   if (!next.ok) return next;
@@ -147,6 +159,29 @@ export async function linkTaskToIssue(
     const saved = await bounded(io.put(taskWrite(task.id, task.revision, { ...taskDraft(task), labels: next.labels })));
     if (saved.id !== task.id || !saved.labels.includes(issueLinkLabel(issueNumber))) {
       return { ok: false, reason: "the saved task does not carry the link label" };
+    }
+    const repoSlug = parseGitHubRepoSlug(sync?.repoSlug) ?? parseGitHubRepoSlug(sync?.issueUrl);
+    if (repoSlug) {
+      const linkSync = io.linkSync ?? linkGitHubIssue;
+      try {
+        await bounded(
+          linkSync({
+            task_id: saved.id,
+            repo_slug: repoSlug,
+            issue_number: issueNumber,
+            issue_url: sync?.issueUrl ?? undefined,
+            outbound_opt_in: sync?.outboundOptIn ?? false,
+            last_seen: {
+              title: saved.title,
+              body: saved.description,
+              state: saved.status === "done" ? "closed" : "open",
+              labels: saved.labels,
+            },
+          }),
+        );
+      } catch {
+        // Best-effort: the task label link already succeeded.
+      }
     }
     return { ok: true, task: saved };
   } catch (cause) {
@@ -360,7 +395,9 @@ export async function runTaskIssues(entries: readonly PreparedTaskIssue[], io: T
       halted = true;
       continue;
     }
-    const linked = await link(entry.task, number);
+    const linked = io.link
+      ? await link(entry.task, number)
+      : await linkTaskToIssue(entry.task, number, { put: putTask }, { issueUrl: url });
     if (!linked.ok) {
       results.push({ state: "unlinked", title, taskId: entry.task.id, number, url, reason: linked.reason });
       halted = true;

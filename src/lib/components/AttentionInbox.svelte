@@ -10,8 +10,21 @@
   import { X } from "@lucide/svelte";
   import { automaticUpdates, explainError, sameAutomaticUpdate, getAttention, listAttention, type Attention, type AttentionFilter, type AttentionRow, type AutomaticUpdate, type Page, type Scope } from "../workbench/client";
   import { createAttentionDismiss, withAttentionUpdate, type DismissAction } from "../workbench/attentionDismiss";
+  import { githubSyncStore } from "../stores/githubSyncStore";
 
-  let { scope, active = true, onopen, onchange }: { scope: Scope; active?: boolean; onopen: (taskID: string) => Promise<void>; onchange?: () => void } = $props();
+  let {
+    scope,
+    active = true,
+    onopen,
+    onchange,
+    onOpenSyncHub,
+  }: {
+    scope: Scope;
+    active?: boolean;
+    onopen: (taskID: string) => Promise<void>;
+    onchange?: () => void;
+    onOpenSyncHub?: (options?: { tab?: "inbound" | "outbound"; focusTaskId?: string; focusOutboxId?: string }) => void;
+  } = $props();
   let filter = $state<AttentionFilter>("active"), result = $state<Page<AttentionRow> | null>(null);
   let busy = $state(false), error = $state(""), notice = $state("");
   let visible = $state(liveOnScreen());
@@ -56,6 +69,41 @@
     untrack(() => { void load(); });
   });
   const items = $derived(result?.items ?? []);
+  const syncAlerts = $derived.by(() => {
+    const proposals = $githubSyncStore.links
+      .filter((link) => link.pending_proposal !== null)
+      .map((link) => ({
+        id: `sync-inbound-${link.id}`,
+        kind: "inbound" as const,
+        title: `GitHub #${link.issue_number} has remote updates`,
+        detail: `${link.repo_slug} · ${link.pending_proposal?.changed_fields.join(", ") ?? "updated"}`,
+        timestamp: link.pending_proposal?.observed_at ?? link.updated_at,
+        taskId: link.task_id,
+        outboxId: undefined as string | undefined,
+      }));
+    const conflicts = $githubSyncStore.outbox
+      .filter((entry) => entry.state === "conflict" || entry.state === "outcome_unknown")
+      .map((entry) => ({
+        id: `sync-outbox-${entry.id}`,
+        kind: "outbound" as const,
+        title:
+          entry.state === "conflict"
+            ? `GitHub sync conflict on ${entry.issue_number ? `#${entry.issue_number}` : entry.payload.title}`
+            : `GitHub delivery outcome uncertain for ${entry.issue_number ? `#${entry.issue_number}` : entry.payload.title}`,
+        detail: `${entry.repo_slug} · ${entry.state}`,
+        timestamp: entry.updated_at,
+        taskId: entry.task_id,
+        outboxId: entry.id,
+      }));
+    return [...conflicts, ...proposals];
+  });
+  function openSyncAlert(alert: { kind: "inbound" | "outbound"; taskId: string; outboxId?: string }) {
+    if (onOpenSyncHub) {
+      onOpenSyncHub({ tab: alert.kind, focusTaskId: alert.taskId, focusOutboxId: alert.outboxId });
+    } else {
+      githubSyncStore.openHub({ tab: alert.kind, focusTaskId: alert.taskId, focusOutboxId: alert.outboxId });
+    }
+  }
   const pile = $derived(notificationPile(items.length, expanded));
   const shown = $derived(items.slice(0, pile.shown));
   const label = $derived(pileToggleLabel(items.length, expanded, buriedUnread(items.map((item) => item.read_at), expanded)));
@@ -113,7 +161,20 @@
   </details>
   {#if error}<div role="alert">{error}</div>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
-  {#if result?.items.length === 0}<p class="empty">None</p>{/if}
+  {#if result?.items.length === 0 && syncAlerts.length === 0}<p class="empty">None</p>{/if}
+  {#if syncAlerts.length > 0}
+    <div class="sync-alerts" data-testid="inbox-sync-alerts">
+      {#each syncAlerts as alert (alert.id)}
+        <article class="gp-card unread" data-sync-alert={alert.kind}>
+          <div class="summary">
+            <strong>{alert.title}</strong>
+            <span>{alert.detail} · {formatRelativeTime(alert.timestamp)}</span>
+          </div>
+          <button type="button" class="gp-btn" onclick={() => openSyncAlert(alert)}>Review</button>
+        </article>
+      {/each}
+    </div>
+  {/if}
   {#if items.length > 0}
     <div class="pile" class:open={pile.peeks === 0} data-testid="notification-pile">
       <!-- Lips come first in the document so the cards, positioned later, paint over them without a z-index. -->
@@ -176,4 +237,5 @@
   summary{cursor:pointer;color:rgb(var(--c-text-muted))}
   [role=alert]{color:rgb(var(--c-danger))}
   .empty{padding:8px 0}
+  .sync-alerts{display:flex;flex-direction:column;gap:8px;margin-top:8px}
 </style>

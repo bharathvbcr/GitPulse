@@ -31,6 +31,8 @@ import {
 } from "./client";
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 import { DEFAULT_PRIORITY, type Priority } from "./taskPriority";
+import { linkGitHubIssue } from "./githubSync";
+import { parseGitHubRepoSlug } from "./githubSyncPoller";
 import type { IssueInfo } from "../ops/model";
 
 export const MAX_ISSUE_TASK_TITLE = 300;
@@ -45,6 +47,8 @@ export interface IssueTaskOptions {
   extraLabels?: readonly string[];
   guidance?: string;
   homeWorkspaceId?: string | null;
+  repoSlug?: string | null;
+  outboundOptIn?: boolean;
 }
 
 export interface BatchCreateResult {
@@ -369,9 +373,53 @@ export function issueToTaskDraft(
   };
 }
 
+async function registerIssueSyncLink(
+  taskId: string,
+  issue: IssueInfo,
+  repo: { remote_url?: string | null; identity_key?: string | null },
+  options: IssueTaskOptions,
+): Promise<void> {
+  const repoSlug =
+    parseGitHubRepoSlug(options.repoSlug) ??
+    parseGitHubRepoSlug(repo.remote_url) ??
+    parseGitHubRepoSlug(repo.identity_key) ??
+    parseGitHubRepoSlug(issue.url);
+  if (!repoSlug) return;
+
+  const state: "open" | "closed" =
+    typeof issue.state === "string" && issue.state.trim().toLowerCase() === "closed"
+      ? "closed"
+      : "open";
+  const labels = Array.isArray(issue.labels)
+    ? issue.labels.filter((l): l is string => typeof l === "string")
+    : [];
+
+  try {
+    await bounded(
+      linkGitHubIssue({
+        task_id: taskId,
+        repo_slug: repoSlug,
+        issue_number: issue.number,
+        issue_url: typeof issue.url === "string" && issue.url.trim() ? issue.url.trim() : undefined,
+        outbound_opt_in: options.outboundOptIn ?? false,
+        last_seen: {
+          title: typeof issue.title === "string" ? issue.title : "",
+          body: "",
+          state,
+          labels,
+          updated_at: typeof issue.updated_at === "string" && issue.updated_at.trim() ? issue.updated_at.trim() : null,
+        },
+      }),
+    );
+  } catch {
+    // Best-effort: task creation already succeeded in the workbench store.
+  }
+}
+
 /**
  * Creates a workbench Task from a GitHub issue, registering the repository
- * first if needed.
+ * first if needed, and links two-way GitHub sync state when a GitHub slug
+ * can be resolved.
  */
 export async function createTaskFromIssue(
   issue: IssueInfo,
@@ -398,6 +446,9 @@ export async function createTaskFromIssue(
   const taskId = newID();
   const writeBody = taskWrite(taskId, 0, draft);
   const saved = await bounded(putTask(writeBody));
+
+  // 4. Register github_sync link for two-way polling & proposals
+  await registerIssueSyncLink(saved.id, issue, repo, options);
 
   return saved;
 }
@@ -460,6 +511,7 @@ export async function batchCreateTasksFromIssues(
       const taskId = newID();
       const writeBody = taskWrite(taskId, 0, draft);
       const saved = await bounded(putTask(writeBody));
+      await registerIssueSyncLink(saved.id, issue, repo, options);
 
       result.created.push(saved);
       currentTasks.push(saved);
