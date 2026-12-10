@@ -2605,11 +2605,30 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
-  async function pasteFromContextMenu() {
-    contextMenu = null;
-    contextHtmlTarget = null;
-    contextSvgTarget = null;
+  function pastePlainText(raw: string, current: XTerm, options?: { focus?: boolean }) {
+    const plan = planPaste(raw, current.modes.bracketedPasteMode);
+    if (!plan.question) {
+      current.paste(plan.text);
+      if (options?.focus) current.focus();
+      return;
+    }
+    void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
+      if (disposed || exited || term !== current) return;
+      if (confirmed) current.paste(plan.text);
+      current.focus();
+    });
+  }
+
+  /**
+   * Reads plain text from the OS clipboard and runs it through `pastePlainText`
+   * so keyboard (`Ctrl+Shift+V`) and context-menu pastes share the same
+   * bracketed-paste stripping and confirmation guard as DOM `paste` events.
+   */
+  async function pasteFromClipboard(options?: { focus?: boolean }) {
+    const current = term;
+    if (disposed || exited || !current) return;
     const read = await readClipboardText();
+    if (disposed || exited || term !== current) return;
     if (!read.ok) {
       warning =
         read.reason === "unavailable"
@@ -2617,7 +2636,15 @@
           : "Couldn't read clipboard for paste.";
       return;
     }
-    if (read.text) insertText(read.text, { focus: true });
+    if (read.text) pastePlainText(read.text, current, options);
+    else if (options?.focus) current.focus();
+  }
+
+  async function pasteFromContextMenu() {
+    contextMenu = null;
+    contextHtmlTarget = null;
+    contextSvgTarget = null;
+    await pasteFromClipboard({ focus: true });
   }
 
   export async function exportOutput() {
@@ -2911,6 +2938,13 @@
       void copySelection();
       return true;
     }
+    if (chord === "paste") {
+      if (!container || !(event.target instanceof Node) || !container.contains(event.target)) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      void pasteFromClipboard();
+      return true;
+    }
     event.preventDefault();
     event.stopPropagation();
     if (chord === "copy-last-output") void copyLastCommandOutput();
@@ -3061,15 +3095,6 @@
       contextHtmlTarget = hoveredHtml ?? tokenHtml ?? selectedHtml;
       contextSvgTarget = hoveredSvg ?? tokenSvg ?? selectedSvg;
       contextMenu = { x: event.clientX, y: event.clientY };
-    };
-    const pastePlainText = (raw: string, current: XTerm) => {
-      const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
-      void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
-        current.focus();
-      });
     };
     const pasteImageFile = (imageFile: File, current: XTerm) => {
       void clipboardImageToPngBase64(imageFile)
