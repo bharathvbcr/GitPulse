@@ -71,6 +71,10 @@ const SKILL_WRAP_UP: &str = include_str!("../../../plugins/waylode/skills/wrap-u
 /// Producer marker proving Waylode created `<gemini_config>/plugins/waylode`.
 pub(crate) const PRODUCER_MARKER: &str = ".waylode-managed";
 const PRODUCER_MARKER_BODY: &str = "managed_by=waylode\nschema=agent-plugins-1.0.0\n";
+/// SHA-256 manifest digest written after a full sync so steady-state launches
+/// can skip redundant temp-file writes and `sync_all` calls.
+const SYNC_DIGEST_FILE: &str = ".waylode-sync-digest";
+const SYNC_DIGEST_SCHEMA: &str = "waylode-agy-plugin-manifest-v1";
 pub(crate) const LEGACY_PRODUCER_MARKER: &str = ".gitpulse-managed";
 
 /// Antigravity runs a plugin's skill as a bare `/<skill-name>`, with no plugin
@@ -417,6 +421,21 @@ fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<
                 path.display()
             ));
         }
+        if meta.file_type().is_file() && meta.len() == contents.len() as u64 {
+            #[cfg(unix)]
+            let mode_matches = {
+                use std::os::unix::fs::PermissionsExt;
+                let expected = if executable { 0o755 } else { 0o644 };
+                (meta.permissions().mode() & 0o777) == expected
+            };
+            #[cfg(not(unix))]
+            let mode_matches = true;
+            if mode_matches
+                && std::fs::read(path).is_ok_and(|existing| existing.as_slice() == contents)
+            {
+                return Ok(());
+            }
+        }
     }
     let parent = path
         .parent()
@@ -725,6 +744,109 @@ pub(crate) fn resolve_antigravity_config_dir(
     Ok(home.join(".gemini").join("config"))
 }
 
+fn compute_sync_digest(mcp_bin: &Path, hook_bin: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    let mut feed = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    feed(SYNC_DIGEST_SCHEMA.as_bytes());
+    feed(if cfg!(windows) { b"windows" } else { b"unix" });
+    feed(mcp_bin.as_os_str().as_encoded_bytes());
+    feed(hook_bin.as_os_str().as_encoded_bytes());
+    feed(PRODUCER_MARKER_BODY.as_bytes());
+    feed(PLUGIN_JSON.as_bytes());
+    feed(HOOKS_JSON.as_bytes());
+    for (name, body) in SKILLS {
+        feed(name.as_bytes());
+        feed(body.as_bytes());
+    }
+    for (name, rel_path, body) in SKILL_SUBFILES {
+        feed(name.as_bytes());
+        feed(rel_path.as_bytes());
+        feed(body.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2 + 1);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex.push('\n');
+    hex
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn is_bundle_up_to_date(
+    plugin_dir: &Path,
+    expected_digest: &str,
+    wrapper_mcp: &Path,
+    wrapper_hook: &Path,
+) -> bool {
+    let digest_path = plugin_dir.join(SYNC_DIGEST_FILE);
+    if !is_regular_file(&digest_path) {
+        return false;
+    }
+    let Ok(existing_digest) = std::fs::read_to_string(&digest_path) else {
+        return false;
+    };
+    if existing_digest != expected_digest {
+        return false;
+    }
+
+    for required in [
+        plugin_dir.join(PRODUCER_MARKER),
+        plugin_dir.join("plugin.json"),
+        plugin_dir.join("mcp.json"),
+        plugin_dir.join("mcp_config.json"),
+        plugin_dir.join("hooks.json"),
+        wrapper_mcp.to_path_buf(),
+        wrapper_hook.to_path_buf(),
+    ] {
+        if !is_regular_file(&required) {
+            return false;
+        }
+    }
+
+    let skills_root = plugin_dir.join("skills");
+    let Ok(entries) = std::fs::read_dir(&skills_root) else {
+        return false;
+    };
+    let mut skill_entry_count = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return false;
+        };
+        if !SKILLS.iter().any(|(skill_name, _)| *skill_name == name_str) {
+            return false;
+        }
+        skill_entry_count += 1;
+    }
+    if skill_entry_count != SKILLS.len() {
+        return false;
+    }
+    for (skill_name, _) in SKILLS {
+        if !is_regular_file(&skills_root.join(skill_name).join("SKILL.md")) {
+            return false;
+        }
+    }
+    for (skill_name, rel_path, _) in SKILL_SUBFILES {
+        if !is_regular_file(&skills_root.join(skill_name).join(rel_path)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Synchronizes `<gemini_config>/plugins/waylode` deterministically, honoring
 /// `ANTIGRAVITY_HOME` when provided, and removes any legacy managed
 /// `<gemini_config>/plugins/gitpulse` directory marked with `.gitpulse-managed`.
@@ -764,7 +886,26 @@ pub(crate) fn sync_under_home_with(
         return Err(reason.into());
     }
 
-    let _already_owned = verify_owned_or_absent(&plugin_dir)?;
+    let already_owned = verify_owned_or_absent(&plugin_dir)?;
+    let (mcp_wrapper_name, hook_wrapper_name, mcp_rel_cmd) = if cfg!(windows) {
+        (
+            "waylode-mcp.cmd",
+            "waylode-hook.cmd",
+            "./bin/waylode-mcp.cmd",
+        )
+    } else {
+        ("waylode-mcp", "waylode-hook", "./bin/waylode-mcp")
+    };
+    let bin_dir = plugin_dir.join("bin");
+    let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
+    let wrapper_hook = bin_dir.join(hook_wrapper_name);
+    let expected_digest = compute_sync_digest(mcp_bin, hook_bin);
+    if already_owned
+        && is_bundle_up_to_date(&plugin_dir, &expected_digest, &wrapper_mcp, &wrapper_hook)
+    {
+        return Ok(());
+    }
+
     ensure_non_symlink_dir(&config_dir)?;
     ensure_non_symlink_dir(&plugins_dir)?;
     ensure_non_symlink_dir(&plugin_dir)?;
@@ -775,19 +916,7 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let bin_dir = plugin_dir.join("bin");
     ensure_non_symlink_dir(&bin_dir)?;
-    let (mcp_wrapper_name, hook_wrapper_name, mcp_rel_cmd) = if cfg!(windows) {
-        (
-            "waylode-mcp.cmd",
-            "waylode-hook.cmd",
-            "./bin/waylode-mcp.cmd",
-        )
-    } else {
-        ("waylode-mcp", "waylode-hook", "./bin/waylode-mcp")
-    };
-    let wrapper_mcp = bin_dir.join(mcp_wrapper_name);
-    let wrapper_hook = bin_dir.join(hook_wrapper_name);
     write_regular_file(&wrapper_mcp, build_mcp_wrapper(mcp_bin).as_bytes(), true)?;
     write_regular_file(&wrapper_hook, build_hook_wrapper(hook_bin).as_bytes(), true)?;
 
@@ -871,6 +1000,11 @@ pub(crate) fn sync_under_home_with(
         }
         write_regular_file(&subfile, contents.as_bytes(), false)?;
     }
+    write_regular_file(
+        &plugin_dir.join(SYNC_DIGEST_FILE),
+        expected_digest.as_bytes(),
+        false,
+    )?;
 
     Ok(())
 }
@@ -1670,5 +1804,79 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_regular_file_skips_rewrite_when_content_and_mode_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("unchanged.json");
+        write_regular_file(&target, br#"{"same":true}"#, false).unwrap();
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&target).unwrap().ino()
+        };
+
+        // Writing identical bytes with matching mode must not replace the file.
+        write_regular_file(&target, br#"{"same":true}"#, false).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().ino(),
+                before_ino,
+                "identical write must skip temp file and rename"
+            );
+            // Changing executable mode must rewrite the file.
+            write_regular_file(&target, br#"{"same":true}"#, true).unwrap();
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().mode() & 0o777,
+                0o755,
+                "mode change must update permissions"
+            );
+        }
+    }
+
+    #[test]
+    fn steady_state_sync_short_circuits_via_manifest_digest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        let plugin_dir = home.join(".gemini/config/plugins/waylode");
+        let digest_path = plugin_dir.join(SYNC_DIGEST_FILE);
+        assert!(digest_path.is_file());
+
+        #[cfg(unix)]
+        let before_hooks_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(plugin_dir.join("hooks.json"))
+                .unwrap()
+                .ino()
+        };
+
+        // Second sync with identical inputs short-circuits with zero file replacements.
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                std::fs::metadata(plugin_dir.join("hooks.json"))
+                    .unwrap()
+                    .ino(),
+                before_hooks_ino,
+                "steady-state sync must not rewrite hooks.json"
+            );
+        }
+
+        // Deleting a required file invalidates the fast path and restores it.
+        std::fs::remove_file(plugin_dir.join("hooks.json")).unwrap();
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        assert!(plugin_dir.join("hooks.json").is_file());
     }
 }

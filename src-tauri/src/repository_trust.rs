@@ -2211,6 +2211,40 @@ fn default_hasher_digest(path: &Path) -> u64 {
     key.finish()
 }
 
+/// Completion sentinel written once [`migrate_store`] finishes a full pass
+/// without hitting [`MAX_MIGRATION_ENTRIES`]. Subsequent cold starts check
+/// this regular file with a single `symlink_metadata` call and return early
+/// without scanning the directory or taking the store lock.
+const MIGRATION_SENTINEL: &str = ".migrated-v1";
+const MIGRATION_SENTINEL_BODY: &[u8] = b"fnv1a64-v1\n";
+
+fn is_migration_sentinel_present(root: &Path) -> bool {
+    fs::symlink_metadata(root.join(MIGRATION_SENTINEL)).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn write_migration_sentinel(root: &Path) {
+    let sentinel = root.join(MIGRATION_SENTINEL);
+    if let Ok(meta) = fs::symlink_metadata(&sentinel) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return;
+        }
+        if meta.file_type().is_file() {
+            return;
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    if let Ok(mut file) = opts.open(&sentinel) {
+        use std::io::Write;
+        let _ = file.write_all(MIGRATION_SENTINEL_BODY);
+    }
+}
+
 /// Moves stored approvals onto the stable filenames [`repository_record`] and
 /// [`legacy_record`] now derive, using the path stored inside each record.
 ///
@@ -2220,6 +2254,9 @@ fn default_hasher_digest(path: &Path) -> u64 {
 /// repository's record is not replaced. The desktop calls this once, off the
 /// main thread. MCP and `gitpulsed` stay read-only and must not call it.
 pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
+    if is_migration_sentinel_present(root) {
+        return Ok(());
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2242,8 +2279,14 @@ pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
     // 4096-entry cap), so a revoke waits for it rather than interleaving with
     // it, and the lock is not re-taken per record.
     if let Err(error) = with_store_lock(root, || {
+        if is_migration_sentinel_present(root) {
+            return Ok(());
+        }
         for path in &paths {
             migrate_entry(root, path);
+        }
+        if !stopped_early {
+            write_migration_sentinel(root);
         }
         Ok(())
     }) {
@@ -4886,6 +4929,76 @@ mod tests {
         }
         assert_eq!(renamed, MAX_MIGRATION_ENTRIES);
         assert_eq!(left, 1);
+        assert!(
+            !storage.path().join(MIGRATION_SENTINEL).exists(),
+            "sentinel must not be written when migration stopped early at the entry cap"
+        );
+    }
+
+    #[test]
+    fn trust_persistence_migrate_store_writes_sentinel_and_short_circuits_steady_state() {
+        let repo = fixture();
+        let storage = tempfile::tempdir().unwrap();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+
+        let legacy_path = storage.path().join(default_hasher_record_name(
+            &current.common_dir.path,
+            ".repository.json",
+        ));
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec(&approval_for(&current)).unwrap(),
+        )
+        .unwrap();
+
+        migrate_store(storage.path()).unwrap();
+        assert!(
+            storage.path().join(MIGRATION_SENTINEL).is_file(),
+            "completed migration must write the completion sentinel"
+        );
+
+        // Planting a new unmigrated file after completion proves the steady-state
+        // fast path returns immediately without rescanning or taking the store lock.
+        let late_path = storage.path().join("late-unmigrated.json");
+        fs::write(
+            &late_path,
+            serde_json::to_vec(&approval_for(&current)).unwrap(),
+        )
+        .unwrap();
+        migrate_store(storage.path()).unwrap();
+        assert!(
+            late_path.exists(),
+            "steady-state migrate_store must short-circuit when sentinel is present"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_persistence_migrate_store_ignores_symlinked_sentinel() {
+        use std::os::unix::fs::symlink;
+        let repo = fixture();
+        let storage = tempfile::tempdir().unwrap();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let decoy = storage.path().join("decoy");
+        fs::write(&decoy, b"fake").unwrap();
+        symlink(&decoy, storage.path().join(MIGRATION_SENTINEL)).unwrap();
+
+        let previous = storage.path().join(default_hasher_record_name(
+            &current.common_dir.path,
+            ".repository.json",
+        ));
+        fs::write(
+            &previous,
+            serde_json::to_vec(&approval_for(&current)).unwrap(),
+        )
+        .unwrap();
+
+        migrate_store(storage.path()).unwrap();
+        let stable = repository_record(storage.path(), &current.common_dir.path);
+        assert!(
+            stable.exists(),
+            "symlinked sentinel must not skip real migration"
+        );
     }
 
     /// How many times the cost of reading every record once a pass over the

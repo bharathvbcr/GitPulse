@@ -349,256 +349,257 @@ pub fn run() {
         .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
+            let mut orchestrator = desktop::startup::StartupOrchestrator::new();
+
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
             // single-instance ownership before `setup` runs. Migrate legacy
             // profile data here (gated on the shipped bundle identifier) before
             // WebView migration or any store writes into `Waylode/`.
             #[cfg(not(target_os = "macos"))]
-            if let Err(reason) = tool_config::migrate_profile_dir(
-                Some(&app.config().identifier),
-                prompt_blocked_profile_migration,
-            ) {
-                log::error!(
-                    target: "setup",
-                    "aborting startup to prevent empty-profile migration lockout: {reason}"
-                );
-                return Err(std::io::Error::other(format!(
-                    "profile migration blocked by live GitPulse process: {reason}"
-                ))
-                .into());
+            {
+                let identifier = app.config().identifier.clone();
+                orchestrator.add_pre_window_fallible("profile-migration", move || {
+                    if let Err(reason) = tool_config::migrate_profile_dir(
+                        Some(&identifier),
+                        prompt_blocked_profile_migration,
+                    ) {
+                        log::error!(
+                            target: "setup",
+                            "aborting startup to prevent empty-profile migration lockout: {reason}"
+                        );
+                        return Err(std::io::Error::other(format!(
+                            "profile migration blocked by live GitPulse process: {reason}"
+                        ))
+                        .into());
+                    }
+                    Ok(())
+                });
             }
+
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
             // running here too covers Windows and Linux after single-instance
             // ownership has been established.
-            desktop::identity_migration::run_pre_webview(&app.config().identifier);
+            {
+                let identifier = app.config().identifier.clone();
+                orchestrator.add_pre_window("identity-migration-pre-webview", move || {
+                    desktop::identity_migration::run_pre_webview(&identifier);
+                });
+            }
+
             // Registered after profile migration so `SessionLedger::for_app()`
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
-            app.manage(crate::terminal::TerminalSessions::from_settings());
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("terminal-sessions-state", move || {
+                    handle.manage(crate::terminal::TerminalSessions::from_settings());
+                });
+            }
+
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
-            logging::crash::begin_session();
+            orchestrator.add_pre_window("crash-session-begin", || {
+                logging::crash::begin_session();
+            });
+
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
-                let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
-                procguard::set_shutdown_hook(move || teardown::run(&terminals));
-            }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                    }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
-            }
-            // The cleaner and launch-at-login agents each record one fixed
-            // executable path, rewritten only on a Settings save. Compare them
-            // with the running app so a moved, translocated or older copy is
-            // not started every minute, and migrate any legacy "GitPulse"
-            // login autostart entry on all 3 OSes.
-            {
-                use tauri_plugin_autostart::ManagerExt as _;
                 let handle = app.handle().clone();
-                let name = app.package_info().name.clone();
-                if let Err(error) = crate::supervisor::spawn_once(
-                    "launch-agent-check",
-                    "launch agent check",
-                    move || {
-                        #[cfg(target_os = "macos")]
-                        match storage::hygiene::background::refresh_if_stale() {
-                            Ok(desktop::launch_agent::Registration::Stale { registered }) => {
-                                log::warn!(target: "setup", "the cleaner LaunchAgent started {registered:?}; it now starts this app");
-                            }
-                            Ok(_) => {}
-                            Err(error) => log::warn!(target: "setup", "cleaner LaunchAgent check: {error}", error = error.message()),
-                        }
-                        desktop::launch_agent::migrate_and_refresh_autostart(&name, || {
-                            handle.autolaunch().enable().map_err(|e| e.to_string())
-                        });
-                    },
-                ) {
-                    log::warn!(target: "setup", "launch agent check did not start: {error}");
-                }
+                orchestrator.add_pre_window("procguard-shutdown-hook", move || {
+                    let terminals = handle.state::<terminal::TerminalSessions>().inner().clone();
+                    procguard::set_shutdown_hook(move || teardown::run(&terminals));
+                });
             }
+
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
-            crate::ledger::set_app_handle(app.handle().clone());
-            workbench::notifications::install(app.handle());
-            // Tasks other processes file (an agent over MCP) reach the board
-            // without waiting for the window to lose and regain focus.
-            workbench::external_changes::install(app.handle());
-            // An agent's `done` is held in review until Manvi verifies it;
-            // this starts that verification and settles the card.
             {
-                use tauri::Manager as _;
-                workbench::verification_driver::install(
-                    app.state::<workbench::WorkbenchState>().inner().clone(),
-                );
-                // CI results on an agent's branch reach its task and the
-                // inbox; delivery is the notification coordinator above.
-                workbench::ci_watch::install(
-                    app.state::<workbench::WorkbenchState>().inner().clone(),
-                );
-            }
-            // A crash or force-quit leaves its task runs holding their
-            // checkouts with no owner left to end them. Release the ones whose
-            // processes are provably gone, off the startup path.
-            {
-                use tauri::Manager as _;
-                // The user's terminal session limit, before any window can
-                // open a session. A file this cannot read keeps the default.
-                let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
-                terminals.apply_stored_limit();
-                let state = app.state::<workbench::WorkbenchState>().inner().clone();
-                state.attach_terminals(terminals.clone());
-                // Sessions a terminal host kept from an earlier app report
-                // here, and a task run among them is observed again.
-                terminals.bind_app(app.handle());
-                #[cfg(unix)]
-                {
-                    let (handle, runs) = (app.handle().clone(), state.clone());
-                    terminals.set_adopter(std::sync::Arc::new(move |run_id: &str| {
-                        workbench::terminal_run::adopted_observer(&handle, &runs, run_id)
-                    }));
-                }
-                log::info!(target: "terminal", "terminal sessions are held {}", match terminals.backend() {
-                    "host" => "by the terminal host and survive a quit",
-                    _ => "in the app",
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("ledger-and-workbench-wiring", move || {
+                    crate::ledger::set_app_handle(handle.clone());
+                    workbench::notifications::install(&handle);
+                    // Tasks other processes file (an agent over MCP) reach the board
+                    // without waiting for the window to lose and regain focus.
+                    workbench::external_changes::install(&handle);
+                    // An agent's `done` is held in review until Manvi verifies it;
+                    // this starts that verification and settles the card.
+                    let wb = handle.state::<workbench::WorkbenchState>().inner().clone();
+                    workbench::verification_driver::install(wb.clone());
+                    // CI results on an agent's branch reach its task and the
+                    // inbox; delivery is the notification coordinator above.
+                    workbench::ci_watch::install(wb);
                 });
-                if terminals.backend() != "host" {
-                    let lost = terminals.reconcile_session_ledger();
-                    if lost > 0 {
-                        log::info!(target: "terminal", "marked {lost} previously running terminal session(s) as lost on launch");
-                    }
-                    // Always: the ledger opened unreconciled, and a window
-                    // that read it before now would otherwise keep saying so.
-                    terminals.session_ledger().emit_view(app.handle());
-                }
-                let ledger_app = app.handle().clone();
-                // Safe mode (a crash loop) leaves what an earlier session held
-                // alone: the terminal host is not reconnected, so no earlier run
-                // is adopted or released, until the person starts normally.
-                let restore_runs = !logging::crash::safe_mode();
-                if !restore_runs {
-                    log::warn!(target: "terminal", "safe mode: the terminal host is not reconnected and earlier task runs are left alone");
-                }
-                if restore_runs {
-                if let Err(error) = supervisor::spawn_once(
-                    "task-run-reconcile",
-                    "task run reconcile",
-                    move || {
-                        // First: what the host holds is adopted and what ended
-                        // while no app was there is recorded, so no run whose
-                        // agent is still alive in the host is released, and an
-                        // agent that finished gets its real exit. A host that
-                        // cannot be reached answers every run as held.
-                        if let Err(error) = terminals.connect_host() {
-                            log::error!(target: "terminal", "the terminal host could not be reached at startup; its runs are left alone: {error}");
-                        }
-                        if terminals.backend() == "host" {
-                            terminals.reconcile_session_ledger();
-                            // Always, whether it completed or not: the ledger
-                            // opened unreconciled, so a window that read it
-                            // before now shows "could not check" until it is
-                            // told otherwise, and a failed reconcile must say so.
-                            terminals.session_ledger().emit_view(&ledger_app);
-                        }
-                        match state.reconcile_stale_runs() {
-                        Ok(0) => {}
-                        Ok(released) => {
-                            log::info!(target: "workbench", "released {released} task run(s) left behind by an earlier session");
-                        }
-                        Err(error) => {
-                            log::warn!(target: "workbench", "task run reconciliation failed: {}: {}", error.code, error.message);
-                        }
-                    }
-                    })
-                {
-                    log::warn!(target: "workbench", "task run reconciliation did not start: {error}");
-                }
-                }
             }
-            // Session notifications share the notification centre installed
-            // above, so they start after it — but unconditionally, because a
-            // centre that failed to install is a fault the status readout has
-            // to be able to report rather than a reason to have no worker.
-            alerts::start(workbench::notifications::session_host(app.handle()));
-            // The host-load sampler: here and nowhere else, so only the app
-            // process ever samples (`tests/host_load_sampler_scope.rs` pins
-            // that). A second GitPulse beside this one loses the snapshot's
-            // writer election and reads instead.
-            start_host_load_sampler(app.handle());
+
+            // Terminal session limit, app binding, adopter hook, and non-host
+            // session ledger reconciliation before any window opens a session.
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("terminal-setup", move || {
+                    let terminals = handle.state::<terminal::TerminalSessions>().inner().clone();
+                    terminals.apply_stored_limit();
+                    let state = handle.state::<workbench::WorkbenchState>().inner().clone();
+                    state.attach_terminals(terminals.clone());
+                    // Sessions a terminal host kept from an earlier app report
+                    // here, and a task run among them is observed again.
+                    terminals.bind_app(&handle);
+                    #[cfg(unix)]
+                    {
+                        let (adopter_handle, runs) = (handle.clone(), state.clone());
+                        terminals.set_adopter(std::sync::Arc::new(move |run_id: &str| {
+                            workbench::terminal_run::adopted_observer(
+                                &adopter_handle,
+                                &runs,
+                                run_id,
+                            )
+                        }));
+                    }
+                    log::info!(
+                        target: "terminal",
+                        "terminal sessions are held {}",
+                        match terminals.backend() {
+                            "host" => "by the terminal host and survive a quit",
+                            _ => "in the app",
+                        }
+                    );
+                    if terminals.backend() != "host" {
+                        let lost = terminals.reconcile_session_ledger();
+                        if lost > 0 {
+                            log::info!(
+                                target: "terminal",
+                                "marked {lost} previously running terminal session(s) as lost on launch"
+                            );
+                        }
+                        // Always: the ledger opened unreconciled, and a window
+                        // that read it before now would otherwise keep saying so.
+                        terminals.session_ledger().emit_view(&handle);
+                    }
+                    if logging::crash::safe_mode() {
+                        log::warn!(
+                            target: "terminal",
+                            "safe mode: the terminal host is not reconnected and earlier task runs are left alone"
+                        );
+                    }
+                });
+            }
+
+            // Session notifications and host-load sampler.
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("alerts-and-host-load", move || {
+                    // Session notifications share the notification centre installed
+                    // above, so they start after it — but unconditionally, because a
+                    // centre that failed to install is a fault the status readout has
+                    // to be able to report rather than a reason to have no worker.
+                    alerts::start(workbench::notifications::session_host(&handle));
+                    // The host-load sampler: here and nowhere else, so only the app
+                    // process ever samples (`tests/host_load_sampler_scope.rs` pins
+                    // that). A second GitPulse beside this one loses the snapshot's
+                    // writer election and reads instead.
+                    start_host_load_sampler(&handle);
+                });
+            }
+
             // The status item and the banner for a build the relief
             // supervisor paused. Native and read-only: it works when the web
             // view is gone, and the supervisor itself is not started here.
-            if let Some(pressure) = desktop::pressure::start(app.handle()) {
-                use tauri::Manager as _;
-                app.manage(pressure);
-            }
             {
-                use tauri::Manager as _;
-                let awake = desktop::awake::init_and_start(app.handle());
-                app.manage(awake);
-            }
-            {
-                use tauri::Manager as _;
-                harness::steward::install(
-                    app.handle(),
-                    app.state::<workbench::WorkbenchState>().inner().clone(),
-                    app.state::<watcher::WatcherState>().inner().clone(),
-                );
-                // The tab watches, and watches the app keeps on the worktrees
-                // its insights and collision answers read, may vouch that a
-                // worktree is unchanged so its status is not read again.
-                watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
-            }
-            // Off the setup path: making the links runs the hook beside this
-            // executable to ask whether it is a lease wrapper, bounded at two
-            // seconds a probe, which startup must not wait for.
-            #[cfg(unix)]
-            if let Err(error) =
-                supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
-            {
-                log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
-            }
-            alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
-            workbench::agy_plugin::apply_from_settings();
-            if !mods::is_safe_mode() {
-                if let Ok(root) = mods::mods_root_dir() {
-                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
-                        use tauri::Manager as _;
-                        let mods_state = app.state::<mods::ModsState>();
-                        let mut guard = mods_state
-                            .watcher
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *guard = Some(w);
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("desktop-pressure", move || {
+                    if let Some(pressure) = desktop::pressure::start(&handle) {
+                        handle.manage(pressure);
                     }
-                }
+                });
             }
-            crate::tool_install::set_app_handle(app.handle().clone());
-            crate::devmap::set_build_progress_handle(app.handle().clone());
-            if let Err(error) = storage::hygiene::global::start_scheduler() {
-                log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
+
+            // Register lightweight Keep Awake state before window creation;
+            // backstop refresh and session reconciliation run in PostWindowBackground.
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("awake-state-register", move || {
+                    let awake = desktop::awake::register_state(&handle);
+                    handle.manage(awake);
+                });
             }
-            if let Err(e) = desktop::install_menu(app.handle()) {
-                log::error!(target: "setup", "menu installation failed: {e}");
-                return Err(e.into());
+
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("harness-and-watchers", move || {
+                    harness::steward::install(
+                        &handle,
+                        handle.state::<workbench::WorkbenchState>().inner().clone(),
+                        handle.state::<watcher::WatcherState>().inner().clone(),
+                    );
+                    // The tab watches, and watches the app keeps on the worktrees
+                    // its insights and collision answers read, may vouch that a
+                    // worktree is unchanged so its status is not read again.
+                    watcher::scan_watch::install(handle.state::<watcher::WatcherState>().inner());
+                });
             }
+
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("alerts-bridge-and-mods", move || {
+                    alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
+                    if !mods::is_safe_mode() {
+                        if let Ok(root) = mods::mods_root_dir() {
+                            if let Ok(w) = mods::watcher::ModWatcher::start(handle.clone(), &root) {
+                                let mods_state = handle.state::<mods::ModsState>();
+                                let mut guard = mods_state
+                                    .watcher
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *guard = Some(w);
+                            }
+                        }
+                    }
+                });
+            }
+
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("tool-handles-and-hygiene-scheduler", move || {
+                    crate::tool_install::set_app_handle(handle.clone());
+                    crate::devmap::set_build_progress_handle(handle);
+                    if let Err(error) = storage::hygiene::global::start_scheduler() {
+                        log::error!(
+                            "Cleaner scheduler failed to start: {error}",
+                            error = error.message()
+                        );
+                    }
+                });
+            }
+
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window_fallible("install-menu", move || {
+                    if let Err(e) = desktop::install_menu(&handle) {
+                        log::error!(target: "setup", "menu installation failed: {e}");
+                        return Err(e.into());
+                    }
+                    Ok(())
+                });
+            }
+
             // Cmd-Q, Dock → Quit and a Quit Apple event reach the exit guard
             // only through this; without it AppKit terminates unasked.
             #[cfg(target_os = "macos")]
-            if let Err(error) = desktop::terminate::install(app.handle()) {
-                log::error!(target: "setup", "quit guard not installed; AppKit quits bypass it: {error}");
+            {
+                let handle = app.handle().clone();
+                orchestrator.add_pre_window("install-terminate-guard", move || {
+                    if let Err(error) = desktop::terminate::install(&handle) {
+                        log::error!(
+                            target: "setup",
+                            "quit guard not installed; AppKit quits bypass it: {error}"
+                        );
+                    }
+                });
             }
+
+            orchestrator.run_pre_window()?;
+
             // Build `"main"` lazily on `--background` when the persisted tray
             // hint confirms the status icon is enabled, so login launches use
             // 0 MB WebView RAM until revealed. When `--background` is absent, or
@@ -643,6 +644,7 @@ pub fn run() {
                     }
                 }
             }
+
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
             // instead, so reading argv there would open the repository twice.
@@ -653,11 +655,160 @@ pub fn run() {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
-            // Last, so a request another launch sent while this one started is
-            // answered after the `--background` hide above rather than undone
-            // by it, and after the notification worker it may need exists.
+
+            // Last before background phases, so a request another launch sent
+            // while this one started is answered after the `--background` hide
+            // above rather than undone by it, and after the notification worker
+            // it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+
+            // PostWindowBackground: tasks that may be awaited via readiness
+            // barriers by early user actions or quit handlers.
+            orchestrator.add_post_window(
+                "repository-trust-migrate",
+                "repository trust migration",
+                || match repository_trust::persistent_root() {
+                    Ok(root) => {
+                        if let Err(error) = repository_trust::migrate_store(&root) {
+                            log::warn!(
+                                target: "trust",
+                                "repository trust migration failed: {error}",
+                                error = error.message()
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            target: "trust",
+                            "repository trust migration skipped: {error}",
+                            error = error.message()
+                        );
+                    }
+                },
+            );
+
+            {
+                let awake = desktop::awake::global();
+                let awake_bg = std::sync::Arc::clone(&awake);
+                let awake_barrier = orchestrator.add_post_window(
+                    "awake-startup",
+                    "keep awake startup",
+                    move || {
+                        desktop::awake::start_background(&awake_bg);
+                    },
+                );
+                awake.set_startup_barrier(awake_barrier);
+            }
+
+            // Safe mode (a crash loop) leaves what an earlier session held
+            // alone: the terminal host is not reconnected, so no earlier run
+            // is adopted or released, until the person starts normally.
+            if !logging::crash::safe_mode() {
+                let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
+                let state = app.state::<workbench::WorkbenchState>().inner().clone();
+                let ledger_app = app.handle().clone();
+                orchestrator.add_post_window(
+                    "task-run-reconcile",
+                    "task run reconcile",
+                    move || {
+                        // First: what the host holds is adopted and what ended
+                        // while no app was there is recorded, so no run whose
+                        // agent is still alive in the host is released, and an
+                        // agent that finished gets its real exit. A host that
+                        // cannot be reached answers every run as held.
+                        if let Err(error) = terminals.connect_host() {
+                            log::error!(
+                                target: "terminal",
+                                "the terminal host could not be reached at startup; its runs are left alone: {error}"
+                            );
+                        }
+                        if terminals.backend() == "host" {
+                            terminals.reconcile_session_ledger();
+                            // Always, whether it completed or not: the ledger
+                            // opened unreconciled, so a window that read it
+                            // before now shows "could not check" until it is
+                            // told otherwise, and a failed reconcile must say so.
+                            terminals.session_ledger().emit_view(&ledger_app);
+                        }
+                        match state.reconcile_stale_runs() {
+                            Ok(0) => {}
+                            Ok(released) => {
+                                log::info!(
+                                    target: "workbench",
+                                    "released {released} task run(s) left behind by an earlier session"
+                                );
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    target: "workbench",
+                                    "task run reconciliation failed: {}: {}",
+                                    error.code,
+                                    error.message
+                                );
+                            }
+                        }
+                    },
+                );
+            }
+
+            // IdleMaintenance: non-urgent startup syncs and probes deferred
+            // briefly so they never contend with first paint.
+            orchestrator.add_idle_maintenance(
+                "agy-plugin-sync",
+                "antigravity plugin sync",
+                || {
+                    workbench::agy_plugin::apply_from_settings();
+                },
+            );
+
+            // The cleaner and launch-at-login agents each record one fixed
+            // executable path, rewritten only on a Settings save. Compare them
+            // with the running app so a moved, translocated or older copy is
+            // not started every minute, and migrate any legacy "GitPulse"
+            // login autostart entry on all 3 OSes.
+            {
+                use tauri_plugin_autostart::ManagerExt as _;
+                let handle = app.handle().clone();
+                let name = app.package_info().name.clone();
+                orchestrator.add_idle_maintenance(
+                    "launch-agent-check",
+                    "launch agent check",
+                    move || {
+                        #[cfg(target_os = "macos")]
+                        match storage::hygiene::background::refresh_if_stale() {
+                            Ok(desktop::launch_agent::Registration::Stale { registered }) => {
+                                log::warn!(
+                                    target: "setup",
+                                    "the cleaner LaunchAgent started {registered:?}; it now starts this app"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => log::warn!(
+                                target: "setup",
+                                "cleaner LaunchAgent check: {error}",
+                                error = error.message()
+                            ),
+                        }
+                        desktop::launch_agent::migrate_and_refresh_autostart(&name, || {
+                            handle.autolaunch().enable().map_err(|e| e.to_string())
+                        });
+                    },
+                );
+            }
+
+            // Off the setup path: making the links runs the hook beside this
+            // executable to ask whether it is a lease wrapper, bounded at two
+            // seconds a probe, which startup must not wait for.
+            #[cfg(unix)]
+            orchestrator.add_idle_maintenance(
+                "lease-links",
+                "build lease links",
+                install_lease_links,
+            );
+
+            let readiness = orchestrator.launch_background_phases();
+            app.manage(readiness);
             Ok(())
         })
         .on_menu_event(|app, event| {

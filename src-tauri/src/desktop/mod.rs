@@ -18,6 +18,7 @@ pub mod permissions;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
+pub mod startup;
 pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
