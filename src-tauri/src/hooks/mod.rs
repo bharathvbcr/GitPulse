@@ -407,7 +407,7 @@ pub struct HookInput {
 /// its own (`hookEventName`).
 fn antigravity_event_for(subcommand: &str) -> &'static str {
     match subcommand {
-        "collision-guard" | "command-gate" => PRE_TOOL_USE,
+        "collision-guard" | "command-gate" | "spend-gate" => PRE_TOOL_USE,
         "session-brief" => SESSION_START,
         "deliver" | "stop-or-notify" => "Stop",
         _ => "",
@@ -1604,7 +1604,38 @@ pub fn collision_facts(
 /// one [`BUDGET`]: the host discards the output of a hook that outlives its own
 /// timeout, so two checks each given the full budget could add up to a silent
 /// skip.
+fn spend_gate_deny(reason: String) -> HookOutput {
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+        system_message: None,
+    }
+}
+
+/// Lightweight PreToolUse circuit-breaker gate for all tools (wildcard matcher).
+///
+/// Enforced outside [`under_bypass`]: bypass permissions mode never waives an
+/// armed spend circuit breaker.
+pub fn run_spend_gate(input: &HookInput) -> HookOutput {
+    if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
+        &input.cwd,
+        &input.file_path,
+        &input.session_id,
+    ) {
+        return spend_gate_deny(reason);
+    }
+    HookOutput::silent()
+}
+
 pub fn run_collision_guard(input: &HookInput) -> HookOutput {
+    if !input.file_path.trim().is_empty() {
+        if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
+            &input.cwd,
+            &input.file_path,
+            &input.session_id,
+        ) {
+            return spend_gate_deny(reason);
+        }
+    }
     collision_guard_with(input, BUDGET, |job| within_budget(BUDGET, job))
 }
 
@@ -2602,6 +2633,15 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]).
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
+    if !input.command.trim().is_empty() {
+        if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
+            &input.cwd,
+            &input.file_path,
+            &input.session_id,
+        ) {
+            return spend_gate_deny(reason);
+        }
+    }
     command_gate_call(input, |job| within_budget(BUDGET, job))
 }
 
@@ -5631,9 +5671,10 @@ fn report_agent_touched_file(_input: &HookInput) {}
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
+    "spend-gate",
     "session-brief",
     "notify",
     "deliver",
@@ -5648,7 +5689,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
 
 /// The subcommands GitPulse puts on the sessions it launches, beside any the
 /// plugin runs (`workbench::claude_hook`). Two copies may judge one call.
-pub const INJECTED_SUBCOMMANDS: [&str; 2] = ["collision-guard", "command-gate"];
+pub const INJECTED_SUBCOMMANDS: [&str; 3] = ["collision-guard", "command-gate", "spend-gate"];
 
 /// The arguments that ask this binary who it is instead of running a hook.
 pub const IDENTITY_FLAGS: [&str; 2] = ["--version", "-V"];
@@ -5665,6 +5706,7 @@ fn summary(name: &str) -> &'static str {
     match name {
         "collision-guard" => "PreToolUse: warn or block an edit another worktree or session holds",
         "command-gate" => "PreToolUse: judge a shell command against the command policy",
+        "spend-gate" => "PreToolUse: enforce local daily and per-session AI spend circuit breakers",
         "session-brief" => "SessionStart: brief the agent on live worktrees, sessions and tasks",
         "notify" => {
             "Notification: forward an agent notification to the app (takes the matcher name)"
@@ -5752,6 +5794,7 @@ pub fn dispatch(
     match subcommand {
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
+        "spend-gate" => Ok(run_spend_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
         "notify" => run_notify(argument, input, notify_send, notify_outcome::TRANSPORT_AVAILABLE),
         "deliver" => deliver::run(input),
@@ -8326,6 +8369,23 @@ mod tests {
 
     #[test]
     fn a_cwd_outside_any_repository_reports_a_non_check_rather_than_a_clean_pass() {
+        // When the solo spend breaker is armed it fails closed on non-git paths;
+        // disable it here so this test exercises collision-guard's own non-repo notice.
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: None,
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+        let _cfg = crate::test_support::env::bind_env(&serial).set(
+            "WAYLODE_TOOL_CONFIG",
+            cfg_dir.path().join("tool-config.json"),
+        );
         let output = run_collision_guard(&HookInput {
             hook_event_name: PRE_TOOL_USE.to_string(),
             tool_name: "Edit".to_string(),
@@ -16758,5 +16818,141 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod spend_gate_tests {
+    use super::*;
+    use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+    use crate::ledger::{append, ActorKind, Draft, Outcome};
+
+    #[test]
+    fn spend_gate_collision_guard_and_command_gate_deny_on_cap_even_under_bypass() {
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let cfg_file = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_file);
+
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Tight session cap ($0.50), generous daily cap ($10.00).
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(10.0),
+                session_cap_usd: Some(0.5),
+            },
+        )
+        .unwrap();
+
+        // Record $1.35 usage for sess-tripped (exceeds session cap, under daily cap).
+        append(Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-tripped".into()),
+            outcome: Some(Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Fresh session is NOT blocked by sess-tripped when daily cap is not reached.
+        let fresh_input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo_str.clone(),
+            session_id: "sess-fresh".to_string(),
+            tool_name: "Read".to_string(),
+            ..Default::default()
+        };
+        assert!(dispatch("spend-gate", None, &fresh_input)
+            .unwrap()
+            .is_silent());
+
+        // Matching tripped session is denied by spend-gate, collision-guard, and command-gate
+        // EVEN under bypassPermissions mode.
+        let tripped_read = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo_str.clone(),
+            session_id: "sess-tripped".to_string(),
+            tool_name: "Read".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            ..Default::default()
+        };
+        for (sub, input) in [
+            ("spend-gate", tripped_read.clone()),
+            (
+                "collision-guard",
+                HookInput {
+                    tool_name: "Edit".to_string(),
+                    file_path: format!("{repo_str}/lib.rs"),
+                    ..tripped_read.clone()
+                },
+            ),
+            (
+                "command-gate",
+                HookInput {
+                    tool_name: "Bash".to_string(),
+                    command: "echo hi".to_string(),
+                    ..tripped_read
+                },
+            ),
+        ] {
+            let out = dispatch(sub, None, &input).unwrap();
+            let specific = out
+                .hook_specific_output
+                .expect("tripped spend gate must emit HookSpecificOutput");
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "{sub} must deny even in bypassPermissions"
+            );
+            assert!(
+                specific
+                    .permission_decision_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("spend_breaker_tripped"),
+                "{sub} reason: {:?}",
+                specific.permission_decision_reason
+            );
+        }
+
+        // Now lower daily cap below today's $1.35: fresh session is ALSO denied by daily cap.
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(5.0),
+            },
+        )
+        .unwrap();
+        let daily_out = dispatch("spend-gate", None, &fresh_input).unwrap();
+        assert_eq!(
+            daily_out
+                .hook_specific_output
+                .as_ref()
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
     }
 }

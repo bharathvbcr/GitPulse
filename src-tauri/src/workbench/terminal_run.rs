@@ -321,6 +321,9 @@ pub(super) fn spawn<R: tauri::Runtime>(
     if source.state != "prepared" || source.revision != launch.expected_revision {
         return Err(WorkbenchError::new("launch_consumed", "This attempt was already claimed or ended. Inspect its run state; starting again requires a new attempt."));
     }
+    if let Some(reason) = crate::insights::spend::hook_refusal(&source.cwd, &source.id) {
+        return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+    }
     let program = terminal_command::program(&source.provider)?;
     // Read once, so the flags the build is checked for are the flags it gets.
     let defaults = crate::tool_config::agent_defaults();
@@ -1436,5 +1439,63 @@ mod tests {
             "section length {} exceeded bound",
             section.len()
         );
+    }
+
+    #[test]
+    fn spawn_fails_with_spend_breaker_tripped_when_daily_cap_exceeded() {
+        let serial = crate::harness::sidecar::test_serial();
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let _cfg = crate::test_support::env::bind_env(&serial).set(
+            "WAYLODE_TOOL_CONFIG",
+            cfg_dir.path().join("tool-config.json"),
+        );
+        crate::insights::spend::save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.5),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let state = fixture(root.path());
+        let repo_str = root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str,
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("prior-term".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let terminals = TerminalSessions::default();
+        let _cleanup = Cleanup(terminals.clone());
+        let err = spawn(
+            app.handle(),
+            &terminals,
+            &state,
+            launch(),
+            crate::terminal::OutputSink::events(app.handle()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "spend_breaker_tripped");
     }
 }

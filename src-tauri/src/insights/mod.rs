@@ -3146,7 +3146,10 @@ pub(crate) fn windows_hook_handler(
         "args".into(),
         Value::Array(words.iter().map(|w| Value::String((*w).into())).collect()),
     );
-    if matches!(words.first(), Some(&("collision-guard" | "command-gate"))) {
+    if matches!(
+        words.first(),
+        Some(&("collision-guard" | "command-gate" | "spend-gate"))
+    ) {
         fields.insert("onFailure".into(), Value::String("block".into()));
     }
     Ok(())

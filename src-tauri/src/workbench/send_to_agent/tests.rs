@@ -1307,3 +1307,86 @@ fn headless_resume_is_blocked_when_live_session_or_unknown_liveness_is_detected(
         SessionLiveness::NotLive
     );
 }
+
+#[test]
+fn confirmed_send_fails_with_spend_breaker_tripped_when_daily_cap_exceeded() {
+    let serial = crate::harness::sidecar::test_serial();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let _cfg = crate::test_support::env::bind_env(&serial).set(
+        "WAYLODE_TOOL_CONFIG",
+        cfg_dir.path().join("tool-config.json"),
+    );
+    crate::insights::spend::save_breaker_config_in_dir(
+        cfg_dir.path(),
+        &crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(0.5),
+            session_cap_usd: None,
+        },
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, root) = host(dir.path());
+    let repo_str = root.canonicalize().unwrap().to_string_lossy().into_owned();
+    crate::ledger::append(crate::ledger::Draft {
+        repo_path: repo_str.clone(),
+        action: "session.usage".into(),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some(SESSION.into()),
+        outcome: Some(crate::ledger::Outcome::Ok),
+        detail_json: Some(
+            json!({
+                "model": "claude-sonnet-4-6",
+                "usage": { "input": 200_000, "output": 50_000, "cache_read": 0, "cache_creation": 0 }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let my_pid = std::process::id();
+    let my_start_ns = crate::workbench::process_birth::started_unix_nanos(my_pid);
+    crate::engine::agent_bus::upsert_peer(
+        &repo_str,
+        crate::engine::agent_bus::PeerUpsert {
+            peer_id: Some("agy-peer-spend".into()),
+            provider: "agy".into(),
+            surface: "terminal".into(),
+            provider_session_id: Some(SESSION.into()),
+            terminal_session_id: Some("term-1".into()),
+            run_id: None,
+            worktree_path: repo_str.clone(),
+            branch: Some("main".into()),
+            role: Some("reviewer".into()),
+            turn_state: Some("idle".into()),
+            auto_wake: Some(false),
+            pid: Some(my_pid),
+            proc_identity: None,
+            proc_start_ns: my_start_ns,
+            transcript_path: None,
+        },
+    )
+    .unwrap();
+
+    let mb = mailbox(dir.path());
+    let err = send_with(
+        &state,
+        &json!({
+            "peer_id": "agy-peer-spend",
+            "repo_path": repo_str,
+            "text": "Please continue.",
+            "request_id": "spend-req-1",
+            "confirm": true,
+            "expect_route": "mailbox"
+        })
+        .to_string(),
+        &mb,
+        never_called,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "spend_breaker_tripped");
+    assert_eq!(mb.pending(SESSION), 0);
+}
