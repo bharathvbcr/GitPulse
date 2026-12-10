@@ -15,6 +15,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
+  import { describeError } from "../../ui/copy/describeFailure";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
@@ -426,7 +427,7 @@
       }
       queueMicrotask(fit);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = describeError(e, "mavi");
     } finally {
       sending = false;
     }
@@ -437,7 +438,7 @@
     try {
       await onStop();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = describeError(e, "mavi");
     }
   }
 
@@ -449,7 +450,7 @@
       await onChangeMode(next, acknowledged);
     } catch (e) {
       if (acknowledged) throw e;
-      error = e instanceof Error ? e.message : String(e);
+      error = describeError(e, "mavi");
     } finally {
       changingMode = false;
     }
