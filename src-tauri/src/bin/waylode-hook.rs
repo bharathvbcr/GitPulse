@@ -202,19 +202,43 @@ fn decide() -> i32 {
     if worktree_hook {
         hooks::worktree::begin();
     }
-    let mut input = match hooks::read_for(&subcommand, argument.as_deref(), io::stdin()) {
-        Ok(input) => input,
-        Err(error) => {
-            log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
-            if antigravity_env && !worktree_hook {
-                emit("{}\n".to_string());
+    let mut input = if subcommand == "notify" && argument.as_deref() == Some("codex") {
+        if let Some(payload_arg) = args.get(2) {
+            match hooks::read_for(
+                &subcommand,
+                argument.as_deref(),
+                io::Cursor::new(payload_arg.as_bytes().to_vec()),
+            ) {
+                Ok(input) => input,
+                Err(error) => {
+                    log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
+                    return 0;
+                }
             }
-            // Nothing was done; the launcher can still have plain git do it.
-            return if worktree_hook {
-                hooks::worktree::EXIT_UNAVAILABLE
-            } else {
-                0
-            };
+        } else {
+            match hooks::read_for(&subcommand, argument.as_deref(), io::stdin()) {
+                Ok(input) => input,
+                Err(error) => {
+                    log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
+                    return 0;
+                }
+            }
+        }
+    } else {
+        match hooks::read_for(&subcommand, argument.as_deref(), io::stdin()) {
+            Ok(input) => input,
+            Err(error) => {
+                log::warn!(target: "hook", "waylode-hook {subcommand}: {error}");
+                if antigravity_env && !worktree_hook {
+                    emit("{}\n".to_string());
+                }
+                // Nothing was done; the launcher can still have plain git do it.
+                return if worktree_hook {
+                    hooks::worktree::EXIT_UNAVAILABLE
+                } else {
+                    0
+                };
+            }
         }
     };
     // One answer to "is this Antigravity": the payload's own shape (already in

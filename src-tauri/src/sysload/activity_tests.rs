@@ -140,12 +140,25 @@ fn waiting_comes_only_from_a_report_that_asks_or_finishes_and_only_for_agents_th
             "{event:?}"
         );
     }
-    // Codex has no hooks that report a waiting state.
-    let Waiting::Unknown(why) = waiting_from_standing(AgentKind::Codex, Some("idle_prompt"), 9)
+    // Codex supports waiting hooks; missing standing event stays Unknown.
+    assert_eq!(
+        waiting_from_standing(AgentKind::Codex, Some("idle_prompt"), 9),
+        Waiting::Since(9)
+    );
+    assert_eq!(
+        waiting_from_standing(AgentKind::Codex, Some("turn_finished"), 9),
+        Waiting::Since(9)
+    );
+    assert!(matches!(
+        waiting_from_standing(AgentKind::Codex, None, 9),
+        Waiting::Unknown(_)
+    ));
+    // Grok has no hooks that report a waiting state.
+    let Waiting::Unknown(why) = waiting_from_standing(AgentKind::Grok, Some("idle_prompt"), 9)
     else {
-        panic!("codex is unknown")
+        panic!("grok is unknown")
     };
-    assert!(why.contains("Codex") || why.contains("codex"), "{why}");
+    assert!(why.contains("Grok") || why.contains("grok"), "{why}");
 }
 
 fn session(kind: AgentKind, terminal: Option<&str>) -> AgentSession {
@@ -195,15 +208,25 @@ fn park_refuses_codex_and_observed_sessions() {
     let observed =
         park_blocker(AgentKind::Claude, None, Some(("claude", UUID)), Some("/w")).unwrap();
     assert!(observed.contains("did not launch"), "{observed}");
-    // Codex cannot be resumed from GitPulse, launched or not.
-    let codex = park_blocker(
-        AgentKind::Codex,
+    // A launched Codex session with a known conversation can be parked.
+    assert_eq!(
+        park_blocker(
+            AgentKind::Codex,
+            Some("term-1"),
+            Some(("codex", UUID)),
+            Some("/w")
+        ),
+        None
+    );
+    // Grok cannot be resumed from GitPulse, launched or not.
+    let grok = park_blocker(
+        AgentKind::Grok,
         Some("term-1"),
-        Some(("codex", UUID)),
+        Some(("grok", UUID)),
         Some("/w"),
     )
     .unwrap();
-    assert!(codex.contains("cannot be resumed"), "{codex}");
+    assert!(grok.contains("cannot be resumed"), "{grok}");
     // No conversation id, a malformed one, another agent's: not resumable.
     assert!(
         park_blocker(AgentKind::Claude, Some("term-1"), None, Some("/w"))
@@ -503,4 +526,65 @@ fn a_park_whose_close_failed_keeps_its_mark_and_says_what_the_close_reported() {
         (true, Some("could not signal the terminal".to_string()))
     );
     assert_eq!(steps, ["mark", "kill"]);
+}
+
+#[test]
+fn codex_with_waiting_signal_is_idle_and_parkable_while_without_signal_is_unknown() {
+    let sessions = vec![
+        session(AgentKind::Codex, Some("term-codex-idle")),
+        session(AgentKind::Codex, Some("term-codex-quiet-no-hook")),
+        session(AgentKind::Codex, None),
+    ];
+    let report = build(
+        &sessions,
+        |s| match s.terminal_session_id.as_deref() {
+            Some("term-codex-idle") => Facts {
+                standing_event: Some("turn_finished".into()),
+                standing_age_ms: 2 * IDLE_AFTER,
+                pty_quiet_ms: Some(Some(2 * IDLE_AFTER)),
+                conversation: Some(("codex".into(), UUID.into())),
+                holds_lease: false,
+                launcher: Some("codex".into()),
+                lease_unreadable: false,
+            },
+            Some("term-codex-quiet-no-hook") => Facts {
+                standing_event: None,
+                standing_age_ms: 0,
+                pty_quiet_ms: Some(Some(2 * IDLE_AFTER)),
+                conversation: Some(("codex".into(), UUID.into())),
+                holds_lease: false,
+                launcher: Some("codex".into()),
+                lease_unreadable: false,
+            },
+            _ => Facts::default(),
+        },
+        900,
+        3_600,
+    );
+    let idle = report
+        .sessions
+        .iter()
+        .find(|s| s.terminal_session.as_deref() == Some("term-codex-idle"))
+        .unwrap();
+    assert!(is_idle(&idle.activity), "{:?}", idle.activity);
+    assert_eq!(idle.park_blocked, None);
+
+    let no_hook = report
+        .sessions
+        .iter()
+        .find(|s| s.terminal_session.as_deref() == Some("term-codex-quiet-no-hook"))
+        .unwrap();
+    assert!(
+        matches!(no_hook.activity, SessionActivity::Unknown { .. }),
+        "Codex without waiting signal must stay Unknown, got {:?}",
+        no_hook.activity
+    );
+
+    let observed = report
+        .sessions
+        .iter()
+        .find(|s| s.terminal_session.is_none())
+        .unwrap();
+    assert!(matches!(observed.activity, SessionActivity::Unknown { .. }));
+    assert!(observed.park_blocked.is_some());
 }

@@ -907,6 +907,24 @@ impl<R: tauri::Runtime> crate::alerts::Host for SessionHost<R> {
                 let Some(entry) = listed.iter().find(|entry| entry.id == session) else {
                     return;
                 };
+                if super::terminal_command::is_canonical_uuid(&provider_thread_id) {
+                    let normalized = provider_thread_id.to_ascii_lowercase();
+                    let agent = entry.launcher.as_deref().unwrap_or("claude").to_owned();
+                    let already_recorded = sessions.agent_meta_for(&session).is_some_and(|meta| {
+                        meta.agent == agent
+                            && meta.conversation_id.eq_ignore_ascii_case(&normalized)
+                    });
+                    if !already_recorded {
+                        sessions.record_agent_meta(
+                            &session,
+                            crate::terminal::AgentSessionMeta {
+                                agent,
+                                conversation_id: normalized,
+                                artifact_dir: None,
+                            },
+                        );
+                    }
+                }
                 let Some(run_id) = entry.run_id.as_deref() else {
                     return;
                 };

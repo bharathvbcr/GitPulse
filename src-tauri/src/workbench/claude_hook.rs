@@ -191,13 +191,13 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// What `provider`'s launch does about the hook. Claude Code uses it for
+/// PreToolUse gates and notifications; Codex uses it for its `notify` hook.
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !matches!(provider, "claude" | "codex") {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,7 +208,7 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode hook binary: {reason}"
         );
     }
     decision
@@ -845,8 +845,9 @@ mod tests {
 
     #[test]
     fn other_providers_are_never_injected() {
-        assert_eq!(for_launch("codex"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("grok"), HookInjection::NotApplicable);
         assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
+        assert_ne!(for_launch("codex"), HookInjection::NotApplicable);
     }
 
     #[test]

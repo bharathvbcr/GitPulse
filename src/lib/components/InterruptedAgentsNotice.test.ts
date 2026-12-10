@@ -58,4 +58,19 @@ describe("InterruptedAgentsNotice", () => {
     expect(body).toContain("1 cannot be resumed");
     expect(body).not.toContain("interrupted-agents-reopen-all");
   });
+
+  it("counts resumable Codex rows in Reopen all alongside Claude Code and Antigravity", () => {
+    setSessionLedgerViewForTest({
+      offers: [
+        offer({ row_id: "a", launcher: "claude", repo_path: "/work/a" }),
+        offer({ row_id: "b", launcher: "codex", native_id: "019d6f12-3456-7890-abcd-ef1234567890", repo_path: "/work/b" }),
+        offer({ row_id: "c", launcher: "codex", native_id: "__codex_last__", repo_path: "/work/c" }),
+      ],
+      reopenable_count: 3,
+      unreadable_count: 0,
+    });
+    const { body } = render(InterruptedAgentsNotice);
+    expect(body).toContain("3 agent sessions were interrupted.");
+    expect(body).toContain("Reopen all (3)");
+  });
 });

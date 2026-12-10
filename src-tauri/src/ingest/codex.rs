@@ -129,6 +129,69 @@ impl TranscriptSource for CodexSource {
     }
 }
 
+/// Resolves the Codex sessions directory root using the same precedence as
+/// [`CodexSource::roots`]: `GITPULSE_CODEX_TRANSCRIPT_ROOT`, else
+/// `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
+pub(crate) fn codex_sessions_dirs() -> Vec<PathBuf> {
+    if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
+        return vec![PathBuf::from(path)];
+    }
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
+    home.map(|h| vec![h.join("sessions")]).unwrap_or_default()
+}
+
+/// Header fields extracted from a Codex rollout's `session_meta` first line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodexSessionMeta {
+    pub id: String,
+    pub cwd: String,
+}
+
+#[derive(Deserialize)]
+struct SessionMetaEnvelope<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    payload: Option<SessionMetaPayload>,
+}
+
+#[derive(Deserialize)]
+struct SessionMetaPayload {
+    id: Option<String>,
+    cwd: Option<String>,
+}
+
+/// Reads and parses the `session_meta` header from the first non-blank line of
+/// a Codex rollout JSONL file, bounded by [`RESUME_LINE_BYTES`].
+pub(crate) fn read_session_meta(path: &Path) -> Option<CodexSessionMeta> {
+    use std::io::{BufRead, Read};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file.take(RESUME_LINE_BYTES));
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) if line.iter().all(u8::is_ascii_whitespace) => continue,
+            Ok(_) => break,
+        }
+    }
+    let text = std::str::from_utf8(&line).ok()?;
+    let env = serde_json::from_str::<SessionMetaEnvelope<'_>>(text).ok()?;
+    if env.kind.as_deref() != Some("session_meta") {
+        return None;
+    }
+    let payload = env.payload?;
+    let id = payload.id?.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let cwd = payload.cwd.unwrap_or_default();
+    Some(CodexSessionMeta { id, cwd })
+}
+
 /// Whether the file's first line is a Codex `session_meta` envelope: the one
 /// thing no Claude transcript starts with.
 fn first_line_is_session_meta(path: &Path) -> bool {

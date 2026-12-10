@@ -358,7 +358,7 @@
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
   import { agentPromptArgs, resumeArgs } from "../terminal/launchRequests";
-  import { AGY_CONTINUE_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
+  import { AGY_CONTINUE_SENTINEL, CODEX_LAST_SENTINEL, conversationForStart, hostedClaude, resolveTranscriptAnswer, resumers, settleConversation, unindexedExitOffer, type AgentProvider, type ExitFacts, type ResumeOutcome } from "../terminal/hostedAgent";
   import type { TerminalResume } from "../terminal/sessionLedger";
   import { agentEvents } from "../terminal/agentEvents";
   import { checkTranscripts } from "../terminal/transcripts";
@@ -1986,7 +1986,8 @@
       if (disposed || hostedId !== conversation || nativeSessionId !== terminalId || hostedLive) return;
       const answer = answers.get(conversation) ?? { state: "unknown" as const, reason: "no answer" };
       if (answer.state === "absent") hostedClaude.forget(conversation);
-      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, launcher === "agy" ? "agy" : "claude", answer);
+      const resolvedProvider: AgentProvider = launcher === "agy" ? "agy" : launcher === "codex" ? "codex" : "claude";
+      const resolved = resolveTranscriptAnswer(hostedClaude, conversation, resolvedProvider, answer);
       if (resolved.offer) {
         resumeOffer = resolved.offer;
         offerTerminal = terminalId;
@@ -2079,8 +2080,8 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
-            const provider = launcher === "agy" ? "agy" : "claude";
+          if ((launcher === "claude" || launcher === "agy" || launcher === "codex") && !taskRunId) {
+            const provider: AgentProvider = launcher === "agy" ? "agy" : launcher === "codex" ? "codex" : "claude";
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
               fork,
@@ -2196,11 +2197,17 @@
           stopAgentMeta = agentEvents.subscribeAgentMeta(spawned.id, (meta) => {
             if (disposed || nativeSessionId !== spawned.id) return;
             if (meta.artifact_dir) agentArtifactDir = meta.artifact_dir;
-            if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+            if ((launcher === "claude" || launcher === "agy" || launcher === "codex") && !taskRunId) {
+              const metaProvider: AgentProvider =
+                meta.agent === "agy" || launcher === "agy"
+                  ? "agy"
+                  : meta.agent === "codex" || launcher === "codex"
+                    ? "codex"
+                    : "claude";
               const bound = hostedClaude.bindAgentMeta({
                 terminalId: spawned.id,
                 sessionId: meta.conversation_id,
-                provider: meta.agent === "agy" || launcher === "agy" ? "agy" : "claude",
+                provider: metaProvider,
                 repoPath: workPath,
                 startDir: startDir ?? null,
                 mode: permissionMode,
@@ -3691,7 +3698,7 @@
         }),
   );
   const effectiveProviderSessionId = $derived(
-    liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
+    liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL && hostedId !== CODEX_LAST_SENTINEL ? hostedId : null),
   );
 
   /** Raises the pill for `wake` and re-arms the single-shot auto-wake. */
@@ -4103,7 +4110,7 @@
           <span class="text-textMuted text-meta" data-testid="terminal-resume-unavailable">{transcriptNote}</span>
         {/if}
         {#if resumeOffer}
-          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-resume-claude" onclick={() => void resumeEnded()} title={launcher === "agy" ? (resumeOffer === AGY_CONTINUE_SENTINEL ? "Resume Antigravity's latest conversation in this workspace with --continue" : "Resume this Antigravity conversation with --conversation, in the same directory and permission mode") : launcher === "codex" ? (resumeOffer === CODEX_LAST_SENTINEL ? "Resume Codex's latest conversation in this workspace with resume --last" : "Resume this Codex conversation with codex resume, in the same directory and permission mode") : "Resume this Claude Code conversation with --resume, in the same directory and permission mode"}>
             <RotateCw size={12} /> Resume
           </button>
         {/if}

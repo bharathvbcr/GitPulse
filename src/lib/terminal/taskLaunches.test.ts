@@ -83,10 +83,19 @@ describe("resumed conversations in the task terminal queue", () => {
     expect(get(taskTerminalRequests)).toEqual([]);
   });
 
-  it("refuses a resume Claude Code could not act on", () => {
-    for (const [provider, sessionId] of [["codex", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
+  it("refuses a resume an unsupported launcher or invalid id could not act on, and accepts codex", () => {
+    for (const [provider, sessionId] of [["grok", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""], ["codex", "not-a-uuid"]] as const) {
       expect(() => enqueueTaskTerminal({ runId: "a", repoPath: "/one", provider, title: "First", resume: { sessionId, mode: "edit" } })).toThrow(/resumed/);
     }
+    expect(get(taskTerminalRequests)).toEqual([]);
+
+    enqueueTaskTerminal({ runId: "", repoPath: "/one", provider: "codex", title: "Codex", resume: { sessionId: SESSION, mode: "edit" } });
+    enqueueTaskTerminal({ runId: "", repoPath: "/one", provider: "codex", title: "Codex last", resume: { sessionId: "__codex_last__", mode: null } });
+    expect(get(taskTerminalRequests).map((r) => [r.provider, r.resume?.sessionId])).toEqual([
+      ["codex", SESSION],
+      ["codex", "__codex_last__"],
+    ]);
+    for (const req of [...get(taskTerminalRequests)]) consumeTaskTerminalRequest(req);
     expect(get(taskTerminalRequests)).toEqual([]);
   });
 });

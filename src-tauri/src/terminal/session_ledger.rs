@@ -890,6 +890,7 @@ impl SessionLedger {
             confirm_reopen(&mut guard.entries, &id);
         }
         if changed {
+            resolve_codex_fallbacks(&mut guard.entries);
             self.persist_locked(&guard.entries);
         }
         changed
@@ -936,6 +937,7 @@ impl SessionLedger {
             count += 1;
         }
         if count > 0 || settled {
+            resolve_codex_fallbacks(&mut guard.entries);
             self.persist_locked(&guard.entries);
         }
         count
@@ -1009,6 +1011,7 @@ impl SessionLedger {
             }
         }
         if repaired > 0 {
+            resolve_codex_fallbacks(&mut guard.entries);
             self.persist_locked(&guard.entries);
         }
         repaired
@@ -1125,6 +1128,7 @@ impl SessionLedger {
             };
         }
         if changed {
+            resolve_codex_fallbacks(&mut guard.entries);
             self.persist_locked(&guard.entries);
         }
         changed
@@ -1190,6 +1194,7 @@ impl SessionLedger {
             count += 1;
         }
         if count > 0 {
+            resolve_codex_fallbacks(&mut guard.entries);
             self.persist_locked(&guard.entries);
         }
         *self
@@ -1266,6 +1271,7 @@ impl SessionLedger {
 
     /// Verifies right now whether `row_id` can be reopened (`check_reopen`
     /// with an injected transcript probe for deterministic testing).
+    #[cfg(test)]
     pub(crate) fn check_reopen_with<F>(
         &self,
         row_id: &str,
@@ -1273,6 +1279,19 @@ impl SessionLedger {
     ) -> Result<SessionReopenCheck, String>
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
+    {
+        self.check_reopen_with_cwd(row_id, |prov, sid, _cwd| probe(prov, sid))
+    }
+
+    /// Verifies right now whether `row_id` can be reopened (`check_reopen`
+    /// with an injected `(provider, session_id, cwd)` transcript probe).
+    pub(crate) fn check_reopen_with_cwd<F>(
+        &self,
+        row_id: &str,
+        mut probe: F,
+    ) -> Result<SessionReopenCheck, String>
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
     {
         let mut guard = self
             .state
@@ -1292,11 +1311,12 @@ impl SessionLedger {
                     break;
                 }
                 Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
+                    let row_cwd = Path::new(&row.cwd);
                     let check = conversation::check_session_resumability_with(
                         &row.launcher,
                         row.native_id.as_deref(),
-                        Path::new(&row.cwd),
-                        |prov, sid| probe(prov, sid),
+                        row_cwd,
+                        |prov, sid| probe(prov, sid, row_cwd),
                     );
                     if !check.resumable {
                         if row.last_error != check.reason {
@@ -1325,15 +1345,25 @@ impl SessionLedger {
     pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+        let codex_dirs = conversation::codex_sessions_dirs();
+        self.check_reopen_with_cwd(row_id, |provider, sid, cwd| {
+            probe_with_dirs(&configs, &agy_homes, &codex_dirs, provider, sid, cwd)
         })
     }
 
     /// Projects the durable ledger with an injected transcript probe (for tests).
+    #[cfg(test)]
     pub(crate) fn view_with<F>(&self, mut probe: F) -> SessionLedgerView
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
+    {
+        self.view_with_cwd(|prov, sid, _cwd| probe(prov, sid))
+    }
+
+    /// Projects the durable ledger with a cwd-aware transcript probe.
+    pub(crate) fn view_with_cwd<F>(&self, mut probe: F) -> SessionLedgerView
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
     {
         let mut guard = self
             .state
@@ -1363,8 +1393,8 @@ impl SessionLedger {
         if let Some(err) = &guard.load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
-        // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
-        let mut cache: HashMap<(String, String), conversation::Transcript> = HashMap::new();
+        // Cache repeated (provider, session_id, cwd-for-sentinel) transcript probes within one view build.
+        let mut cache: HashMap<(String, String, String), conversation::Transcript> = HashMap::new();
         // One offer per conversation: the newest row of any state wins, and a
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
@@ -1418,16 +1448,23 @@ impl SessionLedger {
                         continue;
                     }
                     let offer = project_valid_row(row, |prov, sid| {
+                        let row_cwd = Path::new(&row.cwd);
                         conversation::check_session_resumability_with(
                             prov,
                             Some(sid),
-                            Path::new(&row.cwd),
+                            row_cwd,
                             |p, s| {
-                                let key = (p.to_owned(), s.to_owned());
+                                let cwd_key =
+                                    if p == "codex" && s == terminal_command::CODEX_LAST_SENTINEL {
+                                        row.cwd.clone()
+                                    } else {
+                                        String::new()
+                                    };
+                                let key = (p.to_owned(), s.to_owned(), cwd_key);
                                 if let Some(hit) = cache.get(&key) {
                                     return clone_transcript(hit);
                                 }
-                                let fresh = probe(p, s);
+                                let fresh = probe(p, s, row_cwd);
                                 cache.insert(key, clone_transcript(&fresh));
                                 fresh
                             },
@@ -1454,7 +1491,10 @@ impl SessionLedger {
     pub fn view(&self) -> SessionLedgerView {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        let codex_dirs = conversation::codex_sessions_dirs();
+        self.view_with_cwd(|provider, sid, cwd| {
+            probe_with_dirs(&configs, &agy_homes, &codex_dirs, provider, sid, cwd)
+        })
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
@@ -1511,11 +1551,19 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
 fn probe_with_dirs(
     configs: &conversation::ClaudeConfigDirs,
     agy_homes: &[PathBuf],
+    codex_dirs: &[PathBuf],
     provider: &str,
     sid: &str,
+    cwd: &Path,
 ) -> conversation::Transcript {
     if provider == "agy" || provider == "antigravity" {
         conversation::search_antigravity_homes(agy_homes, sid)
+    } else if provider == "codex" {
+        if sid == terminal_command::CODEX_LAST_SENTINEL {
+            conversation::search_codex_sessions_for_cwd(codex_dirs, cwd)
+        } else {
+            conversation::search_codex_sessions(codex_dirs, sid)
+        }
     } else {
         conversation::search_claude_configs(configs, sid)
     }
@@ -1624,10 +1672,13 @@ fn is_offer_end_state(state: SessionEndState) -> bool {
 }
 
 /// The conversation a row belongs to: its launcher and native id. The agy
-/// "continue" sentinel names no conversation, so it has no key.
+/// "continue" and codex "last" sentinels name no specific conversation, so
+/// they have no key.
 fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
     let native = row.native_id.as_deref()?;
-    if native == terminal_command::AGY_CONTINUE_SENTINEL {
+    if native == terminal_command::AGY_CONTINUE_SENTINEL
+        || native == terminal_command::CODEX_LAST_SENTINEL
+    {
         return None;
     }
     Some((row.launcher.clone(), native.to_owned()))
@@ -1636,6 +1687,77 @@ fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
 fn ensure_agy_fallback(row: &mut StoredRow) {
     if row.launcher == "agy" && row.native_id.is_none() {
         row.native_id = Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned());
+    }
+}
+
+fn resolve_codex_fallbacks(entries: &mut [Entry]) {
+    let codex_dirs = conversation::codex_sessions_dirs();
+    resolve_codex_fallbacks_in(entries, &codex_dirs);
+}
+
+/// For any interrupted Codex row that exited or crashed before reporting its
+/// thread UUID, tries to match the newest Codex rollout `session_meta` file
+/// for its working directory and launch time window (excluding UUIDs already
+/// bound to other rows). If none matches and exactly one interrupted Codex
+/// row without a UUID exists in that directory, falls back to
+/// [`terminal_command::CODEX_LAST_SENTINEL`].
+fn resolve_codex_fallbacks_in(entries: &mut [Entry], codex_dirs: &[PathBuf]) {
+    let mut claimed_uuids: HashSet<String> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Valid(row) if row.launcher == "codex" => row
+                .native_id
+                .as_deref()
+                .filter(|id| terminal_command::is_canonical_uuid(id))
+                .map(str::to_ascii_lowercase),
+            _ => None,
+        })
+        .collect();
+
+    // First pass: match rollout files by cwd + launch window.
+    for entry in entries.iter_mut().rev() {
+        let Entry::Valid(row) = entry else { continue };
+        if row.launcher != "codex"
+            || row.withdrawn
+            || row.native_id.is_some()
+            || !is_offer_end_state(row.end_state)
+        {
+            continue;
+        }
+        if let Some(matched) = conversation::latest_codex_session_for(
+            codex_dirs,
+            Path::new(&row.cwd),
+            row.started_at,
+            row.ended_at,
+            &claimed_uuids,
+        ) {
+            claimed_uuids.insert(matched.clone());
+            row.native_id = Some(matched);
+        }
+    }
+
+    // Second pass: count remaining unmatched interrupted Codex rows per cwd.
+    let mut unmatched_by_cwd: HashMap<String, usize> = HashMap::new();
+    for entry in entries.iter() {
+        let Entry::Valid(row) = entry else { continue };
+        if row.launcher == "codex"
+            && !row.withdrawn
+            && row.native_id.is_none()
+            && is_offer_end_state(row.end_state)
+        {
+            *unmatched_by_cwd.entry(row.cwd.clone()).or_insert(0) += 1;
+        }
+    }
+    for entry in entries.iter_mut() {
+        let Entry::Valid(row) = entry else { continue };
+        if row.launcher == "codex"
+            && !row.withdrawn
+            && row.native_id.is_none()
+            && is_offer_end_state(row.end_state)
+            && unmatched_by_cwd.get(&row.cwd).copied() == Some(1)
+        {
+            row.native_id = Some(terminal_command::CODEX_LAST_SENTINEL.to_owned());
+        }
     }
 }
 
@@ -1655,6 +1777,9 @@ fn normalize_launcher(raw: &str) -> String {
 fn sanitize_native_id(launcher: &str, native_id: Option<&str>) -> Option<String> {
     let sid = native_id.map(str::trim).filter(|s| !s.is_empty())?;
     if launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL {
+        return Some(sid.to_owned());
+    }
+    if launcher == "codex" && sid == terminal_command::CODEX_LAST_SENTINEL {
         return Some(sid.to_owned());
     }
     if terminal_command::is_canonical_uuid(sid) {
@@ -3566,5 +3691,156 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn codex_session_ledger_recovery_and_sentinel_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let codex_root = tempfile::tempdir().unwrap();
+        let day_dir = codex_root.path().join("2026").join("12").join("10");
+        fs::create_dir_all(&day_dir).unwrap();
+
+        let rollout_id = "019d6f12-3456-7890-abcd-ef1234567890";
+        let rollout_path = day_dir.join(format!("rollout-2026-12-10T09-00-00-{rollout_id}.jsonl"));
+        fs::write(
+            &rollout_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_meta",
+                    "payload": {
+                        "id": rollout_id,
+                        "cwd": cwd.path().to_string_lossy(),
+                        "timestamp": "2026-12-10T09:00:00Z"
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let mtime_ms = fs::metadata(&rollout_path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        // 1. Codex session that crashed before reporting UUID matches newest rollout by (cwd, window).
+        let ledger = SessionLedger::open(dir.path().join("ledger-1.jsonl"));
+        let row_id = ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-codex-1".into(),
+            launcher: "codex".into(),
+            native_id: None,
+            repo_path: cwd.path().to_string_lossy().into_owned(),
+            start_dir: None,
+            cwd: cwd.path().to_string_lossy().into_owned(),
+            mode: Some("edit".into()),
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        assert!(!row_id.is_empty());
+        {
+            let mut guard = ledger.state.lock().unwrap();
+            for entry in &mut guard.entries {
+                if let Entry::Valid(r) = entry {
+                    r.started_at = mtime_ms - 1_000;
+                    r.end_state = SessionEndState::Lost;
+                    r.ended_at = Some(mtime_ms + 1_000);
+                }
+            }
+            resolve_codex_fallbacks_in(&mut guard.entries, &[codex_root.path().to_path_buf()]);
+        }
+        let view = ledger.view_with_cwd(|prov, sid, _c| {
+            if prov == "codex" && sid == rollout_id {
+                conversation::Transcript::Found
+            } else {
+                conversation::Transcript::Absent
+            }
+        });
+        assert_eq!(view.offers.len(), 1);
+        assert_eq!(view.offers[0].native_id.as_deref(), Some(rollout_id));
+        assert!(view.offers[0].resumable);
+
+        // 2. Single unambiguous Codex session with no rollout in launch window falls back to CODEX_LAST_SENTINEL,
+        //    and is only resumable when the disk transcript probe returns Found.
+        let empty_codex_root = tempfile::tempdir().unwrap();
+        let ledger2 = SessionLedger::open(dir.path().join("ledger-2.jsonl"));
+        ledger2.record_spawn(NewSessionRow {
+            terminal_id: "term-codex-2".into(),
+            launcher: "codex".into(),
+            native_id: None,
+            repo_path: cwd.path().to_string_lossy().into_owned(),
+            start_dir: None,
+            cwd: cwd.path().to_string_lossy().into_owned(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        {
+            let mut guard = ledger2.state.lock().unwrap();
+            for entry in &mut guard.entries {
+                if let Entry::Valid(r) = entry {
+                    r.started_at = mtime_ms - 1_000;
+                    r.end_state = SessionEndState::Lost;
+                    r.ended_at = Some(mtime_ms + 1_000);
+                }
+            }
+            resolve_codex_fallbacks_in(
+                &mut guard.entries,
+                &[empty_codex_root.path().to_path_buf()],
+            );
+        }
+        let sentinel = crate::workbench::terminal_command::CODEX_LAST_SENTINEL;
+        let view_absent = ledger2.view_with_cwd(|_prov, _sid, _c| conversation::Transcript::Absent);
+        assert_eq!(view_absent.offers[0].native_id.as_deref(), Some(sentinel));
+        assert!(
+            !view_absent.offers[0].resumable,
+            "CODEX_LAST_SENTINEL must fail disk verification when transcript is absent"
+        );
+        let view_found = ledger2.view_with_cwd(|prov, sid, _c| {
+            if prov == "codex" && sid == sentinel {
+                conversation::Transcript::Found
+            } else {
+                conversation::Transcript::Absent
+            }
+        });
+        assert!(view_found.offers[0].resumable);
+
+        // 3. Two interrupted Codex sessions in the same cwd without UUIDs: ambiguous, neither gets sentinel.
+        let ledger3 = SessionLedger::open(dir.path().join("ledger-3.jsonl"));
+        for i in 0..2 {
+            ledger3.record_spawn(NewSessionRow {
+                terminal_id: format!("term-codex-ambig-{i}"),
+                launcher: "codex".into(),
+                native_id: None,
+                repo_path: cwd.path().to_string_lossy().into_owned(),
+                start_dir: None,
+                cwd: cwd.path().to_string_lossy().into_owned(),
+                mode: None,
+                reopen_row_id: None,
+                parent_row_id: None,
+            });
+        }
+        {
+            let mut guard = ledger3.state.lock().unwrap();
+            for (i, entry) in guard.entries.iter_mut().enumerate() {
+                if let Entry::Valid(r) = entry {
+                    r.started_at = mtime_ms - 1_000 + i as u64;
+                    r.end_state = SessionEndState::Lost;
+                    r.ended_at = Some(mtime_ms + 1_000);
+                }
+            }
+            resolve_codex_fallbacks_in(
+                &mut guard.entries,
+                &[empty_codex_root.path().to_path_buf()],
+            );
+        }
+        let view_ambig = ledger3.view_with_cwd(|_prov, _sid, _c| conversation::Transcript::Found);
+        assert_eq!(view_ambig.offers.len(), 2);
+        assert!(view_ambig
+            .offers
+            .iter()
+            .all(|o| o.native_id.is_none() && !o.resumable));
     }
 }

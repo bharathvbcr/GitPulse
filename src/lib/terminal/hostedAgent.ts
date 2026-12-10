@@ -12,7 +12,7 @@ import { isSessionId } from "./tabs";
  * storage, so a tab ended by an external signal can be resumed.
  */
 
-export type AgentProvider = "claude" | "agy";
+export type AgentProvider = "claude" | "agy" | "codex";
 
 /** Flags that already say which conversation a launch is. */
 const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
@@ -80,7 +80,7 @@ export function withSessionId(
     const sessionId = namedSessionId(given, ["--resume", "-r", "--session-id", "--conversation"]);
     return { args: [...given], sessionId };
   }
-  if (provider === "agy") {
+  if (provider === "agy" || provider === "codex") {
     return { args: [...given], sessionId: null };
   }
   const sessionId = newId().toLowerCase();
@@ -112,6 +112,7 @@ export interface HostedAgent {
 export type HostedClaude = HostedAgent;
 
 export const AGY_CONTINUE_SENTINEL = "__agy_continue__";
+export const CODEX_LAST_SENTINEL = "__codex_last__";
 
 /** Spawn plan decided by `conversationForStart` without frontend CLI flags. */
 export interface ConversationSpawnPlan {
@@ -163,7 +164,7 @@ export function conversationForStart(
   }
   if (start.resumeId) {
     const sessionId =
-      start.resumeId === AGY_CONTINUE_SENTINEL
+      start.resumeId === AGY_CONTINUE_SENTINEL || start.resumeId === CODEX_LAST_SENTINEL
         ? null
         : isSessionId(start.resumeId)
           ? start.resumeId.toLowerCase()
@@ -207,7 +208,7 @@ export function readHostedAgent(raw: unknown): HostedAgent | null {
   const sessionId = typeof r.sessionId === "string" && isSessionId(r.sessionId) ? r.sessionId.toLowerCase() : null;
   const repoPath = text(r.repoPath, 4096);
   if (!sessionId || !repoPath || typeof r.startedAt !== "number" || !Number.isFinite(r.startedAt)) return null;
-  const provider: AgentProvider = r.provider === "agy" ? "agy" : "claude";
+  const provider: AgentProvider = r.provider === "agy" ? "agy" : r.provider === "codex" ? "codex" : "claude";
   return {
     sessionId,
     provider,
@@ -304,7 +305,7 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
       const existing = records.get(sessionId);
       const next: HostedAgent = {
         sessionId,
-        provider: meta.provider === "agy" ? "agy" : "claude",
+        provider: meta.provider === "agy" ? "agy" : meta.provider === "codex" ? "codex" : "claude",
         terminalId,
         repoPath,
         startDir: text(meta.startDir, 4096),
@@ -426,7 +427,9 @@ export function resolveTranscriptAnswer(
       note:
         provider === "agy"
           ? "Antigravity saved no conversation for this session, so there is nothing to resume."
-          : "Claude Code saved no conversation for this session, so there is nothing to resume.",
+          : provider === "codex"
+            ? "Codex saved no conversation for this session, so there is nothing to resume."
+            : "Claude Code saved no conversation for this session, so there is nothing to resume.",
     };
   }
   return {

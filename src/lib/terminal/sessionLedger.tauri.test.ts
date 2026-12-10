@@ -180,3 +180,56 @@ describe("a failed reopen check keeps the row listed with its error", () => {
     expect(stored.find((o) => o.row_id === "a")?.last_error).toBeNull();
   });
 });
+
+describe("reopenSessionLedgerOffer for Codex", () => {
+  it("enqueues a Codex resume request for both canonical UUIDs and __codex_last__", async () => {
+    const enqueued: unknown[] = [];
+    const repo = {
+      showRepositorySurface: vi.fn(),
+      snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/r" }], activeTabId: "tab-1" }),
+      activateTab: vi.fn(async () => {}),
+      openRepo: vi.fn(async () => true),
+      setTerminalOpen: vi.fn(),
+      identity: { caseInsensitive: false },
+    };
+
+    const uuidOffer = offer({
+      row_id: "codex-uuid",
+      launcher: "codex",
+      native_id: "019d6f12-3456-7890-abcd-ef1234567890",
+      mode: "edit",
+    });
+    const uuidResult = await reopenSessionLedgerOffer(uuidOffer, {
+      check: async () => ({ offer: uuidOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(uuidResult.reopened).toBe(true);
+
+    const lastOffer = offer({
+      row_id: "codex-last",
+      launcher: "codex",
+      native_id: "__codex_last__",
+      mode: null,
+    });
+    const lastResult = await reopenSessionLedgerOffer(lastOffer, {
+      check: async () => ({ offer: lastOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(lastResult.reopened).toBe(true);
+
+    expect(enqueued).toEqual([
+      expect.objectContaining({
+        provider: "codex",
+        repoPath: "/r",
+        resume: { sessionId: "019d6f12-3456-7890-abcd-ef1234567890", mode: "edit", ledgerRowId: "codex-uuid" },
+      }),
+      expect.objectContaining({
+        provider: "codex",
+        repoPath: "/r",
+        resume: { sessionId: "__codex_last__", mode: null, ledgerRowId: "codex-last" },
+      }),
+    ]);
+  });
+});

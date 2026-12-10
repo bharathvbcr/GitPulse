@@ -92,10 +92,13 @@ const MAX_STOP_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 /// The top-level fields `HookInput::from_value` reads. A field added there and
 /// not here is read as empty; `the_walk_reads_what_a_whole_parse_reads` fails
 /// on it.
-pub(super) const KEPT_FIELDS: [&str; 32] = [
+pub(super) const KEPT_FIELDS: [&str; 36] = [
     "hook_event_name",
+    "type",
     "session_id",
     "conversationId",
+    "thread-id",
+    "thread_id",
     "cwd",
     "workspace_roots",
     "workspaceRoots",
@@ -111,6 +114,7 @@ pub(super) const KEPT_FIELDS: [&str; 32] = [
     "notification_type",
     "agent_id",
     "last_assistant_message",
+    "last-assistant-message",
     "finalModelOutput",
     "error",
     "error_details",

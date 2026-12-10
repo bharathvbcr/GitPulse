@@ -24,7 +24,7 @@
 //! A required signal that could not be read makes it [`SessionActivity::Unknown`],
 //! never idle and never busy: a terminal that has been quiet proves nothing
 //! on its own (an agent thinks silently), and an agent that reports no state
-//! (Codex, a session without GitPulse's hooks) cannot be called idle.
+//! (a session without GitPulse's hooks) cannot be called idle.
 //!
 //! # Parking is a click, never a rule
 //!
@@ -142,7 +142,10 @@ pub fn waiting_from_standing(
     standing_event: Option<&str>,
     standing_age_ms: u64,
 ) -> Waiting {
-    if !matches!(kind, AgentKind::Claude | AgentKind::Antigravity) {
+    if !matches!(
+        kind,
+        AgentKind::Claude | AgentKind::Antigravity | AgentKind::Codex
+    ) {
         return Waiting::Unknown(format!(
             "{} reports no waiting state to Waylode",
             kind.name()
@@ -170,6 +173,7 @@ pub fn park_blocker(
     let provider = match kind {
         AgentKind::Claude => "claude",
         AgentKind::Antigravity => "agy",
+        AgentKind::Codex => "codex",
         _ => {
             return Some(format!(
                 "{} sessions cannot be resumed from Waylode",
@@ -206,6 +210,7 @@ pub fn tab_blocker(
     let expected = match kind {
         AgentKind::Claude => "claude",
         AgentKind::Antigravity => "agy",
+        AgentKind::Codex => "codex",
         // Refused for its own reason by `park_blocker`.
         _ => return None,
     };

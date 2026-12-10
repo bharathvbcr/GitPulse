@@ -637,6 +637,14 @@ pub(crate) fn launch_flags(
         let hooks = claude_hook::settings_hooks(binary)?;
         merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
     }
+    if options.notify && provider == "codex" {
+        if let Some(binary) = options.hook {
+            if let Ok(encoded) = serde_json::to_string(&binary.to_string_lossy()) {
+                flags.push("-c".to_owned());
+                flags.push(format!("notify=[{encoded},\"notify\",\"codex\"]"));
+            }
+        }
+    }
     Ok(flags)
 }
 
@@ -819,10 +827,18 @@ pub(crate) fn apply_isolation_posture(
                     merge_settings_value_into_args(&mut updated, key, value)?;
                 }
             } else if !strategy.extra_args.is_empty() {
-                let insert_at = updated
-                    .iter()
-                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
-                    .unwrap_or(0);
+                let is_codex = provider.map(str::trim) == Some("codex");
+                let insert_at = if is_codex {
+                    updated
+                        .iter()
+                        .position(|arg| arg == "resume" || arg == "--")
+                        .unwrap_or(0)
+                } else {
+                    updated
+                        .iter()
+                        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                        .unwrap_or(0)
+                };
                 for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
                     updated.insert(insert_at + offset, flag);
                 }
@@ -921,6 +937,12 @@ pub(crate) fn is_canonical_uuid(id: &str) -> bool {
 /// [`resume`] into `agy --continue --add-dir <checkout>`.
 pub const AGY_CONTINUE_SENTINEL: &str = "__agy_continue__";
 
+/// Sentinel session id recorded when a single unambiguous Codex session in a
+/// directory exited on a signal or app quit before reporting a thread UUID and
+/// no rollout file could be matched by time window, resolved by [`resume`]
+/// into `codex resume --last`.
+pub const CODEX_LAST_SENTINEL: &str = "__codex_last__";
+
 /// The provider-specific flag pair that assigns a *fresh* conversation id
 /// ahead of launch (`claude --session-id <uuid>`).
 ///
@@ -993,6 +1015,17 @@ pub fn resume(provider: &str, session_id: &str, checkout: &Path) -> Result<Vec<S
                 ));
             }
             Ok(vec!["--conversation".into(), sid.to_ascii_lowercase()])
+        }
+        "codex" => {
+            if sid == CODEX_LAST_SENTINEL {
+                return Ok(vec!["resume".into(), "--last".into()]);
+            }
+            if !is_canonical_uuid(sid) {
+                return Err(format!(
+                    "Codex resume requires a canonical session UUID, got {sid:?}."
+                ));
+            }
+            Ok(vec!["resume".into(), sid.to_ascii_lowercase()])
         }
         _ => Err(format!(
             "Provider {provider:?} does not support resuming conversations from Waylode."
@@ -4092,7 +4125,14 @@ mod hook_launch_tests {
             super::resume("agy", super::AGY_CONTINUE_SENTINEL, repo).unwrap(),
             vec!["--continue", "--add-dir", "/tmp/repo"]
         );
-        assert!(super::resume("codex", SID, repo).is_err());
+        assert_eq!(
+            super::resume("codex", SID, repo).unwrap(),
+            vec!["resume", SID]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_LAST_SENTINEL, repo).unwrap(),
+            vec!["resume", "--last"]
+        );
         assert!(super::resume("grok", SID, repo).is_err());
         assert!(super::resume("", SID, repo).is_err());
         assert!(super::resume("claude", "not-a-uuid", repo).is_err());
@@ -4491,5 +4531,81 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn codex_resume_and_subcommand_flag_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let uuid = "019d6f12-3456-7890-abcd-ef1234567890";
+
+        assert_eq!(
+            super::resume("codex", uuid, dir.path()).unwrap(),
+            vec!["resume".to_owned(), uuid.to_owned()]
+        );
+        assert_eq!(
+            super::resume("codex", super::CODEX_LAST_SENTINEL, dir.path()).unwrap(),
+            vec!["resume".to_owned(), "--last".to_owned()]
+        );
+        assert!(super::resume("codex", "not-a-uuid", dir.path()).is_err());
+
+        // Global flags (permission mode, notify config, isolation sandbox) must precede `resume`.
+        let options = LaunchOptions {
+            notify: true,
+            hook: Some(Path::new("/bin/waylode-hook")),
+            ..Default::default()
+        };
+        let argv = super::interactive_args_with(
+            Some("codex"),
+            Some("edit"),
+            false,
+            &options,
+            dir.path(),
+            Some(uuid),
+            None,
+            false,
+            Some(vec!["--".to_owned(), "keep going".to_owned()]),
+            crate::workbench::conversation::ClaudeConfigDirs::default,
+        )
+        .unwrap()
+        .unwrap();
+        let resume_idx = argv.iter().position(|a| a == "resume").unwrap();
+        let notify_idx = argv.iter().position(|a| a == "-c").unwrap();
+        let approval_idx = argv.iter().position(|a| a == "--ask-for-approval").unwrap();
+        assert!(
+            approval_idx < resume_idx,
+            "permission flag before resume: {argv:?}"
+        );
+        assert!(
+            notify_idx < resume_idx,
+            "notify flag before resume: {argv:?}"
+        );
+        assert!(
+            argv.iter()
+                .any(|a| a == r#"notify=["/bin/waylode-hook","notify","codex"]"#),
+            "expected Codex notify hook config in argv: {argv:?}"
+        );
+        assert_eq!(argv[resume_idx + 1], uuid);
+        assert_eq!(argv[resume_idx + 2], "--");
+        assert_eq!(argv[resume_idx + 3], "keep going");
+
+        let policy = crate::isolation::IsolationPolicy {
+            posture: crate::isolation::IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let (isolated_argv, _) = super::apply_isolation_posture(
+            Some("codex"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(argv),
+        )
+        .unwrap();
+        let isolated = isolated_argv.unwrap();
+        let sandbox_idx = isolated.iter().position(|a| a == "--sandbox").unwrap();
+        let resume_idx_after = isolated.iter().position(|a| a == "resume").unwrap();
+        assert!(
+            sandbox_idx < resume_idx_after,
+            "isolation --sandbox must precede `resume` subcommand: {isolated:?}"
+        );
     }
 }

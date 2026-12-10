@@ -460,6 +460,7 @@ impl HookInput {
         let hook_event_name = first_non_empty([
             string_at(Some(value), "hook_event_name"),
             string_at(Some(value), "hookEventName"),
+            string_at(Some(value), "type"),
         ]);
         let session_id = first_non_empty([
             string_at(Some(value), "session_id"),
@@ -467,6 +468,9 @@ impl HookInput {
             // Cursor names the conversation `conversation_id` on every hook;
             // only `sessionStart` also carries `session_id`.
             string_at(Some(value), "conversation_id"),
+            // Codex CLI notify payloads carry `thread-id` (or `thread_id`).
+            string_at(Some(value), "thread-id"),
+            string_at(Some(value), "thread_id"),
         ]);
         let tool_name = first_non_empty([
             string_at(Some(value), "tool_name"),
@@ -480,6 +484,7 @@ impl HookInput {
         let message = string_at(Some(value), "message");
         let last_assistant_message = first_non_empty([
             string_at(Some(value), "last_assistant_message"),
+            string_at(Some(value), "last-assistant-message"),
             string_at(Some(value), "finalModelOutput"),
         ]);
         let tool_use_id = first_non_empty([
@@ -5476,6 +5481,10 @@ fn report_agent_session_meta(repo_root: &str, input: &HookInput) {
             .is_some_and(|kind| kind == "agy")
     {
         "agy"
+    } else if crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV)
+        .is_some_and(|kind| kind == "codex")
+    {
+        "codex"
     } else {
         "claude"
     };
@@ -6763,6 +6772,17 @@ fn socket_path_from_env() -> Option<std::path::PathBuf> {
     }
 }
 
+/// Maps a Codex CLI `notify` payload's `type` field (`hook_event_name`) to the
+/// corresponding Waylode bridge event name.
+fn codex_notify_event_name(input: &HookInput) -> &'static str {
+    match input.hook_event_name.trim() {
+        "approval-requested" | "permission-requested" | "permission_prompt" => "permission_prompt",
+        "idle" | "idle_prompt" | "waiting" => "idle_prompt",
+        "error" | "turn-failed" => "error",
+        _ => "turn_finished",
+    }
+}
+
 /// [`run_notify_within`] with the transport's availability and the path lookup
 /// passed in, so a macOS test can drive the order that matters on Windows: the
 /// transport is checked before the path is resolved.
@@ -6776,7 +6796,13 @@ fn run_notify_with(
     transport_available: bool,
     resolve_socket: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Result<HookOutput, HookError> {
-    let Some(event) = argument.and_then(crate::alerts::bridge::event) else {
+    let is_codex = argument == Some("codex");
+    let effective_arg = if is_codex {
+        Some(codex_notify_event_name(input))
+    } else {
+        argument
+    };
+    let Some(event) = effective_arg.and_then(crate::alerts::bridge::event) else {
         // An Err rather than silence: an unknown reason means the plugin
         // manifest and this binary have drifted, which is exactly the kind of
         // mismatch that otherwise presents as "notifications stopped working".
@@ -6803,7 +6829,7 @@ fn run_notify_with(
     // transport the answer is "unsupported" whatever the path, and a missing
     // configuration directory must not turn it into a warning.
     let path = notify_outcome::socket_for_send(transport_available, resolve_socket)?;
-    let payload = notify_payload(event, input);
+    let payload = notify_payload_for_agent(event, input, is_codex.then_some("codex"));
     // Detached at the deadline. A hook the host is waiting on must not be held
     // by a socket that is not answering, and the report is worth nothing late.
     let send_budget = send_budget.unwrap_or_else(|| notify_input::budgets_for(event.name).1);
@@ -6993,20 +7019,33 @@ fn clip(text: &str, bytes: usize) -> &str {
 }
 
 /// The JSON one report carries, matching `alerts::bridge::parse_report`.
+#[cfg(test)]
 fn notify_payload(event: &crate::alerts::bridge::Event, input: &HookInput) -> String {
-    let agent = match crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV) {
-        Some(kind)
-            if crate::alerts::bridge::AGENTS
-                .iter()
-                .any(|(name, _)| *name == kind) =>
-        {
-            kind
+    notify_payload_for_agent(event, input, None)
+}
+
+fn notify_payload_for_agent(
+    event: &crate::alerts::bridge::Event,
+    input: &HookInput,
+    explicit_agent: Option<&str>,
+) -> String {
+    let agent = if let Some(explicit) = explicit_agent {
+        explicit.to_string()
+    } else {
+        match crate::env_compat::var_compat(AGENT_KIND_ENV, LEGACY_AGENT_KIND_ENV) {
+            Some(kind)
+                if crate::alerts::bridge::AGENTS
+                    .iter()
+                    .any(|(name, _)| *name == kind) =>
+            {
+                kind
+            }
+            // Nothing authoritative. Antigravity and Cursor identify themselves in
+            // their payloads; otherwise Claude Code is the default host.
+            _ if input.is_antigravity() => "agy".to_string(),
+            _ if input.is_cursor => "cursor".to_string(),
+            _ => "claude".to_string(),
         }
-        // Nothing authoritative. Antigravity and Cursor identify themselves in
-        // their payloads; otherwise Claude Code is the default host.
-        _ if input.is_antigravity() => "agy".to_string(),
-        _ if input.is_cursor => "cursor".to_string(),
-        _ => "claude".to_string(),
     };
     let mut report = serde_json::Map::new();
     report.insert("v".into(), json!(crate::alerts::bridge::PROTOCOL_VERSION));
@@ -15116,6 +15155,38 @@ done
             assert!(obj_resolve.get("message").is_none());
             assert_eq!(obj_resolve["hook_event"], "PostToolUse");
             assert_eq!(antigravity_event_for("stop-or-notify"), "Stop");
+        }
+
+        #[test]
+        fn codex_notify_payload_parses_thread_id_and_emits_codex_bridge_report() {
+            let serial = crate::test_support::env::env_serial();
+            let _env = crate::test_support::env::bind_env(&serial)
+                .set(crate::alerts::bridge::SESSION_ENV, "term-codex-notify-1")
+                .remove(AGENT_KIND_ENV);
+
+            let codex_uuid = "019d6f12-3456-7890-abcd-ef1234567890";
+            let input = parse_input(
+                &json!({
+                    "type": "agent-turn-complete",
+                    "thread-id": codex_uuid,
+                    "cwd": "/tmp/ws",
+                    "last-assistant-message": "All checks passed",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(input.session_id, codex_uuid);
+            assert_eq!(input.hook_event_name, "agent-turn-complete");
+            assert_eq!(codex_notify_event_name(&input), "turn_finished");
+
+            let ev = crate::alerts::bridge::event(codex_notify_event_name(&input)).unwrap();
+            let wire = notify_payload_for_agent(ev, &input, Some("codex"));
+            let obj: Value = serde_json::from_str(&wire).unwrap();
+            assert_eq!(obj["agent"], "codex");
+            let parsed = crate::alerts::bridge::parse_report(wire.as_bytes()).unwrap();
+            assert_eq!(parsed.provider_session_id.as_deref(), Some(codex_uuid));
+            assert_eq!(parsed.event.as_deref(), Some("turn_finished"));
+            assert_eq!(parsed.detail.as_deref(), Some("All checks passed"));
         }
 
         #[test]
