@@ -1,3 +1,14 @@
+<script module lang="ts">
+  export interface TreeItemMeta {
+    id: string;
+    level: number;
+    setSize: number;
+    posInSet: number;
+    selected: boolean;
+    expanded?: boolean;
+  }
+</script>
+
 <script lang="ts" generics="T">
   /**
    * Headless accessible tree primitive integrated with `VirtualList`.
@@ -23,15 +34,6 @@
   } from "../../sidebar/rowWindow";
   import VirtualList from "../VirtualList.svelte";
   import type { VirtualWindow } from "../../dom/virtualWindow";
-
-  export interface TreeItemMeta {
-    id: string;
-    level: number;
-    setSize: number;
-    posInSet: number;
-    selected: boolean;
-    expanded?: boolean;
-  }
 
   interface Props {
     /** Flattened tree items to virtualize. Omit when the rows are windowed (`itemCount` + `itemAt`). */
