@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * Run the headless build's own tests, and fail if none of them ran.
+ * Build the headless binaries and run the headless integration tests from the
+ * standalone `crates/waylode-headless-tests` package, failing if any
+ * headless-only test did not execute.
  *
  * `check:headless` only compiles the headless binaries. The behaviour that
  * exists solely in that build (`waylode-mcp trust`, the refusal that names it,
@@ -9,16 +11,17 @@
  * and so is compiled by no default-feature test run, and by
  * `tests/headless_wiring_process.rs`, which pins what the real binaries tell a
  * person on a host with no app. `mcp_stdio` rides along because the one-shot
- * CLI is the same binary. The library's own test target does not compile
- * without the `gui` feature, so these integration tests are the headless
- * coverage there is. A cfg flip that left the
- * module empty would still print "test result: ok", so this reads the executed
- * list and requires at least one `headless_build::` test to appear in it.
+ * CLI is the same binary. Running those tests from
+ * `crates/waylode-headless-tests` avoids `src-tauri/Cargo.toml`'s desktop
+ * `[dev-dependencies]` (`tauri`, `tao`, `wry`, Linux `gtk`), so headless Linux
+ * hosts need zero GTK3 or WebKit2GTK headers. A cfg flip that left the module
+ * empty would still print "test result: ok", so this reads the executed list
+ * and requires every `HEADLESS_ONLY` marker to appear in it.
  *
  * It builds into its own target subdirectory (see `headlessTargetDir`), so it
  * cannot replace the binaries a concurrent default-feature `cargo test` execs.
  *
- * Exit codes: 0 passed · 1 the tests failed, or none of the headless tests ran
+ * Exit codes: 0 passed · 1 the build/tests failed, or none of the headless tests ran
  * · 2 the check could not run (cargo missing or the child outlived its timeout)
  */
 import { spawn } from "node:child_process";
@@ -41,13 +44,29 @@ export const HEADLESS_ONLY = [
   "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
 ];
 
-/** The one command, shared with the contract test that pins it against the workflow. */
-export const CARGO_ARGS = [
-  "test",
+/** Step 1: compile the four headless binaries with `--no-default-features`. */
+export const BUILD_CARGO_ARGS = [
+  "build",
   "--manifest-path",
   "src-tauri/Cargo.toml",
   "--locked",
   "--no-default-features",
+  "--bin",
+  "waylode-hook",
+  "--bin",
+  "waylode-mcp",
+  "--bin",
+  "wayloded",
+  "--bin",
+  "waylode-ptyd",
+];
+
+/** Step 2: run the headless process integration tests from the GTK-free test crate. */
+export const CARGO_ARGS = [
+  "test",
+  "--manifest-path",
+  "crates/waylode-headless-tests/Cargo.toml",
+  "--locked",
   "--test",
   "trust_cli_process",
   "--test",
@@ -77,6 +96,27 @@ export function headlessTargetDir(env = process.env) {
   const explicit = env.CARGO_TARGET_DIR;
   const base = explicit ? path.resolve(REPO_ROOT, explicit) : path.join(REPO_ROOT, "src-tauri", "target");
   return path.join(base, "headless");
+}
+
+/**
+ * Explicit paths to the compiled headless binaries under `targetDir[/<triple>]/debug`,
+ * passed via environment variables to `crates/waylode-headless-tests`.
+ *
+ * @param {string} targetDir
+ * @param {NodeJS.Platform} [platform]
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {Record<string, string>}
+ */
+export function headlessBinaryPaths(targetDir, platform = process.platform, env = process.env) {
+  const ext = platform === "win32" ? ".exe" : "";
+  const target = env.CARGO_BUILD_TARGET?.trim();
+  const binDir = target ? path.join(targetDir, target, "debug") : path.join(targetDir, "debug");
+  return {
+    WAYLODE_TEST_MCP_BIN: path.join(binDir, `waylode-mcp${ext}`),
+    WAYLODE_TEST_HOOK_BIN: path.join(binDir, `waylode-hook${ext}`),
+    WAYLODE_TEST_WAYLODED_BIN: path.join(binDir, `wayloded${ext}`),
+    WAYLODE_TEST_PTYD_BIN: path.join(binDir, `waylode-ptyd${ext}`),
+  };
 }
 
 /**
@@ -116,40 +156,38 @@ export function judge(run) {
 }
 
 /**
- * The environment the cargo child runs with: the caller's, with the target dir
- * moved to the headless one. `main` spawns with exactly this.
+ * The environment the cargo children run with: the caller's, with the target
+ * dir moved to the headless one and explicit paths to the headless binaries.
+ * `main` spawns with exactly this.
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {NodeJS.ProcessEnv}
  */
 export function cargoEnv(env = process.env) {
-  return { ...env, CARGO_TARGET_DIR: headlessTargetDir(env) };
+  const targetDir = headlessTargetDir(env);
+  return {
+    ...env,
+    CARGO_TARGET_DIR: targetDir,
+    ...headlessBinaryPaths(targetDir, process.platform, env),
+  };
 }
 
-/** @param {string[]} [argv] */
-export async function main(argv = process.argv.slice(2)) {
-  if (wantsHelp(argv)) {
-    console.log(
-      formatUsage({
-        name: "check-headless-tests",
-        summary: "Run the --no-default-features integration tests and require that the headless-only ones executed.",
-        flags: [],
-        exits: "0 passed · 1 failed or no headless test ran · 2 could not run",
-      }),
-    );
-    return 0;
-  }
-  if (argv.length > 0) {
-    console.error(`check-headless-tests: unknown argument: ${argv[0]}`);
-    return 2;
-  }
-  return await new Promise((resolve) => {
+/**
+ * Spawn one cargo invocation in its own process group, bounded by `timeoutMs`.
+ *
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} env
+ * @param {number} timeoutMs
+ * @returns {Promise<{ ok: true, status: number | null, output: string } | { ok: false, code: 2, message: string }>}
+ */
+function runCargo(args, env, timeoutMs) {
+  return new Promise((resolve) => {
     // Its own process group, so the timeout can reach the test binaries cargo
     // started: a binary left running keeps the stdout pipe open and `close`
     // would never fire.
     const grouped = process.platform !== "win32";
-    const child = spawn("cargo", CARGO_ARGS, {
+    const child = spawn("cargo", args, {
       cwd: REPO_ROOT,
-      env: cargoEnv(),
+      env,
       stdio: ["ignore", "pipe", "inherit"],
       detached: grouped,
     });
@@ -163,33 +201,77 @@ export async function main(argv = process.argv.slice(2)) {
       } catch {
         child.kill("SIGKILL");
       }
-    }, TIMEOUT_MS);
+    }, timeoutMs);
     child.stdout.on("data", (chunk) => {
       output += chunk;
       process.stdout.write(chunk);
     });
     child.on("error", (error) => {
       clearTimeout(timer);
-      console.error(`check-headless-tests: could not run cargo: ${error.message}`);
-      resolve(2);
+      resolve({ ok: false, code: 2, message: `check-headless-tests: could not run cargo: ${error.message}` });
     });
     child.on("close", (status, signal) => {
       clearTimeout(timer);
       if (timedOut) {
-        console.error(`check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`);
-        resolve(2);
+        resolve({
+          ok: false,
+          code: 2,
+          message: `check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`,
+        });
         return;
       }
       if (signal) {
-        console.error(`check-headless-tests: could not finish: cargo was ended by ${signal}, not by the timeout`);
-        resolve(2);
+        resolve({
+          ok: false,
+          code: 2,
+          message: `check-headless-tests: could not finish: cargo was ended by ${signal}, not by the timeout`,
+        });
         return;
       }
-      const verdict = judge({ status, output });
-      (verdict.code === 0 ? console.log : console.error)(verdict.message);
-      resolve(verdict.code);
+      resolve({ ok: true, status, output });
     });
   });
+}
+
+/** @param {string[]} [argv] */
+export async function main(argv = process.argv.slice(2)) {
+  if (wantsHelp(argv)) {
+    console.log(
+      formatUsage({
+        name: "check-headless-tests",
+        summary: "Build the --no-default-features binaries and run the standalone headless integration tests.",
+        flags: [],
+        exits: "0 passed · 1 failed or no headless test ran · 2 could not run",
+      }),
+    );
+    return 0;
+  }
+  if (argv.length > 0) {
+    console.error(`check-headless-tests: unknown argument: ${argv[0]}`);
+    return 2;
+  }
+  const env = cargoEnv();
+  const deadline = Date.now() + TIMEOUT_MS;
+
+  const build = await runCargo(BUILD_CARGO_ARGS, env, TIMEOUT_MS);
+  if (!build.ok) {
+    console.error(build.message);
+    return build.code;
+  }
+  if (build.status !== 0) {
+    console.error(`FAIL: building the headless binaries exited ${build.status ?? "by signal"}`);
+    return 1;
+  }
+
+  const remaining = Math.max(1, deadline - Date.now());
+  const test = await runCargo(CARGO_ARGS, env, remaining);
+  if (!test.ok) {
+    console.error(test.message);
+    return test.code;
+  }
+  const verdict = judge({ status: test.status, output: test.output });
+  (verdict.code === 0 ? console.log : console.error)(verdict.message);
+  return verdict.code;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
