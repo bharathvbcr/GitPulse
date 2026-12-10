@@ -829,5 +829,78 @@
       "verdict.cases.json": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",
       "verdict.schema.json": "0921d01099118632ff76c1dd8bff7ec23a129121fcd1a5342d1b44b0a8b35cf9"
     }
+  },
+  "accuracy_provenance": {
+    "repo": "devcouncil",
+    "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918",
+    "gate_status": "passed",
+    "scored_languages": [
+      "c",
+      "cpp",
+      "csharp",
+      "go",
+      "java",
+      "javascript",
+      "kotlin",
+      "php",
+      "python",
+      "ruby",
+      "rust",
+      "swift",
+      "typescript"
+    ],
+    "public_corpora": [
+      {
+        "name": "clsx",
+        "commit": "925494cf31bcd97d3337aacd34e659e80cae7fe2",
+        "license": "MIT",
+        "languages": [
+          "javascript"
+        ]
+      },
+      {
+        "name": "iniconfig",
+        "commit": "9ca67e309af254ff7b6ff0622fb4b1cd9d227551",
+        "license": "MIT",
+        "languages": [
+          "python"
+        ]
+      },
+      {
+        "name": "itoa",
+        "commit": "9339ca99a43c550b5ee36e2afe524d1c90413461",
+        "license": "MIT OR Apache-2.0",
+        "languages": [
+          "rust"
+        ]
+      },
+      {
+        "name": "uuid",
+        "commit": "2d3c2a9cc518326daf99a383f07c4d3c44317e4d",
+        "license": "BSD-3-Clause",
+        "languages": [
+          "go"
+        ]
+      },
+      {
+        "name": "zstd-jni",
+        "commit": "b753d79b75a3e4825dbce8e1636afdfc1508967f",
+        "license": "BSD-2-Clause",
+        "languages": [
+          "c",
+          "java"
+        ]
+      }
+    ],
+    "artifacts": {
+      "rust/testdata/accuracy/ratchet.json": "90621989ba82befa42b306821ebbfb87cbcde86691954cecac6762371ef8f027",
+      "rust/testdata/accuracy/corpora.json": "68c40b91ee7455f2c1fff0646c72730124cce1b5e8ca71ab654cb95c24438f9f",
+      "rust/testdata/accuracy/record.json": "5124b2de391da853555409be187814228f2cb6c4bbc6d1af82d62a5447d5e8a1",
+      "rust/testdata/accuracy/public_corpora.json": "943529850490678d37875c94d71b0b23516dba603d09801803927388b1278456",
+      "rust/testdata/accuracy/public_record.json": "ff7348b882e0b98cda7c9616e1acafdf29b167d206c832f532ef602cfaf16bf8",
+      "rust/testdata/resolution_baseline.json": "34abe7772245a7c84fb48675fc3ba852e736d79b52e04750df8e339bef6c7d00"
+    },
+    "open_unmeasured_gates": 0,
+    "ungated_recall_warnings": 0
   }
 }
