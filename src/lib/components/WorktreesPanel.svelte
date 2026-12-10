@@ -13,7 +13,9 @@
   import { untrack } from "svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import type { TaskScope, TaskView } from "../tasks/types";
@@ -48,6 +50,7 @@
     dirtyReviewQueue,
     eligibleLandWorktrees,
     stepReviewQueue,
+    worktreeScanSummary,
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
@@ -174,6 +177,7 @@
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let expandedWorktrees = $state(false);
   let inflight: AsyncGuard | null = null;
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
@@ -181,6 +185,7 @@
     dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
   );
   const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
+  const scanSummary = $derived(worktreeScanSummary(worktrees));
   /**
    * Live task attempts, read once per load when this repository has a
    * GitPulse task worktree (the host's own attempt worktrees), so its row can say
@@ -276,6 +281,7 @@
       batchConfirm = false;
       batchBusy = false;
       batchResult = null;
+      expandedWorktrees = false;
     },
   );
 
@@ -1105,6 +1111,15 @@
     <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
+  {#if scanSummary.unscanned > 0}
+    <div class="gp-notice mx-1 mb-1.5 text-micro" data-tone="warn" role="status" data-testid="worktrees-scan-notice">
+      <AlertTriangle size={12} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+      <span>
+        {scanSummary.scanned} of {scanSummary.total} worktrees scanned — unscanned worktrees are excluded from queue counts.
+      </span>
+    </div>
+  {/if}
+
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
     <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
       {#if dirtyQueue.length > 0}
@@ -1222,7 +1237,7 @@
       </div>
     {/if}
     <div class="space-y-0.5">
-      {#each worktrees as wt (wt.path)}
+      {#each previewSlice(worktrees, expandedWorktrees, LIST_PREVIEW_ROWS) as wt (wt.path)}
         <div
           class="px-2 py-1 rounded-2xl flex flex-col hover:bg-surfaceHover group transition-colors
             {wt.is_main ? '' : 'ring-1 ring-inset ring-accent/25'}"
@@ -1417,6 +1432,11 @@
             <button type="button" class="shrink-0 rounded-full px-1.5 py-0.5 text-micro text-warn hover:bg-warn/15"
               title="Preview {wt.dirty_files} uncommitted changes in {wt.path}"
               onclick={() => void repoStore.previewUncommitted(wt.path)}>{wt.dirty_files} changed</button>
+          {:else if wt.dirty_files === null && !wt.is_bare}
+            <span
+              class="shrink-0 text-micro text-textMuted whitespace-nowrap"
+              title={wt.scan_note ?? "Uncommitted changes were not scanned"}
+            >not scanned</span>
           {/if}
          </div>
 
@@ -1572,6 +1592,14 @@
           {/if}
         </div>
       {/each}
+    </div>
+    <div class="px-1">
+      <ListPreviewToggle
+        class="mt-2"
+        total={worktrees.length}
+        noun="worktrees"
+        bind:expanded={expandedWorktrees}
+      />
     </div>
   {/if}
 </div>
