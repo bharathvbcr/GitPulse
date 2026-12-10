@@ -819,11 +819,12 @@
       "repo": "devcouncil",
       "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
       "path": "backend/contracts",
-      "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+      "commit": "66ac51cb73c4f402a6db0de132175a464edc89cb"
     },
     "files": {
-      "CHECKSUMS": "a23b5600ff67042e4708180ea985c178c6bbe6fa54dc08af0c371dee9cdaaf8b",
-      "README.md": "5f446be5f9affc89842f5d0065d668e52d62ee839d5060345169d3f74b7f4099",
+      "CHECKSUMS": "fab834e47a64028359a8a166172e2b1a8c04c81d4fb9a15c844548b9f050f710",
+      "README.md": "51a7796a38441d242d196218aff0fe992423e9b5b457a82d05eb861f0b8dab08",
+      "devmap.mcp.schema.json": "7447036513b962aa56316315df85baf41b47b13da3eafe86d16d2a86c218b3d8",
       "event.schema.json": "ce779174a2c0c5d7b5d452e537d1043bb4aac662c11942ae29fcb4431f8bb020",
       "lease.schema.md": "72a0e898905b78889d555c3806832b52f59643bb7e2ca8353855c04d2dfbe5d2",
       "verdict.cases.json": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",

@@ -175,8 +175,8 @@ pub const LEDGER_MAX_LIMIT: u32 = 1_000;
 pub const LEDGER_FILTER_MAX_BYTES: usize = 4_096;
 /// Ceiling on `waylode_active_changes`, matching what the backend enforces.
 pub const CHANGES_MAX_LIMIT: u32 = 500;
-/// Ceiling on the code-intelligence token budget.
-pub const BUDGET_MAX: u32 = 200_000;
+/// Ceiling on the code-intelligence token budget, matching `devmap_query::MAX_TOKEN_BUDGET`.
+pub const BUDGET_MAX: u32 = devmap_query::MAX_TOKEN_BUDGET;
 /// Longest `repo_path` / symbol argument accepted. Well past any real path,
 /// short enough that a megabyte of `A`s is refused before it reaches git.
 pub(crate) const MAX_ARG_CHARS: u32 = 4_096;
@@ -10547,7 +10547,6 @@ mod tests {
         ),
         ("waylode_provenance", "one provenance record, no list"),
         ("waylode_landed", "one landing record, no list"),
-        ("devmap_status", "one status envelope, no list"),
         ("devmap_preview", "one preview verdict, no list"),
     ];
 
@@ -15689,8 +15688,8 @@ mod tests {
             ("devmap_impact", dm::ImpactArgs),
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
-            ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_dead_symbols", dm::DevmapBudgetArgs),
+            ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
@@ -15843,8 +15842,8 @@ mod tests {
                 ("devmap_impact", dm::ImpactArgs),
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
-                ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_dead_symbols", dm::DevmapBudgetArgs),
+                ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),

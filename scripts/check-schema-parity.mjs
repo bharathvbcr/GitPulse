@@ -31,7 +31,9 @@
  * - GitPulse serves 12 `devmap_*` tools through gitpulse-mcp without vendoring
  *   devmap-serve, so no Rust test can see upstream's `TOOL_NAMES`. That row
  *   asserts GitPulse's names are a subset of devmap-serve's at the vendored
- *   DevCouncil commit.
+ *   DevCouncil commit, and a companion row compares GitPulse's vendored
+ *   `contracts/devmap.mcp.schema.json` byte for byte against DevCouncil's
+ *   `backend/contracts/devmap.mcp.schema.json` at the vendored commit.
  *
  * Source parity alone is not enough. On 2026-10-11 the vendored copy said 27
  * while the installed `gitpulse-mcp` still read 26. This check exists so the
@@ -267,7 +269,10 @@ export function schemasAt(devcouncil, rev, run = spawnSync) {
 }
 
 export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAMES)";
+export const DEVMAP_MCP_CONTRACT = path.join("contracts", "devmap.mcp.schema.json");
+export const DEVMAP_MCP_CONTRACT_READER = "Waylode copy of DevCouncil's DevMap MCP contract";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+const UPSTREAM_DEVMAP_MCP_CONTRACT = "backend/contracts/devmap.mcp.schema.json";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
 
 /**
@@ -362,6 +367,81 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
   }
   const names = upstreamToolNames(String(shown.stdout));
   return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` } : { names });
+}
+
+/**
+ * Compares GitPulse's vendored `contracts/devmap.mcp.schema.json` byte for byte
+ * against DevCouncil's `backend/contracts/devmap.mcp.schema.json`.
+ *
+ * @param {string | null} copyText
+ * @param {{ text: string, label: string } | { error: string }} upstream
+ * @returns {Row}
+ */
+export function devmapMcpContractRow(copyText, upstream) {
+  const reader = DEVMAP_MCP_CONTRACT_READER;
+  if (copyText === null) return { reader, verdict: "unverifiable", detail: `${DEVMAP_MCP_CONTRACT} is missing` };
+  if ("error" in upstream) return { reader, verdict: "unverifiable", detail: `upstream contract unreadable: ${upstream.error}` };
+  return copyText === upstream.text
+    ? { reader, verdict: "match", detail: `identical to ${upstream.label}` }
+    : {
+      reader,
+      verdict: "stale",
+      detail: `differs from ${upstream.label}; run \`node scripts/vendor-crates.mjs --contracts\` and align Waylode's devmap_* schemas`,
+    };
+}
+
+/**
+ * The DevMap MCP contract row for a DevCouncil checkout: GitPulse's vendored
+ * `contracts/devmap.mcp.schema.json` against DevCouncil's copy at `rev`, read
+ * from DevCouncil's object store.
+ *
+ * @param {string} devcouncil
+ * @param {string | null} rev the DevCouncil commit GitPulse vendored contracts at
+ * @param {typeof spawnSync} [run]
+ * @param {string} [copyPath]
+ * @returns {Row}
+ */
+export function devmapMcpContractRowAt(
+  devcouncil,
+  rev,
+  run = spawnSync,
+  copyPath = path.join(REPO_ROOT, DEVMAP_MCP_CONTRACT),
+) {
+  /** @type {string | null} */
+  let copyText = null;
+  try {
+    copyText = readFileSync(copyPath, "utf8");
+  } catch {
+    // reported by devmapMcpContractRow as missing local copy
+  }
+  if (rev === null) {
+    return devmapMcpContractRow(copyText, { error: "VENDOR.json names no DevCouncil commit for contracts or devmap-query" });
+  }
+  const shown = run("git", ["show", `${rev}:${UPSTREAM_DEVMAP_MCP_CONTRACT}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (shown.error || shown.status !== 0) {
+    return devmapMcpContractRow(copyText, {
+      error: `git show ${rev}:${UPSTREAM_DEVMAP_MCP_CONTRACT} failed: ${(shown.error?.message || String(shown.stderr)).trim()}`,
+    });
+  }
+  return devmapMcpContractRow(copyText, {
+    text: String(shown.stdout),
+    label: `DevCouncil ${UPSTREAM_DEVMAP_MCP_CONTRACT}@${rev.slice(0, 8)}`,
+  });
+}
+
+/**
+ * The DevCouncil commit GitPulse vendored contracts at, from VENDOR.json.
+ *
+ * @returns {string | null}
+ */
+export function vendoredContractsRev() {
+  try {
+    const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, VENDORED_PREFIX, "VENDOR.json"), "utf8"));
+    const commit = manifest?.contracts?.origin?.commit;
+    return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -719,6 +799,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  rows.push(devmapMcpContractRowAt(devcouncil, vendoredContractsRev() ?? vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

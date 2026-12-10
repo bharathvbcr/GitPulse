@@ -1,0 +1,1276 @@
+{
+  "owner": "rust/devmap-serve/src/mcp.rs",
+  "schema_version": 1,
+  "status_output": {
+    "properties": {
+      "analyzer_freshness": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
+      "coverage_gaps": {
+        "type": "object"
+      },
+      "degraded_reason": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "delta": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "edge_confidence_mismatches": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "edge_count": {
+        "type": "integer"
+      },
+      "edge_resolution_source": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "generation_id": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "head_sha": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "is_fresh": {
+        "type": "boolean"
+      },
+      "node_count": {
+        "type": "integer"
+      },
+      "pending_count": {
+        "type": "integer"
+      },
+      "quarantined_count": {
+        "type": "integer"
+      },
+      "resolution_rate": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "source_freshness": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      }
+    },
+    "required": [
+      "generation_id",
+      "pending_count",
+      "node_count",
+      "edge_count",
+      "is_fresh",
+      "source_freshness",
+      "analyzer_freshness",
+      "degraded_reason",
+      "head_sha",
+      "delta",
+      "quarantined_count",
+      "coverage_gaps",
+      "edge_resolution_source",
+      "edge_confidence_mismatches",
+      "resolution_rate"
+    ],
+    "type": "object"
+  },
+  "status_owner": "rust/devmap-serve/src/protocol.rs",
+  "tools": [
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_status"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict the name query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "paths": {
+            "description": "Restrict the name query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "description": "Symbol name or prefix to search for.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "semantic": {
+            "default": false,
+            "description": "Rank by name similarity instead of FTS prefix matching.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_search"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "languages": {
+            "description": "Restrict the question to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "min_confidence": {
+            "default": 1.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "paths": {
+            "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "description": "A plain-language question or description of behaviour.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_ask"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "languages": {
+            "description": "Restrict the question to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "min_confidence": {
+            "default": 1.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "paths": {
+            "description": "Restrict the question to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "description": "A plain-language question or description of behaviour.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_ask_evidence"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "description": "File path or symbol name.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_dependencies"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "layers": {
+            "default": false,
+            "description": "Also band the reached symbols by hop distance (`blast_radius.layers`). The budget is split between the bands and the edge list.",
+            "type": "boolean"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "description": "File path or symbol name.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_impact"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "from": {
+            "description": "Origin symbol or file.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "description": "Optional destination; when set, returns paths between the two.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "from"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_trace"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget **per target, per direction** — not for the answer as a whole. This tool walks callers and callees separately for each target, and spends this budget on each walk, so a call over the maximum 16 targets can return up to 32x the number given (32 x 2000 tokens at the default). Size it by what one target's callers are worth to you, then multiply by 2x the number of targets to predict the total. Every other tool here spends its budget once.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "min_rung": {
+            "description": "Admit only edges at or above this rung of the resolution ladder: `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary the resolver states. The answer's `rungs` histogram counts the population before the cut, so `filtered_out` says how much this narrowed it. Any other name is refused, never ignored.",
+            "enum": [
+              "deterministic",
+              "high",
+              "speculative"
+            ],
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "targets": {
+            "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed.",
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "targets"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_neighbors"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_dead_symbols"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "file": {
+            "description": "Repository-relative path, or an absolute path under the indexed root.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_skeleton"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Restrict to one clone kind. Omit for both.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "min_nodes": {
+            "description": "Ignore groups whose members are smaller than this AST node count.",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "content": {
+            "description": "Proposed full replacement content for that file.",
+            "type": "string"
+          },
+          "file": {
+            "description": "Repository-relative path of the file being edited.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "min_confidence": {
+            "default": 0.5,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "content"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_preview"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 8000,
+            "description": "Token budget for the whole answer, divided across definitions, both edge directions and the blast radius. The division actually used is reported in the response's `budget`.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "kind": {
+            "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict the name query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "limit": {
+            "default": 20,
+            "description": "Maximum definitions to expand. Echoed in the response so a short list is attributable to the cap rather than to the index.",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "path": {
+            "description": "One repository-relative path prefix. Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "paths": {
+            "description": "Restrict the name query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
+          },
+          "query": {
+            "description": "Symbol name or fragment to explore around.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_explore"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "exact": {
+            "default": false,
+            "description": "Require equality instead of a substring match.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "The literal text. Matched anywhere in a value unless exact is true.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_literals"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "default_excludes": {
+            "default": true,
+            "description": "Leave out docs/archive, which records what was true then, unless a path names something inside it. False scans it too. The report names the exclusion in default_excludes when it applied.",
+            "type": "boolean"
+          },
+          "exclude": {
+            "description": "Repo-relative prefixes to leave out.",
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "paths": {
+            "description": "Repo-relative Markdown files or directory prefixes to scan. Omit for every indexed Markdown file.",
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 64,
+            "type": "array"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_doc_drift"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "targets": {
+            "description": "Symbols or file paths the change touches. More than the maximum is refused, never silently trimmed.",
+            "items": {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "targets"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_affected_tests"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "The last known-good revision. Commits after it are the candidates. An empty value is refused rather than read as all of history.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "symptom": {
+            "description": "A symbol name, a `file::symbol` node id, or a file path.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "symptom",
+          "since"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_suspects"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "description": "An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on the line I am looking at\". Give this or `since`, never both.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "depth": {
+            "default": 3,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_blast"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "filter": {
+            "description": "Only routes whose path or id contains this, or whose path matches it with parameters normalised (`/users/:id` matches `/users/42`).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_routes"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "route": {
+            "description": "The route path (`/api/users/:id`) or its `VERB /path` id.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "route"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_api_impact"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "Rows to return when the query states no LIMIT.",
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "The query, e.g. `MATCH (a)-[r:registers]->(b) RETURN a, b`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_cypher"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Symbol name or prefix, as for `devmap_search`.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_search"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Links to return; `total` still counts all of them.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "devmap_workspace_links"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Hits to return; `total` still counts all of them.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "root": {
+            "description": "Alias of repo_path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_repo": {
+            "description": "The registered repository to treat as the symbol's origin. Absent, every registered repository is searched for definitions.",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "symbol": {
+            "description": "Exported symbol, bare or qualified (`CalculateTotal`, `pkg::Foo`).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_federate_impact"
+    }
+  ]
+}
