@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { parseWorkflowYaml } from "./check-workflows.mjs";
 
 /**
  * The unic-* crates (RUSTSEC-2025-0075/0080/0081/0098/0100) arrived through
@@ -355,10 +356,143 @@ function lockHasPackage(lockText: string, lockPath: string, name: string): boole
   return Object.values(bun.packages).some(([resolved]) => resolved.startsWith(`${name}@`));
 }
 
+interface ParsedDenyPolicy {
+  targets: string[];
+  allFeatures: boolean;
+  advisoryIgnores: Array<{ id: string; reason?: string }>;
+  licensesAllow: string[];
+  confidenceThreshold?: string;
+  allowGit: string[];
+}
+
+/**
+ * Strips `# ...` comments outside double-quoted strings for the TOML subset
+ * used by this repository's `deny*.toml` files.
+ */
+function stripTomlComment(line: string): string {
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === "\\" && inQuotes) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') inQuotes = !inQuotes;
+    else if (ch === "#" && !inQuotes) return line.slice(0, i);
+  }
+  return line;
+}
+
+/** Extracts a `[section]` block from a `deny*.toml` file (comments stripped). */
+function tomlSectionBody(toml: string, section: string): string {
+  const lines = toml.split(/\r?\n/);
+  const collected: string[] = [];
+  let active = false;
+  for (const raw of lines) {
+    const line = stripTomlComment(raw).trim();
+    const header = /^\[([a-zA-Z0-9_.-]+)\]$/.exec(line);
+    if (header) {
+      active = header[1] === section;
+      continue;
+    }
+    if (active && line !== "") collected.push(line);
+  }
+  return collected.join("\n");
+}
+
+/** Extracts the raw interior of `key = [...]` from a section body. */
+function tomlArrayRaw(sectionBody: string, key: string): string {
+  const match = new RegExp(`^${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, "m").exec(sectionBody);
+  if (!match) throw new Error(`missing array "${key}" in TOML section`);
+  return match[1];
+}
+
+function tomlStringArray(sectionBody: string, key: string): string[] {
+  return [...tomlArrayRaw(sectionBody, key).matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+export function parseDenyPolicy(toml: string): ParsedDenyPolicy {
+  const graph = tomlSectionBody(toml, "graph");
+  const advisories = tomlSectionBody(toml, "advisories");
+  const licenses = tomlSectionBody(toml, "licenses");
+  const sources = tomlSectionBody(toml, "sources");
+
+  const ignoreRaw = tomlArrayRaw(advisories, "ignore");
+  const advisoryIgnores: Array<{ id: string; reason?: string }> = [];
+  let rest = ignoreRaw;
+  for (const objMatch of ignoreRaw.matchAll(/\{([^}]*)\}/g)) {
+    const body = objMatch[1];
+    const id = /\bid\s*=\s*"([^"]+)"/.exec(body)?.[1];
+    const reason = /\breason\s*=\s*"([^"]+)"/.exec(body)?.[1];
+    if (id) advisoryIgnores.push({ id, reason });
+    rest = rest.replace(objMatch[0], "");
+  }
+  for (const bareMatch of rest.matchAll(/"([^"]+)"/g)) {
+    advisoryIgnores.push({ id: bareMatch[1] });
+  }
+
+  return {
+    targets: tomlStringArray(graph, "targets"),
+    allFeatures: /^all-features\s*=\s*true$/m.test(graph),
+    advisoryIgnores,
+    licensesAllow: tomlStringArray(licenses, "allow"),
+    confidenceThreshold: /^confidence-threshold\s*=\s*(\S+)$/m.exec(licenses)?.[1],
+    allowGit: tomlStringArray(sources, "allow-git"),
+  };
+}
+
+export function denyPolicyParityProblems(
+  base: ParsedDenyPolicy,
+  candidate: ParsedDenyPolicy,
+  label: string,
+  options: { requireStrictStandalone?: boolean } = {},
+): string[] {
+  const problems: string[] = [];
+  if (JSON.stringify(candidate.targets) !== JSON.stringify(base.targets)) {
+    problems.push(`${label}: [graph].targets drifted from src-tauri/deny.toml`);
+  }
+  if (candidate.allFeatures !== base.allFeatures) {
+    problems.push(`${label}: [graph].all-features drifted from src-tauri/deny.toml`);
+  }
+  if (JSON.stringify(candidate.licensesAllow) !== JSON.stringify(base.licensesAllow)) {
+    problems.push(`${label}: [licenses].allow drifted from src-tauri/deny.toml`);
+  }
+  if (candidate.confidenceThreshold !== base.confidenceThreshold) {
+    problems.push(`${label}: [licenses].confidence-threshold drifted from src-tauri/deny.toml`);
+  }
+  for (const entry of candidate.advisoryIgnores) {
+    if (!entry.reason || entry.reason.trim().length <= 20) {
+      problems.push(`${label}: advisory ignore ${entry.id} lacks a detailed reason`);
+    }
+  }
+  if (options.requireStrictStandalone) {
+    if (candidate.advisoryIgnores.length > 0) {
+      problems.push(`${label}: standalone policy must have empty advisories.ignore (found ${candidate.advisoryIgnores.map((e) => e.id).join(", ")})`);
+    }
+    if (candidate.allowGit.length > 0) {
+      problems.push(`${label}: standalone policy must have empty sources.allow-git (found ${candidate.allowGit.join(", ")})`);
+    }
+  }
+  return problems;
+}
+
+function yamlScalar(node: unknown): string | undefined {
+  return node && typeof node === "object" && "kind" in node && node.kind === "scalar" && "value" in node && typeof node.value === "string"
+    ? node.value
+    : undefined;
+}
+
+function yamlStringList(node: unknown): string[] {
+  if (!Array.isArray(node)) return [];
+  return node.map(yamlScalar).filter((v): v is string => v !== undefined);
+}
+
 describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfiles", () => {
   const lockfiles = repoFiles("*Cargo.lock", "*bun.lock").filter((p) => !p.includes("node_modules/"));
   const configs = repoFiles("*osv-scanner.toml");
-  const denyIds = [...readFileSync(join(REPO, "src-tauri", "deny.toml"), "utf8").matchAll(/\bid = "([A-Z]+-[\w-]+)"/g)].map((m) => m[1]);
+  const denyFiles = repoFiles("*deny*.toml");
+  const denyPolicies = new Map(denyFiles.map((p) => [p, parseDenyPolicy(readFileSync(join(REPO, p), "utf8"))]));
+  const denyIds = [...denyPolicies.values()].flatMap((policy) => policy.advisoryIgnores.map((e) => e.id));
   const auditIds = [".cargo/audit.toml", "src-tauri/.cargo/audit.toml"].flatMap((p) =>
     [...readFileSync(join(REPO, p), "utf8").matchAll(/^\s*"(RUSTSEC-\d{4}-\d{4})",/gm)].map((m) => m[1]),
   );
@@ -367,6 +501,8 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(lockfiles).toContain("src-tauri/Cargo.lock");
     expect(lockfiles).toContain("apps/mobile/bun.lock");
     expect(configs).toContain("src-tauri/osv-scanner.toml");
+    expect(denyFiles).toContain("src-tauri/deny.toml");
+    expect(denyFiles).toContain("deny.standalone.toml");
     expect(denyIds.length).toBeGreaterThan(0);
     expect(auditIds.length).toBeGreaterThan(0);
     expect(lockHasPackage(LOCK, "src-tauri/Cargo.lock", "wry")).toBe(true);
@@ -376,9 +512,14 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
     expect(lockHasPackage(bunLock, "x/bun.lock", "left"), "a patchedDependencies entry is not a resolved package").toBe(false);
   });
 
-  it("names the package of every exception in deny.toml, audit.toml and osv-scanner.toml", () => {
+  it("names the package of every exception in every *deny*.toml, audit.toml and osv-scanner.toml", () => {
     const ids = [...denyIds, ...auditIds, ...configs.flatMap((c) => osvIgnores(c).map((e) => e.id))];
     for (const id of ids) expect(IGNORED_ADVISORY_PACKAGE[id], `${id} has a package in IGNORED_ADVISORY_PACKAGE`).toBeDefined();
+    for (const [denyPath, policy] of denyPolicies) {
+      for (const entry of policy.advisoryIgnores) {
+        expect(entry.reason?.trim().length ?? 0, `${denyPath} gives ${entry.id} a reason`).toBeGreaterThan(20);
+      }
+    }
   });
 
   it("keeps every Rust OSV ignore backed by a reasoned cargo-deny or cargo-audit exception", () => {
@@ -408,5 +549,139 @@ describe("Scorecard's OSV ignores match the reasoned exceptions and the lockfile
       const pkg = IGNORED_ADVISORY_PACKAGE[id];
       expect(pkg !== undefined && lockHasPackage(lockText, lockPath, pkg), `${config} ignores ${id}, but ${pkg} left ${lockPath}`).toBe(true);
     }
+  });
+
+  describe("scoped cargo-deny policies and lockfile audit/Dependabot coverage", () => {
+    const primaryLockfiles = lockfiles.filter((p) => !p.includes("/fuzz/"));
+    const basePolicy = denyPolicies.get("src-tauri/deny.toml");
+
+    it("keeps all tracked *deny*.toml files in target and license parity and keeps deny.standalone.toml strict", () => {
+      expect(basePolicy, "src-tauri/deny.toml parsed").toBeDefined();
+      for (const [denyPath, policy] of denyPolicies) {
+        if (denyPath === "src-tauri/deny.toml") continue;
+        expect(
+          denyPolicyParityProblems(basePolicy!, policy, denyPath, {
+            requireStrictStandalone: denyPath === "deny.standalone.toml",
+          }),
+        ).toEqual([]);
+      }
+    });
+
+    it("fails when a standalone policy adds an unexplained ignore, allow-git entry, or drifts targets/licenses", () => {
+      const standaloneText = readFileSync(join(REPO, "deny.standalone.toml"), "utf8");
+      const withIgnore = parseDenyPolicy(standaloneText.replace("ignore = []", 'ignore = ["RUSTSEC-2099-0001"]'));
+      expect(
+        denyPolicyParityProblems(basePolicy!, withIgnore, "deny.standalone.toml", { requireStrictStandalone: true }).join("\n"),
+      ).toContain("lacks a detailed reason");
+      expect(
+        denyPolicyParityProblems(basePolicy!, withIgnore, "deny.standalone.toml", { requireStrictStandalone: true }).join("\n"),
+      ).toContain("empty advisories.ignore");
+
+      const withGit = parseDenyPolicy(standaloneText.replace("allow-git = []", 'allow-git = ["https://github.com/tauri-apps/tauri"]'));
+      expect(
+        denyPolicyParityProblems(basePolicy!, withGit, "deny.standalone.toml", { requireStrictStandalone: true }).join("\n"),
+      ).toContain("empty sources.allow-git");
+
+      const withLicenseDrift = parseDenyPolicy(standaloneText.replace('  "Zlib",\n', ""));
+      expect(denyPolicyParityProblems(basePolicy!, withLicenseDrift, "deny.standalone.toml").join("\n")).toContain(
+        "[licenses].allow drifted",
+      );
+
+      const withTargetDrift = parseDenyPolicy(standaloneText.replace('  "aarch64-pc-windows-msvc",\n', ""));
+      expect(denyPolicyParityProblems(basePolicy!, withTargetDrift, "deny.standalone.toml").join("\n")).toContain(
+        "[graph].targets drifted",
+      );
+    });
+
+    it("covers every non-fuzz lockfile and both deny policies in .github/workflows/bun-audit.yml", () => {
+      expect(primaryLockfiles.length).toBeGreaterThanOrEqual(8);
+      const workflowText = readFileSync(join(REPO, ".github", "workflows", "bun-audit.yml"), "utf8");
+      expect(workflowText).not.toContain("waylode-protocol/fuzz/Cargo.toml");
+
+      const workflow = parseWorkflowYaml(workflowText);
+      if (!(workflow instanceof Map)) throw new Error("expected workflow root mapping");
+      const onBlock = workflow.get("on");
+      if (!(onBlock instanceof Map)) throw new Error("expected on mapping");
+      const pushPaths = yamlStringList((onBlock.get("push") as Map<string, unknown> | undefined)?.get("paths"));
+      const prPaths = yamlStringList((onBlock.get("pull_request") as Map<string, unknown> | undefined)?.get("paths"));
+
+      for (const lockPath of primaryLockfiles) {
+        expect(pushPaths, `push.paths covers ${lockPath}`).toContain(lockPath);
+        expect(prPaths, `pull_request.paths covers ${lockPath}`).toContain(lockPath);
+      }
+      for (const denyPath of denyFiles) {
+        expect(pushPaths, `push.paths covers ${denyPath}`).toContain(denyPath);
+        expect(prPaths, `pull_request.paths covers ${denyPath}`).toContain(denyPath);
+      }
+
+      const jobs = workflow.get("jobs");
+      if (!(jobs instanceof Map)) throw new Error("expected jobs mapping");
+
+      const auditJob = jobs.get("audit") as Map<string, unknown> | undefined;
+      const auditStrategy = auditJob?.get("strategy") as Map<string, unknown> | undefined;
+      expect(yamlScalar(auditStrategy?.get("fail-fast"))).toBe("false");
+      const bunDirs = yamlStringList((auditStrategy?.get("matrix") as Map<string, unknown> | undefined)?.get("dir"));
+
+      const cargoJob = jobs.get("cargo-deny") as Map<string, unknown> | undefined;
+      const cargoStrategy = cargoJob?.get("strategy") as Map<string, unknown> | undefined;
+      expect(yamlScalar(cargoStrategy?.get("fail-fast"))).toBe("false");
+      const cargoInclude = (cargoStrategy?.get("matrix") as Map<string, unknown> | undefined)?.get("include");
+      const cargoEntries = Array.isArray(cargoInclude)
+        ? cargoInclude
+            .filter((entry) => entry instanceof Map)
+            .map((entry) => ({
+              manifest: yamlScalar(entry.get("manifest")),
+              config: yamlScalar(entry.get("config")),
+            }))
+        : [];
+
+      const tauriGraphManifests = new Set(["src-tauri/Cargo.toml", "crates/waylode-worktree/Cargo.toml"]);
+      for (const lockPath of primaryLockfiles) {
+        const dir = posix.dirname(lockPath);
+        if (lockPath.endsWith("bun.lock")) {
+          expect(bunDirs, `bun-audit.yml audit matrix covers ${lockPath}`).toContain(dir);
+        } else {
+          const manifest = posix.join(dir, "Cargo.toml");
+          const entry = cargoEntries.find((item) => item.manifest === manifest);
+          expect(entry, `bun-audit.yml cargo-deny matrix covers ${manifest}`).toBeDefined();
+          const expectedConfig = tauriGraphManifests.has(manifest) ? "src-tauri/deny.toml" : "deny.standalone.toml";
+          expect(entry?.config, `${manifest} uses ${expectedConfig}`).toBe(expectedConfig);
+        }
+      }
+    });
+
+    it("covers every non-fuzz lockfile in .github/dependabot.yml without the stale svelte ignore", () => {
+      const dependabotText = readFileSync(join(REPO, ".github", "dependabot.yml"), "utf8");
+      expect(dependabotText).not.toContain("5.58.1");
+      expect(dependabotText).not.toContain("5.59.0");
+      expect(dependabotText).not.toContain("5.59.1");
+
+      const parsed = parseWorkflowYaml(dependabotText);
+      if (!(parsed instanceof Map)) throw new Error("expected dependabot root mapping");
+      const updates = parsed.get("updates");
+      if (!Array.isArray(updates)) throw new Error("expected dependabot updates list");
+
+      const entries = updates
+        .filter((entry) => entry instanceof Map)
+        .map((entry) => ({
+          ecosystem: yamlScalar(entry.get("package-ecosystem")),
+          directory: yamlScalar(entry.get("directory")),
+          interval: yamlScalar((entry.get("schedule") as Map<string, unknown> | undefined)?.get("interval")),
+          hasGroups: entry.get("groups") instanceof Map,
+        }));
+
+      for (const lockPath of primaryLockfiles) {
+        const ecosystem = lockPath.endsWith("bun.lock") ? "bun" : "cargo";
+        const dir = posix.dirname(lockPath);
+        const expectedDir = dir === "." ? "/" : `/${dir}`;
+        const match = entries.find((e) => e.ecosystem === ecosystem && e.directory === expectedDir);
+        expect(match, `dependabot.yml covers ${ecosystem} at ${expectedDir} for ${lockPath}`).toBeDefined();
+        expect(match?.interval).toBe("weekly");
+        expect(match?.hasGroups).toBe(true);
+      }
+
+      const actionsEntry = entries.find((e) => e.ecosystem === "github-actions" && e.directory === "/");
+      expect(actionsEntry, "dependabot.yml covers github-actions at /").toBeDefined();
+    });
   });
 });
