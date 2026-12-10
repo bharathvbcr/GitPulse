@@ -18,6 +18,7 @@ import {
 import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
+  STABLE_BUNDLE_TARGETS,
   defaultSources,
   runVersionCheck,
 } from "./check-release-version.mjs";
@@ -37,8 +38,6 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
   const dir = await mkdtemp(path.join(tmpdir(), `waylode-bump-${prefix}-`));
   tempDirs.push(dir);
   const isBeta = initial.includes("-beta.");
-  const betaNum = isBeta ? initial.split("-beta.")[1] : null;
-  const core = initial.split("-")[0];
 
   await mkdir(path.join(dir, "src-tauri", "crates", "waylode-protocol"), { recursive: true });
   await mkdir(path.join(dir, "crates", "waylode-worktree"), { recursive: true });
@@ -62,12 +61,12 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
         identifier: "dev.vbcr.waylode",
         bundle: {
           windows: {
-            wix: {
-              ...(betaNum ? { version: `${core}.${betaNum}` } : {}),
-              upgradeCode: "b6ba8858-9476-58c2-a749-8f985b9a9d0a",
+            nsis: {
+              installerHooks: "windows/nsis-hooks.nsh",
+              installMode: "both",
             },
           },
-          targets: isBeta ? [...BETA_BUNDLE_TARGETS] : "all",
+          targets: isBeta ? [...BETA_BUNDLE_TARGETS] : [...STABLE_BUNDLE_TARGETS],
         },
       },
       null,
@@ -145,19 +144,17 @@ describe("bump-release-version", () => {
     expect(validateTargetVersion("1.2.3-beta.0").ok).toBe(false);
   });
 
-  it("bumps beta -> beta across every manifest, companion crate, lockfile, and WiX version", async () => {
+  it("bumps beta -> beta across every manifest, companion crate, and lockfile", async () => {
     const dir = await scratchRepo("beta-to-beta", "0.4.0-beta.1");
     const result = bumpReleaseVersion({ root: dir, version: "0.4.0-beta.2" });
     expect(result.ok).toBe(true);
     expect(result.channel).toBe("beta");
-    expect(result.wixVersion).toBe("0.4.0.2");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
     expect(result.docReferences).toEqual([{ file: "README.md", line: 1, tag: "v0.4.0-beta.1" }]);
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
     expect(tauri.version).toBe("0.4.0-beta.2");
-    expect(tauri.bundle.windows.wix.version).toBe("0.4.0.2");
-    expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
+    expect(tauri.bundle.windows.wix).toBeUndefined();
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
 
     expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"), "utf8")).toContain(
@@ -169,7 +166,7 @@ describe("bump-release-version", () => {
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0-beta.2" }).ok).toBe(true);
   });
 
-  it("bumps beta -> stable, removing wix.version while preserving upgradeCode and restoring bundle.targets = 'all'", async () => {
+  it("bumps beta -> stable and switches bundle.targets to STABLE_BUNDLE_TARGETS", async () => {
     const dir = await scratchRepo("beta-to-stable", "0.4.0-beta.2");
     const result = bumpReleaseVersion({
       root: dir,
@@ -179,15 +176,13 @@ describe("bump-release-version", () => {
     });
     expect(result.ok).toBe(true);
     expect(result.channel).toBe("stable");
-    expect(result.wixVersion).toBeNull();
-    expect(result.bundleTargets).toBe("all");
+    expect(result.bundleTargets).toEqual([...STABLE_BUNDLE_TARGETS]);
     expect(result.updated).toContain("CHANGELOG.md");
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
     expect(tauri.version).toBe("0.4.0");
-    expect(tauri.bundle.windows.wix.version).toBeUndefined();
-    expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
-    expect(tauri.bundle.targets).toBe("all");
+    expect(tauri.bundle.windows.wix).toBeUndefined();
+    expect(tauri.bundle.targets).toEqual([...STABLE_BUNDLE_TARGETS]);
 
     const changelog = await readFile(path.join(dir, "CHANGELOG.md"), "utf8");
     expect(changelog).toContain("## [Unreleased]\n\n## [0.4.0] - 2026-12-01\n\n### Added\n\n- New release tooling");
@@ -195,16 +190,14 @@ describe("bump-release-version", () => {
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0" }).ok).toBe(true);
   });
 
-  it("bumps stable -> beta, adding wix.version and switching bundle.targets to BETA_BUNDLE_TARGETS", async () => {
+  it("bumps stable -> beta and switches bundle.targets to BETA_BUNDLE_TARGETS", async () => {
     const dir = await scratchRepo("stable-to-beta", "0.4.0");
     const result = bumpReleaseVersion({ root: dir, version: "0.5.0-beta.1" });
     expect(result.ok).toBe(true);
-    expect(result.wixVersion).toBe("0.5.0.1");
     expect(result.bundleTargets).toEqual([...BETA_BUNDLE_TARGETS]);
 
     const tauri = JSON.parse(await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8"));
-    expect(tauri.bundle.windows.wix.version).toBe("0.5.0.1");
-    expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
+    expect(tauri.bundle.windows.wix).toBeUndefined();
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
 
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.5.0-beta.1" }).ok).toBe(true);

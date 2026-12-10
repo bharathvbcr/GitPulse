@@ -232,8 +232,8 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       return {
         title: "Upgrade on Windows",
         steps: asset
-          ? `Download ${asset} (or the matching .msi) from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade in place.`
-          : "Download the Windows installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade your existing Windows installation in place.`
+          : "Download the Windows -setup.exe installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade your existing Windows installation in place.",
       };
     case "dev_build":
       return {

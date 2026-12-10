@@ -42,11 +42,11 @@ function rpmFor(version, rpm) {
 }
 
 /**
- * These are the installers emitted by the current five-runner matrix: twelve
- * for a stable release, ten for a beta (no rpm, see {@link rpmFor}). macOS
+ * These are the installers emitted by the current five-runner matrix: ten
+ * for a stable release, eight for a beta (no rpm, see {@link rpmFor}). macOS
  * universal DMG and app archive; Linux RPM/AppImage/deb on x86_64 and
- * aarch64; and Windows MSI/NSIS on x64 and arm64. The ARM names are the Tauri
- * bundler's own arch spellings (deb/NSIS/MSI `arm64`, RPM/AppImage
+ * aarch64; and Windows NSIS (-setup.exe) on x64 and arm64. The ARM names are
+ * the Tauri bundler's own arch spellings (deb/NSIS `arm64`, RPM/AppImage
  * `aarch64`), not a convention chosen here.
  *
  * The macOS updater archive carries the version like every other asset.
@@ -69,8 +69,8 @@ export const PLATFORM_INSTALLERS = Object.freeze({
   "ubuntu-22.04-arm": (version) => [
     ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, `Waylode_${version}_arm64.deb`,
   ],
-  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, `Waylode_${version}_x64_en-US.msi`],
-  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, `Waylode_${version}_arm64_en-US.msi`],
+  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`],
+  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`],
 });
 
 /**

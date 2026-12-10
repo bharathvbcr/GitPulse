@@ -6,7 +6,7 @@
  *
  * Updates:
  *   - package.json (`version`)
- *   - src-tauri/tauri.conf.json (`version`, `bundle.windows.wix.version`, `bundle.targets`)
+ *   - src-tauri/tauri.conf.json (`version`, `bundle.targets`)
  *   - src-tauri/Cargo.toml (`[package].version`)
  *   - src-tauri/Cargo.lock (`waylode` entry)
  *   - crates/<name>/Cargo.toml & Cargo.lock for companion crates that depend on `waylode`, plus APP_VERSIONED_CRATES
@@ -25,11 +25,11 @@ import {
   MARKETPLACE_MANIFESTS,
   OPTIONAL_PLUGIN_MANIFESTS,
   REQUIRED_PLUGIN_MANIFEST,
+  STABLE_BUNDLE_TARGETS,
   crateFollowsAppVersion,
   defaultSources,
   discoverCrateLocks,
   discoverPluginPackages,
-  msiVersion,
   parseCargoLockVersion,
   parseCargoTomlName,
   parseReleaseVersion,
@@ -320,7 +320,7 @@ export function bumpReleaseVersion(options) {
     }),
   );
 
-  // 2. src-tauri/tauri.conf.json (version + bundle.windows.wix.version + bundle.targets)
+  // 2. src-tauri/tauri.conf.json (version + bundle.targets)
   plan(sources.tauriConfPath, (src) =>
     rewriteJson(src, (doc) => {
       doc.version = version;
@@ -328,27 +328,7 @@ export function bumpReleaseVersion(options) {
         doc.bundle = {};
       }
       const bundle = /** @type {Record<string, unknown>} */ (doc.bundle);
-      bundle.targets = isBeta ? [...BETA_BUNDLE_TARGETS] : "all";
-      const expectedWix = msiVersion(version);
-      if (expectedWix !== null) {
-        if (!bundle.windows || typeof bundle.windows !== "object" || Array.isArray(bundle.windows)) {
-          bundle.windows = {};
-        }
-        const windows = /** @type {Record<string, unknown>} */ (bundle.windows);
-        if (!windows.wix || typeof windows.wix !== "object" || Array.isArray(windows.wix)) {
-          windows.wix = {};
-        }
-        const wix = /** @type {Record<string, unknown>} */ (windows.wix);
-        wix.version = expectedWix;
-      } else if (bundle.windows && typeof bundle.windows === "object" && !Array.isArray(bundle.windows)) {
-        const windows = /** @type {Record<string, unknown>} */ (bundle.windows);
-        if (windows.wix && typeof windows.wix === "object" && !Array.isArray(windows.wix)) {
-          const wix = /** @type {Record<string, unknown>} */ (windows.wix);
-          delete wix.version;
-          if (Object.keys(wix).length === 0) delete windows.wix;
-        }
-        if (Object.keys(windows).length === 0) delete bundle.windows;
-      }
+      bundle.targets = isBeta ? [...BETA_BUNDLE_TARGETS] : [...STABLE_BUNDLE_TARGETS];
     }),
   );
 
@@ -468,8 +448,7 @@ export function bumpReleaseVersion(options) {
     version,
     tag: `v${version}`,
     channel: isBeta ? "beta" : "stable",
-    wixVersion: msiVersion(version),
-    bundleTargets: isBeta ? [...BETA_BUNDLE_TARGETS] : "all",
+    bundleTargets: isBeta ? [...BETA_BUNDLE_TARGETS] : [...STABLE_BUNDLE_TARGETS],
     dryRun,
     updated,
     unchanged,
@@ -534,7 +513,6 @@ export function formatReport(result) {
   const lines = [`Release version bump (${mode}: ${result.version ?? "<invalid>"})`, ""];
   if (result.ok) {
     lines.push(`  channel        : ${result.channel}`);
-    lines.push(`  wix.version    : ${result.wixVersion ?? "<removed (stable)>"}`);
     lines.push(`  bundle.targets : ${JSON.stringify(result.bundleTargets)}`);
     lines.push("", `  ${result.dryRun ? "would update" : "updated"} (${result.updated.length}):`);
     for (const file of result.updated) lines.push(`    - ${file}`);
