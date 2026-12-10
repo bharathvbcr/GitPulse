@@ -2,7 +2,17 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { check, main, MANIFEST, readToml, resolveManifest, sources, VENDOR_DIR, workspaceReference } from "./vendor-crates.mjs";
+import {
+  check,
+  main,
+  MANIFEST,
+  readToml,
+  resolveManifest,
+  sources,
+  validateAccuracyProvenance,
+  VENDOR_DIR,
+  workspaceReference,
+} from "./vendor-crates.mjs";
 
 /**
  * GitPulse must build from a checkout of GitPulse.
@@ -325,5 +335,44 @@ describe("the source table", () => {
       .filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")))
       .sort();
     expect(onDisk).toEqual(declared);
+  });
+});
+
+describe("upstream accuracy gate provenance", () => {
+  it("records passing upstream accuracy provenance matching vendored devcouncil crates", () => {
+    const manifest = JSON.parse(readFileSync(MANIFEST, "utf8"));
+    const devcouncilCommits = new Set<string>(
+      manifest.crates
+        .filter((c: { origin: { repo: string } }) => c.origin.repo === "devcouncil")
+        .map((c: { origin: { commit: string } }) => c.origin.commit),
+    );
+    expect(manifest.accuracy_provenance).toBeDefined();
+    expect(validateAccuracyProvenance(manifest.accuracy_provenance, devcouncilCommits)).toEqual([]);
+    expect(manifest.accuracy_provenance.gate_status).toBe("passed");
+    expect(manifest.accuracy_provenance.open_unmeasured_gates).toBe(0);
+    expect(manifest.accuracy_provenance.ungated_recall_warnings).toBe(0);
+    expect(manifest.accuracy_provenance.scored_languages.length).toBeGreaterThanOrEqual(13);
+    expect(manifest.accuracy_provenance.public_corpora.length).toBeGreaterThanOrEqual(5);
+  });
+
+  it("rejects missing, mismatched, or failing accuracy provenance", () => {
+    const valid = JSON.parse(readFileSync(MANIFEST, "utf8")).accuracy_provenance;
+    const commits = new Set<string>([valid.commit]);
+    expect(validateAccuracyProvenance(null, commits).length).toBeGreaterThan(0);
+    expect(validateAccuracyProvenance({ ...valid, gate_status: "failed" }, commits)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/gate_status/)]),
+    );
+    expect(validateAccuracyProvenance({ ...valid, open_unmeasured_gates: 1 }, commits)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/open_unmeasured_gates/)]),
+    );
+    expect(validateAccuracyProvenance({ ...valid, ungated_recall_warnings: 2 }, commits)).toEqual(
+      expect.arrayContaining([expect.stringMatching(/ungated_recall_warnings/)]),
+    );
+    expect(
+      validateAccuracyProvenance({ ...valid, commit: "0000000000000000000000000000000000000000" }, commits),
+    ).toEqual(expect.arrayContaining([expect.stringMatching(/does not match vendored devcouncil crate commit/)]));
+    expect(
+      validateAccuracyProvenance({ ...valid, artifacts: { "rust/testdata/accuracy/ratchet.json": "bad" } }, commits),
+    ).toEqual(expect.arrayContaining([expect.stringMatching(/64-char hex SHA-256/)]));
   });
 });
