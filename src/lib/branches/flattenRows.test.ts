@@ -163,4 +163,52 @@ describe("flattenRows", () => {
     expect(flattenRows(sections, () => false).map((r) => r.kind)).toEqual(["section-header"]);
     expect(flattenRows([], () => false)).toEqual([]);
   });
+
+  it("appends a section-pager row for expanded remote sections with unloaded branches", () => {
+    const remoteBranches = Array.from({ length: 50 }, (_, i) =>
+      branch({
+        name: `origin/branch-${String(i + 1).padStart(3, "0")}`,
+        is_remote: true,
+        remote_name: "origin",
+      })
+    );
+    const sections = groupBranches([branch({ name: "main" }), ...remoteBranches]);
+    const pagination = {
+      origin: {
+        loadedCount: 50,
+        totalCount: 533,
+        hasMore: true,
+        nextOffset: 50,
+        loadingMore: false,
+        error: null,
+      },
+    };
+
+    // Collapsed remote section emits only its header, no pager row.
+    const collapsedRows = flattenRows(sections, collapseMap({}), pagination);
+    expect(collapsedRows.filter((r) => r.kind === "section-pager")).toHaveLength(0);
+
+    // Expanded remote section emits 50 branch rows followed by 1 section-pager row.
+    const expandedRows = flattenRows(sections, () => false, pagination);
+    const remoteBranchRows = expandedRows.filter(
+      (r) => r.kind === "branch" && r.branch.is_remote
+    );
+    expect(remoteBranchRows).toHaveLength(50);
+    const pagerRows = expandedRows.filter((r) => r.kind === "section-pager");
+    expect(pagerRows).toHaveLength(1);
+    expect(pagerRows[0]).toMatchObject({
+      kind: "section-pager",
+      sectionId: "remote:origin",
+      remoteName: "origin",
+      loadedCount: 50,
+      totalCount: 533,
+      remainingCount: 483,
+      loadingMore: false,
+      error: null,
+    });
+
+    // When hidePagers is true (e.g. active search filter), pager row is suppressed.
+    const filteredRows = flattenRows(sections, () => false, pagination, true);
+    expect(filteredRows.filter((r) => r.kind === "section-pager")).toHaveLength(0);
+  });
 });

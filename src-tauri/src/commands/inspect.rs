@@ -19,8 +19,27 @@ pub fn cmd_pick_folder() -> Option<String> {
 /// so an agent hammering status/fetch/graph in parallel keeps the runtime
 /// responsive.
 #[tauri::command(async)]
-pub async fn cmd_list_branches(repo_path: String) -> Result<Vec<BranchInfo>, IpcError> {
-    off_thread(move || GitReader::list_branches(&repo_path)).await
+pub async fn cmd_count_branches(repo_path: String) -> Result<BranchCounts, IpcError> {
+    off_thread(move || GitReader::count_branches(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_list_branches(
+    repo_path: String,
+    scope: Option<String>,
+    remote: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    query: Option<String>,
+) -> Result<BranchPage, IpcError> {
+    let opts = BranchListQuery {
+        scope: BranchListScope::parse(scope.as_deref()),
+        remote,
+        offset: offset.unwrap_or(0),
+        limit,
+        query,
+    };
+    off_thread(move || GitReader::list_branches_page(&repo_path, opts)).await
 }
 
 /// Backfills per-branch churn after list_branches has rendered: the heavy
