@@ -497,11 +497,22 @@ fn role_detacher() {
     std::thread::sleep(HOLD);
 }
 
-/// Owns a pseudoconsole with `role_pty_child` attached, the way a terminal
-/// session owns its shell, and holds.
+/// Owns a pseudoconsole with `role_pty_child` (or `role_sleeper` in `no-room`
+/// mode) attached, assigns the spawned shell to a kill-on-close `PtyJob`, and
+/// holds or closes it according to `MODE_ENV`.
 #[test]
 fn role_pty_owner() {
     let Some(dir) = fixture_dir() else { return };
+    let mode = std::env::var(MODE_ENV).unwrap_or_default();
+    if mode == "no-room" {
+        match nest_until_refused() {
+            Ok(refused) => println!("{refused}"),
+            Err(why) => {
+                publish(&dir, "error", &why);
+                return;
+            }
+        }
+    }
     let pair = match portable_pty::native_pty_system().openpty(portable_pty::PtySize {
         rows: 24,
         cols: 80,
@@ -516,15 +527,26 @@ fn role_pty_owner() {
     };
     let mut command =
         portable_pty::CommandBuilder::new(std::env::current_exe().expect("current exe"));
-    command.args(["--exact", "role_pty_child", "--nocapture"]);
+    command.args([
+        "--exact",
+        if mode == "no-room" {
+            "role_sleeper"
+        } else {
+            "role_pty_child"
+        },
+        "--nocapture",
+    ]);
     let spawned = procguard::with_inheritance_lock(|| pair.slave.spawn_command(command));
-    let _child = match spawned {
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             publish(&dir, "error", &format!("the PTY spawn failed: {error}"));
             return;
         }
     };
+    let job = child
+        .process_id()
+        .and_then(|pid| procguard::PtyJob::contain_pid(pid, "procguard_jobs pty"));
     // A pseudoconsole nobody reads fills its pipe and stalls its clients, and
     // one nobody answers stalls them too: ConPTY asks the terminal where its
     // cursor is (DSR 6, `ESC [ 6 n`) once, when its console starts, and holds
@@ -559,7 +581,51 @@ fn role_pty_owner() {
             }
         });
     }
+    match mode.as_str() {
+        "" => {}
+        "close" => {
+            let go = dir.join("go");
+            if !hermetic_env::wait_until(READY_WAIT, || go.exists()) {
+                publish(&dir, "error", "the PTY owner was never told to close");
+                return;
+            }
+            let _ = child.kill();
+            drop(pair.master);
+            if let Some(ref job) = job {
+                if let Err(error) = job.terminate(1) {
+                    publish(&dir, "error", &format!("PtyJob::terminate failed: {error}"));
+                    return;
+                }
+            }
+            publish(&dir, "closed", "");
+        }
+        "no-room" => {
+            let alive = child.try_wait().is_ok_and(|status| status.is_none());
+            let seen = procguard::containment();
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(pair.master);
+            publish(
+                &dir,
+                "report",
+                &format!(
+                    "alive={alive} job_none={} contained={} uncontained={} reason={}",
+                    job.is_none(),
+                    seen.contained,
+                    seen.uncontained,
+                    seen.last_error.unwrap_or_default()
+                ),
+            );
+            return;
+        }
+        other => {
+            publish(&dir, "error", &format!("unknown PTY owner mode {other:?}"));
+            return;
+        }
+    }
     std::thread::sleep(HOLD);
+    drop(job);
+    drop(child);
 }
 
 /// The shell stand-in: a console client of the pseudoconsole. It starts one
@@ -855,11 +921,12 @@ fn spawn_detached_escapes_a_job_that_allows_it_and_still_starts_in_one_that_does
     }
 }
 
-/// The PTY policy the owner accepted rests on this: a terminal session is in
-/// no job, and when its owner dies the pseudoconsole goes with it, which ends
-/// the processes attached to that console and leaves one that detached.
+/// A PTY session's shell is assigned to a kill-on-close Job Object without
+/// breakaway immediately after spawn. When the owner crashes, the kernel closes
+/// the job handle and ends the shell, console-attached grandchildren, and
+/// detached grandchildren alike.
 #[test]
-fn conpty_owner_death_ends_console_clients_and_spares_a_detached_one() {
+fn conpty_owner_death_ends_console_clients_and_detached_grandchildren() {
     let fixture = Fixture::new();
     let mut owner = fixture.start("role_pty_owner", "", "");
     let pids = fixture.pids("pty-pids");
@@ -873,5 +940,53 @@ fn conpty_owner_death_ends_console_clients_and_spares_a_detached_one() {
         "it shared the pseudoconsole whose owner was killed",
         &fixture,
     );
-    detached.must_survive("it had left the console before the owner died", &fixture);
+    detached.must_die(
+        "the session Job Object closed when the PTY owner died",
+        &fixture,
+    );
+}
+
+/// Closing a PTY session cleanly terminates the shell, console-attached
+/// grandchildren, and detached grandchildren even while the owner process stays
+/// alive.
+#[test]
+fn conpty_session_close_ends_console_clients_and_detached_grandchildren() {
+    let fixture = Fixture::new();
+    let mut owner = fixture.start("role_pty_owner", "close", "");
+    let pids = fixture.pids("pty-pids");
+    assert_eq!(pids.len(), 3, "pty-pids: {pids:?}");
+    let shell = Held::open(pids[0], "the PTY child");
+    let attached = Held::open(pids[1], "the console-attached grandchild");
+    let detached = Held::open(pids[2], "the detached grandchild");
+    publish(fixture.path(), "go", "");
+    let _ = fixture.read("closed");
+    shell.must_die("the PTY session was closed", &fixture);
+    attached.must_die("the PTY session was closed", &fixture);
+    detached.must_die(
+        "closing the PTY session terminated its Job Object",
+        &fixture,
+    );
+    crash(&mut owner);
+}
+
+/// When an outer Windows Job Object forbids nesting, a PTY session still runs
+/// and records the uncontained spawn in `procguard::containment()`.
+#[test]
+fn conpty_runs_uncontained_when_outer_job_forbids_nesting() {
+    let fixture = Fixture::new();
+    let mut owner = fixture.start("role_pty_owner", "no-room", "");
+    let report = fixture.read("report");
+    let _ = owner.wait();
+    assert!(
+        report.contains("alive=true"),
+        "the PTY child should still run when nesting is forbidden: {report}"
+    );
+    assert!(
+        report.contains("job_none=true"),
+        "PtyJob::contain_pid should return None when nesting is forbidden: {report}"
+    );
+    assert!(
+        report.contains("uncontained=1"),
+        "the uncontained PTY spawn should be recorded in LEDGER: {report}"
+    );
 }
