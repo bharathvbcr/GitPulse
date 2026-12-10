@@ -237,6 +237,9 @@ export const CONTRACTS = Object.freeze([
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
   { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport"] },
   { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment"] },
+  { label: "remote-context", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["RemoteContext"] },
+  { label: "forge-core", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeCapabilities", "ForgeRepoRef", "NamedForgeRemote", "ForgePipelineRun", "ForgeNoteReceipt"] },
+  { label: "forge-accounts", rustPath: rust("github", "forge", "accounts.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeAccountView", "ForgeAuthTestResult"] },
   // Firebase deployment state. `RolloutCommit.hash` is the join key to local
   // history, so a rename there would silently stop every commit matching and
   // render as "nothing is deployed" rather than as an error.

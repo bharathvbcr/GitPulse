@@ -1,9 +1,29 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
-export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
+export type ForgeKind = "git_hub" | "git_lab" | "bitbucket" | "gitea" | "forgejo";
+
+/** Mirrors Rust `ForgeCapabilities` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeCapabilities {
+  diffs: boolean;
+  approvals: boolean;
+  merges: boolean;
+  pipelines: boolean;
+  releases: boolean;
+  comments: boolean;
+  checkout: boolean;
+}
+
+export const EMPTY_FORGE_CAPABILITIES: ForgeCapabilities = {
+  diffs: false,
+  approvals: false,
+  merges: false,
+  pipelines: false,
+  releases: false,
+  comments: false,
+  checkout: false,
+};
 
 export interface ForgeRepoRef {
   kind: ForgeKind;
@@ -13,10 +33,49 @@ export interface ForgeRepoRef {
   full_path: string;
 }
 
+export interface NamedForgeRemote {
+  remote_name: string;
+  repo: ForgeRepoRef;
+}
+
+export interface ForgePipelineRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  branch: string;
+  sha: string;
+  url: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Mirrors Rust `ForgeAccountView` in `src-tauri/src/github/forge/accounts.rs`. Never contains plaintext tokens. */
+export interface ForgeAccountView {
+  id: string;
+  kind: ForgeKind;
+  label: string;
+  host: string;
+  api_base_url: string;
+  has_token: boolean;
+  /** `"keychain"` | `"env"` | `"gh_cli"` | `"none"` */
+  token_source: string;
+  built_in: boolean;
+}
+
+/** Mirrors Rust `ForgeAuthTestResult` in `src-tauri/src/github/forge/accounts.rs`. */
+export interface ForgeAuthTestResult {
+  ok: boolean;
+  host: string;
+  kind: ForgeKind;
+  username: string | null;
+  message: string;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -51,6 +110,10 @@ export function forgeKindLabel(kind: ForgeKind): string {
       return "GitLab";
     case "bitbucket":
       return "Bitbucket";
+    case "gitea":
+      return "Gitea";
+    case "forgejo":
+      return "Forgejo";
     case "git_hub":
     default:
       return "GitHub";
@@ -61,23 +124,45 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
-export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
-  return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
+export function forgePrPrefix(kind: ForgeKind): string {
+  return kind === "git_lab" ? "!" : "#";
 }
 
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+export function listForgeAccounts(): Promise<ForgeAccountView[]> {
+  return invoke<ForgeAccountView[]>("cmd_forge_accounts_list");
 }
 
-export function postForgeNote(
-  repo: ForgeRepoRef,
-  prNumber: number,
-  body: string,
-): Promise<ForgeNoteReceipt> {
-  return invoke<ForgeNoteReceipt>("cmd_forge_post_note", {
-    repo,
-    prNumber,
-    body,
+export function saveForgeAccount(params: {
+  kind: ForgeKind;
+  label: string;
+  hostUrl: string;
+  token?: string | null;
+}): Promise<ForgeAccountView> {
+  return invoke<ForgeAccountView>("cmd_forge_account_save", {
+    kind: params.kind,
+    label: params.label.trim(),
+    hostUrl: params.hostUrl.trim(),
+    token: params.token?.trim() ? params.token.trim() : null,
+  });
+}
+
+export function testForgeAccount(kind: ForgeKind, hostUrl: string): Promise<ForgeAuthTestResult> {
+  return invoke<ForgeAuthTestResult>("cmd_forge_account_test", {
+    kind,
+    hostUrl: hostUrl.trim(),
+  });
+}
+
+export function revokeForgeAccountToken(kind: ForgeKind, host: string): Promise<ForgeAccountView> {
+  return invoke<ForgeAccountView>("cmd_forge_account_revoke", {
+    kind,
+    host: host.trim(),
+  });
+}
+
+export function removeForgeAccount(host: string): Promise<void> {
+  return invoke<void>("cmd_forge_account_remove", {
+    host: host.trim(),
   });
 }
 

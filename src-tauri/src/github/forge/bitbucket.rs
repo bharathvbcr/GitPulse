@@ -4,8 +4,13 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, forge_http_request_with_accept, lookup_forge_token,
+    validate_https_api_base, ForgeCapabilities, ForgeIssue, ForgeKind, ForgeNoteReceipt,
+    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+};
+use crate::github::{
+    parse_pr_diff, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff,
+    PR_BODY_DISPLAY_BYTES,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -95,12 +100,61 @@ impl ForgeProvider for BitbucketProvider {
         ForgeKind::Bitbucket
     }
 
+    fn capabilities(&self) -> ForgeCapabilities {
+        ForgeCapabilities {
+            diffs: true,
+            approvals: true,
+            merges: true,
+            pipelines: true,
+            releases: false,
+            comments: true,
+            checkout: true,
+        }
+    }
+
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError> {
         let body = self.get_json(repo, "pullrequests?state=OPEN&pagelen=30")?;
         parse_bitbucket_prs(&body)
+    }
+
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<PullRequestDetail, CommandError> {
+        let body = self.get_json(repo, &format!("pullrequests/{pr_id}"))?;
+        let mut detail = parse_bitbucket_pr_detail(&body)?;
+        if let Ok(stats) = self.fetch_pr_diffstat(repo, pr_id) {
+            detail.changed_files = stats.len() as u64;
+            detail.additions = stats.iter().map(|s| s.lines_added).sum();
+            detail.deletions = stats.iter().map(|s| s.lines_removed).sum();
+        }
+        Ok(detail)
+    }
+
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<PullRequestDiff, CommandError> {
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_id}/diff"))?;
+        let auth = Self::auth_header_value(&repo.host);
+        let mut headers = Vec::new();
+        if let Some(ref value) = auth {
+            headers.push(("Authorization", value.as_str(), true));
+        }
+        let resp = forge_http_request_with_accept(Method::GET, url, "text/plain", &headers, None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket diff request returned HTTP {} for #{}",
+                resp.status, pr_id
+            )));
+        }
+        let patch = String::from_utf8_lossy(&resp.body);
+        Ok(parse_pr_diff(pr_id, &patch))
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
@@ -140,6 +194,124 @@ impl ForgeProvider for BitbucketProvider {
         }
         parse_bitbucket_comment(&resp.body)
     }
+
+    fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError> {
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Submitting a Bitbucket review requires a token in Accounts & Forges or BITBUCKET_TOKEN",
+            )
+        })?;
+        let trimmed = body.trim();
+        let headers = [("Authorization", auth.as_str(), true)];
+        match verdict {
+            PrReviewVerdict::Approve => {
+                let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}/approve"))?;
+                let resp = forge_http_request(Method::POST, url, &headers, None)?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(CommandError::from(format!(
+                        "Bitbucket approval failed with HTTP {}",
+                        resp.status
+                    )));
+                }
+                if !trimmed.is_empty() {
+                    let _ = self.post_note(repo, pr_number, trimmed);
+                }
+                Ok(format!("Approved pull request #{pr_number} on Bitbucket"))
+            }
+            PrReviewVerdict::RequestChanges => {
+                if trimmed.is_empty() {
+                    return Err(CommandError::from("Review comment body cannot be empty"));
+                }
+                let url = Self::repo_endpoint(
+                    repo,
+                    &format!("pullrequests/{pr_number}/request-changes"),
+                )?;
+                let resp = forge_http_request(Method::POST, url, &headers, None)?;
+                if !(200..300).contains(&resp.status) {
+                    return Err(CommandError::from(format!(
+                        "Bitbucket request-changes failed with HTTP {}",
+                        resp.status
+                    )));
+                }
+                let _ = self.post_note(repo, pr_number, trimmed);
+                Ok(format!(
+                    "Requested changes on pull request #{pr_number} on Bitbucket"
+                ))
+            }
+            PrReviewVerdict::Comment => {
+                let receipt = self.post_note(repo, pr_number, trimmed)?;
+                Ok(format!(
+                    "Posted comment #{} on pull request #{pr_number}",
+                    receipt.id
+                ))
+            }
+        }
+    }
+
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        _head_oid: &str,
+    ) -> Result<String, CommandError> {
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Merging a Bitbucket PR requires a token in Accounts & Forges or BITBUCKET_TOKEN",
+            )
+        })?;
+        let strategy = match method {
+            PrMergeMethod::Merge => "merge_commit",
+            PrMergeMethod::Squash => "squash",
+            PrMergeMethod::Rebase => "fast_forward",
+        };
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_number}/merge"))?;
+        let payload = serde_json::json!({
+            "merge_strategy": strategy,
+            "close_source_branch": delete_branch,
+        });
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket merge failed with HTTP {}",
+                resp.status
+            )));
+        }
+        Ok(format!(
+            "Merged pull request #{pr_number} via {strategy} on Bitbucket"
+        ))
+    }
+
+    fn verify_auth(&self, host: &str) -> Result<Option<String>, CommandError> {
+        let auth = Self::auth_header_value(host).ok_or_else(|| {
+            CommandError::from("No Bitbucket token configured. Save a token in Accounts & Forges.")
+        })?;
+        let url = validate_https_api_base("https://api.bitbucket.org/2.0/user")?;
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket authentication failed (HTTP {})",
+                resp.status
+            )));
+        }
+        let user: BbAuthor = serde_json::from_slice(&resp.body)
+            .map_err(|e| CommandError::from(format!("Invalid Bitbucket user JSON: {e}")))?;
+        let name = if !user.nickname.is_empty() {
+            user.nickname
+        } else {
+            user.display_name
+        };
+        Ok(if name.is_empty() { None } else { Some(name) })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +342,8 @@ struct BbBranch {
 struct BbEndpoint {
     #[serde(default)]
     branch: Option<BbBranch>,
+    #[serde(default)]
+    commit: Option<BbPipelineCommit>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -199,6 +373,10 @@ struct BbPrRaw {
     updated_on: String,
     #[serde(default)]
     author: Option<BbAuthor>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    draft: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -341,6 +519,73 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
             }
         })
         .collect())
+}
+
+pub fn parse_bitbucket_pr_detail(bytes: &[u8]) -> Result<PullRequestDetail, CommandError> {
+    let pr: BbPrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR detail JSON: {e}")))?;
+    let body_truncated = pr.description.len() > PR_BODY_DISPLAY_BYTES;
+    let body = if body_truncated {
+        let mut cut = PR_BODY_DISPLAY_BYTES;
+        while !pr.description.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        pr.description[..cut].to_string()
+    } else {
+        pr.description
+    };
+    let author = pr
+        .author
+        .map(|a| {
+            if !a.nickname.is_empty() {
+                a.nickname
+            } else {
+                a.display_name
+            }
+        })
+        .unwrap_or_default();
+    let head_ref = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    let head_oid = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.commit.as_ref())
+        .map(|c| c.hash.clone())
+        .unwrap_or_default();
+    let base_ref = pr
+        .destination
+        .as_ref()
+        .and_then(|d| d.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    Ok(PullRequestDetail {
+        number: pr.id,
+        title: pr.title,
+        state: pr.state.to_ascii_uppercase(),
+        url: pr
+            .links
+            .and_then(|l| l.html)
+            .map(|h| h.href)
+            .unwrap_or_default(),
+        is_draft: pr.draft,
+        author,
+        head_ref,
+        base_ref,
+        head_oid,
+        body,
+        body_truncated,
+        additions: 0,
+        deletions: 0,
+        changed_files: 0,
+        mergeable: "UNKNOWN".to_string(),
+        merge_state: "UNKNOWN".to_string(),
+        review_decision: String::new(),
+        ci_status: String::new(),
+    })
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {

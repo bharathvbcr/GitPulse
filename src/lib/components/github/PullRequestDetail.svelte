@@ -32,6 +32,13 @@
     PullRequestReviewThread,
     PullRequestReviewThreads,
   } from "../../github/types";
+  import {
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPrefix,
+    type ForgeCapabilities,
+    type ForgeKind,
+  } from "../../forge/client";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -53,6 +60,9 @@
     repoPath,
     number,
     slug,
+    forgeKind = "git_hub",
+    capabilities = null,
+    remoteName = null,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -62,6 +72,9 @@
     repoPath: string;
     number: number;
     slug: string;
+    forgeKind?: ForgeKind | null;
+    capabilities?: ForgeCapabilities | null;
+    remoteName?: string | null;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -78,6 +91,22 @@
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
   } = $props();
+
+  const resolvedKind = $derived<ForgeKind>(forgeKind ?? "git_hub");
+  const prPrefix = $derived(forgePrPrefix(resolvedKind));
+  const prNoun = $derived(forgePrNoun(resolvedKind));
+  const forgeName = $derived(forgeKindLabel(resolvedKind));
+  const caps = $derived<ForgeCapabilities>(
+    capabilities ?? {
+      diffs: true,
+      approvals: true,
+      merges: true,
+      pipelines: true,
+      releases: resolvedKind === "git_hub",
+      comments: true,
+      checkout: resolvedKind !== "bitbucket",
+    },
+  );
 
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
@@ -105,15 +134,19 @@
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = await invoke<PullRequestDetail>(
+        "cmd_github_pr_view",
+        remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+      );
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${prPrefix}${number}`, error);
     }
   }
 
   $effect(() => {
     void number;
+    void remoteName;
     void load();
     return () => inflight?.cancel();
   });
@@ -125,7 +158,11 @@
     busy = true;
     actionError = null;
     try {
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, {
+        pr: detail,
+        forgeKind: resolvedKind,
+        remoteName,
+      });
       if (!result) return;
       reviewBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
@@ -134,7 +171,7 @@
       await load();
     } catch (error) {
       actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
+        ? failure("merge", `${prPrefix}${number}`, error)
         : failure("submit", "the review", error);
     } finally {
       busy = false;
@@ -146,10 +183,10 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      const result = await checkoutPullRequestInPlace(repoPath, number, remoteName);
+      onCheckedOut(withVerdict(result.output || `Checked out ${prNoun.toLowerCase()} ${prPrefix}${number} in place.`, result.policy));
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = failure("check out", `${prPrefix}${number}`, error);
     } finally {
       busy = false;
     }
@@ -210,6 +247,8 @@
   async function publishInlineReview() {
     if (!detail || !open || prComments.length === 0 || busy || locked) return;
     if (!detail.head_oid) return;
+    // Inline review publishing goes through gh; other forges have no inline path yet.
+    if (resolvedKind !== "git_hub") return;
     busy = true;
     actionError = null;
     try {
@@ -221,7 +260,11 @@
         head_oid: detail.head_oid,
         comments: reviewCommentsToInlinePayload(prComments),
       };
-      const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
+      const result = await confirmAndRunPrAction(repoPath, action, slug, {
+        pr: detail,
+        forgeKind: resolvedKind,
+        remoteName,
+      });
       if (!result) return;
       const publishedCount = prComments.length;
       reviewCommentsStore.clearScope(reviewScopeKey);
@@ -300,7 +343,7 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -308,13 +351,16 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = await invoke<PullRequestDiff>(
+        "cmd_github_pr_diff",
+        remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+      );
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        loadedDiffKey = key;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = failure("load", `${prPrefix}${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -323,6 +369,8 @@
   async function loadReviewThreads(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedThreadsKey === key) return;
+    // Review threads are read through `gh api graphql`, so only GitHub remotes have them.
+    if (resolvedKind !== "git_hub") return;
     threadsGuard?.cancel();
     const guard = createAsyncGuard();
     threadsGuard = guard;
@@ -421,24 +469,26 @@
         {/if}
         <span>Overview</span>
       </button>
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "files"}
-        data-active={activeTab === "files" ? "true" : "false"}
-        onclick={() => selectTab("files")}
-      >
-        {#if macos && activeTab === "files"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Files ({detail.changed_files})</span>
-      </button>
+      {#if caps.diffs}
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "files"}
+          data-active={activeTab === "files" ? "true" : "false"}
+          onclick={() => selectTab("files")}
+        >
+          {#if macos && activeTab === "files"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Files ({detail.changed_files})</span>
+        </button>
+      {/if}
     </div>
     {#if activeTab === "files"}
       {#if diffLoading && !diff}
@@ -486,7 +536,8 @@
                 class="gp-btn shrink-0"
                 data-variant="primary"
                 data-size="sm"
-                disabled={busy || locked || !open || !detail.head_oid}
+                disabled={busy || locked || !open || !detail.head_oid || resolvedKind !== "git_hub"}
+                title={resolvedKind === "git_hub" ? undefined : `Inline reviews are not yet supported on ${forgeName}`}
                 data-testid="pr-publish-review-github"
                 onclick={() => void publishInlineReview()}
               >
@@ -544,67 +595,83 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeName} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
     {/if}
 
-    <div class="flex flex-wrap gap-1.5">
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void checkoutInPlace()}
-      >Checkout in place</button>
-    </div>
+    {#if caps.checkout || resolvedKind === "git_hub"}
+      <div class="flex flex-wrap gap-1.5">
+        {#if resolvedKind === "git_hub"}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy || locked}
+            onclick={() => void openInWorktree()}
+          >Open in new worktree</button>
+        {/if}
+        {#if caps.checkout}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy || locked}
+            onclick={() => void checkoutInPlace()}
+          >Checkout in place</button>
+        {/if}
+      </div>
+    {/if}
 
     {#if open}
-      <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
-          bind:value={reviewBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+      {#if caps.approvals || caps.comments}
+        <div class="space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Review comment (required to comment or request changes)"
+            aria-label="Review comment for {prPrefix}{number}"
+            bind:value={reviewBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex flex-wrap gap-1.5">
+            {#if caps.approvals}
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
+            {/if}
+            {#if caps.comments}
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
+            {/if}
+            {#if caps.approvals}
+              <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+            {/if}
+          </div>
         </div>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="danger"
-          data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
-      </div>
+      {/if}
+      {#if caps.merges}
+        <div class="flex flex-wrap items-center gap-2 pt-3">
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            Merge as
+            <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for {prPrefix}{number}">
+              <option value="squash">squash</option>
+              <option value="merge">merge commit</option>
+              <option value="rebase">rebase</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
+            delete branch
+          </label>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="danger"
+            data-size="sm"
+            disabled={busy || locked || detail.is_draft}
+            title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+            onclick={merge}
+          >Merge…</button>
+        </div>
+      {/if}
     {/if}
     {/if}
   {/if}

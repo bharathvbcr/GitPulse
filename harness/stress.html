@@ -427,7 +427,7 @@
           issue_linked_commits: 0,
           findings: [],
         }),
-        cmd_github_context: () => ({
+        cmd_remote_context: () => ({
           available: false, cli_present: false, host: "github.com", owner: "", repo: "",
           html_url: "", workflow_runs: [], releases: [], pull_requests: [],
           issues: [], issues_truncated: false, error: null,
@@ -486,7 +486,8 @@
         CoverageViewer: () => import("../src/lib/components/CoverageViewer.svelte"),
         FleetView: () => import("../src/lib/components/FleetView.svelte"),
         TerminalPanel: () => import("../src/lib/components/TerminalPanel.svelte"),
-        GitHubPanel: () => import("../src/lib/components/GitHubPanel.svelte"),
+        GitHubPanel: () => import("../src/lib/components/RemotePanel.svelte"),
+        RemotePanel: () => import("../src/lib/components/RemotePanel.svelte"),
         StatusBar: () => import("../src/lib/components/StatusBar.svelte"),
         LoopCanary: () => import("./LoopCanary.svelte"),
         FileTreePanel: () => import("../src/lib/components/files/FileTreePanel.svelte"),

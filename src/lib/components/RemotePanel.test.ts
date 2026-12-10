@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GitHubPanel from "./GitHubPanel.svelte";
+import RemotePanel from "./RemotePanel.svelte";
 import { stripMarkupTags } from "../dom/markupText";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 
@@ -14,13 +14,13 @@ import { VIEW_REGISTRY } from "../views/viewRegistry";
 // left here pin timer lifecycles that a rendered check cannot reach within a
 // harness deadline.
 const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "GitHubPanel.svelte"),
+  join(dirname(fileURLToPath(import.meta.url)), "RemotePanel.svelte"),
   "utf8",
 );
 
-describe("GitHubPanel", () => {
+describe("RemotePanel", () => {
   it("renders header and action buttons", () => {
-    const { body } = render(GitHubPanel);
+    const { body } = render(RemotePanel);
     // The heading names the section the reader clicked. Which forge this is
     // stays legible from the owner/repo link beside it, which needs a context
     // this render has not got. The bar is the shared PageHeader, which carries
@@ -29,6 +29,7 @@ describe("GitHubPanel", () => {
     expect(body).toContain("data-page-header");
     expect(body).toContain("Run CI locally");
     expect(body).toContain("Refresh");
+    expect(body).toContain("Accounts &amp; Forges");
   });
 
   it("titles the pane the way the section that opens it is labelled", () => {
@@ -36,12 +37,19 @@ describe("GitHubPanel", () => {
     // unsure whether they arrived where they clicked.
     const section = VIEW_REGISTRY.work.sections?.find((s) => s.id === "remote");
     expect(section?.label).toBe("Remote");
-    const heading = /<h2[^>]*>([\s\S]*?)<\/h2>/.exec(render(GitHubPanel).body)?.[1] ?? "";
+    const heading = /<h2[^>]*>([\s\S]*?)<\/h2>/.exec(render(RemotePanel).body)?.[1] ?? "";
     expect(stripMarkupTags(heading).trim()).toBe(section?.label);
+  });
+
+  it("wires the forge switcher, docked accounts drawer, and capability-gated PR detail", () => {
+    expect(source).toContain('data-testid="remote-forge-switcher"');
+    expect(source).toContain("<ForgeAccountsDrawer");
+    expect(source).toContain("capabilities={activeCapabilities}");
+    expect(source).toContain("forgeKind={activeForgeKind}");
   });
 });
 
-describe("GitHubPanel confirmation and refresh contracts", () => {
+describe("RemotePanel confirmation and refresh contracts", () => {
   // Rendered behaviour (the notice outliving the row, the failed refresh keeping
   // the listings) is checked in harness/github-panel.html; effects do not run
   // here. These pin the structure that makes it true.
@@ -60,6 +68,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
     expect(row).toContain("onChanged: (message: string) => void;");
     expect(row).not.toContain("let notice");
     expect(row).toContain(">Try again</button>");
+    expect(row).toContain("capabilities?: ForgeCapabilities | null;");
   });
 
   it("hands the run timeline the panel's own refresh as its Rescan, not a new fetch path", () => {
@@ -71,7 +80,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
 
   it("keeps the last good context when a refresh fails, and disables Refresh while one is out", () => {
     expect(source).toContain("if (ctx && !ctx.error) reportRefreshFailure(formatError(err));");
-    expect(source).toContain("if (next.error && ctx && !ctx.error) {");
+    expect(source).toContain("if (next.error && ctx && !ctx.error && next.remote_name === ctx.remote_name) {");
     expect(source).toContain("disabled={loading || workflowsLoading}");
     // The stamp is only moved by a read that landed.
     const failure = source.slice(source.indexOf("function reportRefreshFailure"), source.indexOf("async function loadWorkflowsFor"));
@@ -79,7 +88,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
   });
 });
 
-describe("GitHubPanel silent background refresh", () => {
+describe("RemotePanel silent background refresh", () => {
   // Ported from ManviOpsPanel's issue monitor, which refreshed once a minute
   // while visible. Remote now owns that single read; no second poller exists.
   it("refreshes once a minute through the adaptive timer, keyed on the repository", () => {
@@ -101,13 +110,15 @@ describe("GitHubPanel silent background refresh", () => {
     expect(body).not.toContain("loading = true");
     expect(body).not.toContain("actionNotice");
     expect(body).not.toContain("actionError");
-    expect(body).toContain("readGitHubContext<GitHubContext>(repo, { force: false })");
+    expect(body).toContain("readRemoteContext<RemoteContext>(repo, {");
+    expect(body).toContain("force: false,");
+    expect(body).toContain("remoteName: selectedRemote,");
   });
 
   it("keeps what is on screen when the background read fails, and says so beside the stamp", () => {
     const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
     expect(body).toContain("if (next.error) {");
-    expect(body).toContain("Couldn't refresh GitHub in the background.");
+    expect(body).toContain("Couldn't refresh ${activeForgeLabel} in the background.");
     expect(source).toContain("{#if backgroundError}");
     // Only an explicit Refresh may revive a run poll that gave up.
     expect(body).not.toContain("livePoll");
@@ -119,9 +130,9 @@ describe("GitHubPanel silent background refresh", () => {
   });
 });
 
-describe("GitHubPanel's issue, outgoing and release additions", () => {
+describe("RemotePanel's issue, outgoing and release additions", () => {
   it("adds no whole-store array read of its own", () => {
-    // repoStoreEffects.contract budgets GitHubPanel at two; these were already there.
+    // repoStoreEffects.contract budgets RemotePanel at two; these were already there.
     expect(source.match(/\$repoStore\.branches\.find/g)).toHaveLength(2);
   });
 
@@ -132,7 +143,7 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
   });
 });
 
-describe("GitHubPanel live-poll lifecycle contracts", () => {
+describe("RemotePanel live-poll lifecycle contracts", () => {
   it("drops a poll whose repository is no longer the open one", () => {
     // A resolve can land after the path moved; applying it would show one
     // repository's runs under another's name.

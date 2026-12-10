@@ -1,4 +1,10 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type {
+  ForgeCapabilities,
+  ForgePipelineRun,
+  ForgeRepoRef,
+  NamedForgeRemote,
+} from "../forge/client";
 
 export type { ReleaseInfo };
 
@@ -300,9 +306,8 @@ export type PrAction =
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**
- * The full context payload. Declared inside GitHubPanel until `check:types`
- * grew `extends` resolution and could read it here, next to the base whose
- * fields it inherits.
+ * The full GitHub context payload. Kept for backward compatibility and
+ * Rust `GitHubContext` wire parity.
  */
 export interface GitHubContext extends GitHubContextBase {
   cli_present: boolean;
@@ -317,4 +322,27 @@ export interface GitHubContext extends GitHubContextBase {
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
   issues_error?: string | null;
+}
+
+/**
+ * Forge-agnostic Remote payload returned by `cmd_remote_context`.
+ * Mirrors `RemoteContext` in `src-tauri/src/github/forge/mod.rs`.
+ */
+export interface RemoteContext extends GitHubContextBase {
+  cli_present: boolean;
+  forge: ForgeRepoRef | null;
+  remote_name: string | null;
+  available_remotes: NamedForgeRemote[];
+  capabilities: ForgeCapabilities;
+  host: string;
+  html_url: string;
+  pull_requests: PullRequestInfo[];
+  prs_truncated?: boolean;
+  prs_error?: string | null;
+  issues: IssueInfo[];
+  issues_truncated: boolean;
+  issues_error?: string | null;
+  pipelines: ForgePipelineRun[];
+  pipelines_truncated: boolean;
+  pipelines_error: string | null;
 }

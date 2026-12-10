@@ -106,7 +106,7 @@
         cmd_worktree_task: () => null,
         // The Remote panel asks which forge the origin remote names: github.com here.
         cmd_forge_discover: () => ({ kind: "git_hub", host: githubContext.host, owner: githubContext.owner, name: githubContext.repo, full_path: `${githubContext.owner}/${githubContext.repo}` }),
-        cmd_github_context: () => new Promise((resolve) => { releaseContext = () => resolve(githubContext); }),
+        cmd_remote_context: () => new Promise((resolve) => { releaseContext = () => resolve(githubContext); }),
         // Remote's issue actions register the repository with the workbench and
         // read its task list once per repository, to mark issues already on the board.
         cmd_workbench_register_repository: (a) => JSON.stringify({ ok: true, repository: { id: "repo-1", revision: 1, updated_at: 1, name: a.repoPath.split("/").pop(), identity_key: a.repoPath, remote_url: null } }),
@@ -153,7 +153,7 @@
       const FileTreePanel = (await import("../src/lib/components/files/FileTreePanel.svelte")).default;
       const WorktreesPanel = (await import("../src/lib/components/WorktreesPanel.svelte")).default;
       const BranchList = (await import("../src/lib/components/BranchList.svelte")).default;
-      const GitHubPanel = (await import("../src/lib/components/GitHubPanel.svelte")).default;
+      const GitHubPanel = (await import("../src/lib/components/RemotePanel.svelte")).default;
       const ReflogViewer = (await import("../src/lib/components/ReflogViewer.svelte")).default;
       const CodeStackViewer = (await import("../src/lib/components/CodeStackViewer.svelte")).default;
       const TrustExtensionBanner = (await import("../src/lib/components/TrustExtensionBanner.svelte")).default;
@@ -294,17 +294,17 @@
         await repoStore.openRepo(REPO);
         await settle(10);
         releaseContext = null;
-        before = count("cmd_github_context");
+        before = count("cmd_remote_context");
         await show(GitHubPanel);
         await until(() => typeof releaseContext === "function");
-        check("GitHubPanel: the context call is in flight", () => typeof releaseContext === "function");
-        const ghCalls = (await callsDuring(churn)).filter((cmd) => cmd.startsWith("cmd_github_") || cmd.startsWith("cmd_workbench_"));
+        check("RemotePanel: the context call is in flight", () => typeof releaseContext === "function");
+        const ghCalls = (await callsDuring(churn)).filter((cmd) => cmd === "cmd_remote_context" || cmd.startsWith("cmd_github_") || cmd.startsWith("cmd_workbench_"));
         releaseContext?.();
         await until(() => !app.querySelector(".animate-spin"));
-        check(`GitHubPanel: one context call across unrelated publishes (saw ${count("cmd_github_context") - before})`, () => count("cmd_github_context") - before === 1);
-        check(`GitHubPanel: nothing re-asked during unrelated publishes (saw ${ghCalls.join(", ") || "none"})`, () => ghCalls.length === 0);
-        check("GitHubPanel: the spinner clears when the answer lands", () => !app.querySelector(".animate-spin"));
-        fixtures.cmd_github_context = () => githubContext;
+        check(`RemotePanel: one context call across unrelated publishes (saw ${count("cmd_remote_context") - before})`, () => count("cmd_remote_context") - before === 1);
+        check(`RemotePanel: nothing re-asked during unrelated publishes (saw ${ghCalls.join(", ") || "none"})`, () => ghCalls.length === 0);
+        check("RemotePanel: the spinner clears when the answer lands", () => !app.querySelector(".animate-spin"));
+        fixtures.cmd_remote_context = () => githubContext;
 
         // ---- Loaders keyed on the repository alone.
         await quietUnderChurn("ReflogViewer", ReflogViewer, ["cmd_get_reflog"]);

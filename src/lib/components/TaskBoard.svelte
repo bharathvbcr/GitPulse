@@ -3831,7 +3831,6 @@
     name="Import Issues"
     props={{
       isOpen: forgeImportOpen,
-      initialTab: "trackers",
       repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
       onClose: () => (forgeImportOpen = false),
       onImported: () => void loadBoard(),

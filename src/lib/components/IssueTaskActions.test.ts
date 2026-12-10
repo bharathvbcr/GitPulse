@@ -7,7 +7,7 @@ import IssueTaskActions from "./IssueTaskActions.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "IssueTaskActions.svelte"), "utf8");
-const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
+const panel = readFileSync(join(here, "RemotePanel.svelte"), "utf8");
 
 const issue = { number: 7, title: "Crash on open", state: "OPEN", url: "https://example.invalid/7", labels: ["bug"], updated_at: "", author: "a" };
 

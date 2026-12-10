@@ -18,7 +18,7 @@ const CONVERTED = [
   "components/PolicyActivity.svelte",
   // The delivery poll's timeline ticker fires every second while a run is in
   // flight, and its `live` state outlives the window being hidden.
-  "components/GitHubPanel.svelte",
+  "components/RemotePanel.svelte",
   "components/FirebasePanel.svelte",
   "components/health/SecretsSection.svelte",
   "components/AgentsView.svelte",
