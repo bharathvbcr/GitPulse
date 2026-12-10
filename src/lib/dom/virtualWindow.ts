@@ -119,3 +119,112 @@ export function ensureNonEmptyWindow(
   // no band is expressible and the input window is returned as-is.
   return end > start ? { start, end } : win;
 }
+
+/**
+ * Maximum physical CSS height for the virtual scroll spacer element.
+ *
+ * Browsers silently clamp CSS element heights (Chromium/WebKit/Gecko cap
+ * between ~8M and ~33M px, and sub-pixel precision degrades well before that).
+ * Keeping the DOM spacer at or below 1,000,000 px guarantees smooth scrolling
+ * past 80,000–250,000+ rows while external callers keep using logical pixel
+ * coordinates (`rowIndex * rowHeight`).
+ */
+export const MAX_VIRTUAL_SPACER_HEIGHT = 1_000_000;
+
+export interface VirtualScrollMetrics {
+  /** Unscaled content height (`totalRows * rowHeight`). */
+  logicalHeight: number;
+  /** Physical CSS spacer height (`<= maxSpacerHeight` when scaled). */
+  spacerHeight: number;
+  /** Maximum logical scroll offset (`max(0, logicalHeight - viewportHeight)`). */
+  logicalMaxScroll: number;
+  /** Maximum physical DOM scroll offset (`max(0, spacerHeight - viewportHeight)`). */
+  domMaxScroll: number;
+  /** True when `logicalHeight > maxSpacerHeight` and scroll coordinates are scaled. */
+  scaled: boolean;
+}
+
+/**
+ * Computes physical vs logical scroll geometry for a virtual list.
+ * Degenerate inputs fail closed to zero height and unscaled metrics.
+ */
+export function computeScrollMetrics(
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  maxSpacerHeight: number = MAX_VIRTUAL_SPACER_HEIGHT
+): VirtualScrollMetrics {
+  if (!Number.isFinite(totalRows) || totalRows <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
+    return {
+      logicalHeight: 0,
+      spacerHeight: 0,
+      logicalMaxScroll: 0,
+      domMaxScroll: 0,
+      scaled: false,
+    };
+  }
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const safeCap =
+    Number.isFinite(maxSpacerHeight) && maxSpacerHeight > 0
+      ? maxSpacerHeight
+      : MAX_VIRTUAL_SPACER_HEIGHT;
+  const logicalHeight = totalRows * rowHeight;
+  const scaled = logicalHeight > safeCap && safeCap > safeViewport;
+  const spacerHeight = scaled ? safeCap : logicalHeight;
+  const logicalMaxScroll = Math.max(0, logicalHeight - safeViewport);
+  const domMaxScroll = Math.max(0, spacerHeight - safeViewport);
+  return { logicalHeight, spacerHeight, logicalMaxScroll, domMaxScroll, scaled };
+}
+
+/** Converts a physical DOM `scrollTop` into logical scroll pixels. */
+export function domScrollTopToLogical(
+  domScrollTop: number,
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  maxSpacerHeight: number = MAX_VIRTUAL_SPACER_HEIGHT
+): number {
+  if (!Number.isFinite(domScrollTop) || domScrollTop <= 0) return 0;
+  const metrics = computeScrollMetrics(totalRows, rowHeight, viewportHeight, maxSpacerHeight);
+  if (!metrics.scaled) return domScrollTop;
+  if (metrics.domMaxScroll <= 0) return 0;
+  const ratio = Math.min(1, domScrollTop / metrics.domMaxScroll);
+  return ratio * metrics.logicalMaxScroll;
+}
+
+/** Converts a logical scroll offset into the corresponding physical DOM `scrollTop`. */
+export function logicalScrollTopToDom(
+  logicalScrollTop: number,
+  totalRows: number,
+  rowHeight: number,
+  viewportHeight: number,
+  maxSpacerHeight: number = MAX_VIRTUAL_SPACER_HEIGHT
+): number {
+  if (!Number.isFinite(logicalScrollTop) || logicalScrollTop <= 0) return 0;
+  const metrics = computeScrollMetrics(totalRows, rowHeight, viewportHeight, maxSpacerHeight);
+  if (!metrics.scaled) return Math.min(logicalScrollTop, metrics.domMaxScroll);
+  if (metrics.logicalMaxScroll <= 0) return 0;
+  const ratio = Math.min(1, logicalScrollTop / metrics.logicalMaxScroll);
+  return ratio * metrics.domMaxScroll;
+}
+
+/**
+ * Computes the CSS `translate3d(0, y, 0)` offset for the rendered row band.
+ *
+ * When unscaled, this is simply `winStart * rowHeight`. When scaled, the row
+ * band is anchored relative to the physical DOM `domScrollTop` so row
+ * `winStart` appears at the exact sub-row pixel offset dictated by
+ * `logicalScrollTop` inside the capped spacer.
+ */
+export function rowTranslateY(
+  winStart: number,
+  logicalScrollTop: number,
+  domScrollTop: number,
+  rowHeight: number,
+  scaled: boolean
+): number {
+  if (!Number.isFinite(winStart) || !Number.isFinite(rowHeight) || rowHeight <= 0) return 0;
+  if (!scaled) return winStart * rowHeight;
+  if (!Number.isFinite(logicalScrollTop) || !Number.isFinite(domScrollTop)) return 0;
+  return Math.max(0, domScrollTop + (winStart * rowHeight - logicalScrollTop));
+}

@@ -39,7 +39,6 @@
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
     type SlashCommandItem,
@@ -52,7 +51,7 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import { searchRepoFiles } from "../../files/repoListing";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -194,27 +193,9 @@
   let selectedIndex = $state(0);
   let lastTriggerSignature = "";
 
-  let repoFiles = $state<readonly string[]>([]);
+  let matchedFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
-
-  function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
-      })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
-      })
-      .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
-      });
-  }
+  let fileSearchGen = 0;
 
   let requestedCatalogs = false;
   function ensureAgentCatalogs() {
@@ -257,16 +238,32 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
-    if (!activeTrigger) return;
-    if (activeTrigger.kind === "@") ensureRepoFiles();
-    else if (activeTrigger.kind === "&") ensureAgentCatalogs();
+    const repo = $currentRepoPath;
+    const isFileTrigger = activeTrigger?.kind === "@";
+    const query = isFileTrigger ? activeTrigger.query : "";
+    if (activeTrigger?.kind === "&") ensureAgentCatalogs();
+    if (!isFileTrigger || !repo) {
+      fileSearchGen += 1;
+      matchedFiles = [];
+      repoFilesLoading = false;
+      return;
+    }
+    const gen = ++fileSearchGen;
+    repoFilesLoading = true;
+    void searchRepoFiles(repo, { query, limit: 12 })
+      .then((list) => {
+        if (gen === fileSearchGen && $currentRepoPath === repo) matchedFiles = list;
+      })
+      .catch(() => {
+        if (gen === fileSearchGen && $currentRepoPath === repo) matchedFiles = [];
+      })
+      .finally(() => {
+        if (gen === fileSearchGen && $currentRepoPath === repo) repoFilesLoading = false;
+      });
   });
 
   let slashCommands = $derived(
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
-  );
-  let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
     buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),

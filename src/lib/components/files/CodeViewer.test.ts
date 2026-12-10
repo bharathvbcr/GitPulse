@@ -146,16 +146,17 @@ describe("CodeViewer", () => {
     expect(source).toContain(`repoStore.setError("Couldn't copy file content to clipboard")`);
   });
 
-  it("windows the read-only view and caps oversized files", () => {
+  it("windows the read-only view without a hard 80k line cap and offloads large files to a worker", () => {
     expect(source).toContain("bind:scrollTop");
-    expect(source).toContain("MAX_RENDER_LINES");
-    expect(source).toContain("linesTruncated");
+    expect(source).not.toContain("MAX_RENDER_LINES");
+    expect(source).not.toContain("linesTruncated");
+    expect(source).toContain("createCodeViewerWorkerClient");
+    expect(source).toContain("shouldUseCodeViewerWorker");
   });
 
-  it("does not request a whole-document highlight for a file past the render cap", () => {
-    // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
-    // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+  it("decouples editDraft typing from full-file line splitting", () => {
+    expect(source).not.toContain("const text = isEditing ? editDraft : content;");
+    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing) return;");
   });
 
   it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {

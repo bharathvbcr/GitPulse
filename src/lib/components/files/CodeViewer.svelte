@@ -61,13 +61,24 @@
   import FindField from "../FindField.svelte";
   import {
     buildMatchTicks,
+    EMPTY_SEARCH,
     findMatches,
     firstMatchFrom,
     matchLabel,
     sliceTokensWithMatches,
     stepMatch,
     type LineMatchRange,
+    type SearchResult,
   } from "../../text/lineSearch";
+  import {
+    computeLineOffsets,
+    createLineTable,
+    EMPTY_LINE_TABLE,
+    shouldUseCodeViewerWorker,
+    textOffsetForLineCol,
+    type LineTable,
+  } from "../../files/codeViewerEngine";
+  import { createCodeViewerWorkerClient } from "../../files/codeViewerWorkerClient";
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
@@ -124,7 +135,6 @@
   let actionBar: HTMLDivElement | undefined = $state();
   let statusBar: HTMLDivElement | undefined = $state();
   const OVERSCAN = 20;
-  const MAX_RENDER_LINES = 80_000;
 
   let isEditing = $state(false);
   let editDraft = $state("");
@@ -252,18 +262,79 @@
   let eolLabel = $derived(eol === "mixed" ? "Mixed EOL" : eol ? eol.toUpperCase() : null);
   let hasUnsavedChanges = $derived(dirty || (isEditing && editDraft !== editBaseline));
 
-  // One split, not two. `linesTruncated` used to re-split the whole file just
-  // to compare a length and then throw the array away — a second full pass and
-  // a second full allocation, on a string that can be 80,000 lines long, every
-  // time either input changed.
-  let splitFile = $derived.by(() => {
-    const text = isEditing ? editDraft : content;
-    const lines = text.split("\n");
-    const truncated = lines.length > MAX_RENDER_LINES;
-    return { lines: truncated ? lines.slice(0, MAX_RENDER_LINES) : lines, truncated };
+  const codeWorker = createCodeViewerWorkerClient();
+  let workerDocId = 0;
+  let indexedContentRef = $state.raw<string | null>(null);
+  let indexedOffsets = $state.raw<Uint32Array | null>(null);
+  let indexedDocId = $state(0);
+  let isIndexingLines = $state(false);
+  let workerError = $state<string | null>(null);
+  let workerRetryToken = $state(0);
+
+  $effect(() => () => {
+    codeWorker.terminate();
   });
-  let rawLines = $derived(splitFile.lines);
-  let linesTruncated = $derived(splitFile.truncated);
+
+  let usesWorkerForContent = $derived(shouldUseCodeViewerWorker(content));
+  let syncContentLines = $derived.by<LineTable | null>(() => {
+    if (usesWorkerForContent) return null;
+    return createLineTable(content, computeLineOffsets(content));
+  });
+
+  // Index large files off the main thread; decoupled from `editDraft` so
+  // typing in the textarea never splits or re-indexes the document per keystroke.
+  $effect(() => {
+    const text = content;
+    const editing = isEditing;
+    const retry = workerRetryToken;
+    void retry;
+    if (editing) return;
+    if (!shouldUseCodeViewerWorker(text)) {
+      indexedContentRef = null;
+      indexedOffsets = null;
+      indexedDocId = 0;
+      isIndexingLines = false;
+      workerError = null;
+      return;
+    }
+    if (indexedContentRef === text && indexedOffsets && indexedDocId === workerDocId) {
+      return;
+    }
+    const docId = ++workerDocId;
+    isIndexingLines = true;
+    workerError = null;
+    void codeWorker
+      .indexDocument(docId, text)
+      .then((offsets) => {
+        if (!offsets || docId !== workerDocId) return;
+        indexedContentRef = text;
+        indexedOffsets = offsets;
+        indexedDocId = docId;
+        isIndexingLines = false;
+      })
+      .catch((err: unknown) => {
+        if (docId !== workerDocId) return;
+        isIndexingLines = false;
+        workerError = err instanceof Error ? err.message : "Failed to index file lines.";
+      });
+  });
+
+  function retryWorker() {
+    codeWorker.restart();
+    indexedContentRef = null;
+    indexedOffsets = null;
+    indexedDocId = 0;
+    workerError = null;
+    workerRetryToken += 1;
+  }
+
+  let rawLines = $derived.by<LineTable>(() => {
+    if (syncContentLines) return syncContentLines;
+    if (indexedContentRef === content && indexedOffsets) {
+      return createLineTable(content, indexedOffsets);
+    }
+    return EMPTY_LINE_TABLE;
+  });
 
   /**
    * Where each line starts: inside a block comment, a template literal, or
@@ -274,7 +345,7 @@
    * own text alone, because the construct that governs it may have opened
    * thousands of lines earlier.
    */
-  let carryAt = $derived.by(() => createCarryIndex(splitFile.lines, language));
+  let carryAt = $derived.by(() => createCarryIndex(rawLines, language));
   let byteSize = $derived(content.length);
 
   /**
@@ -290,13 +361,11 @@
 
   $effect(() => {
     const lang = language;
-    const text = isEditing ? editDraft : content;
+    const text = content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
-    // A file past the render cap is drawn only up to the cap, so a
-    // whole-document pass would tokenize lines nobody can scroll to.
     // `highlightDocument` itself refuses anything over the backend's 1 MiB.
-    if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;
+    if (!usesTreeSitter(lang) || isEditing) return;
     const guard = createAsyncGuard();
     treeSitterGuard = guard;
     void highlightDocument(lang, text).then((lines) => {
@@ -329,15 +398,98 @@
     applySearchQuery(next);
   });
 
-  // Search matches across lines. The loop this replaced never advanced past a
-  // zero-length match, so a pattern like `a*` or `\b` — anything a user can
-  // type into a regex box — spun forever. `text/lineSearch` owns it now, and
-  // the diff viewer's find bar runs the same code: it also refuses a pattern
-  // whose nesting can backtrack catastrophically, bounds the scan with a
-  // deadline, and caps the match list while reporting the cap honestly.
-  let searchResult = $derived(
-    findMatches(rawLines, debouncedQuery, { caseSensitive: isCaseSensitive, regex: isRegex }),
-  );
+  // Debounced edit text only when find is actively open in edit mode.
+  let debouncedEditSearchText = $state("");
+  const applyEditSearchText = debounce((text: string) => {
+    debouncedEditSearchText = text;
+  }, SEARCH_DEBOUNCE_MS);
+  $effect(() => {
+    if (!isEditing || !isSearchOpen || !debouncedQuery.trim()) {
+      applyEditSearchText.cancel();
+      debouncedEditSearchText = "";
+      return;
+    }
+    applyEditSearchText(editDraft);
+  });
+
+  // Search matches across lines. Small files scan synchronously; large files
+  // offload `findMatches` to the code viewer Web Worker so the main thread
+  // stays responsive across 100k+ line documents.
+  let workerSearchResult = $state.raw<SearchResult>(EMPTY_SEARCH);
+  let workerSearchSeq = 0;
+
+  $effect(() => {
+    const query = debouncedQuery;
+    const caseSensitive = isCaseSensitive;
+    const regex = isRegex;
+    const editing = isEditing;
+    const open = isSearchOpen;
+    const docId = indexedDocId;
+    const editText = debouncedEditSearchText;
+    const usesWorker = usesWorkerForContent;
+
+    if (!open || !query.trim()) {
+      workerSearchSeq += 1;
+      workerSearchResult = EMPTY_SEARCH;
+      return;
+    }
+
+    if (!editing && !usesWorker) {
+      return;
+    }
+
+    if (editing && !shouldUseCodeViewerWorker(editText)) {
+      return;
+    }
+
+    if (!editing && docId === 0) {
+      workerSearchResult = EMPTY_SEARCH;
+      return;
+    }
+
+    const seq = ++workerSearchSeq;
+    const run = editing
+      ? (async () => {
+          const editDocId = ++workerDocId;
+          const offsets = await codeWorker.indexDocument(editDocId, editText);
+          if (!offsets || seq !== workerSearchSeq) return null;
+          return codeWorker.search(editDocId, query, { caseSensitive, regex });
+        })()
+      : codeWorker.search(docId, query, { caseSensitive, regex });
+
+    void run
+      .then((res) => {
+        if (!res || seq !== workerSearchSeq) return;
+        workerSearchResult = res;
+      })
+      .catch((err: unknown) => {
+        if (seq !== workerSearchSeq) return;
+        workerSearchResult = EMPTY_SEARCH;
+        workerError = err instanceof Error ? err.message : "Failed to search file.";
+      });
+  });
+
+  let searchResult = $derived.by<SearchResult>(() => {
+    if (!isSearchOpen || !debouncedQuery.trim()) return EMPTY_SEARCH;
+    if (isEditing) {
+      if (shouldUseCodeViewerWorker(debouncedEditSearchText)) {
+        return workerSearchResult;
+      }
+      const editTable = createLineTable(
+        debouncedEditSearchText,
+        computeLineOffsets(debouncedEditSearchText),
+      );
+      return findMatches(editTable, debouncedQuery, {
+        caseSensitive: isCaseSensitive,
+        regex: isRegex,
+      });
+    }
+    if (usesWorkerForContent) return workerSearchResult;
+    return findMatches(rawLines, debouncedQuery, {
+      caseSensitive: isCaseSensitive,
+      regex: isRegex,
+    });
+  });
   let searchMatches = $derived(searchResult.matches);
 
   let matchCount = $derived(searchMatches.length);
@@ -407,16 +559,15 @@
     if (column === null || column === undefined || !Number.isInteger(column) || column < 1) {
       return 1;
     }
-    const lineLen = rawLines[lineNum - 1]?.length ?? 0;
+    const lineLen = isEditing
+      ? textOffsetForLineCol(editDraft, lineNum, 1).lineLength
+      : rawLines.lineLength(lineNum - 1);
     return Math.min(column, lineLen + 1);
   }
 
   function focusEditorAt(lineNum: number, column: number, length = 0, shouldFocus = false) {
     if (!isEditing || !editorTextareaEl) return;
-    let offset = Math.max(0, column - 1);
-    for (let i = 0; i < lineNum - 1; i += 1) {
-      offset += (rawLines[i]?.length ?? 0) + 1;
-    }
+    const { offset } = textOffsetForLineCol(editDraft, lineNum, column);
     if (shouldFocus) editorTextareaEl.focus();
     editorTextareaEl.setSelectionRange(offset, offset + Math.max(0, length));
     editorTextareaEl.scrollTop = Math.max(0, (lineNum - 1) * Math.max(1, rowPx) - 80);
@@ -651,7 +802,7 @@
   });
 
   function jumpActiveSymbolDefinition(): void {
-    const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+    const lineText = rawLines.at((selectedLine ?? 1) - 1);
     const ident = pickIdentifierOnLine(lineText, selectedColumn);
     if (ident) void jumpToSymbolDefinition(ident);
   }
@@ -735,7 +886,7 @@
         return;
       }
       if (codeKeyHit?.kind === "action" && codeKeyHit.action === "code.goto_definition") {
-        const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+        const lineText = rawLines.at((selectedLine ?? 1) - 1);
         const ident = pickIdentifierOnLine(lineText, selectedColumn);
         if (ident) {
           e.preventDefault();
@@ -746,7 +897,7 @@
       }
     }
     if (e.key === "F12" && !isEditing && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+      const lineText = rawLines.at((selectedLine ?? 1) - 1);
       const ident = pickIdentifierOnLine(lineText, selectedColumn);
       if (ident) {
         e.preventDefault();
@@ -769,7 +920,7 @@
           return;
         }
         if (seqHit?.kind === "action" && seqHit.action === "code.goto_definition") {
-          const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+          const lineText = rawLines.at((selectedLine ?? 1) - 1);
           const ident = pickIdentifierOnLine(lineText, selectedColumn);
           if (ident) {
             e.preventDefault();
@@ -794,7 +945,7 @@
           clearTimeout(pendingGdTimer);
           pendingGdTimer = null;
         }
-        const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+        const lineText = rawLines.at((selectedLine ?? 1) - 1);
         const ident = pickIdentifierOnLine(lineText, selectedColumn);
         if (ident) {
           e.preventDefault();
@@ -964,7 +1115,7 @@
     <div bind:this={actionBar} class="gp-header-scroll">
       <div class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full">
     <div class="flex items-center gap-2 shrink-0">
-      <span class="text-meta font-mono text-textMuted">{rawLines.length}{linesTruncated ? "+" : ""} lines</span>
+      <span class="text-meta font-mono text-textMuted">{isIndexingLines ? "Indexing…" : `${rawLines.length} lines`}</span>
       <span class="text-faint">•</span>
       <span class="text-meta font-mono text-textMuted">{(byteSize / 1024).toFixed(1)} KB</span>
       <span class="text-faint">•</span>
@@ -1004,7 +1155,7 @@
           shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
           goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
           lineCount={rawLines.length}
-          status={matchLabel(linesTruncated ? { ...searchResult, truncated: true } : searchResult, currentMatchIdx)}
+          status={matchLabel(searchResult, currentMatchIdx)}
           invalid={searchResult.invalid}
           hasMatches={matchCount > 0}
           onstep={(delta) => (delta === 1 ? nextMatch() : prevMatch())}
@@ -1197,9 +1348,16 @@
 
   <!-- Main Code Surface -->
   <div class="flex-1 min-h-0 relative overflow-hidden bg-background flex flex-col">
-    {#if linesTruncated && !isEditing}
-      <div class="shrink-0 px-3 py-1.5 text-meta text-warn bg-warn/10">
-        Showing the first {MAX_RENDER_LINES.toLocaleString()} lines. Open the file externally to view the rest.
+    {#if workerError && !isEditing}
+      <div class="shrink-0 px-3 py-1.5 text-meta text-danger bg-danger/10 flex items-center justify-between gap-2" role="alert">
+        <span class="truncate">{workerError}</span>
+        <button
+          type="button"
+          onclick={retryWorker}
+          class="gp-btn py-0.5! px-2! text-micro shrink-0"
+        >
+          Retry
+        </button>
       </div>
     {/if}
     {#if isEditing}
@@ -1222,20 +1380,20 @@
           style="font-size: {0.75 * (zoomPercent / 100)}rem;"
         >
           <VirtualList
-            items={rawLines}
+            itemCount={rawLines.length}
             rowHeight={rowPx}
             overscan={OVERSCAN}
             contentWidth
             bind:scrollTop
             class="h-full"
           >
-            {#snippet row(line, lineIdx)}
+            {#snippet row(_line, lineIdx)}
               {@const lineNum = lineIdx + 1}
               {@const isHighlighted = selectedLine !== null &&
                 (selectedLineEnd === null
                   ? selectedLine === lineNum
                   : lineNum >= Math.min(selectedLine, selectedLineEnd) && lineNum <= Math.max(selectedLine, selectedLineEnd))}
-              {@const lineText = line ?? ""}
+              {@const lineText = rawLines.at(lineIdx)}
               {@const tokens = tokensForLine(lineText, lineIdx)}
               {@const lineMatches = matchesByLine.get(lineIdx) ?? []}
               {@const spans = lineMatches.length > 0

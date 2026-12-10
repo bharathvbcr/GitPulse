@@ -1,5 +1,5 @@
 import { createAsyncGuard } from "../async/guard";
-import { listRepoFiles } from "../files/repoListing";
+import { searchRepoFiles } from "../files/repoListing";
 import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/client";
 import type { CodeintelSymbolHit, WorkspaceFederatedHit, WorkspaceRepoEntry } from "../codeintel/types";
 import { boundText, boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
@@ -23,7 +23,7 @@ export const searchDependencies = {
   symbols: searchSymbols,
   workspace: searchWorkspaceSymbols,
   repos: listWorkspaceRepos,
-  files: (repoPath: string) => listRepoFiles(repoPath),
+  files: (repoPath: string, query = "") => searchRepoFiles(repoPath, { query, limit: 200 }),
 };
 
 /** One lifecycle for all remote providers: debounce, clear stale rows, deadline, cleanup.
@@ -44,7 +44,7 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
     deadline = setTimeout(() => finish({ ...emptySearch(), failed: true, note: "Search timed out. Try again when the repository is ready." }), SEARCH_TIMEOUT_MS);
     try {
       const result = emptySearch();
-      if (request.mode === "files") result.files = await deps.files(request.repoPath);
+      if (request.mode === "files") result.files = await deps.files(request.repoPath, request.text);
       else if (request.mode === "symbols") {
         const response = await deps.symbols(request.repoPath, request.text, 6000);
         if (!response.available) {

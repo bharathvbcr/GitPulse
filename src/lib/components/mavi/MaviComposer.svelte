@@ -15,7 +15,7 @@
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import { searchRepoFiles } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
@@ -26,7 +26,6 @@
     buildAgentModelOptions,
     detectTrigger,
     filterAgentModels,
-    filterRepoFiles,
     filterSlashCommands,
     type AgentModelOption,
     type SlashCommandItem,
@@ -117,9 +116,9 @@
   let dragDepth = 0;
   let localDragOver = $state(false);
 
-  let repoFiles = $state<readonly string[]>([]);
+  let matchedFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
-  let loadedRepoPath = "";
+  let fileSearchGen = 0;
   let modelsRequested = false;
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
@@ -160,9 +159,6 @@
   let slashCommands = $derived(
     activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
   );
-  let matchedFiles = $derived(
-    activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],
-  );
   let matchedModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(agentModelOptions, activeTrigger.query) : [],
   );
@@ -194,24 +190,27 @@
 
   $effect(() => {
     const path = repoPath;
-    if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
+    const isFileTrigger = activeTrigger?.kind === "@";
+    const query = isFileTrigger ? activeTrigger.query : "";
+    const priority = touchedFiles;
+    if (!isFileTrigger || !path) {
+      fileSearchGen += 1;
+      matchedFiles = [];
+      filesLoading = false;
+      return;
     }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch(() => {
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path) filesLoading = false;
-        });
-    }
+    const gen = ++fileSearchGen;
+    filesLoading = true;
+    void searchRepoFiles(path, { query, priorityPaths: priority, limit: 12 })
+      .then((files) => {
+        if (gen === fileSearchGen && repoPath === path) matchedFiles = files;
+      })
+      .catch(() => {
+        /* keep whatever matches are already held */
+      })
+      .finally(() => {
+        if (gen === fileSearchGen && repoPath === path) filesLoading = false;
+      });
   });
 
   $effect(() => {

@@ -158,3 +158,29 @@ describe("joinWorktreePath", () => {
     expect(isValidRelativePath("../x")).toBe(false);
   });
 });
+
+describe("pre-sorted flattenFileTree and windowed ARIA parentIndex", () => {
+  it("computes parentIndex on every row so parentDirectoryRowIndex works on a windowed slice", () => {
+    const rows = rowsOf(["src/lib/deep/a.ts", "src/lib/deep/b.ts", "README.md"]);
+    // Simulate a windowed slice containing only the deepest files (no parent dir row in slice).
+    const start = rows.findIndex((r) => r.path === "src/lib/deep/a.ts");
+    const deepDirIdx = rows.findIndex((r) => r.kind === "dir" && r.path === "src/lib/deep");
+    expect(start).toBeGreaterThan(deepDirIdx);
+    const windowedSlice = rows.slice(start);
+    // Row 0 of the slice is `src/lib/deep/a.ts`, whose parent is NOT in `windowedSlice`.
+    expect(parentDirectoryRowIndex(windowedSlice, 0)).toBe(deepDirIdx);
+    // Root rows still resolve to -1.
+    const readmeIdx = rows.findIndex((r) => r.path === "README.md");
+    expect(parentDirectoryRowIndex(rows, readmeIdx)).toBe(-1);
+  });
+
+  it("preserves identical ordering across repeated toggle flattens without re-sorting", () => {
+    const tree = buildFileTree(["b/2.ts", "b/1.ts", "a/z.ts", "a/a.ts", "root.ts"]);
+    const expanded = flattenFileTree(tree, () => false);
+    const collapsedA = flattenFileTree(tree, (p) => p === "a");
+    const expandedAgain = flattenFileTree(tree, () => false);
+    expect(expandedAgain).toEqual(expanded);
+    expect(collapsedA.map((r) => r.path)).toEqual(["a", "b", "b/1.ts", "b/2.ts", "root.ts"]);
+  });
+});
+

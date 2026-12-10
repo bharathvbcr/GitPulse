@@ -2,8 +2,13 @@
   import type { Snippet } from "svelte";
   import {
     clampScrollTop,
+    computeScrollMetrics,
     computeWindow,
+    domScrollTopToLogical,
     ensureNonEmptyWindow,
+    logicalScrollTopToDom,
+    rowTranslateY,
+    type VirtualWindow,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -12,6 +17,12 @@
     /** Rows to window over. Omit and pass `itemCount` to render blanks. */
     items?: readonly T[];
     itemCount?: number;
+    /**
+     * Global row index corresponding to `items[0]`. Defaults to `0` (full list).
+     * When a Web Worker supplies only the active viewport window, pass the
+     * window's starting row index here together with `itemCount`.
+     */
+    windowOffset?: number;
     /** Fixed row height in px; rows must not wrap while virtualizing. */
     rowHeight: number;
     /**
@@ -36,10 +47,15 @@
      */
     contentWidth?: boolean;
     /**
-     * Two-way bound scroll position. Binding several lists to one variable
-     * keeps split panes scrolling in lockstep.
+     * Two-way bound logical scroll position (`rowIndex * rowHeight`). Binding
+     * several lists to one variable keeps split panes scrolling in lockstep,
+     * even when the physical DOM spacer is height-scaled.
      */
     scrollTop?: number;
+    /**
+     * Notifies callers whenever the active `[start, end)` row window changes.
+     */
+    onwindowchange?: (win: VirtualWindow) => void;
     /**
      * Stable identity for a row. Without it rows are reused by index: scroll
      * and a row's DOM node simply shows whatever item now sits at that slot,
@@ -66,11 +82,13 @@
   let {
     items,
     itemCount,
+    windowOffset = 0,
     rowHeight,
     virtualize = true,
     overscan = 8,
     contentWidth = false,
     scrollTop = $bindable(0),
+    onwindowchange,
     key,
     row,
     class: className = "",
@@ -81,15 +99,17 @@
   let viewportHeight = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
-  // Render from the clamped anchor: when the list shrinks under a deep
+  let metrics = $derived(computeScrollMetrics(total, rowHeight, viewportHeight));
+  // Render from the clamped logical anchor: when the list shrinks under a deep
   // scroll (whitespace collapse, file switch), the raw bindable sits past
   // the content for a frame until the browser's async clamp round-trips.
   // Window AND translate both derive from the clamped value so the tail
   // paints immediately, and ensureNonEmptyWindow absorbs the residual float
-  // edge where the clamped cap rounds past the last row. The spacer below
-  // stays at total * rowHeight, so the scrollbar keeps telling the truth and
-  // the 0.5px sync guard lets the bindable converge on its own.
+  // edge where the clamped cap rounds past the last row.
   let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
+  let effectiveDomScrollTop = $derived(
+    logicalScrollTopToDom(effectiveScrollTop, total, rowHeight, viewportHeight),
+  );
   let win = $derived(
     ensureNonEmptyWindow(
       computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
@@ -98,15 +118,29 @@
       viewportHeight
     )
   );
-
-  let keyedRows = $derived(
-    key && items
-      ? items.slice(win.start, win.end).map((item, i) => ({ item, index: win.start + i }))
-      : null
+  let translateY = $derived(
+    rowTranslateY(win.start, effectiveScrollTop, effectiveDomScrollTop, rowHeight, metrics.scaled),
   );
 
+  function itemAt(globalIndex: number): T | undefined {
+    if (!items) return undefined;
+    const localIndex = globalIndex - windowOffset;
+    return localIndex >= 0 && localIndex < items.length ? items[localIndex] : undefined;
+  }
+
+  let keyedRows = $derived.by(() => {
+    if (!key || !items) return null;
+    const out: Array<{ item: T; index: number }> = [];
+    for (let idx = win.start; idx < win.end; idx += 1) {
+      const item = itemAt(idx);
+      if (item !== undefined) out.push({ item, index: idx });
+    }
+    return out;
+  });
+
   function handleScroll(event: Event) {
-    scrollTop = (event.target as HTMLDivElement).scrollTop;
+    const rawDomTop = (event.target as HTMLDivElement).scrollTop;
+    scrollTop = domScrollTopToLogical(rawDomTop, total, rowHeight, viewportHeight);
   }
 
   $effect(() => {
@@ -121,22 +155,28 @@
     });
   });
 
-  // Honor an externally written scroll position (split-pane sync). The guard
-  // breaks the feedback loop with our own scroll events.
+  $effect(() => {
+    onwindowchange?.(win);
+  });
+
+  // Honor an externally written logical scroll position (split-pane sync,
+  // go-to-line, reveal). The guard breaks the feedback loop with our own
+  // scroll events.
   $effect(() => {
     const el = scroller;
-    if (el && Math.abs(el.scrollTop - scrollTop) > 0.5) {
-      el.scrollTop = scrollTop;
+    const targetDomTop = logicalScrollTopToDom(scrollTop, total, rowHeight, viewportHeight);
+    if (el && Math.abs(el.scrollTop - targetDomTop) > 0.5) {
+      el.scrollTop = targetDomTop;
     }
   });
 </script>
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {metrics.spacerHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {translateY}px, 0);"
       >
         {#if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}
@@ -144,7 +184,7 @@
           {/each}
         {:else}
           {#each { length: win.end - win.start } as _, i}
-            {@render row(items?.[win.start + i], win.start + i)}
+            {@render row(itemAt(win.start + i), win.start + i)}
           {/each}
         {/if}
       </div>
@@ -155,7 +195,7 @@
          stay in lockstep. -->
     <div class={contentWidth ? "w-max min-w-full" : "contents"}>
       {#each { length: total } as _, i}
-        {@render row(items?.[i], i)}
+        {@render row(itemAt(i), i)}
       {/each}
     </div>
   {/if}
