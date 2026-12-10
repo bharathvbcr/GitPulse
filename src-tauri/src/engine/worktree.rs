@@ -704,6 +704,12 @@ pub struct WorktreeInfo {
     /// Active portless or dev server routes for this worktree.
     #[serde(default)]
     pub active_routes: Vec<WorktreeRouteInfo>,
+    /// Start of the deterministic 10-port block leased to this worktree, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_start: Option<u16>,
+    /// End of the deterministic 10-port block leased to this worktree, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_end: Option<u16>,
     /// Why this entry's measurements are absent or partial: a bare entry,
     /// one past the scan cap, a missing directory, or a read that failed or
     /// was deferred under load. `None` when every measurement was taken, so
@@ -3008,7 +3014,12 @@ fn scan_listing(
                 } else {
                     WorktreeScan::default()
                 };
-                info_from(idx, entry, scan)
+                let ports = if entry.is_bare {
+                    None
+                } else {
+                    crate::engine::worktree_ports::lookup_port_lease(&repo, Path::new(&entry.path))
+                };
+                info_from(idx, entry, scan, ports)
             })
             .collect());
     }
@@ -3069,7 +3080,15 @@ fn scan_listing(
                 }),
                 ..WorktreeScan::default()
             });
-            info_from(idx, entry, scan)
+            let ports = if entry.is_bare {
+                None
+            } else if depth == ScanDepth::Full {
+                crate::engine::worktree_ports::acquire_port_lease(&repo, Path::new(&entry.path))
+                    .ok()
+            } else {
+                crate::engine::worktree_ports::lookup_port_lease(&repo, Path::new(&entry.path))
+            };
+            info_from(idx, entry, scan, ports)
         })
         .collect())
 }
@@ -3156,7 +3175,12 @@ where
     })
 }
 
-fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeInfo {
+fn info_from(
+    idx: usize,
+    entry: ParsedWorktree,
+    scan: WorktreeScan,
+    ports: Option<crate::engine::worktree_ports::WorktreePortRange>,
+) -> WorktreeInfo {
     WorktreeInfo {
         name: display_name(&entry.path),
         is_main: idx == 0,
@@ -3164,6 +3188,8 @@ fn info_from(idx: usize, entry: ParsedWorktree, scan: WorktreeScan) -> WorktreeI
         diff_stat: scan.diff_stat,
         main_divergence: scan.divergence,
         active_routes: scan.routes,
+        port_start: ports.map(|p| p.start),
+        port_end: ports.map(|p| p.end),
         scan_note: scan.note,
         status_read: scan.status_read,
         path: entry.path,
@@ -4754,20 +4780,23 @@ pub fn add_worktree_configured(
             carried_uncommitted: false,
             source_session_id: None,
         };
+        let repo = validate_repo(repo_path)?;
+        let port_range =
+            crate::engine::worktree_ports::acquire_port_lease(&repo, Path::new(&created.path)).ok();
         if run_hooks {
-            let repo = validate_repo(repo_path)?;
             let branch_name = new_branch.unwrap_or("");
-            match run_repo_hooks(
+            let env_owned = crate::engine::worktree_ports::build_hook_env(
                 &repo,
                 Path::new(&created.path),
-                "post_create",
-                &[
-                    ("WAYLODE_BRANCH", branch_name),
-                    ("WAYLODE_WORKTREE_PATH", &created.path),
-                    ("GITPULSE_BRANCH", branch_name),
-                    ("GITPULSE_WORKTREE_PATH", &created.path),
-                ],
-            ) {
+                branch_name,
+                None,
+                port_range,
+            );
+            let env_refs: Vec<(&str, &str)> = env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            match run_repo_hooks(&repo, Path::new(&created.path), "post_create", &env_refs) {
                 Ok(outcome) => created.hook_notice = outcome.skipped,
                 Err(e) => created.hook_error = Some(e.into_message()),
             }
@@ -4936,20 +4965,22 @@ pub fn add_worktree_with_devmap(
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
     }
+    let repo = validate_repo(repo_path)?;
+    let port_range = crate::engine::worktree_ports::acquire_port_lease(&repo, target).ok();
     if run_hooks {
-        let repo = validate_repo(repo_path)?;
         let branch_name = new_branch.unwrap_or("");
-        match run_repo_hooks(
+        let env_owned = crate::engine::worktree_ports::build_hook_env(
             &repo,
             target,
-            "post_create",
-            &[
-                ("WAYLODE_BRANCH", branch_name),
-                ("WAYLODE_WORKTREE_PATH", &created.path),
-                ("GITPULSE_BRANCH", branch_name),
-                ("GITPULSE_WORKTREE_PATH", &created.path),
-            ],
-        ) {
+            branch_name,
+            None,
+            port_range,
+        );
+        let env_refs: Vec<(&str, &str)> = env_owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        match run_repo_hooks(&repo, target, "post_create", &env_refs) {
             Ok(outcome) => created.hook_notice = outcome.skipped,
             Err(e) => created.hook_error = Some(e.into_message()),
         }
@@ -5782,21 +5813,21 @@ pub(crate) fn merge_and_teardown_configured(
     }
 
     // 2. Pre-merge hooks
-    let mut hook_notices: Vec<String> = Vec::new();
-    hook_notices.extend(
-        run_repo_hooks(
-            &repo,
-            &worktree,
-            "pre_merge",
-            &[
-                ("WAYLODE_BRANCH", &branch),
-                ("WAYLODE_WORKTREE_PATH", &worktree.to_string_lossy()),
-                ("GITPULSE_BRANCH", &branch),
-                ("GITPULSE_WORKTREE_PATH", &worktree.to_string_lossy()),
-            ],
-        )?
-        .skipped,
+    let port_range = crate::engine::worktree_ports::acquire_port_lease(&repo, &worktree).ok();
+    let pre_merge_env_owned = crate::engine::worktree_ports::build_hook_env(
+        &repo,
+        &worktree,
+        &branch,
+        Some(target),
+        port_range,
     );
+    let pre_merge_env_refs: Vec<(&str, &str)> = pre_merge_env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut hook_notices: Vec<String> = Vec::new();
+    hook_notices
+        .extend(run_repo_hooks(&repo, &worktree, "pre_merge", &pre_merge_env_refs)?.skipped);
 
     // A seeded background index refresh may still be writing into the lane.
     // Held after the pre-merge hooks, which run in the lane and may themselves
@@ -5954,20 +5985,24 @@ pub(crate) fn merge_and_teardown_configured(
 
     // The lane's files, moved aside under the lock, are deleted without it.
     let cleanup_error = finish_teardown(aside, delete_aside);
+    if worktree_removed {
+        let _ = crate::engine::worktree_ports::release_port_lease(&repo, &worktree);
+    }
 
     // 7. Post-merge hooks
+    let post_merge_env_owned = crate::engine::worktree_ports::build_hook_env(
+        &repo,
+        &worktree,
+        &branch,
+        Some(target),
+        port_range,
+    );
+    let post_merge_env_refs: Vec<(&str, &str)> = post_merge_env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let mut hook_error = None;
-    match run_repo_hooks(
-        &repo,
-        &repo,
-        "post_merge",
-        &[
-            ("WAYLODE_BRANCH", &branch),
-            ("WAYLODE_TARGET_BRANCH", target),
-            ("GITPULSE_BRANCH", &branch),
-            ("GITPULSE_TARGET_BRANCH", target),
-        ],
-    ) {
+    match run_repo_hooks(&repo, &repo, "post_merge", &post_merge_env_refs) {
         Ok(outcome) => hook_notices.extend(outcome.skipped),
         Err(e) => hook_error = Some(e.into_message()),
     }
@@ -6890,7 +6925,7 @@ fn failed_merge_error(
 /// A worktree path as git compares it: the directory beside it resolved (a
 /// symlinked temp or home directory is written by git in its real form), and
 /// its own name kept, so it can be told apart after the directory is gone.
-fn lane_identity(path: &Path) -> PathBuf {
+pub(crate) fn lane_identity(path: &Path) -> PathBuf {
     match (
         path.parent().and_then(|parent| parent.canonicalize().ok()),
         path.file_name(),
@@ -7748,6 +7783,12 @@ pub struct WorktreeRemoval {
     /// [`MergeTeardownResult::sweep_problems`].
     #[serde(default)]
     pub sweep_problems: Vec<String>,
+    /// A `pre_remove` hook failed during forced removal.
+    #[serde(default)]
+    pub hook_error: Option<String>,
+    /// `pre_remove` hooks were listed by the repository but not approved, so none ran.
+    #[serde(default)]
+    pub hook_notice: Option<String>,
 }
 
 /// Removes a linked worktree. Git refuses the main worktree itself.
@@ -7806,9 +7847,15 @@ pub fn remove_worktree_with(
                 Some(Path::new(&plain_path_text(target_path))),
                 None,
             );
+            let _ = crate::engine::worktree_ports::release_port_lease(
+                &repo,
+                Path::new(&plain_path_text(target_path)),
+            );
             return Ok(WorktreeRemoval {
                 cleanup_error: None,
                 sweep_problems,
+                hook_error: None,
+                hook_notice: None,
             });
         }
         let target = validate_repo(target_path)?;
@@ -7822,9 +7869,15 @@ pub fn remove_worktree_with(
         Some(Path::new(&plain_path_text(target_path))),
         None,
     );
+    let _ = crate::engine::worktree_ports::release_port_lease(
+        &repo,
+        Path::new(&plain_path_text(target_path)),
+    );
     Ok(WorktreeRemoval {
         cleanup_error: finish_teardown(aside, delete_aside),
         sweep_problems,
+        hook_error: None,
+        hook_notice: None,
     })
 }
 

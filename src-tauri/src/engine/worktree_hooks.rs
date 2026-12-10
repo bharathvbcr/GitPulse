@@ -37,9 +37,17 @@ const MAX_HOOKS_FILE_BYTES: u64 = 64 * 1024;
 /// approver is asked to read in one sitting, not on legitimate setup scripts.
 const MAX_HOOK_COMMANDS: usize = 32;
 const MAX_HOOK_COMMAND_CHARS: usize = 4096;
+const MAX_ACTION_NAME_CHARS: usize = 128;
 
 /// Where approvals live, under the GitPulse configuration directory.
 const APPROVAL_DIR: &str = "worktree-hook-approvals-v1";
+
+/// A named manual action that a user can trigger on a worktree row.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeRunAction {
+    pub name: String,
+    pub command: String,
+}
 
 /// Configuration read from `.gitpulse/hooks.toml` or `.gitpulse/hooks.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -47,20 +55,71 @@ pub struct WorktreeHooksConfig {
     #[serde(default)]
     pub post_create: Vec<String>,
     #[serde(default)]
+    pub pre_remove: Vec<String>,
+    #[serde(default)]
     pub pre_merge: Vec<String>,
     #[serde(default)]
     pub post_merge: Vec<String>,
+    #[serde(default)]
+    pub run_actions: Vec<WorktreeRunAction>,
 }
 
 impl WorktreeHooksConfig {
     fn commands(&self, hook_name: &str) -> Result<&[String], CommandError> {
         match hook_name {
             "post_create" => Ok(&self.post_create),
+            "pre_remove" => Ok(&self.pre_remove),
             "pre_merge" => Ok(&self.pre_merge),
             "post_merge" => Ok(&self.post_merge),
             other => Err(format!("Unknown worktree hook '{other}'").into()),
         }
     }
+}
+
+fn validate_hooks_config(
+    config: &WorktreeHooksConfig,
+    source_label: &str,
+) -> Result<(), CommandError> {
+    for list in [
+        &config.post_create,
+        &config.pre_remove,
+        &config.pre_merge,
+        &config.post_merge,
+    ] {
+        if list.len() > MAX_HOOK_COMMANDS
+            || list
+                .iter()
+                .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
+        {
+            return Err(format!(
+                "Invalid {source_label}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
+            )
+            .into());
+        }
+    }
+    if config.run_actions.len() > MAX_HOOK_COMMANDS {
+        return Err(format!(
+            "Invalid {source_label}: run_actions lists more than {MAX_HOOK_COMMANDS} actions"
+        )
+        .into());
+    }
+    for action in &config.run_actions {
+        if action.name.trim().is_empty() || action.command.trim().is_empty() {
+            return Err(format!(
+                "Invalid {source_label}: each run action must specify a non-empty name and command"
+            )
+            .into());
+        }
+        if action.name.chars().count() > MAX_ACTION_NAME_CHARS
+            || action.command.chars().count() > MAX_HOOK_COMMAND_CHARS
+        {
+            return Err(format!(
+                "Invalid {source_label}: a run action exceeds the {MAX_ACTION_NAME_CHARS}-character name or {MAX_HOOK_COMMAND_CHARS}-character command limit"
+            )
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Result of executing a lifecycle hook.
@@ -138,17 +197,7 @@ fn read_hooks_file(repo_root: &Path) -> Result<Option<LoadedHooks>, CommandError
             parse_simple_toml_hooks(&content)
         }
         .map_err(|e| e.wrap(|e| format!("Invalid .gitpulse/{file}: {e}")))?;
-        for list in [&config.post_create, &config.pre_merge, &config.post_merge] {
-            if list.len() > MAX_HOOK_COMMANDS
-                || list
-                    .iter()
-                    .any(|c| c.chars().count() > MAX_HOOK_COMMAND_CHARS)
-            {
-                return Err(format!(
-                    "Invalid .gitpulse/{file}: a hook lists more than {MAX_HOOK_COMMANDS} commands or a command over {MAX_HOOK_COMMAND_CHARS} characters"
-                ).into());
-            }
-        }
+        validate_hooks_config(&config, &format!(".gitpulse/{file}"))?;
         return Ok(Some(LoadedHooks {
             file: if is_json {
                 ".gitpulse/hooks.json"
@@ -184,34 +233,81 @@ fn parse_json_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> 
 fn parse_simple_toml_hooks(content: &str) -> Result<WorktreeHooksConfig, CommandError> {
     let mut cfg = WorktreeHooksConfig::default();
     let mut current_section = "";
+    let mut pending_action: Option<(Option<String>, Option<String>)> = None;
+
+    let flush_action = |cfg: &mut WorktreeHooksConfig,
+                        pending: &mut Option<(Option<String>, Option<String>)>|
+     -> Result<(), CommandError> {
+        if let Some((name, command)) = pending.take() {
+            let name = name.ok_or("[[worktree.run_actions]] entry is missing 'name'")?;
+            let command = command.ok_or("[[worktree.run_actions]] entry is missing 'command'")?;
+            cfg.run_actions.push(WorktreeRunAction { name, command });
+        }
+        Ok(())
+    };
 
     for (index, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
-            current_section = trimmed[1..trimmed.len() - 1].trim();
+        if trimmed.starts_with("[[") && trimmed.ends_with("]]") && !trimmed.contains('=') {
+            flush_action(&mut cfg, &mut pending_action)?;
+            current_section = trimmed[2..trimmed.len() - 2].trim();
+            if matches!(current_section, "worktree.run_actions" | "run_actions") {
+                pending_action = Some((None, None));
+            }
             continue;
         }
-        if current_section != "worktree" && !current_section.is_empty() {
+        if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains('=') {
+            flush_action(&mut cfg, &mut pending_action)?;
+            current_section = trimmed[1..trimmed.len() - 1].trim();
             continue;
         }
         let Some((key, val)) = trimmed.split_once('=') else {
             return Err(format!("line {}: expected key = value", index + 1).into());
         };
         let key = key.trim();
-        if !matches!(key, "post_create" | "pre_merge" | "post_merge") {
+        if matches!(current_section, "worktree.run_actions" | "run_actions") {
+            if let Some((ref mut name, ref mut command)) = pending_action {
+                if matches!(key, "name" | "command") {
+                    let items = parse_toml_strings(val.trim())
+                        .map_err(|e| e.wrap(|e| format!("line {}: {key}: {e}", index + 1)))?;
+                    if items.len() != 1 {
+                        return Err(
+                            format!("line {}: {key}: expected a single string", index + 1).into(),
+                        );
+                    }
+                    let text = items.into_iter().next().unwrap_or_default();
+                    if key == "name" {
+                        *name = Some(text);
+                    } else {
+                        *command = Some(text);
+                    }
+                }
+            }
+            continue;
+        }
+        if current_section != "worktree" && !current_section.is_empty() {
+            continue;
+        }
+        if !matches!(
+            key,
+            "post_create" | "pre_remove" | "pre_merge" | "post_merge"
+        ) {
             continue;
         }
         let items = parse_toml_strings(val.trim())
             .map_err(|e| e.wrap(|e| format!("line {}: {key}: {e}", index + 1)))?;
         match key {
             "post_create" => cfg.post_create = items,
+            "pre_remove" => cfg.pre_remove = items,
             "pre_merge" => cfg.pre_merge = items,
             _ => cfg.post_merge = items,
         }
     }
+
+    flush_action(&mut cfg, &mut pending_action)?;
 
     Ok(cfg)
 }
@@ -393,6 +489,328 @@ fn approve_in(store: &Path, repo_root: &Path, shown: &str) -> Result<(), Command
     fs::rename(&staged, &path)
         .map_err(|e| format!("Cannot record hook approval: {e}"))
         .map_err(CommandError::from)
+}
+
+/// Saves `.gitpulse/hooks.json` for `repo_root` without auto-approving it.
+/// Returns the refreshed preview so the caller can show the exact file text for
+/// explicit user approval.
+pub fn save_worktree_hooks(
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    save_worktree_hooks_in(&approval_store()?, repo_root, config)
+}
+
+fn save_worktree_hooks_in(
+    store: &Path,
+    repo_root: &Path,
+    config: &WorktreeHooksConfig,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let normalized = WorktreeHooksConfig {
+        post_create: config
+            .post_create
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        pre_remove: config
+            .pre_remove
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        pre_merge: config
+            .pre_merge
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        post_merge: config
+            .post_merge
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        run_actions: config
+            .run_actions
+            .iter()
+            .map(|a| WorktreeRunAction {
+                name: a.name.trim().to_string(),
+                command: a.command.trim().to_string(),
+            })
+            .filter(|a| !a.name.is_empty() || !a.command.is_empty())
+            .collect(),
+    };
+    validate_hooks_config(&normalized, ".gitpulse/hooks.json")?;
+
+    let envelope = serde_json::json!({ "worktree": normalized });
+    let mut rendered = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
+    rendered.push('\n');
+    if (rendered.len() as u64) > MAX_HOOKS_FILE_BYTES {
+        return Err(format!(
+            "Refusing .gitpulse/hooks.json: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+            rendered.len()
+        )
+        .into());
+    }
+
+    let dir = repo_root.join(".gitpulse");
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("Refusing .gitpulse: it is not a regular directory".into());
+        }
+    } else {
+        fs::create_dir_all(&dir).map_err(|e| format!("Cannot create .gitpulse directory: {e}"))?;
+    }
+
+    let path = dir.join("hooks.json");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Refusing .gitpulse/hooks.json: it is not a regular file".into());
+        }
+    }
+    let staged = dir.join("hooks.json.tmp");
+    fs::write(&staged, &rendered).map_err(|e| format!("Cannot write .gitpulse/hooks.json: {e}"))?;
+    fs::rename(&staged, &path).map_err(|e| format!("Cannot commit .gitpulse/hooks.json: {e}"))?;
+
+    preview_in(store, repo_root)?
+        .ok_or_else(|| "Saved .gitpulse/hooks.json could not be read back".into())
+}
+
+fn json_string_or_list(value: Option<&serde_json::Value>) -> Result<Vec<String>, CommandError> {
+    let Some(val) = value else {
+        return Ok(Vec::new());
+    };
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or("Expected string entries in conductor.json script list")?;
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("Expected string or string array in conductor.json".into()),
+    }
+}
+
+/// Imports `conductor.json` setup, archive, and run scripts into `.gitpulse/hooks.json`
+/// as an unapproved draft. Never auto-approves or executes anything.
+pub fn import_conductor_hooks(repo_root: &Path) -> Result<WorktreeHooksPreview, CommandError> {
+    import_conductor_hooks_in(&approval_store()?, repo_root)
+}
+
+fn import_conductor_hooks_in(
+    store: &Path,
+    repo_root: &Path,
+) -> Result<WorktreeHooksPreview, CommandError> {
+    crate::repository_trust::require(repo_root)?;
+    let conductor_path = repo_root.join("conductor.json");
+    let meta = fs::symlink_metadata(&conductor_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "No conductor.json found in the repository root".to_string()
+        } else {
+            format!("Cannot read conductor.json: {e}")
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("Refusing conductor.json: it is not a regular file".into());
+    }
+    if meta.len() > MAX_HOOKS_FILE_BYTES {
+        return Err(format!(
+            "Refusing conductor.json: {} bytes is over the {MAX_HOOKS_FILE_BYTES} byte limit",
+            meta.len()
+        )
+        .into());
+    }
+    let raw = fs::read_to_string(&conductor_path)
+        .map_err(|e| format!("Cannot read conductor.json: {e}"))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid conductor.json: {e}"))?;
+    let root = parsed
+        .as_object()
+        .ok_or("Invalid conductor.json: expected a JSON object")?;
+    let scripts = root
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(root);
+
+    let post_create = json_string_or_list(scripts.get("setup"))?;
+    let pre_remove = json_string_or_list(scripts.get("archive"))?;
+
+    let mut run_actions = Vec::new();
+    if let Some(run_val) = scripts.get("run") {
+        match run_val {
+            serde_json::Value::String(cmd) if !cmd.trim().is_empty() => {
+                run_actions.push(WorktreeRunAction {
+                    name: "Run".to_string(),
+                    command: cmd.trim().to_string(),
+                });
+            }
+            serde_json::Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let cmd = item
+                        .as_str()
+                        .ok_or("Expected string entries in conductor.json scripts.run")?
+                        .trim();
+                    if !cmd.is_empty() {
+                        run_actions.push(WorktreeRunAction {
+                            name: if arr.len() == 1 {
+                                "Run".to_string()
+                            } else {
+                                format!("Run {}", idx + 1)
+                            },
+                            command: cmd.to_string(),
+                        });
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (name, val) in map {
+                    if let Some(cmd) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        run_actions.push(WorktreeRunAction {
+                            name: name.trim().to_string(),
+                            command: cmd.to_string(),
+                        });
+                    }
+                }
+            }
+            serde_json::Value::Null => {}
+            _ => return Err("Invalid conductor.json: unsupported scripts.run value".into()),
+        }
+    }
+
+    let config = WorktreeHooksConfig {
+        post_create,
+        pre_remove,
+        pre_merge: Vec::new(),
+        post_merge: Vec::new(),
+        run_actions,
+    };
+    save_worktree_hooks_in(store, repo_root, &config)
+}
+
+/// Executes a named custom Run action from `.gitpulse/hooks` in `worktree_dir`,
+/// enforcing the exact same three-layer security model as lifecycle hooks:
+/// repository trust, exact-file user approval, harness command gate, and bounded execution.
+pub fn run_repo_action(
+    repo_root: &Path,
+    worktree_dir: &Path,
+    action_name: &str,
+    extra_env: &[(&str, &str)],
+) -> Result<HookExecutionResult, CommandError> {
+    run_repo_action_with(
+        &approval_store()?,
+        repo_root,
+        worktree_dir,
+        action_name,
+        extra_env,
+        &|repo, argv| crate::harness::guard_command(repo, argv).map(|_| ()),
+        HOOK_TIMEOUT,
+    )
+}
+
+fn run_repo_action_with(
+    store: &Path,
+    repo_root: &Path,
+    worktree_dir: &Path,
+    action_name: &str,
+    extra_env: &[(&str, &str)],
+    gate: HookGate<'_>,
+    timeout: std::time::Duration,
+) -> Result<HookExecutionResult, CommandError> {
+    let loaded = read_hooks_file(repo_root)?
+        .ok_or("This repository has no .gitpulse/hooks file with run actions")?;
+    let wanted = action_name.trim();
+    let action = loaded
+        .config
+        .run_actions
+        .iter()
+        .find(|a| a.name.trim() == wanted)
+        .ok_or_else(|| format!("Unknown worktree run action '{wanted}'"))?;
+    let command = action.command.trim();
+    if command.is_empty() {
+        return Err(format!("Worktree run action '{wanted}' has an empty command").into());
+    }
+
+    // Security Gate 1: Repository trust
+    crate::repository_trust::require(repo_root)?;
+
+    // Security Gate 2: Exact byte-for-byte approval
+    if !is_approved(store, repo_root, &loaded)? {
+        return Err(format!(
+            "{} has not been approved, so run action '{wanted}' did not execute. \
+             Review and approve the file in the Worktrees Hooks and Environment drawer.",
+            loaded.file
+        )
+        .into());
+    }
+
+    // Security Gate 3: Harness command gate
+    let repo_text = repo_root
+        .to_str()
+        .ok_or("Repository path is not UTF-8")?
+        .to_string();
+    let program: &[&str] = if cfg!(target_os = "windows") {
+        &["cmd", "/C"]
+    } else {
+        &["sh", "-c"]
+    };
+    let argv = [program[0], program[1], command];
+    gate(&repo_text, &argv)
+        .map_err(|e| format!("Run action '{wanted}' command '{command}' was refused: {e}"))?;
+
+    let start = std::time::Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut child = Command::new("cmd");
+    #[cfg(target_os = "windows")]
+    child.args(["/C", command]);
+
+    #[cfg(not(target_os = "windows"))]
+    let mut child = Command::new("sh");
+    #[cfg(not(target_os = "windows"))]
+    child.args(["-c", command]);
+
+    child.current_dir(worktree_dir);
+    for (k, v) in extra_env {
+        child.env(k, v);
+    }
+
+    let output = crate::engine::process::run_bounded_capped(
+        child,
+        "worktree run action",
+        timeout,
+        None,
+        HOOK_OUTPUT_CAP,
+    )
+    .map_err(|e| {
+        e.wrap(|e| format!("Run action '{wanted}' command '{command}' did not complete: {e}"))
+    })?;
+
+    Ok(HookExecutionResult {
+        hook_name: format!("run:{wanted}"),
+        command: command.to_string(),
+        success: output.success,
+        exit_code: Some(output.status_code),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
 }
 
 /// The command gate as hooks are handed it: the repository and the argv
@@ -867,5 +1285,130 @@ post_merge = []
         assert_eq!(loaded.post_create, vec!["echo post_create_done"]);
         assert_eq!(loaded.pre_merge, vec!["echo pre_merge_done"]);
         assert!(loaded.post_merge.is_empty());
+    }
+
+    #[test]
+    fn toml_and_json_support_pre_remove_and_run_actions() {
+        let toml_content = r#"
+[worktree]
+post_create = ["npm ci"]
+pre_remove = ["docker compose down"]
+pre_merge = ["npm test"]
+post_merge = ["echo merged"]
+
+[[worktree.run_actions]]
+name = "Dev Server"
+command = "npm run dev -- --port $WAYLODE_PORT"
+"#;
+        let parsed = parse_simple_toml_hooks(toml_content).unwrap();
+        assert_eq!(parsed.pre_remove, vec!["docker compose down"]);
+        assert_eq!(parsed.run_actions.len(), 1);
+        assert_eq!(parsed.run_actions[0].name, "Dev Server");
+        assert_eq!(
+            parsed.run_actions[0].command,
+            "npm run dev -- --port $WAYLODE_PORT"
+        );
+
+        let json_content = r#"{
+            "worktree": {
+                "pre_remove": ["echo teardown"],
+                "run_actions": [{"name": "Test", "command": "cargo test"}]
+            }
+        }"#;
+        let json_parsed = parse_json_hooks(json_content).unwrap();
+        assert_eq!(json_parsed.pre_remove, vec!["echo teardown"]);
+        assert_eq!(json_parsed.run_actions.len(), 1);
+        assert_eq!(json_parsed.run_actions[0].name, "Test");
+    }
+
+    #[test]
+    fn save_and_import_conductor_hooks_never_auto_approve() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+
+        let conductor = r#"{
+            "scripts": {
+                "setup": "bun install",
+                "archive": "docker compose down -v",
+                "run": "bun run dev"
+            }
+        }"#;
+        fs::write(repo.path().join("conductor.json"), conductor).unwrap();
+
+        let imported = import_conductor_hooks_in(store.path(), repo.path()).unwrap();
+        assert!(!imported.approved, "import must never auto-approve");
+        assert_eq!(imported.file, ".gitpulse/hooks.json");
+        assert_eq!(imported.config.post_create, vec!["bun install"]);
+        assert_eq!(imported.config.pre_remove, vec!["docker compose down -v"]);
+        assert_eq!(
+            imported.config.run_actions,
+            vec![WorktreeRunAction {
+                name: "Run".to_string(),
+                command: "bun run dev".to_string(),
+            }]
+        );
+
+        // Editing and saving invalidates approval.
+        approve_in(store.path(), repo.path(), &imported.content).unwrap();
+        assert!(is_approved_for_test(store.path(), repo.path()));
+
+        let mut updated = imported.config.clone();
+        updated.pre_remove.push("echo cleaned".to_string());
+        let saved = save_worktree_hooks_in(store.path(), repo.path(), &updated).unwrap();
+        assert!(
+            !saved.approved,
+            "saving edited hooks must require re-approval"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_repo_action_requires_approval_and_injects_env() {
+        let repo = crate::test_support::git_repo();
+        let store = tempdir().unwrap();
+        let cfg = WorktreeHooksConfig {
+            run_actions: vec![WorktreeRunAction {
+                name: "Print Port".to_string(),
+                command: "echo $WAYLODE_PORT:$WAYLODE_PORT_END:$WAYLODE_WORKSPACE_NAME".to_string(),
+            }],
+            ..WorktreeHooksConfig::default()
+        };
+        let preview = save_worktree_hooks_in(store.path(), repo.path(), &cfg).unwrap();
+
+        // Unapproved action is refused and never runs.
+        let unapproved = run_repo_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            "Print Port",
+            &[],
+            &allow,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(
+            unapproved.contains("not been approved"),
+            "{}",
+            unapproved.message()
+        );
+
+        // Approving exact file text allows execution with env vars.
+        approve_in(store.path(), repo.path(), &preview.content).unwrap();
+        let res = run_repo_action_with(
+            store.path(),
+            repo.path(),
+            repo.path(),
+            "Print Port",
+            &[
+                ("WAYLODE_PORT", "10500"),
+                ("WAYLODE_PORT_END", "10509"),
+                ("WAYLODE_WORKSPACE_NAME", "lane-1"),
+            ],
+            &allow,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(res.success);
+        assert_eq!(res.stdout.trim(), "10500:10509:lane-1");
     }
 }
