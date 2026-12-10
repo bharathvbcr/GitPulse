@@ -461,7 +461,10 @@ fn run_log_show(args: &[&str], deadline: Duration) -> LogQuery {
         &[],
         QUERY_OUTPUT_CAP,
     ) {
-        Ok(crate::engine::process::RunOutcome::TimedOut(_)) => LogQuery::TimedOut,
+        Ok(
+            crate::engine::process::RunOutcome::TimedOut(_, _)
+            | crate::engine::process::RunOutcome::Cancelled(_),
+        ) => LogQuery::TimedOut,
         Ok(crate::engine::process::RunOutcome::Finished(run)) if run.success => LogQuery::Output {
             bytes: run.stdout_tail.into_bytes(),
             truncated: run.truncated,

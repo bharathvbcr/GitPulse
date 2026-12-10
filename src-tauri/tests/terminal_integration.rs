@@ -12,7 +12,9 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::procguard::LockedSpawn;
-use waylode_lib::terminal::{run_manvi_action, run_terminal, ManviActionKind};
+use waylode_lib::terminal::{
+    cancel_manvi_action, run_manvi_action, run_manvi_action_with_id, run_terminal, ManviActionKind,
+};
 
 fn run_git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -190,6 +192,126 @@ fn a_timeout_is_reported_as_a_timeout_not_a_silent_success() {
         result.exit_code,
         Some(0),
         "a timeout must not look like success"
+    );
+    assert!(!result.cancelled);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timeout_preserves_stdout_and_stderr_tails() {
+    let repo = TestRepo::init();
+    let result = run_terminal(
+        &repo.path(),
+        &argv(&[
+            "sh",
+            "-c",
+            "printf 'stdout-before-timeout\\n'; printf 'stderr-before-timeout\\n' >&2; sleep 10",
+        ]),
+        Some(1),
+    )
+    .expect("timeout returns a TerminalRunResult");
+    assert!(result.timed_out);
+    assert!(!result.cancelled);
+    assert_eq!(result.exit_code, None);
+    assert!(
+        result.stdout_tail.contains("stdout-before-timeout"),
+        "expected stdout_tail to retain partial output, got {:?}",
+        result.stdout_tail
+    );
+    assert!(
+        result.stderr_tail.contains("stderr-before-timeout"),
+        "expected stderr_tail to retain partial output, got {:?}",
+        result.stderr_tail
+    );
+}
+
+#[test]
+fn cancel_manvi_action_stop_intent_cancels_before_spawn() {
+    let repo = TestRepo::init();
+    let run_id = "test-stop-intent-run-1";
+    // Cancel arrives before the action registers -> recorded as a stop intent.
+    assert_eq!(cancel_manvi_action(run_id).expect("valid run_id"), false);
+
+    let result = run_manvi_action_with_id(
+        &repo.path(),
+        &argv(&["npm", "test"]),
+        ManviActionKind::Coverage,
+        Some(30),
+        Some(run_id),
+    )
+    .expect("pre-cancelled action returns a cancelled result");
+    assert!(result.cancelled, "stop intent must mark action cancelled");
+    assert!(!result.timed_out);
+    assert_eq!(result.exit_code, None);
+}
+
+#[test]
+fn cancel_manvi_action_rejects_empty_or_control_run_id() {
+    assert!(cancel_manvi_action("").is_err());
+    assert!(cancel_manvi_action("   ").is_err());
+    assert!(cancel_manvi_action("bad\nrun-id").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_manvi_action_terminates_active_process_group_and_retains_tails() {
+    let repo = TestRepo::init();
+    let ready_file = repo.dir.path().join("ready.flag");
+    fs::write(
+        repo.dir.path().join("package.json"),
+        r#"{"name":"cancel-test","version":"1.0.0","scripts":{"test":"sh -c 'printf active-cancel-out\\n; printf active-cancel-err\\n >&2; touch ready.flag; sleep 10'"}}"#,
+    )
+    .expect("write package.json");
+    let run_id = "test-active-cancel-run-1";
+    let repo_path = repo.path();
+
+    let cancel_thread = std::thread::spawn(move || {
+        // Wait until the child has actually printed its output before cancelling.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready_file.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(ready_file.exists(), "child never reached ready.flag");
+        // Brief pause so the parent runner drains the pipe buffers before stop.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cancel_manvi_action(run_id).expect("cancel_manvi_action succeeds")
+    });
+
+    let started = std::time::Instant::now();
+    let result = run_manvi_action_with_id(
+        &repo_path,
+        &argv(&["npm", "test"]),
+        ManviActionKind::Coverage,
+        Some(15),
+        Some(run_id),
+    )
+    .expect("cancelled action returns a TerminalRunResult");
+
+    let signalled = cancel_thread.join().expect("cancel thread joins");
+    assert!(
+        signalled,
+        "active run should have been found in cancel registry"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "cancellation must terminate the child before its 15s timeout (elapsed {:?})",
+        started.elapsed()
+    );
+    assert!(
+        result.cancelled,
+        "active cancellation must set cancelled=true"
+    );
+    assert!(!result.timed_out);
+    assert_eq!(result.exit_code, None);
+    assert!(
+        result.stdout_tail.contains("active-cancel-out"),
+        "expected stdout_tail to retain partial output, got {:?}",
+        result.stdout_tail
+    );
+    assert!(
+        result.stderr_tail.contains("active-cancel-err"),
+        "expected stderr_tail to retain partial output, got {:?}",
+        result.stderr_tail
     );
 }
 

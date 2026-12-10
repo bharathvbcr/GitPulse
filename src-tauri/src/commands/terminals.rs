@@ -805,11 +805,26 @@ pub async fn cmd_manvi_run_action(
     args: Vec<String>,
     action_kind: crate::terminal::ManviActionKind,
     timeout_secs: Option<u64>,
+    run_id: Option<String>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
     off_thread(move || {
-        crate::terminal::run_manvi_action(&repo_path, &args, action_kind, timeout_secs)
+        crate::terminal::run_manvi_action_with_id(
+            &repo_path,
+            &args,
+            action_kind,
+            timeout_secs,
+            run_id.as_deref(),
+        )
     })
     .await
+}
+
+/// Signals an active MANVI action started with `run_id` to stop its child
+/// process group. Returns `true` if a running action was signalled, or `false`
+/// if none was registered yet (recording a short-lived stop intent).
+#[tauri::command(async)]
+pub async fn cmd_manvi_cancel_action(run_id: String) -> Result<bool, IpcError> {
+    off_thread(move || crate::terminal::cancel_manvi_action(&run_id)).await
 }
 
 /// Decodes a base64 PNG pasted from the user's clipboard or cropped from the

@@ -179,7 +179,7 @@ fn run_captured_keeps_a_real_timeout_when_the_program_path_spells_the_slot_phras
     )
     .expect("a real timeout is an outcome");
     assert!(
-        matches!(out, RunOutcome::TimedOut(d) if d == Duration::from_secs(1)),
+        matches!(out, RunOutcome::TimedOut(d, _) if d == Duration::from_secs(1)),
         "{out:?}"
     );
 }
