@@ -295,6 +295,111 @@ describe("ControlPlaneClient state machine", () => {
       }
     }
   });
+
+  it("tracks hasReceivedSnapshot from false until the first inbox_snapshot arrives", () => {
+    const { client } = createHarness();
+    expect(client.getState().hasReceivedSnapshot).toBe(false);
+
+    client.applyEvent({
+      type: "approval_created",
+      host_epoch: 1,
+      seq: 1,
+      ticket: makeTicket("tkt-before-snapshot"),
+    });
+    expect(client.getState().hasReceivedSnapshot).toBe(false);
+
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 2,
+      sessions: [],
+      open_tickets: [makeTicket("tkt-from-snapshot")],
+      probe_gaps: [],
+    });
+    expect(client.getState().hasReceivedSnapshot).toBe(true);
+  });
+
+  it("queues signed approval decisions when tunnel is null or reconnecting and flushes on open", () => {
+    const { client, sent, getSocket, getTimers } = createHarness();
+    const decision1 = {
+      host_id: "host-1",
+      ticket_id: "tkt-queued-1",
+      input_sha256: "a".repeat(64),
+      decision: "deny" as const,
+      nonce: "nonce-queued-1",
+      issued_at: 1_700_000_000,
+      expires_at: 1_700_001_800,
+      device_id: "ios-device-1",
+      sig_p256_der_b64: "MEUCIQDqueued1==",
+    };
+    const decision2 = {
+      ...decision1,
+      ticket_id: "tkt-queued-2",
+      decision: "allow_once" as const,
+      nonce: "nonce-queued-2",
+    };
+
+    // Submitted while disconnected (tunnel === null) -> queued, not dropped
+    client.submitApprovalDecision(decision1);
+    expect(sent).toHaveLength(0);
+
+    // Submitted while connecting (before socket.onopen) -> also queued
+    client.connect();
+    client.submitApprovalDecision(decision2);
+    expect(sent).toHaveLength(0);
+
+    // Duplicate nonce is not double-queued
+    client.submitApprovalDecision(decision1);
+
+    // Once tunnel opens, snapshot_resync_req and both queued decisions flush in order
+    getSocket().onopen?.();
+    expect(sent.map((m) => m.type)).toEqual([
+      "snapshot_resync_req",
+      "approval_decide",
+      "approval_decide",
+    ]);
+    expect(sent[1]).toEqual({ type: "approval_decide", decision: decision1 });
+    expect(sent[2]).toEqual({ type: "approval_decide", decision: decision2 });
+
+    // Disconnect transiently, submit a new decision, reconnect -> flushes on reconnect
+    sent.length = 0;
+    getSocket().onclose?.({ code: 1006, reason: "network_drop" });
+    const decision3 = {
+      ...decision1,
+      ticket_id: "tkt-queued-3",
+      decision: "deny_and_interrupt" as const,
+      nonce: "nonce-queued-3",
+    };
+    client.submitApprovalDecision(decision3);
+    expect(sent).toHaveLength(0);
+
+    // Trigger scheduled reconnect timer
+    expect(getTimers()).toHaveLength(1);
+    getTimers()[0]!.fn();
+    getSocket().onopen?.();
+    expect(sent).toContainEqual({ type: "approval_decide", decision: decision3 });
+
+    // Revocation clears any queued decisions so they are never sent
+    sent.length = 0;
+    getSocket().onclose?.({ code: 1006, reason: "drop" });
+    client.submitApprovalDecision({
+      ...decision1,
+      ticket_id: "tkt-revoked",
+      nonce: "nonce-revoked",
+    });
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 2,
+        issued_at: 1_700_000_000,
+        expires_at: 1_800_000_000,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "sig==",
+      },
+    });
+    expect(client.getState().connectionState).toBe("revoked");
+    expect(sent).toHaveLength(0);
+  });
 });
 
 describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcement", () => {

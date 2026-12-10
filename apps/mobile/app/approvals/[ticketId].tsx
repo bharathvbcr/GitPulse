@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
 import { useControlPlane } from "@/state/ControlPlaneContext";
@@ -23,6 +23,19 @@ export default function ApprovalTicketScreen() {
   const [busy, setBusy] = useState(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
+
+  if (!ticket && (!state.hasReceivedSnapshot || state.resyncing) && state.connectionState !== "revoked") {
+    return (
+      <View style={styles.emptyWrap}>
+        <ActivityIndicator size="large" color={colors.accent} style={styles.spinner} />
+        <Text style={styles.emptyTitle}>Syncing Approval Request…</Text>
+        <Text style={styles.emptyBody}>
+          Connecting to your desktop host over the encrypted tunnel to load ticket{" "}
+          {ticketId ?? "details"}.
+        </Text>
+      </View>
+    );
+  }
 
   if (!ticket) {
     return (
@@ -127,6 +140,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     padding: spacing.xl,
   },
+  spinner: { marginBottom: spacing.md },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
   backBtn: {
