@@ -13,15 +13,6 @@ import { CONTRACTS } from "./check-coverage-types.mjs";
  * "not reviewed" and "reviewed instantly".
  */
 const rust = readFileSync(new URL("../src-tauri/src/github/mod.rs", import.meta.url), "utf8");
-/** Slice from a declaration to its closing brace at the given indent. */
-function block(source: string, header: string, closeIndent = ""): string {
-  const start = source.indexOf(header);
-  expect(start, `${header} must exist`).toBeGreaterThanOrEqual(0);
-  const from = source.indexOf("{", start);
-  const to = source.indexOf(`\n${closeIndent}}`, from);
-  expect(to, `${header} must be closed`).toBeGreaterThan(from);
-  return source.slice(from, to);
-}
 
 describe("pull-request timing contract", () => {
   it("keeps PullRequestInfo inside the check:types contract table", () => {

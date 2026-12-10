@@ -1064,7 +1064,7 @@ export function trustedWorkflowNames(source) {
       }),
     );
   }
-  for (const match of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+Object\.keys\(\s*REQUIRED_WORKFLOW_JOBS\s*\)\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
+  for (const _site of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+Object\.keys\(\s*REQUIRED_WORKFLOW_JOBS\s*\)\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
     const block = /export\s+const\s+REQUIRED_WORKFLOW_JOBS\s*=\s*Object\.freeze\(\s*\{([\s\S]*?)\n\}\s*\)\s*;/.exec(code)?.[1];
     if (!block) throw new Error("REQUIRED_WORKFLOW_JOBS definition could not be read");
     const keys = [...block.matchAll(/^\s*(["'])([^"']+)\1\s*:/gm)].map((m) => checked(m[2]));
