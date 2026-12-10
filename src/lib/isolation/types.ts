@@ -93,6 +93,8 @@ export interface EnterprisePostureFloor {
   mandatory_deny_read: string[];
   allowed_domains_cap: string[];
   allow_break_glass_devcontainer: boolean;
+  reject_degraded_isolation?: boolean;
+  require_fail_closed_hooks?: boolean;
 }
 
 export interface FloorViolation {
@@ -138,6 +140,7 @@ export interface DevcontainerAudit {
 export interface ReconcileReport {
   boot_id: string;
   removed: string[];
+  removed_networks?: string[];
   kept: string[];
   errors: string[];
 }

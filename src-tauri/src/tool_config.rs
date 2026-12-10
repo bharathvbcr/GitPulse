@@ -6877,6 +6877,7 @@ mod model_setting_tests {
                 setting_sources: None,
                 model: defaults.model_for_launch("claude", purpose),
                 hook: None,
+                require_fail_closed_hooks: false,
             },
         )
         .unwrap()

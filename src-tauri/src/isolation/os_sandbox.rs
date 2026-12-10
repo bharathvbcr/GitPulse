@@ -373,8 +373,51 @@ pub fn build_linux_bwrap_args(
         }
     }
 
-    if spec.egress.mode == EgressMode::DenyAll {
-        bwrap.push("--unshare-net".to_owned());
+    match spec.egress.mode {
+        EgressMode::DenyAll => {
+            bwrap.push("--unshare-net".to_owned());
+        }
+        EgressMode::Allowlist => {
+            // Fail closed when Allowlist has no proxy port, matching macOS Seatbelt.
+            let port = spec
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .ok_or_else(|| {
+                    "Fail-closed: an Allowlist Linux bwrap sandbox needs an egress proxy address with a port"
+                        .to_owned()
+                })?;
+            // Isolate the network namespace so direct outbound IP connections fail
+            // at the kernel layer; bridge loopback solely to the host egress proxy
+            // via the bind-mounted Unix socket when provided.
+            bwrap.push("--unshare-net".to_owned());
+            if let Some(sock_path) = spec
+                .egress_proxy_unix_sock
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                const SANDBOX_PROXY_SOCK: &str = "/tmp/waylode-egress.sock";
+                bwrap.extend([
+                    "--bind".to_owned(),
+                    sock_path.to_owned(),
+                    SANDBOX_PROXY_SOCK.to_owned(),
+                ]);
+                let bridge_script = format!(
+                    "socat TCP-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:{SANDBOX_PROXY_SOCK} >/dev/null 2>&1 & \
+                     exec \"$@\""
+                );
+                bwrap.push("--".to_owned());
+                bwrap.push("/bin/sh".to_owned());
+                bwrap.push("-c".to_owned());
+                bwrap.push(bridge_script);
+                bwrap.push("waylode-bwrap-net".to_owned());
+                bwrap.push(program.to_owned());
+                bwrap.extend(args.iter().cloned());
+                return Ok(bwrap);
+            }
+        }
+        EgressMode::Open => {}
     }
 
     bwrap.push("--".to_owned());
@@ -512,6 +555,7 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: None,
+            egress_proxy_unix_sock: None,
             degraded_reason: None,
         }
     }
@@ -563,6 +607,7 @@ mod tests {
                 lane_id: None,
                 provider: Some("claude".into()),
                 egress_proxy_addr: None,
+                egress_proxy_unix_sock: None,
                 degraded_reason: None,
             };
             let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();

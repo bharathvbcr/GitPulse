@@ -193,6 +193,14 @@
         },
         "allow_break_glass_devcontainer": {
           "type": "boolean"
+        },
+        "reject_degraded_isolation": {
+          "type": "boolean",
+          "description": "When true, refuse launches whose effective isolation carries a degraded_reason."
+        },
+        "require_fail_closed_hooks": {
+          "type": "boolean",
+          "description": "When true, require waylode-hook presence and fail-closed denials on errors, timeouts, missing harness, unreadable constructs, or bypassPermissions."
         }
       }
     },

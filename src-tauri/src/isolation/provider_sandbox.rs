@@ -439,6 +439,58 @@ pub fn resolve_contained_strategy(
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
 ) -> Result<ContainedStrategy, String> {
+    resolve_contained_strategy_with_floor(
+        provider,
+        permission_mode,
+        repo_root,
+        git_common_dir,
+        policy,
+        home_dir,
+        None,
+    )
+}
+
+/// Resolves the [`ContainedStrategy`] for launching `provider` under `Contained` posture,
+/// upgrading enterprise `codex` and `agy` sessions into enforced `Container` lanes whenever
+/// `mandatory_deny_read` or `allowed_domains_cap` is set on the active [`EnterprisePostureFloor`].
+pub fn resolve_contained_strategy_with_floor(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
+) -> Result<ContainedStrategy, String> {
+    resolve_contained_strategy_with_floor_and_runtime_probe(
+        provider,
+        permission_mode,
+        repo_root,
+        git_common_dir,
+        policy,
+        home_dir,
+        floor,
+        |runtime| crate::isolation::backend::select_backend(runtime).map(|b| b.kind()),
+    )
+}
+
+/// Testable variant of [`resolve_contained_strategy_with_floor`] with injectable
+/// container runtime availability check.
+pub(crate) fn resolve_contained_strategy_with_floor_and_runtime_probe<F>(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+    floor: Option<&crate::isolation::policy::EnterprisePostureFloor>,
+    probe_container_runtime: F,
+) -> Result<ContainedStrategy, String>
+where
+    F: FnOnce(
+        crate::isolation::policy::ContainerRuntimeKind,
+    ) -> Result<crate::isolation::policy::ContainerRuntimeKind, String>,
+{
     let norm = normalize_provider_name(provider);
     let mode = permission_mode.map(str::trim).unwrap_or_default();
 
@@ -455,6 +507,50 @@ pub fn resolve_contained_strategy(
     let repo_root = effective_root.as_path();
     let repo_str = repo_root.to_string_lossy().into_owned();
     let common_str = git_common_dir.map(|p| p.to_string_lossy().into_owned());
+
+    let enterprise_requires_container_for_provider = floor
+        .is_some_and(|f| !f.mandatory_deny_read.is_empty() || !f.allowed_domains_cap.is_empty());
+
+    if matches!(norm.as_str(), "codex" | "agy") && enterprise_requires_container_for_provider {
+        let runtime_kind = probe_container_runtime(policy.runtime).map_err(|err| {
+            format!(
+                "Fail-closed: enterprise policy sets mandatory_deny_read or allowed_domains_cap, \
+                 which '{norm}' cannot enforce natively, and no container runtime is available to \
+                 host an enforced container lane ({err}). Install or start Docker/Podman to launch '{norm}'."
+            )
+        })?;
+        let deny_read = collect_deny_read(policy, home_dir);
+        let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+        let allow_write = collect_allow_write(repo_root, policy);
+        return Ok(ContainedStrategy {
+            owner: SandboxOwner::OciContainer,
+            extra_args: Vec::new(),
+            claude_settings_json: None,
+            claude_sandbox_value: None,
+            claude_permissions_value: None,
+            needs_os_sandbox: false,
+            degraded_reason: None,
+            spawn_spec: IsolationSpawnSpec {
+                posture: IsolationPosture::Container,
+                owner: SandboxOwner::OciContainer,
+                runtime: runtime_kind,
+                egress: policy.egress.clone(),
+                limits: policy.limits.clone(),
+                repo_root: Some(repo_str),
+                git_common_dir: common_str,
+                deny_read,
+                deny_write,
+                allow_write,
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: None,
+                provider: Some(norm),
+                egress_proxy_addr: None,
+                egress_proxy_unix_sock: None,
+                degraded_reason: None,
+            },
+        });
+    }
 
     match norm.as_str() {
         "codex" => {
@@ -494,6 +590,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_unix_sock: None,
                     degraded_reason: degraded,
                 },
             })
@@ -535,6 +632,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_unix_sock: None,
                     degraded_reason: degraded,
                 },
             })
@@ -576,6 +674,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_unix_sock: None,
                     degraded_reason: None,
                 },
             })
@@ -610,6 +709,7 @@ pub fn resolve_contained_strategy(
                     lane_id: None,
                     provider: Some(norm),
                     egress_proxy_addr: None,
+                    egress_proxy_unix_sock: None,
                     degraded_reason: None,
                 },
             })

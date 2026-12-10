@@ -514,7 +514,15 @@ pub async fn start_egress_proxy(
     policy: EgressPolicy,
     secrets: ProxySecretStore,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
-    start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), None, false).await
+    start_egress_proxy_inner(
+        "127.0.0.1:0",
+        policy,
+        secrets,
+        EgressAuditLog::default(),
+        None,
+        false,
+    )
+    .await
 }
 
 /// Binds the async HTTP/CONNECT egress proxy sharing `audit` (e.g. `commands::isolation::global_egress_audit_log()`)
@@ -526,19 +534,32 @@ pub async fn start_egress_proxy_with_audit(
     audit: EgressAuditLog,
     auth_token: Option<String>,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
-    start_egress_proxy_inner(policy, secrets, audit, auth_token, false).await
+    start_egress_proxy_inner("127.0.0.1:0", policy, secrets, audit, auth_token, false).await
+}
+
+/// Binds the async HTTP/CONNECT egress proxy on an explicit `bind_addr` (e.g. an
+/// internal OCI bridge gateway `<gateway_ip>:0` or `127.0.0.1:0`).
+pub async fn start_egress_proxy_on_addr_with_audit(
+    bind_addr: &str,
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    start_egress_proxy_inner(bind_addr, policy, secrets, audit, auth_token, false).await
 }
 
 async fn start_egress_proxy_inner(
+    bind_addr: &str,
     policy: EgressPolicy,
     secrets: ProxySecretStore,
     audit: EgressAuditLog,
     auth_token: Option<String>,
     allow_loopback_for_test: bool,
 ) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
+    let listener = TcpListener::bind(bind_addr)
         .await
-        .map_err(|e| format!("failed to bind egress proxy: {e}"))?;
+        .map_err(|e| format!("failed to bind egress proxy on '{bind_addr}': {e}"))?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
@@ -559,6 +580,48 @@ async fn start_egress_proxy_inner(
         shutdown_tx: Some(shutdown_tx),
     };
     Ok((handle, server))
+}
+
+/// Bridges a host `0600` Unix domain socket to the loopback egress proxy TCP
+/// listener so a Linux `bwrap --unshare-net` sandbox can reach ONLY the Waylode
+/// egress proxy and nothing else.
+#[cfg(unix)]
+pub async fn serve_unix_proxy_bridge(
+    socket_path: &std::path::Path,
+    target_tcp_addr: SocketAddr,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _ = std::fs::remove_file(socket_path);
+    let listener = tokio::net::UnixListener::bind(socket_path)
+        .map_err(|e| format!("failed to bind bwrap proxy bridge socket: {e}"))?;
+    if let Err(e) = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(socket_path);
+        return Err(format!("failed to chmod bwrap proxy bridge socket: {e}"));
+    }
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut shutdown_rx => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((mut unix_stream, _)) = accepted else { break };
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    drop(unix_stream);
+                    continue;
+                };
+                connections.spawn(async move {
+                    let _permit = permit;
+                    if let Ok(mut tcp_stream) = TcpStream::connect(target_tcp_addr).await {
+                        let _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut tcp_stream).await;
+                    }
+                });
+            }
+        }
+    }
+    let _ = std::fs::remove_file(socket_path);
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -972,9 +1035,15 @@ mod tests {
         secrets: ProxySecretStore,
         auth_token: Option<String>,
     ) -> Result<EgressProxyHandle, String> {
-        let (handle, server) =
-            start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true)
-                .await?;
+        let (handle, server) = start_egress_proxy_inner(
+            "127.0.0.1:0",
+            policy,
+            secrets,
+            EgressAuditLog::default(),
+            auth_token,
+            true,
+        )
+        .await?;
         tokio::spawn(server.serve());
         Ok(handle)
     }
