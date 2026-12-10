@@ -41,6 +41,7 @@
   let cleanup = $state<BranchCleanupPlan | null>(null);
   let selectedBranches = $state<string[]>([]);
   let tagPlan = $state<TagCleanupPlan | null>(null);
+  let tagScanLimit = $state<number | undefined>(undefined);
   let selectedTags = $state<string[]>([]);
   let busy = $state<Busy | null>(null);
   let notice = $state<string | null>(null);
@@ -51,12 +52,12 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
 
-  // Same shape as cleanupInvariant: every tag must land in exactly one bucket,
-  // or the split is not describing the repository and deletion is unsafe.
+  // Same shape as cleanupInvariant: every scanned tag must land in exactly one
+  // bucket, or the split is not describing the scanned set and deletion is unsafe.
   let tagInvariant = $derived(
     tagPlan
       ? tagPlan.uncompared_tags + tagPlan.retained_count + tagPlan.deletable_count ===
-          tagPlan.total_tags
+          tagPlan.scanned_tags
       : true,
   );
 
@@ -94,14 +95,18 @@
     }
   }
 
-  async function scanTags() {
+  async function scanTags(limit?: number) {
     const repo = $currentRepoPath;
     if (!repo || busy !== null) return;
     busy = "tags";
     notice = null;
     try {
-      const next = await invoke<TagCleanupPlan>("cmd_tag_cleanup_plan", { repoPath: repo });
+      const next = await invoke<TagCleanupPlan>(
+        "cmd_tag_cleanup_plan",
+        limit !== undefined ? { repoPath: repo, limit } : { repoPath: repo },
+      );
       if ($currentRepoPath !== repo) return;
+      tagScanLimit = limit;
       tagPlan = next;
       // Nothing pre-selected: unlike a merged branch, a tag is often kept on
       // purpose, so deleting one is a choice the user makes per row.
@@ -153,7 +158,7 @@
     } finally {
       busy = null;
     }
-    if ($currentRepoPath === repo) await scanTags();
+    if ($currentRepoPath === repo) await scanTags(tagScanLimit);
   }
 
   async function cleanBranches() {
@@ -269,6 +274,7 @@
       cleanup = null;
       selectedBranches = [];
       tagPlan = null;
+      tagScanLimit = undefined;
       selectedTags = [];
       notice = null;
     });
@@ -376,7 +382,20 @@
               <div class="gp-notice mb-2" data-tone="danger" role="alert"><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Tag coverage is inconsistent; deletion is disabled.</div>
             {/if}
             {#if tagPlan.truncated}
-              <div class="gp-notice mb-2" data-tone="warn" role="status">The tag listing was capped, so these counts describe a sample of this repository's tags, not all of them.</div>
+              <div class="gp-notice mb-2 flex items-center justify-between gap-2" data-tone="warn" role="status">
+                <span>
+                  Scanned {tagPlan.scanned_tags} of {tagPlan.total_tags} tags. Older tags were not included in this scan.
+                </span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => void scanTags(0)}
+                  disabled={busy !== null}
+                >
+                  Scan all
+                </button>
+              </div>
             {/if}
             {#if tagPlan.total_tags === 0}
               <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> This repository has no tags.</div>
@@ -428,7 +447,7 @@
               </button>
             </div>
           {:else}
-            <button class="gp-btn" onclick={scanTags} disabled={busy !== null}><Tag size={13} /> Build tag plan</button>
+            <button type="button" class="gp-btn" onclick={() => void scanTags()} disabled={busy !== null}><Tag size={13} /> Build tag plan</button>
           {/if}
         </section>
       </div>
