@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  createOffsetTracker,
   createScrollbackSnapshots,
+  createSnapshotPersister,
   MAX_SCROLLBACK_SNAPSHOT_BYTES,
   MAX_SCROLLBACK_SNAPSHOT_ENTRIES,
+  PERIODIC_SNAPSHOT_INTERVAL_MS,
 } from "./scrollbackSnapshot";
 
 describe("scrollbackSnapshot", () => {
@@ -58,5 +61,111 @@ describe("scrollbackSnapshot", () => {
         throw new Error("disposed buffer");
       }),
     ).toBe(false);
+  });
+});
+
+describe("createOffsetTracker", () => {
+  it("tracks monotonic offset across fresh spawn, delta attach, and shedding", () => {
+    const tracker = createOffsetTracker();
+    expect(tracker.currentOffset()).toBe(0);
+    tracker.notePainted(120);
+    tracker.notePainted(80);
+    expect(tracker.currentOffset()).toBe(200);
+
+    // Attach replay: written_offset = 1050, replayed_bytes = 40 (e.g. after stripping queries).
+    tracker.reset(1050, 40);
+    // Mid-replay: not yet aligned.
+    tracker.notePainted(20);
+    expect(tracker.currentOffset()).toBeNull();
+    // Replay complete.
+    tracker.notePainted(20);
+    expect(tracker.currentOffset()).toBe(1050);
+    // Live output after replay.
+    tracker.notePainted(15);
+    expect(tracker.currentOffset()).toBe(1065);
+
+    // Output shedding desyncs local counter until next reset.
+    tracker.noteSkipped();
+    tracker.notePainted(50);
+    expect(tracker.currentOffset()).toBeNull();
+  });
+});
+
+describe("createSnapshotPersister", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("defers periodic serialization during bursts and persists once output settles", () => {
+    vi.useFakeTimers();
+    let clock = 0;
+    const saved: Array<{ sessionId: string; data: string; writtenOffset: number; rows: number; cols: number }> = [];
+    let offset: number | null = 512;
+
+    const persister = createSnapshotPersister({
+      sessionId: () => "term-1-a",
+      dimensions: () => ({ rows: 30, cols: 120 }),
+      writtenOffset: () => offset,
+      serialize: () => "\u001b[32mok\u001b[0m\r\n",
+      save: (payload) => { saved.push(payload); },
+      intervalMs: PERIODIC_SNAPSHOT_INTERVAL_MS,
+      quietMs: 1_500,
+      now: () => clock,
+    });
+
+    persister.start();
+    // Output burst right before interval fires: should defer.
+    clock = PERIODIC_SNAPSHOT_INTERVAL_MS - 200;
+    persister.markDirty();
+    vi.advanceTimersByTime(PERIODIC_SNAPSHOT_INTERVAL_MS);
+    expect(saved).toHaveLength(0);
+
+    // Output settles past quietMs: next interval persists once.
+    clock += 2_000;
+    vi.advanceTimersByTime(PERIODIC_SNAPSHOT_INTERVAL_MS);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toEqual({
+      sessionId: "term-1-a",
+      data: "\u001b[32mok\u001b[0m\r\n",
+      writtenOffset: 512,
+      rows: 30,
+      cols: 120,
+    });
+
+    // Clean tab does not re-serialize on subsequent ticks.
+    vi.advanceTimersByTime(PERIODIC_SNAPSHOT_INTERVAL_MS);
+    expect(saved).toHaveLength(1);
+
+    // New output + flush bypasses quietMs immediately (for detach / unload).
+    offset = 700;
+    clock += 100;
+    persister.markDirty();
+    expect(persister.flush()).toBe(true);
+    expect(saved).toHaveLength(2);
+    expect(saved[1]?.writtenOffset).toBe(700);
+
+    persister.dispose();
+  });
+
+  it("skips persistence when offset is unsynced or session is not live", () => {
+    const save = vi.fn();
+    let live: string | null = "term-1-a";
+    let offset: number | null = null;
+    const persister = createSnapshotPersister({
+      sessionId: () => live,
+      dimensions: () => ({ rows: 24, cols: 80 }),
+      writtenOffset: () => offset,
+      serialize: () => "hello",
+      save,
+    });
+
+    persister.markDirty();
+    expect(persister.flush()).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+
+    offset = 100;
+    live = null;
+    expect(persister.flush()).toBe(false);
+    expect(save).not.toHaveBeenCalled();
   });
 });

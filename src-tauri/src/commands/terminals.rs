@@ -239,23 +239,79 @@ pub async fn cmd_terminal_sessions(
 }
 
 /// Shows a session a reloaded page left running in a new tab, from now on on
-/// `on_output`. Refused for a session a tab still holds.
+/// `on_output`. Refused for a session a tab still holds. When `since_offset`
+/// is supplied and falls inside the host's 512 KiB ring, only unseen delta
+/// bytes after `since_offset` are replayed.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
+    since_offset: Option<u64>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
     crate::terminal::control_async(&state, "terminal_attach", move |state| {
-        crate::terminal::attach_session(
+        crate::terminal::attach_session_since(
             state,
             &session_id,
             rows,
             cols,
+            since_offset,
             crate::terminal::OutputSink::channel(on_output),
         )
+    })
+    .await
+}
+
+/// Atomically persists a serialized xterm.js scrollback snapshot for
+/// `session_id` alongside its last acknowledged host `written_offset` and
+/// terminal dimensions (`rows` x `cols`).
+#[tauri::command(async)]
+pub async fn cmd_terminal_save_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    data: String,
+    written_offset: u64,
+    rows: u16,
+    cols: u16,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_save_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(());
+        };
+        store.save(&session_id, data, written_offset, rows, cols)
+    })
+    .await
+}
+
+/// Loads a previously persisted xterm.js scrollback snapshot for `session_id`,
+/// or `None` if absent, expired, or invalid.
+#[tauri::command(async)]
+pub async fn cmd_terminal_load_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<Option<crate::terminal::snapshots::PersistedTerminalSnapshot>, String> {
+    crate::terminal::control_async(&state, "terminal_load_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(None);
+        };
+        store.load(&session_id)
+    })
+    .await
+}
+
+/// Deletes the persisted xterm.js scrollback snapshot for `session_id`, if any.
+#[tauri::command(async)]
+pub async fn cmd_terminal_delete_snapshot(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_delete_snapshot", move |state| {
+        let Some(store) = state.snapshots() else {
+            return Ok(());
+        };
+        store.delete(&session_id)
     })
     .await
 }

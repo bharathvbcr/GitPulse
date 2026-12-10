@@ -1192,6 +1192,7 @@ impl HostClient {
         session: &str,
         rows: u16,
         cols: u16,
+        since_offset: Option<u64>,
         output: OutputSink,
     ) -> Result<TerminalSpawned, String> {
         let conn = self.conn()?;
@@ -1208,15 +1209,18 @@ impl HostClient {
         };
         let previous = slot.current();
         slot.replace(output);
-        self.inner
-            .orchestration
-            .reset_parser_for_attach_replay(session, rows, cols);
+        if since_offset.is_none() {
+            self.inner
+                .orchestration
+                .reset_parser_for_attach_replay(session, rows, cols);
+        }
         let attached = conn
             .call_in_order(
                 Request::Attach {
                     session: session.to_owned(),
                     rows,
                     cols,
+                    since_offset,
                 },
                 &[],
                 CALL_DEADLINE,
@@ -1966,6 +1970,7 @@ impl Inner {
                 session: session.to_owned(),
                 rows,
                 cols,
+                since_offset: None,
             },
             &[],
             CALL_DEADLINE,
@@ -2030,6 +2035,11 @@ impl Inner {
     fn record_exit(&self, ended: WireEnded) {
         let id = ended.payload.id.clone();
         self.note_ended(&id);
+        let snapshots =
+            crate::terminal::snapshots::SnapshotStore::new(self.config.dir.join("snapshots"));
+        if let Err(error) = snapshots.delete(&id) {
+            log::debug!(target: "terminal", "could not remove persisted snapshot on session exit: {error}");
+        }
         {
             let mut proxies = lock(&self.proxies);
             if let Some(proxy) = proxies.get_mut(&id).filter(|p| p.starting) {
@@ -2190,7 +2200,10 @@ impl Inner {
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
-            HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::Output {
+                session,
+                written: _,
+            } => self.output(conn, &session, payload),
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {

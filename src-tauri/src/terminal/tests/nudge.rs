@@ -199,3 +199,96 @@ fn only_a_whole_replay_at_an_unchanged_size_makes_a_nudge_redundant() {
     assert!(!Nudge::Resume.is_redundant(same, target));
     assert_eq!((whole.cause(), Nudge::Resume.cause()), ("attach", "resume"));
 }
+
+/// Delta attach with a valid `since_offset` inside the ring and unchanged
+/// dimensions replays only the unseen tail bytes and sends zero `SIGWINCH`
+/// nudges — even if the PTY had been resized earlier (before `since_offset`).
+#[test]
+fn a_delta_attach_at_unchanged_size_replays_only_delta_and_skips_nudge() {
+    let state = TerminalSessions::default();
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let flag = dir.path().join("emit_delta");
+    let script = format!(
+        "trap 'printf winch' WINCH; echo before; while [ ! -e '{}' ]; do sleep 0.05; done; echo delta_line; while :; do sleep 0.05; done",
+        flag.display()
+    );
+    let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+    let (first, first_log) = recording();
+    let spawned = spawn_session_inner(
+        app.handle(),
+        &state,
+        dir.path().to_str().unwrap(),
+        None,
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), script]),
+        None,
+        first,
+        None,
+    )
+    .unwrap();
+    drop(app);
+
+    assert!(wait_until(Duration::from_secs(10), || seen(&first_log)
+        .contains("before")));
+    // Resize once before snapshot/detach so `all_drawn_at_current_size()` is false,
+    // proving `no_resize_since(since_offset)` still skips the nudge on delta attach.
+    resize_session(&state, &spawned.id, 30, 100).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || seen(&first_log)
+        .contains("winch")));
+    let snapshot_offset = ring_written(&state, &spawned.id);
+    assert!(detach_session(&state, &spawned.id).unwrap());
+
+    // Emit new bytes while detached.
+    std::fs::write(&flag, b"go").unwrap();
+    assert!(wait_until(Duration::from_secs(10), || ring_written(
+        &state,
+        &spawned.id
+    ) > snapshot_offset));
+
+    let (second, shown) = recording();
+    let attached =
+        attach_session_since(&state, &spawned.id, 30, 100, Some(snapshot_offset), second).unwrap();
+    assert_eq!(attached.delta_replayed, Some(true));
+    assert!(attached.written_offset.unwrap_or(0) > snapshot_offset);
+    assert!(wait_until(Duration::from_secs(10), || seen(&shown)
+        .contains("delta_line")));
+    let replayed = seen(&shown);
+    assert!(
+        !replayed.contains("before"),
+        "must not duplicate bytes before since_offset: {replayed:?}"
+    );
+
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert!(
+        !after.contains("winch"),
+        "delta attach at unchanged size must not send SIGWINCH: {after:?}"
+    );
+}
+
+/// When >512 KiB is emitted after `since_offset`, the host rejects the stale
+/// delta assumption (`delta_replayed: Some(false)`), replays the 512 KiB ring
+/// tail, and triggers a `SIGWINCH` redraw nudge.
+#[test]
+fn a_delta_attach_after_ring_overflow_falls_back_and_nudges() {
+    let state = TerminalSessions::default();
+    let (_dir, spawned, _first) = spawn_at_24x80(&state, "head -c 600000 /dev/zero | tr '\\0' a;");
+    let past_the_ring = RING_BYTES as u64;
+    assert!(wait_until(Duration::from_secs(20), || {
+        ring_written(&state, &spawned.id) > past_the_ring
+    }));
+    assert!(detach_session(&state, &spawned.id).unwrap());
+    let (second, shown) = recording();
+    let attached = attach_session_since(&state, &spawned.id, 24, 80, Some(10), second).unwrap();
+    assert_eq!(attached.delta_replayed, Some(false));
+    let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
+    assert!(replayed >= RING_BYTES);
+    acknowledge_output(&state, &spawned.id, replayed).unwrap();
+    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert!(redrew, "overflowed delta attach must still send SIGWINCH");
+}

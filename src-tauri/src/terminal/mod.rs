@@ -38,6 +38,7 @@ pub mod session_identity;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
+pub mod snapshots;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
@@ -224,6 +225,19 @@ pub struct TerminalSpawned {
     /// Kept on the session entry, so a later attach hands back the same one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
+    /// Monotonic `Ring::written` byte counter at the end of the attach replay
+    /// (or `Some(0)` on fresh spawn).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_offset: Option<u64>,
+    /// Exact number of bytes delivered in the attach replay (after stripping
+    /// cursor queries), so the frontend can align its painted-byte counter with
+    /// `written_offset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed_bytes: Option<u64>,
+    /// True when `attach` accepted the caller's `since_offset` and replayed
+    /// only the unseen delta bytes after that offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_replayed: Option<bool>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -1221,6 +1235,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Persisted per-session xterm.js scrollback snapshots.
+    pub(crate) snapshots: Option<Arc<snapshots::SnapshotStore>>,
     /// Direct handle to the backing unit-test engine when constructed with `Default`
     /// in unit tests, so white-box tests can inspect/poison internal engine state.
     #[cfg(test)]
@@ -1240,6 +1256,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Persisted per-session xterm.js scrollback snapshots.
+    pub(crate) snapshots: Option<Arc<snapshots::SnapshotStore>>,
 }
 
 #[cfg(not(unix))]
@@ -1252,6 +1270,7 @@ impl Default for TerminalSessions {
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: snapshots::SnapshotStore::for_app().map(Arc::new),
         }
     }
 }
@@ -1322,6 +1341,9 @@ impl Default for TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: Some(Arc::new(snapshots::SnapshotStore::new(
+                unit_dir.path().join("snapshots"),
+            ))),
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
@@ -1347,6 +1369,7 @@ struct SessionParts {
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
+    snapshots: Option<Arc<snapshots::SnapshotStore>>,
     #[cfg(test)]
     test_engine: Engine,
     #[cfg(test)]
@@ -1367,6 +1390,7 @@ impl TerminalSessions {
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
+                snapshots: self.snapshots.clone(),
                 #[cfg(test)]
                 test_engine: self.test_engine.clone(),
                 #[cfg(test)]
@@ -1391,6 +1415,7 @@ impl WeakTerminalSessions {
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
             session_ledger: rest.session_ledger.clone(),
+            snapshots: rest.snapshots.clone(),
             #[cfg(test)]
             test_engine: rest.test_engine.clone(),
             #[cfg(test)]
@@ -1423,6 +1448,11 @@ impl TerminalSessions {
     /// Durable per-tab recovery ledger for hosted agent & shell tabs.
     pub fn session_ledger(&self) -> &Arc<session_ledger::SessionLedger> {
         &self.session_ledger
+    }
+
+    /// Disk-backed per-session xterm.js scrollback snapshot store.
+    pub fn snapshots(&self) -> Option<&Arc<snapshots::SnapshotStore>> {
+        self.snapshots.as_ref()
     }
 
     /// Marks every non-withdrawn running session as `AppQuit` before shutdown
@@ -1537,6 +1567,8 @@ impl TerminalSessions {
     pub fn with_host(config: host::client::HostConfig) -> Self {
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
         let agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>> = Arc::default();
+        let snapshots = Arc::new(snapshots::SnapshotStore::new(config.dir.join("snapshots")));
+        snapshots.prune_expired();
         Self {
             limit: Arc::new(AtomicUsize::new(DEFAULT_PTY_SESSIONS)),
             output_stall_ms: Arc::new(AtomicU64::new(DEFAULT_OUTPUT_STALL.as_millis() as u64)),
@@ -1556,6 +1588,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: Some(snapshots),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -1585,6 +1618,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            snapshots: None,
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -4178,10 +4212,11 @@ impl Takeover {
     /// prints from here on, then a resize nudge so a full-screen program also
     /// redraws itself. `forced` takes it from a view that still holds it.
     fn hand_to(
-        self,
+        mut self,
         output: OutputSink,
         rows: u16,
         cols: u16,
+        since_offset: Option<u64>,
         forced: bool,
         stall: Duration,
     ) -> Result<TerminalSpawned, String> {
@@ -4195,6 +4230,9 @@ impl Takeover {
         // Whether the new view is now shown everything the program has
         // printed (see `Nudge::Attach`).
         let mut replay_is_whole;
+        let replay_written;
+        let replay_delta;
+        let replayed_len;
         {
             let mut ring = self
                 .ring
@@ -4206,7 +4244,9 @@ impl Takeover {
             // The new view's channel, before anything is sent to it: the
             // replay and the repaint are what it is shown first.
             self.output.replace(output);
-            let replay = ring.attached();
+            let replay = ring.attached_since(since_offset);
+            replay_written = replay.written;
+            replay_delta = replay.delta;
             if replay.lost_while_detached > 0 {
                 self.events.loss(TerminalLossPayload {
                     id: self.spawned.id.clone(),
@@ -4214,12 +4254,18 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
+            let size_ok = if replay.delta {
+                self.size_mark.no_resize_since(since_offset.unwrap_or(0))
+            } else {
+                self.size_mark.all_drawn_at_current_size()
+            };
+            replay_is_whole = replay.complete && size_ok;
             // Without the queries in it (every one a view answers): each was
             // answered when it was printed, by the view shown it or by the
             // reader, and a view answering a replayed one would type a second
             // answer at the program (see `cursor_query`).
             let replayed = cursor_query::without_queries(&replay.bytes);
+            replayed_len = replayed.len() as u64;
             for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -4249,6 +4295,9 @@ impl Takeover {
         if changed_size {
             self.size_mark.note_resize();
         }
+        self.spawned.written_offset = Some(replay_written);
+        self.spawned.replayed_bytes = Some(replayed_len);
+        self.spawned.delta_replayed = Some(replay_delta);
         Ok(self.spawned)
     }
 }
@@ -4308,9 +4357,24 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
+    attach_session_since(state, session_id, rows, cols, None, output)
+}
+
+/// Hands a detached session to a new view at that view's size, optionally
+/// resuming from a persisted snapshot captured at `since_offset`.
+pub fn attach_session_since(
+    state: &TerminalSessions,
+    session_id: &str,
+    rows: u16,
+    cols: u16,
+    since_offset: Option<u64>,
+    output: OutputSink,
+) -> Result<TerminalSpawned, String> {
     #[cfg(unix)]
     {
-        let out = state.host.attach(session_id, rows, cols, output);
+        let out = state
+            .host
+            .attach(session_id, rows, cols, since_offset, output);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
         }
@@ -4320,13 +4384,15 @@ pub fn attach_session(
                 "session_id": session_id,
                 "ok": out.is_ok(),
                 "error": out.as_ref().err(),
+                "since_offset": since_offset,
+                "delta_replayed": out.as_ref().ok().and_then(|s| s.delta_replayed),
             }),
         );
         out
     }
     #[cfg(not(unix))]
     {
-        engine_attach_session(&state.engine, session_id, rows, cols, output)
+        engine_attach_session(&state.engine, session_id, rows, cols, since_offset, output)
     }
 }
 
@@ -4335,6 +4401,7 @@ pub(in crate::terminal) fn engine_attach_session(
     session_id: &str,
     rows: u16,
     cols: u16,
+    since_offset: Option<u64>,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
     let (takeover, entry_rows, entry_cols) = engine
@@ -4343,7 +4410,14 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
+    let out = takeover.hand_to(
+        output,
+        rows,
+        cols,
+        since_offset,
+        false,
+        engine.output_stall(),
+    );
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
@@ -4351,6 +4425,20 @@ pub(in crate::terminal) fn engine_attach_session(
         engine.orchestration.resize(session_id, rows, cols);
     }
     out
+}
+
+/// Monotonic `Ring::written` byte counter for a live session, lock-free via
+/// `SizeMark::written`.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_session_written(
+    engine: &Engine,
+    session_id: &str,
+) -> Option<u64> {
+    let mark = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| s.size_mark.clone())?;
+    Some(mark.written())
 }
 
 /// The live tracked task session of `run_id`, which repairs a lost launch
@@ -4394,7 +4482,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
     takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
+        .hand_to(output, rows, cols, None, true, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
         .ok()
 }
@@ -5597,6 +5685,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation.clone(),
+            written_offset: None,
+            replayed_bytes: None,
+            delta_replayed: None,
         },
         repo: repo.clone(),
         input,
@@ -6296,6 +6387,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // holds.
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
+            written_offset: Some(0),
+            replayed_bytes: Some(0),
+            delta_replayed: None,
         },
         #[cfg(unix)]
         process: identity,
