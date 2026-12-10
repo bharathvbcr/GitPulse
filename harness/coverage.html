@@ -385,6 +385,56 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             check, wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs,
             setMode: next => { mode = next; }, setRunDelay: ms => { runDelay = ms; }, scans: () => scans,
           });
+
+          // ---- Artifact age, stale/past-eof reasons, sidebar drops, polyglot skip reasons, stale transition ----
+          const fiveMinAgo = Date.now() - 5 * 60 * 1000;
+          const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+          const baseMeasured = report(true);
+          knobs.customReport = () => ({
+            ...baseMeasured,
+            families: [...baseMeasured.families, ojasReport().families[0]],
+            artifacts: [
+              { ...baseMeasured.artifacts[0], modified_at_ms: fiveMinAgo, stale_files: 2, unresolved_files: 1, lines_past_eof: 3 },
+              { path: "coverage/older.info", format: "lcov", family: "javascript", skipped: false, modified_at_ms: twoHoursAgo, totals },
+              { path: "go/coverage.out", format: "go_cover", family: "go", skipped: true, skip_reason: "no line records", modified_at_ms: fiveMinAgo - 10_000_000, totals: { lines_found: 0, lines_hit: 0, percentage: 0 } },
+            ],
+          });
+          mode = "custom";
+          button("Rescan coverage artifacts").click();
+          await until(() => (document.querySelector("[data-coverage-artifact-age]")?.textContent ?? "").includes("2h ago"));
+          const headerText = document.querySelector("[data-coverage-header]")?.textContent ?? "";
+          check("header shows oldest non-skipped artifact relative age instead of unknown",
+            headerText.includes("Artifact 2h ago") && !headerText.includes("Artifact age unknown"));
+          check("header marks scan Partial coverage and names stale files",
+            headerText.includes("Partial coverage") && headerText.includes("2 stale files were dropped after source edits"));
+          const artifactRow = document.querySelector('[data-coverage-artifact="coverage/lcov.info"]')?.textContent ?? "";
+          check("sidebar artifact list shows stale, unresolved, and past-EOF drop badges",
+            artifactRow.includes("2 stale files") && artifactRow.includes("1 unresolved file") && artifactRow.includes("3 lines past end of file"));
+          const goStripRow = document.querySelector('[data-coverage-family="go"]')?.textContent ?? "";
+          check("polyglot family strip shows skipped artifact path and skip_reason",
+            goStripRow.includes("go/coverage.out") && goStripRow.includes("no line records"));
+
+          // Editing the currently selected file and rescanning retains selectedPath and shows stale notice.
+          button("src/example.ts, 70.0%, 3 missed lines").click(); await tick();
+          knobs.detailHandler = () => ({ path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false });
+          knobs.customReport = () => ({
+            ...baseMeasured,
+            files: baseMeasured.files.filter(f => f.path !== "src/example.ts"),
+            artifacts: [
+              { ...baseMeasured.artifacts[0], modified_at_ms: twoHoursAgo, stale_files: 3 },
+            ],
+          });
+          button("Rescan coverage artifacts").click();
+          await until(() => !!document.querySelector("[data-coverage-stale-notice]"));
+          check("editing selected file retains selectedPath and displays stale-transition notice",
+            (region()?.textContent ?? "").includes("src/example.ts")
+              && (document.querySelector("[data-coverage-stale-notice]")?.textContent ?? "").includes("stale"));
+          knobs.detailHandler = null;
+          knobs.customReport = null;
+          mode = "measured";
+          button("Rescan coverage artifacts").click();
+          await until(() => !document.querySelector("[data-coverage-stale-notice]"));
+
           button("Hide the dock").click();
           button("Toggle narrow layout").click(); button("Toggle theme").click(); await wait();
           const section = document.querySelector('section[aria-label="Generate coverage with a coding agent"]');

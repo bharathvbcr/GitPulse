@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
+import {
+  artifactDroppedCounts,
+  coverageScanReasons,
+  coverageScanStatus,
+  filterCoverageFiles,
+  missedLineBlocks,
+  moveMissedBlock,
+  oldestArtifactModifiedAtMs,
+  totalStaleFiles,
+} from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
@@ -115,5 +124,46 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+
+  it("counts stale_files and lines_past_eof as Partial coverage reasons and ignores malformed counts", () => {
+    const report: CoverageReport = { files: [], families: [], languages: [], artifacts: [], truncated: false, overall: { lines_found: 10, lines_hit: 8, percentage: 80 } };
+    expect(coverageScanReasons({ ...report, artifacts: [{ ...artifact(false), stale_files: 1 }] }, false))
+      .toEqual(["1 stale file was dropped after source edits"]);
+    expect(coverageScanStatus({ ...report, artifacts: [{ ...artifact(false), stale_files: 2 }] }, false, false, false))
+      .toBe("Partial coverage");
+    expect(coverageScanReasons({ ...report, artifacts: [{ ...artifact(false), lines_past_eof: 1 }] }, false))
+      .toEqual(["1 line past end of file was dropped"]);
+    expect(coverageScanReasons({ ...report, artifacts: [{ ...artifact(false), stale_files: 2, lines_past_eof: 3 }, { ...artifact(false), stale_files: -1, lines_past_eof: Number.NaN }] }, false))
+      .toEqual(["2 stale files were dropped after source edits", "3 lines past end of file were dropped"]);
+    expect(coverageScanStatus({ ...report, artifacts: [{ ...artifact(false), lines_past_eof: 4 }] }, false, false, false))
+      .toBe("Partial coverage");
+    expect(totalStaleFiles(null)).toBe(0);
+    expect(totalStaleFiles({ ...report, artifacts: [{ ...artifact(false), stale_files: 2 }, { ...artifact(true), stale_files: 3 }] })).toBe(5);
+  });
+
+  it("picks the oldest non-skipped artifact modified_at_ms and ignores skipped or invalid timestamps", () => {
+    expect(oldestArtifactModifiedAtMs(undefined)).toBeNull();
+    expect(oldestArtifactModifiedAtMs([])).toBeNull();
+    expect(oldestArtifactModifiedAtMs([
+      { ...artifact(true), modified_at_ms: 1000 },
+      { ...artifact(false), modified_at_ms: null },
+      { ...artifact(false), modified_at_ms: 0 },
+      { ...artifact(false), modified_at_ms: Number.NaN },
+    ])).toBeNull();
+    expect(oldestArtifactModifiedAtMs([
+      { ...artifact(true), modified_at_ms: 1000 },
+      { ...artifact(false), modified_at_ms: 5000 },
+      { ...artifact(false), modified_at_ms: 3000 },
+      { ...artifact(false), modified_at_ms: 9000 },
+    ])).toBe(3000);
+  });
+
+  it("formats per-artifact dropped counts for stale files, unresolved files, and lines past EOF", () => {
+    expect(artifactDroppedCounts(artifact(false))).toEqual([]);
+    expect(artifactDroppedCounts({ ...artifact(false), stale_files: 1, unresolved_files: 2, lines_past_eof: 1 }))
+      .toEqual(["1 stale file", "2 unresolved files", "1 line past end of file"]);
+    expect(artifactDroppedCounts({ ...artifact(false), stale_files: 3, unresolved_files: 0, lines_past_eof: 5 }))
+      .toEqual(["3 stale files", "5 lines past end of file"]);
   });
 });
