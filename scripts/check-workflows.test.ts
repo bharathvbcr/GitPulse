@@ -9,12 +9,14 @@ import {
   INSTALL_HINT,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
+  hasWorkflowLevelConcurrency,
   hasWorkflowLevelPermissions,
   interpret,
   pipedDownloads,
   unpinnedActions,
   workflowFiles,
   workflowPolicyFindings,
+  workflowsMissingConcurrency,
   workflowsMissingPermissions,
   RELEASE_GATE_ALLOWLIST,
   gateFindings,
@@ -71,6 +73,40 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("requires a workflow-level concurrency block so overlapping runs are coordinated", () => {
+    expect(hasWorkflowLevelConcurrency("on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n")).toBe(
+      false,
+    );
+    expect(
+      hasWorkflowLevelConcurrency(
+        "on: push\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toBe(true);
+    // A job-only block is not enough: workflow-level concurrency must appear
+    // before `jobs:` to coordinate overlapping runs across the workflow.
+    expect(
+      hasWorkflowLevelConcurrency(
+        "on: push\njobs:\n  a:\n    concurrency:\n      group: job-a\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toBe(false);
+
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    expect(workflowsMissingConcurrency(dir)).toEqual([]);
+
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-concurrency-"));
+    try {
+      writeFileSync(
+        path.join(root, "missing.yml"),
+        "on: push\npermissions:\n  contents: read\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+      );
+      expect(workflowPolicyFindings(root)).toEqual([
+        "missing.yml: missing top-level concurrency block before jobs:",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {

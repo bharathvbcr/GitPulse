@@ -87,6 +87,33 @@ export function workflowsMissingPermissions(dir) {
 }
 
 /**
+ * True when `yaml` declares a workflow-level `concurrency:` block (before `jobs:`).
+ * Job-only concurrency leaves overlapping workflow runs uncoordinated across
+ * triggers and does not guard the workflow as a whole.
+ *
+ * @param {string} yaml
+ * @returns {boolean}
+ */
+export function hasWorkflowLevelConcurrency(yaml) {
+  const jobsAt = yaml.search(/^jobs\s*:/m);
+  const head = jobsAt === -1 ? yaml : yaml.slice(0, jobsAt);
+  return /^concurrency\s*:/m.test(head);
+}
+
+/**
+ * Workflow filenames in `dir` that lack a top-level concurrency block.
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function workflowsMissingConcurrency(dir) {
+  return workflowFiles(dir).filter((name) => {
+    const text = readFileSync(path.join(dir, name), "utf8");
+    return !hasWorkflowLevelConcurrency(text);
+  });
+}
+
+/**
  * Every `uses:` ref that can be repointed under the workflow: a tag, a branch
  * or an abbreviated SHA. A local action (`./`) and a docker image have no such
  * ref. A tag is the hole: whoever controls the action's repository can move it,
@@ -381,6 +408,9 @@ export function workflowPolicyFindings(dir) {
   return workflowFiles(dir).flatMap((name) => {
     const text = readFileSync(path.join(dir, name), "utf8");
     return [
+      ...(hasWorkflowLevelConcurrency(text)
+        ? []
+        : [`${name}: missing top-level concurrency block before jobs:`]),
       ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
       ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
       ...checkoutsPersistingCredentials(text).map(
