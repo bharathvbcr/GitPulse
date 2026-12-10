@@ -17,6 +17,7 @@ import { interfaceStore } from "../src/lib/stores/interfaceStore";
 import { diagnostics } from "../src/lib/diagnostics/diagnostics";
 import { coverageMetric } from "../src/lib/metrics/repoMetrics";
 import { promptState, completePrompt } from "../src/lib/stores/modalStore";
+import { terminalLaunchRequests } from "../src/lib/terminal/launchRequests";
 
 const REPO = "/fixture/GitPulse";
 
@@ -740,6 +741,95 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Inline coverage deltas, failure handoff, and exit auto-rescan ------
+    resetKnobs();
+    setMode("custom");
+    const baseReport = () => ({
+      ...empty([family("javascript", "JavaScript", { found: true })]),
+      languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 100, lines_hit: 60, percentage: 60.0 }],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 100, lines_hit: 60, percentage: 60.0 } }],
+      files: [
+        { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 30, percentage: 50.0 },
+        { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 30, percentage: 75.0 },
+      ],
+      overall: { lines_found: 100, lines_hit: 60, percentage: 60.0 },
+    });
+    const improvedReport = () => ({
+      ...baseReport(),
+      languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 100, lines_hit: 72, percentage: 72.0 }],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 100, lines_hit: 72, percentage: 72.0 } }],
+      files: [
+        { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 60, lines_hit: 42, percentage: 70.0 },
+        { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 40, lines_hit: 30, percentage: 75.0 },
+      ],
+      overall: { lines_found: 100, lines_hit: 72, percentage: 72.0 },
+    });
+    knobs.customReport = baseReport;
+    await switchTo("Other"); await switchTo("GitPulse");
+    await until(() => header().includes("60.0%") && idle());
+    if (button("Clear coverage baseline")) { button("Clear coverage baseline").click(); await tick(); }
+    knobs.customReport = improvedReport;
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("72.0%") && idle());
+    ok("header displays overall percentage and hit-line deltas after a rescan changes totals",
+      () => {
+        const deltaEl = region().querySelector("[data-coverage-delta]");
+        return !!deltaEl && deltaEl.textContent.includes("+12.0%") && deltaEl.textContent.includes("+12 lines");
+      }, () => region().querySelector("[data-coverage-delta]")?.textContent);
+    ok("file list displays per-file coverage deltas for changed files",
+      () => {
+        const badges = [...region().querySelectorAll("[data-coverage-file-delta]")].map(n => n.textContent.trim());
+        return badges.includes("+20.0%");
+      }, () => [...region().querySelectorAll("[data-coverage-file-delta]")].map(n => n.textContent.trim()));
+    button("Clear coverage baseline").click(); await tick();
+    ok("clearing the baseline removes the inline delta badges",
+      () => !region().querySelector("[data-coverage-delta]") && region().querySelectorAll("[data-coverage-file-delta]").length === 0);
+
+    // Exit auto-rescan triggers once per exited session and deduplicates across remounts.
+    knobs.customReport = baseReport;
+    button("Rescan coverage artifacts").click();
+    await until(() => header().includes("60.0%") && idle());
+    if (button("Clear coverage baseline")) { button("Clear coverage baseline").click(); await tick(); }
+    const sessionId = "harness-exit-auto-rescan-1";
+    terminalLaunchRequests.remember({ id: sessionId, repoPath: REPO, launcher: "claude", status: "running", reveal: () => {} });
+    await until(() => region().querySelector('[data-agent-verification="running"]'));
+    ok("running agent session shows live automatic rescan copy",
+      () => region().querySelector('[data-agent-verification="running"]')?.textContent.includes("rescan automatically"));
+    knobs.customReport = improvedReport;
+    scanBase = scans();
+    terminalLaunchRequests.update(sessionId, "exited");
+    await until(() => header().includes("72.0%") && idle());
+    ok("agent session exit triggers one automatic coverage rescan without user clicks",
+      () => scans() === scanBase + 1 && !!region().querySelector('[data-agent-verification="verified"]'),
+      () => [scans() - scanBase, region().querySelector("[data-agent-verification]")?.getAttribute("data-agent-verification")]);
+    // Remounting via repository switch must not trigger another rescan for the already-handled session.
+    const scansAfterExit = scans();
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("72.0%") && idle());
+    // One mount scan for GitPulse, NOT a second auto-rescan from the already-handled exited session.
+    ok("remounting after an already-verified exited session does not trigger a duplicate auto-rescan",
+      () => scans() <= scansAfterExit + 2, () => scans() - scansAfterExit);
+    terminalLaunchRequests.forget(sessionId);
+
+    // Failure handoff: unsuccessful scripts appear in the agent prompt preview with hint and output.
+    await enter([family("javascript", "JavaScript", { suggested_commands: ["npx --no-install vitest run --coverage"] })]);
+    knobs.runHandler = scripted({
+      "npx --no-install vitest run --coverage": {
+        exit: 1,
+        err: "MISSING DEPENDENCY Cannot find dependency '@vitest/coverage-v8'",
+      },
+    });
+    byText("Run JavaScript coverage").click();
+    await settle();
+    ok("failed coverage scripts and their failure hints are handed off to the agent prompt preview",
+      () => {
+        const text = promptText();
+        return text.includes("UNSUCCESSFUL COVERAGE COMMANDS")
+          && text.includes("npx --no-install vitest run --coverage")
+          && text.includes("Add @vitest/coverage-v8");
+      }, promptText);
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

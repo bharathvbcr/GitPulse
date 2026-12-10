@@ -24,6 +24,12 @@ function route(touched: RepoChange | null, blocked = false, path: string | null 
 }
 
 describe("routing a repository change to the views that depend on it", () => {
+  it("a coverage artifact write routes to metrics without waking the code index or document vault", () => {
+    expect(route(change(["coverage"], ["coverage/lcov.info"]))).toEqual([
+      `state:${REPO}`, `metrics:${REPO}:true`,
+    ]);
+  });
+
   it("a fetch refreshes repository state but neither the code index nor the documents", () => {
     expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}:true`, `metrics:${REPO}:true`]);
   });

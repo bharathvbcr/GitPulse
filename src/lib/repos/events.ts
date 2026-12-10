@@ -16,6 +16,7 @@ export type ChangeKind =
   | "git_state"
   | "worktree"
   | "documents"
+  | "coverage"
   | "unknown";
 
 /**

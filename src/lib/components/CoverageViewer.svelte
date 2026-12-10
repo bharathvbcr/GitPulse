@@ -7,6 +7,9 @@
   // Survives the per-tab remount so revisiting the coverage view renders the
   // last scan instantly instead of a full-pane "Scanning coverage…" flash.
   const reportCache = createRepoPanelCache<CoverageReport>();
+  // Per-repository before-and-after baseline, scoped by repo path so switching
+  // repositories never compares two different codebases.
+  const baselineCache = createRepoPanelCache<CoverageReport | null>();
 
   /** Case-insensitive path comparison matching the backend's folded detail lookup. */
   function samePath(a: string | null | undefined, b: string | null | undefined): boolean {
@@ -68,6 +71,13 @@
     formatThresholdPercent,
     resolveEffectiveGateEvaluation,
   } from "../coverage/gates";
+  import {
+    computeCoverageDelta,
+    formatLinesDelta,
+    formatPercentDelta,
+    reportsHaveDifferentCoverage,
+    type CoverageDeltaSummary,
+  } from "../coverage/delta";
   import { buildHitMap, fetchFileCoverage, formatHitCount, hitBadgeClass } from "../coverage/fileCoverage";
   import {
     buildCoverageIssueDraft,
@@ -116,6 +126,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
+  let baselineReport: CoverageReport | null = $state(null);
   let isScanning = $state(false);
   let scanError = $state<string | null>(null);
   let selectedPath = $state<string | null>(null);
@@ -180,6 +191,7 @@
       $interfaceStore.coveragePassThreshold,
     ),
   );
+  const coverageDelta = $derived<CoverageDeltaSummary | null>(computeCoverageDelta(baselineReport, report));
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => samePath(file.path, selectedPath)));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
@@ -270,11 +282,28 @@
    * land identically. `measuredAt` is recorded so the subscription can tell a
    * measurement it has already applied from a genuinely new one.
    */
+  function recordBaseline() {
+    const repo = $repoStore.currentPath;
+    if (!repo || !report) return;
+    baselineReport = report;
+    baselineCache.set(repo, report);
+  }
+
+  function clearBaseline() {
+    const repo = $repoStore.currentPath;
+    baselineReport = null;
+    if (repo) baselineCache.set(repo, null);
+  }
+
   function applyReport(repo: string, next: CoverageReport, measuredAt: number | null) {
     const newMeasurement = measuredAt !== appliedMeasurementAt;
     appliedMeasurementAt = measuredAt;
     lastScanAt = measuredAt;
     const prev = report;
+    if (newMeasurement && prev && baselineReport === null && reportsHaveDifferentCoverage(prev, next)) {
+      baselineReport = prev;
+      baselineCache.set(repo, prev);
+    }
     report = next;
     reportCache.set(repo, next);
     // Case-insensitive on purpose: the backend folds case when serving
@@ -1361,6 +1390,7 @@
       if (!repo) {
         scanInflight?.cancel();
         report = null;
+        baselineReport = null;
         selectedPath = null;
         scanError = null;
         isScanning = false;
@@ -1383,6 +1413,7 @@
       // Hydrate last-known data synchronously so a revisit renders instantly;
       // the scan below then refreshes in place behind the visible content.
       report = reportCache.get(repo) ?? null;
+      baselineReport = baselineCache.get(repo) ?? null;
       resetManvi();
       // Seed from what the metric already holds so the subscription's immediate
       // first delivery is a no-op rather than a second scan racing the first.
@@ -1576,6 +1607,30 @@
         <span class="text-textMuted" title="No parsable coverage artifact contributed line records">
           No coverage data
         </span>
+      {/if}
+
+      {#if coverageDelta?.hasAnyChange}
+        {@const pctDelta = coverageDelta.overall.percentageDelta}
+        {@const hitDelta = coverageDelta.overall.linesHitDelta}
+        <div class="flex items-center gap-1.5 shrink-0" data-coverage-delta>
+          <span
+            class="gp-chip tabular-nums"
+            data-tone={pctDelta > 0 || (pctDelta === 0 && hitDelta > 0) ? "ok" : pctDelta < 0 || hitDelta < 0 ? "danger" : "neutral"}
+            data-kind="label"
+            title={`Before: ${formatCoveragePercent(coverageDelta.overall.previousPercentage)} → After: ${formatCoveragePercent(coverageDelta.overall.currentPercentage)} (${formatLinesDelta(hitDelta)})`}
+          >
+            {#if pctDelta !== 0}{formatPercentDelta(pctDelta)}{/if}{#if pctDelta !== 0 && hitDelta !== 0} · {/if}{#if hitDelta !== 0}{formatLinesDelta(hitDelta)}{/if}{#if pctDelta === 0 && hitDelta === 0}{coverageDelta.changedFileCount} {coverageDelta.changedFileCount === 1 ? "file" : "files"} changed{/if}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label="Clear coverage baseline"
+            title="Clear before-and-after coverage baseline"
+            onclick={clearBaseline}
+          >Clear baseline</button>
+        </div>
       {/if}
 
       <!-- The status word carries its own reasons. "Partial coverage" has six
@@ -2020,9 +2075,20 @@
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
   {#key $repoStore.currentPath}
-    <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
-      onRescan={rescan} scanning={isScanning} bind:selectedScope
-      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
+    <CoverageAgentPrompt
+      repoPath={$repoStore.currentPath}
+      {report}
+      exclusions={coverageExclusions}
+      scanFailed={scanError !== null}
+      {scanError}
+      {unsuccessfulScripts}
+      delta={coverageDelta}
+      onRescan={rescan}
+      onAgentLaunch={recordBaseline}
+      scanning={isScanning}
+      bind:selectedScope
+      focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined}
+    />
   {/key}
 
   <div class="flex-1 flex min-h-0 min-w-0">
@@ -2065,6 +2131,7 @@
               {@const measured = file.lines_found > 0}
               {@const missed = Math.max(0, file.lines_found - file.lines_hit)}
               {@const fileGate = fileGateForPath(effectiveGateEvaluation, file.path)}
+              {@const fileDelta = coverageDelta?.files.get(file.path.toLowerCase())}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
@@ -2079,6 +2146,15 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
+                {#if fileDelta?.changed}
+                  <span
+                    data-coverage-file-delta
+                    class="tabular-nums text-micro shrink-0 {fileDelta.percentageDelta !== null ? (fileDelta.percentageDelta > 0 ? 'text-ok' : fileDelta.percentageDelta < 0 ? 'text-danger' : fileDelta.linesHitDelta > 0 ? 'text-ok' : 'text-danger') : fileDelta.linesHitDelta >= 0 ? 'text-ok' : 'text-danger'}"
+                    title={fileDelta.isNew
+                      ? `Newly covered (${formatLinesDelta(fileDelta.linesHitDelta)})`
+                      : `${fileDelta.previousPercentage !== null ? formatCoveragePercent(fileDelta.previousPercentage) : "unmeasured"} → ${formatCoveragePercent(fileDelta.currentPercentage)} (${formatLinesDelta(fileDelta.linesHitDelta)})`}
+                  >{fileDelta.isNew ? "new" : fileDelta.percentageDelta !== null && fileDelta.percentageDelta !== 0 ? formatPercentDelta(fileDelta.percentageDelta) : formatLinesDelta(fileDelta.linesHitDelta)}</span>
+                {/if}
                 {#if measured}
                   <span
                     class="tabular-nums shrink-0"

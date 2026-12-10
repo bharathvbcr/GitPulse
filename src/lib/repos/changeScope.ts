@@ -32,7 +32,7 @@ export type ChangeDependency = (change: RepoChange) => boolean;
 
 /** Every kind this build understands; checked against `ChangeKind` in Rust. */
 export const CHANGE_KINDS: readonly ChangeKind[] = [
-  "refs", "index", "config", "ignore", "objects", "git_state", "worktree", "documents", "unknown",
+  "refs", "index", "config", "ignore", "objects", "git_state", "worktree", "documents", "coverage", "unknown",
 ];
 
 const KINDS: ReadonlySet<string> = new Set(CHANGE_KINDS);
@@ -49,8 +49,16 @@ function dependsOn(...kinds: ChangeKind[]): ChangeDependency {
   return (change) => change.kinds.some((kind) => kind === "unknown" || kinds.includes(kind));
 }
 
-/** Derived from the checkout's files: line counts, coverage, the code index. */
+/** Derived from the checkout's files: line counts, the code index. */
 export const dependsOnWorktreeContent = dependsOn("worktree", "index", "ignore");
+
+/**
+ * Coverage depends on both worktree edits and direct coverage artifact writes
+ * (`coverage`), which are selectively admitted even when gitignored so
+ * `coverageMetric` refreshes without waking `locMetric`, `storageMetric`,
+ * code-index rebuilds, or the document vault.
+ */
+export const dependsOnCoverage = dependsOn("coverage", "worktree", "index", "ignore");
 
 /**
  * The document vault: tracked Markdown. The watcher marks an entry that is,

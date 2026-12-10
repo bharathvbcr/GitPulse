@@ -54,7 +54,7 @@
 
 use super::debouncer::Registration;
 use super::skip::PollSkip;
-use super::{event_has_signal, is_worktree_root, IgnoreRules};
+use super::{event_has_signal, is_known_coverage_artifact, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
 use notify::{Event, RecursiveMode};
 use std::path::{Path, PathBuf};
@@ -252,6 +252,9 @@ impl EventFilter {
                 .ok()
                 .or_else(|| root_canonical.and_then(|root| path.strip_prefix(root).ok()));
             relative.is_some_and(|relative| {
+                if is_known_coverage_artifact(relative) {
+                    return false;
+                }
                 let printed = relative.to_string_lossy();
                 if cfg!(windows) {
                     rules.files.contains(printed.replace('\\', "/").as_str())
@@ -450,7 +453,9 @@ mod tests {
     }
 
     /// Main produced no event at all for a nested ignored file (the backend
-    /// discarded every nested path), so forwarding one is a new cost.
+    /// discarded every nested path), so forwarding one is a new cost — except
+    /// for known coverage artifacts, which are selectively admitted so the
+    /// Coverage view refreshes promptly.
     #[test]
     fn a_write_to_a_listed_ignored_nested_file_forwards_nothing() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -460,11 +465,41 @@ mod tests {
             &filter,
             &["crates/p/lcov.info", ".claude/settings.local.json"],
         );
-        assert!(!filter.admit(&write(root.join("crates/p/lcov.info"))));
+        // Known coverage artifacts are admitted even when listed as ignored.
+        assert!(filter.admit(&write(root.join("crates/p/lcov.info"))));
+        // Ordinary ignored files remain dropped.
         assert!(!filter.admit(&write(root.join(".claude/settings.local.json"))));
         // Not listed: forwarded, as is a tracked nested file.
         assert!(filter.admit(&write(root.join("crates/p/Cargo.toml"))));
         assert!(filter.admit(&write(root.join("crates/p/lcov.info.bak"))));
+    }
+
+    /// Known coverage artifacts are admitted even under gitignored directories
+    /// like `coverage/`, while unrelated ignored files and build directories
+    /// (`target/`, `node_modules/`) remain dropped.
+    #[test]
+    fn known_coverage_artifacts_are_selectively_admitted_outside_build_dirs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let filter = filter(&root, RecursiveMode::Recursive);
+        let mut rules = IgnoreRules::builtin();
+        rules.prefixes.insert("coverage".to_string());
+        rules.files.insert("coverage/lcov.info".to_string());
+        rules.files.insert("coverage/index.html".to_string());
+        rules.files.insert("coverage.out".to_string());
+        filter.publish_rules(Arc::new(rules));
+
+        assert!(filter.admit(&write(root.join("coverage/lcov.info"))));
+        assert!(filter.admit(&write(root.join("coverage/coverage-final.json"))));
+        assert!(filter.admit(&write(root.join("coverage.out"))));
+        assert!(filter.admit(&write(root.join("coverage/coverage.xml"))));
+
+        // Non-artifact files under an ignored coverage dir stay dropped.
+        assert!(!filter.admit(&write(root.join("coverage/index.html"))));
+        assert!(!filter.admit(&write(root.join("coverage/lcov.info.tmp"))));
+        // Build directories are never admitted, even for matching filenames.
+        assert!(!filter.admit(&write(root.join("target/llvm-cov/lcov.info"))));
+        assert!(!filter.admit(&write(root.join("node_modules/pkg/lcov.info"))));
     }
 
     /// An editor's atomic save writes a temporary file and renames it over the

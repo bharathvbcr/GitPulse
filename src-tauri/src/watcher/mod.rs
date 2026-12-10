@@ -352,6 +352,10 @@ pub enum ChangeKind {
     /// entry with no extension (it may have been one). Decided here so the
     /// extension list has one owner, `markdev_vault`.
     Documents,
+    /// A known coverage artifact (`lcov.info`, `coverage.xml`, `coverage.out`,
+    /// etc.), admitted even when gitignored so coverage views refresh promptly
+    /// without waking unrelated worktree consumers.
+    Coverage,
     /// The backend could not say what changed (an error, or an event naming
     /// no path). Every view must treat it as touching everything.
     Unknown,
@@ -372,8 +376,7 @@ impl ChangeAccumulator {
         self.kinds.insert(kind);
     }
 
-    fn worktree(&mut self, relative: &Path) {
-        self.kinds.insert(ChangeKind::Worktree);
+    fn record_path(&mut self, relative: &Path) {
         let spelled = relative
             .components()
             .map(|c| c.as_os_str().to_string_lossy())
@@ -387,6 +390,16 @@ impl ChangeAccumulator {
         } else {
             self.paths.insert(spelled);
         }
+    }
+
+    fn worktree(&mut self, relative: &Path) {
+        self.kinds.insert(ChangeKind::Worktree);
+        self.record_path(relative);
+    }
+
+    fn coverage(&mut self, relative: &Path) {
+        self.kinds.insert(ChangeKind::Coverage);
+        self.record_path(relative);
     }
 
     fn take(&mut self) -> RepoChange {
@@ -753,6 +766,47 @@ fn is_build_dir_name(name: &str) -> bool {
         || (!rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// True when `relative` names a known coverage artifact filename outside any
+/// build-output directory (`target/`, `node_modules/`, etc.).
+///
+/// Exact filenames match the artifacts `analyzer::coverage` discovers. Keeping
+/// build directories excluded ensures a Cargo or npm build storm can never
+/// slip through the watcher gate even if it writes a file with a matching name.
+pub(crate) fn is_known_coverage_artifact(relative: &Path) -> bool {
+    let Some(file_name) = relative.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let folded = file_name.to_ascii_lowercase();
+    let known = matches!(
+        folded.as_str(),
+        "lcov.info"
+            | "coverage.info"
+            | "coverage-final.json"
+            | "cobertura-coverage.xml"
+            | "cobertura.xml"
+            | "coverage.cobertura.xml"
+            | "coverage.xml"
+            | "clover.xml"
+            | "coverage.out"
+            | "cover.out"
+            | "coverage.txt"
+            | "jacoco.xml"
+            | "jacocotestreport.xml"
+            | ".resultset.json"
+            | "coverage.json"
+    );
+    if !known {
+        return false;
+    }
+    for component in relative.components() {
+        let name = component.as_os_str().to_string_lossy();
+        if is_build_dir_name(&name) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_build_or_ignored_path(relative: &Path, rules: &IgnoreRules) -> bool {
     let mut accumulated = String::new();
     for component in relative.components() {
@@ -910,7 +964,10 @@ fn record_event_signal(
         }
         match worktree_relative(path, worktree, worktree_canonical) {
             Some(relative) => {
-                if !is_build_or_ignored_path(&relative, rules) {
+                if is_known_coverage_artifact(&relative) {
+                    change.coverage(&relative);
+                    significant = true;
+                } else if !is_build_or_ignored_path(&relative, rules) {
                     change.worktree(&relative);
                     if may_hold_documents(path, &relative) {
                         change.kind(ChangeKind::Documents);
@@ -2681,6 +2738,69 @@ mod tests {
         assert!(taken.paths_truncated);
         assert_eq!(taken.kinds, vec![ChangeKind::Worktree]);
         // Taking resets the window.
+        assert_eq!(change.take(), RepoChange::default());
+    }
+
+    #[test]
+    fn coverage_artifact_writes_emit_only_coverage_kind_even_when_gitignored() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let git = root.join(".git");
+        let roots = vec![git];
+        let mut rules = IgnoreRules::builtin();
+        rules.prefixes.insert("coverage".into());
+        rules.files.insert("coverage/lcov.info".into());
+        rules.files.insert("lcov.info".into());
+
+        let event = |paths: Vec<PathBuf>| Event {
+            kind: EventKind::Modify(notify::event::ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )),
+            paths,
+            attrs: Default::default(),
+        };
+
+        let mut change = ChangeAccumulator::default();
+        assert!(record_event_signal(
+            &event(vec![root.join("coverage/lcov.info")]),
+            &roots,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change
+        ));
+        assert_eq!(
+            change.take(),
+            RepoChange {
+                kinds: vec![ChangeKind::Coverage],
+                paths: vec!["coverage/lcov.info".into()],
+                paths_truncated: false,
+            }
+        );
+
+        // Non-artifact files in an ignored coverage directory are still dropped.
+        assert!(!record_event_signal(
+            &event(vec![root.join("coverage/index.html")]),
+            &roots,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change
+        ));
+        assert_eq!(change.take(), RepoChange::default());
+
+        // Build directories are never admitted, even for matching filenames.
+        assert!(!record_event_signal(
+            &event(vec![
+                root.join("target/llvm-cov/lcov.info"),
+                root.join("node_modules/pkg/lcov.info"),
+            ]),
+            &roots,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change
+        ));
         assert_eq!(change.take(), RepoChange::default());
     }
 
