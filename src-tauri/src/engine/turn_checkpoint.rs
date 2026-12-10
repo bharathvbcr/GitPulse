@@ -74,12 +74,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the macOS handler resolves a request's cwd to its repository root.
-#[cfg(target_os = "macos")]
-use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    find_git_root, git_captured, git_captured_with_stdin, git_text_capped, git_with_index,
+    resolve_git_common_dir, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -110,6 +107,8 @@ pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_LIST_LIMIT: usize = 50;
 /// Bytes of patch one diff call returns.
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
+/// Maximum file paths returned in a rewind preview payload.
+const MAX_PREVIEW_FILES: usize = 200;
 /// Bytes of `--numstat` read per listed checkpoint.
 const MAX_STAT_BYTES: usize = 256 * 1024;
 const MAX_SESSION_CHARS: usize = 96;
@@ -1469,6 +1468,32 @@ pub fn diff_turn_checkpoint(
 
 // ── restore ───────────────────────────────────────────────────────────────────
 
+/// One file that differs between the live worktree and a checkpoint tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointPreviewFile {
+    pub path: String,
+    /// `"modified"`, `"added"`, or `"deleted"` (from live worktree toward checkpoint).
+    pub status: String,
+}
+
+/// Strictly read-only preview of what restoring `checkpoint_ref` into a
+/// worktree will touch, before any Git mutation or op snapshot occurs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointRestorePreview {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub tree: String,
+    pub branch: Option<String>,
+    pub dirty: bool,
+    pub parked_op: Option<String>,
+    pub tracked_to_revert: Vec<TurnCheckpointPreviewFile>,
+    pub tracked_revert_count: usize,
+    pub overwritten_files: Vec<String>,
+    pub overwritten_count: usize,
+    pub omissions: Omissions,
+    pub truncated: bool,
+}
+
 /// Result of restoring a worktree's tracked tree to a turn checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointRestore {
@@ -1583,6 +1608,192 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_commit_message(repo: &Path, commit: &str) -> Result<String, String> {
+    let (body, _) = git_text_capped(repo, &["show", "-s", "--format=%B", commit], 32 * 1024)
+        .map_err(|e| e.message().to_string())?;
+    Ok(body)
+}
+
+/// Computes a strictly read-only preview of restoring `checkpoint_ref` into
+/// `worktree_path`, using the same repo validation and bounded Git calls as
+/// [`diff_turn_checkpoint`]. Never mutates Git state or creates an op snapshot.
+pub fn preview_turn_checkpoint_restore(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+) -> Result<TurnCheckpointRestorePreview, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo_git_safe(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo_git_safe(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot restore checkpoint into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+
+    let branch = resolve_branch(&wt_canon)?;
+    let parked_op = crate::engine::repo_op::detect_kind(&wt_canon)
+        .map_err(|e| e.message().to_string())?
+        .map(|kind| kind.label().to_string());
+    let omissions = read_commit_message(&repo_canon, &commit)
+        .map(|msg| parse_message(&msg).omissions)
+        .unwrap_or_default();
+
+    // Compare the checkpoint commit directly against the live working tree.
+    // `git diff <commit>` reports changes from `<commit>` -> working tree:
+    //   - `A` in diff means the file exists in working tree but not in checkpoint -> restoring deletes it (`deleted`)
+    //   - `D` in diff means the file exists in checkpoint but not in working tree -> restoring adds it (`added`)
+    //   - `M`/`T` means content/type differs -> restoring modifies it (`modified`)
+    let (diff_raw, diff_incomplete) = git_text_capped(
+        &wt_canon,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            &commit,
+            "--",
+        ],
+        MAX_DIFF_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let mut tracked_to_revert = Vec::new();
+    let mut tracked_revert_count = 0usize;
+    let mut truncated = diff_incomplete.is_some();
+
+    let mut parts = diff_raw.split('\0');
+    while let Some(code) = parts.next() {
+        if code.is_empty() {
+            continue;
+        }
+        let Some(path) = parts.next() else {
+            break;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        tracked_revert_count += 1;
+        if tracked_to_revert.len() < MAX_PREVIEW_FILES {
+            let status = match code.as_bytes().first().copied() {
+                Some(b'A') => "deleted",
+                Some(b'D') => "added",
+                _ => "modified",
+            };
+            tracked_to_revert.push(TurnCheckpointPreviewFile {
+                path: path.to_string(),
+                status: status.to_string(),
+            });
+        } else {
+            truncated = true;
+        }
+    }
+
+    // Inspect uncommitted working tree / index changes using the same ignore
+    // rules as `working_tree_has_user_changes`.
+    let status_out = run(&wt_canon, &["status", "--porcelain=v1", "-z"])?;
+    if !status_out.success {
+        return Err(format!("git status failed: {}", stderr_text(&status_out)));
+    }
+    let status_raw = String::from_utf8_lossy(&status_out.stdout);
+    let mut dirty = false;
+    let mut dirty_tracked = Vec::new();
+    let mut dirty_untracked = Vec::new();
+
+    let mut status_parts = status_raw.split('\0');
+    while let Some(entry) = status_parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let code = &entry[..2];
+        let path = &entry[3..];
+        // Rename/copy entries in porcelain -z emit the original path in the next NUL record.
+        if code.contains('R') || code.contains('C') {
+            let _ = status_parts.next();
+        }
+        if code == "??" {
+            if path == ".devcouncil"
+                || path.starts_with(".devcouncil/")
+                || path == ".devmap"
+                || path.starts_with(".devmap/")
+            {
+                continue;
+            }
+            dirty = true;
+            dirty_untracked.push(path.to_string());
+        } else {
+            dirty = true;
+            dirty_tracked.push(path.to_string());
+        }
+    }
+
+    // Untracked files are only overwritten if the checkpoint tree contains that
+    // exact path; tracked dirty files are always reset by `read-tree --reset -u`.
+    let mut overwritten_all = dirty_tracked;
+    if !dirty_untracked.is_empty() {
+        let (tree_paths_raw, tree_incomplete) = git_text_capped(
+            &repo_canon,
+            &["ls-tree", "-r", "--name-only", "-z", &tree],
+            MAX_DIFF_BYTES,
+        )
+        .map_err(|e| e.message().to_string())?;
+        if tree_incomplete.is_some() {
+            truncated = true;
+        }
+        let tree_paths: HashSet<&str> = tree_paths_raw
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .collect();
+        for path in dirty_untracked {
+            if tree_paths.contains(path.as_str()) {
+                overwritten_all.push(path);
+            }
+        }
+    }
+    overwritten_all.sort();
+    overwritten_all.dedup();
+    let overwritten_count = overwritten_all.len();
+    if overwritten_count > MAX_PREVIEW_FILES {
+        truncated = true;
+    }
+    let overwritten_files = overwritten_all
+        .into_iter()
+        .take(MAX_PREVIEW_FILES)
+        .collect();
+
+    Ok(TurnCheckpointRestorePreview {
+        checkpoint_ref: checkpoint_ref.to_string(),
+        commit,
+        tree,
+        branch,
+        dirty,
+        parked_op,
+        tracked_to_revert,
+        tracked_revert_count,
+        overwritten_files,
+        overwritten_count,
+        omissions,
+        truncated,
+    })
+}
+
 /// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
 /// keeping `HEAD` attached to its branch.
 ///
@@ -1682,20 +1893,56 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Resolves whether turn checkpoints are enabled for `cwd` under `settings`.
+///
+/// Short-circuits without spawning Git when the global default is off and no
+/// per-repository overrides are configured. Otherwise resolves the canonical
+/// Git common directory for `cwd` so linked worktrees share one repository key.
+pub fn resolve_turn_checkpoints_enabled(
+    settings: &crate::tool_config::TurnCheckpointSettings,
+    cwd: &Path,
+) -> bool {
+    if !settings.enabled && settings.repos.is_empty() {
+        return false;
+    }
+    let root = find_git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let common_dir = resolve_git_common_dir(&root).ok().map(|dir| {
+        let canon = dir.canonicalize().unwrap_or(dir);
+        canon.to_string_lossy().into_owned()
+    });
+    settings.is_enabled_for(common_dir.as_deref())
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
 /// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
+/// `turn_checkpoints` off for this repository (or unreadable) the answer is
+/// `skipped`, and when globally off with no per-repo overrides no git process
+/// runs, no ref is written and no ledger row is appended. Otherwise every
+/// attempt writes one ledger row naming its outcome; the reply carries the
+/// same result.
 #[cfg(target_os = "macos")]
 pub fn serve_turn_checkpoint(
     request: &crate::desktop::instance::Request,
 ) -> Result<serde_json::Value, String> {
+    let settings = crate::tool_config::turn_checkpoint_settings();
+    serve_turn_checkpoint_with_settings(request, &settings)
+}
+
+/// [`serve_turn_checkpoint`] with an explicit [`crate::tool_config::TurnCheckpointSettings`]
+/// value so tests can exercise per-repository overrides without mutating global config.
+#[cfg(target_os = "macos")]
+pub(crate) fn serve_turn_checkpoint_with_settings(
+    request: &crate::desktop::instance::Request,
+    settings: &crate::tool_config::TurnCheckpointSettings,
+) -> Result<serde_json::Value, String> {
+    let crate::desktop::instance::Request::RecordTurnCheckpoint { cwd, .. } = request else {
+        return Err("not a turn-checkpoint request".into());
+    };
+    let cwd_path = Path::new(cwd);
     serve_turn_checkpoint_with(request, &|| {
-        crate::tool_config::turn_checkpoint_settings().enabled
+        resolve_turn_checkpoints_enabled(settings, cwd_path)
     })
 }
 

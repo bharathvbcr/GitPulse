@@ -7,14 +7,21 @@ const { invoke } = vi.hoisted(() => ({
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
+  canApplyTurnCheckpointRewind,
   diffTurnCheckpoint,
   filterTurnCheckpoints,
+  formatCheckpointScopeLabel,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
+  previewTurnCheckpointRestore,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
+  undoTurnCheckpointRestore,
   type Omissions,
+  type TurnCheckpointRestorePreview,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -80,6 +87,131 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls settings, preview, and undo commands with exact parameter names", async () => {
+    invoke.mockReset();
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_list_op_snapshots") {
+        return {
+          entries: [
+            {
+              seq: 7,
+              op_ref: "refs/gitpulse/ops/7",
+              snapshot_oid: "bbbb",
+              created_at: 1_700_000_000,
+              command: "turn_checkpoint.restore",
+              head_ref: "refs/heads/main",
+              head_oid: "aaaa",
+              stash_oid: null,
+              refs: [
+                {
+                  refname: "refs/heads/main",
+                  oid: "aaaa",
+                  current_oid: "aaaa",
+                },
+              ],
+            },
+          ],
+          total: 1,
+          truncated: false,
+        };
+      }
+      return {};
+    });
+
+    await getTurnCheckpointSettings("/tmp/repo");
+    await saveTurnCheckpointSettings({ repoPath: "/tmp/repo", repoEnabled: true });
+    await previewTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/turns/key/001");
+    await undoTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/ops/7", 7);
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings", { repoPath: "/tmp/repo" }],
+      [
+        "cmd_turn_checkpoint_settings_save",
+        {
+          repoPath: "/tmp/repo",
+          globalEnabled: null,
+          repoEnabled: true,
+          clearRepoOverride: false,
+        },
+      ],
+      [
+        "cmd_preview_turn_checkpoint_restore",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: null,
+          checkpointRef: "refs/gitpulse/turns/key/001",
+        },
+      ],
+      ["cmd_list_op_snapshots", { repoPath: "/tmp/repo", limit: 50 }],
+      [
+        "cmd_undo_op_snapshot",
+        {
+          repoPath: "/tmp/repo",
+          plan: {
+            seq: 7,
+            expected_refs: [{ refname: "refs/heads/main", expected_oid: "aaaa" }],
+            confirm_dirty: true,
+          },
+        },
+      ],
+    ]);
+  });
+});
+
+describe("turnCheckpoints rewind helpers", () => {
+  it("formats per-repo and global scope labels", () => {
+    expect(formatCheckpointScopeLabel(null)).toBe("Checkpoints: Off (Global)");
+    expect(
+      formatCheckpointScopeLabel({
+        global_enabled: false,
+        repo_common_dir: "/repo/.git",
+        repo_override: true,
+        effective_enabled: true,
+        repos: { "/repo/.git": true },
+      }),
+    ).toBe("Checkpoints: On (This repo)");
+    expect(
+      formatCheckpointScopeLabel({
+        global_enabled: true,
+        repo_common_dir: "/repo/.git",
+        repo_override: false,
+        effective_enabled: false,
+        repos: { "/repo/.git": false },
+      }),
+    ).toBe("Checkpoints: Off (This repo)");
+    expect(
+      formatCheckpointScopeLabel({
+        global_enabled: true,
+        repo_common_dir: "/repo/.git",
+        repo_override: null,
+        effective_enabled: true,
+        repos: {},
+      }),
+    ).toBe("Checkpoints: On (Global)");
+  });
+
+  it("gates Apply rewind on overwrite confirmation when dirty and on parked operations", () => {
+    const cleanPreview: TurnCheckpointRestorePreview = {
+      checkpoint_ref: "refs/gitpulse/turns/k/1",
+      commit: "abcdef123456",
+      tree: "123456abcdef",
+      branch: "main",
+      dirty: false,
+      parked_op: null,
+      tracked_to_revert: [{ path: "src/auth.ts", status: "modified" }],
+      tracked_revert_count: 1,
+      overwritten_files: [],
+      overwritten_count: 0,
+      omissions: baseOmissions(),
+      truncated: false,
+    };
+    expect(canApplyTurnCheckpointRewind(cleanPreview, false)).toBe(true);
+    expect(canApplyTurnCheckpointRewind({ ...cleanPreview, dirty: true }, false)).toBe(false);
+    expect(canApplyTurnCheckpointRewind({ ...cleanPreview, dirty: true }, true)).toBe(true);
+    expect(canApplyTurnCheckpointRewind({ ...cleanPreview, parked_op: "rebase" }, true)).toBe(false);
+    expect(canApplyTurnCheckpointRewind(cleanPreview, true, true)).toBe(false);
   });
 });
 

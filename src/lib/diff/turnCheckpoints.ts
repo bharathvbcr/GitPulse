@@ -2,6 +2,38 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { Guarded, OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../types";
+
+/** Mirrors `TurnCheckpointSettingsView` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettingsView {
+  global_enabled: boolean;
+  repo_common_dir: string | null;
+  repo_override: boolean | null;
+  effective_enabled: boolean;
+  repos: Record<string, boolean>;
+}
+
+/** Mirrors `TurnCheckpointPreviewFile` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnCheckpointPreviewFile {
+  path: string;
+  status: "modified" | "added" | "deleted" | string;
+}
+
+/** Mirrors `TurnCheckpointRestorePreview` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnCheckpointRestorePreview {
+  checkpoint_ref: string;
+  commit: string;
+  tree: string;
+  branch: string | null;
+  dirty: boolean;
+  parked_op: string | null;
+  tracked_to_revert: TurnCheckpointPreviewFile[];
+  tracked_revert_count: number;
+  overwritten_files: string[];
+  overwritten_count: number;
+  omissions: Omissions;
+  truncated: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -82,6 +114,44 @@ export async function diffTurnCheckpoint(
   return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
 }
 
+export interface TurnCheckpointSettingsSaveParams {
+  repoPath?: string | null;
+  globalEnabled?: boolean | null;
+  repoEnabled?: boolean | null;
+  clearRepoOverride?: boolean;
+}
+
+export async function getTurnCheckpointSettings(
+  repoPath: string | null = null,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings", {
+    repoPath: repoPath ?? null,
+  });
+}
+
+export async function saveTurnCheckpointSettings(
+  params: TurnCheckpointSettingsSaveParams,
+): Promise<TurnCheckpointSettingsView> {
+  return invoke<TurnCheckpointSettingsView>("cmd_turn_checkpoint_settings_save", {
+    repoPath: params.repoPath ?? null,
+    globalEnabled: params.globalEnabled ?? null,
+    repoEnabled: params.repoEnabled ?? null,
+    clearRepoOverride: params.clearRepoOverride ?? false,
+  });
+}
+
+export async function previewTurnCheckpointRestore(
+  repoPath: string,
+  checkpointRef: string,
+  options: { worktreePath?: string | null } = {},
+): Promise<TurnCheckpointRestorePreview> {
+  return invoke<TurnCheckpointRestorePreview>("cmd_preview_turn_checkpoint_restore", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    checkpointRef,
+  });
+}
+
 export async function restoreTurnCheckpoint(
   repoPath: string,
   checkpointRef: string,
@@ -93,6 +163,59 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+/**
+ * Reverts a turn-checkpoint restore by resolving its pre-restore op snapshot
+ * (`op_snapshot_ref` / `op_snapshot_seq`) and invoking `cmd_undo_op_snapshot`.
+ */
+export async function undoTurnCheckpointRestore(
+  repoPath: string,
+  opSnapshotRef: string,
+  opSnapshotSeq: number,
+): Promise<Guarded<OpUndoOutcome>> {
+  const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+    repoPath,
+    limit: 50,
+  });
+  const snap = list.entries.find(
+    (item) => item.op_ref === opSnapshotRef || item.seq === opSnapshotSeq,
+  );
+  if (!snap) {
+    throw new Error(`Pre-restore snapshot ${opSnapshotRef} is no longer available.`);
+  }
+  const plan: OpUndoPlan = {
+    seq: snap.seq,
+    expected_refs: snap.refs.map((r) => ({
+      refname: r.refname,
+      expected_oid: r.current_oid,
+    })),
+    confirm_dirty: true,
+  };
+  return invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
+    repoPath,
+    plan,
+  });
+}
+
+/** Compact label for the Turns rail status bar matching the approved layout. */
+export function formatCheckpointScopeLabel(view: TurnCheckpointSettingsView | null): string {
+  if (!view) return "Checkpoints: Off (Global)";
+  const state = view.effective_enabled ? "On" : "Off";
+  const scope = view.repo_override !== null ? "This repo" : "Global";
+  return `Checkpoints: ${state} (${scope})`;
+}
+
+/** Whether Apply rewind is permitted given the preview state and user confirmation. */
+export function canApplyTurnCheckpointRewind(
+  preview: TurnCheckpointRestorePreview | null,
+  overwriteConfirmed: boolean,
+  restoring = false,
+): boolean {
+  if (!preview || restoring) return false;
+  if (preview.parked_op) return false;
+  if (preview.dirty && !overwriteConfirmed) return false;
+  return true;
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

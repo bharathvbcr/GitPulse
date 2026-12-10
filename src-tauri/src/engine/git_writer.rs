@@ -6745,7 +6745,8 @@ impl GitWriter {
         let head_after = read_head_oid(&repo)?;
         if (head_before != head_after
             || head_target_changed
-            || (plan.confirm_dirty && payload.stash_oid.is_some()))
+            || (plan.confirm_dirty
+                && (payload.stash_oid.is_some() || payload.command == "turn_checkpoint.restore")))
             && head_after.is_some()
         {
             git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;

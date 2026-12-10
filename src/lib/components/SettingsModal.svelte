@@ -118,6 +118,7 @@
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
+  import TurnCheckpointSettings from "./TurnCheckpointSettings.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import {
     MANVI_FOCUS_TARGETS,
@@ -1734,6 +1735,14 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
                   <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["turn-checkpoints"])}>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>

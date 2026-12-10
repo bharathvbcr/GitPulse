@@ -597,6 +597,64 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+/// Returns the global turn-checkpoint default and, when `repo_path` is given,
+/// the per-repository override and effective state for that repository.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings(
+    repo_path: Option<String>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let common_dir = repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| crate::harness::review::common_dir(std::path::Path::new(p)).ok());
+        Ok(crate::tool_config::turn_checkpoint_settings_view(
+            common_dir,
+        ))
+    })
+    .await
+}
+
+/// Persists the global turn-checkpoint default and/or a per-repository
+/// override keyed by canonical Git common directory, returning the updated view.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    repo_path: Option<String>,
+    global_enabled: Option<bool>,
+    repo_enabled: Option<bool>,
+    clear_repo_override: Option<bool>,
+) -> Result<crate::tool_config::TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        let trimmed = repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let needs_repo = repo_enabled.is_some() || clear_repo_override.unwrap_or(false);
+        let common_dir = match trimmed {
+            Some(path) if needs_repo => Some(crate::harness::review::common_dir(
+                std::path::Path::new(path),
+            )?),
+            Some(path) => crate::harness::review::common_dir(std::path::Path::new(path)).ok(),
+            None if needs_repo => {
+                return Err(CommandError::from(
+                    "a repository path is required to update a per-repository checkpoint override",
+                ));
+            }
+            None => None,
+        };
+        let updated = crate::tool_config::set_turn_checkpoint_override(
+            common_dir.as_deref(),
+            global_enabled,
+            repo_enabled,
+            clear_repo_override.unwrap_or(false),
+        )
+        .map_err(CommandError::from)?;
+        Ok(crate::tool_config::TurnCheckpointSettingsView::from_settings(updated, common_dir))
+    })
+    .await
+}
+
 /// The features turned off in Settings → Features (`tools.json` `features`).
 #[tauri::command(async)]
 pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {

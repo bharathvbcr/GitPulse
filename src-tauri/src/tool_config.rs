@@ -1382,23 +1382,72 @@ where
 }
 
 /// Whether the hooks ask the app for a turn checkpoint at each agent turn
-/// boundary (`turn_checkpoints.enabled` in `tools.json`, under the platform
-/// config directory, or the file `GITPULSE_TOOL_CONFIG` names).
+/// boundary (`turn_checkpoints` in `tools.json`, under the platform config
+/// directory, or the file `GITPULSE_TOOL_CONFIG` names): a global `enabled`
+/// default plus optional per-repository overrides keyed by the repository's
+/// canonical common Git directory (so linked worktrees share one setting).
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
+/// off, and says so in the log. Legacy `{ "turn_checkpoints": { "enabled": true } }`
+/// files continue to deserialize cleanly with an empty `repos` map.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repos: std::collections::BTreeMap<String, bool>,
 }
 
 impl TurnCheckpointSettings {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Returns the explicit per-repository override for `common_dir`, if set.
+    pub fn repo_override(&self, common_dir: &str) -> Option<bool> {
+        self.repos.get(common_dir).copied()
+    }
+
+    /// Resolves whether turn checkpoints are enabled for a repository whose
+    /// canonical common Git directory is `common_dir`, falling back to the
+    /// global `enabled` default when no per-repository override exists.
+    pub fn is_enabled_for(&self, common_dir: Option<&str>) -> bool {
+        common_dir
+            .and_then(|dir| self.repos.get(dir).copied())
+            .unwrap_or(self.enabled)
+    }
+}
+
+/// Frontend-facing projection of [`TurnCheckpointSettings`] for an optional open
+/// repository, pairing the global default with the repository's override and
+/// resolved effective state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnCheckpointSettingsView {
+    pub global_enabled: bool,
+    pub repo_common_dir: Option<String>,
+    pub repo_override: Option<bool>,
+    pub effective_enabled: bool,
+    pub repos: std::collections::BTreeMap<String, bool>,
+}
+
+impl TurnCheckpointSettingsView {
+    pub fn from_settings(
+        settings: TurnCheckpointSettings,
+        repo_common_dir: Option<String>,
+    ) -> Self {
+        let repo_override = repo_common_dir
+            .as_deref()
+            .and_then(|dir| settings.repo_override(dir));
+        let effective_enabled = settings.is_enabled_for(repo_common_dir.as_deref());
+        Self {
+            global_enabled: settings.enabled,
+            repo_common_dir,
+            repo_override,
+            effective_enabled,
+            repos: settings.repos,
+        }
     }
 }
 
@@ -4228,11 +4277,57 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
         .unwrap_or_default()
 }
 
+/// Returns whether turn checkpoints are enabled for `common_dir` using the
+/// active `tools.json` configuration.
+pub fn turn_checkpoints_enabled_for(common_dir: Option<&str>) -> bool {
+    turn_checkpoint_settings().is_enabled_for(common_dir)
+}
+
+/// Returns whether turn checkpoints are enabled for `common_dir` using
+/// `tools.json` inside `dir`.
+pub fn turn_checkpoints_enabled_for_in(dir: &Path, common_dir: Option<&str>) -> bool {
+    turn_checkpoint_settings_in(dir).is_enabled_for(common_dir)
+}
+
+/// Builds the UI-facing [`TurnCheckpointSettingsView`] for an optional
+/// repository common Git directory.
+pub fn turn_checkpoint_settings_view(
+    repo_common_dir: Option<String>,
+) -> TurnCheckpointSettingsView {
+    TurnCheckpointSettingsView::from_settings(turn_checkpoint_settings(), repo_common_dir)
+}
+
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.turn_checkpoints = next;
         Ok(())
     })
+}
+
+/// Updates the global turn-checkpoint default and/or a single repository's
+/// override in `tools.json`, returning the persisted settings.
+pub fn set_turn_checkpoint_override(
+    common_dir: Option<&str>,
+    global_enabled: Option<bool>,
+    repo_enabled: Option<bool>,
+    clear_repo_override: bool,
+) -> Result<TurnCheckpointSettings, String> {
+    let mut updated = TurnCheckpointSettings::default();
+    update(|cfg| {
+        if let Some(enabled) = global_enabled {
+            cfg.turn_checkpoints.enabled = enabled;
+        }
+        if let Some(dir) = common_dir {
+            if clear_repo_override {
+                cfg.turn_checkpoints.repos.remove(dir);
+            } else if let Some(enabled) = repo_enabled {
+                cfg.turn_checkpoints.repos.insert(dir.to_string(), enabled);
+            }
+        }
+        updated = cfg.turn_checkpoints.clone();
+        Ok(())
+    })?;
+    Ok(updated)
 }
 
 /// Stores the switches and the thresholds. A threshold that fails validation

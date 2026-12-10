@@ -266,6 +266,7 @@
     ArrowDownWideNarrow,
     ArrowUpWideNarrow,
     Check,
+    CheckCircle2,
     ChevronDown,
     ChevronUp,
     Code,
@@ -284,6 +285,7 @@
     Send,
     Trash2,
     WrapText,
+    X,
   } from "@lucide/svelte";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
@@ -294,6 +296,8 @@
   const loadImageDiffViewer = () => import("./ImageDiffViewer.svelte");
   import type { ImageDiffCanvas } from "./ImageDiffViewer.svelte";
   const loadTurnCheckpointsPanel = () => import("./TurnCheckpointsPanel.svelte");
+  import type { TurnCheckpointRestoredEvent } from "./TurnCheckpointsPanel.svelte";
+  import { undoTurnCheckpointRestore } from "../diff/turnCheckpoints";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -459,6 +463,55 @@
   let railWidth = $state(248);
   /** Owned here so the rail's tab survives a file switch and ⌥H can flip it. */
   let railTab = $state<RailTab>("files");
+
+  interface RewindBannerState {
+    repoPath: string;
+    label: string;
+    commit: string;
+    opSnapshotRef: string;
+    opSnapshotSeq: number;
+    restoredFiles: number;
+  }
+
+  let rewindBanner = $state<RewindBannerState | null>(null);
+  let rewindUndoing = $state(false);
+  let rewindUndoError = $state<string | null>(null);
+
+  function handleTurnCheckpointRestored(event: TurnCheckpointRestoredEvent) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    rewindUndoError = null;
+    rewindBanner = {
+      repoPath: repo,
+      label: event.checkpoint.label || event.checkpoint.id,
+      commit: event.restore.commit,
+      opSnapshotRef: event.restore.op_snapshot_ref,
+      opSnapshotSeq: event.restore.op_snapshot_seq,
+      restoredFiles: event.restoredFiles,
+    };
+    void repoStore.refresh(repo);
+  }
+
+  async function handleUndoRewind() {
+    const banner = rewindBanner;
+    const repo = $repoStore.currentPath;
+    if (!banner || !repo || banner.repoPath !== repo || rewindUndoing) return;
+    rewindUndoing = true;
+    rewindUndoError = null;
+    try {
+      await undoTurnCheckpointRestore(repo, banner.opSnapshotRef, banner.opSnapshotSeq);
+      if ($repoStore.currentPath === repo) {
+        rewindBanner = null;
+        await repoStore.refresh(repo);
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        rewindUndoError = describeFailure({ verb: "undo", object: "this rewind" }, err).headline;
+      }
+    } finally {
+      rewindUndoing = false;
+    }
+  }
   let wordWrap = $state(diffDefaults.diffWordWrap);
   let syntaxOn = $state(diffDefaults.diffSyntaxHighlight);
   interface LoadedImageSide {
@@ -2904,13 +2957,66 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{ repoPath: $repoStore.currentPath, onRestored: handleTurnCheckpointRestored }}
           />
         {/snippet}
       </DiffFileRail>
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">
+      {#if rewindBanner && rewindBanner.repoPath === $repoStore.currentPath}
+        <div
+          class="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-surface/85 px-3 py-1.5 font-sans text-micro"
+          role="status"
+          data-testid="turn-rewind-undo-banner"
+        >
+          <div class="flex items-center gap-2 min-w-0">
+            <CheckCircle2 size={14} class="text-ok shrink-0" />
+            <span class="min-w-0 truncate text-text">
+              Rewound to
+              <span class="font-mono text-accent">#{shortHash(rewindBanner.commit)}</span>
+              {#if rewindBanner.label}
+                <span class="text-textMuted"> ({rewindBanner.label})</span>
+              {/if}
+            </span>
+            <span class="shrink-0 font-mono text-textMuted">
+              · {rewindBanner.restoredFiles} {rewindBanner.restoredFiles === 1 ? "file" : "files"} restored
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            {#if rewindUndoError}
+              <span class="text-danger truncate max-w-[220px]" role="alert" title={rewindUndoError}>
+                {rewindUndoError}
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={rewindUndoing}
+              title="Revert to {rewindBanner.opSnapshotRef}"
+              onclick={() => void handleUndoRewind()}
+              data-testid="turn-rewind-undo-btn"
+            >
+              {rewindUndoing ? "Undoing…" : "Undo rewind"}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              aria-label="Dismiss rewind banner"
+              title="Dismiss"
+              disabled={rewindUndoing}
+              onclick={() => {
+                rewindBanner = null;
+                rewindUndoError = null;
+              }}
+              data-testid="turn-rewind-dismiss-btn"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      {/if}
       <!-- Where you are, when the file's own header has scrolled away. -->
       {#if currentSection && !showingImage && !showEmpty && !pending && !diffError && (outline.files.length > 1 || currentHunk)}
         <div

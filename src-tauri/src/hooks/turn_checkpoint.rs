@@ -101,7 +101,11 @@ where
     let Some(dir) = dir else {
         return Outcome::Disabled;
     };
-    if !crate::tool_config::turn_checkpoint_settings_in(&dir).enabled {
+    let settings = crate::tool_config::turn_checkpoint_settings_in(&dir);
+    if !crate::engine::turn_checkpoint::resolve_turn_checkpoints_enabled(
+        &settings,
+        std::path::Path::new(root),
+    ) {
         return Outcome::Disabled;
     }
     #[cfg(not(target_os = "macos"))]
