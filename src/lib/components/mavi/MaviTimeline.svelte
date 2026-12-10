@@ -33,6 +33,7 @@
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
+  import { formatUsd } from "../../insights/spendHud";
   import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
@@ -438,7 +439,7 @@
             {/if}
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
-            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
+            {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· {formatUsd(end.costUsd)}</span>{/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">
                 {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}

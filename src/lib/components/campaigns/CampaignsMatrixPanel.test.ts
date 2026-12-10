@@ -24,5 +24,6 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("promoteBestOfNWinner");
     expect(source).toContain("Promote Winner");
     expect(source).toContain("computeCampaignDagLayers");
+    expect(source).toContain('c.status === "provisioned" ? "—" : formatUsd(c.cost_usd)');
   });
 });

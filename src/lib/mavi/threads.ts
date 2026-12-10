@@ -34,6 +34,8 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Last known cumulative USD spend so stopped threads retain their cost. */
+  costUsd?: number;
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +83,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const costUsd = typeof r.costUsd === "number" && Number.isFinite(r.costUsd) && r.costUsd > 0 ? r.costUsd : undefined;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -97,6 +100,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(costUsd !== undefined ? { costUsd } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

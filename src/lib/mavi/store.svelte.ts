@@ -440,6 +440,10 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
+      if (Number.isFinite(summary.cost_usd) && summary.cost_usd > (record.costUsd ?? 0)) {
+        record.costUsd = summary.cost_usd;
+        changed = true;
+      }
       if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;

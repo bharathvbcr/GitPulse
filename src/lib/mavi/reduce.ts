@@ -79,8 +79,12 @@ interface Scratch {
   streams: Map<string, Stream>;
   /** A `post_turn_summary` waiting for its `result`. */
   summary: TurnSummary | null;
-  /** The cumulative cost at the end of the previous turn. */
+  /** The cumulative cost at the end of the previous turn within the current host session. */
   costBefore: number;
+  /** Cumulative cost carried from earlier host sessions or transcript history. */
+  costBase: number;
+  /** True while costBase came from transcript history and has not been checked against the first result. */
+  costBaseFromHistory: boolean;
   /** Next item id number: ids never repeat, even once old items are dropped. */
   nextId: number;
   /**
@@ -112,7 +116,15 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      costBase: 0,
+      costBaseFromHistory: false,
+      nextId: state.items.length,
+      turnBase: 0,
+    };
     scratch.set(state, s);
   }
   return s;
@@ -141,6 +153,8 @@ function uid(state: ThreadState): number {
 export function continueInNewSession(state: ThreadState): void {
   const s = scratchOf(state);
   s.turnBase = state.turn;
+  s.costBase = state.costUsd;
+  s.costBaseFromHistory = false;
   s.costBefore = 0;
   s.streams.clear();
   s.summary = null;
@@ -419,9 +433,22 @@ function onControlCancel(state: ThreadState, line: Json): void {
 function onResult(state: ThreadState, line: Json, s: Scratch): void {
   const subtype = str(line.subtype) ?? "unknown";
   const total = num(line.total_cost_usd);
-  const cost = total === null ? null : Math.max(0, total - s.costBefore);
+  let cost: number | null = null;
   if (total !== null) {
-    state.costUsd = total;
+    if (s.costBaseFromHistory && s.costBase > 0 && total > 0) {
+      s.costBaseFromHistory = false;
+      // If a resumed CLI already includes prior transcript cost in
+      // total_cost_usd, reset costBase so we do not double-count.
+      if (total > s.costBase) {
+        cost = Math.max(0, total - s.costBase);
+        s.costBase = 0;
+      } else {
+        cost = Math.max(0, total - s.costBefore);
+      }
+    } else {
+      cost = Math.max(0, total - s.costBefore);
+    }
+    state.costUsd = s.costBase + total;
     s.costBefore = total;
   }
   const interrupted = subtype === "error_during_execution";
@@ -644,11 +671,20 @@ function onMavi(state: ThreadState, line: Json): void {
       }
       break;
     }
-    case "mavi_history_end":
+    case "mavi_history_end": {
+      const historyCost = num(line.cost_usd);
+      if (historyCost !== null && historyCost > 0) {
+        const s = scratchOf(state);
+        s.costBase = historyCost;
+        s.costBaseFromHistory = true;
+        s.costBefore = 0;
+        state.costUsd = historyCost;
+      }
       if ((num(line.turns) ?? 0) > 0) {
         push(state, { kind: "notice", id: `history-end:${uid(state)}`, turn: state.turn, tone: "info", text: "Continues in Mavi from here." });
       }
       break;
+    }
     case "mavi_truncated":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
       break;
