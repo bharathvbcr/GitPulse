@@ -13,6 +13,7 @@
     Minimize2,
     Plus,
     Power,
+    Puzzle,
     RefreshCw,
     SlidersHorizontal,
     Sparkles,
@@ -23,6 +24,7 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
+  import { harnessIconKind } from "../../mavi/harnesses";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
 
   let {
@@ -193,6 +195,7 @@
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching agents or models</div>
         {:else}
           {#each agentModels as opt, i (opt.id)}
+            {@const iconKind = harnessIconKind(opt.agent)}
             <button
               type="button"
               role="option"
@@ -204,7 +207,11 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              {#if iconKind}
+                <LauncherIcon kind={iconKind} size={13} />
+              {:else}
+                <Puzzle size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+              {/if}
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

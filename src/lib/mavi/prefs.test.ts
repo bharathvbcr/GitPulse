@@ -100,12 +100,16 @@ describe("mavi prefs clamping and parsing", () => {
         textSize: "xl",
         sendKey: "tab",
         messageStyle: "cards",
-        defaultAgent: "codex",
+        defaultAgent: "invalid-harness",
         summarizeOnEnd: "yes",
         summaryEngine: "local",
         summaryModel: "-bad flag",
       }),
     ).toEqual(MAVI_PREF_DEFAULTS);
+
+    expect(parseMaviPrefs({ defaultAgent: "codex" }).defaultAgent).toBe("codex");
+    expect(parseMaviPrefs({ defaultAgent: "acp:cursor" }).defaultAgent).toBe("acp:cursor");
+    expect(parseMaviPrefs({ defaultAgent: "acp:bad id!" }).defaultAgent).toBe("claude");
 
     expect(isValidSummaryModel("haiku")).toBe(true);
     expect(isValidSummaryModel("claude-haiku-5-5")).toBe(true);

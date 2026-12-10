@@ -22,12 +22,14 @@ export const MAVI_CHANGES_WIDTH_BOUNDS = {
 
 export const MAVI_RESIZE_STEP = 16;
 
+import { isValidHarnessId } from "./harnesses";
+
 export type MaviChatWidth = "compact" | "standard" | "wide" | "full";
 export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "agy";
+export type MaviDefaultAgent = string;
 export type MaviSummaryEngine = "claude" | "ai";
 
 export interface MaviPrefs {
@@ -134,7 +136,7 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  return value === "claude" || value === "agy";
+  return isValidHarnessId(value);
 }
 
 function isSummaryEngine(value: unknown): value is MaviSummaryEngine {

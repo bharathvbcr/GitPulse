@@ -20,6 +20,8 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
+  import { findHarness } from "../../mavi/harnesses";
+  import { maviStore } from "../../mavi/store.svelte";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
@@ -52,6 +54,7 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    modeSwitchDisabledReason = null,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -85,19 +88,21 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** Set when the active harness does not support live mode switching. */
+    modeSwitchDisabledReason?: string | null;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: string; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: string, model: string | null) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -141,20 +146,32 @@
   );
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
+  let codexCatalogState = $derived($agentModelCatalogs.codex);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+    claudeCatalogState?.status === "loading" ||
+      codexCatalogState?.status === "loading" ||
+      agyCatalogState?.status === "loading",
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
       claudeCatalogState?.status === "ready"
         ? claudeCatalogState.catalog.models
         : claudeCatalogState?.previous?.models;
+    const codexModels =
+      codexCatalogState?.status === "ready"
+        ? codexCatalogState.catalog.models
+        : codexCatalogState?.previous?.models;
     const agyModels =
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({
+      claude: claudeModels,
+      codex: codexModels,
+      agy: agyModels,
+      harnesses: maviStore.harnesses,
+    });
   });
 
   let slashCommands = $derived(
@@ -217,7 +234,9 @@
   $effect(() => {
     if (activeTrigger?.kind === "&" && !modelsRequested) {
       modelsRequested = true;
+      void maviStore.refreshHarnesses();
       void loadAgentModels("claude");
+      void loadAgentModels("codex");
       void loadAgentModels("agy");
     }
   });
@@ -554,9 +573,12 @@
       </div>
     {/if}
     {#if pendingHandoff}
+      {@const handoffHarness = findHarness(pendingHandoff.agent, maviStore.harnesses)}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {handoffHarness.terminalFallback
+            ? `Hand off to ${handoffHarness.label}`
+            : `New ${handoffHarness.label} thread`}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -648,6 +670,7 @@
               requireBypassAck={true}
               {remote}
               {disabled}
+              disabledReason={modeSwitchDisabledReason}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
