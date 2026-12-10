@@ -3302,7 +3302,8 @@ html.dark {
   caret-color: auto;
   accent-color: rgb(var(--c-accent));
 }
-[data-waylode-protected="true"].contents {
+[data-waylode-protected="true"].contents,
+[data-waylode-shadow-host="true"] {
   background-color: transparent;
 }
 

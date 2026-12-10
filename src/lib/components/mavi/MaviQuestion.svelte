@@ -13,6 +13,7 @@
   import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
+  import SupervisionShadowHost from "../SupervisionShadowHost.svelte";
 
   let {
     tool,
@@ -69,6 +70,7 @@
   let declined = $derived(tool.status === "denied" || tool.approval?.state === "denied");
 </script>
 
+<SupervisionShadowHost display="block">
 <section
   class="mavi-question gp-card"
   aria-label="Question from the agent"
@@ -144,6 +146,7 @@
     </footer>
   {/if}
 </section>
+</SupervisionShadowHost>
 
 <style>
   .mavi-question {

@@ -108,9 +108,13 @@ So that I can customize Waylode without running anyone's code. On 2026-11-29 the
 
 **Acceptance Scenarios**:
 - **Scenario: A mod's CSS can only theme**
-  - **Given** a mod whose CSS uses a property outside the theming allowlist, an escaped property name, `url()`, `@import`, a custom-property definition, a substring attribute selector or a forbidden pseudo-class
+  - **Given** a mod whose CSS uses a property outside the theming allowlist, an escaped property name, `url()`, `@import`, a custom-property definition, `!important`, a substring attribute selector or a forbidden pseudo-class
   - **When** it is installed or refreshed
-  - **Then** the declaration is dropped or the sheet is refused with the reason listed, every remaining selector is scoped under the moddable root, and recovery doors (`data-waylode-protected`) are never matched.
+  - **Then** the declaration is dropped or the sheet is refused with the reason listed (`!important` is stripped unconditionally), every remaining selector is scoped under the moddable root, and recovery doors (`data-waylode-protected`) are never matched.
+- **Scenario: Agent supervision controls are isolated from mod CSS via Shadow DOM or top-level protected mounting**
+  - **Given** an active community mod (or arbitrary document-level CSS injected into `#waylode-mod-styles`)
+  - **When** inline agent supervision controls (`MaviApproval`, `MaviQuestion`, `AgentDecisions`, `HarnessBadge`, `HostLoadSegment`, and `StatusBar` alerts) or modal supervision overlays (such as `TerminalSession`'s bypass acknowledgement dialog) render
+  - **Then** inline supervision controls render inside `SupervisionShadowHost` Shadow DOM roots that adopt only Waylode's compiled app stylesheets (excluding `#waylode-mod-styles`) with explicit `:host` resets for every inheritable allowlisted property, and modal supervision overlays mount inside a top-level `<div data-waylode-protected="true" data-waylode-supervision-host="true">` sibling outside every `data-waylode-moddable="true"` ancestor so document-level mod rules cannot match or restyle them.
 - **Scenario: Consent is bound to content**
   - **Given** an installed mod
   - **When** it has not been enabled, or one byte of its manifest or CSS changes after enabling

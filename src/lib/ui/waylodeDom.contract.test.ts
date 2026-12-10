@@ -199,4 +199,66 @@ describe("the protected rule resets every inheritable property a mod may set", (
     expect(rule).not.toMatch(/:\s*initial\b/);
     expect(rule).toMatch(/background-color: rgb\(var\(--c-surface\)\)/);
   });
+
+  it("declares each inheritable allowed property on :host in shadowStyles.ts", () => {
+    const shadowStyles = read("src/lib/ui/shadowStyles.ts");
+    const start = shadowStyles.indexOf("SHADOW_HOST_RESET_CSS");
+    expect(start).toBeGreaterThan(-1);
+    const block = shadowStyles.slice(start, shadowStyles.indexOf("`;", start));
+    const missing = allowed.filter((p) => INHERITED.has(p) && !new RegExp("\\b" + p + ":").test(block));
+    expect(missing).toEqual([]);
+    expect(block).not.toMatch(/:\s*initial\b/);
+    expect(shadowStyles).toContain('MOD_STYLE_ELEMENT_ID = "waylode-mod-styles"');
+  });
+
+  it("strips !important in css_sanitizer.rs so mod rules cannot crowd shadow hosts", () => {
+    const sanitizeBody = rust.slice(rust.indexOf("fn sanitize_declarations"), rust.indexOf("fn scan_prelude"));
+    expect(sanitizeBody).toContain("strip_important(&decoded)");
+    expect(sanitizeBody).not.toContain('if important { " !important" }');
+  });
+});
+
+describe("agent supervision controls are isolated via Shadow DOM or top-level protected mounting", () => {
+  it("wraps every inline supervision control in SupervisionShadowHost", () => {
+    for (const file of [
+      "src/lib/components/mavi/MaviApproval.svelte",
+      "src/lib/components/mavi/MaviQuestion.svelte",
+      "src/lib/components/AgentDecisions.svelte",
+      "src/lib/components/HarnessBadge.svelte",
+      "src/lib/components/HostLoadSegment.svelte",
+      "src/lib/components/StatusBar.svelte",
+    ]) {
+      const source = read(file);
+      expect(source, file).toContain("SupervisionShadowHost");
+      expect(source, file).toContain("<SupervisionShadowHost");
+    }
+    // StatusBar wraps all three status alerts (watch degraded, status unavailable, parked operation).
+    const statusBar = read("src/lib/components/StatusBar.svelte");
+    const alertsRegion = statusBar.slice(
+      statusBar.indexOf("{#if watchLabel}"),
+      statusBar.indexOf("<!-- Sync status"),
+    );
+    expect((alertsRegion.match(/<SupervisionShadowHost\b/g) ?? []).length).toBe(3);
+  });
+
+  it("mounts the top-level protected supervision overlay host in App.svelte outside every moddable ancestor", () => {
+    const app = read("src/App.svelte");
+    const protectedBlock = app.slice(
+      app.indexOf('<div data-waylode-protected="true"'),
+      app.indexOf("<Splash />"),
+    );
+    expect(protectedBlock).toContain('data-waylode-supervision-host="true"');
+    expect(protectedBlock).not.toContain('data-waylode-moddable="true"');
+  });
+
+  it("portals the TerminalSession bypass acknowledgement overlay into the top-level protected supervision host", () => {
+    const session = read("src/lib/components/TerminalSession.svelte");
+    const ackStart = session.indexOf("{#if awaitingAcknowledgement}");
+    const ackEnd = session.indexOf("{/if}", ackStart);
+    const ackBlock = session.slice(ackStart, ackEnd);
+    expect(ackBlock).toContain("use:portal={resolveSupervisionOverlayTarget()}");
+    expect(ackBlock).toContain('data-waylode-protected="true"');
+    expect(ackBlock).toContain("data-terminal-acknowledge");
+    expect(ackBlock).toContain('role="alertdialog"');
+  });
 });

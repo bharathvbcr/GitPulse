@@ -32,6 +32,7 @@
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
+  import SupervisionShadowHost from "./SupervisionShadowHost.svelte";
 
   /**
    * Compact CPU, GPU, Memory, Thermal, and Storage status-bar indicators with
@@ -228,6 +229,7 @@
 {/snippet}
 
 {#if bar.visible}
+  <SupervisionShadowHost display="inline-flex">
   <button
     bind:this={triggerEl}
     type="button"
@@ -266,6 +268,7 @@
       {/each}
     {/if}
   </button>
+  </SupervisionShadowHost>
 {/if}
 
 {#if bar.visible && open && panelModel}

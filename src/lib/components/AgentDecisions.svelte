@@ -3,6 +3,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import SupervisionShadowHost from "./SupervisionShadowHost.svelte";
   import { MessageSquare } from "@lucide/svelte";
   import { mergeLoadedPage } from "../workbench/pageMerge";
   import { decisionWrite, decisionQuestions, structuredDecisionAnswer, listAgentDecisions, listPendingDecisions, saveAgentDecision, WorkbenchError, type AgentDecision, type DecisionQuestion, type DecisionWrite, type TaskRun } from "../workbench/client";
@@ -74,6 +75,7 @@
   }
 </script>
 
+<SupervisionShadowHost display="block">
 <section class="agent-decisions gp-card" aria-label="Agent requests">
   <div class="heading"><h4>Agent requests</h4><button class="gp-btn" data-size="sm" type="button" onclick={() => refresh()} disabled={loading || busy || !!pending}>Refresh requests</button></div>
   <p>Decisions apply to the exact request below. Saving a decision does not prove that the provider received it or accept the task.</p>
@@ -115,6 +117,7 @@
   {#if cursor && rows.length >= 180}<p>Showing {rows.length} of {total} requests. The rest are not loaded here.</p>
   {:else if cursor}<button class="gp-btn" type="button" onclick={() => refresh(true)} disabled={loading || busy || !!pending}>Load more requests</button>{/if}
 </section>
+</SupervisionShadowHost>
 
 <style>
   .agent-decisions{margin:12px 0;padding:12px;display:flex;flex-direction:column;gap:8px}

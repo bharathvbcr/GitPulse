@@ -20,6 +20,7 @@
    * (`MaviView`), which points them at the focused pane.
    */
   import { onMount, tick, type Snippet } from "svelte";
+  import { queryShadowAware } from "../../ui/shadowStyles";
   import {
     ArrowRightLeft,
     Columns2,
@@ -489,7 +490,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of queryShadowAware<HTMLElement>(paneEl, ".mavi-approval[data-request]")) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -530,8 +531,8 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      queryShadowAware<HTMLElement>(paneEl, ".mavi-approval[data-request]").find((el) => !onScreen.has(el.dataset.request ?? "")) ??
+      queryShadowAware<HTMLElement>(paneEl, ".mavi-approval")[0];
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }

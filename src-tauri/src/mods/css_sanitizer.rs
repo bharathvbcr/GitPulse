@@ -1038,10 +1038,14 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
             continue;
         }
         match validate_value(&prop, &value) {
-            Some(v) => kept.push(format!(
-                "{prop}: {v}{}",
-                if important { " !important" } else { "" }
-            )),
+            Some(v) => {
+                if important {
+                    warnings.push(format!(
+                        "Stripped '!important' from '{prop}': mods may not override app specificity"
+                    ));
+                }
+                kept.push(format!("{prop}: {v}"));
+            }
             None => warnings.push(format!(
                 "Removed '{prop}': value is outside what a mod may set"
             )),
@@ -1631,9 +1635,16 @@ mod tests {
     }
 
     #[test]
-    fn important_survives_only_on_an_allowed_value() {
-        kept("color: red !important", "color: red !important");
-        kept("color: red ! important", "color: red !important");
+    fn important_is_always_stripped_even_on_allowed_values() {
+        kept("color: red !important", "color: red");
+        kept("color: red ! important", "color: red");
+        let res = sanitize_mod_css(".gp-card { color: red !important }").expect("valid");
+        assert!(!res.css.contains("!important"));
+        assert!(
+            res.warnings.iter().any(|w| w.contains("!important")),
+            "expected warning for stripped !important, got: {:?}",
+            res.warnings
+        );
         dropped("display: none !important");
     }
 

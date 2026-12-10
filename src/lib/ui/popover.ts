@@ -220,20 +220,30 @@ export function popover(node: HTMLElement, options: PopoverOptions = {}) {
   /**
    * Inside by the site's own selector when it named one — that is how a
    * trigger outside the panel's subtree still counts as inside — and by
-   * plain containment otherwise.
+   * plain containment otherwise. Checks `composedPath()` when available so
+   * triggers inside an open ShadowRoot (e.g. HarnessBadge / HostLoadSegment)
+   * are matched before retargeting obscures them.
    */
-  const isInside = (target: unknown): boolean => {
+  const isInside = (event: Event): boolean => {
     const inside = config.dismiss?.inside;
-    if (inside) return !shouldDismissOverlay(target, inside);
-    return isNodeLike(target) && node.contains(target);
+    if (inside) {
+      if (typeof event.composedPath === "function") {
+        for (const entry of event.composedPath()) {
+          if (!shouldDismissOverlay(entry, inside)) return true;
+        }
+        return false;
+      }
+      return !shouldDismissOverlay(event.target, inside);
+    }
+    return isNodeLike(event.target) && node.contains(event.target);
   };
 
   const onPointer = (event: Event) => {
-    if (!isInside(event.target)) fire("pointer");
+    if (!isInside(event)) fire("pointer");
   };
 
   const onContext = (event: Event) => {
-    if (!isInside(event.target)) fire("contextmenu");
+    if (!isInside(event)) fire("contextmenu");
   };
 
   /**

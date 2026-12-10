@@ -444,7 +444,7 @@
   import { openTaskForRun } from "../workbench/taskOpen";
   import { noteAttempt } from "../terminal/taskLaunches";
   import { toastStore } from "../stores/toastStore";
-  import { portal } from "../dom/portal";
+  import { portal, resolveSupervisionOverlayTarget } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit, type PopoverOptions } from "../ui/popover";
   import { keepDetached, listingFamily, parseListing } from "../terminal/detachedSessions";
@@ -707,6 +707,7 @@
   let acknowledgedBypass = $state(false);
   /** Shown instead of a spawn while a bypass launch waits to be agreed to. */
   let awaitingAcknowledgement = $state(false);
+  let bypassOverlayRect = $state<{ top: number; left: number; width: number; height: number } | null>(null);
   /** The safer answer: initial focus for the bypass prompt. */
   let declineButton = $state<HTMLButtonElement | null>(null);
   let container = $state<HTMLDivElement | null>(null);
@@ -3643,6 +3644,42 @@
   });
 
   /**
+   * Keeps the portaled bypass acknowledgement overlay aligned over this tab's
+   * terminal pane while mounted in App.svelte's top-level protected host.
+   */
+  $effect(() => {
+    if (!awaitingAcknowledgement || !active || !container || typeof window === "undefined") {
+      bypassOverlayRect = null;
+      return;
+    }
+    const inset = 8;
+    const measure = () => {
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        bypassOverlayRect = null;
+        return;
+      }
+      bypassOverlayRect = {
+        top: rect.top + inset,
+        left: rect.left + inset,
+        width: Math.max(0, rect.width - inset * 2),
+        height: Math.max(0, rect.height - inset * 2),
+      };
+    };
+    measure();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    ro?.observe(container);
+    window.addEventListener("resize", measure);
+    window.addEventListener("scroll", measure, true);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+      window.removeEventListener("scroll", measure, true);
+    };
+  });
+
+  /**
    * A hidden container has no size, so xterm cannot lay out while inactive.
    * Becoming active is therefore the moment to refit — the ResizeObserver
    * fires too, but only once the browser has recomputed layout, and the
@@ -4005,11 +4042,18 @@
     {#if awaitingAcknowledgement}
       <!-- Covers the grid rather than sitting beside it: nothing has spawned,
            and an empty terminal next to a notice reads as a session that
-           started and printed nothing. -->
+           started and printed nothing. Portaled out of moddable terminal-dock
+           into App.svelte's top-level protected supervision overlay host. -->
       <div
+        use:portal={resolveSupervisionOverlayTarget()}
+        data-waylode-protected="true"
         data-terminal-acknowledge
-        style="z-index: {LAYERS.MODAL}"
-        class="absolute inset-2 bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center"
+        data-tab-id={tabId}
+        hidden={!active}
+        style={bypassOverlayRect
+          ? `z-index: ${LAYERS.MODAL}; top: ${bypassOverlayRect.top}px; left: ${bypassOverlayRect.left}px; width: ${bypassOverlayRect.width}px; height: ${bypassOverlayRect.height}px;`
+          : `z-index: ${LAYERS.MODAL}; inset: 0.5rem;`}
+        class="fixed bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center rounded-md"
         role="alertdialog"
         aria-labelledby="gp-bypass-title-{tabId}"
         aria-describedby="gp-bypass-body-{tabId}"

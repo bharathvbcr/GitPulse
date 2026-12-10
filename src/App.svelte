@@ -2154,6 +2154,10 @@
       <PromptModal />
     </svelte:boundary>
   </div>
+  <!-- Dedicated top-level protected overlay host for modal supervision prompts
+       (such as TerminalSession's bypass acknowledgement alertdialog) so they
+       mount outside every moddable region. -->
+  <div data-waylode-protected="true" data-waylode-supervision-host="true" class="contents"></div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />

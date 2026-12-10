@@ -1,6 +1,24 @@
 export type PortalTarget = string | HTMLElement;
 
 /**
+ * Selector for the top-level protected sibling host in `App.svelte` that sits
+ * outside every `data-waylode-moddable="true"` ancestor and mounts modal
+ * supervision overlays (such as the terminal bypass acknowledgement dialog).
+ */
+export const SUPERVISION_OVERLAY_HOST_SELECTOR = '[data-waylode-supervision-host="true"]';
+
+/**
+ * Resolves the top-level protected supervision overlay host when mounted in
+ * `App.svelte`, falling back to `"body"` in standalone harnesses that do not
+ * render the full app shell.
+ */
+export function resolveSupervisionOverlayTarget(): PortalTarget {
+  if (typeof document === "undefined") return SUPERVISION_OVERLAY_HOST_SELECTOR;
+  const host = document.querySelector(SUPERVISION_OVERLAY_HOST_SELECTOR);
+  return host instanceof HTMLElement ? host : "body";
+}
+
+/**
  * Resolve a portal destination without assuming a DOM exists. Under SSR or a
  * bare Node test environment (`typeof document === "undefined"`) there is
  * nowhere to move the node, so callers keep it in place instead of crashing.
