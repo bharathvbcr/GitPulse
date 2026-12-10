@@ -462,11 +462,17 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const ruleId = str(request.rule_id) ?? str(request.ruleId);
+  const severity = str(request.severity);
+  const requestedAtMs = num(request.requested_at_ms) ?? num(request.requestedAtMs) ?? state.lineAt;
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
+    ...(ruleId ? { ruleId } : {}),
+    ...(severity ? { severity } : {}),
+    ...(requestedAtMs !== null ? { requestedAtMs } : {}),
   };
 }
 

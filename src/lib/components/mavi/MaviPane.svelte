@@ -54,6 +54,11 @@
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import {
+    REQUEST_CARD_SELECTOR,
+    dispatchPaneKeymapAction,
+  } from "../../mavi/approvalGuard";
+  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
@@ -492,7 +497,7 @@
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(REQUEST_CARD_SELECTOR)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -501,6 +506,24 @@
     };
   });
   let offScreenApprovals = $derived(approvals.filter((a) => !onScreen.has(a.approval?.requestId ?? "")).length);
+
+  // Pane-scoped dispatch for global `mavi.approve` / `mavi.deny` shortcuts:
+  // ignores unfocused panes, hidden panes, panes inside an `[inert]` ancestor
+  // (e.g. behind the terminal dock), and off-screen request cards.
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      dispatchPaneKeymapAction(
+        paneEl,
+        focused,
+        onScreen,
+        rawEvent,
+        typeof document !== "undefined" ? document.activeElement : null,
+      );
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
 
   async function open(key: string) {
     resetView();
@@ -532,9 +555,8 @@
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
   function reviewApproval() {
     if (!paneEl) return;
-    const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+    const cards = [...paneEl.querySelectorAll<HTMLElement>(REQUEST_CARD_SELECTOR)];
+    const target = cards.find((el) => !onScreen.has(el.dataset.request ?? "")) ?? cards[0];
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -750,6 +772,7 @@
           {thread}
           {root}
           {working}
+          paneFocused={focused}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
