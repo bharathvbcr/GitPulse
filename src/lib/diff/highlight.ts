@@ -222,6 +222,23 @@ export function tokensFromSpans(code: string, spans: readonly TreeSitterSpan[]):
 }
 
 /**
+ * Binary-searches strictly increasing `lineEnds` for the smallest index in
+ * `[0, high)` where `lineEnds[i] > offset`, returning `high` if none matches.
+ */
+function findLineForOffset(lineEnds: readonly number[], offset: number, high: number): number {
+  let low = 0;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (lineEnds[mid] <= offset) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return low;
+}
+
+/**
  * Slices document-level highlight spans into one token list per line.
  *
  * Line breaks are `\n` only (matching `String.split("\n")` in the viewers).
@@ -241,22 +258,24 @@ export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan
   }
 
   const perLine: TreeSitterSpan[][] = lines.map(() => []);
+  // Persistent cursor keeps ordered spans O(L + S); out-of-order spans fall back to binary search.
+  let cursorLine = 0;
   for (const span of spans) {
-    if (span.end <= span.start) continue;
-    let lineIndex = 0;
-    let lineStart = 0;
-    for (; lineIndex < lines.length; lineIndex += 1) {
-      const lineEnd = lineEnds[lineIndex];
-      if (span.start < lineEnd || (span.start === lineEnd && span.start === span.end)) {
-        // Span starts on this line (or at EOF on the last empty segment).
-        break;
-      }
-      lineStart = lineEnd + (lineIndex < lines.length - 1 ? 1 : 0);
-    }
-    if (lineIndex >= lines.length) continue;
+    if (!(span.end > span.start)) continue;
 
+    if (cursorLine > 0 && span.start < lineEnds[cursorLine - 1]) {
+      cursorLine = findLineForOffset(lineEnds, span.start, cursorLine);
+    } else {
+      while (cursorLine < lines.length && lineEnds[cursorLine] <= span.start) {
+        cursorLine += 1;
+      }
+    }
+    if (cursorLine >= lines.length) continue;
+
+    let lineIndex = cursorLine;
+    let lineStart = lineIndex === 0 ? 0 : lineEnds[lineIndex - 1] + 1;
     let start = span.start;
-    let kind = span.kind;
+    const kind = span.kind;
     while (lineIndex < lines.length && start < span.end) {
       const lineEnd = lineEnds[lineIndex];
       const localStart = Math.max(0, start - lineStart);
@@ -268,7 +287,6 @@ export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan
       lineIndex += 1;
       lineStart = lineEnd + 1;
       start = lineStart;
-      kind = span.kind;
     }
   }
 
