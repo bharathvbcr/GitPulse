@@ -34,6 +34,20 @@ pub fn hash_canonical(tool_name: &str, tool_input_json: &str, cwd: &str) -> Resu
     input_sha256_hex(tool_name, &tool_input, cwd)
 }
 
+/// Derives a deterministic 6-digit pairing safety code (`DDD-DDD`) from a
+/// domain-separated SHA-256 hash of `host_x25519_pub_b64` and `mobile_x25519_pub_b64`.
+///
+/// Fails closed if either base64 string is invalid or does not decode to exactly 32 bytes.
+pub fn derive_pairing_safety_code(
+    host_x25519_pub_b64: &str,
+    mobile_x25519_pub_b64: &str,
+) -> Result<String> {
+    let host_pub = crypto::decode_fixed_b64::<32>(host_x25519_pub_b64, "host_x25519_pub_b64")?;
+    let mobile_pub =
+        crypto::decode_fixed_b64::<32>(mobile_x25519_pub_b64, "mobile_x25519_pub_b64")?;
+    Ok(crypto::derive_pairing_safety_code(&host_pub, &mobile_pub))
+}
+
 /// Returns the exact canonical UTF-8 JSON bytes rendered by the native mobile approval
 /// confirmation sheet before computing [`hash_canonical`] (Opus P0-5/M1/M3).
 pub fn render_canonical_tool_input(

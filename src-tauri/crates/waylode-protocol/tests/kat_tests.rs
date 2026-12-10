@@ -1432,3 +1432,35 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_pairing_safety_code_is_domain_separated_deterministic_and_fail_closed() {
+    let host_x_pub = x25519_public_from_secret(&HOST_X_SECRET);
+    let mobile_x_pub = x25519_public_from_secret(&MOBILE_X_SECRET);
+    let host_b64 = STANDARD.encode(host_x_pub);
+    let mobile_b64 = STANDARD.encode(mobile_x_pub);
+
+    let code = uniffi_api::derive_pairing_safety_code(&host_b64, &mobile_b64)
+        .expect("derive pairing safety code");
+    assert_eq!(code.len(), 7);
+    assert_eq!(&code[3..4], "-");
+    assert!(code[..3].chars().all(|c| c.is_ascii_digit()));
+    assert!(code[4..].chars().all(|c| c.is_ascii_digit()));
+
+    // Deterministic across calls
+    let code_again = uniffi_api::derive_pairing_safety_code(&host_b64, &mobile_b64).unwrap();
+    assert_eq!(code, code_again);
+
+    // Order-sensitive (swapping host and mobile keys yields a distinct code)
+    let swapped = uniffi_api::derive_pairing_safety_code(&mobile_b64, &host_b64).unwrap();
+    assert_ne!(code, swapped);
+
+    // Fail closed on invalid base64 or wrong key length
+    assert!(uniffi_api::derive_pairing_safety_code("not-base64!!!", &mobile_b64).is_err());
+    assert!(
+        uniffi_api::derive_pairing_safety_code(&STANDARD.encode([1u8; 16]), &mobile_b64).is_err()
+    );
+    assert!(
+        uniffi_api::derive_pairing_safety_code(&host_b64, &STANDARD.encode([2u8; 33])).is_err()
+    );
+}

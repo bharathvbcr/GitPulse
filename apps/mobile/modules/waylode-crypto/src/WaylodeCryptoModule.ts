@@ -12,6 +12,8 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PinPairedHostParams,
+  type PinnedPairedHostRecord,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -59,6 +61,58 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
     return result;
+  },
+
+  async derivePairingSafetyCode(
+    hostX25519PubB64: string,
+    mobileX25519PubB64: string,
+  ): Promise<string> {
+    if (!hostX25519PubB64 || !mobileX25519PubB64) {
+      throw new Error(
+        "derivePairingSafetyCode requires non-empty hostX25519PubB64 and mobileX25519PubB64.",
+      );
+    }
+    const code = await resolveNativeBinding().derivePairingSafetyCode(
+      hostX25519PubB64,
+      mobileX25519PubB64,
+    );
+    if (!/^\d{3}-\d{3}$/.test(code)) {
+      throw new Error(
+        `Fail-closed: Native derivePairingSafetyCode returned invalid safety code "${String(code)}".`,
+      );
+    }
+    return code;
+  },
+
+  async pinPairedHost(params: PinPairedHostParams): Promise<PinnedPairedHostRecord> {
+    if (
+      !params.host_id ||
+      !params.relay_url ||
+      !params.remote_cert_json ||
+      !params.account_identity_pub_ed25519_b64
+    ) {
+      throw new Error(
+        "pinPairedHost requires non-empty host_id, relay_url, remote_cert_json, and account_identity_pub_ed25519_b64.",
+      );
+    }
+    const record = await resolveNativeBinding().pinPairedHost({
+      ...params,
+      paired_at_ms: params.paired_at_ms ?? Date.now(),
+    });
+    assertNoRawKeyMaterial(record, "pinPairedHost");
+    return record;
+  },
+
+  async loadPairedHost(): Promise<PinnedPairedHostRecord | null> {
+    const record = await resolveNativeBinding().loadPairedHost();
+    if (record !== null) {
+      assertNoRawKeyMaterial(record, "loadPairedHost");
+    }
+    return record;
+  },
+
+  async clearPairedHost(): Promise<void> {
+    return resolveNativeBinding().clearPairedHost();
   },
 
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {

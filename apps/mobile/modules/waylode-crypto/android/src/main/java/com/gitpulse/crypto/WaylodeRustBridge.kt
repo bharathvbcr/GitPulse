@@ -28,6 +28,8 @@ object WaylodeRustBridge {
     private const val WRAP_KEY_ALIAS = "com.gitpulse.mobile.identity.wrap.aes256.v1"
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
     private const val GCM_TAG_BITS = 128
+    private const val PINNED_ACCOUNT_IDENTITY_KEY = "account_identity_pub_ed25519_v1"
+    private const val PAIRED_HOST_RECORD_KEY = "paired_host_record_v1"
 
     private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
@@ -41,6 +43,7 @@ object WaylodeRustBridge {
     }
 
     external fun nativeHashCanonical(toolName: String, toolInputJson: String, cwd: String): String
+    external fun nativeDerivePairingSafetyCode(hostX25519PubB64: String, mobileX25519PubB64: String): String
     external fun nativeRenderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String): String
 
     external fun nativeBuildApprovalSigningBytes(
@@ -196,8 +199,41 @@ object WaylodeRustBridge {
     }
 
     fun loadPinnedAccountIdentityPub(context: Context): ByteArray {
-        return unwrapIdentitySecret(context, "account_identity_pub_ed25519_v1")
+        return unwrapIdentitySecret(context, PINNED_ACCOUNT_IDENTITY_KEY)
             ?: throw IllegalStateException("Pinned account IdentityKey pubkey missing")
+    }
+
+    fun pinPairedHost(context: Context, identityPubEd25519: ByteArray, pairedHostJson: String) {
+        require(identityPubEd25519.size == 32) {
+            "account_identity_pub_ed25519_b64 must decode to exactly 32 bytes"
+        }
+        if (unwrapIdentitySecret(context, PINNED_ACCOUNT_IDENTITY_KEY) != null) {
+            throw IllegalStateException(
+                "Account IdentityKey is already pinned. Unpair the existing host via clearPairedHost before pinning a new host.",
+            )
+        }
+        wrapIdentitySecret(context, PINNED_ACCOUNT_IDENTITY_KEY, identityPubEd25519)
+        try {
+            wrapIdentitySecret(context, PAIRED_HOST_RECORD_KEY, pairedHostJson.toByteArray(Charsets.UTF_8))
+        } catch (err: Throwable) {
+            clearPairedHost(context)
+            throw err
+        }
+    }
+
+    fun loadPairedHostJson(context: Context): String? {
+        val identityPub = unwrapIdentitySecret(context, PINNED_ACCOUNT_IDENTITY_KEY) ?: return null
+        if (identityPub.size != 32) return null
+        val recordBytes = unwrapIdentitySecret(context, PAIRED_HOST_RECORD_KEY) ?: return null
+        return String(recordBytes, Charsets.UTF_8)
+    }
+
+    fun clearPairedHost(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .remove(PINNED_ACCOUNT_IDENTITY_KEY)
+            .remove(PAIRED_HOST_RECORD_KEY)
+            .apply()
     }
 
     fun tunnelEncrypt(sessionId: String, plaintext: ByteArray): String {
