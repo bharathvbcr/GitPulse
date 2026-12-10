@@ -32,6 +32,18 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(body).toContain("Dotfiles Config Export / Import");
     expect(body).toContain('data-testid="config-export-copy"');
     expect(body).toContain('data-testid="config-import-apply"');
+    const headingIdMatch = body.match(/<h3[^>]*id="([^"]+)"[^>]*>Dotfiles Config Export \/ Import<\/h3>/);
+    expect(headingIdMatch).not.toBeNull();
+    expect(body).toContain(`aria-labelledby="${headingIdMatch![1]}"`);
+  });
+
+  it("exposes accessible labels on ProfilesSettingsSection textareas", () => {
+    const profilesSource = readFileSync(join(here, "settings", "ProfilesSettingsSection.svelte"), "utf8");
+    const textareas = profilesSource.match(/<textarea\b[\s\S]*?>/g) ?? [];
+    expect(textareas.length).toBe(2);
+    for (const ta of textareas) {
+      expect(ta).toMatch(/aria-label="[^"]+"/);
+    }
   });
 
   it("renders Agent Focus toggle in ViewBar and wires LeaderHud + focusModeStore in App", () => {

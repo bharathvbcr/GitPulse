@@ -154,6 +154,7 @@
         readonly
         value={exportedJson}
         rows={6}
+        aria-label="Exported profile JSON"
         class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
       ></textarea>
     {/if}
@@ -162,6 +163,7 @@
       bind:value={importJson}
       rows={4}
       placeholder="Paste waylode-profile/1 or waylode-tools-export/1 JSON to import…"
+      aria-label="Import profile or tools JSON"
       class="w-full rounded-lg border border-edge bg-background/60 p-2 font-mono text-micro text-textPrimary"
     ></textarea>
     <div class="flex items-center gap-2">

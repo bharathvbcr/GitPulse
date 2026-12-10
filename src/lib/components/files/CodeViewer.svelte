@@ -88,6 +88,7 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    editorLabel,
   }: {
     filePath: string;
     content: string;
@@ -118,6 +119,8 @@
      * the active repository's.
      */
     agentSend?: { repoPath: string; checkout: string };
+    /** Optional accessible name for the inline edit textarea (defaults to "Edit <filename>" or "Code editor"). */
+    editorLabel?: string;
   } = $props();
 
   let ROW_HEIGHT = $derived(rowHeight("code", $densityStore));
@@ -126,8 +129,11 @@
   const OVERSCAN = 20;
   const MAX_RENDER_LINES = 80_000;
 
-  let isEditing = $state(false);
-  let editDraft = $state("");
+  let isEditing = $state(untrack(() => draftContent !== null && !readOnly));
+  let editDraft = $state(untrack(() => draftContent ?? ""));
+  let resolvedEditorLabel = $derived(
+    editorLabel?.trim() || (filePath?.trim() ? `Edit ${displayName(filePath)}` : "Code editor"),
+  );
   let isSaving = $state(false);
   let saveSuccess = $state(false);
   let copied = $state(false);
@@ -1210,6 +1216,7 @@
         oninput={onEditInput}
         disabled={isSaving}
         spellcheck="false"
+        aria-label={resolvedEditorLabel}
         class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
         style="font-size: {0.75 * (zoomPercent / 100)}rem;"
       ></textarea>

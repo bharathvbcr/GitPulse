@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import type { AgentInboxThread } from "../agents/inboxTypes";
@@ -560,6 +563,16 @@ describe("AgentInbox", () => {
     }).body;
     expect(replyHtml).toContain('data-testid="timeline-mobile-origin-badge"');
     expect(replyHtml).toContain("Selected option: Option A");
+  });
+
+  it("exposes non-empty accessible labels on all AgentInbox textareas", () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(join(here, "AgentInbox.svelte"), "utf8");
+    const textareas = source.match(/<textarea\b[\s\S]*?>/g) ?? [];
+    expect(textareas.length).toBe(5);
+    for (const ta of textareas) {
+      expect(ta).toMatch(/aria-label="[^"]+"/);
+    }
   });
 });
 

@@ -270,6 +270,35 @@ function namespaceFootnotes(root: ParentNode): void {
 }
 
 /**
+ * Gives every rendered Markdown task checkbox an accessible name derived from
+ * its owning list item (or paragraph), excluding nested sublists and inputs,
+ * without changing the DOM structure `.gp-markdown li:has(> input[type="checkbox"])`
+ * depends on. Idempotent: checkboxes that already carry `aria-label`,
+ * `aria-labelledby`, or an ancestor `<label>` are left alone.
+ */
+function labelTaskCheckboxes(root: ParentNode): void {
+  for (const checkbox of root.querySelectorAll('input[type="checkbox"]')) {
+    const existingLabel = checkbox.getAttribute("aria-label")?.trim();
+    const existingLabelledBy = checkbox.getAttribute("aria-labelledby")?.trim();
+    if (existingLabel || existingLabelledBy || checkbox.closest("label")) continue;
+
+    const ownerContainer = checkbox.closest("li") ?? checkbox.closest("p");
+    let extracted = "";
+    if (ownerContainer) {
+      const clone = ownerContainer.cloneNode(true) as Element;
+      for (const nested of clone.querySelectorAll("ul, ol, input")) {
+        nested.remove();
+      }
+      extracted = (clone.textContent ?? "").replace(/\s+/g, " ").trim();
+    }
+
+    const status = checkbox.getAttribute("data-task")?.trim();
+    const label = extracted || (status ? `Task item (${status})` : "Task item");
+    checkbox.setAttribute("aria-label", label);
+  }
+}
+
+/**
  * Prepares rendered Markdown HTML for the app's document, before it is
  * inserted — so an unprefixed id never exists there, not even for a frame:
  *  - namespaces every id with {@link MARKDOWN_ID_PREFIX};
@@ -277,7 +306,8 @@ function namespaceFootnotes(root: ParentNode): void {
  *  - replaces each picture that was neither embedded nor https with its alt
  *    text, so no path ever resolves against the app's own origin;
  *  - titles each link with where it goes, since the status bar a browser
- *    would show does not exist here.
+ *    would show does not exist here;
+ *  - labels each rendered task checkbox from its task item text.
  *
  * The work happens in an inert `<template>`, where nothing loads or runs.
  * Idempotent: preparing prepared HTML changes nothing.
@@ -352,5 +382,6 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
             : "";
     if (title) anchor.setAttribute("title", title);
   }
+  labelTaskCheckboxes(root);
   return template.innerHTML;
 }
