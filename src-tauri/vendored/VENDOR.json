@@ -82,7 +82,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "c2a294b07ef9269236d23ad3ab8f0d1d08c2cb90"
+        "commit": "cc4522613a1a7022b3571f77c6ebffccd47b2f7a"
       },
       "omitted": [
         "tests/",
@@ -95,7 +95,7 @@
       ],
       "files": {
         "Cargo.toml": "f926f726ce54502333f89422d668e145a7bec9b947e0f96feb46b00193e7617f",
-        "src/lib.rs": "ba17ef84b9d9ef654e9ef690a42a909ae5d7ff0e6ebcfbefb88dbb5137cbe959"
+        "src/lib.rs": "08ce01a45763978f03745a34b2dc70b57009417e8571d83c446be9babeb2be8e"
       }
     },
     {

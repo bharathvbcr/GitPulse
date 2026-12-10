@@ -416,3 +416,47 @@ fn replay_bundle_scrubs_multiline_pem_blocks_and_counts_hits() {
     }
     assert!(serialized.contains("<private key redacted>"));
 }
+
+#[test]
+fn replay_bundle_scrubs_multiline_pem_blocks_deterministically() {
+    let pem_head = concat!("-----BEGIN OPENSSH PRIVATE", " KEY-----");
+    let pem_end = concat!("-----END OPENSSH PRIVATE", " KEY-----");
+    let body1 = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+    let body2 = "AAAAMwAAAAtzc2gtZWQyNTUxOQAAACBTestKeyBodyMaterial==";
+
+    let req = ReplayBundleRequest {
+        campaign_id: "camp-pem".into(),
+        node_id: "author-pem".into(),
+        task_id: "task-pem".into(),
+        prompt_spec: "Rotate SSH key safely".into(),
+        base_commit_sha: "def456abc123".into(),
+        diff_patch: format!(
+            "@@ -1,3 +1,3 @@\n+{pem_head}\n+{body1}\n+{body2}\n+{pem_end}\n normal line\n"
+        ),
+        verification_stdout: "ok".into(),
+        verification_stderr: format!("error with key:\n{pem_head}\n{body1}\n{pem_end}\n"),
+        policy_verdicts: vec![],
+        tool_trace: vec![],
+        created_at_utc: "2026-11-28T01:05:00.000Z".into(),
+    };
+
+    let b1 = export_replay_bundle(req.clone());
+    let b2 = export_replay_bundle(req);
+
+    assert_eq!(b1, b2);
+    assert_eq!(b1.deterministic_digest, b2.deterministic_digest);
+    // Hit counting now goes through `ledger::redact::text_report` (#1031), which
+    // counts per stage, so assert a floor rather than an exact dc_redact count.
+    assert!(
+        b1.redaction_hits >= 2,
+        "expected >= 2 PEM redaction hits, got {}",
+        b1.redaction_hits
+    );
+
+    let serialized = serde_json::to_string(&b1).unwrap();
+    assert!(!serialized.contains(body1), "PEM body line 1 leaked!");
+    assert!(!serialized.contains(body2), "PEM body line 2 leaked!");
+    assert!(!serialized.contains(pem_end), "PEM footer leaked!");
+    assert!(b1.diff_patch.contains(" normal line"));
+    assert!(!dc_redact::contains_secret(&serialized));
+}

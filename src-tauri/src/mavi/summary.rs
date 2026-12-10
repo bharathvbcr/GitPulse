@@ -707,6 +707,35 @@ mod tests {
     }
 
     #[test]
+    fn redacts_multiline_pem_private_keys_from_digest() {
+        let pem_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let pem_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body1 = "MIIEowIBAAKCAQEAMaviDigestPemBodyLineOne12345678";
+        let body2 = "MaviDigestPemBodyLineTwo9876543210ABCDEF==";
+        let transcript = format!(
+            "User: Pasted deploy key:\n{pem_head}\n{body1}\n{body2}\n{pem_end}\nAssistant: Rotating now."
+        );
+        let digest = build_session_digest(None, None, &[], &[], Some(&transcript)).unwrap();
+        assert!(
+            !digest.text.contains(body1),
+            "PEM body1 leaked: {}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains(body2),
+            "PEM body2 leaked: {}",
+            digest.text
+        );
+        assert!(
+            !digest.text.contains(pem_end),
+            "PEM footer leaked: {}",
+            digest.text
+        );
+        assert!(digest.text.contains("Assistant: Rotating now."));
+        assert!(!dc_redact::contains_secret(&digest.text));
+    }
+
+    #[test]
     fn truncates_oversized_digest_and_marks_truncated_flag() {
         let huge_line = "Edited src/foo.rs and ran cargo test.\n";
         let transcript = huge_line.repeat(1_200);
