@@ -41,7 +41,10 @@ import {
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-vi.mock("../platform", () => ({ isTauri: () => true }));
+vi.mock("../platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platform")>()),
+  isTauri: () => true,
+}));
 
 const calmGovernor: HostLoadStatus["governor"] = {
   verdict: {

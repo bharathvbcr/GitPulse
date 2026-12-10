@@ -1,22 +1,27 @@
+function userAgentDataPlatform(): string {
+  if (typeof navigator === "undefined") return "";
+  return (navigator as { userAgentData?: { platform?: string } }).userAgentData?.platform || "";
+}
+
 /**
  * Pure macOS classification, so callers that already hold a platform/UA pair
  * (the OS classifier below, and tests) get the same answer as the live check
  * instead of a second implementation that can disagree.
  */
 export function looksLikeMacOS(platform: string, ua: string, maxTouchPoints: number): boolean {
-  // iOS says "like Mac OS X", and desktop-mode iPads report MacIntel.
+  // iOS says "like Mac OS X", and desktop-mode iPads report MacIntel / macOS.
   // Neither should receive desktop chrome (including traffic-light spacing).
-  if (/iPad|iPhone|iPod/.test(ua) || /iPad|iPhone|iPod/.test(platform)) return false;
+  if (/iPad|iPhone|iPod/i.test(ua) || /iPad|iPhone|iPod/i.test(platform)) return false;
   if (maxTouchPoints > 1) return false;
-  return /Mac/.test(platform) || /Macintosh|Mac OS X/.test(ua);
+  return /Mac/i.test(platform) || /Macintosh|Mac OS X/i.test(ua);
 }
 
 export function isMacOS(): boolean {
   if (typeof navigator === "undefined") return false;
   return looksLikeMacOS(
-    navigator.platform || "",
+    userAgentDataPlatform(),
     navigator.userAgent || "",
-    navigator.maxTouchPoints,
+    navigator.maxTouchPoints ?? 0,
   );
 }
 
@@ -89,9 +94,9 @@ export function isHostOS(value: unknown): value is HostOS {
  * claims a native capability, because the webview cannot know what compiled in.
  */
 export function hostOSFromUserAgent(
-  platform = typeof navigator === "undefined" ? "" : navigator.platform || "",
+  platform = userAgentDataPlatform(),
   ua = typeof navigator === "undefined" ? "" : navigator.userAgent || "",
-  maxTouchPoints = typeof navigator === "undefined" ? 0 : navigator.maxTouchPoints,
+  maxTouchPoints = typeof navigator === "undefined" ? 0 : navigator.maxTouchPoints ?? 0,
 ): HostOS {
   // Classified from the arguments, never from the live `navigator`: a caller
   // that passes a platform/UA pair must get an answer about that pair.
@@ -99,9 +104,9 @@ export function hostOSFromUserAgent(
   // Order matters: "Windows NT" contains neither "Linux" nor "X11", but an
   // Android UA contains "Linux" while being neither a Windows nor a desktop
   // Linux host — and it is not a host GitPulse ships to, so it stays unknown.
-  if (/Win/.test(platform) || /Windows/.test(ua)) return "windows";
-  if (/Android/.test(ua)) return "unknown";
-  if (/Linux|X11/.test(platform) || /Linux|X11/.test(ua)) return "linux";
+  if (/Win/i.test(platform) || /Windows/i.test(ua)) return "windows";
+  if (/Android/i.test(platform) || /Android/i.test(ua)) return "unknown";
+  if (/Linux|X11/i.test(platform) || /Linux|X11/i.test(ua)) return "linux";
   return "unknown";
 }
 

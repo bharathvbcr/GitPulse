@@ -1,4 +1,6 @@
 import { disambiguateSuffixes } from "../codeintel/codeMap";
+import { hostOSFromUserAgent } from "../platform";
+import { hostPlatformNow } from "../stores/platformStore";
 
 export interface PathIdentityOptions {
   caseInsensitive: boolean;
@@ -7,15 +9,13 @@ export interface PathIdentityOptions {
 const CONTROL = /[\u0000-\u001F\u007F]/;
 
 export function isCaseInsensitiveFs(): boolean {
+  const os = hostPlatformNow().os;
+  if (os === "macos" || os === "windows") return true;
+  if (os === "linux") return false;
   if (typeof navigator !== "undefined") {
-    const platform = navigator.platform || "";
-    const ua = navigator.userAgent || "";
-    if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {
-      return true;
-    }
-    if (/Linux/i.test(platform) || /Linux/i.test(ua)) {
-      return false;
-    }
+    const uaOs = hostOSFromUserAgent();
+    if (uaOs === "macos" || uaOs === "windows") return true;
+    if (uaOs === "linux") return false;
   }
   if (typeof process !== "undefined" && typeof process.platform === "string") {
     return process.platform === "darwin" || process.platform === "win32";

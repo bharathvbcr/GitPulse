@@ -9,17 +9,22 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("Mac appearance boundary", () => {
   it.each([
-    ["MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 0, true],
+    ["macOS", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 0, true],
+    ["macOS", "", 0, true],
     ["", "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)", 0, true],
-    ["Win32", "Mozilla/5.0 (Windows NT 10.0)", 0, false],
-    ["Linux x86_64", "Mozilla/5.0 (X11; Linux x86_64)", 0, false],
+    ["Windows", "Mozilla/5.0 (Windows NT 10.0)", 0, false],
+    ["Linux", "Mozilla/5.0 (X11; Linux x86_64)", 0, false],
     ["iPhone", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)", 5, false],
     ["iPad", "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)", 5, false],
-    ["MacIntel", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 5, false],
+    ["macOS", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 5, false],
     ["", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", 5, false],
     ["", "", 0, false],
   ])("classifies %s / %s (%s touch points)", (platform, userAgent, maxTouchPoints, expected) => {
-    vi.stubGlobal("navigator", { platform, userAgent, maxTouchPoints });
+    vi.stubGlobal("navigator", {
+      userAgentData: platform ? { platform } : undefined,
+      userAgent,
+      maxTouchPoints,
+    });
     expect(isMacOS()).toBe(expected);
   });
 
@@ -32,7 +37,7 @@ describe("Mac appearance boundary", () => {
     // The Mac entrance is the dialog token (320 ms, was a literal 260) and the
     // exit is the 70 ms exit token (was 60); what stays Mac-specific is the
     // closer-to-full start scale.
-    vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, maxTouchPoints: 0 });
     const entrance = cardScale(null);
     expect(entrance.duration).toBe(DURATION_MS.slow);
     expect(entrance.duration).toBe(320);
@@ -44,7 +49,7 @@ describe("Mac appearance boundary", () => {
   });
 
   it("resolves reduced motion again for each Mac transition", () => {
-    vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, maxTouchPoints: 0 });
     let reduced = false;
     vi.stubGlobal("window", { matchMedia: () => ({ matches: reduced }) });
     expect(cardScale().duration).toBe(320);
@@ -56,7 +61,7 @@ describe("Mac appearance boundary", () => {
   });
 
   it("renders one decorative liquid selection per selected control, without duplicating its semantics", () => {
-    vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, maxTouchPoints: 0 });
     const body = render(ViewTabBar).body;
     // The switcher has two selections: the current view (aria-current) and,
     // beside it, its current section (a real tab, aria-selected). Each gets
@@ -70,7 +75,7 @@ describe("Mac appearance boundary", () => {
   });
 
   it("resolves liquid motion preferences when the transition starts, after the pill mounted", () => {
-    vi.stubGlobal("navigator", { platform: "MacIntel", maxTouchPoints: 0 });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "macOS" }, maxTouchPoints: 0 });
     let reduced = false;
     vi.stubGlobal("window", { matchMedia: () => ({ matches: reduced }) });
     const { duration } = liquidSelection();
@@ -84,7 +89,7 @@ describe("Mac appearance boundary", () => {
   });
 
   it("keeps the standard selection on other platforms", () => {
-    vi.stubGlobal("navigator", { platform: "Win32" });
+    vi.stubGlobal("navigator", { userAgentData: { platform: "Windows" } });
     const body = render(ViewTabBar).body;
     expect(body).not.toContain("gp-liquid-selection");
     expect(body.match(/aria-selected="true"/g)).toHaveLength(1);
