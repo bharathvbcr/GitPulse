@@ -96,6 +96,7 @@ pub mod storage;
 pub mod supervisor;
 pub mod syntax;
 pub mod sysload;
+#[cfg(feature = "task-sources")]
 pub mod task_source;
 pub mod tasks;
 pub mod teardown;
