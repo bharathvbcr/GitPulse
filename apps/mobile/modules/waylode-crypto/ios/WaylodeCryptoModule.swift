@@ -265,6 +265,74 @@ public final class WaylodeCryptoModule: Module {
             )
         }
 
+        AsyncFunction("verifyRevocationList") { (params: [String: Any]) throws -> Int in
+            guard
+                let revocationsJson = params["revocations_json"] as? String,
+                let minRevVersion = params["min_revocation_version"] as? Int,
+                minRevVersion >= 0,
+                let nowSec = params["now_sec"] as? Int64
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1008, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid verifyRevocationList parameters",
+                ])
+            }
+            let identityPub = try self.loadSharedKeychainSecret(account: Self.pinnedAccountIdentityPubAccount)
+            let verified = try WaylodeRustBridge.shared.verifyRevocationList(
+                revocationsJson: revocationsJson,
+                identityPubEd25519: identityPub,
+                minRevocationVersion: UInt64(minRevVersion),
+                nowSec: nowSec
+            )
+            return Int(verified)
+        }
+
+        AsyncFunction("getMinRevocationVersion") { (accountKey: String) -> Int in
+            let keychainAccount = "srl-min-version:\(accountKey)"
+            guard
+                let data = try? self.loadSharedKeychainSecret(account: keychainAccount),
+                let raw = String(data: data, encoding: .utf8),
+                let parsed = Int(raw),
+                parsed >= 0
+            else {
+                return 0
+            }
+            return parsed
+        }
+
+        AsyncFunction("setMinRevocationVersion") { (accountKey: String, version: Int) throws in
+            guard !accountKey.isEmpty, version >= 0 else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid min_revocation_version parameters",
+                ])
+            }
+            let keychainAccount = "srl-min-version:\(accountKey)"
+            let current: Int = {
+                guard
+                    let data = try? self.loadSharedKeychainSecret(account: keychainAccount),
+                    let raw = String(data: data, encoding: .utf8),
+                    let parsed = Int(raw),
+                    parsed >= 0
+                else {
+                    return 0
+                }
+                return parsed
+            }()
+            let next = max(current, version)
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: keychainAccount,
+                kSecAttrAccessGroup as String: Self.appGroup,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: Data(String(next).utf8),
+            ]
+            SecItemDelete(addQuery as CFDictionary)
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status))
+            }
+        }
+
         AsyncFunction("authenticateBiometricStepUp") { (reason: String, promise: Promise) in
             let context = LAContext()
             var authError: NSError?

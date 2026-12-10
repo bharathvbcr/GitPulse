@@ -7,7 +7,9 @@
 
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
-use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
+use crate::remote::revocations::{
+    fetch_revocation_list_from_relay, RevocationCache, TrustAnchorError, TrustAnchorProvider,
+};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,9 @@ pub const RECONNECT_BACKOFF_MIN: Duration = Duration::from_millis(250);
 
 /// Maximum reconnect backoff delay (`15s`).
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
+
+/// Default interval between periodic SRL refresh & staleness checks inside an active host tunnel.
+pub const DEFAULT_REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
@@ -405,6 +410,16 @@ impl HostNoiseManager {
         revoked
     }
 
+    /// Drops all active Noise sessions (used when failing closed on stale SRL).
+    pub fn clear_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
+    /// Returns the number of active paired Noise sessions.
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
     /// every active paired mobile session using `TunnelSession::encrypt`.
     pub fn broadcast_event(
@@ -446,17 +461,33 @@ impl HostNoiseManager {
     }
 
     /// Decrypts an inbound `GPTF` v1 [`OuterFrame`] from `frame.from_device`
-    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD).
+    /// via `TunnelSession::decrypt` (1024-bit sliding replay window + Poly1305 AEAD),
+    /// failing closed if `revocations` is stale past `DEFAULT_REVOCATION_STALE_TTL`.
     pub fn open_from_mobile(
         &mut self,
         frame: &OuterFrame,
         revocations: &RevocationCache,
+    ) -> Result<ControlPlaneEvent, ProtocolError> {
+        self.open_from_mobile_at(frame, revocations, now_unix_secs())
+    }
+
+    /// Deterministic timestamp variant of [`Self::open_from_mobile`].
+    pub fn open_from_mobile_at(
+        &mut self,
+        frame: &OuterFrame,
+        revocations: &RevocationCache,
+        now_secs: i64,
     ) -> Result<ControlPlaneEvent, ProtocolError> {
         if frame.v != GPTF_VERSION {
             return Err(ProtocolError::Malformed(format!(
                 "unsupported GPTF version {}",
                 frame.v
             )));
+        }
+        if revocations.is_stale(now_secs) {
+            return Err(ProtocolError::Expired(
+                "revocation list missing or stale past TTL; failing closed".into(),
+            ));
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
@@ -659,8 +690,36 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_refresh_interval(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        shutdown,
+        DEFAULT_REVOCATION_REFRESH_INTERVAL,
+    )
+    .await
+}
+
+/// Same as [`run_host_tunnel_once`] with an explicit periodic SRL refresh/staleness
+/// interval (used by tests to exercise TTL expiry without waiting 60 seconds).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_refresh_interval(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
     mut shutdown: watch::Receiver<bool>,
+    revocation_refresh_interval: Duration,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
         KeychainStatus::KeychainLocked { reason } => {
@@ -798,6 +857,12 @@ pub async fn run_host_tunnel_once(
         return TunnelSessionEnd::TransportError(err);
     }
 
+    let mut rev_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + revocation_refresh_interval,
+        revocation_refresh_interval,
+    );
+    rev_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -811,6 +876,60 @@ pub async fn run_host_tunnel_once(
                         },
                     );
                     return TunnelSessionEnd::Shutdown;
+                }
+            }
+            _ = rev_interval.tick() => {
+                match fetch_revocation_list_from_relay(
+                    &params.relay_url,
+                    &params.host_device_id,
+                    &seed,
+                )
+                .await
+                {
+                    Ok(list) => {
+                        let now_s = now_unix_secs();
+                        let mut rev = revocations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Err(err) = rev.update(list, now_s) {
+                            log::warn!(target: "wayloded", "periodic SRL update rejected: {err}");
+                        } else {
+                            let mut mgr = noise_mgr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let evicted = mgr.evict_revoked(&rev);
+                            if !evicted.is_empty() {
+                                log::info!(
+                                    target: "wayloded",
+                                    "evicted revoked Noise sessions: {evicted:?}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(target: "wayloded", "periodic SRL refresh failed: {err}");
+                    }
+                }
+                let is_stale = {
+                    let rev = revocations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rev.should_bypass_remote_holds(now_unix_secs())
+                };
+                if is_stale {
+                    noise_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear_sessions();
+                    let _ = ws_sink.send(Message::Close(None)).await;
+                    let _ = write_remote_approval_state(
+                        &params.state_dir,
+                        &RemoteApprovalState::ReleasedToNative {
+                            reason: "revocation_list_stale".into(),
+                            updated_at_ms: now_unix_ms(),
+                        },
+                    );
+                    return TunnelSessionEnd::RevocationStale;
                 }
             }
             maybe_out = async {
@@ -885,30 +1004,50 @@ pub async fn run_host_tunnel_once(
                                     }
                                 }
                                 RelayWireMessage::Frame(outer) => {
-                                    let opened = {
+                                    let (opened, stale_now) = {
                                         let rev = revocations
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         let mut mgr = noise_mgr
                                             .lock()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        mgr.open_from_mobile(&outer, &rev)
+                                        let res = mgr.open_from_mobile(&outer, &rev);
+                                        let stale = rev.should_bypass_remote_holds(now_unix_secs());
+                                        (res, stale)
                                     };
-                                    if let Ok(event) = opened {
-                                        if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
-                                            snapshot_seq += 1;
-                                            let _ = emit_inbox_snapshot(
-                                                &mut ws_sink,
-                                                &params.host_device_id,
-                                                snapshot_seq,
-                                                noise_mgr,
-                                                snapshot_provider,
-                                            )
-                                            .await;
+                                    match opened {
+                                        Ok(event) => {
+                                            if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
+                                                snapshot_seq += 1;
+                                                let _ = emit_inbox_snapshot(
+                                                    &mut ws_sink,
+                                                    &params.host_device_id,
+                                                    snapshot_seq,
+                                                    noise_mgr,
+                                                    snapshot_provider,
+                                                )
+                                                .await;
+                                            }
+                                            if let Some(tx) = inbound_tx {
+                                                let _ = tx.send((outer.from_device, event)).await;
+                                            }
                                         }
-                                        if let Some(tx) = inbound_tx {
-                                            let _ = tx.send((outer.from_device, event)).await;
+                                        Err(ProtocolError::Expired(_)) if stale_now => {
+                                            noise_mgr
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .clear_sessions();
+                                            let _ = ws_sink.send(Message::Close(None)).await;
+                                            let _ = write_remote_approval_state(
+                                                &params.state_dir,
+                                                &RemoteApprovalState::ReleasedToNative {
+                                                    reason: "revocation_list_stale".into(),
+                                                    updated_at_ms: now_unix_ms(),
+                                                },
+                                            );
+                                            return TunnelSessionEnd::RevocationStale;
                                         }
+                                        Err(_) => {}
                                     }
                                 }
                                 RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}

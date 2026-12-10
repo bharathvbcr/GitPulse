@@ -1891,3 +1891,262 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[test]
+fn open_from_mobile_rejects_frames_when_revocation_cache_is_stale() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, mob_x_secret, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x55u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(60));
+    rev_cache.update(rev_list, now).unwrap();
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 10);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs = NoiseHandshake::new_initiator_pinned(
+        &mob_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mob_session = init_hs.into_transport().unwrap();
+
+    let event = ControlPlaneEvent::Ping { ts_ms: 999 };
+    let wire_ct = mob_session
+        .encrypt(&serde_json::to_vec(&event).unwrap())
+        .unwrap();
+    let seq = mob_session.send_seq();
+    let frame = OuterFrame {
+        v: waylode_protocol::wire::GPTF_VERSION,
+        frame_id: format!("{stream_id}:{seq}"),
+        stream_id,
+        seq,
+        from_device: "mob-iphone-1".into(),
+        to_devices: vec!["host-mac-1".into()],
+        ttl_sec: 60,
+        class: FrameClass::Control,
+        ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(wire_ct),
+    };
+
+    // Past stale_ttl (now + 61s) -> MUST fail closed with ProtocolError::Expired.
+    let err = host_mgr
+        .open_from_mobile_at(&frame, &rev_cache, now + 61)
+        .unwrap_err();
+    assert!(
+        matches!(err, ProtocolError::Expired(_)),
+        "expected Expired on stale RevocationCache, got {err:?}"
+    );
+
+    // Within TTL (now + 10s) -> frame still decrypts cleanly.
+    assert_eq!(
+        host_mgr
+            .open_from_mobile_at(&frame, &rev_cache, now + 10)
+            .unwrap(),
+        event
+    );
+}
+
+#[tokio::test]
+async fn run_host_tunnel_once_closes_and_releases_holds_when_srl_becomes_stale_mid_tunnel() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, mob_x_secret, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x77u8; 32];
+    let host_x_secret = [0x88u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+
+    // Cache starts fresh with a 1-second stale TTL and an SRL valid for 1 hour.
+    let rev_list = issue_revocation_list(&identity_seed, 2, now - 5, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(1));
+    rev_cache.update(rev_list, now).unwrap();
+
+    // Establish an active mobile Noise session so we can prove it gets evicted on staleness.
+    let mut host_mgr = HostNoiseManager::new("host-stale-test", 1);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs = NoiseHandshake::new_initiator_pinned(
+        &mob_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    assert_eq!(host_mgr.session_count(), 1);
+
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+
+    // Local loopback WS server (returns 500 on HTTP GET /v1/identity/revocations so refresh fails).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let params = HostTunnelParams {
+        relay_url: format!("{}://{addr}", "ws"),
+        host_device_id: "host-stale-test".into(),
+        state_dir: dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+    let snapshot = StaticInboxSnapshotProvider::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let end = super::tunnel::run_host_tunnel_once_with_refresh_interval(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot,
+        None,
+        None,
+        shutdown_rx,
+        Duration::from_millis(250),
+    )
+    .await;
+
+    assert_eq!(end, TunnelSessionEnd::RevocationStale);
+    assert_eq!(
+        mgr_arc.lock().unwrap().session_count(),
+        0,
+        "stale tunnel must drop all active Noise sessions"
+    );
+    let state = read_remote_approval_state(dir.path()).unwrap();
+    assert!(
+        matches!(
+            state,
+            super::tunnel::RemoteApprovalState::ReleasedToNative { ref reason, .. }
+                if reason == "revocation_list_stale"
+        ),
+        "expected ReleasedToNative(revocation_list_stale), got {state:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn relay_supervisor_polls_srl_syncs_broker_keys_and_runs_tunnel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, _mob_x, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x33u8; 32];
+    let host_x_secret = [0x44u8; 32];
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+
+    let srl_v1 = issue_revocation_list(&identity_seed, 1, now - 30, now + 3600, vec![]).unwrap();
+    let srl_v1_json = serde_json::to_string(&srl_v1).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ws_connected_tx, mut ws_connected_rx) = watch::channel(false);
+
+    // Loopback server handling both HTTP GET /v1/identity/revocations and WS /v1/tunnel/ws.
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let srl_body = srl_v1_json.clone();
+            let ws_tx = ws_connected_tx.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 512];
+                let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                if head.starts_with("GET /v1/identity/revocations") {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        srl_body.len(),
+                        srl_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws_tx.send(true);
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let effective = super::config::EffectiveRelayConfig {
+        tier: Tier::Pro,
+        relay_url: format!("{}://{addr}", "ws"),
+        org_id: None,
+        remote_approval_policy: RemoteApprovalPolicy::StepUp,
+        pty_input_entitled: false,
+        keychain_access_group: super::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.into(),
+        workspace_roots: vec![],
+    };
+    let broker_keys = Arc::new(crate::alerts::approval_broker::TrustedApprovalKeyStore::new());
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let keys_for_check = Arc::clone(&broker_keys);
+    let sup_dir = dir.path().to_path_buf();
+    let sup_handle = tokio::spawn(async move {
+        super::run_relay_supervisor_with_broker_keys(
+            &sup_dir,
+            &effective,
+            &trust,
+            broker_keys,
+            &mut shutdown_rx,
+            Duration::from_secs(60),
+        )
+        .await
+    });
+
+    // Wait until the supervisor opens the live WS tunnel.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !*ws_connected_rx.borrow() {
+            ws_connected_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("relay supervisor must connect to WS tunnel after initial SRL fetch");
+
+    // TrustedApprovalKeyStore must now have IdentityKey + verified SRL installed!
+    assert_eq!(
+        keys_for_check.check_remote_readiness(now_secs()),
+        Ok(()),
+        "TrustedApprovalKeyStore should be synchronized with fetched SRL"
+    );
+    keys_for_check
+        .enroll_device_cert(mob_cert, now_secs())
+        .expect("enrolling valid mobile cert should succeed once SRL is synced");
+
+    let _ = shutdown_tx.send(true);
+    let exit_code = tokio::time::timeout(Duration::from_secs(5), sup_handle)
+        .await
+        .expect("supervisor should shut down cleanly")
+        .unwrap();
+    assert_eq!(exit_code, 0);
+    server.abort();
+}
