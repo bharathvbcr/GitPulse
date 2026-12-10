@@ -29,8 +29,8 @@ use crate::github::upstream::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -297,8 +297,6 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Writes `name` whole or not at all: a temp file in the same directory, then a
 /// rename, so a reader (or a second panic) never sees half a file.
 fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -309,26 +307,16 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
         ));
     }
     ensure_dir(dir)?;
-    let temp = dir.join(format!(
-        "{name}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        super::secure_file(&file)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, dir.join(name))
-    })();
-    written.map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        format!("write {name}: {error}")
-    })
+    crate::fs_entry::write_private_atomic(
+        &dir.join(name),
+        bytes,
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: false,
+            create_parent: false,
+        },
+    )
+    .map_err(|error| format!("write {name}: {error}"))
 }
 
 fn remove(dir: &Path, name: &str) -> Result<(), String> {

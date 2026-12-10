@@ -1484,7 +1484,16 @@ pub(crate) fn write_active_throttle(
 fn write_private_steward_file(config_dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let dir = config_dir.join(STEWARD_SUBDIR);
     crate::hooks::advisory_once::private_dir(&dir)?;
-    crate::hooks::advisory_once::write_private_atomic(&dir, name, bytes)
+    crate::fs_entry::write_private_atomic(
+        &dir.join(name),
+        bytes,
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: false,
+            create_parent: false,
+        },
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The processes this GitPulse put (or let inherit) into background priority,

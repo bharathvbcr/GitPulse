@@ -606,7 +606,6 @@ pub(crate) fn write_private_file_atomic(
     bytes: &[u8],
     label: &str,
 ) -> Result<(), String> {
-    use std::io::Write as _;
     let dir = path
         .parent()
         .ok_or_else(|| format!("{label} has no parent directory."))?;
@@ -622,38 +621,16 @@ pub(crate) fn write_private_file_atomic(
             return Err(format!("Refusing to overwrite symlinked {label}."));
         }
     }
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand)
-        .map_err(|_| format!("Could not generate random temp suffix for {label}."))?;
-    let suffix: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("state");
-    let tmp = dir.join(format!(".{file_name}.{suffix}.tmp"));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options
-        .open(&tmp)
-        .map_err(|e| format!("Could not create temp file for {label}: {e}"))?;
-    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not write {label}: {e}"));
-    }
-    drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not save {label}: {e}"));
-    }
-    #[cfg(unix)]
-    if let Ok(parent_fd) = std::fs::File::open(dir) {
-        let _ = parent_fd.sync_all();
-    }
-    Ok(())
+    crate::fs_entry::write_private_atomic(
+        path,
+        bytes,
+        crate::fs_entry::PrivateWriteOptions {
+            sync_file: true,
+            sync_parent: true,
+            create_parent: false,
+        },
+    )
+    .map_err(|e| format!("Could not save {label}: {e}"))
 }
 
 pub fn save_cloud_vms_config_in_dir(
