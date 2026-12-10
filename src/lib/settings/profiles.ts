@@ -19,10 +19,9 @@ import { COMMIT_PANE_BOUNDS, clampPaneHeight } from "../ui/paneHeight";
 import { clampSidebarWidth } from "../sidebar/metrics";
 import type { SidebarLayout } from "../sidebar/layoutStore";
 import type { ThemePreference } from "../stores/themeStore";
-import { isPanelMode, type PanelModes } from "../ui/panelMode";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
-import { DEFAULT_PANEL_MODES, isPanelMode, sanitizePanelModes } from "../ui/panelModeConfig";
+import { DEFAULT_PANEL_MODES, isPanelMode, sanitizePanelModes, type PanelModes } from "../ui/panelModeConfig";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
