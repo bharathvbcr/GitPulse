@@ -2796,7 +2796,6 @@ pub fn serve_gate(cwd: &str, command: &str) -> Result<Value, String> {
 const GATE_APP_DEADLINE: Duration = Duration::from_millis(750);
 
 /// An id no other request of this machine carries, for the app to echo back.
-#[cfg(target_os = "macos")]
 fn mailbox_id(kind: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -3260,18 +3259,18 @@ fn scanned_by_app(root: &str, target: &str) -> Result<CollisionRisk, String> {
 /// Under test it is the one a test registered for exactly this repository, and
 /// otherwise none: a test of the hook must not reach a GitPulse the developer
 /// has running, and parallel tests must not reach each other's.
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 fn scan_profile(_root: &str) -> Option<PathBuf> {
     crate::tool_config::default_config_dir()
 }
 
-#[cfg(all(target_os = "macos", test))]
+#[cfg(test)]
 fn scan_profile(root: &str) -> Option<PathBuf> {
     test_apps::profile_for(root)
 }
 
-/// Which temporary profile answers collision scans for which repository.
-#[cfg(all(target_os = "macos", test))]
+/// Which temporary profile answers app-IPC requests for which repository.
+#[cfg(test)]
 mod test_apps {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -6210,13 +6209,29 @@ fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str)
 /// its budget. A budget that runs out abandons the worker but cannot make it
 /// consume anything later, so the messages are still pending and the next hook
 /// call delivers them: a human-confirmed message has no copy on the bus.
+fn is_turn_start_boundary(input: &HookInput) -> bool {
+    match input.hook_event_name.as_str() {
+        "UserPromptSubmit" => true,
+        "PreInvocation" => input.invocation_num.unwrap_or(1) <= 1,
+        "beforeSubmitPrompt" => input.is_cursor,
+        _ => false,
+    }
+}
+
 pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
+    // Cursor's `beforeSubmitPrompt` cannot inject `additional_context` (it can
+    // only allow or block), so it must not claim pending peer-inbox messages.
+    // It still marks the start of a user turn for turn checkpoints.
+    if input.is_cursor && input.hook_event_name == "beforeSubmitPrompt" {
+        let _ = turn_checkpoint::at_turn_start(input);
+        return HookOutput::silent();
+    }
     let owned = input.clone();
     let output = deliver_within(PEER_INBOX_BUDGET, input, move || {
         peer_inbox_in_default(&owned)
     });
     let output = split_notice::attach(output, input);
-    if input.hook_event_name == "UserPromptSubmit" {
+    if is_turn_start_boundary(input) {
         let _ = turn_checkpoint::at_turn_start(input);
     }
     output

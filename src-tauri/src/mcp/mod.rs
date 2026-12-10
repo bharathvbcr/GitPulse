@@ -2357,6 +2357,26 @@ tool_args! {
 }
 
 tool_args! {
+    struct TurnCheckpointRecordArgs {
+        repo_path: String = repo_spec(),
+        event: String = Spec::one_of(
+            "Turn boundary kind to record",
+            &["turn_start", "turn_end"],
+        ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional agent session or conversation identifier",
+            1,
+            256,
+        ),
+        label: Option<String> = Spec::chars(
+            "Optional short label for the checkpoint (redacted and bounded)",
+            1,
+            200,
+        ),
+    }
+}
+
+tool_args! {
     struct CheckpointRestoreArgs {
         repo_path: String = repo_spec(),
         checkpoint_ref: Option<String> = Spec::bytes(
@@ -4945,6 +4965,24 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
+        mutating_tool(
+            "waylode_turn_checkpoint_record",
+            "Record a turn checkpoint at a turn boundary",
+            "Policy-gated turn-boundary checkpoint capture for agents without native prompt-submit hooks (such as standalone Codex CLI). Enforces repository trust and `turn_checkpoints.enabled`, and forwards `RecordTurnCheckpoint` over the authenticated local IPC mailbox to the running Waylode desktop app (never writes Git refs or ledger rows from the MCP process).",
+            TurnCheckpointRecordArgs::properties(),
+            &TurnCheckpointRecordArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "outcome": { "type": "string" },
+                    "reason": { "type": ["string", "null"] },
+                    "checkpoint": { "type": ["object", "null"] }
+                },
+                "required": ["ok", "outcome"]
+            }),
+            false,
+        ),
         destructive_tool(
             "waylode_checkpoint_restore",
             "Restore a turn checkpoint or undo a Git op snapshot",
@@ -5200,7 +5238,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_turn_checkpoint_record, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7257,6 +7295,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
+        "waylode_turn_checkpoint_record" => handle_turn_checkpoint_record(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
@@ -7402,6 +7441,71 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
 /// What a read or a write of a task that must already exist says when this
 /// machine has no board.
 const NO_BOARD: &str = "GitPulse has no task board on this machine yet: nothing has been filed.";
+
+/// `waylode_turn_checkpoint_record`: policy-gated turn boundary capture for
+/// standalone agents without native prompt-submit hooks (e.g. standalone Codex
+/// CLI). Enforces repository trust and `turn_checkpoints.enabled`, and forwards
+/// `Request::RecordTurnCheckpoint` to the running Waylode desktop app over its
+/// authenticated local IPC mailbox so the MCP process never writes Git refs or
+/// ledger rows directly.
+fn handle_turn_checkpoint_record(a: TurnCheckpointRecordArgs) -> Result<Value, String> {
+    let profile = crate::tool_config::default_config_dir()
+        .ok_or_else(|| "Waylode profile directory could not be resolved".to_string())?;
+    handle_turn_checkpoint_record_in(a, &profile)
+}
+
+fn handle_turn_checkpoint_record_in(
+    a: TurnCheckpointRecordArgs,
+    profile_dir: &std::path::Path,
+) -> Result<Value, String> {
+    let repo_path = std::path::Path::new(&a.repo_path);
+    crate::repository_trust::require(repo_path).map_err(|e| e.message().to_string())?;
+    if !crate::tool_config::turn_checkpoint_settings_in(profile_dir).enabled {
+        return Ok(json!({
+            "ok": true,
+            "outcome": "skipped",
+            "reason": "turn checkpoints are off: turn_checkpoints.enabled is not set",
+            "checkpoint": Value::Null,
+        }));
+    }
+    let root = crate::engine::git_cli::find_git_root(repo_path)
+        .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
+    let label = a.label.as_deref().map(|raw| {
+        let line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        crate::ledger::redact::text(line)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(crate::engine::turn_checkpoint::MAX_LABEL_CHARS)
+            .collect::<String>()
+    });
+    let request = crate::desktop::instance::Request::RecordTurnCheckpoint {
+        id: format!("mcp-turn-{}", crate::ledger::ids::now_millis()),
+        cwd: root.to_string_lossy().into_owned(),
+        session_id: a.session_id.filter(|s| !s.trim().is_empty()),
+        event: a.event,
+        label: label.filter(|l| !l.is_empty()),
+    };
+    let deadline = std::time::Duration::from_millis(1000);
+    let owner = crate::desktop::instance::reach_owner(profile_dir, deadline).ok_or_else(|| {
+        "no Waylode desktop app is running to record the turn checkpoint".to_string()
+    })?;
+    let reply = owner.record_turn_checkpoint(&request, deadline)?;
+    let outcome = reply
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let reason = reply
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(json!({
+        "ok": true,
+        "outcome": outcome,
+        "reason": reason,
+        "checkpoint": reply,
+    }))
+}
 
 /// `waylode_turn_checkpoints`: the worktree's checkpoint list, or one
 /// checkpoint's bounded patch. A read that could not run says `ok: false` and
@@ -9651,6 +9755,7 @@ mod tests {
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
                             | "waylode_stack_restack"
+                            | "waylode_turn_checkpoint_record"
                             | "waylode_checkpoint_restore"
                             | "waylode_inbox_post"
                             | "waylode_inbox_withdraw"
@@ -15670,6 +15775,7 @@ mod tests {
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
+            ("waylode_turn_checkpoint_record", TurnCheckpointRecordArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
             ("waylode_codeintel_search", SearchArgs),
@@ -15772,6 +15878,7 @@ mod tests {
                 ("waylode_change_context", ChangeContextArgs),
                 ("waylode_ledger_events", LedgerEventsArgs),
                 ("waylode_turn_checkpoints", TurnCheckpointsArgs),
+                ("waylode_turn_checkpoint_record", TurnCheckpointRecordArgs),
                 ("waylode_task_view", TaskViewArgs),
                 ("waylode_add_task", AddTaskArgs),
                 ("waylode_import_tasks", ImportTasksArgs),
@@ -18403,6 +18510,89 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn turn_checkpoint_record_enforces_trust_setting_and_forwards_over_mailbox() {
+        use crate::procguard::LockedSpawn as _;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_ok = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status_locked()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git_ok(&["init", "-q", "-b", "main"]);
+        git_ok(&["config", "user.name", "t"]);
+        git_ok(&["config", "user.email", "t@t"]);
+        git_ok(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("file.txt"), "v1\n").unwrap();
+        git_ok(&["add", "file.txt"]);
+        git_ok(&["commit", "-q", "-m", "init"]);
+        let root = std::fs::canonicalize(&repo).unwrap();
+        let repo_str = root.to_string_lossy().into_owned();
+
+        let profile = tempfile::tempdir().unwrap();
+        std::fs::write(
+            profile.path().join("tools.json"),
+            r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let args = |event: &str| TurnCheckpointRecordArgs {
+            repo_path: repo_str.clone(),
+            event: event.to_string(),
+            session_id: Some("codex-sess-1".into()),
+            label: Some("codex boundary".into()),
+        };
+
+        // 1. Untrusted repository is refused.
+        let err = handle_turn_checkpoint_record_in(args("turn_start"), profile.path())
+            .expect_err("untrusted repo must be refused");
+        assert!(!err.is_empty());
+
+        // 2. Trusted repository with setting off skips cleanly without IPC.
+        crate::test_support::trust_repo(&root);
+        let disabled_profile = tempfile::tempdir().unwrap();
+        std::fs::write(
+            disabled_profile.path().join("tools.json"),
+            r#"{"version":1,"turn_checkpoints":{"enabled":false}}"#,
+        )
+        .unwrap();
+        let skipped = handle_turn_checkpoint_record_in(args("turn_start"), disabled_profile.path())
+            .expect("disabled setting skips cleanly");
+        assert_eq!(skipped["ok"], true);
+        assert_eq!(skipped["outcome"], "skipped");
+
+        // 3. Trusted + enabled forwards Request::RecordTurnCheckpoint over IPC mailbox.
+        let crate::desktop::instance::Claim::Primary(owner) =
+            crate::desktop::instance::claim(profile.path(), std::time::Duration::from_secs(2))
+        else {
+            panic!("expected primary mailbox claim");
+        };
+        owner.attach_turn_checkpointer(std::sync::Arc::new(|req| {
+            crate::engine::turn_checkpoint::serve_turn_checkpoint_with(req, &|| true)
+        }));
+
+        std::fs::write(root.join("file.txt"), "v2\n").unwrap();
+        let recorded = handle_turn_checkpoint_record_in(args("turn_start"), profile.path())
+            .expect("turn_start forwarded and recorded");
+        assert_eq!(recorded["ok"], true);
+        assert_eq!(recorded["outcome"], "captured");
+
+        std::fs::write(root.join("file.txt"), "v3\n").unwrap();
+        let recorded_end = handle_turn_checkpoint_record_in(args("turn_end"), profile.path())
+            .expect("turn_end forwarded and recorded");
+        assert_eq!(recorded_end["ok"], true);
+        assert_eq!(recorded_end["outcome"], "captured");
+
+        let listed = crate::engine::turn_checkpoint::list_turn_checkpoints(&repo_str, 10).unwrap();
+        assert_eq!(listed.entries.len(), 2, "{:?}", listed.entries);
+        owner.shutdown();
     }
 }
 

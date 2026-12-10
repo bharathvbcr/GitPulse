@@ -1024,8 +1024,6 @@ fn gitpulse_state_nested_repos_and_symlinked_ignores_are_counted_not_captured() 
 
 // ── the app handler and the mailbox ──────────────────────────────────────────
 
-// The handler and its requests exist on macOS only (`desktop::instance`).
-#[cfg(target_os = "macos")]
 fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
     crate::desktop::instance::Request::RecordTurnCheckpoint {
         id: "turn-test-1".into(),
@@ -1038,12 +1036,10 @@ fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
 
 /// The handler with the setting on, without reading the developer's real
 /// `tools.json`.
-#[cfg(target_os = "macos")]
 fn serve_on(request: &crate::desktop::instance::Request) -> Result<serde_json::Value, String> {
     serve_turn_checkpoint_with(request, &|| true)
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_app_refuses_to_capture_when_the_setting_is_off() {
     let dir = init();
@@ -1086,7 +1082,6 @@ fn the_app_refuses_to_capture_when_the_setting_is_off() {
     assert_eq!(reply["outcome"], "captured", "{reply}");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
     let dir = init();
@@ -1143,7 +1138,6 @@ fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
         .contains("unborn"));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn an_unknown_event_is_refused_by_the_handler() {
     let dir = init();
@@ -1168,12 +1162,9 @@ fn an_unknown_event_is_refused_by_the_handler() {
     assert!(oversized.validate().is_err());
 }
 
-#[cfg(target_os = "macos")]
 mod mailbox {
     use super::*;
-    use crate::desktop::instance::{claim, reach_owner, Claim, SOCKET_FILE};
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
+    use crate::desktop::instance::{claim, reach_owner, Claim};
     use std::sync::Arc;
 
     fn primary(profile: &Path) -> crate::desktop::instance::Primary {
@@ -1223,8 +1214,12 @@ mod mailbox {
     /// The other mixed-version direction: an owner that does not know the
     /// request's `kind` (an older app) refuses the frame with an answer, does
     /// not hang, and keeps serving what it does know.
+    #[cfg(unix)]
     #[test]
     fn an_owner_that_does_not_know_the_kind_refuses_without_hanging_or_dying() {
+        use crate::desktop::instance::SOCKET_FILE;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
         let profile = tempfile::tempdir().unwrap();
         let owner = primary(profile.path());
         owner.attach_turn_checkpointer(Arc::new(serve_on));
