@@ -1112,7 +1112,9 @@
     </div>
     <details class="mt-1">
       <summary class="cursor-pointer text-micro text-textMuted">Diagnostics</summary>
-      <pre class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
+      <!-- Justified: keyboard-scrollable diagnostics log region (WCAG 2.2 SC 2.1.1). -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <pre tabindex="0" role="region" aria-label="Firebase diagnostics" class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
     </details>
   {/if}
 </section>

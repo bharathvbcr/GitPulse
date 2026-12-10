@@ -2100,7 +2100,16 @@
           </div>
         </div>
       {:else if sourceLines.length > 0}
-        <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
+        <VirtualList
+          items={sourceLines}
+          contentWidth
+          bind:scrollTop={sourceScrollTop}
+          rowHeight={rowHeight("coverageSource", $densityStore)}
+          overscan={15}
+          focusable
+          ariaLabel={selectedPath ? `Coverage source for ${selectedPath}` : "Coverage source"}
+          class="flex-1 min-h-0"
+        >
           {#snippet row(line, index)}
             {#if line !== undefined}
               {@const hits = hitMap.get(index + 1)}
