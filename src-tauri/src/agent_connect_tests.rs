@@ -1352,3 +1352,52 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         fx.bundle.join("waylode-hook")
     );
 }
+
+#[test]
+fn connect_plan_includes_guard_coverage_for_all_five_hosts_including_grok() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let none = |_name: &str| None;
+    let plan = build_plan(&env(&fx, &runner, &none));
+
+    let agents: Vec<&str> = plan.host_guards.iter().map(|g| g.agent.as_str()).collect();
+    assert_eq!(
+        agents,
+        vec!["claude", "codex", "cursor", "antigravity", "grok"]
+    );
+
+    let find = |guards: &[HostGuardCoverage], key: &str| {
+        guards.iter().find(|g| g.agent == key).unwrap().clone()
+    };
+
+    for key in ["claude", "codex", "cursor"] {
+        let g = find(&plan.host_guards, key);
+        assert_eq!(g.status, HostGuardStatus::HookGated, "{key}");
+        assert_eq!(g.badge, "Hook-gated", "{key}");
+        assert_eq!(g.gating_label, "hook_gated", "{key}");
+        assert!(g.gated, "{key}");
+    }
+
+    let agy_locked = find(&plan.host_guards, "antigravity");
+    assert_eq!(agy_locked.status, HostGuardStatus::CanaryGated);
+    assert_eq!(agy_locked.badge, "Canary-gated (Ungated)");
+    assert_eq!(agy_locked.gating_label, "ungated");
+    assert!(!agy_locked.gated);
+
+    let grok = find(&plan.host_guards, "grok");
+    assert_eq!(grok.status, HostGuardStatus::Ungated);
+    assert_eq!(grok.badge, "Ungated");
+    assert_eq!(grok.gating_label, "ungated");
+    assert!(!grok.gated);
+    assert!(grok.reason.contains("PreToolUse"));
+
+    // When Antigravity IDE > 2.32.1 passes the passthrough canary, badge upgrades cleanly.
+    let unlocked_caps = crate::workbench::agy_plugin::runtime_capabilities(Some("2.33.0"), true);
+    let unlocked_guards = build_host_guards(&unlocked_caps);
+    let agy_unlocked = find(&unlocked_guards, "antigravity");
+    assert_eq!(agy_unlocked.status, HostGuardStatus::CanaryGated);
+    assert_eq!(agy_unlocked.badge, "Canary-gated");
+    assert_eq!(agy_unlocked.gating_label, "canary_gated");
+    assert!(agy_unlocked.gated);
+    assert!(agy_unlocked.reason.contains("2.33.0"));
+}

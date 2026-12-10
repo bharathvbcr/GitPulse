@@ -603,8 +603,9 @@ pub struct LaunchOptions<'a> {
     pub setting_sources: Option<&'a str>,
     /// The user's model choice for this launcher, if they made one.
     pub model: Option<&'a ModelChoice>,
-    /// The `gitpulse-hook` binary to run as this launch's PreToolUse hook,
-    /// when the launch is to carry it (see [`claude_hook`]). Claude Code only.
+    /// The `waylode-hook` binary to run as this launch's PreToolUse hook,
+    /// when the launch is to carry it (see [`claude_hook`]). Supported for
+    /// Claude Code (`--settings`) and Codex (`-c`).
     pub hook: Option<&'a Path>,
 }
 
@@ -633,9 +634,15 @@ pub(crate) fn launch_flags(
         flags.extend(model);
         merge_claude_settings(&mut flags, settings)?;
     }
-    if let (Some(binary), "claude") = (options.hook, provider) {
-        let hooks = claude_hook::settings_hooks(binary)?;
-        merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+    match (options.hook, provider) {
+        (Some(binary), "claude") => {
+            let hooks = claude_hook::settings_hooks(binary)?;
+            merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+        }
+        (Some(binary), "codex") => {
+            flags.extend(claude_hook::codex_launch_flags(binary)?);
+        }
+        _ => {}
     }
     Ok(flags)
 }
@@ -4022,13 +4029,25 @@ mod hook_launch_tests {
     }
 
     #[test]
-    fn only_claude_takes_the_hook() {
+    fn only_claude_takes_settings_flag_and_codex_takes_config_override_hooks() {
         for provider in ["codex", "grok", "agy"] {
             let flags = launch_flags(provider, &with_hook(false)).unwrap();
             assert!(
                 !flags.iter().any(|f| f == "--settings"),
                 "{provider}: {flags:?}"
             );
+        }
+        let codex_flags = launch_flags("codex", &with_hook(false)).unwrap();
+        assert!(codex_flags.contains(&"features.codex_hooks=true".to_owned()));
+        let pre_tool_use = codex_flags
+            .iter()
+            .find(|f| f.starts_with("hooks.PreToolUse="))
+            .expect("codex must receive hooks.PreToolUse");
+        assert!(pre_tool_use.contains("collision-guard"), "{pre_tool_use}");
+        assert!(pre_tool_use.contains("command-gate"), "{pre_tool_use}");
+        for provider in ["grok", "agy"] {
+            let flags = launch_flags(provider, &with_hook(false)).unwrap();
+            assert!(flags.is_empty(), "{provider}: {flags:?}");
         }
     }
 

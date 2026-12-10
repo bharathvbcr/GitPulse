@@ -23,6 +23,7 @@
     getAgentConnectPlan,
     type ConnectPlan,
     type ConnectResult,
+    type HostGuardCoverage,
   } from "../tools/agentConnect";
 
   let { active = true }: { active?: boolean } = $props();
@@ -97,6 +98,26 @@
     return results.find((r) => r.id === id);
   }
 
+  function guardFor(agent: string | null): HostGuardCoverage | undefined {
+    if (!agent || !plan?.host_guards) return undefined;
+    return plan.host_guards.find((g) => g.agent === agent);
+  }
+
+  function unlistedHostGuards(current: ConnectPlan): HostGuardCoverage[] {
+    const registered = new Set(
+      current.actions
+        .filter((a) => a.kind === "register" && a.agent)
+        .map((a) => a.agent as string),
+    );
+    return (current.host_guards ?? []).filter((g) => !registered.has(g.agent));
+  }
+
+  function guardBadgeClass(guard: HostGuardCoverage): string {
+    return guard.gated
+      ? "shrink-0 rounded border border-ok/35 bg-ok/10 px-1.5 py-0.5 font-mono text-micro text-ok"
+      : "shrink-0 rounded border border-warn/35 bg-warn/10 px-1.5 py-0.5 font-mono text-micro text-warn";
+  }
+
   $effect(() => {
     if (active && !loaded) void refresh();
   });
@@ -130,21 +151,33 @@
         No Claude Code, Codex, Cursor, or Antigravity config was found on this machine. Copy the setup prompt and give it to your agent instead.
       </p>
     {/if}
-    {#if plan.actions.length > 0}
+    {#if plan.actions.length > 0 || (plan.host_guards?.length ?? 0) > 0}
+      {@const extraGuards = unlistedHostGuards(plan)}
       <ul class="space-y-1.5">
         {#each plan.actions as action (action.id)}
           {@const result = resultFor(action.id)}
+          {@const guard = action.kind === "register" ? guardFor(action.agent) : undefined}
           <li class="rounded-xl bg-background/60 p-2 text-micro leading-snug" data-testid="connect-action">
-            <span class="flex items-center gap-1.5">
-              {#if action.state === "blocked" || (result && !result.ok)}
-                <AlertTriangle size={11} class="text-warn shrink-0" />
-              {:else if action.state === "done"}
-                <Check size={11} class="text-ok shrink-0" />
+            <span class="flex items-center justify-between gap-2">
+              <span class="flex min-w-0 items-center gap-1.5">
+                {#if action.state === "blocked" || (result && !result.ok) || (guard && !guard.gated)}
+                  <AlertTriangle size={11} class="text-warn shrink-0" />
+                {:else if action.state === "done"}
+                  <Check size={11} class="text-ok shrink-0" />
+                {/if}
+                <span class="text-textPrimary text-meta truncate font-medium">{action.title}</span>
+              </span>
+              {#if guard}
+                <span class={guardBadgeClass(guard)} data-testid="host-guard-badge" data-agent={guard.agent}>
+                  {guard.badge}
+                </span>
               {/if}
-              <span class="text-textPrimary text-meta font-medium">{action.title}</span>
             </span>
             <span class="text-textMuted block font-mono break-all opacity-80">{action.target}</span>
             <span class="text-textMuted block">{action.detail}</span>
+            {#if guard}
+              <span class="text-textMuted block" data-testid="host-guard-reason">{guard.reason}</span>
+            {/if}
             {#if action.commands.length > 0}
               <!-- Lines for the user to run; Connect never runs them. -->
               <span class="mt-1 flex items-start gap-1.5" data-testid="connect-commands">
@@ -166,6 +199,24 @@
             {#if result}
               <span class={result.ok ? "text-ok block" : "text-warn block"} data-testid="connect-result">{result.message}</span>
             {/if}
+          </li>
+        {/each}
+        {#each extraGuards as guard (guard.agent)}
+          <li class="rounded-xl bg-background/60 p-2 text-micro leading-snug" data-testid="host-guard-row" data-agent={guard.agent}>
+            <span class="flex items-center justify-between gap-2">
+              <span class="flex min-w-0 items-center gap-1.5">
+                {#if guard.gated}
+                  <Check size={11} class="text-ok shrink-0" />
+                {:else}
+                  <AlertTriangle size={11} class="text-warn shrink-0" />
+                {/if}
+                <span class="text-textPrimary text-meta truncate font-medium">{guard.label}</span>
+              </span>
+              <span class={guardBadgeClass(guard)} data-testid="host-guard-badge" data-agent={guard.agent}>
+                {guard.badge}
+              </span>
+            </span>
+            <span class="text-textMuted block" data-testid="host-guard-reason">{guard.reason}</span>
           </li>
         {/each}
       </ul>

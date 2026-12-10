@@ -53,6 +53,9 @@ pub async fn cmd_terminal_spawn(
         // `async fn` doing either parks a Tauri async-runtime worker.
         let defaults = crate::tool_config::agent_defaults();
         let sources = defaults.claude_setting_sources_arg();
+        // Inject launch-time PreToolUse guard hooks for supported hosts
+        // (Claude Code via `--settings`, Codex via `-c` config overrides) even
+        // when the user's profile has not enabled the Waylode plugin manually.
         let hook = match program.as_deref() {
             Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
