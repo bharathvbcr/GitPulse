@@ -4192,12 +4192,31 @@ fn peer_provably_dead(p: &PeerRecord) -> bool {
 
 /// Computes default runtime capabilities for a peer when none were explicitly published.
 pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
+    default_capabilities_for_peer_with(
+        peer,
+        crate::workbench::agy_plugin::is_pre_tool_use_canary_enabled(),
+    )
+}
+
+/// [`default_capabilities_for_peer`] parameterized over whether the Antigravity
+/// `PreToolUse` canary is unlocked.
+pub fn default_capabilities_for_peer_with(
+    peer: &PeerRecord,
+    agy_canary_enabled: bool,
+) -> PeerCapabilities {
     let provider = canonical_provider(&peer.provider);
     if provider == "agy" {
         PeerCapabilities {
             supports_idle_wake: false,
-            ungated: true,
-            gating_label: Some(crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED.to_string()),
+            ungated: !agy_canary_enabled,
+            gating_label: Some(
+                if agy_canary_enabled {
+                    crate::workbench::agy_plugin::AGY_GATING_LABEL_CANARY
+                } else {
+                    crate::workbench::agy_plugin::AGY_GATING_LABEL_UNGATED
+                }
+                .to_string(),
+            ),
             idle_wake_label: Some(
                 crate::workbench::agy_plugin::AGY_IDLE_WAKE_LABEL_QUEUED.to_string(),
             ),
@@ -4211,6 +4230,19 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
             gating_label: Some("hook_gated".to_string()),
             idle_wake_label: Some(if idle_wake {
                 "asyncRewake".to_string()
+            } else {
+                "Queued (next turn)".to_string()
+            }),
+            max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
+        }
+    } else if matches!(provider.as_str(), "codex" | "cursor") {
+        let idle_wake = peer.auto_wake || peer.surface == "managed";
+        PeerCapabilities {
+            supports_idle_wake: idle_wake,
+            ungated: false,
+            gating_label: Some("hook_gated".to_string()),
+            idle_wake_label: Some(if idle_wake {
+                "Managed wake".to_string()
             } else {
                 "Queued (next turn)".to_string()
             }),
@@ -12518,5 +12550,59 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[test]
+    fn default_capabilities_distinguish_hook_gated_canary_gated_and_ungated_peers() {
+        let make_peer = |provider: &str, surface: &str| PeerRecord {
+            peer_id: format!("{provider}:p1"),
+            provider: provider.to_string(),
+            surface: surface.to_string(),
+            provider_session_id: None,
+            terminal_session_id: None,
+            run_id: None,
+            worktree_path: "/tmp/wt".to_string(),
+            branch: Some("main".to_string()),
+            role: None,
+            turn_state: "running".to_string(),
+            auto_wake: false,
+            pid: None,
+            proc_start_ns: None,
+            proc_identity: None,
+            transcript_path: None,
+            updated_at_ms: 0,
+            capabilities: None,
+            skills: Vec::new(),
+            status_note: None,
+            model: None,
+            availability: None,
+            current_task_id: None,
+            current_task_summary: None,
+            workspace_paths: Vec::new(),
+            artifact_dir: None,
+        };
+
+        for provider in ["claude", "codex", "cursor"] {
+            let caps = default_capabilities_for_peer_with(&make_peer(provider, "terminal"), false);
+            assert!(!caps.ungated, "{provider} should be gated");
+            assert_eq!(
+                caps.gating_label.as_deref(),
+                Some("hook_gated"),
+                "{provider}"
+            );
+        }
+
+        let agy_locked = default_capabilities_for_peer_with(&make_peer("agy", "ide"), false);
+        assert!(agy_locked.ungated);
+        assert_eq!(agy_locked.gating_label.as_deref(), Some("ungated"));
+
+        let agy_unlocked =
+            default_capabilities_for_peer_with(&make_peer("antigravity", "ide"), true);
+        assert!(!agy_unlocked.ungated);
+        assert_eq!(agy_unlocked.gating_label.as_deref(), Some("canary_gated"));
+
+        let grok = default_capabilities_for_peer_with(&make_peer("grok", "terminal"), true);
+        assert!(grok.ungated);
+        assert_eq!(grok.gating_label.as_deref(), Some("ungated"));
     }
 }

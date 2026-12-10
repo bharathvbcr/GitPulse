@@ -421,6 +421,103 @@ fn first_non_empty(candidates: impl IntoIterator<Item = String>) -> String {
         .unwrap_or_default()
 }
 
+fn normalize_tool_name(host: HostKind, raw: String) -> String {
+    if host == HostKind::Antigravity {
+        return raw;
+    }
+    match raw.as_str() {
+        "Shell" | "run_terminal_cmd" | "shell" | "shell_command" | "exec_command"
+        | "local_shell" => "Bash".to_string(),
+        "StrReplace" | "apply_patch" | "edit_file" => "Edit".to_string(),
+        "write_file" => "Write".to_string(),
+        _ => raw,
+    }
+}
+
+fn command_from_array(arr: &[Value]) -> String {
+    let words: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    if words.is_empty() || words.len() != arr.len() {
+        return String::new();
+    }
+    if words.len() == 3 {
+        let shell = Path::new(words[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(words[0]);
+        if matches!(shell, "sh" | "bash" | "zsh" | "dash" | "ksh")
+            && matches!(words[1], "-c" | "-lc" | "-ic")
+        {
+            return words[2].to_string();
+        }
+    }
+    words.join(" ")
+}
+
+fn extract_command_value(tool_input: Option<&Value>) -> String {
+    let Some(input) = tool_input else {
+        return String::new();
+    };
+    if let Some(cmd) = input.get("command") {
+        if let Some(s) = cmd.as_str().filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+        if let Some(arr) = cmd.as_array() {
+            let extracted = command_from_array(arr);
+            if !extracted.is_empty() {
+                return extracted;
+            }
+        }
+    }
+    let cmd = string_at(Some(input), "cmd");
+    if !cmd.is_empty() {
+        return cmd;
+    }
+    if let Some(arr) = input.get("argv").and_then(Value::as_array) {
+        return command_from_array(arr);
+    }
+    String::new()
+}
+
+fn extract_patch_target_path(tool_input: Option<&Value>) -> String {
+    let Some(input) = tool_input else {
+        return String::new();
+    };
+    let patch_text = if let Some(s) = input.as_str() {
+        s.to_string()
+    } else {
+        first_non_empty([
+            string_at(Some(input), "input"),
+            string_at(Some(input), "patch"),
+        ])
+    };
+    if patch_text.is_empty() {
+        return String::new();
+    }
+    for line in patch_text.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let target = rest.trim();
+                if !target.is_empty() {
+                    return target.to_string();
+                }
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("+++ ") {
+            let target = rest.trim().strip_prefix("b/").unwrap_or(rest.trim());
+            if !target.is_empty() && target != "/dev/null" {
+                return target.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 impl HookInput {
     /// Whether this invocation is Antigravity's: the payload said so
     /// ([`is_antigravity_payload`] sets `host`), the environment said so
@@ -445,13 +542,17 @@ impl HookInput {
         // `file_path` is the documented field for Write and Edit and is always
         // absolute. `notebook_path` is NotebookEdit's, checked against that
         // tool's own published input schema rather than the hook reference's
-        // `tool_input` table, which does not list it. Antigravity's `toolCall.args`
-        // uses `Path` (`write_file`, `edit_file`) or `TargetFile` (`multi_edit`).
-        // Should any name move we derive no path and report a non-check, which
-        // is the safe direction.
+        // `tool_input` table, which does not list it. Cursor and Codex tools
+        // also send `path`, `target_file`, or `apply_patch` patch headers.
+        // Antigravity's `toolCall.args` uses `Path` (`write_file`, `edit_file`)
+        // or `TargetFile` (`multi_edit`). Should any name move we derive no
+        // path and report a non-check, which is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
             string_at(tool_input, "notebook_path"),
+            string_at(tool_input, "path"),
+            string_at(tool_input, "target_file"),
+            extract_patch_target_path(tool_input),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
@@ -468,12 +569,13 @@ impl HookInput {
             // only `sessionStart` also carries `session_id`.
             string_at(Some(value), "conversation_id"),
         ]);
-        let tool_name = first_non_empty([
+        let raw_tool_name = first_non_empty([
             string_at(Some(value), "tool_name"),
             string_at(tool_call, "name"),
         ]);
+        let tool_name = normalize_tool_name(host, raw_tool_name);
         let command = first_non_empty([
-            string_at(tool_input, "command"),
+            extract_command_value(tool_input),
             string_at(tool_args, "CommandLine"),
             string_at(tool_args, "command"),
         ]);
@@ -548,13 +650,12 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
         string_at(tool_call, "name"),
     ]);
     match name.as_str() {
-        "Write" | "NotebookEdit" | "write_file" | "write_to_file" | "notebook_edit" => {
-            Some(insights::IncomingEdit::WholeFile)
-        }
-        "Edit" => Some(insights::IncomingEdit::Replacing(vec![string_at(
-            input,
-            "old_string",
-        )])),
+        "Write" | "NotebookEdit" | "Delete" | "apply_patch" | "write_file" | "write_to_file"
+        | "notebook_edit" => Some(insights::IncomingEdit::WholeFile),
+        "Edit" | "StrReplace" => Some(insights::IncomingEdit::Replacing(vec![first_non_empty([
+            string_at(input, "old_string"),
+            string_at(input, "old_str"),
+        ])])),
         "edit_file" | "replace_file_content" => {
             if let Some(chunks) = input
                 .and_then(|i| i.get("ReplacementChunks"))
@@ -575,6 +676,7 @@ fn incoming_edit(value: &Value) -> Option<insights::IncomingEdit> {
                 Some(insights::IncomingEdit::Replacing(vec![first_non_empty([
                     string_at(input, "Target"),
                     string_at(input, "TargetContent"),
+                    string_at(input, "old_string"),
                 ])]))
             }
         }
@@ -684,8 +786,11 @@ fn tool_summary(value: &Value) -> String {
     let input = value.get("tool_input").or(tool_args);
     let what = [
         "command",
+        "cmd",
         "CommandLine",
         "file_path",
+        "path",
+        "target_file",
         "Path",
         "TargetFile",
         "AbsolutePath",
@@ -2404,17 +2509,28 @@ fn write_op(tool_name: &str, file: &Path) -> &'static str {
         | "replace_file_content"
         | "multi_edit"
         | "multi_replace_file_content"
-        | "notebook_edit" => "modify",
+        | "notebook_edit"
+        | "StrReplace"
+        | "Delete"
+        | "apply_patch" => "modify",
         t if FILE_WRITE_TOOLS.contains(&t) => "modify",
         _ => "write",
     }
 }
 
-/// The tools collision-guard judges. `plugins/gitpulse/hooks/hooks.json`
+/// The tools collision-guard judges. `plugins/waylode/hooks/hooks.json`
 /// matches exactly these on `PreToolUse`; a tool in one list and not the other
 /// is either a write nobody checks or a check nobody asks for, so a contract
 /// test keeps the two equal.
-pub const FILE_WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
+pub const FILE_WRITE_TOOLS: [&str; 7] = [
+    "Edit",
+    "MultiEdit",
+    "NotebookEdit",
+    "Write",
+    "apply_patch",
+    "edit_file",
+    "write_file",
+];
 
 /// The scope half of collision-guard, over a verdict the harness returned.
 ///
@@ -16758,5 +16874,90 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod multi_vendor_hook_input_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_cursor_shell_and_edit_payloads() {
+        let shell = HookInput::from_value(&json!({
+            "cursor_version": "2.0.0",
+            "conversation_id": "conv-1",
+            "hook_event_name": "preToolUse",
+            "cwd": "/repo",
+            "tool_name": "Shell",
+            "tool_input": { "command": "pkill -f sleep" }
+        }));
+        assert_eq!(shell.host, HostKind::Cursor);
+        assert_eq!(shell.tool_name, "Bash");
+        assert_eq!(shell.command, "pkill -f sleep");
+
+        let str_replace = HookInput::from_value(&json!({
+            "cursor_version": "2.0.0",
+            "conversation_id": "conv-1",
+            "hook_event_name": "preToolUse",
+            "cwd": "/repo",
+            "tool_name": "StrReplace",
+            "tool_input": { "path": "/repo/src/main.rs", "old_string": "old()", "new_string": "new()" }
+        }));
+        assert_eq!(str_replace.host, HostKind::Cursor);
+        assert_eq!(str_replace.tool_name, "Edit");
+        assert_eq!(str_replace.file_path, "/repo/src/main.rs");
+        assert_eq!(
+            str_replace.incoming,
+            Some(insights::IncomingEdit::Replacing(vec!["old()".to_string()]))
+        );
+    }
+
+    #[test]
+    fn normalizes_codex_shell_array_cmd_and_apply_patch_payloads() {
+        let local_shell = HookInput::from_value(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-1",
+            "cwd": "/repo",
+            "tool_name": "local_shell",
+            "tool_input": { "command": ["/bin/bash", "-lc", "pkill -f sleep -u alice"] }
+        }));
+        assert_eq!(local_shell.tool_name, "Bash");
+        assert_eq!(local_shell.command, "pkill -f sleep -u alice");
+
+        let exec_cmd = HookInput::from_value(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-1",
+            "cwd": "/repo",
+            "tool_name": "exec_command",
+            "tool_input": { "cmd": "cargo test" }
+        }));
+        assert_eq!(exec_cmd.tool_name, "Bash");
+        assert_eq!(exec_cmd.command, "cargo test");
+
+        let patch = HookInput::from_value(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-1",
+            "cwd": "/repo",
+            "tool_name": "apply_patch",
+            "tool_input": {
+                "input": "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch\n"
+            }
+        }));
+        assert_eq!(patch.tool_name, "Edit");
+        assert_eq!(patch.file_path, "src/lib.rs");
+        assert_eq!(patch.incoming, Some(insights::IncomingEdit::WholeFile));
+    }
+
+    #[test]
+    fn malformed_codex_tool_input_degrades_cleanly_without_panicking() {
+        let malformed = HookInput::from_value(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "codex-bad",
+            "cwd": "/repo",
+            "tool_name": "shell",
+            "tool_input": { "command": [1, 2, 3] }
+        }));
+        assert_eq!(malformed.tool_name, "Bash");
+        assert!(malformed.command.is_empty());
     }
 }

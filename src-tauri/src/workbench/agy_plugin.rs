@@ -93,7 +93,17 @@ pub const PRE_TOOL_USE_UNLOCK_GATE: &str =
 /// Honest runtime labels surfaced to Desktop and Mobile for Antigravity
 /// sessions (Opus A2).
 pub const AGY_GATING_LABEL_UNGATED: &str = "ungated";
+pub const AGY_GATING_LABEL_CANARY: &str = "canary_gated";
 pub const AGY_IDLE_WAKE_LABEL_QUEUED: &str = "Queued (next turn)";
+
+static CACHED_PRE_TOOL_USE_CANARY_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether the startup Antigravity version + `{}` passthrough canary
+/// unlocked `PreToolUse` gating for this process.
+pub fn is_pre_tool_use_canary_enabled() -> bool {
+    CACHED_PRE_TOOL_USE_CANARY_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Result of evaluating the version-gated `PreToolUse` canary for Antigravity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -202,7 +212,7 @@ pub fn runtime_capabilities(
             "native_only"
         },
         gating_label: if gated {
-            "canary_gated"
+            AGY_GATING_LABEL_CANARY
         } else {
             AGY_GATING_LABEL_UNGATED
         },
@@ -215,6 +225,149 @@ pub fn runtime_capabilities(
         max_stop_continuations: crate::agent_mailbox::MAX_CONTINUATIONS,
         pre_tool_use_canary: canary,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn extract_plist_short_version(plist: &str) -> Option<String> {
+    let key = "<key>CFBundleShortVersionString</key>";
+    let after_key = plist.split_once(key)?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let value = after_open.split_once("</string>")?.0.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn run_command_bounded(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    stdin_payload: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd.spawn().ok()?;
+    if let Some(payload) = stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Detects the installed Antigravity IDE or CLI version with a bounded timeout.
+///
+/// Prefers the macOS `Antigravity.app` bundle version when present so IDE 2.x
+/// builds are distinguished from `agy` CLI 1.x; otherwise falls back to
+/// `agy --version`.
+pub fn detect_installed_agy_version() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut candidates = vec![PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Info.plist",
+        )];
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            candidates
+                .push(PathBuf::from(home).join("Applications/Antigravity.app/Contents/Info.plist"));
+        }
+        for plist_path in candidates {
+            if let Ok(contents) = std::fs::read_to_string(&plist_path) {
+                if let Some(version) = extract_plist_short_version(&contents) {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    let output = run_command_bounded(
+        std::ffi::OsStr::new("agy"),
+        &["--version"],
+        None,
+        std::time::Duration::from_secs(2),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !stdout.is_empty() {
+        return Some(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    (!stderr.is_empty()).then_some(stderr)
+}
+
+/// Runs a bounded live `{}` passthrough probe against `hook_bin` using a safe
+/// Antigravity `PreToolUse` payload to verify that clean passthrough exits 0
+/// with a non-denying JSON object `{}`.
+pub fn run_agy_passthrough_probe(hook_bin: &Path) -> bool {
+    let payload = br#"{"hookEventName":"PreToolUse","conversationId":"00000000-0000-0000-0000-000000000000","toolCall":{"id":"canary-probe","name":"run_command","args":{"CommandLine":"true"}}}"#;
+    let Some(output) = run_command_bounded(
+        hook_bin.as_os_str(),
+        &["--host=agy", "command-gate"],
+        Some(payload),
+        std::time::Duration::from_secs(3),
+    ) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return false;
+    };
+    parsed
+        .as_object()
+        .is_some_and(|obj| !obj.contains_key("decision"))
+}
+
+/// Evaluates Antigravity runtime capabilities using injectable version and
+/// live `{}` passthrough probes. The passthrough probe only executes when the
+/// detected version is Antigravity IDE `> 2.32.1`.
+pub fn probe_runtime_capabilities_with<V, P>(
+    detect_version: V,
+    probe_passthrough: P,
+) -> AgyRuntimeCapabilities
+where
+    V: FnOnce() -> Option<String>,
+    P: FnOnce() -> bool,
+{
+    let detected = detect_version();
+    let eligible = evaluate_pre_tool_use_canary(detected.as_deref(), true).enabled;
+    let passthrough_passed = if eligible { probe_passthrough() } else { false };
+    runtime_capabilities(detected.as_deref(), passthrough_passed)
+}
+
+/// Evaluates Antigravity runtime capabilities at startup using the installed
+/// Antigravity version check and live `{}` passthrough probe.
+pub fn probe_runtime_capabilities(hook_bin: &Path) -> AgyRuntimeCapabilities {
+    probe_runtime_capabilities_with(detect_installed_agy_version, || {
+        run_agy_passthrough_probe(hook_bin)
+    })
 }
 
 /// Installed directory name, then the bundled `SKILL.md` it is written from.
@@ -470,6 +623,15 @@ fn rewrite_agy_hooks_for(
     wrapper_hook_path: &Path,
     windows: bool,
 ) -> Result<String, String> {
+    rewrite_agy_hooks_for_canary(raw_hooks_json, wrapper_hook_path, windows, false)
+}
+
+fn rewrite_agy_hooks_for_canary(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    enable_pre_tool_use: bool,
+) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
     let quoted_hook = if windows {
@@ -485,6 +647,36 @@ fn rewrite_agy_hooks_for(
         .ok_or_else(|| {
             "plugins/waylode/hooks.json missing top-level 'waylode' object".to_owned()
         })?;
+
+    if enable_pre_tool_use {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": "^(edit_file|write_file|write_to_file|replace_file_content|multi_edit|multi_replace_file_content|notebook_edit)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy collision-guard",
+                            "timeout": 10
+                        }
+                    ]
+                },
+                {
+                    "matcher": "^(run_command|run_terminal_cmd)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "waylode-hook --host=agy command-gate",
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
+    } else {
+        root.remove("PreToolUse");
+    }
 
     for (_event, entries) in root.iter_mut() {
         let Some(arr) = entries.as_array_mut() else {
@@ -735,6 +927,19 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_canary(home_root, agy_home, enabled, mcp_bin, hook_bin, false)
+}
+
+/// [`sync_under_home_with`] parameterized over whether the verified
+/// `PreToolUse` canary is enabled for the managed `hooks.json`.
+pub(crate) fn sync_under_home_with_canary(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    enable_pre_tool_use: bool,
+) -> Result<(), String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -824,7 +1029,12 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
+    let rewritten_hooks = rewrite_agy_hooks_for_canary(
+        HOOKS_JSON,
+        &wrapper_hook,
+        cfg!(windows),
+        enable_pre_tool_use,
+    )?;
     write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
@@ -963,6 +1173,7 @@ pub(crate) fn apply_from_settings() {
     let settings = crate::tool_config::session_alerts();
     let enabled = should_sync_from_settings(&settings);
     if !enabled {
+        CACHED_PRE_TOOL_USE_CANARY_ENABLED.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Err(error) =
             sync_under_home_with(home.as_deref(), agy_home.as_deref(), false, None, None)
         {
@@ -997,7 +1208,11 @@ pub(crate) fn apply_from_settings() {
             return;
         }
     };
-    let caps = runtime_capabilities(None, false);
+    let caps = probe_runtime_capabilities(&hook);
+    CACHED_PRE_TOOL_USE_CANARY_ENABLED.store(
+        caps.pre_tool_use_canary.enabled,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     log::debug!(
         target: "workbench",
         "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
@@ -1005,12 +1220,13 @@ pub(crate) fn apply_from_settings() {
         caps.idle_wake_label,
         caps.pre_tool_use_canary.enabled
     );
-    if let Err(error) = sync_under_home_with(
+    if let Err(error) = sync_under_home_with_canary(
         home.as_deref(),
         agy_home.as_deref(),
         true,
         Some(&mcp),
         Some(&hook),
+        caps.pre_tool_use_canary.enabled,
     ) {
         log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
     }
@@ -1493,8 +1709,84 @@ mod tests {
         assert_eq!(unlocked.pre_tool_use_canary.version_surface, "ide");
         assert!(unlocked.pre_tool_use_canary.enabled);
         assert!(!unlocked.ungated);
+        assert_eq!(unlocked.gating_label, AGY_GATING_LABEL_CANARY);
         assert_eq!(unlocked.approval_channel, "presence_gated_hook");
         assert_eq!(unlocked.idle_wake_label, "Queued (next turn)");
+    }
+
+    #[test]
+    fn probe_runtime_capabilities_skips_probe_for_ineligible_versions_and_unlocks_when_both_pass() {
+        let mut probed = false;
+        let locked = probe_runtime_capabilities_with(
+            || Some("2.32.1".to_owned()),
+            || {
+                probed = true;
+                true
+            },
+        );
+        assert!(!probed, "passthrough probe must not run on <= 2.32.1");
+        assert!(!locked.pre_tool_use_canary.enabled);
+        assert_eq!(locked.gating_label, AGY_GATING_LABEL_UNGATED);
+
+        let mut cli_probed = false;
+        let cli = probe_runtime_capabilities_with(
+            || Some("agy 1.5.17".to_owned()),
+            || {
+                cli_probed = true;
+                true
+            },
+        );
+        assert!(!cli_probed, "passthrough probe must not run on agy CLI 1.x");
+        assert!(!cli.pre_tool_use_canary.enabled);
+
+        let failed_probe = probe_runtime_capabilities_with(|| Some("2.33.0".to_owned()), || false);
+        assert!(!failed_probe.pre_tool_use_canary.enabled);
+        assert_eq!(failed_probe.gating_label, AGY_GATING_LABEL_UNGATED);
+
+        let unlocked = probe_runtime_capabilities_with(|| Some("2.33.0".to_owned()), || true);
+        assert!(unlocked.pre_tool_use_canary.enabled);
+        assert_eq!(unlocked.gating_label, AGY_GATING_LABEL_CANARY);
+        assert!(!unlocked.ungated);
+    }
+
+    #[test]
+    fn sync_writes_pre_tool_use_only_when_canary_is_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        // Disabled canary omits PreToolUse.
+        sync_under_home_with_canary(Some(&home), None, true, Some(&mcp), Some(&hook), false)
+            .expect("sync disabled canary");
+        let hooks_path = home.join(".gemini/config/plugins/waylode/hooks.json");
+        let locked_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        assert!(locked_json["waylode"].get("PreToolUse").is_none());
+
+        // Enabled canary emits PreToolUse for collision-guard and command-gate.
+        sync_under_home_with_canary(Some(&home), None, true, Some(&mcp), Some(&hook), true)
+            .expect("sync enabled canary");
+        let unlocked_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let pre = unlocked_json["waylode"]["PreToolUse"]
+            .as_array()
+            .expect("PreToolUse array when canary is enabled");
+        assert_eq!(pre.len(), 2);
+        let cmds: Vec<&str> = pre
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert!(cmds
+            .iter()
+            .any(|c| c.contains("--host=agy collision-guard")));
+        assert!(cmds.iter().any(|c| c.contains("--host=agy command-gate")));
+        for group in pre {
+            assert_eq!(group["hooks"][0]["timeout"], 10);
+        }
     }
 
     #[test]

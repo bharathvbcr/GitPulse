@@ -76,7 +76,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 4, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -90,14 +90,28 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
+    let mut saw_collision_guard = false;
+    let mut saw_command_gate = false;
+    let mut peer_inbox_events = Vec::new();
+
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
-        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
+        assert_eq!(words[0], "waylode-hook", "{event}: {command}");
         assert!(
             SUBCOMMANDS.contains(&words[1]),
             "{event}: waylode-hook does not know {}",
             words[1]
         );
+        if event == "preToolUse" {
+            match words[1] {
+                "collision-guard" => saw_collision_guard = true,
+                "command-gate" => saw_command_gate = true,
+                other => panic!("unexpected preToolUse subcommand: {other}"),
+            }
+            continue;
+        }
+        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
+        peer_inbox_events.push(event.clone());
 
         let mailbox = Mailbox::at_default().unwrap();
         mailbox
@@ -131,4 +145,79 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             "{event}: the delivered message is claimed"
         );
     }
+
+    assert!(
+        saw_collision_guard,
+        "cursor-hooks.json must wire collision-guard on preToolUse"
+    );
+    assert!(
+        saw_command_gate,
+        "cursor-hooks.json must wire command-gate on preToolUse"
+    );
+    peer_inbox_events.sort();
+    assert_eq!(peer_inbox_events, vec!["postToolUse", "sessionStart"]);
+}
+
+#[test]
+fn cursor_pre_tool_use_renders_native_permission_on_deny_and_ask_and_empty_on_clean_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let shell_payload = cursor_payload("preToolUse", &repo);
+    let input = HookInput::from_value(&shell_payload);
+    assert_eq!(input.host, HostKind::Cursor);
+    assert_eq!(input.tool_name, "Bash");
+    assert_eq!(input.command, "npm test");
+
+    // Clean pass -> empty stdout (None)
+    assert_eq!(
+        HookOutput::silent().render_for_host_kind(input.host, "preToolUse"),
+        None
+    );
+
+    // Deny -> permission="deny", user_message, agent_message
+    let deny = HookOutput {
+        hook_specific_output: Some(decision(
+            PRE_TOOL_USE,
+            PermissionDecision::Deny,
+            "broad pkill blocked".into(),
+        )),
+        system_message: None,
+    };
+    let rendered_deny = deny
+        .render_for_host_kind(input.host, "preToolUse")
+        .expect("deny renders");
+    let deny_json: Value = serde_json::from_str(&rendered_deny).unwrap();
+    assert_eq!(deny_json["permission"], "deny");
+    assert!(deny_json["user_message"]
+        .as_str()
+        .unwrap()
+        .contains("broad pkill blocked"));
+    assert!(deny_json["agent_message"]
+        .as_str()
+        .unwrap()
+        .contains("broad pkill blocked"));
+
+    // Ask -> permission="ask", user_message, agent_message
+    let ask = HookOutput {
+        hook_specific_output: Some(decision(
+            PRE_TOOL_USE,
+            PermissionDecision::Ask,
+            "file dirty in another worktree".into(),
+        )),
+        system_message: None,
+    };
+    let rendered_ask = ask
+        .render_for_host_kind(input.host, "preToolUse")
+        .expect("ask renders");
+    let ask_json: Value = serde_json::from_str(&rendered_ask).unwrap();
+    assert_eq!(ask_json["permission"], "ask");
+    assert!(ask_json["user_message"]
+        .as_str()
+        .unwrap()
+        .contains("file dirty in another worktree"));
+    assert!(ask_json["agent_message"]
+        .as_str()
+        .unwrap()
+        .contains("file dirty in another worktree"));
 }
