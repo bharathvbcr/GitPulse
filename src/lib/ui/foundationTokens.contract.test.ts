@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { LAYERS } from "./layers";
+import { INTERACTIVE_LIST_SURFACES, rowHeightFor } from "./density";
 import {
   DURATION_MS,
   DURATION_TOKENS,
@@ -98,17 +99,28 @@ describe("shape, space, density and edge tokens", () => {
 
   it("declares density per §7: comfortable by default, compact and spacious on html[data-density]", () => {
     const root = declarations(blockOf("\n  :root {\n    /* The three border-opacity"));
-    expect(["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((name) => root.get(name))).toEqual(
-      ["28px", "32px", "12px", "1"],
+    expect(["--gp-row-h", "--gp-list-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((name) => root.get(name))).toEqual(
+      ["28px", "26px", "32px", "12px", "1"],
     );
     const table = {
-      compact: ["24px", "28px", "8px", "0.85"],
-      comfortable: ["28px", "32px", "12px", "1"],
-      spacious: ["32px", "36px", "16px", "1.15"],
+      compact: ["24px", "24px", "28px", "8px", "0.85"],
+      comfortable: ["28px", "26px", "32px", "12px", "1"],
+      spacious: ["32px", "28px", "36px", "16px", "1.15"],
     } as const;
     for (const [name, want] of Object.entries(table)) {
       const found = declarations(blockOf(`html[data-density="${name}"]`));
-      expect(["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((key) => found.get(key)), name).toEqual([...want]);
+      expect(["--gp-row-h", "--gp-list-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((key) => found.get(key)), name).toEqual([...want]);
+    }
+  });
+
+  it("keeps --gp-list-row-h synced with every interactive density.ts surface and never below 24px", () => {
+    for (const density of ["compact", "comfortable", "spacious"] as const) {
+      const found = declarations(blockOf(`html[data-density="${density}"]`));
+      const cssHeight = Number.parseInt(found.get("--gp-list-row-h") ?? "", 10);
+      expect(cssHeight, `${density} --gp-list-row-h`).toBeGreaterThanOrEqual(24);
+      for (const surface of INTERACTIVE_LIST_SURFACES) {
+        expect(rowHeightFor(surface, density), `${surface}@${density}`).toBe(cssHeight);
+      }
     }
   });
 
@@ -153,12 +165,23 @@ describe("shape, space, density and edge tokens", () => {
 });
 
 describe("the vocabulary utilities", () => {
-  it.each(["gp-btn", "gp-chip", "gp-header", "gp-header-actions", "gp-row", "gp-label", "gp-select"])(
+  it.each(["gp-btn", "gp-chip", "gp-header", "gp-header-actions", "gp-row", "gp-list-row", "gp-label", "gp-select"])(
     "defines @utility %s",
     (name) => {
       expect(css).toMatch(new RegExp(`^@utility ${name} \\{`, "m"));
     },
   );
+
+  it("enforces the 24px WCAG 2.2 SC 2.5.8 floor and shared interaction states in @utility gp-list-row", () => {
+    const listRow = blockOf("@utility gp-list-row {");
+    expect(listRow).toContain("min-height: max(24px, var(--gp-list-row-h, 24px));");
+    expect(listRow).toContain("display: flex;");
+    expect(listRow).toContain("align-items: center;");
+    expect(listRow).toContain("width: 100%;");
+    expect(listRow).toContain("text-align: left;");
+    expect(listRow).toContain('&[data-selected="true"]');
+    expect(listRow).toContain("&:focus-visible");
+  });
 
   it("gives gp-btn every variant and both sizes", () => {
     const button = blockOf("@utility gp-btn {");
@@ -208,7 +231,7 @@ describe("the vocabulary utilities", () => {
 
   it("zeroes every animated vocabulary class under reduced motion, in both lists", () => {
     // The pairing itself is pinned by motionPreference.test.ts; this names the classes this wave added.
-    for (const name of ["gp-btn", "gp-chip", "gp-row"]) {
+    for (const name of ["gp-btn", "gp-chip", "gp-row", "gp-list-row"]) {
       expect(css, name).toMatch(new RegExp(`html :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`));
       expect(css, name).toMatch(new RegExp(`html\\[data-motion="reduced"\\] :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`));
     }

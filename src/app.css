@@ -641,6 +641,37 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   }
 }
 
+@utility gp-list-row {
+  /* A dense interactive list row (file rails, content search, file tree,
+     coverage file list): height from `--gp-list-row-h` (24px / 26px / 28px)
+     with a hard 24px floor per WCAG 2.2 SC 2.5.8 / Technique C42 so stacked
+     zero-gap list controls never regress below 24x24 CSS px. */
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: max(24px, var(--gp-list-row-h, 24px));
+  padding-inline: var(--gp-space-2);
+  gap: var(--gp-space-1);
+  border-radius: var(--gp-r-xs);
+  text-align: left;
+  transition-property: color, background-color;
+  transition-duration: var(--gp-dur-instant);
+  transition-timing-function: var(--gp-ease-effect);
+  &:hover,
+  &[data-active="true"] {
+    background-color: var(--mac-fill-surface-hover, rgb(var(--c-surface-hover)));
+  }
+  &[data-selected="true"],
+  &[aria-current="true"] {
+    background-color: rgb(var(--c-accent) / 0.12);
+    color: rgb(var(--c-accent));
+  }
+  &:focus-visible {
+    outline: none;
+    box-shadow: var(--ring-focus);
+  }
+}
+
 /* ---- Page layout (design language section 7a) ----------------------------
    A page's content is fluid: it fills its pane, and what changes with the pane
    is spacing and column count, never a fixed cap. The pane is measured with a
@@ -1285,6 +1316,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
        overrides it. `--gp-pad` is a container's inner padding and the input to
        the concentric-radius rule; --gp-density is the number for JS readers. */
     --gp-row-h: 28px;
+    --gp-list-row-h: 26px;
     --gp-header-h: 32px;
     --gp-pad: 12px;
     --gp-density: 1;
@@ -1339,6 +1371,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      wave does); until then every window is comfortable. */
   html[data-density="compact"] {
     --gp-row-h: 24px;
+    --gp-list-row-h: 24px;
     --gp-header-h: 28px;
     --gp-pad: 8px;
     --gp-density: 0.85;
@@ -1346,6 +1379,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 
   html[data-density="comfortable"] {
     --gp-row-h: 28px;
+    --gp-list-row-h: 26px;
     --gp-header-h: 32px;
     --gp-pad: 12px;
     --gp-density: 1;
@@ -1353,6 +1387,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 
   html[data-density="spacious"] {
     --gp-row-h: 32px;
+    --gp-list-row-h: 28px;
     --gp-header-h: 36px;
     --gp-pad: 16px;
     --gp-density: 1.15;
@@ -2658,7 +2693,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-list-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2671,7 +2706,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-list-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 

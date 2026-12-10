@@ -50,6 +50,8 @@
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
   import { hostPlatform } from "../stores/platformStore";
+  import { densityStore } from "../stores/densityStore";
+  import { rowHeight } from "../ui/density";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
   import EmptyState from "./EmptyState.svelte";
@@ -109,7 +111,7 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const ROW_HEIGHT = $derived(rowHeight("diffFileRail", $densityStore));
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
@@ -483,7 +485,7 @@
     {#if row?.kind === "dir"}
       <button
         type="button"
-        class="flex w-full items-center gap-1 py-0.5 pr-2 text-left text-meta text-textMuted hover:bg-surfaceHover"
+        class="gp-list-row gap-1 pr-2 text-meta text-textMuted"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
         aria-expanded={!collapsed.has(row.path)}
         title={row.path}
@@ -505,10 +507,11 @@
       {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
       <button
         type="button"
-        class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
-          ? 'bg-accent/10 text-accent'
+        class="gp-list-row gap-1.5 pr-2 text-meta {active
+          ? ''
           : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
+        data-selected={active ? "true" : undefined}
         aria-current={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
         onclick={() => onOpen(row.entry)}
@@ -582,7 +585,7 @@
     </VirtualList>
   {:else}
     <div class="relative min-h-0 flex-1">
-    <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll py-1">
+    <ul bind:this={fileListEl} class="min-h-0 h-full overflow-y-auto gp-scroll px-1 py-1">
       {#each rows as row, index (row.key)}
         <li>{@render railRow(row, index)}</li>
       {/each}

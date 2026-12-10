@@ -391,6 +391,19 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("narrow prompt controls stay inside panel", section.scrollWidth <= section.clientWidth + 1);
           button("Toggle narrow layout").click(); await wait();
           check("compact layout keeps page inside viewport", document.querySelector('[role="region"][aria-label="Test coverage"]').scrollWidth <= document.querySelector('[role="region"][aria-label="Test coverage"]').clientWidth + 1);
+          // --- target-size (WCAG 2.2 SC 2.5.8) across density modes ----------
+          const { densityStore } = await import("../src/lib/stores/densityStore");
+          for (const density of ["comfortable", "compact"]) {
+            document.documentElement.dataset.density = density;
+            densityStore.setDensity(density);
+            await tick(); await wait();
+            const fileRows = [...document.querySelectorAll(".gp-list-row")];
+            check(`coverage file rows meet the 24px target-size floor in ${density} density`,
+              fileRows.length > 0 && fileRows.every(el => el.getBoundingClientRect().height >= 24 && el.getBoundingClientRect().width >= 24));
+          }
+          document.documentElement.dataset.density = "comfortable";
+          densityStore.setDensity("comfortable");
+          await tick();
           check("no unhandled runtime errors", errors.length === 0);
           checks.textContent = `${results.length}/${results.length} coverage checks passed`;
         } catch (error) {

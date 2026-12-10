@@ -22,6 +22,7 @@ import type { Density } from "./appearance/density";
  */
 export type DensitySurface =
   | "diff"
+  | "diffFileRail"
   | "code"
   | "fileTree"
   | "blame"
@@ -33,13 +34,13 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   // is the tightest that keeps descenders off the row below.
   diff: { spacious: 20, compact: 17 },
   code: { spacious: 20, compact: 17 },
-  // Tree rows carry an icon, so they cannot go as tight as pure text.
-  // 26, not the 24 the old padding produced: the redrawn explorer rows
-  // carry indent guides and a status mark, and stating the height is what
-  // keeps a row inside the slot VirtualList placed it in.
-  fileTree: { spacious: 26, compact: 22 },
+  // Interactive list rows (diff file rail, file tree, coverage file list)
+  // pair with `@utility gp-list-row` (`--gp-list-row-h`): 24px is the WCAG 2.2
+  // SC 2.5.8 target-size floor for stacked controls with zero vertical gap.
+  diffFileRail: { spacious: 26, compact: 24 },
+  fileTree: { spacious: 26, compact: 24 },
   blame: { spacious: 24, compact: 20 },
-  coverageFile: { spacious: 26, compact: 22 },
+  coverageFile: { spacious: 26, compact: 24 },
   coverageSource: { spacious: 24, compact: 20 },
 };
 
@@ -52,12 +53,20 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
  */
 const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   diff: { compact: 17, comfortable: 20, spacious: 23 },
+  diffFileRail: { compact: 24, comfortable: 26, spacious: 28 },
   code: { compact: 17, comfortable: 20, spacious: 23 },
-  fileTree: { compact: 22, comfortable: 26, spacious: 30 },
+  fileTree: { compact: 24, comfortable: 26, spacious: 28 },
   blame: { compact: 20, comfortable: 24, spacious: 28 },
-  coverageFile: { compact: 22, comfortable: 26, spacious: 30 },
+  coverageFile: { compact: 24, comfortable: 26, spacious: 28 },
   coverageSource: { compact: 20, comfortable: 24, spacious: 28 },
 };
+
+/** Interactive stacked-list surfaces backed by `gp-list-row` and `--gp-list-row-h`. */
+export const INTERACTIVE_LIST_SURFACES: readonly DensitySurface[] = [
+  "diffFileRail",
+  "fileTree",
+  "coverageFile",
+];
 
 export function rowHeight(surface: DensitySurface, density: DensityMode): number {
   const row = ROW_HEIGHTS[surface];

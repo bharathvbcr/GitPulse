@@ -1880,9 +1880,10 @@
                 type="button"
                 onclick={() => selectFile(file.path)}
                 aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                data-selected={selectedPath === file.path ? "true" : undefined}
                 aria-current={selectedPath === file.path ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                class="gp-list-row px-2.5 rounded-full gap-2 {selectedPath === file.path ? 'ring-1 ring-inset ring-accent/30' : ''}"
               >
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
                 <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}

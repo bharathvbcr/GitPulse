@@ -650,6 +650,18 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  const before=calls.length;
  preview.querySelector('input[aria-label="Ignore whitespace-only changes"]').click();await until(()=>calls.length>before,"whitespace refetch");
  check("ticking it reads the diff again ignoring whitespace",()=>calls.at(-1).ignoreWhitespace===true);
+ // --- target-size (WCAG 2.2 SC 2.5.8) across density modes ----------------
+ for (const density of ["comfortable", "compact"]) {
+  document.documentElement.dataset.density = density;
+  interfaceStore.setDensity(density);
+  await tick(); await wait(60);
+  const railRows = [...preview.querySelectorAll(".gp-list-row")];
+  check(`diff file rail rows meet the 24px target-size floor in ${density} density`, () =>
+   railRows.length > 0 && railRows.every(el => el.getBoundingClientRect().height >= 24 && el.getBoundingClientRect().width >= 24));
+ }
+ document.documentElement.dataset.density = "comfortable";
+ interfaceStore.setDensity("comfortable");
+ await tick();
  check("No unexpected commands",()=>unexpected.length===0);
  check("No runtime errors",()=>crashes.length===0);
 }catch(error){stopped(error);}

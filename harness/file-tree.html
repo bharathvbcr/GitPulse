@@ -426,6 +426,20 @@ const press = async (target, key, init = {}) => { target.dispatchEvent(new Keybo
   await until(() => staleBanner() === null, "the banner goes after a good retry");
   check("Try again re-lists and clears the banner", () => staleBanner() === null && Boolean(rowFor("README.md")));
 
+  // --- target-size (WCAG 2.2 SC 2.5.8) across density modes ----------------
+  const { densityStore } = await import("../src/lib/stores/densityStore");
+  for (const density of ["comfortable", "compact"]) {
+    document.documentElement.dataset.density = density;
+    densityStore.setDensity(density);
+    await tick(); await wait(80);
+    const treeRows = items();
+    check(`file tree rows meet the 24px target-size floor in ${density} density`, () =>
+      treeRows.length > 0 && treeRows.every(el => el.classList.contains("gp-list-row") && el.getBoundingClientRect().height >= 24 && el.getBoundingClientRect().width >= 24));
+  }
+  document.documentElement.dataset.density = "comfortable";
+  densityStore.setDensity("comfortable");
+  await tick();
+
   check("No unexpected commands", () => unexpected.length === 0);
   check("No unhandled runtime errors", () => errors.length === 0);
 } catch (error) { stopped(error); }

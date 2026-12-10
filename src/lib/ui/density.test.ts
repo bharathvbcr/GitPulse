@@ -1,6 +1,12 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { DENSITY_SURFACES, rowHeight, type DensitySurface } from "./density";
+import {
+  DENSITY_SURFACES,
+  INTERACTIVE_LIST_SURFACES,
+  rowHeight,
+  rowHeightFor,
+  type DensitySurface,
+} from "./density";
 import { branchRowHeight } from "../sidebar/metrics";
 
 const read = (path: string) =>
@@ -15,6 +21,17 @@ describe("rowHeight", () => {
     // Below about 16px monospace text starts clipping descenders.
     expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(16);
   });
+
+  it.each(INTERACTIVE_LIST_SURFACES)(
+    "keeps interactive list surface %s at or above the 24px WCAG 2.2 SC 2.5.8 floor across all densities",
+    (surface) => {
+      expect(rowHeight(surface, "compact")).toBeGreaterThanOrEqual(24);
+      expect(rowHeight(surface, "spacious")).toBeGreaterThanOrEqual(24);
+      expect(rowHeightFor(surface, "compact")).toBe(24);
+      expect(rowHeightFor(surface, "comfortable")).toBe(26);
+      expect(rowHeightFor(surface, "spacious")).toBe(28);
+    },
+  );
 
   it("falls back to spacious rather than returning a NaN height", () => {
     // A NaN row height collapses a virtual list to an empty window, which
@@ -31,6 +48,7 @@ describe("rowHeight", () => {
     // Compact is the only new geometry this introduces.
     const previous: Record<DensitySurface, number> = {
       diff: 20,
+      diffFileRail: 26,
       code: 20,
       fileTree: 26,
       blame: 24,
@@ -46,6 +64,7 @@ describe("rowHeight", () => {
 describe("the density setting reaches every fixed-row surface", () => {
   const PANES: Array<[string, string]> = [
     ["DiffViewer.svelte", "diff"],
+    ["DiffFileRail.svelte", "diffFileRail"],
     ["files/CodeViewer.svelte", "code"],
     ["files/FileTreePanel.svelte", "fileTree"],
     ["BlameViewer.svelte", "blame"],
@@ -63,6 +82,15 @@ describe("the density setting reaches every fixed-row surface", () => {
     const source = read(file);
     expect(source).not.toMatch(/const ROW_HEIGHT = \d+;/);
     expect(source).not.toMatch(/rowHeight=\{2[0-9]\}/);
+  });
+
+  it.each([
+    "DiffFileRail.svelte",
+    "ContentSearch.svelte",
+    "files/FileTreePanel.svelte",
+    "CoverageViewer.svelte",
+  ])("%s uses the shared gp-list-row primitive", (file) => {
+    expect(read(file)).toContain("gp-list-row");
   });
 
   it("agrees with the sidebar about which direction compact goes", () => {
