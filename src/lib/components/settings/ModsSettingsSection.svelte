@@ -237,13 +237,15 @@
                 {/if}
               </div>
               <div>
-                <span class="font-medium text-textPrimary">Status-bar and title-bar slots</span>
+                <span class="font-medium text-textPrimary">Status-bar, title-bar, and sidebar slots</span>
                 {#if mod.manifest.slots.length === 0}
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.slots as slot (slot.id)}
-                      <li><span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}</li>
+                    {#each mod.manifest.slots as slot, idx (`${slot.id}:${idx}`)}
+                      <li class="min-w-0 break-words">
+                        <span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}
+                      </li>
                     {/each}
                   </ul>
                 {/if}

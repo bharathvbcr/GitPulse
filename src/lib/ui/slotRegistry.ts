@@ -33,7 +33,7 @@ export interface SlotContribution {
   readonly node: SlotContributionNode;
 }
 
-const VALID_SLOTS: ReadonlySet<string> = new Set([
+export const VALID_SLOTS: ReadonlySet<string> = new Set([
   "statusbar:left",
   "statusbar:center",
   "statusbar:right",
@@ -51,9 +51,16 @@ function createSlotRegistry() {
     subscribe,
     replaceAll(contributions: readonly SlotContribution[]) {
       const sorted = [...contributions]
-        .filter((c) => isSlotId(c.slot) && c.id && c.modId)
+        .filter((c) => c && isSlotId(c.slot) && Boolean(c.id) && Boolean(c.modId) && Boolean(c.node))
         .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
-      set(sorted);
+      const seen = new Set<string>();
+      const deduped: SlotContribution[] = [];
+      for (const entry of sorted) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        deduped.push(entry);
+      }
+      set(deduped);
     },
     clear() {
       set([]);

@@ -54,7 +54,9 @@ import {
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
+  projectSlots,
 } from "./modStore";
+import type { ModsSnapshot } from "./types";
 
 beforeEach(() => {
   calls.list = [];
@@ -79,6 +81,99 @@ describe("the pure parts", () => {
     expect(snap.error).toBe("boom");
     expect(activeModPaletteCommands(snap)).toEqual([]);
     expect(failClosedSnapshot("plain").error).toBe("plain");
+  });
+
+  it("projects typed button action_id to camelCase actionId and includes sidebar:footer", () => {
+    const snap: ModsSnapshot = {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [
+        {
+          manifest: {
+            schema: "waylode-mod/1",
+            id: "sidebar-mod",
+            name: "Sidebar Mod",
+            version: "1.0.0",
+            description: "",
+            author: "",
+            tier: 1,
+            requires_features: [],
+            palette_commands: [],
+            slots: [
+              {
+                id: "sync-btn",
+                slot: "sidebar:footer",
+                priority: 10,
+                requires_feature: null,
+                node: {
+                  kind: "button",
+                  label: "Sync",
+                  title: "Fetch remotes",
+                  action_id: "repo.fetch",
+                  tone: "accent",
+                },
+              },
+              {
+                id: "status-badge",
+                slot: "statusbar:left",
+                priority: null,
+                requires_feature: "view:code",
+                node: { kind: "badge", text: "Live", title: null, tone: "ok" },
+              },
+              {
+                id: "unknown-slot",
+                slot: "header:bogus",
+                node: { kind: "divider" },
+              },
+            ],
+          },
+          enabled: true,
+          active: true,
+          contentSha256: "abc",
+          needsConsent: false,
+          consentReason: null,
+          sanitizedCss: null,
+          cssWarnings: [],
+          blockedByFeatures: [],
+          error: null,
+          installDir: "/mods/sidebar-mod",
+        },
+      ],
+    };
+
+    const projected = projectSlots(snap);
+    expect(projected).toEqual([
+      {
+        id: "sidebar-mod:sync-btn",
+        modId: "sidebar-mod",
+        slot: "sidebar:footer",
+        priority: 10,
+        requiresFeature: undefined,
+        node: {
+          kind: "button",
+          label: "Sync",
+          title: "Fetch remotes",
+          actionId: "repo.fetch",
+          tone: "accent",
+        },
+      },
+      {
+        id: "sidebar-mod:status-badge",
+        modId: "sidebar-mod",
+        slot: "statusbar:left",
+        priority: undefined,
+        requiresFeature: "view:code",
+        node: {
+          kind: "badge",
+          text: "Live",
+          title: undefined,
+          tone: "ok",
+        },
+      },
+    ]);
+
+    expect(projectSlots({ ...snap, safeMode: true })).toEqual([]);
   });
 });
 
