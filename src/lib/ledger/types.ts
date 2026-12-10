@@ -31,6 +31,9 @@ export interface LedgerEvent {
   after_ref: string | null;
   duration_ms: number | null;
   detail_json: string | null;
+  chain_seq?: number;
+  prev_sha256?: string;
+  row_sha256?: string;
 }
 
 /**

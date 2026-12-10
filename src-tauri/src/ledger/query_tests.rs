@@ -372,7 +372,7 @@ fn every_indexed_filter_is_served_by_its_index_and_the_rest_walk_the_key_to_thei
             limit: 5,
             ..EventQuery::default()
         }
-        .sql(6, SincePlan::Planner);
+        .sql(6, SincePlan::Planner, true);
         assert!(sql.contains("ORDER BY id DESC LIMIT ?"), "{sql}");
         Ok(())
     })

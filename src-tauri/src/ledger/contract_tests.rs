@@ -255,6 +255,9 @@ fn full_event(verdict_json: Option<String>) -> LedgerEvent {
         after_ref: Some("b".repeat(40)),
         duration_ms: Some(12),
         detail_json: Some(r#"{"phase":"gate"}"#.into()),
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     }
 }
 
@@ -279,6 +282,9 @@ fn minimal_event() -> LedgerEvent {
         after_ref: None,
         duration_ms: None,
         detail_json: None,
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     }
 }
 
