@@ -8,6 +8,7 @@
   import { sameTheme } from "../ui/appearance/presets";
   import { MAX_SAVED_THEMES } from "../ui/appearance/savedThemes";
   import {
+    describeAdjustedColors,
     exportCurrentTheme,
     importThemeFile,
     themeToPatch,
@@ -106,10 +107,12 @@
     const shelved = interfaceStore.saveTheme(result.theme);
     name = result.theme.name;
     const kept = shelved === "full" ? " Your themes are full, so it wasn't added to them." : "";
-    status =
+    const adjusted = describeAdjustedColors(result.adjustedKeys);
+    const ignored =
       result.ignoredKeys.length > 0
-        ? `Imported “${result.theme.name}”. Ignored ${result.ignoredKeys.length} unknown ${result.ignoredKeys.length === 1 ? "key" : "keys"}: ${result.ignoredKeys.slice(0, 3).join(", ")}.${kept}`
-        : `Imported “${result.theme.name}”.${kept}`;
+        ? ` Ignored ${result.ignoredKeys.length} unknown ${result.ignoredKeys.length === 1 ? "key" : "keys"}: ${result.ignoredKeys.slice(0, 3).join(", ")}.`
+        : "";
+    status = `Imported “${result.theme.name}”.${adjusted}${ignored}${kept}`;
   }
 
   async function exportFile() {

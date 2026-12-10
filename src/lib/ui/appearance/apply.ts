@@ -30,6 +30,7 @@ import {
   type AccentId,
 } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
@@ -60,7 +61,7 @@ import {
 } from "../contrastPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type WaylodeTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, validateTheme, type AnsiColorKey, type WaylodeTheme } from "./themeSchema";
 import {
   TERMINAL_ANSI_PRESET_DEFAULT,
   isTerminalAnsiPreset,
@@ -504,7 +505,7 @@ export const TERMINAL_ANSI_OVERRIDES: Readonly<
 export const MANAGED_VARS: readonly string[] = [
   ...TOKEN_KEYS.filter((key) => key !== "--c-accent"),
   ...SYNTAX_KEYS,
-  ...ANSI_COLOR_KEYS.map(ansiVarName),
+  ...ANSI_KEYS,
   "--gp-font-ui",
   "--gp-font-mono",
   "--gp-radius-scale",
@@ -529,7 +530,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   CONTRAST_ATTRIBUTE,
 ];
 
-function themeInputs(theme: WaylodeTheme, accent: string): DeriveInputs {
+export function themeInputs(theme: WaylodeTheme, accent: string = theme.colors.accent): DeriveInputs {
   const { colors } = theme;
   return {
     base: colors.base,
@@ -541,6 +542,8 @@ function themeInputs(theme: WaylodeTheme, accent: string): DeriveInputs {
     ...(colors.info === undefined ? {} : { info: colors.info }),
     ...(colors.text === undefined ? {} : { text: colors.text }),
     ...(colors.textMuted === undefined ? {} : { textMuted: colors.textMuted }),
+    ...(theme.syntax === undefined ? {} : { syntax: theme.syntax }),
+    ...(theme.ansi === undefined ? {} : { ansi: theme.ansi }),
   };
 }
 
@@ -597,19 +600,11 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         if (key === "--c-accent") accentOverride = result.tokens[key];
         else vars[key] = result.tokens[key];
       }
-      // The code colours follow the palette: guarded against its own code background.
+      // The code and terminal ANSI colours follow the palette: guarded by deriveTokens().
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
-      if (customTheme.syntax) {
-        for (const key of THEME_SYNTAX_KEYS) {
-          const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
-        }
-      }
-      if (customTheme.ansi) {
-        for (const key of ANSI_COLOR_KEYS) {
-          const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
-        }
+      for (const key of ANSI_KEYS) {
+        const value = result.ansi[key];
+        if (value) vars[key] = value;
       }
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {

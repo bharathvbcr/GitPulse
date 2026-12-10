@@ -20,9 +20,9 @@ import {
   type AppearanceTarget,
 } from "./apply";
 import { setAccentOverride } from "../accents";
-import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
-import { TEXT_MIN } from "../color/guard";
+import { contrastRatio, parseHex, rgbToOklch, type Rgb } from "../color/oklch";
+import { CODE_TINT_ALPHA, SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { MIN_STATUS_ACCENT_SEPARATION, TEXT_MIN, signedHueDistance } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
 
@@ -320,6 +320,105 @@ describe("imported theme", () => {
     const note = plan.notes.find((entry) => entry.id === "theme-refused");
     expect(note?.tone).toBe("warn");
     expect(note?.text).toContain("Mid");
+  });
+
+  it("guards custom syntax, ANSI, and colliding status colors without mutating the saved theme", () => {
+    const exported = exportTheme({
+      name: "Low Contrast Custom",
+      appearance: "dark",
+      colors: {
+        base: "#0b0e17",
+        accent: "#ff5c6c",
+        danger: "#ff6670", // collides with vibrant red accent
+      },
+      syntax: {
+        keyword: "#4b4068", // low-contrast on dark code surfaces
+      },
+      ansi: {
+        blue: "#2e4170", // low-contrast on terminal surfaces
+      },
+    });
+    if (!exported.ok) throw new Error("fixture theme invalid");
+    const snapshot = JSON.stringify(exported.theme);
+
+    const plan = planAppearance(prefs({ customTheme: exported.theme }), mac);
+    expect(plan.notes.find((note) => note.id === "theme-refused")).toBeUndefined();
+
+    // Custom syntax is guarded (not raw #4b4068) and passes 4.5:1 over all 12 code backgrounds.
+    expect(plan.vars["--c-syntax-keyword"]).not.toBe("#4b4068");
+    const keywordMatch = plan.vars["--c-syntax-keyword"]?.match(/^rgb\((\d+) (\d+) (\d+)\)$/);
+    expect(keywordMatch).not.toBeNull();
+    const keywordRgb: Rgb = [Number(keywordMatch![1]), Number(keywordMatch![2]), Number(keywordMatch![3])];
+    const toTriplet = (value: string): Rgb => {
+      const [r, g, b] = value.split(" ").map(Number);
+      return [r, g, b];
+    };
+    const surfaces: Rgb[] = [
+      toTriplet(plan.vars["--c-bg"]),
+      toTriplet(plan.vars["--c-surface"]),
+      toTriplet(plan.vars["--c-surface-hover"]),
+    ];
+    const accentRgb = toTriplet(plan.accentOverride!);
+    const fills: Rgb[] = [toTriplet(plan.vars["--c-ok"]), toTriplet(plan.vars["--c-danger"]), accentRgb];
+    const codeBgs: Rgb[] = [
+      ...surfaces,
+      ...surfaces.flatMap((surface) =>
+        fills.map((fill) => [
+          fill[0] * CODE_TINT_ALPHA + surface[0] * (1 - CODE_TINT_ALPHA),
+          fill[1] * CODE_TINT_ALPHA + surface[1] * (1 - CODE_TINT_ALPHA),
+          fill[2] * CODE_TINT_ALPHA + surface[2] * (1 - CODE_TINT_ALPHA),
+        ] as Rgb),
+      ),
+    ];
+    for (const bg of codeBgs) {
+      expect(contrastRatio(keywordRgb, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+
+    // Custom ANSI is guarded (not raw #2e4170) and passes 4.5:1 on both --c-bg and --c-surface.
+    expect(plan.vars["--gp-ansi-blue"]).not.toBe("#2e4170");
+    const ansiBlueRgb = parseHex(plan.vars["--gp-ansi-blue"])!;
+    expect(contrastRatio(ansiBlueRgb, toTriplet(plan.vars["--c-bg"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(ansiBlueRgb, toTriplet(plan.vars["--c-surface"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+
+    // Status danger clears >= 30 deg from the vibrant red accent.
+    const sep = Math.abs(signedHueDistance(rgbToOklch(accentRgb).h, rgbToOklch(toTriplet(plan.vars["--c-danger"])).h));
+    expect(sep).toBeGreaterThanOrEqual(MIN_STATUS_ACCENT_SEPARATION);
+
+    // Theme object is never mutated.
+    expect(JSON.stringify(exported.theme)).toBe(snapshot);
+  });
+
+  it("re-clears status hues and guards syntax/ANSI when a custom accent is applied over a Mod theme", () => {
+    const mod = exportTheme({
+      name: "Mod Emerald",
+      appearance: "dark",
+      colors: { base: "#0d131a", accent: "#809eff", ok: "#4ade80" },
+      syntax: { string: "#2e6b4a" },
+      ansi: { green: "#265c3e" },
+    });
+    if (!mod.ok) throw new Error("fixture theme invalid");
+    const snapshot = JSON.stringify(mod.theme);
+
+    // User applies a vibrant green custom accent that collides with colors.ok.
+    const plan = planAppearance(prefs({ customAccent: "#38d97c" }), {
+      ...mac,
+      modThemes: [mod.theme],
+    });
+    const toTriplet = (value: string): Rgb => {
+      const [r, g, b] = value.split(" ").map(Number);
+      return [r, g, b];
+    };
+    const accentRgb = toTriplet(plan.accentOverride!);
+    const okRgb = toTriplet(plan.vars["--c-ok"]);
+    const sep = Math.abs(signedHueDistance(rgbToOklch(accentRgb).h, rgbToOklch(okRgb).h));
+    expect(sep).toBeGreaterThanOrEqual(MIN_STATUS_ACCENT_SEPARATION);
+
+    const ansiGreenRgb = parseHex(plan.vars["--gp-ansi-green"])!;
+    const bgRgb = toTriplet(plan.vars["--c-bg"]);
+    const surfaceRgb = toTriplet(plan.vars["--c-surface"]);
+    expect(contrastRatio(ansiGreenRgb, bgRgb)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(contrastRatio(ansiGreenRgb, surfaceRgb)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(JSON.stringify(mod.theme)).toBe(snapshot);
   });
 });
 
