@@ -32,10 +32,12 @@ describe("ManviStewardSettings", () => {
       props: { active: false, repoPath: null },
     });
 
-    expect(body).toContain("Manvi system steward");
+    expect(body).toContain("System steward (Manvi Policy)");
     expect(body).toContain('id="manvi-section-steward"');
-    expect(body).toContain("Manvi model not configured yet");
-    expect(body).toContain("Choose Manvi model");
+    expect(body).toContain("Manvi Policy model not configured yet");
+    expect(body).toContain("Choose Manvi Policy model");
+    expect(body).toContain('data-testid="manvi-steward-glossary-note"');
+    expect(body).toContain("Manvi Policy checks Git rules and host health separately from Mavi Chat threads.");
     expect(body).toContain("preserving Cargo registry downloads");
     expect(body).toContain("finished system-temp session scratchpads");
     expect(body).toContain("evaluates the candidate inventory and selects idle items to reclaim");
@@ -120,7 +122,7 @@ describe("ManviStewardSettings", () => {
       props: { active: false, repoPath: "/Users/dev/work/app" },
     });
 
-    expect(body).toContain("Manvi active (local · qwen2.5-coder:14b)");
+    expect(body).toContain("Manvi Policy active (local · qwen2.5-coder:14b)");
     expect(body).toContain("Critical slowdown active · 3 background agent worker processes throttled");
     expect(body).toContain('data-testid="manvi-steward-repo-scope"');
     expect(body).toContain("Enable steward in this repository");
@@ -218,7 +220,7 @@ describe("ManviStewardSettings", () => {
     const uncheckedRender = render(ManviStewardSettings, {
       props: { active: false, repoPath: null },
     });
-    expect(uncheckedRender.body).toContain("Manvi model not checked while steward is off");
+    expect(uncheckedRender.body).toContain("Manvi Policy model not checked while steward is off");
     expect(uncheckedRender.body).not.toContain('data-testid="manvi-steward-choose-model"');
     const uncheckedText = stripHtmlTags(uncheckedRender.body);
     expect(findBannedTerms(uncheckedText, BANNED_UI_TERMS)).toEqual([]);

@@ -95,6 +95,7 @@
     type LaunchAtLogin,
   } from "../desktop/launchAtLogin";
   import { launchAtLoginMechanism, shortcutTextLabel, statusIconLocationName, statusIconSettingLabel } from "../ui/platformCopy";
+  import { t } from "../ui/copy/catalog";
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
@@ -1731,6 +1732,24 @@
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
+                <section
+                  aria-label={t("settings.agents.orientationAriaLabel")}
+                  data-testid="agents-role-orientation"
+                  class="rounded-xl border border-edge bg-background/50 px-4 py-2.5 grid grid-cols-1 sm:grid-cols-3 gap-4"
+                >
+                  <div>
+                    <div class="text-xs font-semibold text-textPrimary">{t("settings.agents.roles.app.title")}</div>
+                    <div class="text-micro text-textMuted mt-0.5">{t("settings.agents.roles.app.description")}</div>
+                  </div>
+                  <div>
+                    <div class="text-xs font-semibold text-textPrimary">{t("settings.agents.roles.maviChat.title")}</div>
+                    <div class="text-micro text-textMuted mt-0.5">{t("settings.agents.roles.maviChat.description")}</div>
+                  </div>
+                  <div>
+                    <div class="text-xs font-semibold text-textPrimary">{t("settings.agents.roles.manviPolicy.title")}</div>
+                    <div class="text-micro text-textMuted mt-0.5">{t("settings.agents.roles.manviPolicy.description")}</div>
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
                   <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
@@ -2294,15 +2313,20 @@
       <div
         class="px-6 py-3.5 bg-surfaceHover/30 flex items-center justify-between gap-2 shrink-0"
       >
-        <button
-          type="button"
-          onclick={restoreDefaults}
-          class="gp-btn flex items-center gap-1.5" data-size="sm"
-          title="Restore every setting on this page to its default"
-        >
-          <RotateCcw size={11} />
-          <span>Restore defaults</span>
-        </button>
+        <div class="flex items-center gap-3">
+          <button
+            type="button"
+            onclick={restoreDefaults}
+            class="gp-btn flex items-center gap-1.5" data-size="sm"
+            title="Restore every setting on this page to its default"
+          >
+            <RotateCcw size={11} />
+            <span>Restore defaults</span>
+          </button>
+          <span class="text-micro text-textMuted" data-testid="settings-catalog-indicator">
+            {t("settings.footer.catalogIndicator")}
+          </span>
+        </div>
         <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
       </div>
     </div>

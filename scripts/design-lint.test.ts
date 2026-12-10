@@ -587,6 +587,9 @@ describe("design-lint rule 14: banned UI terms", () => {
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
       is_fresh: "is_fresh", "snake_case identifier": "some_name", successfully: "successfully", Oops: "Oops",
       "could not": "The log could not be read",
+      "Pure-ODB": "Pure-ODB conflict proposals", ODB: "Build resolved ODB tree",
+      "Terminal PTY": "Terminal PTY", Lappi: "Ask Lappi on ambiguous commit types",
+      "SQLite code map": "Symbol-level SQLite code map",
     };
     for (const t of BANNED_UI_TERMS) {
       expect(samples[t.term], `a sample for ${t.term}`).toBeDefined();

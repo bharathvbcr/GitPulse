@@ -15,23 +15,17 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { t } from "../ui/copy/catalog";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "LappiSettings.svelte"), "utf8");
 
-function descriptionOf(label: string): string {
-  const at = source.indexOf(`label="${label}"`);
-  expect(at, `no toggle labelled "${label}"`).toBeGreaterThan(0);
-  const match = /description="([^"]*)"/.exec(source.slice(at));
-  expect(match, `"${label}" has no description`).not.toBeNull();
-  return match![1];
-}
-
 describe("the Ask Lappi switch copy", () => {
   it("adv_l5_does_not_claim_GitPulse_sends_the_diff_nowhere_else", () => {
-    const description = descriptionOf("Ask Lappi on ambiguous commit types");
+    expect(source).toContain('description={t("settings.commitTypeHelper.suggestDescription")}');
+    const description = t("settings.commitTypeHelper.suggestDescription");
     // The subject is what is false: a scoped "this switch sends it nowhere
     // else" would be true and is not what this pins.
-    expect(description).not.toMatch(/GitPulse sends it nowhere else/);
+    expect(description).not.toMatch(/(?:GitPulse|Waylode) sends it nowhere else/);
   });
 });

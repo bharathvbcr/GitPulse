@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { functionBody } from "../stores/sourceScan";
+import { t } from "../ui/copy/catalog";
 
 const source = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "utf8");
 
@@ -67,7 +68,8 @@ describe("ReflogViewer interaction contract", () => {
   });
 
   it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {
-    expect(source).toContain('label: "Agent ops"');
+    expect(source).toContain('label: t("reflog.modes.ops.label")');
+    expect(t("reflog.modes.ops.label")).toBe("Agent ops");
     expect(source).toContain('invoke<OpSnapshotList>("cmd_list_op_snapshots"');
     expect(source).toContain('invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
     expect(source).toContain("expected_refs: snap.refs.map((r) => ({");

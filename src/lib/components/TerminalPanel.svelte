@@ -5,6 +5,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
+  import { t } from "../ui/copy/catalog";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
@@ -6339,21 +6340,21 @@
           {/each}
         </div>
         <div class="gp-menu-sep my-1"></div>
-        <!-- Mavi is a view, not a session kind: this starts no process here. -->
-        <div class="flex flex-col gap-0.5" role="group" aria-label="Mavi">
+        <!-- Mavi Chat is a view, not a session kind: this starts no process here. -->
+        <div class="flex flex-col gap-0.5" role="group" aria-label={t("agents.terminal.maviGroupLabel")}>
           <button
             type="button"
             class="gp-menu-item text-textMuted"
             data-testid="terminal-launcher-new-mavi"
             disabled={!repoPath}
-            title="Start a conversation with an agent in Mavi, the chat view for agents"
+            title={t("agents.terminal.newMaviThreadTitle")}
             onclick={() => {
               launcherMenuOpen = false;
               composeMaviThread();
             }}
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
-            <span class="truncate">New Mavi Thread</span>
+            <span class="truncate">{t("agents.terminal.newMaviThread")}</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>
@@ -6762,7 +6763,7 @@
               role="menuitem"
               class="gp-menu-item text-textMuted"
               data-testid="terminal-tab-ctx-continue-in-mavi"
-              title="Move this conversation to Mavi, with its earlier turns, and end this tab's session"
+              title={t("agents.terminal.continueInMaviTitle")}
               onclick={() => {
                 const targetId = ctxTab.id;
                 closeChrome();
@@ -6770,7 +6771,7 @@
               }}
             >
               <MessagesSquare size={13} class="shrink-0" />
-              <span class="truncate">Continue in Mavi</span>
+              <span class="truncate">{t("agents.terminal.continueInMavi")}</span>
             </button>
           {/if}
           <button
@@ -8461,7 +8462,7 @@
   {/if}
 
   {#if section === "console"}
-  <div class="px-3 py-1 min-h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted" data-testid="console-caption"><Shield size={11} class="shrink-0" /><span class="min-w-0">One command per run · output capped · git commands policy-checked by Manvi · not a terminal</span></div>
+  <div class="px-3 py-1 min-h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted" data-testid="console-caption"><Shield size={11} class="shrink-0" /><span class="min-w-0">{t("agents.terminal.consoleCaption")}</span></div>
   <!-- Where a reader first meets the Console (no runs yet), say what it is
        not: the lens over DockConsoleSection's empty state. -->
   {#if executions.length === 0}

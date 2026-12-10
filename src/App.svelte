@@ -29,6 +29,7 @@
   import { diagnostics } from "./lib/diagnostics/diagnostics";
   import { formatDiagnosticFailure } from "./lib/diagnostics/diagnostics";
   import { INTERNAL_ERROR_COPY, mirrorUserFacingError } from "./lib/ui/copy/describeFailure";
+  import { t } from "./lib/ui/copy/catalog";
   import { isProgrammingError } from "./lib/ui/formatError";
   import { createPaneCrashReporter } from "./lib/diagnostics/paneCrash";
   import { activity } from "./lib/diagnostics/activity";
@@ -1961,7 +1962,7 @@
                   loadStack={loadCodeStackViewer}
                 />
               {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
+                <LazyView load={loadMaviView} name={t("agents.shell.maviViewName")} />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}
@@ -2026,9 +2027,9 @@
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
+        <div class="text-xs font-semibold text-textPrimary mb-1">{t("agents.shell.firstRunTitle")}</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
+          {t("agents.shell.firstRunBody")}
         </p>
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">
@@ -2037,21 +2038,21 @@
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "explain")}
           >
-            Install DevCouncil &amp; Manvi
+            {t("agents.shell.firstRunInstallAction")}
           </button>
           <button
             type="button"
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "connect")}
           >
-            Connect agent
+            {t("agents.shell.firstRunConnectAction")}
           </button>
           <button
             type="button"
             class="text-meta text-textMuted hover:text-textPrimary"
             onclick={() => void dismissFirstRun()}
           >
-            Dismiss
+            {t("agents.shell.firstRunDismissAction")}
           </button>
         </div>
       </div>
