@@ -24,11 +24,13 @@ use super::sensor::{
 use super::snapshot::{self, PublishedVerdict, Snapshot, TickStats, Writer, WriterIdentity};
 use super::trace::{self, PreviousBoot, TraceFeed, TraceRecord};
 use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
+use crate::workbench::store_probe::{ChangeProbe, FileId};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Relaxed sampling cadence when the main WebView is hibernated, no active
 /// managed runs, builds, or launched agents are running, and the governor
@@ -38,16 +40,70 @@ pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
+/// A file written this recently when it was last inspected is re-checked even if
+/// its size and modification time did not move, matching `RACY` in
+/// `workbench::external_changes`.
+const RACY: Duration = Duration::from_secs(2);
+
+/// Maximum per-path cache entries retained by process-wide idle metadata caches.
+const MAX_PROBE_CACHE_ENTRIES: usize = 16;
+
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
     static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
     SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
-fn notify_wake() {
+/// Returns whether the main WebView is currently marked hibernated.
+pub fn is_app_hibernated() -> bool {
+    APP_HIBERNATED.load(Ordering::Acquire)
+}
+
+/// Returns the current wake generation counter. Callers that wait on
+/// [`wait_for_wake`] or [`wait_for_wake_indefinite`] should read this *before*
+/// checking their wait predicate so a wake arriving in between is never missed.
+pub(crate) fn wake_generation() -> u64 {
+    let (lock, _) = wake_signal();
+    *lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Advances the shared wake generation and wakes every hibernated background
+/// thread waiting on it (`host-load-sampler`, `exec-probe`, workbench workers).
+pub(crate) fn notify_wake() {
     let (lock, cvar) = wake_signal();
     let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
     *gen = gen.wrapping_add(1);
     cvar.notify_all();
+}
+
+/// Blocks until the shared wake generation differs from `seen` or `timeout`
+/// elapses. Returns `true` when woken by a generation change, `false` on
+/// timeout.
+pub(crate) fn wait_for_wake(seen: u64, timeout: Duration) -> bool {
+    let deadline = Instant::now().checked_add(timeout);
+    let (lock, cvar) = wake_signal();
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if *guard != seen {
+            return true;
+        }
+        let left = deadline.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            return false;
+        }
+        let (next_guard, _) = cvar
+            .wait_timeout(guard, left)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard = next_guard;
+    }
+}
+
+/// Blocks until the shared wake generation differs from `seen`.
+pub(crate) fn wait_for_wake_indefinite(seen: u64) {
+    let (lock, cvar) = wake_signal();
+    let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    while *guard == seen {
+        guard = cvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+    }
 }
 
 /// Updates whether the main WebView is hibernated. When hibernated and idle,
@@ -61,30 +117,64 @@ pub fn set_app_hibernated(hibernated: bool) {
     }
 }
 
+fn procs_have_active_work(view: &ProcView) -> bool {
+    view.claude.launched > 0
+        || view.codex.launched > 0
+        || view.other.launched > 0
+        || !view.trees.is_empty()
+}
+
 pub fn active_agent_work_present(dir: &Path) -> bool {
+    let mut has_fresh_in_memory_snapshot = false;
     if let Some(shared) = APP_SAMPLER.get() {
-        let procs = shared
-            .status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(|s| s.procs.clone());
-        if active_work_present(dir, procs.as_ref()) {
+        let (procs_busy, snap_busy, snap_fresh) = {
+            let guard = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(status) = guard.as_ref() {
+                let procs_busy = status.procs.as_ref().is_some_and(procs_have_active_work);
+                let mut snap_fresh = false;
+                let mut snap_busy = false;
+                if shared.dir == dir {
+                    if let Some(snap) = status.snapshot.as_ref() {
+                        if super::age_ms(snap.written, Clock::now())
+                            .is_ok_and(|age| age <= super::STALE_RECENT_MS)
+                        {
+                            snap_fresh = true;
+                            if snap.enabled
+                                && (snap.claude.value().is_some_and(|c| c.launched > 0)
+                                    || snap.codex.value().is_some_and(|c| c.launched > 0))
+                            {
+                                snap_busy = true;
+                            }
+                        }
+                    }
+                }
+                (procs_busy, snap_busy, snap_fresh)
+            } else {
+                (false, false, false)
+            }
+        };
+        if procs_busy || snap_busy {
             return true;
         }
-    } else if active_work_present(dir, None) {
+        has_fresh_in_memory_snapshot = snap_fresh;
+    }
+
+    if active_work_present(dir, None) {
         return true;
     }
 
-    // Recent snapshot check (covers launched agents even before procs field is populated).
-    if let Ok(snap) = snapshot::read(&dir.join(snapshot::SNAPSHOT_FILE_NAME)) {
-        if snap.enabled
-            && super::age_ms(snap.written, Clock::now())
-                .is_ok_and(|age| age <= super::STALE_RECENT_MS)
-            && (snap.claude.value().is_some_and(|c| c.launched > 0)
-                || snap.codex.value().is_some_and(|c| c.launched > 0))
-        {
-            return true;
+    // Recent snapshot check (covers launched agents even before procs field is populated),
+    // skipped when `APP_SAMPLER` already holds a fresh in-memory status for `dir`.
+    if !has_fresh_in_memory_snapshot {
+        if let Ok(snap) = snapshot::read(&dir.join(snapshot::SNAPSHOT_FILE_NAME)) {
+            if snap.enabled
+                && super::age_ms(snap.written, Clock::now())
+                    .is_ok_and(|age| age <= super::STALE_RECENT_MS)
+                && (snap.claude.value().is_some_and(|c| c.launched > 0)
+                    || snap.codex.value().is_some_and(|c| c.launched > 0))
+            {
+                return true;
+            }
         }
     }
 
@@ -101,29 +191,274 @@ pub fn active_agent_work_present(dir: &Path) -> bool {
     false
 }
 
-fn active_workbench_runs_present(db_path: &Path) -> bool {
-    if !db_path.is_file() {
-        return false;
+/// Size and modification time of one file.
+type FileStamp = (u64, Option<SystemTime>);
+
+fn wal_path_of(db_path: &Path) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push("-wal");
+    PathBuf::from(name)
+}
+
+fn stamp_is_racy(modified: Option<SystemTime>, looked_at: SystemTime) -> bool {
+    match modified {
+        None => true,
+        Some(at) => looked_at.duration_since(at).map_or(true, |age| age < RACY),
     }
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let Ok(conn) = rusqlite::Connection::open_with_flags(db_path, flags) else {
-        return false;
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(50));
-    let now_s = std::time::SystemTime::now()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DbFingerprint {
+    database: FileStamp,
+    wal: Option<FileStamp>,
+}
+
+impl DbFingerprint {
+    fn of(database: &std::fs::Metadata, db_path: &Path) -> Self {
+        let stamp = |meta: &std::fs::Metadata| (meta.len(), meta.modified().ok());
+        Self {
+            database: stamp(database),
+            wal: std::fs::metadata(wal_path_of(db_path))
+                .ok()
+                .as_ref()
+                .map(stamp),
+        }
+    }
+
+    fn racy(&self, looked_at: SystemTime) -> bool {
+        [Some(self.database), self.wal]
+            .into_iter()
+            .flatten()
+            .any(|(_, modified)| stamp_is_racy(modified, looked_at))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedWorkbenchRuns {
+    has_live_run: bool,
+    min_prepared_expiry: Option<i64>,
+}
+
+impl CachedWorkbenchRuns {
+    fn active(&self) -> bool {
+        self.has_live_run || self.min_prepared_expiry.is_some()
+    }
+
+    fn expired(&self, now_s: i64) -> bool {
+        !self.has_live_run && self.min_prepared_expiry.is_some_and(|exp| now_s >= exp)
+    }
+}
+
+#[derive(Default)]
+struct WorkbenchRunsProbe {
+    probe: Option<ChangeProbe>,
+    last_data_version: Option<i64>,
+    seen: Option<(DbFingerprint, SystemTime)>,
+    cached: Option<CachedWorkbenchRuns>,
+    #[cfg(test)]
+    opens: u64,
+    #[cfg(test)]
+    queries: u64,
+}
+
+impl WorkbenchRunsProbe {
+    fn clear(&mut self) {
+        self.probe = None;
+        self.last_data_version = None;
+        self.seen = None;
+        self.cached = None;
+    }
+
+    fn check(&mut self, db_path: &Path, now_s: i64, now_sys: SystemTime) -> bool {
+        let Ok(meta) = std::fs::metadata(db_path) else {
+            self.clear();
+            return false;
+        };
+        if !meta.is_file() {
+            self.clear();
+            return false;
+        }
+        let identity = FileId::of_metadata(&meta);
+        if self
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.opened_as().replaced_by(&identity))
+        {
+            self.clear();
+        }
+
+        let fingerprint = DbFingerprint::of(&meta, db_path);
+        if self.probe.is_some() {
+            if let (Some(cached), Some((before, looked_at))) = (self.cached, self.seen) {
+                if !cached.expired(now_s) && before == fingerprint && !fingerprint.racy(looked_at) {
+                    return cached.active();
+                }
+            }
+        }
+
+        if self.probe.is_none() {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let Ok(probe) = ChangeProbe::open(db_path, flags, Duration::from_millis(50)) else {
+                self.clear();
+                return false;
+            };
+            #[cfg(test)]
+            {
+                self.opens += 1;
+            }
+            self.probe = Some(probe);
+            self.last_data_version = None;
+            self.seen = None;
+            self.cached = None;
+        }
+
+        let probe = self.probe.as_ref().expect("probe just ensured");
+        let Ok(version) = probe.data_version() else {
+            self.clear();
+            return false;
+        };
+        if self.last_data_version == Some(version) {
+            if let Some(cached) = self.cached {
+                if !cached.expired(now_s) {
+                    self.seen = Some((fingerprint, now_sys));
+                    return cached.active();
+                }
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.queries += 1;
+        }
+        let queried = probe
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved')), (SELECT MIN(expires_at) FROM work_runs WHERE state='prepared' AND expires_at>?1)",
+                rusqlite::params![now_s],
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .unwrap_or((false, None));
+        let next = CachedWorkbenchRuns {
+            has_live_run: queried.0,
+            min_prepared_expiry: queried.1,
+        };
+        self.last_data_version = Some(version);
+        self.seen = Some((fingerprint, now_sys));
+        self.cached = Some(next);
+        next.active()
+    }
+}
+
+fn workbench_runs_cache() -> &'static Mutex<HashMap<PathBuf, WorkbenchRunsProbe>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, WorkbenchRunsProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
+    let now_sys = SystemTime::now();
+    let now_s = now_sys
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    let mut cache = workbench_runs_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !cache.contains_key(db_path) && cache.len() >= MAX_PROBE_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache
+        .entry(db_path.to_path_buf())
+        .or_default()
+        .check(db_path, now_s, now_sys)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct LedgerKey {
+    file_id: FileId,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Default)]
+struct SessionLedgerProbe {
+    cached: Option<(LedgerKey, SystemTime, bool)>,
+    #[cfg(test)]
+    parses: u64,
+}
+
+impl SessionLedgerProbe {
+    fn check(&mut self, ledger_path: &Path, now_sys: SystemTime) -> bool {
+        use std::io::Read;
+        let Ok(meta) = std::fs::metadata(ledger_path) else {
+            self.cached = None;
+            return false;
+        };
+        if !meta.is_file() {
+            self.cached = None;
+            return false;
+        }
+        let key = LedgerKey {
+            file_id: FileId::of_metadata(&meta),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Some((prev_key, looked_at, active)) = self.cached {
+            if prev_key == key && !stamp_is_racy(key.modified, looked_at) {
+                return active;
+            }
+        }
+
+        let Ok(file) = std::fs::File::open(ledger_path) else {
+            self.cached = None;
+            return false;
+        };
+        let mut text = String::new();
+        if file.take(512 * 1024).read_to_string(&mut text).is_err() {
+            self.cached = None;
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.parses += 1;
+        }
+        let mut latest: HashMap<String, (String, String)> = HashMap::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let end_state = val
+                .get("end_state")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let launcher = val
+                .get("launcher")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            latest.insert(row_id.to_string(), (end_state, launcher));
+        }
+        let active = latest.values().any(|(state, launcher)| {
+            state == "running" && launcher != "shell" && !launcher.is_empty()
+        });
+        self.cached = Some((key, now_sys, active));
+        active
+    }
+}
+
+fn session_ledger_cache() -> &'static Mutex<HashMap<PathBuf, SessionLedgerProbe>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, SessionLedgerProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
-    use std::io::Read;
     #[cfg(unix)]
     {
         let host_dir = dir.join("pty-host");
@@ -136,50 +471,22 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
         }
     }
     let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    let Ok(file) = std::fs::File::open(&ledger_path) else {
-        return false;
-    };
-    let mut text = String::new();
-    if file.take(512 * 1024).read_to_string(&mut text).is_err() {
-        return false;
+    let now_sys = SystemTime::now();
+    let mut cache = session_ledger_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !cache.contains_key(&ledger_path) && cache.len() >= MAX_PROBE_CACHE_ENTRIES {
+        cache.clear();
     }
-    let mut latest: std::collections::HashMap<String, (String, String)> =
-        std::collections::HashMap::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let Some(row_id) = val.get("row_id").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let end_state = val
-            .get("end_state")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let launcher = val
-            .get("launcher")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        latest.insert(row_id.to_string(), (end_state, launcher));
-    }
-    latest
-        .values()
-        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+    cache
+        .entry(ledger_path.clone())
+        .or_default()
+        .check(&ledger_path, now_sys)
 }
 
 fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {
     if let Some(view) = procs {
-        if view.claude.launched > 0
-            || view.codex.launched > 0
-            || view.other.launched > 0
-            || !view.trees.is_empty()
-        {
+        if procs_have_active_work(view) {
             return true;
         }
     }
@@ -552,8 +859,8 @@ static APP_SAMPLER: OnceLock<Arc<Shared>> = OnceLock::new();
 /// writer candidate in the same process.
 pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     // The probe belongs to the app's sampler only: it spawns a child every
-    // 15 s, which a sampler started by a test or a second process must not.
-    let probe = super::exec_probe::start();
+    // 15 s when active and pauses when hibernated+idle or disabled.
+    let probe = super::exec_probe::start(options.dir.clone());
     options.watch_webcontent = true;
     let relief_dir = options.dir.clone();
     options.relief = Some(Box::new(move || {
@@ -1190,6 +1497,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 origin = Instant::now();
                 slot = 0;
                 was_hibernated_idle = false;
+                notify_wake();
             }
             // The next slot on the fixed grid. Waking later than one whole
             // cadence past it means slots went by with no tick: those are missed.
@@ -2698,5 +3006,165 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn workbench_runs_probe_caches_unchanged_db_and_invalidates_on_commit_expiry_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("workbench.sqlite");
+
+        // Create a WAL-mode SQLite DB with work_runs table.
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER);",
+            )
+            .unwrap();
+
+        let mut probe = WorkbenchRunsProbe::default();
+        let t0 = SystemTime::now() + Duration::from_secs(10);
+        assert!(!probe.check(&db_path, 1_000, t0));
+        assert_eq!(probe.opens, 1);
+        assert_eq!(probe.queries, 1);
+
+        // Repeated calls with unchanged DB outside the 2 s racy window do not reopen or re-query.
+        assert!(!probe.check(&db_path, 1_001, t0 + Duration::from_secs(1)));
+        assert!(!probe.check(&db_path, 1_002, t0 + Duration::from_secs(2)));
+        assert_eq!(probe.opens, 1, "must not reopen SQLite on unchanged DB");
+        assert_eq!(
+            probe.queries, 1,
+            "must not re-query work_runs on unchanged DB"
+        );
+
+        // Commit a prepared row expiring at 1_050 -> invalidates and sees active = true.
+        writer
+            .execute(
+                "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', 'prepared', 1050)",
+                [],
+            )
+            .unwrap();
+        let t1 = SystemTime::now() + Duration::from_secs(20);
+        assert!(probe.check(&db_path, 1_010, t1));
+        assert_eq!(
+            probe.opens, 1,
+            "commit reuses existing ChangeProbe connection"
+        );
+        assert_eq!(probe.queries, 2);
+
+        // Before expiry, unchanged DB reuses cached active = true.
+        assert!(probe.check(&db_path, 1_049, t1 + Duration::from_secs(1)));
+        assert_eq!(probe.queries, 2);
+
+        // At/after expiry (now_s >= 1_050), cache invalidates even with zero DB commits.
+        assert!(!probe.check(&db_path, 1_050, t1 + Duration::from_secs(2)));
+        assert_eq!(
+            probe.queries, 3,
+            "prepared lease expiry must trigger re-query"
+        );
+
+        // Commit a live running row -> invalidates and returns true.
+        writer
+            .execute(
+                "INSERT INTO work_runs (id, state, expires_at) VALUES ('r2', 'running', NULL)",
+                [],
+            )
+            .unwrap();
+        let t2 = SystemTime::now() + Duration::from_secs(30);
+        assert!(probe.check(&db_path, 1_060, t2));
+        assert_eq!(probe.queries, 4);
+
+        // Unix inode replacement drops old connection and reopens cleanly.
+        #[cfg(unix)]
+        {
+            drop(writer);
+            let replacement = dir.path().join("replacement.sqlite");
+            let repl_conn = rusqlite::Connection::open(&replacement).unwrap();
+            repl_conn
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER);",
+                )
+                .unwrap();
+            drop(repl_conn);
+            for suffix in ["-wal", "-shm"] {
+                let mut companion = db_path.clone().into_os_string();
+                companion.push(suffix);
+                let _ = std::fs::remove_file(companion);
+            }
+            std::fs::rename(&replacement, &db_path).unwrap();
+
+            let t3 = SystemTime::now() + Duration::from_secs(40);
+            assert!(!probe.check(&db_path, 1_070, t3));
+            assert_eq!(probe.opens, 2, "inode replacement must reopen ChangeProbe");
+            assert_eq!(probe.queries, 5);
+        }
+    }
+
+    #[test]
+    fn session_ledger_probe_caches_unchanged_file_and_invalidates_on_write_racy_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("session-ledger.jsonl");
+        std::fs::write(
+            &ledger,
+            "{\"row_id\":\"s1\",\"end_state\":\"exited\",\"launcher\":\"claude\"}\n",
+        )
+        .unwrap();
+
+        let mut probe = SessionLedgerProbe::default();
+        // First read inside the 2 s racy window (looked_at ~= mtime): parses once.
+        let mtime = std::fs::metadata(&ledger).unwrap().modified().unwrap();
+        assert!(!probe.check(&ledger, mtime + Duration::from_millis(200)));
+        assert_eq!(probe.parses, 1);
+
+        // Because the previous look was inside the 2 s racy window, a second read reparses.
+        assert!(!probe.check(&ledger, mtime + Duration::from_secs(5)));
+        assert_eq!(
+            probe.parses, 2,
+            "previous read inside 2 s racy window must reparse"
+        );
+
+        // Now the previous look was 5 s after mtime (outside RACY): repeated reads reuse cache.
+        assert!(!probe.check(&ledger, mtime + Duration::from_secs(6)));
+        assert!(!probe.check(&ledger, mtime + Duration::from_secs(7)));
+        assert_eq!(
+            probe.parses, 2,
+            "unchanged ledger outside racy window must not reparse"
+        );
+
+        // Appending a running agent entry invalidates immediately.
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&ledger)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"row_id\":\"s2\",\"end_state\":\"running\",\"launcher\":\"claude\"}}"
+        )
+        .unwrap();
+        drop(f);
+        let mtime2 = std::fs::metadata(&ledger).unwrap().modified().unwrap();
+        assert!(probe.check(&ledger, mtime2 + Duration::from_secs(5)));
+        assert_eq!(probe.parses, 3);
+
+        // Unchanged again -> cached true.
+        assert!(probe.check(&ledger, mtime2 + Duration::from_secs(6)));
+        assert_eq!(probe.parses, 3);
+
+        // Inode replacement with identical length still invalidates on Unix.
+        #[cfg(unix)]
+        {
+            let replacement = dir.path().join("replacement.jsonl");
+            std::fs::write(
+                &replacement,
+                "{\"row_id\":\"s1\",\"end_state\":\"exited\",\"launcher\":\"claude\"}\n{\"row_id\":\"s2\",\"end_state\":\"exited_\",\"launcher\":\"claude\"}\n",
+            )
+            .unwrap();
+            std::fs::rename(&replacement, &ledger).unwrap();
+            let mtime3 = std::fs::metadata(&ledger).unwrap().modified().unwrap();
+            assert!(!probe.check(&ledger, mtime3 + Duration::from_secs(5)));
+            assert_eq!(probe.parses, 4, "inode replacement must invalidate cache");
+        }
     }
 }

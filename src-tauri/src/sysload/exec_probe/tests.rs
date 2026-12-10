@@ -214,3 +214,78 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn hibernated_idle_or_disabled_exec_probe_skips_spawns_and_resumes_promptly() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let enabled = Arc::new(AtomicBool::new(true));
+    let hibernated_idle = Arc::new(AtomicBool::new(true));
+    let runs = Arc::new(AtomicUsize::new(0));
+
+    let e_flag = enabled.clone();
+    let h_flag = hibernated_idle.clone();
+    let r_count = runs.clone();
+    let probe = start_with(
+        Duration::from_secs(60),
+        move || e_flag.load(Ordering::Acquire),
+        move || h_flag.load(Ordering::Acquire),
+        move || {
+            r_count.fetch_add(1, Ordering::SeqCst);
+            ms(12)
+        },
+    )
+    .expect("probe thread starts");
+
+    // Hibernated + idle with host_load.enabled == true -> zero spawns.
+    std::thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "hibernated idle probe must not spawn"
+    );
+
+    // Disabled while hibernated -> still zero spawns.
+    enabled.store(false, Ordering::Release);
+    super::super::sampler::notify_wake();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "disabled probe must not spawn"
+    );
+
+    // Unhibernate while still disabled -> still zero spawns.
+    hibernated_idle.store(false, Ordering::Release);
+    super::super::sampler::notify_wake();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "disabled active probe must not spawn"
+    );
+
+    // Re-enable -> wakes and runs an immediate probe well within 1 s.
+    let resumed_at = Instant::now();
+    enabled.store(true, Ordering::Release);
+    super::super::sampler::notify_wake();
+    let ran = crate::test_support::wait_until(Duration::from_secs(1), || {
+        runs.load(Ordering::SeqCst) >= 1
+    });
+    assert!(ran, "probe must resume within 1 s after wake");
+    assert!(
+        resumed_at.elapsed() < Duration::from_secs(1),
+        "resume latency exceeded 1 s"
+    );
+
+    // Pause again and verify stop exits promptly while parked.
+    hibernated_idle.store(true, Ordering::Release);
+    super::super::sampler::notify_wake();
+    std::thread::sleep(Duration::from_millis(30));
+    let stop_started = Instant::now();
+    probe.stop();
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(1),
+        "stop() must wake a parked probe promptly"
+    );
+}

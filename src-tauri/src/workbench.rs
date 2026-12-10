@@ -433,6 +433,7 @@ impl WorkbenchState {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
         // The external-changes loop may be waiting out a hidden window.
         external_changes::wake();
+        self.wake_background_workers();
         // Waiting requests are refused now rather than at their deadline.
         // Taking the lock orders this wake after any waiter's check of `closed`.
         drop(
@@ -663,6 +664,16 @@ impl WorkbenchState {
     }
 
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        let result = self.request_inner(method, input);
+        if let Ok(ref payload) = result {
+            if payload["sequence"].as_u64().is_some() || method == "verifications.run" {
+                self.wake_background_workers();
+            }
+        }
+        result
+    }
+
+    fn request_inner(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
         self.check_open()?;
         if input.len() > MAX_INPUT || method.len() > 64 {
             return Err(WorkbenchError::new(
@@ -966,6 +977,12 @@ impl WorkbenchState {
         if let Some(notifications) = self.0.notifications.get() {
             notifications.wake();
         }
+    }
+
+    /// Wakes hibernated background workbench sweep threads (`verification_driver`
+    /// and `ci_watch`) after a profile mutation or host shutdown.
+    pub(crate) fn wake_background_workers(&self) {
+        crate::sysload::sampler::notify_wake();
     }
 
     /// A call that names a model selection (or the default one): the worker is

@@ -65,6 +65,10 @@ pub(crate) const MAX_ACTIVE: usize = 2;
 /// as one that could not run. Manvi bounds a job at 15 minutes itself.
 const WAIT_LIMIT: Duration = Duration::from_secs(20 * 60);
 const SWEEP_PERIOD: Duration = Duration::from_secs(3);
+/// Relaxed sweep cadence when the app is hibernated and no verification
+/// attempts are in flight; wakes immediately on unhibernate, profile mutation,
+/// or host shutdown.
+const HIBERNATED_SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const TARGET_PREFIX: &str = "verification-target: ";
 /// How long a landed-commit pass the gate held is left alone before the gate
 /// is asked again (the lane may be merged later).
@@ -331,6 +335,11 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// Whether this driver currently has any verification attempts in flight.
+    pub(crate) fn has_in_flight(&self) -> bool {
+        !self.attempts.is_empty()
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
@@ -1144,6 +1153,18 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Returns the wait interval between verification driver sweeps.
+/// Preserves [`SWEEP_PERIOD`] whenever the app is active or verification
+/// attempts are in flight; stretches to [`HIBERNATED_SWEEP_PERIOD`] when
+/// hibernated and idle.
+pub(crate) fn sweep_wait(hibernated: bool, has_in_flight: bool) -> Duration {
+    if hibernated && !has_in_flight {
+        HIBERNATED_SWEEP_PERIOD
+    } else {
+        SWEEP_PERIOD
+    }
+}
+
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
 pub(crate) fn install(host: WorkbenchState) {
@@ -1154,6 +1175,10 @@ pub(crate) fn install(host: WorkbenchState) {
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;
         while host.check_open().is_ok() {
+            let seen = crate::sysload::sampler::wake_generation();
+            if host.check_open().is_err() {
+                break;
+            }
             match host.ensure_existing_profile_upgraded() {
                 Ok(true) => {
                     if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
@@ -1176,7 +1201,14 @@ pub(crate) fn install(host: WorkbenchState) {
                     );
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
+            if host.check_open().is_err() {
+                break;
+            }
+            let wait = sweep_wait(
+                crate::sysload::sampler::is_app_hibernated(),
+                driver.has_in_flight(),
+            );
+            crate::sysload::sampler::wait_for_wake(seen, wait);
         }
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
@@ -1186,3 +1218,43 @@ pub(crate) fn install(host: WorkbenchState) {
 #[cfg(test)]
 #[path = "verification_driver_measure.rs"]
 mod measure;
+
+#[cfg(test)]
+mod hibernation_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_wait_stretches_when_hibernated_idle_and_keeps_cadence_when_in_flight() {
+        assert_eq!(sweep_wait(false, false), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(false, true), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(true, true), SWEEP_PERIOD);
+        assert_eq!(sweep_wait(true, false), HIBERNATED_SWEEP_PERIOD);
+        assert!(HIBERNATED_SWEEP_PERIOD > SWEEP_PERIOD);
+    }
+
+    #[test]
+    fn verification_driver_exits_promptly_on_host_shutdown_while_hibernated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        let thread_host = host.clone();
+        let handle = std::thread::spawn(move || {
+            while thread_host.check_open().is_ok() {
+                let seen = crate::sysload::sampler::wake_generation();
+                if thread_host.check_open().is_err() {
+                    break;
+                }
+                let wait = sweep_wait(true, false);
+                crate::sysload::sampler::wait_for_wake(seen, wait);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        host.shutdown();
+        handle.join().expect("driver loop exits cleanly");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must wake hibernated verification driver promptly"
+        );
+    }
+}

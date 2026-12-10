@@ -255,6 +255,7 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
         match env.poll() {
             Ok(true) => {
                 last_error = None;
+                crate::sysload::sampler::notify_wake();
                 if let Err(error) = env.announce() {
                     log::warn!(target: "workbench", "external change notification failed: {error}");
                 }
