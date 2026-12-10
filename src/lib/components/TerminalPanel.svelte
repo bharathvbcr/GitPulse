@@ -12,8 +12,18 @@
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import type { ResizeCause } from "../terminal/resizeLog";
-  import { loadAgentDefaults } from "../stores/agentDefaultsStore";
-  import type { PermissionMode } from "../terminal/agentDefaults";
+  import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import {
+    dockWorktreeDefault,
+    withDockWorktreeDefault,
+    type PermissionMode,
+  } from "../terminal/agentDefaults";
+  import {
+    hasRunningAgentInCheckout,
+    launchDockAgentWithWorktree,
+    planSiblingWorktree,
+    provisionDockWorktree,
+  } from "../terminal/dockWorktree";
   import type { FocusOutcome } from "../terminal/sessionFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
@@ -397,6 +407,7 @@
    * actions run in Shell mode, where the Console's input bar is not on screen.
    */
   let sessionError = $state<string | null>(null);
+  let sessionErrorAction = $state<{ label: string; run: () => void } | null>(null);
   let copiedId = $state<string | null>(null);
 
   let inputEl = $state<HTMLInputElement | null>(null);
@@ -1839,18 +1850,19 @@
                 : running
                   ? { label: "Running", cls: "text-accent" }
                   : null);
+        const tabCheckoutName = tab.checkout ? displayName(tab.checkout) : null;
         return {
           id: tab.id,
           launcher: tab.launcher,
           title: display.primary,
-          detail: display.secondary ?? null,
+          detail: display.secondary ?? tabCheckoutName ?? null,
           status,
           attention,
           active: tab.id === activeId,
           unread: unread.has(tab.id),
           repoPath: repoPath || null,
           repoName: checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null),
-          checkout: checkoutInfo?.label.checkout ?? checkoutInfo?.currentBranch ?? null,
+          checkout: tabCheckoutName ?? checkoutInfo?.label.checkout ?? checkoutInfo?.currentBranch ?? null,
           running,
           done,
           attentionDetail: act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
@@ -1947,17 +1959,87 @@
   );
   /** The active tab is an agent, so the Agents list already highlights it. */
   const activeSessionListed = $derived(agentRowsHere.some((row) => row.active));
+  const isolateDockAgents = $derived(dockWorktreeDefault($agentDefaultsStore.defaults));
+
+  function existingWorktreePaths(): string[] {
+    const paths: string[] = [];
+    for (const entry of checkouts) {
+      if (entry.path) paths.push(entry.path);
+    }
+    for (const tab of tabState.tabs) {
+      if (tab.checkout) paths.push(tab.checkout);
+    }
+    for (const session of $terminalSessions) {
+      if (session.repoPath) paths.push(session.repoPath);
+    }
+    return paths;
+  }
+
+  async function toggleDockWorktreeDefault() {
+    sessionError = null;
+    sessionErrorAction = null;
+    try {
+      await saveAgentDefaults(withDockWorktreeDefault($agentDefaultsStore.defaults, !isolateDockAgents));
+    } catch (err) {
+      sessionError = `Couldn't save worktree isolation preference: ${describeError(err, "terminal")}`;
+    }
+  }
+
+  function openAgentTabInCheckout(
+    kind: LauncherKind,
+    checkoutPath: string,
+    slug: string,
+  ): string | null {
+    if (!repoPath || !canCreateKind(kind)) return null;
+    focusTabStrip = false;
+    const opened = openCheckoutTab(tabState, kind, {
+      checkout: checkoutPath,
+      name: `${launcherLabel(kind)} · wt/${slug}`,
+    });
+    if (!opened.id) return null;
+    tabState = opened.state;
+    return opened.id;
+  }
 
   function selectAgentRow(id: string) {
     selectTab(id);
     setSection("shell");
     void tick().then(() => revealTab(id));
   }
-  function launchAgent(kind: SessionKind) {
-    const created = newTab(kind);
-    if (!created) return;
-    setSection("shell");
-    void tick().then(() => revealTab(created));
+  async function launchAgent(kind: SessionKind) {
+    const baseRepo = repoPath;
+    if (!baseRepo || !canCreateKind(kind)) return;
+    sessionError = null;
+    sessionErrorAction = null;
+    const revealCreated = (createdId: string | null) => {
+      if (!createdId) return false;
+      setSection("shell");
+      void tick().then(() => revealTab(createdId));
+      return true;
+    };
+    if (!isHandoffCapableLauncher(kind)) {
+      revealCreated(newTab(kind));
+      return;
+    }
+    await launchDockAgentWithWorktree({
+      repoPath: baseRepo,
+      launcher: kind,
+      defaults: $agentDefaultsStore.defaults,
+      agentRowsHere,
+      tabs: tabState.tabs,
+      existingPaths: existingWorktreePaths(),
+      createWorktree: onCreateAgentWorktree,
+      askConfirm,
+      openInWorktree: (checkoutPath, slug) => revealCreated(openAgentTabInCheckout(kind, checkoutPath, slug)),
+      openInSharedCheckout: () => revealCreated(newTab(kind)),
+      onError: ({ message, fallbackLabel, fallback }) => {
+        sessionError = message;
+        sessionErrorAction = { label: fallbackLabel, run: fallback };
+      },
+      isStillActiveRepo: () => Boolean(repoPath && sameRepo(repoPath, baseRepo, pathOpts)),
+      pathOpts,
+      describeError: (err) => describeError(err, "terminal"),
+    });
   }
   function goToAgentSession(key: string) {
     const session = $terminalSessions.find((candidate) => candidate.key === key);
@@ -2416,9 +2498,12 @@
     );
   }
 
-  function openPairSplit() {
+  async function openPairSplit() {
     launcherMenuOpen = false;
-    if (!repoPath) return;
+    const baseRepo = repoPath;
+    if (!baseRepo) return;
+    sessionError = null;
+    sessionErrorAction = null;
     if (
       tabState.tabs.length + 2 > MAX_STRIP_TABS ||
       $terminalSessions.length + 2 > $terminalSessionLimit
@@ -2426,18 +2511,92 @@
       sessionError = capacityTitleFor("claude");
       return;
     }
+
+    const openSharedPair = () => {
+      if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
+      showShell();
+      const afterFirst = openTab(tabState, "claude");
+      const firstId = afterFirst.activeId;
+      const afterSecond = openTab(afterFirst, "agy");
+      const secondId = afterSecond.activeId;
+      if (!firstId || !secondId || firstId === secondId) return;
+      focusTabStrip = false;
+      zoomedPaneId = null;
+      const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
+      applyGroupsAndCoLocate(
+        upsertSplitGroup(splitGroups, tree, { activePaneId: firstId }),
+        activateTab(afterSecond, firstId),
+      );
+    };
+
+    let shouldIsolate = dockWorktreeDefault($agentDefaultsStore.defaults);
+    if (!shouldIsolate && hasRunningAgentInCheckout(agentRowsHere, tabState.tabs, baseRepo, pathOpts)) {
+      const isolateInstead = await askConfirm({
+        title: "Another agent is running in this checkout",
+        message:
+          `Starting Claude and Antigravity in ${displayName(baseRepo)} shares the same working tree and can cause file collisions. ` +
+          "Isolate them in sibling worktrees instead?",
+        confirmLabel: "Isolate in worktrees",
+        cancelLabel: "Share checkout",
+      });
+      if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
+      shouldIsolate = isolateInstead;
+    }
+
+    if (!shouldIsolate) {
+      openSharedPair();
+      return;
+    }
+
+    const existing = existingWorktreePaths();
+    const firstWorktree = await provisionDockWorktree({
+      repoPath: baseRepo,
+      launcher: "claude",
+      existingPaths: existing,
+      createWorktree: onCreateAgentWorktree,
+      pathOpts,
+      describeError: (err) => describeError(err, "terminal"),
+    });
+    if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
+    if (!firstWorktree.ok) {
+      sessionError = firstWorktree.error;
+      sessionErrorAction = { label: "Run in current worktree", run: openSharedPair };
+      return;
+    }
+    const secondWorktree = await provisionDockWorktree({
+      repoPath: baseRepo,
+      launcher: "agy",
+      existingPaths: [...existing, firstWorktree.path],
+      createWorktree: onCreateAgentWorktree,
+      pathOpts,
+      describeError: (err) => describeError(err, "terminal"),
+    });
+    if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
+    if (!secondWorktree.ok) {
+      sessionError = secondWorktree.error;
+      sessionErrorAction = { label: "Run in current worktree", run: openSharedPair };
+      return;
+    }
+
     showShell();
-    const afterFirst = openTab(tabState, "claude");
-    const firstId = afterFirst.activeId;
-    const afterSecond = openTab(afterFirst, "agy");
-    const secondId = afterSecond.activeId;
-    if (!firstId || !secondId || firstId === secondId) return;
+    const openedFirst = openCheckoutTab(tabState, "claude", {
+      checkout: firstWorktree.path,
+      name: `${launcherLabel("claude")} · wt/${firstWorktree.slug}`,
+    });
+    const firstId = openedFirst.id;
+    if (!firstId) return;
+    const openedSecond = openCheckoutTab(openedFirst.state, "agy", {
+      checkout: secondWorktree.path,
+      name: `${launcherLabel("agy")} · wt/${secondWorktree.slug}`,
+    });
+    const secondId = openedSecond.id;
+    if (!secondId || firstId === secondId) return;
     focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, tree, { activePaneId: firstId }),
-      activateTab(afterSecond, firstId),
+      activateTab(openedSecond.state, firstId),
     );
   }
 
@@ -2527,20 +2686,13 @@
           : "Enter a valid slug using letters, numbers, dots, underscores, or hyphens.",
     });
     if (rawSlug === null) return;
-    const slug = sanitizeWorktreeSlug(rawSlug);
-    if (!slug || !repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
-
-    const trimmedRepo = baseRepo.replace(/[\\/]+$/, "");
-    const sep = trimmedRepo.includes("\\") ? "\\" : "/";
-    const lastSep = Math.max(trimmedRepo.lastIndexOf("/"), trimmedRepo.lastIndexOf("\\"));
-    if (lastSep <= 0) {
+    const plan = planSiblingWorktree(baseRepo, rawSlug);
+    if (!plan) {
       sessionError = "Couldn't resolve the parent directory for the sibling worktree.";
       return;
     }
-    const parentDir = trimmedRepo.slice(0, lastSep);
-    const repoBase = trimmedRepo.slice(lastSep + 1);
-    const targetPath = `${parentDir}${sep}${repoBase}.wt-${slug}`;
-    const newBranch = `wt/${slug}`;
+    if (!repoPath || !sameRepo(repoPath, baseRepo, pathOpts)) return;
+    const { slug, path: targetPath, branch: newBranch } = plan;
 
     creatingWorktreePreset = true;
     try {
@@ -2876,13 +3028,38 @@
    * treats its working directory as the project root, so it keeps the root.
    */
   async function openBeside(launcher: TabKind): Promise<boolean> {
-    if (!repoPath || !canCreateKind(launcher)) return false;
+    const baseRepo = repoPath;
+    if (!baseRepo || !canCreateKind(launcher)) return false;
+    sessionError = null;
+    sessionErrorAction = null;
     if (launcher === "file") {
       focusTabStrip = false;
       const opened = openFileTab(tabState, { reuseExisting: false, focus: true });
       if (!opened.id) return false;
       tabState = opened.state;
       return true;
+    }
+    if (isHandoffCapableLauncher(launcher)) {
+      const outcome = await launchDockAgentWithWorktree({
+        repoPath: baseRepo,
+        launcher,
+        defaults: $agentDefaultsStore.defaults,
+        agentRowsHere,
+        tabs: tabState.tabs,
+        existingPaths: existingWorktreePaths(),
+        createWorktree: onCreateAgentWorktree,
+        askConfirm,
+        openInWorktree: (checkoutPath, slug) => Boolean(openAgentTabInCheckout(launcher, checkoutPath, slug)),
+        openInSharedCheckout: () => Boolean(newTab(launcher)),
+        onError: ({ message, fallbackLabel, fallback }) => {
+          sessionError = message;
+          sessionErrorAction = { label: fallbackLabel, run: fallback };
+        },
+        isStillActiveRepo: () => Boolean(repoPath && sameRepo(repoPath, baseRepo, pathOpts)),
+        pathOpts,
+        describeError: (err) => describeError(err, "terminal"),
+      });
+      return outcome.launched;
     }
     const fromId = tabState.activeId;
     // An unreadable context offers no directory, so the tab starts at the root.
@@ -6395,6 +6572,17 @@
           <button
             type="button"
             class="gp-menu-item text-textMuted"
+            data-testid="terminal-preset-worktree-agent"
+            disabled={!repoPath || !onCreateAgentWorktree || creatingWorktreePreset || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit}
+            title="Provision a fresh sibling Git worktree (CoW caches + the code map) and open an agent + live diff split inside it"
+            onclick={() => void openWorktreeAgentPreset()}
+          >
+            <GitBranch size={13} class="shrink-0 text-accent" />
+            <span class="truncate">Isolated Worktree Agent Split…</span>
+          </button>
+          <button
+            type="button"
+            class="gp-menu-item text-textMuted"
             data-testid="terminal-preset-shell-pair"
             disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
             title="Open a paired group of two interactive shells side-by-side"
@@ -6431,7 +6619,7 @@
             data-testid="terminal-pair-split-preset"
             disabled={!repoPath || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 2 > $terminalSessionLimit}
             title="Open Claude Code and Antigravity side-by-side in a 50/50 split"
-            onclick={openPairSplit}
+            onclick={() => void openPairSplit()}
           >
             <Columns2 size={13} class="shrink-0 text-accent" />
             <span class="truncate">Pair split: Claude + Antigravity</span>
@@ -6446,17 +6634,6 @@
           >
             <LauncherIcon kind="browser" size={13} class="shrink-0" />
             <span class="truncate">Full-Stack: Agent + Shell + Browser</span>
-          </button>
-          <button
-            type="button"
-            class="gp-menu-item text-textMuted"
-            data-testid="terminal-preset-worktree-agent"
-            disabled={!repoPath || !onCreateAgentWorktree || creatingWorktreePreset || tabState.tabs.length + 2 > MAX_STRIP_TABS || $terminalSessions.length + 1 > $terminalSessionLimit}
-            title="Provision a fresh sibling Git worktree (CoW caches + the code map) and open an agent + live diff split inside it"
-            onclick={() => void openWorktreeAgentPreset()}
-          >
-            <GitBranch size={13} class="shrink-0 text-accent" />
-            <span class="truncate">Isolated Worktree Agent Split…</span>
           </button>
         </div>
       </div>
@@ -7485,7 +7662,32 @@
         <div class="gp-notice flex items-start gap-1.5" data-tone="danger" role="alert" data-testid="terminal-session-error">
           <AlertCircle size={13} class="shrink-0 mt-0.5" />
           <span class="flex-1" style="overflow-wrap:anywhere">{sessionError}</span>
-          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (sessionError = null)}>✕</button>
+          {#if sessionErrorAction}
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              data-testid="terminal-session-error-action"
+              onclick={() => {
+                const action = sessionErrorAction;
+                sessionError = null;
+                sessionErrorAction = null;
+                action?.run();
+              }}
+            >
+              {sessionErrorAction.label}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Dismiss"
+            onclick={() => {
+              sessionError = null;
+              sessionErrorAction = null;
+            }}
+          >✕</button>
         </div>
       {/if}
       {#if repoLedgerOffers.length > 0}
@@ -8449,13 +8651,16 @@
         launchers={agentLaunchers}
         {followAgent}
         canFollow={Boolean(repoPath)}
+        isolateWorktree={isolateDockAgents}
+        canIsolateWorktree={Boolean(repoPath)}
         currentRepoPath={repoPath || null}
         currentRepoName={checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null)}
         onOpenGlobalAgents={() => interfaceStore.setGlobalSurface("agents")}
         onSelect={selectAgentRow}
         onGoTo={goToAgentSession}
-        onLaunch={launchAgent}
+        onLaunch={(kind) => void launchAgent(kind)}
         onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
+        onToggleIsolateWorktree={() => void toggleDockWorktreeDefault()}
       />
     </div>
   {/if}

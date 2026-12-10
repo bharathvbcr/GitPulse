@@ -11,6 +11,7 @@
     ChevronDown,
     ChevronRight,
     Eye,
+    GitBranch,
     Layers,
     Loader2,
     Search,
@@ -42,6 +43,8 @@
     launchers: { kind: SessionKind; label: string; disabled: boolean; title: string }[];
     followAgent: boolean;
     canFollow: boolean;
+    isolateWorktree?: boolean;
+    canIsolateWorktree?: boolean;
     currentRepoPath?: string | null;
     currentRepoName?: string | null;
     initialGroupMode?: "auto" | "repo" | "flat";
@@ -51,6 +54,7 @@
     onGoTo: (id: string) => void;
     onLaunch: (kind: SessionKind) => void;
     onToggleFollow: () => void;
+    onToggleIsolateWorktree?: () => void;
   }
 
   let {
@@ -59,6 +63,8 @@
     launchers,
     followAgent,
     canFollow,
+    isolateWorktree = true,
+    canIsolateWorktree = true,
     currentRepoPath = null,
     currentRepoName = null,
     initialGroupMode = "auto",
@@ -68,6 +74,7 @@
     onGoTo,
     onLaunch,
     onToggleFollow,
+    onToggleIsolateWorktree = undefined,
   }: Props = $props();
 
   const ROW_SELECTOR =
@@ -403,6 +410,24 @@
           {launcher.label}
         </button>
       {/each}
+      {#if onToggleIsolateWorktree}
+        <div class="h-4 w-px bg-border mx-0.5" aria-hidden="true"></div>
+        <button
+          type="button"
+          class="gp-btn {isolateWorktree ? 'text-accent bg-accent/15 border-accent/65' : ''}"
+          data-size="sm"
+          data-testid="dock-agents-worktree-toggle"
+          aria-pressed={isolateWorktree}
+          disabled={!canIsolateWorktree}
+          title={isolateWorktree
+            ? "Isolating new dock agents in sibling Git worktrees — click to share the current worktree"
+            : "Starting dock agents in the current worktree — click to isolate new agents in sibling worktrees"}
+          onclick={onToggleIsolateWorktree}
+        >
+          <GitBranch size={12} aria-hidden="true" />
+          Isolate in worktree
+        </button>
+      {/if}
       <div class="ml-auto flex items-center gap-1.5">
         <button
           type="button"

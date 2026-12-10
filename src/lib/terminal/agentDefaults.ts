@@ -124,6 +124,13 @@ export interface AgentDefaults {
    */
   allow_agent_shell_reads?: boolean;
   /**
+   * Whether dock agent launches automatically isolate each session in a
+   * sibling Git worktree (`<repo>.wt-<slug>` on branch `wt/<slug>`). Absent
+   * means on (`true`); `false` launches in the shared checkout with a
+   * busy-checkout confirmation guard.
+   */
+  dock_worktree_default?: boolean;
+  /**
    * Which model each agent CLI starts with, by launcher. Absent means the
    * CLI's own choice; an entry is never stored empty. Names and levels only —
    * which flag carries them is `model_control` in `terminal_command.rs`.
@@ -340,6 +347,7 @@ export function sanitizeAgentDefaults(
   if (isTerminalSessionLimit(raw.max_terminal_sessions)) sanitized.max_terminal_sessions = raw.max_terminal_sessions;
   if (typeof raw.keep_terminals_running === "boolean") sanitized.keep_terminals_running = raw.keep_terminals_running;
   if (typeof raw.allow_agent_shell_reads === "boolean") sanitized.allow_agent_shell_reads = raw.allow_agent_shell_reads;
+  if (typeof raw.dock_worktree_default === "boolean") sanitized.dock_worktree_default = raw.dock_worktree_default;
   const sources = canonicalSettingSources(raw.claude_setting_sources);
   if (sources) sanitized.claude_setting_sources = sources;
   for (const slot of ["models", "commit_models"] as const) {
@@ -425,4 +433,24 @@ export function withAllowAgentShellReads(defaults: AgentDefaults, allow: boolean
   const rest: AgentDefaults = { ...defaults };
   delete rest.allow_agent_shell_reads;
   return allow ? { ...rest, allow_agent_shell_reads: true } : rest;
+}
+
+/**
+ * Whether dock agent launches default to isolated sibling Git worktrees.
+ *
+ * Absent means on (`true`), matching `AgentDefaults::dock_worktree_default()`
+ * in Rust; only an explicit `false` opts out.
+ */
+export function dockWorktreeDefault(defaults: AgentDefaults): boolean {
+  return defaults.dock_worktree_default !== false;
+}
+
+/**
+ * Returns `defaults` with `dock_worktree_default` updated so the default on
+ * state (`true`) is stored as absence and `false` opts out explicitly.
+ */
+export function withDockWorktreeDefault(defaults: AgentDefaults, isolate: boolean): AgentDefaults {
+  const rest: AgentDefaults = { ...defaults };
+  delete rest.dock_worktree_default;
+  return isolate ? rest : { ...rest, dock_worktree_default: false };
 }

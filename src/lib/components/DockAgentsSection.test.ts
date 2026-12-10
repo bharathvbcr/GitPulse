@@ -357,4 +357,27 @@ describe("DockAgentsSection", () => {
     expect(asked).not.toContain('data-testid="dock-agent-isolation-reduced"');
     expect(html()).not.toContain('data-testid="dock-agent-isolation-reduced"');
   });
+
+  it("renders the Isolate in worktree toggle beside launchers with aria-pressed and disabled state", () => {
+    const onBody = html({
+      isolateWorktree: true,
+      canIsolateWorktree: true,
+      onToggleIsolateWorktree: vi.fn(),
+    });
+    expect(onBody).toContain('data-testid="dock-agents-worktree-toggle"');
+    expect(onBody).toContain("Isolate in worktree");
+    expect(onBody).toMatch(/data-testid="dock-agents-worktree-toggle"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-testid="dock-agents-worktree-toggle"/);
+    expect(onBody.indexOf('data-testid="dock-agents-launch-codex"')).toBeLessThan(
+      onBody.indexOf('data-testid="dock-agents-worktree-toggle"'),
+    );
+
+    const offBody = html({
+      isolateWorktree: false,
+      canIsolateWorktree: false,
+      onToggleIsolateWorktree: vi.fn(),
+    });
+    expect(offBody).toMatch(/data-testid="dock-agents-worktree-toggle"[^>]*aria-pressed="false"|aria-pressed="false"[^>]*data-testid="dock-agents-worktree-toggle"/);
+    expect(offBody).toMatch(/<button[^>]*data-testid="dock-agents-worktree-toggle"[^>]*disabled/);
+    expect(source).toContain("onclick={onToggleIsolateWorktree}");
+  });
 });

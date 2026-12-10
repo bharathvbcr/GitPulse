@@ -919,3 +919,20 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("dock worktree default & collision guard", () => {
+  it("places Isolated Worktree Agent Split first in the Split presets menu", () => {
+    const worktreePresetIdx = source.indexOf('data-testid="terminal-preset-worktree-agent"');
+    const shellPairIdx = source.indexOf('data-testid="terminal-preset-shell-pair"');
+    expect(worktreePresetIdx).toBeGreaterThan(-1);
+    expect(shellPairIdx).toBeGreaterThan(-1);
+    expect(worktreePresetIdx).toBeLessThan(shellPairIdx);
+  });
+
+  it("wires isolateWorktree toggle and error fallback action in TerminalPanel", () => {
+    expect(source).toContain("isolateWorktree={isolateDockAgents}");
+    expect(source).toContain("onToggleIsolateWorktree={() => void toggleDockWorktreeDefault()}");
+    expect(source).toContain('data-testid="terminal-session-error-action"');
+    expect(source).toContain("launchDockAgentWithWorktree({");
+  });
+});
