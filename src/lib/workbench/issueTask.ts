@@ -32,11 +32,19 @@ import {
 import { bounded, MAX_TASK_LABELS } from "./taskActions";
 import { DEFAULT_PRIORITY, type Priority } from "./taskPriority";
 import type { IssueInfo } from "../ops/model";
+import {
+  fetchGitHubIssue,
+  linkGitHubIssue,
+  type FetchedGitHubIssue,
+  type GitHubIssueDetail,
+  type IssueSnapshot,
+} from "./githubSync";
 
 export const MAX_ISSUE_TASK_TITLE = 300;
 export const MAX_ISSUE_TASK_DESCRIPTION_BYTES = 65_536;
 export const MAX_ISSUE_TASK_LABELS = MAX_TASK_LABELS; // 32
 export const MAX_LABEL_LENGTH = 64;
+export const MAX_ISSUE_HYDRATION_CONCURRENCY = 4;
 
 export interface IssueTaskOptions {
   status?: TaskStatus;
@@ -45,6 +53,12 @@ export interface IssueTaskOptions {
   extraLabels?: readonly string[];
   guidance?: string;
   homeWorkspaceId?: string | null;
+  /** Max concurrent `gh issue view` hydration calls during batch import (clamped to 1..4). */
+  concurrency?: number;
+  /** Optional override for testing on-demand issue hydration. */
+  fetchIssue?: typeof fetchGitHubIssue;
+  /** Optional override for testing sync link registration. */
+  linkIssue?: typeof linkGitHubIssue;
 }
 
 export interface BatchCreateResult {
@@ -183,8 +197,71 @@ export function sanitizeIssueLabels(
   return Array.from(result).slice(0, MAX_ISSUE_TASK_LABELS);
 }
 
+/** Sanitize issue body Markdown while preserving newlines and tabs. */
+export function sanitizeIssueBody(rawBody: unknown): string {
+  if (typeof rawBody !== "string") return "";
+  return rawBody
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g, " ")
+    .trim();
+}
+
+function normalizeIssueState(state: string | undefined): "open" | "closed" {
+  return typeof state === "string" && state.trim().toLowerCase() === "closed" ? "closed" : "open";
+}
+
+function buildIssueSnapshot(detail: GitHubIssueDetail): IssueSnapshot {
+  return {
+    title: detail.title,
+    body: sanitizeIssueBody(detail.body),
+    state: normalizeIssueState(detail.state),
+    labels: Array.isArray(detail.labels) ? [...detail.labels] : [],
+    updated_at: detail.updated_at?.trim() ? detail.updated_at.trim() : null,
+  };
+}
+
+function mergeHydratedIssue(
+  issue: IssueInfo,
+  detail: GitHubIssueDetail,
+): IssueInfo & { body: string } {
+  return {
+    ...issue,
+    number: detail.number || issue.number,
+    title: detail.title || issue.title,
+    state: detail.state || issue.state,
+    url: detail.url || issue.url,
+    labels: detail.labels.length > 0 ? detail.labels : issue.labels,
+    updated_at: detail.updated_at || issue.updated_at,
+    body: sanitizeIssueBody(detail.body),
+  };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  if (items.length === 0) return results;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
+}
+
 /** Build structured agent-ready markdown description bounded to 64 KB. */
-export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: string): string {
+export function formatAgentDescription(
+  issue: Partial<IssueInfo> & { body?: string | null },
+  guidance?: string,
+): string {
   const num = typeof issue.number === "number" && !Number.isNaN(issue.number) ? issue.number : 0;
   const title = typeof issue.title === "string" ? issue.title.trim() : "";
   const author = typeof issue.author === "string" && issue.author.trim() ? issue.author.trim() : "unknown";
@@ -194,6 +271,7 @@ export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: str
   const labels = Array.isArray(issue.labels)
     ? issue.labels.filter((l): l is string => typeof l === "string").join(", ")
     : "";
+  const body = sanitizeIssueBody(issue.body);
 
   const sections: string[] = [];
 
@@ -207,6 +285,12 @@ export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: str
   sections.push("");
   sections.push("---");
   sections.push("");
+  if (body) {
+    sections.push("### Issue Description");
+    sections.push("");
+    sections.push(body);
+    sections.push("");
+  }
   sections.push("### Context & Objective");
   sections.push(
     `This task was imported from GitHub issue #${num} via Remote's issue import so autonomous coding agents can resolve it.`,
@@ -332,9 +416,9 @@ export function isIssueInTasks(
   return findTaskForIssue(tasks, issueNumber) !== undefined;
 }
 
-/** Transform an IssueInfo record into a valid TaskDraft. */
+/** Transform an IssueInfo record (optionally hydrated with `body`) into a valid TaskDraft. */
 export function issueToTaskDraft(
-  issue: IssueInfo,
+  issue: IssueInfo & { body?: string | null },
   repositoryId: string,
   options: IssueTaskOptions = {},
 ): TaskDraft {
@@ -370,8 +454,9 @@ export function issueToTaskDraft(
 }
 
 /**
- * Creates a workbench Task from a GitHub issue, registering the repository
- * first if needed.
+ * Creates a workbench Task from a GitHub issue, hydrating the full issue body
+ * on demand via `github_sync.fetch_issue`, registering the repository if
+ * needed, and linking the task via `github_sync.link` with `last_seen`.
  */
 export async function createTaskFromIssue(
   issue: IssueInfo,
@@ -385,19 +470,42 @@ export async function createTaskFromIssue(
     throw new Error("Couldn't create the task: the issue information is invalid or missing.");
   }
 
-  // 1. Register or resolve repository in SQLite workbench store
+  const fetchIssue = options.fetchIssue ?? fetchGitHubIssue;
+  const linkIssue = options.linkIssue ?? linkGitHubIssue;
+
+  // 1. Hydrate full IssueDetail (including body) on demand via `view_issue`.
+  const hydrated = await bounded(
+    fetchIssue({
+      repo_path: repoPath,
+      issue_number: issue.number,
+    }),
+  );
+
+  // 2. Register or resolve repository in SQLite workbench store
   const repo = await bounded(registerRepository(repoPath));
   if (!repo || !repo.id) {
     throw new Error("Couldn't register the repository in the workbench store.");
   }
 
-  // 2. Build draft
-  const draft = issueToTaskDraft(issue, repo.id, options);
+  // 3. Build draft with hydrated body and persist new task
+  const merged = mergeHydratedIssue(issue, hydrated.issue);
+  const draft = issueToTaskDraft(merged, repo.id, options);
 
-  // 3. Persist new task
   const taskId = newID();
   const writeBody = taskWrite(taskId, 0, draft);
   const saved = await bounded(putTask(writeBody));
+
+  // 4. Register two-way sync link with hydrated `last_seen` snapshot
+  await bounded(
+    linkIssue({
+      task_id: saved.id,
+      repo_slug: hydrated.repo_slug,
+      issue_number: hydrated.issue.number,
+      issue_url: hydrated.issue.url || issue.url || undefined,
+      outbound_opt_in: false,
+      last_seen: buildIssueSnapshot(hydrated.issue),
+    }),
+  );
 
   return saved;
 }
@@ -409,6 +517,10 @@ export const TASK_CATALOG_UNREAD_MESSAGE =
 /**
  * Batch create workbench tasks from multiple GitHub issues, skipping any
  * issues that already have a corresponding task.
+ *
+ * Hydrates each issue's full body on demand with bounded concurrency (at most
+ * 4 concurrent `gh` calls). If hydration fails for an issue, that issue is
+ * reported in `result.errors` instead of silently saving a bodyless task.
  *
  * `existingTasks` is the catalog as it was actually read: `null` means it was
  * not (still loading, or the read failed), and the import refuses. An empty
@@ -442,31 +554,92 @@ export async function batchCreateTasksFromIssues(
     throw new Error("Couldn't register the repository in the workbench store.");
   }
 
-  // Keep track of tasks created during the current batch to avoid internal duplicates
-  const currentTasks = [...existingTasks];
+  const fetchIssue = options.fetchIssue ?? fetchGitHubIssue;
+  const linkIssue = options.linkIssue ?? linkGitHubIssue;
+  const concurrency = Math.max(
+    1,
+    Math.min(
+      MAX_ISSUE_HYDRATION_CONCURRENCY,
+      Math.floor(options.concurrency ?? MAX_ISSUE_HYDRATION_CONCURRENCY),
+    ),
+  );
 
+  // Deduplicate against existing tasks and within the batch before hydrating
+  const candidates: IssueInfo[] = [];
+  const seenNumbers = new Set<number>();
   for (const issue of issues) {
     if (!issue || typeof issue.number !== "number" || issue.number <= 0) {
       continue;
     }
-
-    if (isIssueInTasks(currentTasks, issue.number)) {
+    if (seenNumbers.has(issue.number) || isIssueInTasks(existingTasks, issue.number)) {
       result.skipped += 1;
+      continue;
+    }
+    seenNumbers.add(issue.number);
+    candidates.push(issue);
+  }
+
+  if (candidates.length === 0) {
+    return result;
+  }
+
+  type HydrationOutcome =
+    | { ok: true; issue: IssueInfo; hydrated: FetchedGitHubIssue }
+    | { ok: false; issue: IssueInfo; error: string };
+
+  // Hydrate bodies on demand with bounded concurrency (<= 4 concurrent `gh` calls)
+  const hydratedOutcomes = await mapWithConcurrency<IssueInfo, HydrationOutcome>(
+    candidates,
+    concurrency,
+    async (issue) => {
+      try {
+        const hydrated = await bounded(
+          fetchIssue({
+            repo_path: repoPath,
+            issue_number: issue.number,
+          }),
+        );
+        return { ok: true, issue, hydrated };
+      } catch (cause) {
+        return { ok: false, issue, error: explainError(cause) };
+      }
+    },
+  );
+
+  // Persist tasks and register work_issue_sync links in original order
+  for (const outcome of hydratedOutcomes) {
+    if (!outcome.ok) {
+      result.errors.push({
+        number: outcome.issue.number,
+        title: outcome.issue.title ?? "",
+        error: outcome.error,
+      });
       continue;
     }
 
     try {
-      const draft = issueToTaskDraft(issue, repo.id, options);
+      const merged = mergeHydratedIssue(outcome.issue, outcome.hydrated.issue);
+      const draft = issueToTaskDraft(merged, repo.id, options);
       const taskId = newID();
       const writeBody = taskWrite(taskId, 0, draft);
       const saved = await bounded(putTask(writeBody));
 
+      await bounded(
+        linkIssue({
+          task_id: saved.id,
+          repo_slug: outcome.hydrated.repo_slug,
+          issue_number: outcome.hydrated.issue.number,
+          issue_url: outcome.hydrated.issue.url || outcome.issue.url || undefined,
+          outbound_opt_in: false,
+          last_seen: buildIssueSnapshot(outcome.hydrated.issue),
+        }),
+      );
+
       result.created.push(saved);
-      currentTasks.push(saved);
     } catch (cause) {
       result.errors.push({
-        number: issue.number,
-        title: issue.title ?? "",
+        number: outcome.issue.number,
+        title: outcome.issue.title ?? "",
         error: explainError(cause),
       });
     }

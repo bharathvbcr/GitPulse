@@ -81,6 +81,8 @@ fn scoped_request_id(base: &str, revision: i64, step: &str) -> String {
 /// Abstracts GitHub CLI issue transport so host state-machine logic can be
 /// exercised deterministically in unit tests without spawning `gh`.
 pub(super) trait IssueTransport {
+    fn discover_remote(&self, repo_path: &str) -> Result<GitHubRepoRef, WorkbenchError>;
+
     fn resolve_remote(
         &self,
         repo_path: &str,
@@ -123,19 +125,23 @@ pub(super) trait IssueTransport {
 struct GhCliTransport;
 
 impl IssueTransport for GhCliTransport {
-    fn resolve_remote(
-        &self,
-        repo_path: &str,
-        expected_slug: &str,
-    ) -> Result<GitHubRepoRef, WorkbenchError> {
-        let remote = discover_github_remote(repo_path)
+    fn discover_remote(&self, repo_path: &str) -> Result<GitHubRepoRef, WorkbenchError> {
+        discover_github_remote(repo_path)
             .map_err(|e| WorkbenchError::new("github_unavailable", e.into_message()))?
             .ok_or_else(|| {
                 WorkbenchError::new(
                     "not_github_remote",
                     format!("No GitHub remote configured in {repo_path}"),
                 )
-            })?;
+            })
+    }
+
+    fn resolve_remote(
+        &self,
+        repo_path: &str,
+        expected_slug: &str,
+    ) -> Result<GitHubRepoRef, WorkbenchError> {
+        let remote = self.discover_remote(repo_path)?;
         if !remote.slug().eq_ignore_ascii_case(expected_slug) {
             return Err(WorkbenchError::new(
                 "repository_mismatch",
@@ -207,6 +213,62 @@ fn remote_snapshot_json(detail: &IssueDetail) -> Value {
         "labels": detail.labels,
         "updated_at": updated_at,
     })
+}
+
+/// Host coordinator for `github_sync.fetch_issue`.
+///
+/// Fetches full [`IssueDetail`] (including sanitized `body`) on demand via
+/// `gh issue view` so the Remote pane's `list_issues` query can stay body-free
+/// while imported tasks receive full issue descriptions and canonical `repo_slug`.
+pub(super) fn fetch_issue(raw_input: &str) -> Result<Value, WorkbenchError> {
+    fetch_issue_with(raw_input, &GhCliTransport)
+}
+
+pub(super) fn fetch_issue_with(
+    raw_input: &str,
+    transport: &dyn IssueTransport,
+) -> Result<Value, WorkbenchError> {
+    let top = parse_object(raw_input, "github_sync.fetch_issue")?;
+    check_allowed_keys(
+        &top,
+        &["repo_path", "issue_number", "repo_slug"],
+        "github_sync.fetch_issue",
+    )?;
+    let repo_path = required_string(&top, "repo_path")?;
+    let issue_number = top
+        .get("issue_number")
+        .and_then(Value::as_u64)
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| invalid("issue_number must be a positive integer"))?;
+    let expected_slug = match top.get("repo_slug") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        _ => {
+            return Err(invalid(
+                "repo_slug must be a non-empty string when provided",
+            ))
+        }
+    };
+
+    let remote = match expected_slug {
+        Some(slug) => transport.resolve_remote(repo_path, slug)?,
+        None => transport.discover_remote(repo_path)?,
+    };
+    let detail = transport.view_issue(repo_path, &remote, issue_number)?;
+
+    Ok(json!({
+        "ok": true,
+        "repo_slug": remote.slug(),
+        "issue": {
+            "number": detail.number,
+            "title": detail.title,
+            "body": strip_outbox_marker(&detail.body),
+            "state": detail.state,
+            "url": detail.url,
+            "labels": detail.labels,
+            "updated_at": detail.updated_at,
+        }
+    }))
 }
 
 /// Host coordinator for `github_sync.poll`.
@@ -745,12 +807,24 @@ mod tests {
     }
 
     impl IssueTransport for MockTransport {
+        fn discover_remote(&self, _repo_path: &str) -> Result<GitHubRepoRef, WorkbenchError> {
+            Ok(self.git_ref())
+        }
+
         fn resolve_remote(
             &self,
             _repo_path: &str,
             expected_slug: &str,
         ) -> Result<GitHubRepoRef, WorkbenchError> {
-            assert_eq!(expected_slug, self.slug);
+            if !expected_slug.eq_ignore_ascii_case(&self.slug) {
+                return Err(WorkbenchError::new(
+                    "repository_mismatch",
+                    format!(
+                        "Checkout remote {} does not match linked GitHub repository {}",
+                        self.slug, expected_slug
+                    ),
+                ));
+            }
             Ok(self.git_ref())
         }
 
@@ -1348,5 +1422,60 @@ mod tests {
         .unwrap();
         assert_eq!(second_try["item"]["state"], "delivered");
         assert_eq!(*transport.update_calls.borrow(), 2);
+    }
+
+    #[test]
+    fn fetch_issue_hydrates_body_strips_outbox_marker_and_validates_inputs() {
+        let transport = MockTransport::new("acme/widgets");
+        transport.viewed.borrow_mut().insert(
+            42,
+            IssueDetail {
+                number: 42,
+                title: "Hydrated title".into(),
+                body: format!("Full reproduction steps\n\n{}", outbox_marker("ob-key-42")),
+                state: "open".into(),
+                url: "https://github.com/acme/widgets/issues/42".into(),
+                labels: vec!["bug".into()],
+                updated_at: "2026-11-15T10:00:00Z".into(),
+            },
+        );
+
+        let fetched = fetch_issue_with(
+            &json!({
+                "repo_path": "/tmp/widgets",
+                "issue_number": 42,
+            })
+            .to_string(),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(fetched["ok"], true);
+        assert_eq!(fetched["repo_slug"], "acme/widgets");
+        assert_eq!(fetched["issue"]["number"], 42);
+        assert_eq!(fetched["issue"]["body"], "Full reproduction steps");
+        assert_eq!(fetched["issue"]["labels"], json!(["bug"]));
+
+        let mismatch = fetch_issue_with(
+            &json!({
+                "repo_path": "/tmp/widgets",
+                "issue_number": 42,
+                "repo_slug": "other/repo",
+            })
+            .to_string(),
+            &transport,
+        )
+        .unwrap_err();
+        assert_eq!(mismatch.code, "repository_mismatch");
+
+        let zero = fetch_issue_with(
+            &json!({
+                "repo_path": "/tmp/widgets",
+                "issue_number": 0,
+            })
+            .to_string(),
+            &transport,
+        )
+        .unwrap_err();
+        assert_eq!(zero.code, "invalid_input");
     }
 }

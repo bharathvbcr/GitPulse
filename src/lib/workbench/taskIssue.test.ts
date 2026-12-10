@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Task, TaskCard } from "./client";
 import { isIssueInTask, issueLinkLabel, linkedIssueNumber } from "./issueTask";
 import { MAX_TASK_LABELS } from "./taskActions";
+import type { OutboxEntry, OutboxPreview } from "./githubSync";
 import {
   issueNumberFromOutput,
   issueUrlFromOutput,
@@ -10,10 +11,12 @@ import {
   MAX_TASK_ISSUE_BODY_BYTES,
   MAX_TASK_ISSUE_TITLE,
   prepareTaskIssues,
+  runOutboxTaskIssues,
   runTaskIssues,
   summarizeTaskIssues,
   taskIssueConfirmation,
   taskIssueDraft,
+  taskIssueIdempotencyKey,
   taskIssuesConfirmation,
   type TaskIssueTarget,
 } from "./taskIssue";
@@ -361,5 +364,100 @@ describe("filing several tasks", () => {
     expect(summarizeTaskIssues([], [{ title: "Linked", reason: "already linked to #4" }], false))
       .toEqual({ ok: false, message: "Skipped 1 task: “Linked” (already linked to #4)." });
     expect(summarizeTaskIssues([], [], false)).toEqual({ ok: false, message: "No task was filed." });
+  });
+
+  it("previews outbox writes, includes payload_digest in confirmation, and delivers without duplicating on outcome_unknown", async () => {
+    const samplePreview = (taskId: string, title: string, digest: string): OutboxPreview => ({
+      sync_id: null,
+      op: "create_issue",
+      repo_slug: "acme/gitpulse",
+      issue_number: null,
+      outbound_opt_in: true,
+      can_enqueue: true,
+      payload: {
+        op: "create_issue",
+        task_id: taskId,
+        repo_slug: "acme/gitpulse",
+        issue_number: null,
+        fields: ["title", "body", "state", "labels"],
+        title,
+        body: "Body",
+        state: "open",
+        labels: [],
+      },
+      payload_digest: digest,
+      conflicts: {},
+    });
+
+    const { ready, skipped } = await prepareTaskIssues(fixtures.slice(0, 2).map(asCard), {
+      resolve: () => ({ ...gp, repoSlug: "acme/gitpulse" }),
+      read,
+      preview: async (t, target) => samplePreview(t.id, t.title, `digest-${t.id}-${target.repoSlug}`),
+    });
+    expect(skipped).toHaveLength(0);
+    expect(ready).toHaveLength(2);
+    expect(ready[0].preview?.payload_digest).toBe("digest-a-acme/gitpulse");
+
+    const singleConfirm = taskIssuesConfirmation([ready[0]], []);
+    expect(singleConfirm).toContain("digest-a-acm");
+    const multiConfirm = taskIssuesConfirmation(ready, []);
+    expect(multiConfirm).toContain("digest-a");
+    expect(multiConfirm).toContain("digest-b");
+
+    const key = taskIssueIdempotencyKey("a", "digest-a-acme/gitpulse");
+    expect(key.length).toBeGreaterThanOrEqual(8);
+    expect(key.length).toBeLessThanOrEqual(128);
+    expect(key).toMatch(/^[a-zA-Z0-9\-_:.]+$/);
+
+    const makeEntry = (over: Partial<OutboxEntry>): OutboxEntry => ({
+      id: "ob-1",
+      revision: 2,
+      sync_id: "sync-1",
+      task_id: "a",
+      op: "create_issue",
+      repo_slug: "acme/gitpulse",
+      issue_number: 55,
+      state: "delivered",
+      confirmed: true,
+      outbound_opt_in: true,
+      idempotency_key: key,
+      payload_digest: "digest-a-acme/gitpulse",
+      payload: ready[0].preview!.payload,
+      attempts: 1,
+      max_attempts: 5,
+      next_attempt_at: 1700000000,
+      last_preflight_at: 1700000000,
+      delivered_at: 1700000001,
+      last_error: null,
+      conflict: null,
+      created_at: 1700000000,
+      updated_at: 1700000001,
+      ...over,
+    });
+
+    const deliverSpy = vi
+      .fn()
+      .mockResolvedValueOnce(makeEntry({ task_id: "a", state: "delivered", issue_number: 55 }))
+      .mockResolvedValueOnce(makeEntry({ task_id: "b", state: "outcome_unknown", issue_number: null, last_error: "gh timed out" }));
+
+    const results = await runOutboxTaskIssues(ready, {
+      enqueueAndDeliver: deliverSpy,
+      link: linkOk,
+    });
+
+    expect(deliverSpy).toHaveBeenCalledTimes(2);
+    expect(deliverSpy).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        task_id: "a",
+        op: "create_issue",
+        outbound_opt_in: true,
+        confirmed: true,
+        confirm_payload_digest: "digest-a-acme/gitpulse",
+      }),
+    );
+    expect(results[0]).toMatchObject({ state: "linked", number: 55 });
+    expect(results[1]).toMatchObject({ state: "unknown", title: "Beta" });
+    expect(summarizeTaskIssues(results, [], false).message).toContain("Couldn't confirm whether “Beta” was filed");
   });
 });

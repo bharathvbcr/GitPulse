@@ -6,6 +6,8 @@ import {
   deliverOutboxEntry,
   dismissGitHubProposal,
   enqueueOutboxWrite,
+  fetchGitHubIssue,
+  parseGitHubRepoSlug,
   pollGitHubIssue,
   previewOutboxWrite,
 } from "./githubSync";
@@ -264,5 +266,55 @@ describe("githubSync & outbox", () => {
     });
     expect(delivered.state).toBe("delivered");
     expect(delivered.issue_number).toBe(77);
+  });
+
+  it("hydrates an issue body via github_sync.fetch_issue and parses GitHub repo slugs", async () => {
+    expect(parseGitHubRepoSlug("git@github.com:acme/widgets.git")).toBe("acme/widgets");
+    expect(parseGitHubRepoSlug("https://github.com/acme/widgets.git")).toBe("acme/widgets");
+    expect(parseGitHubRepoSlug("https://github.com/acme/widgets/issues/42")).toBe("acme/widgets");
+    expect(parseGitHubRepoSlug("https://ghe.example.com/acme/widgets.git")).toBe("acme/widgets");
+    expect(parseGitHubRepoSlug("not-a-valid-url")).toBeNull();
+    expect(parseGitHubRepoSlug(null)).toBeNull();
+
+    native.mockResolvedValueOnce(
+      JSON.stringify({
+        ok: true,
+        repo_slug: "acme/widgets",
+        issue: {
+          number: 42,
+          title: "Hydrate body lazily",
+          body: "Full markdown body from gh issue view",
+          state: "OPEN",
+          author: "octocat",
+          labels: ["bug"],
+          assignees: [],
+          comments_count: 2,
+          url: "https://github.com/acme/widgets/issues/42",
+          created_at: "2026-04-01T00:00:00Z",
+          updated_at: "2026-04-02T00:00:00Z",
+        },
+      }),
+    );
+
+    const fetched = await fetchGitHubIssue({
+      repo_path: "/repos/widgets",
+      issue_number: 42,
+      repo_slug: "acme/widgets",
+    });
+    expect(native).toHaveBeenCalledWith("cmd_workbench_request", {
+      method: "github_sync.fetch_issue",
+      input: JSON.stringify({
+        repo_path: "/repos/widgets",
+        issue_number: 42,
+        repo_slug: "acme/widgets",
+      }),
+    });
+    expect(fetched.repo_slug).toBe("acme/widgets");
+    expect(fetched.issue.body).toBe("Full markdown body from gh issue view");
+
+    native.mockResolvedValueOnce(JSON.stringify({ ok: true, repo_slug: "acme/widgets", issue: null }));
+    await expect(
+      fetchGitHubIssue({ repo_path: "/repos/widgets", issue_number: 42 }),
+    ).rejects.toThrow(WorkbenchError);
   });
 });

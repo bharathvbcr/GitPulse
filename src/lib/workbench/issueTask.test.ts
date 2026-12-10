@@ -12,6 +12,7 @@ import {
   isIssueInTasks,
   issueToTaskDraft,
   listAllRepositoryTasks,
+  MAX_ISSUE_HYDRATION_CONCURRENCY,
   MAX_ISSUE_TASK_DESCRIPTION_BYTES,
   MAX_ISSUE_TASK_LABELS,
   MAX_ISSUE_TASK_TITLE,
@@ -321,8 +322,8 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     vi.clearAllMocks();
   });
 
-  it("registers repository and writes task through Tauri IPC", async () => {
-    // 1. mock cmd_workbench_register_repository
+  it("registers repository, hydrates issue body lazily, writes task, and links sync record through Tauri IPC", async () => {
+    const linkPayloads: Array<Record<string, unknown>> = [];
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "cmd_workbench_register_repository") {
         return JSON.stringify({
@@ -333,13 +334,47 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
             updated_at: 100,
             name: "gitpulse",
             identity_key: "local:/path",
-            remote_url: null,
+            remote_url: "https://github.com/bharathvbcr/GitPulse.git",
           },
         });
       }
       if (cmd === "cmd_workbench_request") {
-        const body = (args as { method: string; input: string }).input;
-        const parsed = JSON.parse(body);
+        const { method, input } = args as { method: string; input: string };
+        const parsed = JSON.parse(input);
+        if (method === "github_sync.fetch_issue") {
+          return JSON.stringify({
+            ok: true,
+            repo_slug: "bharathvbcr/GitPulse",
+            issue: {
+              number: parsed.issue_number,
+              title: "Race condition in watcher sync loop",
+              body: "Steps to reproduce:\n1. Open two worktrees\n2. Observe duplicate events",
+              state: "OPEN",
+              author: "octocat",
+              labels: ["bug", "priority:high"],
+              assignees: [],
+              comments_count: 1,
+              url: `https://github.com/bharathvbcr/GitPulse/issues/${parsed.issue_number}`,
+              created_at: "2026-09-20T07:00:00Z",
+              updated_at: "2026-09-21T07:00:00Z",
+            },
+          });
+        }
+        if (method === "github_sync.link") {
+          linkPayloads.push(parsed);
+          return JSON.stringify({
+            ok: true,
+            item: {
+              id: parsed.id ?? "sync-42",
+              revision: 1,
+              ...parsed,
+              pending_proposal: null,
+              last_dismissed_digest: null,
+              created_at: 101,
+              updated_at: 101,
+            },
+          });
+        }
         return JSON.stringify({
           ok: true,
           item: {
@@ -363,10 +398,26 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
     expect(task.id).toBeDefined();
     expect(task.title).toBe("[#42] Race condition in watcher sync loop");
     expect(task.primary_repository_id).toBe("repo-abc");
+    expect(task.description).toContain("### Issue Description");
+    expect(task.description).toContain("Observe duplicate events");
     expect(invoke).toHaveBeenCalledWith("cmd_workbench_register_repository", expect.any(Object));
+    expect(linkPayloads).toHaveLength(1);
+    expect(linkPayloads[0]).toMatchObject({
+      task_id: task.id,
+      repo_slug: "bharathvbcr/GitPulse",
+      issue_number: 42,
+      outbound_opt_in: false,
+      last_seen: {
+        title: "Race condition in watcher sync loop",
+        body: "Steps to reproduce:\n1. Open two worktrees\n2. Observe duplicate events",
+        state: "open",
+        labels: ["bug", "priority:high"],
+      },
+    });
   });
 
-  it("skips issues that already have tasks during batch creation", async () => {
+  it("reports hydration failures without saving a bodyless task", async () => {
+    const putCalls: unknown[] = [];
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       if (cmd === "cmd_workbench_register_repository") {
         return JSON.stringify({
@@ -377,13 +428,102 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
             updated_at: 100,
             name: "gitpulse",
             identity_key: "local:/path",
-            remote_url: null,
+            remote_url: "https://github.com/bharathvbcr/GitPulse.git",
           },
         });
       }
       if (cmd === "cmd_workbench_request") {
-        const body = (args as { method: string; input: string }).input;
-        const parsed = JSON.parse(body);
+        const { method, input } = args as { method: string; input: string };
+        const parsed = JSON.parse(input);
+        if (method === "github_sync.fetch_issue") {
+          return JSON.stringify({
+            ok: false,
+            code: "transport_error",
+            message: `gh issue view failed for #${parsed.issue_number}`,
+          });
+        }
+        if (method === "items.put") {
+          putCalls.push(parsed);
+        }
+      }
+      return JSON.stringify({ ok: true });
+    });
+
+    await expect(createTaskFromIssue(sampleIssue({ number: 99 }), "/path/to/repo")).rejects.toThrow(
+      /gh issue view failed for #99/,
+    );
+    expect(putCalls).toHaveLength(0);
+
+    const batch = await batchCreateTasksFromIssues(
+      [sampleIssue({ number: 99, title: "Broken hydration" })],
+      "/path/to/repo",
+      [],
+    );
+    expect(batch.created).toHaveLength(0);
+    expect(batch.errors).toHaveLength(1);
+    expect(batch.errors[0]).toMatchObject({ number: 99 });
+    expect(batch.errors[0].error).toContain("#99");
+    expect(putCalls).toHaveLength(0);
+  });
+
+  it("skips issues that already have tasks and caps hydration concurrency to <= 4 during batch creation", async () => {
+    let activeFetches = 0;
+    let peakFetches = 0;
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "cmd_workbench_register_repository") {
+        return JSON.stringify({
+          ok: true,
+          repository: {
+            id: "repo-abc",
+            revision: 1,
+            updated_at: 100,
+            name: "gitpulse",
+            identity_key: "local:/path",
+            remote_url: "https://github.com/bharathvbcr/GitPulse.git",
+          },
+        });
+      }
+      if (cmd === "cmd_workbench_request") {
+        const { method, input } = args as { method: string; input: string };
+        const parsed = JSON.parse(input);
+        if (method === "github_sync.fetch_issue") {
+          activeFetches += 1;
+          peakFetches = Math.max(peakFetches, activeFetches);
+          await new Promise((r) => setTimeout(r, 15));
+          activeFetches -= 1;
+          return JSON.stringify({
+            ok: true,
+            repo_slug: "bharathvbcr/GitPulse",
+            issue: {
+              number: parsed.issue_number,
+              title: `New issue ${parsed.issue_number}`,
+              body: `Hydrated body for #${parsed.issue_number}`,
+              state: "OPEN",
+              author: "octocat",
+              labels: ["bug"],
+              assignees: [],
+              comments_count: 0,
+              url: `https://github.com/bharathvbcr/GitPulse/issues/${parsed.issue_number}`,
+              created_at: "2026-09-20T07:00:00Z",
+              updated_at: "2026-09-21T07:00:00Z",
+            },
+          });
+        }
+        if (method === "github_sync.link") {
+          return JSON.stringify({
+            ok: true,
+            item: {
+              id: `sync-${parsed.issue_number}`,
+              revision: 1,
+              ...parsed,
+              pending_proposal: null,
+              last_dismissed_digest: null,
+              created_at: 101,
+              updated_at: 101,
+            },
+          });
+        }
         return JSON.stringify({
           ok: true,
           item: {
@@ -421,16 +561,21 @@ describe("createTaskFromIssue and batchCreateTasksFromIssues", () => {
 
     const issues: IssueInfo[] = [
       sampleIssue({ number: 10, title: "Already imported" }),
-      sampleIssue({ number: 11, title: "New issue 11" }),
-      sampleIssue({ number: 12, title: "New issue 12" }),
+      ...Array.from({ length: 8 }, (_, idx) =>
+        sampleIssue({ number: 11 + idx, title: `New issue ${11 + idx}` }),
+      ),
     ];
 
     const result = await batchCreateTasksFromIssues(issues, "/path/to/repo", [existingCard]);
 
     expect(result.skipped).toBe(1);
-    expect(result.created).toHaveLength(2);
+    expect(result.errors).toHaveLength(0);
+    expect(result.created).toHaveLength(8);
     expect(result.created[0].title).toBe("[#11] New issue 11");
-    expect(result.created[1].title).toBe("[#12] New issue 12");
+    expect(result.created[0].description).toContain("Hydrated body for #11");
+    expect(peakFetches).toBeGreaterThan(1);
+    expect(peakFetches).toBeLessThanOrEqual(MAX_ISSUE_HYDRATION_CONCURRENCY);
+    expect(MAX_ISSUE_HYDRATION_CONCURRENCY).toBeLessThanOrEqual(4);
   });
 });
 

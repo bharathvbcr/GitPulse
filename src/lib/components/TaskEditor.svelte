@@ -5,6 +5,7 @@
   import { ChevronDown, ChevronUp, Clipboard, X } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import TaskAgentPanel from "./TaskAgentPanel.svelte";
+  import TaskGitHubSync from "./TaskGitHubSync.svelte";
   import NativeNotificationSettings from "./NativeNotificationSettings.svelte";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
@@ -1128,6 +1129,12 @@
                       <p class="notifications-label">Notifications (profile-wide; mute this task)</p>
                       <NativeNotificationSettings scope={{ kind: "global" }} taskID={current.id} />
                     </div>
+                    <TaskGitHubSync
+                      taskId={current.id}
+                      repoPath={$repoStore.currentPath ?? ""}
+                      disabled={saving || reloading || pending !== null || pendingDelete !== null || enhancementBusy}
+                      onSynced={() => void reload()}
+                    />
                   {/if}
                 </fieldset>
               {:else if section.id === "relations"}

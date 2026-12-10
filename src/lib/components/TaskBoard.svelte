@@ -36,7 +36,10 @@
   import { hiddenByRepository, hiddenRepositoryNote, hiddenRepositoryPhrase, hidesRepositories } from "../workbench/taskHiddenRepositories";
   import { cardsById, contextMenuAnchor, duplicateTitle, flattenVisibleIds, isContextMenuKey, rangeSelect, taskMenuItems, toggleSelection, type TaskMenuItem } from "../workbench/taskMenu";
   import { checkoutCandidates, handoffFromTarget, type HandoffSettings } from "../workbench/taskHandoff";
-  import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
+  import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runOutboxTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
+  import { parseGitHubRepoSlug } from "../workbench/githubSync";
+  import { githubSyncStore, startupSweptOutboxCount, syncAttentionCount } from "../workbench/githubSyncStore";
+  import GitHubSyncDrawer from "./GitHubSyncDrawer.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { openExternal } from "../desktop/openExternal";
   import { cardMatchesQuery, dueRangeFilter, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
@@ -291,6 +294,10 @@
   }
   let showInbox = $state(false);
   let showArchive = $state(false);
+  let showGitHubSync = $state(false);
+  const syncState = $derived($githubSyncStore);
+  const syncBadgeCount = $derived(syncAttentionCount(syncState));
+  const syncSweptCount = $derived(startupSweptOutboxCount(syncState.outbox));
   let archiveToken = $state(0);
   /** What every board column reads: live tasks that are not archived. */
   const BOARD: TaskListFilter = { archived: false };
@@ -1254,6 +1261,7 @@
     };
     listeners.track(stopClock);
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
+    listeners.track(githubSyncStore.start({ resolveRepoPath: resolveSyncRepoPath }));
     return () => {
       disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
       // Leaving the board ends the undo window rather than dropping it: the
@@ -2482,6 +2490,24 @@
       error = failed[0] ?? "Clipboard unavailable";
     }
   }
+  /** Resolves a local checkout path for a synced GitHub issue link or outbox entry. */
+  function resolveSyncRepoPath(link: { task_id: string; repo_slug: string }): string | null {
+    const card = loadedCards.find((item) => item.id === link.task_id);
+    if (card) {
+      const repoId = card.primary_repository_id || card.repository_ids[0] || "";
+      const candidate = repoId ? checkoutCandidates(repoId, repositories, openTabRefs, pathOpts)[0] : undefined;
+      if (candidate?.path) return candidate.path;
+    }
+    const targetSlug = link.repo_slug.trim().toLowerCase();
+    if (targetSlug) {
+      const matched = repositories.find((repo) => parseGitHubRepoSlug(repo.remote_url)?.toLowerCase() === targetSlug);
+      if (matched) {
+        const candidate = checkoutCandidates(matched.id, repositories, openTabRefs, pathOpts)[0];
+        if (candidate?.path) return candidate.path;
+      }
+    }
+    return repositoryPath ?? null;
+  }
   /** Where a task's issue would be filed, or why it cannot be. */
   function issueTarget(card: TaskCard): TaskIssueTarget | string {
     const repositoryId = card.primary_repository_id || card.repository_ids[0] || "";
@@ -2489,7 +2515,9 @@
     if (!repository) return "its repository is not loaded, so there is no remote to file on";
     const checkout = checkoutCandidates(repository.id, repositories, openTabRefs, pathOpts)[0];
     if (!checkout) return `no working checkout of ${repository.name} is known; open it in Waylode first`;
-    return { repositoryName: repository.name, checkout: checkout.path, derived: checkout.source === "derived" };
+    const repoSlug = parseGitHubRepoSlug(repository.remote_url);
+    if (!repoSlug) return `${repository.name} does not have a GitHub remote URL recorded`;
+    return { repositoryName: repository.name, checkout: checkout.path, derived: checkout.source === "derived", repoSlug };
   }
   /** Carry a freshly linked task into the editor tab that has it open. */
   function adoptLinked(task: Task) {
@@ -2520,6 +2548,11 @@
         resolve: issueTarget,
         read: getTask,
         unlinked: (id) => relinks.find((entry) => entry.taskId === id)?.number ?? null,
+        preview: (task, target) => githubSyncStore.previewOutbound({
+          task_id: task.id,
+          op: "create_issue",
+          repo_slug: target.repoSlug,
+        }),
       });
       if (disposed) return;
       if (!ready.length) { error = summarizeTaskIssues([], skipped, false).message; return; }
@@ -2530,11 +2563,12 @@
         confirmLabel: one ? "Create issue" : `Create ${ready.length} issues`,
       });
       if (!confirmed || disposed) return;
-      const results = await runTaskIssues(ready, {
-        create: (entry) => repoStore.reportIssue(entry.draft.title, entry.draft.body, [], { repoPath: entry.target.checkout }),
+      const results = await runOutboxTaskIssues(ready, {
+        enqueueAndDeliver: (input) => githubSyncStore.enqueueAndDeliver(input),
         stopped: () => issueStop || disposed,
         progress: (index, total, title) => { issueProgress = { index, total, title }; announce = `Filing issue ${index} of ${total}: ${title}`; },
       });
+      void githubSyncStore.refresh();
       const summary = summarizeTaskIssues(results, skipped, issueStop);
       const linked = results.filter((r): r is Extract<TaskIssueResult, { state: "linked" }> => r.state === "linked");
       const urls = results.flatMap((r) => (r.state === "linked" || r.state === "unlinked") && r.url ? [r.url] : []);
@@ -3062,6 +3096,10 @@
           <!-- Unread is a call for attention, so it is a corner badge on the
                icon; the archived total is only a size, so it reads as muted
                text beside the icon. Both stay the button's whole text. -->
+          <button type="button" class="gp-icon-btn relative" aria-pressed={showGitHubSync} aria-controls="github-sync-drawer" aria-label="GitHub Sync and Outbox" data-testid="task-github-sync-toggle" title={syncSweptCount > 0 ? `GitHub Sync & Outbox (${syncSweptCount} interrupted write${syncSweptCount === 1 ? "" : "s"} need reconciliation)` : "GitHub Sync & Outbox"} onclick={() => { showGitHubSync = !showGitHubSync; }}>
+            <ArrowUpDown size={13} />
+            {#if syncBadgeCount > 0}<span class="gp-attention-badge bg-accent text-onAccent!" data-testid="task-github-sync-badge">{syncBadgeCount}</span>{/if}
+          </button>
           <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label="Inbox" title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
             <Inbox size={13} />
             {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
@@ -3350,6 +3388,15 @@
       </div>
     {/if}
     {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
+    {#if showGitHubSync}
+      <GitHubSyncDrawer
+        resolveRepoPath={resolveSyncRepoPath}
+        taskTitle={(taskId) => loadedTitles.get(taskId) ?? null}
+        onOpenTask={(taskId) => void openTask(taskId)}
+        onChanged={() => void loadBoard()}
+        onClose={() => { showGitHubSync = false; }}
+      />
+    {/if}
     {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} />{/if}
     {#if showArchive}
       <TaskArchive
