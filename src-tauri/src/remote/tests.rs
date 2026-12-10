@@ -1706,16 +1706,66 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
 fn probe_keychain_status_matches_platform_trust_anchor_availability() {
     use super::config::probe_keychain_status;
     let status = probe_keychain_status("com.gitpulse.remote.signing");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     assert!(
         matches!(status, KeychainStatus::Unavailable { .. }),
-        "non-macOS platforms have no provisioned OS Secret Service trust anchor: {status:?}"
+        "unsupported platforms have no provisioned OS keychain trust anchor: {status:?}"
     );
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     assert!(
         !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
         "unexpected empty access group error: {status:?}"
     );
+}
+
+#[test]
+fn platform_trust_anchor_reads_32_byte_keys_from_generic_passwords_and_validates_length() {
+    use crate::remote::revocations::TrustAnchorError;
+    use crate::secitem::MemGenericPasswords;
+    let anchor = PlatformTrustAnchor::new("com.gitpulse.test.group");
+    let store = MemGenericPasswords::default();
+    let scoped = format!(
+        "{}:com.gitpulse.test.group",
+        crate::remote::revocations::TRUST_ANCHOR_SERVICE
+    );
+
+    // Missing anchor fails closed with Unavailable.
+    assert!(matches!(
+        anchor.read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // Wrong length fails closed with InvalidKeyMaterial.
+    store.put_bytes(
+        &scoped,
+        crate::remote::revocations::IDENTITY_PUB_ACCOUNT,
+        &[0xAA; 16],
+    );
+    assert!(matches!(
+        anchor.read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT),
+        Err(TrustAnchorError::InvalidKeyMaterial(_))
+    ));
+
+    // Exact 32-byte key succeeds.
+    store.put_bytes(
+        &scoped,
+        crate::remote::revocations::IDENTITY_PUB_ACCOUNT,
+        &[0x42; 32],
+    );
+    let key = anchor
+        .read_fixed_32_from_store(&store, crate::remote::revocations::IDENTITY_PUB_ACCOUNT)
+        .unwrap();
+    assert_eq!(*key, [0x42; 32]);
+}
+
+#[test]
+fn crypto_audit_gate_fails_closed_by_default_until_t11() {
+    use super::config::{evaluate_crypto_audit_gate, CRYPTO_AUDIT_APPROVED};
+    assert!(!CRYPTO_AUDIT_APPROVED);
+    let err = evaluate_crypto_audit_gate(false).unwrap_err();
+    assert!(err.message.contains("crypto_audit_gate_active"));
+    assert!(err.message.contains("T-11"));
+    assert!(evaluate_crypto_audit_gate(true).is_ok());
 }
 
 #[test]

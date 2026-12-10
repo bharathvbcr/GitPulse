@@ -236,6 +236,13 @@ gix = { version = "0.91.0", default-features = false, features = ["status", "sha
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Native Linux Secret Service D-Bus client (`src/secitem.rs`) for OS keychain
+# custody across GUI and `--no-default-features` headless binaries. Already
+# resolved in Cargo.lock at 5.19.0, so this adds a direct edge rather than a
+# new crate to the graph.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "tokio"] }
+
 # Quiet hours read the local clock. `localtime_s` is the Windows spelling of
 # the same call, and it lives in this crate. The unix edge above does not
 # apply on Windows, so `alerts::policy::local_minute` did not compile there
@@ -253,12 +260,14 @@ libc = "0.2"
 # Console (the handler, `GetConsoleProcessList`), JobObjects, Threading
 # (`ResumeThread`, the creation flags, and `IO_COUNTERS` inside
 # `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`), Foundation (`CloseHandle`), Security
-# (`CreateJobObjectW` takes `SECURITY_ATTRIBUTES`) and LibraryLoader
-# (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides which console
-# events arrive).
+# (`CreateJobObjectW` takes `SECURITY_ATTRIBUTES`), Security_Credentials
+# (`CredReadW`/`CredWriteW`/`CredDeleteW`/`CredFree` for `src/secitem.rs`) and
+# LibraryLoader (`GetModuleHandleW`: whether user32 or gdi32 is loaded decides
+# which console events arrive).
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",

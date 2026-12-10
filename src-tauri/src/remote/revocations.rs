@@ -100,13 +100,13 @@ pub trait TrustAnchorProvider: Send + Sync {
 ///   scoped to `access_group` via Security.framework `SecItemCopyMatching`,
 ///   after a non-blocking `<1ms` lock check (`probe_keychain_status`). Never
 ///   reads keys from an agent-writable `0600` file and never prompts.
-/// - On Linux / other platforms: fails closed with `trust_anchor_unavailable`
-///   unless backed by an OS Secret Service integration.
+/// - On Linux: queries the Linux Secret Service (`org.freedesktop.secrets`) via
+///   [`crate::secitem::SecItems`] scoped to `service:access_group`.
+/// - On Windows: queries Windows Credential Manager via [`crate::secitem::SecItems`]
+///   scoped to `service:access_group`.
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     service: String,
 }
 
@@ -120,6 +120,47 @@ impl PlatformTrustAnchor {
 
     pub fn access_group(&self) -> &str {
         &self.access_group
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    fn scoped_service(&self) -> String {
+        format!("{}:{}", self.service, self.access_group)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub(crate) fn read_fixed_32_from_store(
+        &self,
+        store: &dyn crate::secitem::GenericPasswords,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let scoped = self.scoped_service();
+        match store.read(&scoped, account) {
+            Ok(Some(mut bytes)) => {
+                use zeroize::Zeroize as _;
+                if bytes.len() != 32 {
+                    let len = bytes.len();
+                    bytes.zeroize();
+                    return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                        "Keychain item '{account}' expected 32 bytes, got {len}"
+                    )));
+                }
+                let mut key = Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&bytes);
+                bytes.zeroize();
+                Ok(key)
+            }
+            Ok(None) => Err(TrustAnchorError::Unavailable(format!(
+                "Keychain trust anchor '{account}' not provisioned in access group '{}'",
+                self.access_group
+            ))),
+            Err(err) => {
+                if err.to_ascii_lowercase().contains("locked") {
+                    Err(TrustAnchorError::KeychainLocked(err))
+                } else {
+                    Err(TrustAnchorError::Unavailable(err))
+                }
+            }
+        }
     }
 
     fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
@@ -136,11 +177,15 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.read_fixed_32_from_store(&crate::secitem::SecItems, account)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+                "OS keychain trust anchor is not supported on this platform".into(),
             ))
         }
     }
