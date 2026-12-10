@@ -10,7 +10,13 @@ vi.mock("../stores/harnessStore", () => ({
 }));
 
 import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
-import { confirmAndRunPrAction } from "./prActions";
+import {
+  confirmAndAddPendingPrComment,
+  confirmAndDiscardPendingPrReview,
+  confirmAndPostPrComment,
+  confirmAndRunPrAction,
+  confirmAndSubmitPendingPrReview,
+} from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
 const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
@@ -62,6 +68,65 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
     await confirmAndRunPrAction("/repo", merge, "o/r", {});
     await readGitHubContext("/other");
     expect(contextReads()).toBe(2);
+  });
+
+  it("invalidates GitHub context after posting a single comment, pending comment, submit, and discard", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_github_context") return context;
+      if (command === "cmd_github_pr_post_comment") return { output: { id: 1 }, policy: null };
+      if (command === "cmd_github_pr_add_pending_comment") {
+        return { output: { review_id: 77, created_review: true }, policy: null };
+      }
+      if (command === "cmd_github_pr_submit_pending_review") return { output: "submitted", policy: null };
+      if (command === "cmd_github_pr_discard_pending_review") return { output: "discarded", policy: null };
+      throw new Error(`unexpected ${command}`);
+    });
+
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(1);
+
+    await confirmAndPostPrComment(
+      "/repo",
+      { number: 7, commitId: "c".repeat(40), path: "src/a.ts", line: 10, side: "RIGHT", body: "nit" },
+      "o/r",
+    );
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(2);
+
+    await confirmAndAddPendingPrComment(
+      "/repo",
+      { number: 7, commitId: "c".repeat(40), path: "src/a.ts", line: 10, side: "RIGHT", body: "draft" },
+      "o/r",
+      { hasPendingReview: false },
+    );
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(3);
+
+    await confirmAndSubmitPendingPrReview(
+      "/repo",
+      { number: 7, reviewId: 77, verdict: "comment", body: "summary" },
+      "o/r",
+    );
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(4);
+
+    await confirmAndDiscardPendingPrReview("/repo", { number: 7, reviewId: 77 }, "o/r");
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(5);
+  });
+
+  it("does not invoke or invalidate when user cancels a comment confirmation", async () => {
+    await readGitHubContext("/repo");
+    confirmed.value = false;
+    await expect(
+      confirmAndPostPrComment(
+        "/repo",
+        { number: 7, commitId: "c".repeat(40), path: "src/a.ts", line: 10, side: "RIGHT", body: "nit" },
+        "o/r",
+      ),
+    ).resolves.toBeNull();
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(1);
   });
 });
 

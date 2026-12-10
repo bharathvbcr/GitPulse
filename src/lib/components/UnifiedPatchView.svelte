@@ -1,7 +1,20 @@
+<script module lang="ts">
+  import type { PrDiffSide } from "../github/types";
+
+  export interface RemoteLineCommentDraft {
+    filePath: string;
+    line: number;
+    side: PrDiffSide;
+    body: string;
+  }
+</script>
+
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestReviewComment } from "../github/types";
+  import { formatRelativeTime } from "../format";
 
   interface Props {
     patch: string;
@@ -11,8 +24,13 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    remoteComments?: readonly PullRequestReviewComment[];
+    hasPendingReview?: boolean;
+    remoteActionBusy?: boolean;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    onPostSingleComment?: (input: RemoteLineCommentDraft) => Promise<boolean> | boolean;
+    onAddPendingReviewComment?: (input: RemoteLineCommentDraft) => Promise<boolean> | boolean;
   }
 
   let {
@@ -23,8 +41,13 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    remoteComments = [],
+    hasPendingReview = false,
+    remoteActionBusy = false,
     onAddComment,
     onRemoveComment,
+    onPostSingleComment,
+    onAddPendingReviewComment,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -35,6 +58,20 @@
     rowKey: string;
   } | null>(null);
   let draftNote = $state("");
+
+  const hasRemoteReviewActions = $derived(Boolean(onPostSingleComment || onAddPendingReviewComment));
+  const canCompose = $derived(Boolean(onAddComment || hasRemoteReviewActions));
+
+  function toGithubSide(side: ReviewCommentSide): PrDiffSide {
+    return side === "old" ? "LEFT" : "RIGHT";
+  }
+
+  function formatCommentTimestamp(iso: string): string {
+    if (!iso) return "";
+    const parsed = Date.parse(iso);
+    if (Number.isNaN(parsed)) return iso;
+    return formatRelativeTime(Math.floor(parsed / 1000));
+  }
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
@@ -50,14 +87,45 @@
     draftNote = "";
   }
 
+  async function submitRemoteComment(mode: "single" | "pending") {
+    if (!draftAnchor || !draftNote.trim() || remoteActionBusy) return;
+    const handler = mode === "single" ? onPostSingleComment : onAddPendingReviewComment;
+    if (!handler) return;
+    const ok = await handler({
+      filePath: draftAnchor.filePath,
+      line: draftAnchor.lineNumber,
+      side: toGithubSide(draftAnchor.side),
+      body: draftNote.trim(),
+    });
+    if (ok) {
+      draftAnchor = null;
+      draftNote = "";
+    }
+  }
+
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
     );
   }
 
+  function remoteCommentsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): PullRequestReviewComment[] {
+    const ghSide = toGithubSide(side);
+    return remoteComments.filter(
+      (c) => c.path === filePath && c.line === lineNumber && (c.side === "LEFT" ? "LEFT" : "RIGHT") === ghSide,
+    );
+  }
+
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileRemoteCommentCount(filePath: string): number {
+    return remoteComments.filter((c) => c.path === filePath).length;
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -223,6 +291,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileRemoteCommentCount(file.path) > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-remote-comment-count">
+                  {fileRemoteCommentCount(file.path)} GitHub {fileRemoteCommentCount(file.path) === 1 ? "comment" : "comments"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,6 +340,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineRemoteComments = lineNum > 0 ? remoteCommentsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -276,7 +350,7 @@
                               ? 'text-textMuted italic'
                               : 'text-textMuted'}"
                       >
-                        {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
+                        {#if canCompose && lineNum > 0 && line.kind !== "meta"}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -302,10 +376,35 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineRemoteComments as rc (rc.id)}
+                        <div
+                          class="mx-4 my-1 rounded border px-2.5 py-1.5 font-sans text-micro text-textPrimary {rc.is_pending
+                            ? 'border-warn/35 bg-warn/10'
+                            : 'border-border bg-surface/90'}"
+                          data-testid="unified-remote-comment"
+                          data-pending={rc.is_pending ? "true" : "false"}
+                        >
+                          <div class="flex flex-wrap items-center gap-1.5 text-meta text-textMuted">
+                            <span class="font-medium text-textPrimary">@{rc.author}</span>
+                            {#if rc.created_at}
+                              <span class="font-mono" title={rc.created_at}>{formatCommentTimestamp(rc.created_at)}</span>
+                            {/if}
+                            {#if rc.is_pending}
+                              <span class="gp-chip" data-tone="warn" data-testid="unified-remote-comment-pending">Pending</span>
+                            {/if}
+                          </div>
+                          <p class="mt-0.5 whitespace-pre-wrap break-words">{rc.body}</p>
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                              {#if hasRemoteReviewActions}
+                                <span class="gp-chip" data-tone="accent">Agent note</span>
+                              {/if}
+                            </div>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}
@@ -328,11 +427,12 @@
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder={hasRemoteReviewActions ? "Write a GitHub review comment or private agent note…" : "Write review note for the agent…"}
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
+                            disabled={remoteActionBusy}
                             onkeydown={(e) => {
-                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !hasRemoteReviewActions) {
                                 e.preventDefault();
                                 submitDraftComment();
                               } else if (e.key === "Escape") {
@@ -341,9 +441,67 @@
                               }
                             }}
                           ></textarea>
-                          <div class="flex items-center justify-end gap-1.5">
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                          <div class="flex flex-wrap items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-variant="ghost"
+                              disabled={remoteActionBusy}
+                              onclick={() => (draftAnchor = null)}
+                            >
+                              Cancel
+                            </button>
+                            {#if hasRemoteReviewActions}
+                              {#if onAddComment}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  disabled={!draftNote.trim() || remoteActionBusy}
+                                  data-testid="unified-composer-save-agent"
+                                  onclick={submitDraftComment}
+                                >
+                                  Save for agent
+                                </button>
+                              {/if}
+                              {#if onAddPendingReviewComment}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  disabled={!draftNote.trim() || remoteActionBusy}
+                                  data-testid="unified-composer-pending-review"
+                                  onclick={() => void submitRemoteComment("pending")}
+                                >
+                                  {hasPendingReview ? "Add to pending review" : "Start review"}
+                                </button>
+                              {/if}
+                              {#if onPostSingleComment}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="primary"
+                                  disabled={!draftNote.trim() || remoteActionBusy}
+                                  data-testid="unified-composer-post-single"
+                                  onclick={() => void submitRemoteComment("single")}
+                                >
+                                  Post single comment
+                                </button>
+                              {/if}
+                            {:else}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                data-variant="primary"
+                                disabled={!draftNote.trim()}
+                                onclick={submitDraftComment}
+                              >
+                                Add comment
+                              </button>
+                            {/if}
                           </div>
                         </div>
                       {/if}

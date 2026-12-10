@@ -17,14 +17,25 @@
   import { verdictLabel } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
+    confirmAndAddPendingPrComment,
+    confirmAndDiscardPendingPrReview,
+    confirmAndPostPrComment,
     confirmAndRunPrAction,
+    confirmAndSubmitPendingPrReview,
     describePrWorktree,
+    loadPullRequestReviewState,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestReviewState,
+  } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, { type RemoteLineCommentDraft } from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -178,9 +189,160 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let reviewState = $state<PullRequestReviewState | null>(null);
+  let reviewStateError = $state<string | null>(null);
+  let reviewStateGuard: AsyncGuard | null = null;
+  let remoteCommentBusy = $state(false);
+  let pendingSummary = $state("");
+  let pendingVerdict = $state<PrReviewVerdict>("comment");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const pendingReview = $derived(reviewState?.pending_review ?? null);
+  const remoteComments = $derived(reviewState?.comments ?? []);
+
+  async function loadReviewState() {
+    reviewStateGuard?.cancel();
+    const guard = createAsyncGuard();
+    reviewStateGuard = guard;
+    reviewStateError = null;
+    try {
+      const next = await loadPullRequestReviewState(repoPath, number);
+      if (guard.isLive()) {
+        reviewState = next;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        reviewStateError = failure("load", `#${number} GitHub review comments`, error);
+      }
+    }
+  }
+
+  async function postSingleComment(input: RemoteLineCommentDraft): Promise<boolean> {
+    if (!detail?.head_oid || busy || locked || remoteCommentBusy) return false;
+    remoteCommentBusy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndPostPrComment(
+        repoPath,
+        {
+          number,
+          commitId: detail.head_oid,
+          path: input.filePath,
+          line: input.line,
+          side: input.side,
+          body: input.body,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return false;
+      await loadReviewState();
+      toastStore.success(
+        withVerdict(`Posted inline comment on ${input.filePath}:${input.line}.`, result.policy),
+      );
+      return true;
+    } catch (error) {
+      actionError = failure("post", `comment on ${input.filePath}:${input.line}`, error);
+      return false;
+    } finally {
+      remoteCommentBusy = false;
+    }
+  }
+
+  async function addPendingReviewComment(input: RemoteLineCommentDraft): Promise<boolean> {
+    if (!detail?.head_oid || busy || locked || remoteCommentBusy) return false;
+    remoteCommentBusy = true;
+    actionError = null;
+    try {
+      const hadPending = Boolean(pendingReview);
+      const result = await confirmAndAddPendingPrComment(
+        repoPath,
+        {
+          number,
+          commitId: detail.head_oid,
+          path: input.filePath,
+          line: input.line,
+          side: input.side,
+          body: input.body,
+        },
+        slug,
+        { pr: detail, hasPendingReview: hadPending },
+      );
+      if (!result) return false;
+      await loadReviewState();
+      toastStore.success(
+        withVerdict(
+          result.output.created_review
+            ? `Started pending GitHub review on ${input.filePath}:${input.line}.`
+            : `Added comment to pending review on ${input.filePath}:${input.line}.`,
+          result.policy,
+        ),
+      );
+      return true;
+    } catch (error) {
+      actionError = failure("save", `pending review comment on ${input.filePath}:${input.line}`, error);
+      return false;
+    } finally {
+      remoteCommentBusy = false;
+    }
+  }
+
+  async function submitPendingReview() {
+    if (!pendingReview || busy || locked || remoteCommentBusy) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndSubmitPendingPrReview(
+        repoPath,
+        {
+          number,
+          reviewId: pendingReview.id,
+          verdict: pendingVerdict,
+          body: pendingSummary,
+          commentCount: pendingReview.comment_count,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      pendingSummary = "";
+      pendingVerdict = "comment";
+      onChanged(withVerdict(result.output || `Submitted pending review on #${number}.`, result.policy));
+      await Promise.all([loadReviewState(), load()]);
+    } catch (error) {
+      actionError = failure("submit", "the pending review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function discardPendingReview() {
+    if (!pendingReview || busy || locked || remoteCommentBusy) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndDiscardPendingPrReview(
+        repoPath,
+        {
+          number,
+          reviewId: pendingReview.id,
+          commentCount: pendingReview.comment_count,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      pendingSummary = "";
+      pendingVerdict = "comment";
+      await loadReviewState();
+      toastStore.success(withVerdict(result.output || `Discarded pending review on #${number}.`, result.policy));
+    } catch (error) {
+      actionError = failure("discard", "the pending review", error);
+    } finally {
+      busy = false;
+    }
+  }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -237,19 +399,28 @@
 
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadReviewState();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    reviewStateGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    reviewState = null;
+    reviewStateError = null;
+    pendingSummary = "";
+    pendingVerdict = "comment";
     return () => {
       diffGuard?.cancel();
+      reviewStateGuard?.cancel();
     };
   });
 
@@ -257,6 +428,7 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+      void loadReviewState();
     }
   });
 </script>
@@ -326,6 +498,73 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        {#if reviewStateError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="alert">
+            <span>{reviewStateError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadReviewState()}>Try again</button>
+          </div>
+        {/if}
+        {#if pendingReview}
+          <div
+            class="rounded-lg border border-warn/35 bg-warn/10 p-2.5 space-y-2 text-micro"
+            data-testid="pr-pending-review-banner"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="gp-chip" data-tone="warn">Pending review</span>
+                <span class="text-textPrimary">
+                  {pendingReview.comment_count} draft comment{pendingReview.comment_count === 1 ? "" : "s"} synced on GitHub
+                </span>
+              </div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={busy || locked || remoteCommentBusy}
+                data-testid="pr-discard-pending-review"
+                onclick={() => void discardPendingReview()}
+              >
+                Discard review
+              </button>
+            </div>
+            <textarea
+              class="gp-field-multi w-full min-h-14 font-sans text-xs"
+              placeholder="Optional review summary for this pending review…"
+              aria-label="Pending review summary for #{number}"
+              data-testid="pr-pending-review-summary"
+              bind:value={pendingSummary}
+              disabled={busy || locked || remoteCommentBusy}
+            ></textarea>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex items-center gap-1.5 text-meta text-textMuted">
+                Verdict
+                <select
+                  class="gp-select"
+                  bind:value={pendingVerdict}
+                  disabled={busy || locked || remoteCommentBusy}
+                  aria-label="Pending review verdict for #{number}"
+                  data-testid="pr-pending-review-verdict"
+                >
+                  <option value="comment">Comment</option>
+                  <option value="approve">Approve</option>
+                  <option value="request_changes">Request changes</option>
+                </select>
+              </label>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={busy || locked || remoteCommentBusy}
+                data-testid="pr-finish-pending-review"
+                onclick={() => void submitPendingReview()}
+              >
+                Finish review
+              </button>
+            </div>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -369,8 +608,13 @@
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
+          remoteComments={remoteComments}
+          hasPendingReview={Boolean(pendingReview)}
+          remoteActionBusy={busy || locked || remoteCommentBusy}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          onPostSingleComment={open && detail?.head_oid ? postSingleComment : undefined}
+          onAddPendingReviewComment={open && detail?.head_oid ? addPendingReviewComment : undefined}
         />
       {/if}
     {:else}

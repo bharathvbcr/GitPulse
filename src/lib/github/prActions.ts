@@ -1,4 +1,12 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PendingReviewMutationResult,
+  PrAction,
+  PrDiffSide,
+  PrReviewVerdict,
+  PullRequestDetail,
+  PullRequestReviewComment,
+  PullRequestReviewState,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -195,5 +203,269 @@ export function describePrAction(
         destructive: true,
       };
     }
+  }
+}
+
+export interface PrLineCommentParams {
+  number: number;
+  commitId: string;
+  path: string;
+  line: number;
+  side: PrDiffSide;
+  body: string;
+}
+
+export interface PrPendingReviewSubmitParams {
+  number: number;
+  reviewId: number;
+  verdict: PrReviewVerdict;
+  body: string;
+  commentCount?: number;
+}
+
+export interface PrPendingReviewDiscardParams {
+  number: number;
+  reviewId: number;
+  commentCount?: number;
+}
+
+/**
+ * Loads remote inline review comments and any active server-side `PENDING`
+ * review owned by the signed-in user for pull request `number`.
+ */
+export async function loadPullRequestReviewState(
+  repoPath: string,
+  number: number,
+): Promise<PullRequestReviewState> {
+  return invoke<PullRequestReviewState>("cmd_github_pr_review_state", { repoPath, number });
+}
+
+/**
+ * Confirmation copy for posting a single inline GitHub comment immediately.
+ */
+export function describeSinglePrComment(
+  params: PrLineCommentParams,
+  slug: string,
+  pr?: PullRequestDetail | null,
+): PrActionConfirmation {
+  const subject = pr ? `#${params.number} ${pr.title}` : `#${params.number}`;
+  return {
+    title: "Post Single Comment",
+    message: [
+      `Post a single inline comment on ${subject} at ${params.path}:${params.line} (${shortHash(params.commitId)})?`,
+      `Comment:\n${params.body.trim()}`,
+      `This is published immediately on GitHub (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: "Post Comment",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirmation copy for starting a GitHub `PENDING` review or appending a
+ * draft comment to the active pending review.
+ */
+export function describePendingPrComment(
+  params: PrLineCommentParams,
+  slug: string,
+  hasPendingReview: boolean,
+  pr?: PullRequestDetail | null,
+): PrActionConfirmation {
+  const subject = pr ? `#${params.number} ${pr.title}` : `#${params.number}`;
+  const heading = hasPendingReview
+    ? `Add this comment to your pending review on ${subject} at ${params.path}:${params.line}?`
+    : `Start a pending GitHub review on ${subject} at ${params.path}:${params.line} (${shortHash(params.commitId)})?`;
+  return {
+    title: hasPendingReview ? "Add to Pending Review" : "Start Pending Review",
+    message: [
+      heading,
+      `Comment:\n${params.body.trim()}`,
+      `Saved as a draft pending review on GitHub (${slug}) under your account until you finish or discard it.`,
+    ].join("\n\n"),
+    confirmLabel: hasPendingReview ? "Add to Review" : "Start Review",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirmation copy for submitting an active `PENDING` review with its
+ * verdict and optional summary.
+ */
+export function describeSubmitPendingPrReview(
+  params: PrPendingReviewSubmitParams,
+  slug: string,
+  pr?: PullRequestDetail | null,
+): PrActionConfirmation {
+  const subject = pr ? `#${params.number} ${pr.title}` : `#${params.number}`;
+  const countLine =
+    typeof params.commentCount === "number" && params.commentCount > 0
+      ? `Includes ${params.commentCount} pending inline comment${params.commentCount === 1 ? "" : "s"}.`
+      : "No inline comments attached.";
+  return {
+    title: params.verdict === "approve" ? "Finish Review & Approve" : "Finish Pending Review",
+    message: [
+      `${VERDICT_LABEL[params.verdict]} ${subject}?`,
+      countLine,
+      params.body.trim() ? `Review summary:\n${params.body.trim()}` : "No summary text.",
+      `This submits your pending review on GitHub (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: "Finish Review",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirmation copy for discarding an active `PENDING` review on GitHub.
+ */
+export function describeDiscardPendingPrReview(
+  params: PrPendingReviewDiscardParams,
+  slug: string,
+  pr?: PullRequestDetail | null,
+): PrActionConfirmation {
+  const subject = pr ? `#${params.number} ${pr.title}` : `#${params.number}`;
+  const count = params.commentCount ?? 0;
+  return {
+    title: "Discard Pending Review",
+    message: [
+      `Discard your pending review on ${subject}${count > 0 ? ` and its ${count} draft comment${count === 1 ? "" : "s"}` : ""}?`,
+      `This deletes the pending review on GitHub (${slug}) and cannot be undone.`,
+    ].join("\n\n"),
+    confirmLabel: "Discard Review",
+    destructive: true,
+  };
+}
+
+/**
+ * Confirms, posts one single inline PR comment to GitHub, journals the
+ * verdict, and invalidates the shared GitHub context.
+ */
+export async function confirmAndPostPrComment(
+  repoPath: string,
+  params: PrLineCommentParams,
+  slug: string,
+  context: { pr?: PullRequestDetail | null } = {},
+): Promise<Guarded<PullRequestReviewComment> | null> {
+  const confirmed = await askConfirm(describeSinglePrComment(params, slug, context.pr));
+  if (!confirmed) return null;
+  const label = `pr comment #${params.number} ${params.path}:${params.line}`;
+  try {
+    const result = await invoke<Guarded<PullRequestReviewComment>>("cmd_github_pr_post_comment", {
+      repoPath,
+      number: params.number,
+      commitId: params.commitId,
+      path: params.path,
+      line: params.line,
+      side: params.side,
+      body: params.body,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-comment", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-comment", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Confirms, starts a server-side `PENDING` review or appends to the existing
+ * one, journals the verdict, and invalidates the shared GitHub context.
+ */
+export async function confirmAndAddPendingPrComment(
+  repoPath: string,
+  params: PrLineCommentParams,
+  slug: string,
+  context: { pr?: PullRequestDetail | null; hasPendingReview: boolean },
+): Promise<Guarded<PendingReviewMutationResult> | null> {
+  const confirmed = await askConfirm(
+    describePendingPrComment(params, slug, context.hasPendingReview, context.pr),
+  );
+  if (!confirmed) return null;
+  const label = `pr pending-comment #${params.number} ${params.path}:${params.line}`;
+  try {
+    const result = await invoke<Guarded<PendingReviewMutationResult>>(
+      "cmd_github_pr_add_pending_comment",
+      {
+        repoPath,
+        number: params.number,
+        commitId: params.commitId,
+        path: params.path,
+        line: params.line,
+        side: params.side,
+        body: params.body,
+      },
+    );
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-pending-comment", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-pending-comment", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Confirms, submits the active `PENDING` review on GitHub, journals the
+ * verdict, and invalidates the shared GitHub context.
+ */
+export async function confirmAndSubmitPendingPrReview(
+  repoPath: string,
+  params: PrPendingReviewSubmitParams,
+  slug: string,
+  context: { pr?: PullRequestDetail | null } = {},
+): Promise<Guarded<string> | null> {
+  const confirmed = await askConfirm(describeSubmitPendingPrReview(params, slug, context.pr));
+  if (!confirmed) return null;
+  const label = `pr submit-pending-review #${params.number}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_submit_pending_review", {
+      repoPath,
+      number: params.number,
+      reviewId: params.reviewId,
+      verdict: params.verdict,
+      body: params.body,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-review-submit", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-review-submit", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Confirms, discards the active `PENDING` review on GitHub, journals the
+ * verdict, and invalidates the shared GitHub context.
+ */
+export async function confirmAndDiscardPendingPrReview(
+  repoPath: string,
+  params: PrPendingReviewDiscardParams,
+  slug: string,
+  context: { pr?: PullRequestDetail | null } = {},
+): Promise<Guarded<string> | null> {
+  const confirmed = await askConfirm(describeDiscardPendingPrReview(params, slug, context.pr));
+  if (!confirmed) return null;
+  const label = `pr discard-pending-review #${params.number}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_discard_pending_review", {
+      repoPath,
+      number: params.number,
+      reviewId: params.reviewId,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-review-discard", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-review-discard", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
   }
 }
