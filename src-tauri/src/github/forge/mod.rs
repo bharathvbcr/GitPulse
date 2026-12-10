@@ -11,7 +11,8 @@ pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, GitHubRunsReport, IssueInfo, PullRequestInfo,
+    WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -47,6 +48,15 @@ impl ForgeKind {
         }
     }
 
+    /// Wire source identifier recorded in `signals.record` (`github`, `gitlab`, `bitbucket`).
+    pub fn source_id(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+            Self::Bitbucket => "bitbucket",
+        }
+    }
+
     pub fn pr_noun(self) -> &'static str {
         match self {
             Self::GitLab => "Merge Request",
@@ -75,6 +85,12 @@ impl ForgeRepoRef {
 
     pub fn slug(&self) -> String {
         self.full_path.clone()
+    }
+
+    /// Host-qualified baseline key (`{host}/{full_path}`) so identical slugs on
+    /// different forge hosts never share a CI baseline.
+    pub fn repository_key(&self) -> String {
+        outcome::repository_key(&self.host, &self.full_path)
     }
 }
 
@@ -378,6 +394,80 @@ pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, Co
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
     Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+}
+
+/// Polls pipelines for a non-GitHub forge (`GitLab` or `Bitbucket`) via
+/// [`ForgeProvider::list_pipelines`], converts them into [`WorkflowRunInfo`],
+/// and folds a checked listing into the shared [`outcome`] observer.
+pub fn watch_forge_pipelines_report(repo: &ForgeRepoRef) -> GitHubRunsReport {
+    let requested_at = std::time::Instant::now();
+    let provider: Box<dyn ForgeProvider> = match repo.kind {
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+        ForgeKind::GitHub => {
+            return GitHubRunsReport {
+                available: false,
+                checked: false,
+                cli_present: true,
+                host: repo.host.clone(),
+                owner: repo.owner.clone(),
+                repo: repo.name.clone(),
+                runs: Vec::new(),
+                truncated: false,
+                error: Some("Use GitHub provider for GitHub remotes".to_string()),
+                went_red: Vec::new(),
+            };
+        }
+    };
+    let report = match provider.list_pipelines(repo) {
+        Ok(pipelines) => GitHubRunsReport {
+            available: true,
+            checked: true,
+            cli_present: true,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: pipelines.into_iter().map(WorkflowRunInfo::from).collect(),
+            truncated: false,
+            error: None,
+            went_red: Vec::new(),
+        },
+        Err(err) => GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            error: Some(err.into_message()),
+            went_red: Vec::new(),
+        },
+    };
+    outcome::observe_report(&report, requested_at);
+    report
+}
+
+/// Fetches bounded failure logs for a failed pipeline run on any supported
+/// forge. Callers must enforce repository trust first and sanitize the output
+/// through [`crate::github::ci_watch_playbook::extract_framed_log_snippet`].
+pub fn fetch_forge_failed_pipeline_log(
+    repo: &ForgeRepoRef,
+    run_id: u64,
+) -> Result<String, CommandError> {
+    match repo.kind {
+        ForgeKind::GitHub => {
+            let gh_ref = crate::github::GitHubRepoRef {
+                host: repo.host.clone(),
+                owner: repo.owner.clone(),
+                name: repo.name.clone(),
+            };
+            crate::github::fetch_failed_run_log(&gh_ref, run_id)
+        }
+        ForgeKind::GitLab => gitlab::GitLabProvider::new().fetch_failed_pipeline_log(repo, run_id),
+        ForgeKind::Bitbucket => Ok(String::new()),
+    }
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].

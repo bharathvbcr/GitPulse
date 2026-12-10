@@ -145,7 +145,7 @@ export const ATTENTION_TITLES = {
   run_ci_cancelled: "Coding agent branch CI was canceled",
 } as const;
 /** Where a CI result was observed. */
-export const CI_SOURCES = ["github", "ci_local"] as const;
+export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local"] as const;
 /**
  * The facts a CI notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
  * when the source gave none, and nothing here is output: the run's log never reaches the inbox.
