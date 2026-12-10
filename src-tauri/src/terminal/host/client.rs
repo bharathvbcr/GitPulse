@@ -2308,6 +2308,10 @@ impl Inner {
             HostFrame::Reply { id, .. } => {
                 log::warn!(target: "terminal", "reply {id} reached delivery; it is answered on the reader");
             }
+            HostFrame::TranscriptAdvanced { .. } => {
+                // Desktop controllers stream live PTY output via attached views
+                // and do not subscribe to transcript advance pushes.
+            }
         }
     }
 
