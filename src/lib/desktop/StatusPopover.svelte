@@ -2,6 +2,7 @@
   import { slide } from "svelte/transition";
   import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
   import Logo from "../components/Logo.svelte";
+  import ActionButton from "../components/ActionButton.svelte";
   import LauncherIcon from "../components/LauncherIcon.svelte";
   import type { TabKind } from "../terminal/tabs";
   import { formatAge } from "../storage/format";
@@ -137,13 +138,23 @@
     <header>
       <div class="mark" aria-hidden="true"><Logo size={24} variant="badge" /></div>
       <div class="identity">
-        <button class="repository" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
-          aria-expanded={choosing} aria-label="Choose repository" title={snapshot?.activePath ?? "Waylode"}>
-          <span>{card?.repository ?? "Waylode"}</span>
-          {#if snapshot && snapshot.repositories.length > 1}
-            <ChevronDown size={13} class={choosing ? "expanded" : ""} />
-          {/if}
-        </button>
+        <ActionButton
+          variant="unstyled"
+          class="repository"
+          label={card?.repository ?? "Waylode"}
+          srContext="— choose repository"
+          testId="status-repository-switcher"
+          onclick={() => choosing = !choosing}
+          disabled={(snapshot?.repositories.length ?? 0) < 2}
+          aria-expanded={choosing}
+          title={snapshot?.activePath ?? "Waylode"}
+        >
+          {#snippet trailing()}
+            {#if snapshot && snapshot.repositories.length > 1}
+              <ChevronDown size={13} class={choosing ? "expanded" : ""} />
+            {/if}
+          {/snippet}
+        </ActionButton>
         <div class="branch" title={card?.branch}><GitBranch size={12} /><span>{card?.branch || "Menu bar companion"}</span></div>
       </div>
       <button class="gp-icon-btn" data-size="md" aria-label="Refresh repository" title="Refresh · R"
@@ -398,13 +409,25 @@
         </div>
         <div class="metrics" aria-label="Working tree counts">
           {#each metrics as metric}
-            <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
-              class:zero={metric.value === 0} class:unknown={metric.value == null}
+            <ActionButton
+              variant="unstyled"
+              class={[
+                "metric",
+                metric.label === "Conflicts" && !!metric.value && "attention",
+                metric.value === 0 && "zero",
+                metric.value == null && "unknown",
+              ].filter(Boolean).join(" ")}
+              label={metric.label}
+              labelClass="metric-label"
+              tally={metric.value ?? "—"}
+              tallyTag="strong"
+              srContext={metric.value == null ? "unknown" : undefined}
+              testId={`status-metric-${metric.label.toLowerCase()}`}
               disabled={!enabled(metric.action) || !metric.value}
-              aria-label={`${metric.value ?? "Unknown"} ${metric.label.toLowerCase()}`} onclick={() => act(metric.action)}>
-              <span class="metric-label"><metric.icon size={12} />{metric.label}</span>
-              <strong>{metric.value ?? "—"}</strong>
-            </button>
+              onclick={() => act(metric.action)}
+            >
+              {#snippet icon()}<metric.icon size={12} />{/snippet}
+            </ActionButton>
           {/each}
         </div>
         <div class="sync" title="Compared with the upstream state from the last fetch">
@@ -434,10 +457,20 @@
           <div class="details" id="status-details" tabindex="0" role="region" aria-label="Repository details"
             transition:slide={{ duration: motion }}>
             <div class="detail-actions">
-              <button class="gp-btn w-full justify-start" data-size="md" aria-label={`${card.stashes ?? "Unknown"} stashes`}
-                disabled={!enabled("section:work:overview") || !card.stashes} onclick={() => act("section:work:overview")}>
-                <Archive size={13} /><span>Stashes</span><strong class="ml-auto tabular-nums">{card.stashes ?? "—"}</strong>
-              </button>
+              <ActionButton
+                class="w-full justify-start"
+                size="md"
+                label="Stashes"
+                tally={card.stashes ?? "—"}
+                tallyTag="strong"
+                tallyClass="ml-auto tabular-nums"
+                srContext={card.stashes == null ? "unknown" : undefined}
+                testId="status-stashes"
+                disabled={!enabled("section:work:overview") || !card.stashes}
+                onclick={() => act("section:work:overview")}
+              >
+                {#snippet icon()}<Archive size={13} />{/snippet}
+              </ActionButton>
               <button class="gp-btn w-full justify-start" data-size="md" aria-label="Command palette" disabled={!enabled("palette")} onclick={() => act("palette")}>
                 <Command size={13} /><span>Command palette</span>
               </button>
@@ -638,21 +671,21 @@
       inset 0 -1px 0 var(--glass-shade-bottom);
   }
   /* Inner surfaces thin so they read as glass cards inside the panel. */
-  .status-shell[data-material="native"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card),
-  .status-shell[data-material="preview"] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card) {
+  .status-shell[data-material="native"] :is(:global(.metric), .repositories, .gp-chip:not([data-tone]), .mark, :global(.gp-btn:not([data-variant])), .request-row, .agent-strip, .awake-card),
+  .status-shell[data-material="preview"] :is(:global(.metric), .repositories, .gp-chip:not([data-tone]), .mark, :global(.gp-btn:not([data-variant])), .request-row, .agent-strip, .awake-card) {
     border-color:var(--glass-edge);
     background:var(--surface);
   }
   /* Liquid-ease transitions on interactive elements. */
   @media (prefers-reduced-motion: no-preference) {
-    .status-shell[data-material="native"]:not(.reduce-motion) :is(button, .metric, .shortcut, .request-row, .agent-strip),
-    .status-shell[data-material="preview"]:not(.reduce-motion) :is(button, .metric, .shortcut, .request-row, .agent-strip) {
+    .status-shell[data-material="native"]:not(.reduce-motion) :is(:global(button), :global(.metric), .shortcut, .request-row, .agent-strip),
+    .status-shell[data-material="preview"]:not(.reduce-motion) :is(:global(button), :global(.metric), .shortcut, .request-row, .agent-strip) {
       transition-property:color, background-color, border-color, transform;
       transition-duration:var(--gp-dur-fast);
       transition-timing-function:var(--liquid-ease);
     }
-    .status-shell[data-material="native"]:not(.reduce-motion) :is(.metric, .shortcut, .request-row):active:not(:disabled),
-    .status-shell[data-material="preview"]:not(.reduce-motion) :is(.metric, .shortcut, .request-row):active:not(:disabled) {
+    .status-shell[data-material="native"]:not(.reduce-motion) :is(:global(.metric), .shortcut, .request-row):active:not(:disabled),
+    .status-shell[data-material="preview"]:not(.reduce-motion) :is(:global(.metric), .shortcut, .request-row):active:not(:disabled) {
       transform:scale(0.97);
     }
   }
@@ -668,7 +701,7 @@
   @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
     .status-shell[data-material] { --bg:rgb(var(--base)); --surface:rgb(var(--card-base)); --muted:var(--solid-muted); background-image:none; }
     .status-shell[data-material] .panel { -webkit-backdrop-filter:none; backdrop-filter:none; background-image:none; box-shadow:none; }
-    .status-shell[data-material] :is(.metric, .repositories, .gp-chip:not([data-tone]), .mark, .gp-btn:not([data-variant]), .request-row, .agent-strip, .awake-card) { background:var(--surface); border-color:var(--line); }
+    .status-shell[data-material] :is(:global(.metric), .repositories, .gp-chip:not([data-tone]), .mark, :global(.gp-btn:not([data-variant])), .request-row, .agent-strip, .awake-card) { background:var(--surface); border-color:var(--line); }
   }
   /* WKWebView does not implement prefers-reduced-transparency, so the query above
      never fires for the macOS Reduce Transparency setting. The native bridge
@@ -681,8 +714,8 @@
   :global(html[data-transparency="reduced"]) .status-shell[data-material] .panel { -webkit-backdrop-filter:none; backdrop-filter:none; background-image:none; box-shadow:none; }
   /* The shared button resets come from app.css's preflight; only the pointer
      is the component's to say, and never over a gp- primitive that already did. */
-  button:not(.gp-btn, .gp-icon-btn, .gp-chip) { font:inherit; cursor:pointer; color:inherit; }
-  button:disabled:not(.gp-btn, .gp-icon-btn) { cursor:default; }
+  .status-shell :global(button:not(.gp-btn, .gp-icon-btn, .gp-chip)) { font:inherit; cursor:pointer; color:inherit; }
+  .status-shell :global(button:disabled:not(.gp-btn, .gp-icon-btn)) { cursor:default; }
   .gp-chip:disabled { opacity:.45; cursor:default; }
   /* Tinted chips on .panel (.requests-head, .insights) sit directly on translucent
      --bg rather than a --surface card; backing them with --surface keeps every
@@ -691,7 +724,7 @@
   .status-shell .gp-chip[data-tone="info"] { background-color:color-mix(in srgb,rgb(var(--c-info)) 10%,var(--surface)); }
   .status-shell .gp-chip[data-tone="warn"] { background-color:color-mix(in srgb,rgb(var(--c-warn)) 10%,var(--surface)); }
   .status-shell .gp-chip[data-tone="danger"] { background-color:color-mix(in srgb,rgb(var(--c-danger)) 10%,var(--surface)); }
-  button:focus-visible,.details:focus-visible { outline:2px solid rgb(var(--blue)); outline-offset:3px; box-shadow:none; }
+  .status-shell :global(button:focus-visible),.details:focus-visible { outline:2px solid rgb(var(--blue)); outline-offset:3px; box-shadow:none; }
   /* The primary fill's hover, from the popover's own solved token rather than
      the shared brightness filter, which would walk the white label off 4.5:1. */
   .status-shell :global(.gp-btn[data-variant="primary"]:hover:not(:disabled)) { background-image:linear-gradient(rgb(var(--action-hover)), rgb(var(--action-hover))); filter:none; }
@@ -699,9 +732,9 @@
   header { flex-shrink:0; display:flex; align-items:center; gap:10px; padding:20px 20px 17px; }
   .mark { width:34px; height:34px; flex-shrink:0; display:grid; place-items:center; border:1px solid var(--line); border-radius: var(--gp-r-md); background:var(--surface); }
   .identity { min-width:0; flex:1; }
-  .repository { display:flex; align-items:center; gap:6px; max-width:100%; font-weight:600; font-size:var(--text-base); letter-spacing:-.2px; text-align:left; }
-  .repository span,.branch span,.upstream { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .repository:not(:disabled):hover { color:rgb(var(--blue)); }
+  .identity :global(.repository) { display:flex; align-items:center; gap:6px; max-width:100%; font-weight:600; font-size:var(--text-base); letter-spacing:-.2px; text-align:left; }
+  .identity :global(.repository > span:not(.sr-only)),.branch span,.upstream { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .identity :global(.repository:not(:disabled):hover) { color:rgb(var(--blue)); }
   .branch { display:flex; align-items:center; gap:4px; margin-top:5px; color:rgb(var(--muted)); font-size:var(--text-meta); }
   .content { flex:1 1 auto; min-height:0; overflow-y:auto; padding:0 20px; }
   .agent-requests { margin:0 0 14px; }
@@ -733,11 +766,11 @@
   [data-tone="warning"] .status-dot { background:rgb(var(--amber)); }
   [data-tone="changed"] .status-dot,[data-tone="busy"] .status-dot { background:rgb(var(--blue)); }
   .metrics { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; }
-  .metric { text-align:left; padding:12px 10px; border:1px solid var(--line); background:var(--surface); border-radius: var(--gp-r-md); min-width:0; transition:background var(--gp-dur-fast),border-color var(--gp-dur-fast); }
-  .metric:hover:not(:disabled) { border-color:rgb(var(--blue)); background:var(--soft); }
-  .metric-label { display:flex; align-items:center; gap:4px; font-size:var(--text-micro); color:rgb(var(--muted)); }
-  .metric strong { display:block; margin-top:8px; font-size:var(--text-display); line-height:1; font-weight:600; letter-spacing:-.6px; font-variant-numeric:tabular-nums; }
-  .metric.attention { color:rgb(var(--amber)); border-color:color-mix(in srgb,rgb(var(--amber)) 40%,var(--line)); background:color-mix(in srgb,rgb(var(--amber)) 7%,var(--surface)); }
+  .metrics :global(.metric) { text-align:left; padding:12px 10px; border:1px solid var(--line); background:var(--surface); border-radius: var(--gp-r-md); min-width:0; transition:background var(--gp-dur-fast),border-color var(--gp-dur-fast); }
+  .metrics :global(.metric:hover:not(:disabled)) { border-color:rgb(var(--blue)); background:var(--soft); }
+  .metrics :global(.metric-label) { display:flex; align-items:center; gap:4px; font-size:var(--text-micro); color:rgb(var(--muted)); }
+  .metrics :global(.metric strong) { display:block; margin-top:8px; font-size:var(--text-display); line-height:1; font-weight:600; letter-spacing:-.6px; font-variant-numeric:tabular-nums; }
+  .metrics :global(.metric.attention) { color:rgb(var(--amber)); border-color:color-mix(in srgb,rgb(var(--amber)) 40%,var(--line)); background:color-mix(in srgb,rgb(var(--amber)) 7%,var(--surface)); }
   .sync { display:flex; align-items:center; gap:8px; min-width:0; color:rgb(var(--muted)); margin:14px 0 18px; font-size:var(--text-micro); }
   .sync-counts { display:flex; gap:9px; color:rgb(var(--text)); font-variant-numeric:tabular-nums; }
   .sync-counts span { display:flex; align-items:center; gap:2px; }
@@ -764,9 +797,9 @@
   .shortcut:disabled { opacity:.45; }
   .shortcut.copied { color:rgb(var(--green)); }
   .insights { display:flex; flex-wrap:wrap; gap:6px; padding-bottom:12px; }
-  .repository :global(.expanded) { transform:rotate(180deg); }
+  .identity :global(.repository .expanded) { transform:rotate(180deg); }
   footer>div { display:flex; }
-  .metric.unknown strong { color:rgb(var(--muted)); }
+  .metrics :global(.metric.unknown strong) { color:rgb(var(--muted)); }
   footer { flex-shrink:0; display:flex; justify-content:space-between; align-items:center; padding:8px 14px 8px 20px; }
   .open-app { display:flex; align-items:center; gap:4px; color:rgb(var(--muted)); font-size:var(--text-micro); }
   .open-app:hover { color:rgb(var(--text)); }
