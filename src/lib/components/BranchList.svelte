@@ -1259,14 +1259,15 @@
   children with roving tabindex; faking it announces broken structure to
   screen readers. Rows stay real buttons so native semantics carry instead.
 -->
-<!-- svelte-ignore a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
-<!-- Justified: `tree` is a composite widget role, so it is *required* to be
-     focusable and to handle arrow keys (WAI-ARIA Authoring Practices, Tree
-     View). The rule models `tree` as non-interactive, which is wrong here;
-     removing the tabindex would make the branch list keyboard-unreachable. -->
+<!-- Justified: the Branches region stays focusable and handles arrow-key
+     navigation across rows (while keeping native `<button>` semantics rather
+     than faking an ARIA tree). Removing `tabindex="0"` or `onkeydown` would
+     make keyboard row navigation unreachable. -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   class="flex flex-col h-full focus:outline-hidden"
-  role="tree"
+  role="region"
   aria-label="Branches"
   tabindex="0"
   onkeydown={handleKeydown}
