@@ -13,6 +13,8 @@ import { sessionActivity, setSignalledAsksForReader } from "../terminal/sessionA
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { requestInboxFocus, takeInboxFocus } from "../agents/inboxFocus";
 import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
+import { maviStore } from "../mavi/store.svelte";
+import type { ThreadRecord, ThreadStatus } from "../mavi/threads";
 import AgentInbox from "./AgentInbox.svelte";
 import AgentsView from "./AgentsView.svelte";
 import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
@@ -596,6 +598,127 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(get(interfaceStore).agentsGroupByRepo).toBe("flat");
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
+  });
+
+  it("unifies Mavi threads into the single treegrid, attention tray, filter counts, repo groups, and SSH hosts group", () => {
+    const prevRecords = maviStore.records;
+    const maviRecords: ThreadRecord[] = [
+      {
+        key: "m-ask",
+        sessionId: "mavi-ask",
+        title: "Approve gateway retry",
+        target: { kind: "local", root: "/repo/alpha" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 2000,
+        seenAt: 0,
+        movedToTerminalAt: null,
+      },
+      {
+        key: "m-done",
+        sessionId: "mavi-done",
+        title: "Summarize release notes",
+        target: { kind: "local", root: "/repo/alpha" },
+        mode: "ask",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 1500,
+        seenAt: 0,
+        movedToTerminalAt: null,
+      },
+      {
+        key: "m-ssh",
+        sessionId: "mavi-ssh",
+        title: "Profile ingest worker",
+        target: { kind: "ssh", host: "gpu-box", dir: "~/ingest" },
+        mode: "edit",
+        model: null,
+        conversationId: null,
+        createdAt: 1,
+        lastActivityAt: 1000,
+        seenAt: 1000,
+        movedToTerminalAt: null,
+      },
+    ];
+    const summarySpy = vi.spyOn(maviStore, "summaryOf").mockImplementation((rec) => {
+      if (rec.key === "m-ask") return { phase: "approval", touched: ["a.ts"] } as never;
+      if (rec.key === "m-done") return { phase: "idle", touched: [] } as never;
+      if (rec.key === "m-ssh") return { phase: "working", touched: ["b.ts"] } as never;
+      return null;
+    });
+    const statusSpy = vi.spyOn(maviStore, "status").mockImplementation((rec): ThreadStatus => {
+      if (rec.key === "m-ask") return "needs_you";
+      if (rec.key === "m-done") return "done";
+      if (rec.key === "m-ssh") return "working";
+      return "not_running";
+    });
+    try {
+      maviStore.records = maviRecords;
+      addTerminal({ key: "k-alpha-live", label: "Claude Code", launcher: "claude", title: "alpha-term", sessionId: "s-alpha-term", repoPath: "/repo/alpha" });
+      sessionActivity.output("s-alpha-term");
+      interfaceStore.setAgentsGroupByRepo("auto");
+      interfaceStore.setAgentsFilter("all");
+
+      const html = render(AgentsView).body;
+      // Single treegrid table with no separate MaviAgentsTable mount.
+      expect(html.match(/<table\b/g)?.length).toBe(1);
+      expect(html).toContain('role="treegrid"');
+      expect(html).not.toContain('data-testid="agents-mavi"');
+      expect(source).not.toContain("<MaviAgentsTable");
+      // New Mavi thread button in header actions.
+      expect(html).toContain('data-testid="agents-new-mavi-thread"');
+      expect(html).toContain("New Mavi thread");
+      // Attention tray includes blocked and finished Mavi threads with Open and End actions.
+      expect(html).toContain('data-testid="agents-attention-tray"');
+      expect(html).toContain("Approve gateway retry");
+      expect(html).toContain("Summarize release notes");
+      expect(html).toContain('data-action="open-mavi"');
+      expect(html).toContain('data-action="end-mavi"');
+      // Local Mavi threads merge into alpha; SSH Mavi thread appears under SSH hosts.
+      expect(html).toContain('data-testid="agents-repo-group"');
+      expect(html).toContain("SSH hosts");
+      expect(html).toContain('data-testid="agents-mavi-row"');
+      expect(html).toContain('data-thread="m-ask"');
+      expect(html).toContain('data-thread="m-ssh"');
+      // Filter pill counts include plane (1 live) + Mavi (3 all, 1 attention, 1 notifications, 3 live).
+      expect(html).toMatch(/data-testid="agents-filter-all"[\s\S]*?>\s*4\s*</);
+      expect(html).toMatch(/data-testid="agents-filter-attention"[\s\S]*?>\s*1\s*</);
+      expect(html).toMatch(/data-testid="agents-filter-notifications"[\s\S]*?>\s*1\s*</);
+      expect(html).toMatch(/data-testid="agents-filter-live"[\s\S]*?>\s*4\s*</);
+
+      // Notifications filter shows the done Mavi thread only.
+      interfaceStore.setAgentsFilter("notifications");
+      const notifHtml = render(AgentsView).body;
+      expect(notifHtml).toContain('data-thread="m-done"');
+      expect(notifHtml).not.toContain('data-thread="m-ask"');
+      expect(notifHtml).not.toContain('data-thread="m-ssh"');
+
+      // Gaps filter hides all Mavi threads.
+      interfaceStore.setAgentsFilter("gaps");
+      const gapsHtml = render(AgentsView).body;
+      expect(gapsHtml).not.toContain('data-testid="agents-mavi-row"');
+
+      // Repository scope excludes SSH Mavi threads.
+      interfaceStore.setAgentsFilter("all");
+      setAgentsRepositoryScope("/repo/alpha");
+      const scopedHtml = render(AgentsView).body;
+      expect(scopedHtml).toContain('data-thread="m-ask"');
+      expect(scopedHtml).not.toContain('data-thread="m-ssh"');
+      expect(scopedHtml).not.toContain("SSH hosts");
+
+      // Keyboard Enter opens focused Mavi thread and reduced-motion rules cover .mavi-status-dot.
+      expect(source).toContain("showMaviThread(item.row.key)");
+      expect(source).toContain(".mavi-status-dot");
+    } finally {
+      summarySpy.mockRestore();
+      statusSpy.mockRestore();
+      maviStore.records = prevRecords;
+      setAgentsRepositoryScope(null);
+      interfaceStore.setAgentsFilter("all");
+    }
   });
 });
 
