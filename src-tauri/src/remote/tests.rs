@@ -32,14 +32,15 @@ use super::revocations::{
     TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    build_bounded_inbox_snapshot, build_host_tunnel_url, read_remote_approval_state,
+    run_host_tunnel_once, sign_relay_request, ApprovalChannel, ApprovalDecisionKind,
+    ApprovalTicket, ControlPlaneEvent, FrameClass, HostNoiseManager, HostTunnelParams,
+    NoiseHandshake, OuterFrame, ReconnectBackoff, SignedApprovalDecision, SignedSteeringConfirm,
+    StaticInboxSnapshotProvider, SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd,
+    MAX_CONTROL_FRAME_BYTES, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
-use super::{run_relay_mode, run_relay_with_trust_anchor};
+use super::{run_relay_mode, run_relay_mode_with_anchor, run_relay_with_trust_anchor};
 use crate::daemon_lock;
 use crate::procguard::LockedSpawn;
 use base64::Engine as _;
@@ -1978,14 +1979,19 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         compute_manvi_action_sha256("/repo", "task-1", "scope.unplanned", "src/extra.rs")
     );
 
-    let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
+    let make_decision = |ticket_id: &str,
+                         action_sha256: &str,
+                         kind: ApprovalDecisionKind,
+                         cache_requested: bool,
+                         step_up: bool,
+                         nonce: &str| {
         let signed = sign_approval_decision_software(
             &mob_p256_secret,
             "mob-iphone-1",
             "host-1",
-            &ticket.ticket_id,
-            &ticket.action_sha256,
-            ApprovalDecisionKind::AllowOnce,
+            ticket_id,
+            action_sha256,
+            kind,
             nonce,
             now,
             now + 60,
@@ -2001,7 +2007,14 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
 
     assert_eq!(
         bridge.apply_mobile_decision(
-            &make_decision(true, true, "mn-1"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                true,
+                true,
+                "mn-1",
+            ),
             &mob_cert,
             &rev_cache,
             now
@@ -2010,17 +2023,31 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     );
     assert_eq!(
         bridge.apply_mobile_decision(
-            &make_decision(false, false, "mn-2"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                false,
+                false,
+                "mn-2",
+            ),
             &mob_cert,
             &rev_cache,
             now
         ),
         Err(ManviTicketError::StepUpRequired)
     );
-
+    // A signed step-up confirmation (#504) mints a single-use, hash-bound grant under StepUp.
     let grant = match bridge
         .apply_mobile_decision(
-            &make_decision(false, true, "mn-3"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                false,
+                true,
+                "mn-3",
+            ),
             &mob_cert,
             &rev_cache,
             now,
@@ -2078,6 +2105,72 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             now + 11
         ),
         Err(ManviTicketError::GrantAlreadyConsumed(grant.grant_id))
+    );
+
+    // Remote Deny and DenyAndInterrupt MUST continue working under StepUp.
+    let ticket_deny = bridge
+        .open_ticket(
+            "/repo",
+            "task-1",
+            "scope.unplanned",
+            "src/extra_deny.rs",
+            "ticket for deny",
+            120,
+            now,
+        )
+        .expect("soft rule opens deny ticket");
+    assert_eq!(
+        bridge
+            .apply_mobile_decision(
+                &make_decision(
+                    &ticket_deny.ticket_id,
+                    &ticket_deny.action_sha256,
+                    ApprovalDecisionKind::Deny,
+                    false,
+                    false,
+                    "mn-deny-1",
+                ),
+                &mob_cert,
+                &rev_cache,
+                now
+            )
+            .expect("Deny must be accepted under StepUp"),
+        ManviDecisionOutcome::Denied {
+            ticket_id: ticket_deny.ticket_id.clone(),
+            interrupt: false,
+        }
+    );
+    let ticket_stop = bridge
+        .open_ticket(
+            "/repo",
+            "task-1",
+            "scope.unplanned",
+            "src/extra2.rs",
+            "second ticket for deny_and_interrupt",
+            120,
+            now,
+        )
+        .expect("soft rule opens second ticket");
+    assert_eq!(
+        bridge
+            .apply_mobile_decision(
+                &make_decision(
+                    &ticket_stop.ticket_id,
+                    &ticket_stop.action_sha256,
+                    ApprovalDecisionKind::DenyAndInterrupt,
+                    false,
+                    false,
+                    "mn-deny-stop-1",
+                ),
+                &mob_cert,
+                &rev_cache,
+                now
+            )
+            .expect("DenyAndInterrupt must be accepted under StepUp"),
+        ManviDecisionOutcome::Denied {
+            ticket_id: ticket_stop.ticket_id,
+            interrupt: true,
+        }
     );
 
     let audit = bridge.audit_export();
@@ -4090,4 +4183,783 @@ async fn relay_control_socket_roundtrip_status_grant_revoke_and_shutdown() {
         .expect("shutdown watch signaled")
         .expect("watch ok");
     assert!(*shutdown_rx.borrow());
+}
+
+#[test]
+fn spend_hydration_populates_snapshot_and_tracks_deltas_and_breaker_trips() {
+    use super::tunnel::{
+        build_breaker_attention_wake_push, hydrate_session_spend, CapabilitySet,
+        InboxSnapshotProvider, SessionSnapshot, SpendBreakerState, SpendDeltaTracker,
+        SpendHydratingSnapshotProvider, StaticInboxSnapshotProvider, StopChannel, WakePushKind,
+    };
+    use crate::insights::spend::{
+        SessionSpendRow, SpendBreakerConfig, SpendBreakerStatus, SpendSummary,
+    };
+
+    let make_session = |key: &str, provider_id: Option<&str>| SessionSnapshot {
+        session_key: key.to_string(),
+        repo_path: "/repo/waylode".to_string(),
+        repo_label: "waylode".to_string(),
+        worktree_path: "/repo/waylode".to_string(),
+        branch: Some("main".to_string()),
+        harness: "codex".to_string(),
+        title: "Codex Worker".to_string(),
+        presence: "live".to_string(),
+        fully_idle: false,
+        provider_session_id: provider_id.map(str::to_string),
+        attention: None,
+        attention_detail: None,
+        capabilities: CapabilitySet {
+            harness: "codex".to_string(),
+            approval_channel: ApprovalChannel::CodexAppServer,
+            supports_remote_approval: true,
+            supports_active_steering: true,
+            supports_idle_wake: true,
+            ungated: false,
+            queued_steering_ttl_sec: None,
+            pty_input_enabled: false,
+            supports_remote_stop: true,
+            stop_channel: Some(StopChannel::CodexTurnInterrupt),
+        },
+        active_subagents: vec![],
+        pending_approval_ids: vec![],
+        dirty_files: Some(1),
+        workspace_summary: None,
+        spend: None,
+        updated_at_ms: 1_800_000_000_000,
+    };
+
+    let make_summary = |cost_nano: u64,
+                        daily_nano: u64,
+                        session_tripped: bool,
+                        daily_tripped: bool| SpendSummary {
+        repo_path: "/repo/waylode".to_string(),
+        period_ym: "2026-12".to_string(),
+        pricing_source: "embedded".to_string(),
+        today_cost_usd: (daily_nano as f64) / 1e9,
+        today_cost_nano_usd: daily_nano,
+        month_cost_usd: (daily_nano as f64) / 1e9,
+        month_cost_nano_usd: daily_nano,
+        total_input_tokens: 100_000,
+        total_output_tokens: 20_000,
+        total_cache_read_tokens: 10_000,
+        total_cache_creation_tokens: 2_000,
+        today_input_tokens: 100_000,
+        today_output_tokens: 20_000,
+        today_cache_read_tokens: 10_000,
+        today_cache_creation_tokens: 2_000,
+        recent_audit_events: vec![],
+        sessions: vec![SessionSpendRow {
+            session_id: "thread-abc".to_string(),
+            agent_kind: "codex".to_string(),
+            model: "gpt-5-codex".to_string(),
+            input_tokens: 100_000,
+            output_tokens: 20_000,
+            cache_read_tokens: 10_000,
+            cache_creation_tokens: 2_000,
+            cost_usd: (cost_nano as f64) / 1e9,
+            cost_nano_usd: cost_nano,
+            tripped: session_tripped,
+            last_activity_ts: String::new(),
+            last_turn_context_tokens: 0,
+        }],
+        breakers: SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: Some(5.0),
+            active_waivers: vec![],
+        },
+        breaker_status: SpendBreakerStatus {
+            armed: true,
+            tripped: session_tripped || daily_tripped,
+            daily_tripped,
+            tripped_sessions: if session_tripped {
+                vec!["thread-abc".to_string()]
+            } else {
+                vec![]
+            },
+            reason: if daily_tripped {
+                Some("Daily AI spend cap reached ($25.00 / $25.00).".to_string())
+            } else if session_tripped {
+                Some("1 session(s) reached the $5.00 per-session runaway cap.".to_string())
+            } else {
+                None
+            },
+            waived: false,
+            daily_waived: false,
+            waived_sessions: vec![],
+            active_waivers: vec![],
+            effective_daily_cap_usd: None,
+        },
+    };
+
+    // 1. SpendHydratingSnapshotProvider hydrates spend on `sessions()`.
+    let base_provider = StaticInboxSnapshotProvider::with_sessions(
+        vec![],
+        vec![make_session("codex:1", Some("thread-abc"))],
+    );
+    let summary_ok = make_summary(1_000_000_000, 2_000_000_000, false, false);
+    let hydrating =
+        SpendHydratingSnapshotProvider::new(base_provider, move |_| Some(summary_ok.clone()));
+    let hydrated_sessions = hydrating.sessions();
+    assert_eq!(hydrated_sessions.len(), 1);
+    let spend = hydrated_sessions[0].spend.as_ref().expect("spend hydrated");
+    assert_eq!(spend.cost_nano_usd, 1_000_000_000);
+    assert_eq!(spend.daily_cost_nano_usd, 2_000_000_000);
+    assert_eq!(spend.session_cap_nano_usd, Some(5_000_000_000));
+    assert_eq!(spend.daily_cap_nano_usd, Some(25_000_000_000));
+    assert_eq!(spend.breaker_state, SpendBreakerState::Ok);
+    assert_eq!(spend.model.as_deref(), Some("gpt-5-codex"));
+
+    // 2. SpendDeltaTracker suppresses small noise below threshold, emits on threshold or state change.
+    let mut tracker = SpendDeltaTracker::new(50_000_000); // $0.05
+    let mut s = hydrated_sessions[0].clone();
+    let first = tracker.evaluate(&s).expect("initial snapshot emits delta");
+    assert!(first.emit_delta);
+    assert!(!first.emit_attention_wake_push);
+
+    // +$0.01 (below $0.05 threshold, same breaker state) -> suppressed
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(1_010_000_000, 2_010_000_000, false, false),
+    );
+    assert!(tracker.evaluate(&s).is_none());
+
+    // +$0.10 -> crosses threshold, emits delta without wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(1_100_000_000, 2_100_000_000, false, false),
+    );
+    let sig = tracker.evaluate(&s).expect("threshold crossed");
+    assert!(sig.emit_delta);
+    assert!(!sig.emit_attention_wake_push);
+    assert_eq!(sig.breaker_state, SpendBreakerState::Ok);
+
+    // 80% of $5.00 cap ($4.10) -> transitions to Warning
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(4_100_000_000, 4_100_000_000, false, false),
+    );
+    let warn_sig = tracker.evaluate(&s).expect("warning transition");
+    assert_eq!(warn_sig.breaker_state, SpendBreakerState::Warning);
+    assert!(!warn_sig.emit_attention_wake_push);
+
+    // Session cap reached ($5.05) -> transitions to TrippedSession + attention wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(5_050_000_000, 5_050_000_000, true, false),
+    );
+    let trip_sig = tracker.evaluate(&s).expect("tripped_session transition");
+    assert_eq!(trip_sig.breaker_state, SpendBreakerState::TrippedSession);
+    assert!(trip_sig.emit_attention_wake_push);
+
+    // Daily cap reached ($25.50) -> transitions to TrippedDaily + attention wake push
+    hydrate_session_spend(
+        &mut s,
+        &make_summary(5_050_000_000, 25_500_000_000, true, true),
+    );
+    let daily_sig = tracker.evaluate(&s).expect("tripped_daily transition");
+    assert_eq!(daily_sig.breaker_state, SpendBreakerState::TrippedDaily);
+    assert!(daily_sig.emit_attention_wake_push);
+
+    let wake = build_breaker_attention_wake_push("host-mac-1", 42, 1_800_000_300, None);
+    assert_eq!(wake.kind, WakePushKind::Attention);
+    assert_eq!(wake.stream_seq, 42);
+}
+
+#[tokio::test]
+async fn stop_ingress_gate_verifies_signed_stops_and_fails_closed() {
+    use super::tunnel::{
+        RemoteStopTarget, SessionStopMode, SessionStopOutcome, SessionStopReq, StopIngressGate,
+    };
+    use waylode_protocol::crypto::sign_session_stop_software;
+
+    let now = now_secs();
+    let (id_seed, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let gate = StopIngressGate::new("host-mac-1");
+
+    // 1. Unsigned request fails closed with Rejected before touching target.
+    let unsigned_req = SessionStopReq {
+        request_id: "stop-unsigned".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::InterruptTurn,
+        signed: None,
+    };
+    let ack = gate
+        .handle_stop_request(&unsigned_req, Some(&mob_cert), &rev_cache, None, now)
+        .await;
+    assert_eq!(ack.outcome, SessionStopOutcome::Rejected);
+
+    // 2. Valid hardware-signed request against an observe-only / unsupported session returns Unsupported.
+    let signed_unsupported = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "obs:1",
+        "stop-obs-1",
+        SessionStopMode::StopSession,
+        "nonce-obs-1",
+        now - 5,
+        now + 120,
+    )
+    .unwrap();
+    let unsupported_req = SessionStopReq {
+        request_id: "stop-obs-1".into(),
+        session_key: "obs:1".into(),
+        mode: SessionStopMode::StopSession,
+        signed: Some(signed_unsupported),
+    };
+    let obs_target = RemoteStopTarget::Unsupported {
+        reason: "Observe-only session has no desktop control handle.".into(),
+    };
+    let ack = gate
+        .handle_stop_request(
+            &unsupported_req,
+            Some(&mob_cert),
+            &rev_cache,
+            Some(&obs_target),
+            now,
+        )
+        .await;
+    assert_eq!(ack.outcome, SessionStopOutcome::Unsupported);
+
+    // 3. Replaying the exact same nonce fails closed with Rejected.
+    let replay_ack = gate
+        .handle_stop_request(
+            &unsupported_req,
+            Some(&mob_cert),
+            &rev_cache,
+            Some(&obs_target),
+            now,
+        )
+        .await;
+    assert_eq!(replay_ack.outcome, SessionStopOutcome::Rejected);
+
+    // 4. Expired signed stop fails closed with Rejected.
+    let expired_signed = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "codex:1",
+        "stop-exp-1",
+        SessionStopMode::InterruptTurn,
+        "nonce-exp-1",
+        now - 300,
+        now - 10,
+    )
+    .unwrap();
+    let expired_req = SessionStopReq {
+        request_id: "stop-exp-1".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::InterruptTurn,
+        signed: Some(expired_signed),
+    };
+    let exp_ack = gate
+        .handle_stop_request(&expired_req, Some(&mob_cert), &rev_cache, None, now)
+        .await;
+    assert_eq!(exp_ack.outcome, SessionStopOutcome::Rejected);
+
+    // 5. Revoked mobile device fails closed with Revoked.
+    let revoked_list = issue_revocation_list(
+        &id_seed,
+        2,
+        now - 30,
+        now + 3_600,
+        vec!["mob-iphone-1".into()],
+    )
+    .unwrap();
+    let mut revoked_cache = RevocationCache::new(
+        ed25519_public_from_secret(&id_seed),
+        Duration::from_secs(300),
+    );
+    revoked_cache.update(revoked_list, now).unwrap();
+    let rev_signed = sign_session_stop_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-mac-1",
+        "codex:1",
+        "stop-rev-1",
+        SessionStopMode::StopSession,
+        "nonce-rev-1",
+        now - 5,
+        now + 120,
+    )
+    .unwrap();
+    let rev_req = SessionStopReq {
+        request_id: "stop-rev-1".into(),
+        session_key: "codex:1".into(),
+        mode: SessionStopMode::StopSession,
+        signed: Some(rev_signed),
+    };
+    let rev_ack = gate
+        .handle_stop_request(&rev_req, Some(&mob_cert), &revoked_cache, None, now)
+        .await;
+    assert_eq!(rev_ack.outcome, SessionStopOutcome::Revoked);
+
+    // 6. Stale revocation cache fails closed with Rejected.
+    let stale_ack = gate
+        .handle_stop_request(&rev_req, Some(&mob_cert), &rev_cache, None, now + 4_000)
+        .await;
+    assert_eq!(stale_ack.outcome, SessionStopOutcome::Rejected);
+}
+
+#[test]
+fn open_from_mobile_rejects_frames_when_revocation_cache_is_stale() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, mob_x_secret, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x55u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(60));
+    rev_cache.update(rev_list, now).unwrap();
+
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 10);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs = NoiseHandshake::new_initiator_pinned(
+        &mob_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mob_session = init_hs.into_transport().unwrap();
+
+    let event = ControlPlaneEvent::Ping { ts_ms: 999 };
+    let wire_ct = mob_session
+        .encrypt(&serde_json::to_vec(&event).unwrap())
+        .unwrap();
+    let seq = mob_session.send_seq();
+    let frame = OuterFrame {
+        v: waylode_protocol::wire::GPTF_VERSION,
+        frame_id: format!("{stream_id}:{seq}"),
+        stream_id,
+        seq,
+        from_device: "mob-iphone-1".into(),
+        to_devices: vec!["host-mac-1".into()],
+        ttl_sec: 60,
+        class: FrameClass::Control,
+        ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(wire_ct),
+    };
+
+    // Past stale_ttl (now + 61s) -> MUST fail closed with ProtocolError::Expired.
+    let err = host_mgr
+        .open_from_mobile_at(&frame, &rev_cache, now + 61)
+        .unwrap_err();
+    assert!(
+        matches!(err, ProtocolError::Expired(_)),
+        "expected Expired on stale RevocationCache, got {err:?}"
+    );
+
+    // Within TTL (now + 10s) -> frame still decrypts cleanly.
+    assert_eq!(
+        host_mgr
+            .open_from_mobile_at(&frame, &rev_cache, now + 10)
+            .unwrap(),
+        event
+    );
+}
+
+#[tokio::test]
+async fn run_host_tunnel_once_closes_and_releases_holds_when_srl_becomes_stale_mid_tunnel() {
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, mob_x_secret, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x77u8; 32];
+    let host_x_secret = [0x88u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+
+    // Cache starts fresh with a 1-second stale TTL and an SRL valid for 1 hour.
+    let rev_list = issue_revocation_list(&identity_seed, 2, now - 5, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(1));
+    rev_cache.update(rev_list, now).unwrap();
+
+    // Establish an active mobile Noise session so we can prove it gets evicted on staleness.
+    let mut host_mgr = HostNoiseManager::new("host-stale-test", 1);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs = NoiseHandshake::new_initiator_pinned(
+        &mob_x_secret,
+        &host_x_pub,
+        &stream_id,
+        host_mgr.host_epoch(),
+    )
+    .unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    assert_eq!(host_mgr.session_count(), 1);
+
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+
+    // Local loopback WS server (returns 500 on HTTP GET /v1/identity/revocations so refresh fails).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let params = HostTunnelParams {
+        relay_url: format!("{}://{addr}", "ws"),
+        host_device_id: "host-stale-test".into(),
+        state_dir: dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+        heartbeat_interval: None,
+        read_timeout: None,
+    };
+    let snapshot = StaticInboxSnapshotProvider::default();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let end = super::tunnel::run_host_tunnel_once_with_refresh_interval(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot,
+        None,
+        None,
+        None,
+        shutdown_rx,
+        Duration::from_millis(250),
+    )
+    .await;
+
+    assert_eq!(end, TunnelSessionEnd::RevocationStale);
+    assert_eq!(
+        mgr_arc.lock().unwrap().session_count(),
+        0,
+        "stale tunnel must drop all active Noise sessions"
+    );
+    let state = read_remote_approval_state(dir.path()).unwrap();
+    assert!(
+        matches!(
+            state,
+            super::tunnel::RemoteApprovalState::ReleasedToNative { ref reason, .. }
+                if reason == "revocation_list_stale"
+        ),
+        "expected ReleasedToNative(revocation_list_stale), got {state:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn relay_runtime_fetches_srl_syncs_broker_keys_and_runs_tunnel() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let now = now_secs();
+    let (identity_seed, identity_pub, _p256, _mob_x, mob_cert, _cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x33u8; 32];
+    let host_x_secret = [0x44u8; 32];
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+
+    let srl_v1 = issue_revocation_list(&identity_seed, 1, now - 30, now + 3600, vec![]).unwrap();
+    let srl_v1_json = serde_json::to_string(&srl_v1).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (ws_connected_tx, mut ws_connected_rx) = watch::channel(false);
+
+    // Loopback server handling both HTTP GET /v1/identity/revocations and WS /v1/tunnel/ws.
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let srl_body = srl_v1_json.clone();
+            let ws_tx = ws_connected_tx.clone();
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 512];
+                let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                if head.starts_with("GET /v1/identity/revocations") {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        srl_body.len(),
+                        srl_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    let _ = ws_tx.send(true);
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        ..Default::default()
+    };
+    let mut effective = evaluate_relay_gate(&cfg, None, now).unwrap();
+    effective.relay_url = format!("{}://{addr}", "ws");
+    let broker_keys = Arc::new(crate::alerts::approval_broker::TrustedApprovalKeyStore::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Empty (stale) cache: the runtime must fetch the SRL before the first tunnel.
+    let revocations = Arc::new(Mutex::new(RevocationCache::new(
+        identity_pub,
+        super::revocations::DEFAULT_REVOCATION_STALE_TTL,
+    )));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(
+        super::derive_host_device_id(&host_ed_seed),
+        1,
+    )));
+    let handoff = Arc::new(super::ptyd_handoff::PtydHandoffCoordinator::new());
+
+    let keys_for_check = Arc::clone(&broker_keys);
+    let sup_dir = dir.path().to_path_buf();
+    let sup_handle = tokio::spawn(async move {
+        let snapshots = StaticInboxSnapshotProvider::default();
+        super::run_relay_runtime_with_broker_keys(
+            &sup_dir,
+            &effective,
+            &trust,
+            revocations,
+            noise_mgr,
+            &snapshots,
+            handoff,
+            shutdown_rx,
+            broker_keys,
+            Duration::from_secs(60),
+        )
+        .await
+    });
+
+    // Wait until the supervisor opens the live WS tunnel.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !*ws_connected_rx.borrow() {
+            ws_connected_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("relay runtime must connect to WS tunnel after initial SRL fetch");
+
+    // TrustedApprovalKeyStore must now have IdentityKey + verified SRL installed!
+    assert_eq!(
+        keys_for_check.check_remote_readiness(now_secs()),
+        Ok(()),
+        "TrustedApprovalKeyStore should be synchronized with fetched SRL"
+    );
+    keys_for_check
+        .enroll_device_cert(mob_cert, now_secs())
+        .expect("enrolling valid mobile cert should succeed once SRL is synced");
+
+    let _ = shutdown_tx.send(true);
+    let exit_code = tokio::time::timeout(Duration::from_secs(5), sup_handle)
+        .await
+        .expect("relay runtime should shut down cleanly")
+        .unwrap();
+    assert_eq!(exit_code, 0);
+    server.abort();
+}
+
+#[test]
+fn broadcast_event_rejects_oversized_payload_without_advancing_send_seq() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x92u8; 32];
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 12);
+    let mut mob_session = handshake_mobile_and_host(
+        now,
+        &mut host_mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+
+    // First valid frame gets seq = 1.
+    let first = host_mgr
+        .broadcast_event(
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 1 },
+        )
+        .expect("small control frame succeeds");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].seq, 1);
+
+    // Build an oversized ApprovalTicket payload (> 64 KiB).
+    let oversized = ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 12,
+        seq: 2,
+        sessions: vec![],
+        open_approvals: vec![ApprovalTicket {
+            ticket_id: "tk-huge".into(),
+            host_id: "host-mac-1".into(),
+            session_id: "sess-1".into(),
+            dedup_key: "sess-1:huge".into(),
+            harness: "claude".into(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".into(),
+            tool_input: json!({ "blob": "x".repeat(MAX_CONTROL_FRAME_BYTES) }),
+            cwd: "/repo".into(),
+            input_sha256: "0".repeat(64),
+            summary: None,
+            repo_label: None,
+            issued_at: now,
+            expires_at: now + 600,
+        }],
+        generated_at_ms: now * 1000,
+    };
+    let err = host_mgr
+        .broadcast_event(FrameClass::Control, 60, &oversized)
+        .expect_err("oversized control frame must fail");
+    assert!(
+        matches!(err, ProtocolError::TooLarge(_)),
+        "expected TooLarge, got {err:?}"
+    );
+
+    // Next valid frame MUST get seq = 2 (not 3!), proving send_seq was not incremented.
+    let second = host_mgr
+        .broadcast_event(
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 2 },
+        )
+        .expect("subsequent small frame succeeds");
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        second[0].seq, 2,
+        "oversized broadcast_event must not advance send_seq"
+    );
+
+    // Mobile decrypts both frames cleanly in sequence.
+    for frame in [
+        first.into_iter().next().unwrap(),
+        second.into_iter().next().unwrap(),
+    ] {
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&frame.ciphertext_b64)
+            .unwrap();
+        mob_session.decrypt(&ct).expect("mobile decrypts frame");
+    }
+}
+
+#[test]
+fn bounded_inbox_snapshot_trims_oversized_payload_to_fit_max_control_frame_bytes() {
+    let now = now_secs();
+    let tickets: Vec<ApprovalTicket> = (0..120)
+        .map(|i| ApprovalTicket {
+            ticket_id: format!("tk-{i}"),
+            host_id: "host-mac-1".into(),
+            session_id: format!("sess-{i}"),
+            dedup_key: format!("sess-{i}:hash"),
+            harness: "claude".into(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".into(),
+            tool_input: json!({ "cmd": "a".repeat(800) }),
+            cwd: "/repo".into(),
+            input_sha256: "0".repeat(64),
+            summary: Some("large command".into()),
+            repo_label: Some("repo".into()),
+            issued_at: now,
+            expires_at: now + 600,
+        })
+        .collect();
+
+    let bounded =
+        build_bounded_inbox_snapshot("host-mac-1", 1, 1, vec![], tickets.clone(), now * 1000);
+    let encoded_len = serde_json::to_vec(&bounded).unwrap().len();
+    assert!(
+        encoded_len + 24 <= MAX_CONTROL_FRAME_BYTES,
+        "bounded snapshot ({encoded_len} + 24) must fit MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
+    );
+    match bounded {
+        ControlPlaneEvent::InboxSnapshot { open_approvals, .. } => {
+            assert!(
+                !open_approvals.is_empty(),
+                "should keep as many tickets as fit"
+            );
+            assert!(
+                open_approvals.len() < tickets.len(),
+                "oversized list should have been trimmed"
+            );
+        }
+        other => panic!("expected InboxSnapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn run_relay_mode_with_anchor_verifies_enterprise_bundle_using_keychain_pinned_org_key() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x71; 32]);
+    let org_vk = org_sk.verifying_key();
+    let wrong_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let wrong_vk = wrong_sk.verifying_key();
+
+    let bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        org_policy_bundle: Some(bundle),
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Missing org key in anchor -> exit 1 (fail closed).
+    let no_org_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32]);
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &no_org_anchor),
+        1
+    );
+
+    // Mismatched org key in anchor -> exit 1 (fail closed).
+    let wrong_org_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32])
+        .with_org_key(*wrong_vk.as_bytes());
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &wrong_org_anchor),
+        1
+    );
+
+    // Matching Keychain-pinned org key -> exit 0 (--once startup succeeds).
+    let matching_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32])
+        .with_org_key(*org_vk.as_bytes());
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &matching_anchor),
+        0
+    );
 }

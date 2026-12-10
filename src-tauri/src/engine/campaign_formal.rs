@@ -11,8 +11,6 @@ use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum size of a persisted `campaign.json` state file (4 MiB).
 const MAX_CAMPAIGN_STATE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1469,67 +1467,40 @@ fn read_regular_bounded_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Str
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = ensure_campaign_parent_dir(path)?;
-    let stem = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("campaign.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{stem}.tmp.{}.{nanos}.{seq}", std::process::id()));
+    use crate::atomic_file::{AtomicWriteError, PrivateWriteOptions};
 
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let write_res = (|| -> Result<(), String> {
-        let mut f = opts.open(&tmp_path).map_err(|e| {
-            format!(
-                "cannot create temp campaign state {}: {e}",
-                tmp_path.display()
-            )
-        })?;
-        f.write_all(bytes).map_err(|e| {
-            format!(
-                "cannot write temp campaign state {}: {e}",
-                tmp_path.display()
-            )
-        })?;
-        f.sync_all().map_err(|e| {
-            format!(
-                "cannot fsync temp campaign state {}: {e}",
-                tmp_path.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "cannot atomically rename {} -> {}: {e}",
-            tmp_path.display(),
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    {
-        if let Ok(dir_fd) = std::fs::File::open(&parent) {
-            let _ = dir_fd.sync_all();
+    let _parent = ensure_campaign_parent_dir(path)?;
+    let options = PrivateWriteOptions {
+        create_parent_dir: false,
+        ..PrivateWriteOptions::DURABLE
+    };
+    crate::atomic_file::write_private_atomic(path, bytes, options).map_err(|err| match err {
+        AtomicWriteError::MissingParent { path } => {
+            format!("{} has no parent directory", path.display())
         }
-    }
-    Ok(())
+        AtomicWriteError::CreateDir { path, source } => {
+            format!("cannot create campaign dir {}: {source}", path.display())
+        }
+        AtomicWriteError::OpenTemp { path, source } => {
+            format!(
+                "cannot create temp campaign state {}: {source}",
+                path.display()
+            )
+        }
+        AtomicWriteError::WriteOrSync { path, source } => {
+            format!(
+                "cannot write temp campaign state {}: {source}",
+                path.display()
+            )
+        }
+        AtomicWriteError::Rename { from, to, source } => {
+            format!(
+                "cannot atomically rename {} -> {}: {source}",
+                from.display(),
+                to.display()
+            )
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

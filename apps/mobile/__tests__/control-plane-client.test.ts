@@ -19,6 +19,17 @@ import {
   type AppStateStatusLike,
   type NetworkConnectivitySnapshot,
 } from "../src/state/ControlPlaneContext";
+import { createMemoryRevocationVersionStore } from "../src/client/revocationStore";
+
+/**
+ * Test-only SRL verifier: echoes the pushed version so `revocation_list_update`
+ * handling (queued behind native verification) can be exercised without the
+ * native `waylode-crypto` binding.
+ */
+const passThroughRevocationVerifier = {
+  verifyRevocationList: async (params: { revocations_json: string }) =>
+    (JSON.parse(params.revocations_json) as { version: number }).version,
+};
 import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
 
 function makeTicket(id: string): ApprovalTicket {
@@ -76,6 +87,8 @@ function createHarness() {
   const client = new ControlPlaneClient({
     relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
     deviceId: "ios-device-1",
+    ...passThroughRevocationVerifier,
+    revocationVersionStore: createMemoryRevocationVersionStore(),
     now: () => 1_700_000_000_000,
     random: () => 0.5,
     scheduleTimer: (fn, ms) => {
@@ -336,12 +349,14 @@ describe("ControlPlaneClient state machine", () => {
     }
   });
 
-  it("updates lastSyncedAtMs on every authoritative host event", () => {
+  it("updates lastSyncedAtMs on every authoritative host event", async () => {
     let clock = 1_700_000_000_000;
     const sent: Array<Record<string, unknown>> = [];
     const client = new ControlPlaneClient({
       relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
       deviceId: "ios-device-1",
+      ...passThroughRevocationVerifier,
+      revocationVersionStore: createMemoryRevocationVersionStore(),
       now: () => clock,
       transport: {
         protocol: "noise_ik_gptf_v1",
@@ -447,6 +462,7 @@ describe("ControlPlaneClient state machine", () => {
         identity_sig_b64: "sig==",
       },
     });
+    await client.flushPendingRevocationChecks();
     expect(client.getState().lastSyncedAtMs).toBe(1_700_000_007_000);
     expect(client.getState().pairedDevices[0]?.revoked).toBe(true);
   });
@@ -478,7 +494,7 @@ describe("ControlPlaneClient state machine", () => {
     expect(client.getState().resyncing).toBe(false);
   });
 
-  it("evicts all cached collections and resets lastSyncedAtMs on 4003 close and self-revocation", () => {
+  it("evicts all cached collections and resets lastSyncedAtMs on 4003 close and self-revocation", async () => {
     const { client, getSocket, getTimers } = createHarness();
     client.connect();
     getSocket().onopen?.();
@@ -572,6 +588,7 @@ describe("ControlPlaneClient state machine", () => {
         identity_sig_b64: "sig==",
       },
     });
+    await harness2.client.flushPendingRevocationChecks();
     const afterSelfRevoke = harness2.client.getState();
     expect(afterSelfRevoke.connectionState).toBe("revoked");
     expect(afterSelfRevoke.lastSyncedAtMs).toBeNull();
@@ -1214,6 +1231,215 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("persists per-account min_revocation_version and rejects SRL rollbacks during Noise IK setup", async () => {
+    const versionStore = createMemoryRevocationVersionStore({ "acct-alice": 4 });
+    const observedMinVersions: number[] = [];
+    let servedVersion = 5;
+    let rawSocket: RawCarrierSocketLike | null = null;
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 3,
+      getAccountKey: () => "acct-alice",
+      revocationVersionStore: versionStore,
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        accountId: "acct-alice",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      now: () => 1_700_000_000_000,
+      createRawSocket: () => {
+        rawSocket = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        return rawSocket;
+      },
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: servedVersion,
+            issued_at: 1_699_999_900,
+            expires_at: 1_700_003_600,
+            revoked_device_ids: [],
+            identity_sig_b64: "valid-sig==",
+          };
+        },
+      }),
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "sig==",
+          };
+        },
+        async tunnelInitiatorNew(params) {
+          observedMinVersions.push(params.min_revocation_version);
+          return { session_id: "sess-1", handshake_init_b64: "msg1==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_s, pt) {
+          return pt;
+        },
+        async tunnelDecrypt(_s, ct) {
+          return ct;
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    // First connection: stored floor is 4, server serves v5 -> passes 4 (not 5!) and advances floor to 5.
+    const sock1 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    await new Promise((r) => setTimeout(r, 10));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(observedMinVersions).toEqual([4]);
+    expect(await versionStore.getMinVersion("acct-alice")).toBe(5);
+    sock1.close();
+
+    // Second connection: relay attempts SRL rollback to v4 (< persisted floor 5) -> fails closed!
+    servedVersion = 4;
+    const closeReasons: string[] = [];
+    const sock2 = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock2.onclose = (ev) => closeReasons.push(ev.reason ?? "");
+    await new Promise((r) => setTimeout(r, 10));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(closeReasons).toContain("noise_ik_handshake_failed");
+    expect(observedMinVersions).toEqual([4]);
+    expect(await versionStore.getMinVersion("acct-alice")).toBe(5);
+  });
+
+  it("rejects unsigned, expired, or rolled-back revocation_list_update pushes and accepts verified ones", async () => {
+    const versionStore = createMemoryRevocationVersionStore({ "acct-alice": 3 });
+    const verifiedCalls: Array<{ min: number; now: number }> = [];
+
+    const client = new ControlPlaneClient({
+      relayWsBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      deviceId: "ios-device-1",
+      accountKey: "acct-alice",
+      revocationVersionStore: versionStore,
+      now: () => 1_700_000_000_000,
+      verifyRevocationList: async (params) => {
+        verifiedCalls.push({ min: params.min_revocation_version, now: params.now_sec });
+        const parsed = JSON.parse(params.revocations_json) as {
+          version: number;
+          expires_at: number;
+          identity_sig_b64: string;
+        };
+        if (parsed.identity_sig_b64 !== "valid-ed25519-sig") {
+          throw new Error("invalid signature");
+        }
+        if (params.now_sec >= parsed.expires_at) {
+          throw new Error("expired");
+        }
+        if (parsed.version < params.min_revocation_version) {
+          throw new Error("rollback");
+        }
+        return parsed.version;
+      },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted() {
+          return {
+            sendEncryptedEvent() {},
+            close() {},
+            onopen: null,
+            onmessage: null,
+            onclose: null,
+            onerror: null,
+          };
+        },
+      },
+    });
+
+    client.connect();
+
+    // 1. Unsigned / empty signature push MUST be rejected (does not revoke self).
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: 1_699_999_900,
+        expires_at: 1_700_003_600,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "",
+      },
+    });
+    await client.flushPendingRevocationChecks();
+    expect(client.getState().connectionState).not.toBe("revoked");
+    expect(await versionStore.getMinVersion("acct-alice")).toBe(3);
+
+    // 2. Forged signature push MUST be rejected by verifyRevocationList.
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: 1_699_999_900,
+        expires_at: 1_700_003_600,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "forged-sig",
+      },
+    });
+    await client.flushPendingRevocationChecks();
+    expect(client.getState().connectionState).not.toBe("revoked");
+    expect(await versionStore.getMinVersion("acct-alice")).toBe(3);
+
+    // 3. Rolled-back version (v2 < floor 3) MUST be rejected.
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 2,
+        issued_at: 1_699_999_900,
+        expires_at: 1_700_003_600,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await client.flushPendingRevocationChecks();
+    expect(client.getState().connectionState).not.toBe("revoked");
+
+    // 4. Expired SRL push MUST be rejected.
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 4,
+        issued_at: 1_699_990_000,
+        expires_at: 1_699_999_000,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await client.flushPendingRevocationChecks();
+    expect(client.getState().connectionState).not.toBe("revoked");
+
+    // 5. Validly signed, unexpired, monotonic v5 push revokes this device and advances floor to 5.
+    client.applyEvent({
+      type: "revocation_list_update",
+      revocation_list: {
+        version: 5,
+        issued_at: 1_699_999_900,
+        expires_at: 1_700_003_600,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "valid-ed25519-sig",
+      },
+    });
+    await client.flushPendingRevocationChecks();
+    expect(client.getState().connectionState).toBe("revoked");
+    expect(await versionStore.getMinVersion("acct-alice")).toBe(5);
+    expect(verifiedCalls.length).toBeGreaterThanOrEqual(2);
+  });
 });
 
 function createFakeTimerRegistry() {
@@ -1756,7 +1982,7 @@ describe("ControlPlaneClient canonical wire.rs field names", () => {
     expect(client.getState().probeGaps).toEqual([]);
   });
 
-  it("applies revocation_list_update carrying the canonical `list` field", () => {
+  it("applies revocation_list_update carrying the canonical `list` field", async () => {
     const { client } = createHarness();
     client.applyEvent({
       type: "revocation_list_update",
@@ -1768,6 +1994,7 @@ describe("ControlPlaneClient canonical wire.rs field names", () => {
         identity_sig_b64: "sig==",
       },
     });
+    await client.flushPendingRevocationChecks();
     expect(client.getState().connectionState).toBe("revoked");
   });
 
@@ -1795,5 +2022,123 @@ describe("ControlPlaneClient canonical wire.rs field names", () => {
     const frame = sent.find((m) => m.type === "snapshot_resync_req");
     expect(typeof frame?.request_id).toBe("string");
     expect(String(frame?.request_id).length).toBeGreaterThan(0);
+  });
+
+  it("serializes inbound tunnelDecrypt calls so frames are delivered in arrival order", async () => {
+    let rawSocket: RawCarrierSocketLike | null = null;
+    let activeDecrypts = 0;
+    let maxConcurrentDecrypts = 0;
+    const decryptOrder: string[] = [];
+    const deliveredMessages: string[] = [];
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 7,
+      getAccountKey: () => "acct-serial",
+      revocationVersionStore: createMemoryRevocationVersionStore(),
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        accountId: "acct-serial",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: 12,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            revoked_device_ids: [],
+            identity_sig_b64: "sigV12==",
+          };
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519SigB64==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "noise-sess-serial", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_sessionId, plaintextB64) {
+          return `enc(${plaintextB64})`;
+        },
+        async tunnelDecrypt(_sessionId, ciphertextB64) {
+          activeDecrypts += 1;
+          if (activeDecrypts > maxConcurrentDecrypts) {
+            maxConcurrentDecrypts = activeDecrypts;
+          }
+          const inner = ciphertextB64.replace(/^enc\(/, "").replace(/\)$/, "");
+          const decoded = base64ToUtf8(inner);
+          const seq = (JSON.parse(decoded) as { seq: number }).seq;
+          // Delay seq 1 longer than seq 2 so unserialized calls would overlap and invert order.
+          await new Promise((r) => setTimeout(r, seq === 1 ? 30 : 5));
+          decryptOrder.push(`seq:${seq}`);
+          activeDecrypts -= 1;
+          return inner;
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const sock = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock.onmessage = (ev) => deliveredMessages.push(ev.data);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:7",
+        handshake_resp_b64: "resp==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    for (const seq of [1, 2, 3]) {
+      const plain = JSON.stringify({ type: "serial_probe", seq });
+      rawSocket!.onmessage?.({
+        data: JSON.stringify({
+          v: 1,
+          frame_id: `mac-studio-1:7:${seq}`,
+          stream_id: "mac-studio-1:7",
+          seq,
+          from_device: "mac-studio-1",
+          to_devices: ["ios-dev-42"],
+          ttl_sec: 60,
+          class: "control",
+          ciphertext_b64: `enc(${utf8ToBase64(plain)})`,
+        }),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    expect(maxConcurrentDecrypts).toBe(1);
+    expect(decryptOrder).toEqual(["seq:1", "seq:2", "seq:3"]);
+    expect(deliveredMessages.map((m) => (JSON.parse(m) as { seq: number }).seq)).toEqual([
+      1, 2, 3,
+    ]);
+    sock.close();
   });
 });

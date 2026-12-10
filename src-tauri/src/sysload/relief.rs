@@ -1551,7 +1551,12 @@ fn write_journal_as(
     let bytes = serde_json::to_vec(&journal).map_err(|e| e.to_string())?;
     let sub = dir.join(JOURNAL_DIR);
     crate::hooks::advisory_once::private_dir(&sub)?;
-    crate::hooks::advisory_once::write_private_atomic(&sub, JOURNAL_FILE, &bytes)
+    let options = crate::atomic_file::PrivateWriteOptions {
+        create_parent_dir: false,
+        ..crate::atomic_file::PrivateWriteOptions::DURABLE
+    };
+    crate::atomic_file::write_private_atomic(&sub.join(JOURNAL_FILE), &bytes, options)
+        .map_err(|e| e.to_string())
 }
 
 fn read_journal(dir: &Path) -> Result<Option<Journal>, String> {

@@ -2958,7 +2958,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         None,
     )?;
     let ack = effective_ack(&reader, a.ack, false)?;
-    let res = collect_deduped_peer_inbox(
+    let mut res = collect_deduped_peer_inbox(
         &a.repo_path,
         &reader,
         a.since_seq.unwrap_or(0),
@@ -2970,6 +2970,9 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         ack,
         limit,
     )?;
+    for msg in &mut res.messages {
+        agent_bus::redact_bus_message(msg);
+    }
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -2997,7 +3000,7 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         a.provider_session_id.as_deref(),
         None,
     )?;
-    let res = collect_deduped_peer_inbox(
+    let mut res = collect_deduped_peer_inbox(
         &a.repo_path,
         &reader,
         a.since_seq.unwrap_or(0),
@@ -3009,6 +3012,9 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         false,
         limit,
     )?;
+    for msg in &mut res.messages {
+        agent_bus::redact_bus_message(msg);
+    }
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -3794,5 +3800,101 @@ mod unit_tests {
         let receipts = agent_bus::get_delivery_receipts(&repo_str, Some("bcast-1"), None).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].recipient_peer, "agy:beta");
+    }
+
+    #[test]
+    fn inbox_and_peek_redact_preexisting_unredacted_messages_on_egress() {
+        let dir = crate::test_support::git_repo();
+        let repo_str = dir.path().to_string_lossy().into_owned();
+        let self_pid = std::process::id();
+        let self_start_ns = crate::workbench::process_birth::started_unix_nanos(self_pid);
+
+        agent_bus::upsert_peer_with_meta(
+            &repo_str,
+            crate::engine::agent_bus::PeerRichUpsert {
+                base: PeerUpsert {
+                    peer_id: Some("agy:reader".into()),
+                    provider: "agy".into(),
+                    surface: "ide".into(),
+                    provider_session_id: Some("33333333-3333-4333-8333-333333333333".into()),
+                    terminal_session_id: None,
+                    run_id: None,
+                    worktree_path: repo_str.clone(),
+                    branch: Some("main".into()),
+                    role: Some("reader".into()),
+                    turn_state: Some("running".into()),
+                    auto_wake: Some(false),
+                    pid: Some(self_pid),
+                    proc_identity: None,
+                    proc_start_ns: self_start_ns,
+                    transcript_path: None,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+        // Seed a legacy unredacted messages.json directly on disk.
+        let lanes_dir = dir.path().join(".git").join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let legacy = json!({
+            "version": 1,
+            "next_seq": 1,
+            "dropped_before_seq": 0,
+            "messages": [{
+                "seq": 1,
+                "from_agent": "claude:lead",
+                "to_agent": "agy:reader",
+                "kind": "note",
+                "body": format!("legacy {pat} and Authorization: Bearer legacysecret88 and {gpst}"),
+                "branch": "main",
+                "created_at_ms": 1_700_000_000_000u64,
+                "thread_key": "thr-legacy",
+                "msg_id": "legacy-1",
+                "read_by": [],
+                "hop": 1,
+                "max_hops": 6
+            }]
+        });
+        std::fs::write(
+            lanes_dir.join("messages.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let peek_resp = handle_agent_peek(super::super::AgentPeekArgs {
+            repo_path: repo_str.clone(),
+            for_peer: "agy:reader".into(),
+            provider_session_id: None,
+            since_seq: Some(0),
+            since_mailbox_ms: None,
+            thread_key: None,
+            include_broadcasts: Some(true),
+            limit: Some(10),
+        })
+        .unwrap();
+        let peek_body = peek_resp["messages"][0]["body"].as_str().unwrap();
+        assert!(!peek_body.contains(&pat), "{peek_body}");
+        assert!(!peek_body.contains(&gpst), "{peek_body}");
+        assert!(!peek_body.contains("legacysecret88"), "{peek_body}");
+
+        let inbox_resp = handle_agent_inbox(super::super::AgentInboxArgs {
+            repo_path: repo_str,
+            for_peer: "agy:reader".into(),
+            provider_session_id: None,
+            since_seq: Some(0),
+            since_mailbox_ms: None,
+            thread_key: None,
+            include_broadcasts: Some(true),
+            ack: Some(false),
+            limit: Some(10),
+        })
+        .unwrap();
+        let inbox_body = inbox_resp["messages"][0]["body"].as_str().unwrap();
+        assert!(!inbox_body.contains(&pat), "{inbox_body}");
+        assert!(!inbox_body.contains(&gpst), "{inbox_body}");
+        assert!(!inbox_body.contains("legacysecret88"), "{inbox_body}");
     }
 }

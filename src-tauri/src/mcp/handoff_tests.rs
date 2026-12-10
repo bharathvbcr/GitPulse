@@ -884,3 +884,29 @@ fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer(
     act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).expect("the owner accepts");
     assert_eq!(record(&fx, "ho-spoof-1")["status"], "accepted");
 }
+
+#[test]
+fn offer_handoff_redacts_secrets_in_returned_handoff_and_envelope() {
+    let fx = fixture();
+    let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+    let offered = handoff(
+        &fx,
+        json!({
+            "handoff_id": "ho-redact-egress-1",
+            "title": format!("Deploy with {pat}"),
+            "summary": format!("Session {gpst}"),
+            "acceptance": ["Check Authorization: Bearer handoffsecret42"],
+            "steps": ["Use https://bot:botpass42@example.com/org/repo"],
+            "notes": format!("extra note {pat}"),
+        }),
+    )
+    .expect("offer");
+    let serialized = serde_json::to_string(&offered).unwrap();
+    for leaked in [pat.as_str(), gpst.as_str(), "handoffsecret42", "botpass42"] {
+        assert!(
+            !serialized.contains(leaked),
+            "{leaked} leaked in offer_handoff response: {serialized}"
+        );
+    }
+}

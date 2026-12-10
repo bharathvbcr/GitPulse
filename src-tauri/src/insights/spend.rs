@@ -13,7 +13,7 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 pub const SPEND_BREAKERS_FILE: &str = "spend-breakers.json";
@@ -21,6 +21,9 @@ pub const MODELS_PRICING_CACHE_FILE: &str = "models-pricing-cache.json";
 pub const SPEND_AUDIT_ACTION_UPDATED: &str = "spend.breaker_updated";
 pub const SPEND_AUDIT_ACTION_WAIVED: &str = "spend.breaker_waived";
 pub const SPEND_AUDIT_ACTION_REVOKED: &str = "spend.breaker_waiver_revoked";
+/// Subdirectory under GitPulse's config directory for Manvi's UTC-date-scoped
+/// Anthropic spend ledgers (`anthropic-YYYY-MM-DD.json`).
+pub(crate) const MANVI_BUDGET_DIR: &str = "manvi-budget";
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_WAIVER_REASON_CHARS: usize = 240;
 const MAX_WAIVER_ID_CHARS: usize = 128;
@@ -58,42 +61,23 @@ pub(crate) fn write_private_file_atomic(
     bytes: &[u8],
     label: &str,
 ) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| format!("Invalid path for {label}"))?;
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("Could not create directory for {label}: {e}"))?;
+    use crate::atomic_file::{AtomicWriteError, PrivateWriteOptions};
 
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand)
-        .map_err(|e| format!("Could not generate temporary filename for {label}: {e}"))?;
-    let hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp = dir.join(format!(".{label}.{hex}.tmp"));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not write temporary {label}: {e}"));
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("Could not commit {label}: {e}"));
-    }
-    Ok(())
+    crate::atomic_file::write_private_atomic(path, bytes, PrivateWriteOptions::DURABLE).map_err(
+        |err| match err {
+            AtomicWriteError::MissingParent { .. } => format!("Invalid path for {label}"),
+            AtomicWriteError::CreateDir { source, .. } => {
+                format!("Could not create directory for {label}: {source}")
+            }
+            AtomicWriteError::OpenTemp { source, .. }
+            | AtomicWriteError::WriteOrSync { source, .. } => {
+                format!("Could not write temporary {label}: {source}")
+            }
+            AtomicWriteError::Rename { source, .. } => {
+                format!("Could not commit {label}: {source}")
+            }
+        },
+    )
 }
 
 const ANTHROPIC_SEARCH_REQUEST_USD: f64 = 0.01;
@@ -747,13 +731,58 @@ pub struct RunSpendSummary {
     pub session_tripped: bool,
 }
 
-fn utc_today_and_period() -> (String, String) {
+/// Current UTC date formatted as `YYYY-MM-DD`.
+pub(crate) fn utc_today() -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
     let iso = crate::ledger::ids::iso8601_utc(now_ms);
-    let today = iso.get(0..10).unwrap_or("1970-01-01").to_string();
-    let period = iso.get(0..7).unwrap_or("1970-01").to_string();
+    iso.get(0..10).unwrap_or("1970-01-01").to_string()
+}
+
+/// Formats a USD cap as a plain decimal string accepted by Manvi's `parseUSD`
+/// (`^([0-9]{1,7})(?:\.([0-9]{1,9}))?$`, strictly within `($0, $1,000,000]`).
+///
+/// Rounds to exact nano-USD first so small or fractional floats never emit
+/// scientific notation (`1e-6`), signs, or trailing garbage.
+pub(crate) fn format_manvi_usd_cap(usd: f64) -> Option<String> {
+    const MAX_MANVI_USD: f64 = 1_000_000.0;
+    const MAX_MANVI_NANO_USD: u64 = 1_000_000 * 1_000_000_000;
+    if !usd.is_finite() || usd <= 0.0 || usd > MAX_MANVI_USD {
+        return None;
+    }
+    let nano = (usd * NANO_PER_USD).round() as u64;
+    if nano == 0 || nano > MAX_MANVI_NANO_USD {
+        return None;
+    }
+    let whole = nano / 1_000_000_000;
+    let frac = nano % 1_000_000_000;
+    if frac == 0 {
+        Some(whole.to_string())
+    } else {
+        let frac_str = format!("{frac:09}");
+        let trimmed = frac_str.trim_end_matches('0');
+        Some(format!("{whole}.{trimmed}"))
+    }
+}
+
+/// Resolves the absolute UTC-date-scoped Anthropic ledger path for Manvi:
+/// `<config_dir>/manvi-budget/anthropic-YYYY-MM-DD.json`.
+pub(crate) fn manvi_anthropic_ledger_path(config_dir: &Path, utc_date: &str) -> PathBuf {
+    let base = if config_dir.is_absolute() {
+        config_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(config_dir))
+            .unwrap_or_else(|_| config_dir.to_path_buf())
+    };
+    base.join(MANVI_BUDGET_DIR)
+        .join(format!("anthropic-{utc_date}.json"))
+}
+
+fn utc_today_and_period() -> (String, String) {
+    let today = utc_today();
+    let period = today.get(0..7).unwrap_or("1970-01").to_string();
     (today, period)
 }
 
@@ -3216,5 +3245,44 @@ mod tests {
         assert_eq!(summary.sessions.len(), 1);
         assert_eq!(summary.sessions[0].cost_nano_usd, 235_026_800);
         assert_eq!(summary.sessions[0].model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn format_manvi_usd_cap_emits_plain_decimals_without_scientific_notation() {
+        assert_eq!(format_manvi_usd_cap(25.0).as_deref(), Some("25"));
+        assert_eq!(format_manvi_usd_cap(49.50).as_deref(), Some("49.5"));
+        assert_eq!(format_manvi_usd_cap(0.05).as_deref(), Some("0.05"));
+        assert_eq!(format_manvi_usd_cap(1e-6).as_deref(), Some("0.000001"));
+        assert_eq!(format_manvi_usd_cap(1e-9).as_deref(), Some("0.000000001"));
+        assert_eq!(format_manvi_usd_cap(100_000.0).as_deref(), Some("100000"));
+        assert_eq!(
+            format_manvi_usd_cap(1_000_000.0).as_deref(),
+            Some("1000000")
+        );
+        assert_eq!(
+            format_manvi_usd_cap(12.345678901234).as_deref(),
+            Some("12.345678901")
+        );
+
+        for invalid in [0.0, -1.0, 1e-12, f64::NAN, f64::INFINITY, 1_000_000.01] {
+            assert_eq!(
+                format_manvi_usd_cap(invalid),
+                None,
+                "invalid cap {invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn manvi_anthropic_ledger_path_is_absolute_and_date_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = manvi_anthropic_ledger_path(dir.path(), "2026-12-10");
+        assert!(path.is_absolute());
+        assert_eq!(
+            path,
+            dir.path()
+                .join(MANVI_BUDGET_DIR)
+                .join("anthropic-2026-12-10.json")
+        );
     }
 }

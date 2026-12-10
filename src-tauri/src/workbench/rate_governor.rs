@@ -369,6 +369,7 @@ impl RateGovernor {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn next_jitter_unit(&self) -> f64 {
         // xorshift64* mixing atomic counter so concurrent threads never draw the same value.
         let mut prev = self.inner.rng_seed.load(Ordering::Relaxed);
@@ -395,6 +396,7 @@ impl RateGovernor {
 
     /// Records an HTTP `429` / rate-limit response for `provider`, updating
     /// exponential jittered backoff and returning the scheduled cooldown.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn record_rate_limit(
         &self,
         provider: &str,
@@ -602,6 +604,7 @@ impl RateGovernor {
 
     /// Detects explicit API `429` / rate-limit error phrases in provider output
     /// and extracts an optional `Retry-After: <seconds>` hint.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn detect_rate_limit_signal(text: &str) -> Option<Duration> {
         let lower = text.to_ascii_lowercase();
         let is_429 = lower.contains("429 too many requests")

@@ -113,7 +113,7 @@ export async function readSavedTranscript(
       deps.read({
         sessionId,
         maxBytes: options.maxBytes ?? TRANSCRIPT_TAIL_BYTES,
-        redact: options.redact ?? false,
+        redact: options.redact ?? true,
         runId: options.runId ?? null,
       }),
       deps.deadlineMs,

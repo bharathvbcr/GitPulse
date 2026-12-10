@@ -10,6 +10,7 @@ import {
   TicketExpiryBadge,
 } from "@/components/FreshnessBanner";
 import { HostActionsPanel } from "@/components/HostActionsPanel";
+import { SessionSpendAndStopCard } from "@/components/SessionSpendAndStopCard";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { formatDirtyFilesBadge } from "@/inbox/filterSessions";
@@ -127,6 +128,11 @@ export default function SessionDetailScreen() {
           }
         />
       </View>
+
+      <SessionSpendAndStopCard
+        session={session}
+        lastStopAck={state.lastStopAcks[session.session_key]}
+      />
 
       {sessionTickets.length > 0 && (
         <View style={styles.section}>

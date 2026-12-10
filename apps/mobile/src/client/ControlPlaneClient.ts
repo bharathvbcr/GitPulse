@@ -1,4 +1,8 @@
 import {
+  WaylodeCrypto,
+  type VerifyRevocationListParams,
+} from "@waylode/crypto";
+import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
@@ -12,6 +16,7 @@ import {
   assertCleanSignedWorkspaceTxCommit,
   assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   deriveDevicePairingSafetyCode,
   type ApprovalResolvedEvent,
@@ -32,8 +37,12 @@ import {
   type SessionDiffReq,
   type SessionDiffResp,
   type SessionSnapshot,
+  type SessionStopAck,
+  type SessionStopReq,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SignedWorkspaceTxCommit,
+  type SpendBreakerState,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -44,7 +53,12 @@ import {
   type WorkspaceTxPlanReq,
   type WorkspaceTxResult,
 } from "../protocol/types";
+import { isBreakerTripped } from "../protocol/spend";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  createSecureRevocationVersionStore,
+  type RevocationVersionStore,
+} from "./revocationStore";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
@@ -107,6 +121,7 @@ export interface ControlPlaneState {
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
   readonly banners: readonly BannerAlert[];
+  readonly lastStopAcks: Readonly<Record<string, SessionStopAck>>;
   readonly workspaceStreams: Readonly<Record<string, WorkspaceStreamProgress>>;
   readonly workspacePlans: Readonly<Record<string, WorkspaceTxPlan>>;
   readonly workspaceReceipts: Readonly<Record<string, readonly WorkspaceStepReceipt[]>>;
@@ -153,8 +168,11 @@ export interface ControlPlaneTransport {
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
+  readonly accountKey?: string;
   readonly transport: ControlPlaneTransport;
   readonly mutationTimeoutMs?: number;
+  readonly revocationVersionStore?: RevocationVersionStore;
+  readonly verifyRevocationList?: (params: VerifyRevocationListParams) => Promise<number>;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly resyncTimeoutMs?: number;
@@ -239,6 +257,7 @@ export class ControlPlaneClient {
     workspacePlans: {},
     workspaceReceipts: {},
     workspaceResults: {},
+    lastStopAcks: {},
   };
 
   private tunnel: EncryptedTunnelSocket | null = null;
@@ -254,6 +273,7 @@ export class ControlPlaneClient {
   private pendingDiffRequests = new Map<string, (resp: SessionDiffResp) => void>();
   private pendingLifecycleRequests = new Map<string, (resp: AgentLifecycleResp) => void>();
   private workspaceAssemblers = new Map<string, WorkspaceStreamAssembler>();
+  private lastBreakerStateBySession = new Map<string, SpendBreakerState>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
@@ -264,6 +284,7 @@ export class ControlPlaneClient {
   private bannerCounter = 0;
   private resyncCounter = 0;
   private resolvedTicketOrder: string[] = [];
+  private revocationQueue: Promise<void> = Promise.resolve();
 
   private mutationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private pendingSteeringPreviews = new Map<string, PendingRequestWaiter<SteeringPreviewResp>>();
@@ -278,6 +299,11 @@ export class ControlPlaneClient {
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
   private readonly heartbeatIntervalMs: number;
   private readonly livenessTimeoutMs: number;
+  private readonly revocationVersionStore: RevocationVersionStore;
+  private readonly verifyRevocationListFn: (
+    params: VerifyRevocationListParams,
+  ) => Promise<number>;
+  private readonly accountKey: string;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -304,6 +330,20 @@ export class ControlPlaneClient {
       1,
       options.livenessTimeoutMs ?? DEFAULT_LIVENESS_TIMEOUT_MS,
     );
+    this.revocationVersionStore =
+      options.revocationVersionStore ?? createSecureRevocationVersionStore();
+    this.verifyRevocationListFn =
+      options.verifyRevocationList ??
+      ((params) => WaylodeCrypto.verifyRevocationList(params));
+    this.accountKey = options.accountKey ?? `device:${options.deviceId}`;
+  }
+
+  /**
+   * Awaits completion of any in-flight cryptographic `revocation_list_update`
+   * verification queued by `applyEvent`.
+   */
+  flushPendingRevocationChecks(): Promise<void> {
+    return this.revocationQueue;
   }
 
   getDeviceId(): string {
@@ -570,6 +610,30 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "workspace_tx_commit_req",
       commit,
+    });
+  }
+
+  /**
+   * Sends a hardware P-256 signed standalone `session_stop_req` over the encrypted tunnel.
+   * Requires zero open approval tickets and zero Desktop `pty.input` consent.
+   */
+  requestSessionStop(req: SessionStopReq): void {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("Session stop request requires an idempotent request_id.");
+    }
+    assertValidSignedSessionStop(req.signed);
+    if (
+      req.signed.request_id !== req.request_id ||
+      req.signed.session_key !== req.session_key ||
+      req.signed.mode !== req.mode
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: SessionStopReq fields do not match SignedSessionStop envelope.",
+      );
+    }
+    this.sendControlFrame({
+      type: "session_stop_req",
+      req,
     });
   }
 
@@ -1064,6 +1128,9 @@ export class ControlPlaneClient {
             : {},
           pairedDevices: event.paired_devices ? [...event.paired_devices] : [],
         });
+        for (const session of event.sessions) {
+          this.trackBreakerTransition(session);
+        }
         break;
       }
 
@@ -1085,6 +1152,7 @@ export class ControlPlaneClient {
           lastSyncedAtMs: this.now(),
           sessions: nextSessions,
         });
+        this.trackBreakerTransition(event.session);
         break;
       }
 
@@ -1350,36 +1418,7 @@ export class ControlPlaneClient {
         if (!revocationList) {
           break;
         }
-        const revokedSet = new Set(revocationList.revoked_device_ids);
-        if (revokedSet.has(this.options.deviceId)) {
-          this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${revocationList.version}).`,
-          );
-        } else {
-          let nextMutations = this.state.pendingMutations;
-          for (const revokedId of revokedSet) {
-            const mutationId = `revoke:${revokedId}`;
-            const existing = nextMutations[mutationId];
-            if (existing) {
-              nextMutations = {
-                ...nextMutations,
-                [mutationId]: {
-                  ...existing,
-                  status: "host_confirmed",
-                  reason: `Revoked in SignedRevocationList v${revocationList.version}.`,
-                  updatedAtMs: this.now(),
-                },
-              };
-            }
-          }
-          this.setState({
-            lastSyncedAtMs: this.now(),
-            pairedDevices: this.state.pairedDevices.map((d) =>
-              revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
-            ),
-            pendingMutations: nextMutations,
-          });
-        }
+        this.enqueueRevocationListUpdate(revocationList);
         break;
       }
 
@@ -1551,6 +1590,48 @@ export class ControlPlaneClient {
         break;
       }
 
+      case "session_stop_ack": {
+        const { ack } = event;
+        this.setState({
+          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
+          lastSeq:
+            event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastStopAcks: {
+            ...this.state.lastStopAcks,
+            [ack.session_key]: ack,
+          },
+        });
+        const severity =
+          ack.outcome === "rejected" || ack.outcome === "revoked"
+            ? "error"
+            : ack.outcome === "unsupported"
+              ? "warning"
+              : "info";
+        const title =
+          ack.outcome === "interrupted"
+            ? "Turn Interrupted"
+            : ack.outcome === "stopped"
+              ? "Session Stopped"
+              : ack.outcome === "already_idle"
+                ? "Session Already Idle"
+                : ack.outcome === "unsupported"
+                  ? "Remote Stop Unsupported"
+                  : ack.outcome === "revoked"
+                    ? "Stop Revoked"
+                    : "Stop Rejected";
+        this.pushBanner({
+          severity,
+          kind: "session_stop",
+          title,
+          message:
+            ack.reason ??
+            `Session ${ack.session_key} (${ack.mode}) resolved with outcome "${ack.outcome}".`,
+          session_key: ack.session_key,
+        });
+        break;
+      }
+
+      case "session_stop_req":
       case "approval_decide":
       case "snapshot_resync_req":
       case "session_diff_req":
@@ -1845,6 +1926,29 @@ export class ControlPlaneClient {
     this.setState({ sessions: nextSessions });
   }
 
+  private trackBreakerTransition(session: SessionSnapshot): void {
+    const nextState = session.spend?.breaker_state;
+    if (!nextState) {
+      return;
+    }
+    const prevState = this.lastBreakerStateBySession.get(session.session_key);
+    this.lastBreakerStateBySession.set(session.session_key, nextState);
+    if (isBreakerTripped(nextState) && prevState !== nextState) {
+      this.pushBanner({
+        severity: "warning",
+        kind: "spend_breaker",
+        title:
+          nextState === "tripped_daily"
+            ? "Daily Spend Cap Tripped"
+            : "Session Spend Cap Tripped",
+        message:
+          session.spend?.breaker_reason ??
+          `${session.repo_label} (${session.title}) triggered the spend circuit breaker.`,
+        session_key: session.session_key,
+      });
+    }
+  }
+
   private handleRawMessage(raw: string): void {
     let parsed: unknown;
     try {
@@ -1855,6 +1959,104 @@ export class ControlPlaneClient {
     if (parsed && typeof parsed === "object" && "type" in parsed) {
       this.applyEvent(parsed as ControlPlaneEvent);
     }
+  }
+
+  private enqueueRevocationListUpdate(list: SignedRevocationList): void {
+    this.revocationQueue = this.revocationQueue.then(async () => {
+      if (
+        !list ||
+        typeof list !== "object" ||
+        typeof list.version !== "number" ||
+        !Number.isInteger(list.version) ||
+        list.version < 0 ||
+        typeof list.issued_at !== "number" ||
+        typeof list.expires_at !== "number" ||
+        !Array.isArray(list.revoked_device_ids) ||
+        typeof list.identity_sig_b64 !== "string" ||
+        list.identity_sig_b64.trim().length === 0
+      ) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Unverified Revocation Update Rejected",
+          message:
+            "Rejected malformed or unsigned SignedRevocationList push (fail-closed).",
+        });
+        return;
+      }
+
+      const nowSec = Math.floor(this.now() / 1000);
+      if (nowSec >= list.expires_at) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Expired Revocation Update Rejected",
+          message: `Rejected expired SignedRevocationList v${list.version} (fail-closed).`,
+        });
+        return;
+      }
+
+      try {
+        const minVersion = await this.revocationVersionStore.getMinVersion(this.accountKey);
+        if (list.version < minVersion) {
+          throw new Error(
+            `SignedRevocationList version rollback (got ${list.version}, min ${minVersion}).`,
+          );
+        }
+        const verifiedVersion = await this.verifyRevocationListFn({
+          revocations_json: JSON.stringify(list),
+          min_revocation_version: minVersion,
+          now_sec: nowSec,
+        });
+        if (!Number.isInteger(verifiedVersion) || verifiedVersion < minVersion) {
+          throw new Error(
+            `Verified revocation version (${String(verifiedVersion)}) below minimum (${minVersion}).`,
+          );
+        }
+        await this.revocationVersionStore.advanceMinVersion(this.accountKey, verifiedVersion);
+      } catch (err) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Unverified Revocation Update Rejected",
+          message: `Rejected revocation_list_update (fail-closed): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+        return;
+      }
+
+      const revokedSet = new Set(list.revoked_device_ids);
+      if (revokedSet.has(this.options.deviceId)) {
+        this.handleRevocationOrDowngrade(
+          `This device was revoked (SignedRevocationList v${list.version}).`,
+        );
+      } else {
+        let nextMutations = this.state.pendingMutations;
+        for (const revokedId of revokedSet) {
+          const mutationId = `revoke:${revokedId}`;
+          const existing = nextMutations[mutationId];
+          if (existing) {
+            nextMutations = {
+              ...nextMutations,
+              [mutationId]: {
+                ...existing,
+                status: "host_confirmed",
+                reason: `Revoked in SignedRevocationList v${list.version}.`,
+                updatedAtMs: this.now(),
+              },
+            };
+          }
+        }
+        this.setState({
+          lastSyncedAtMs: this.now(),
+          pairedDevices: this.state.pairedDevices.map((d) =>
+            revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+          ),
+          pendingMutations: nextMutations,
+        });
+      }
+    });
   }
 
   private handleRevocationOrDowngrade(reason: string): void {

@@ -308,7 +308,7 @@ pub async fn cmd_policy_dry_run(
 }
 
 /// Creates a scoped capability grant (`TTL + path-glob + argv-prefix`) in
-/// `<repo>/.waylode/capability-grants.json`.
+/// Waylode's host-local capability grant store.
 ///
 /// Untrusted `granted_by` input is removed; personal offline repositories
 /// continue to work without an IdP sign-in.
@@ -551,6 +551,11 @@ mod policy_command_tests {
         let listed = crate::grants::list_active_grants(repo).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, created.id);
+        assert!(!dir
+            .path()
+            .join(".waylode")
+            .join("capability-grants.json")
+            .exists());
 
         // Outside `src/**` working_dir, the path-scoped grant does not match.
         let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", None);

@@ -223,9 +223,24 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
     })
 }
 
+fn redact_handoff_envelope(envelope: &mut HandoffEnvelope) {
+    envelope.title = crate::ledger::redact::scrub_text(&envelope.title);
+    for item in &mut envelope.acceptance {
+        *item = crate::ledger::redact::scrub_text(item);
+    }
+    for step in &mut envelope.steps {
+        *step = crate::ledger::redact::scrub_text(step);
+    }
+    if let Some(notes) = envelope.notes.as_mut() {
+        *notes = crate::ledger::redact::scrub_text(notes);
+    }
+}
+
 /// [`record_offer`], then the offer is delivered and woken like a send.
 pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
-    let offered = record_offer(&p)?;
+    let mut offered = record_offer(&p)?;
+    agent_bus::redact_work_handoff(&mut offered.record);
+    redact_handoff_envelope(&mut offered.envelope);
     let mut out = a2a::deliver_existing_bus_message_to_target(
         &p.repo_path,
         &repo_root_of(&p.repo_path),
@@ -329,8 +344,13 @@ fn list_handoffs(a: &AgentHandoffArgs) -> Result<Value, String> {
         .map(HandoffStatus::parse)
         .transpose()
         .map_err(CommandError::into_message)?;
-    let handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
+    let mut handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
         .map_err(CommandError::into_message)?;
+    // Records written before write-time redaction may still hold credentials
+    // on disk; scrub them on the way out as `waylode://handoffs` does.
+    for handoff in &mut handoffs {
+        agent_bus::redact_work_handoff(handoff);
+    }
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,

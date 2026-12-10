@@ -16,6 +16,7 @@ import {
   type NativeLifecycleSheetOutcome,
   type NativeSteeringSheetOutcome,
   type NativeWorkspaceTxSheetOutcome,
+  type NativeStopSheetOutcome,
 } from "@waylode/crypto";
 import {
   ControlPlaneClient,
@@ -26,6 +27,7 @@ import {
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+import { createSecureRevocationVersionStore } from "../client/revocationStore";
 import {
   enrollMobileDevice,
   type PairingStatus,
@@ -42,6 +44,8 @@ import {
   type SessionSnapshot,
   type SignedApprovalDecision,
   type SignedWorkspaceTxCommit,
+  type SessionStopMode,
+  type SessionStopReq,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -267,6 +271,11 @@ export interface ControlPlaneContextValue {
     sheet: NativeSteeringSheetOutcome;
     receipt?: SteeringConfirmResp;
   }>;
+  readonly launchNativeStopConfirmSheet: (
+    session: SessionSnapshot,
+    mode: SessionStopMode,
+  ) => Promise<{ sheet: NativeStopSheetOutcome }>;
+  readonly requestSessionStop: (req: SessionStopReq) => void;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
   readonly subscribePtySession: (sessionKey: string, maxSnapshotBytes?: number) => void;
@@ -402,6 +411,12 @@ export function ControlPlaneProvider({
   const activeRelayWsUrl = pairedHostState?.relayUrl ?? relayWsBaseUrl;
   assertSecureRelayUrl(activeRelayWsUrl);
 
+  const revocationVersionStore = useMemo(() => createSecureRevocationVersionStore(), []);
+
+  const accountKey =
+    pairedHostState?.accountId ??
+    (pairedHostState ? `host:${pairedHostState.hostId}` : undefined);
+
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
@@ -409,8 +424,12 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getAccountKey: () =>
+          pairedHostRef.current?.accountId ??
+          (pairedHostRef.current ? `host:${pairedHostRef.current.hostId}` : `device:${deviceIdRef.current}`),
+        revocationVersionStore,
       }),
-    [activeRelayWsUrl],
+    [activeRelayWsUrl, revocationVersionStore],
   );
 
   const client = useMemo(
@@ -418,9 +437,11 @@ export function ControlPlaneProvider({
       new ControlPlaneClient({
         relayWsBaseUrl: activeRelayWsUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
+        accountKey,
         transport: relayTransport,
+        revocationVersionStore,
       }),
-    [activeRelayWsUrl, deviceKeys?.device_id, relayTransport],
+    [activeRelayWsUrl, deviceKeys?.device_id, accountKey, relayTransport, revocationVersionStore],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
@@ -531,6 +552,7 @@ export function ControlPlaneProvider({
               getDeviceId: () => deviceIdRef.current,
               getPairedHost: () => pairedHostRef.current,
               getHostEpoch: () => hostEpochRef.current,
+              revocationVersionStore,
             });
 
       if (!enrollmentTransport.fetchJson) {
@@ -597,7 +619,7 @@ export function ControlPlaneProvider({
         }
       }
     },
-    [activeRelayWsUrl, deviceKeys, relayTransport, storage],
+    [activeRelayWsUrl, deviceKeys, relayTransport, revocationVersionStore, storage],
   );
 
   const unpairHost = useCallback(async () => {
@@ -842,6 +864,28 @@ export function ControlPlaneProvider({
         }
         return { sheet };
       },
+      async launchNativeStopConfirmSheet(session: SessionSnapshot, mode: SessionStopMode) {
+        const requestId = `stop-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const sheet = await WaylodeCrypto.presentStopConfirmSheet({
+          host_id: session.host_id ?? "local-host",
+          session_key: session.session_key,
+          request_id: requestId,
+          mode,
+          repo_label: session.repo_label,
+          session_title: session.title,
+          harness_label: session.harness,
+        });
+        if (sheet.status === "signed" && sheet.signed_stop) {
+          client.requestSessionStop({
+            request_id: requestId,
+            session_key: session.session_key,
+            mode,
+            signed: sheet.signed_stop,
+          });
+        }
+        return { sheet };
+      },
+      requestSessionStop: (req) => client.requestSessionStop(req),
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
       subscribePtySession: (sessionKey, maxSnapshotBytes) =>

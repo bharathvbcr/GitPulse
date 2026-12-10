@@ -142,6 +142,13 @@ function makeMockBinding(
     async verifyApprovalDecision() {
       return "allow_once";
     },
+    async verifyRevocationList(params) {
+      const parsed = JSON.parse(params.revocations_json) as { version: number };
+      if (parsed.version < params.min_revocation_version) {
+        throw new Error("rollback");
+      }
+      return parsed.version;
+    },
     async authenticateBiometricStepUp() {
       return { ok: true, attested_at_ms: Date.now() };
     },

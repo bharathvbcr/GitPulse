@@ -608,39 +608,10 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-/// Scrubs secrets via [`crate::ledger::redact::text`] and replaces any
-/// `gpst_<64-hex>` capability token with `[REDACTED]`.
+/// Scrubs secrets via [`crate::ledger::redact::scrub_text`], which runs
+/// [`crate::ledger::redact::text`] and masks `gpst_<hex>` capability tokens.
 pub(crate) fn scrub_screen_text(raw: &str) -> String {
-    let scrubbed = crate::ledger::redact::text(raw);
-    scrub_session_tokens(&scrubbed)
-}
-
-const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;
-
-fn scrub_session_tokens(input: &str) -> String {
-    if !input.contains(SESSION_TOKEN_PREFIX) {
-        return input.to_owned();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(SESSION_TOKEN_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after_prefix = &rest[pos + SESSION_TOKEN_PREFIX.len()..];
-        let hex_len = after_prefix
-            .bytes()
-            .take(HEX_TOKEN_LEN)
-            .take_while(u8::is_ascii_hexdigit)
-            .count();
-        if hex_len >= MIN_SCRUB_SESSION_TOKEN_HEX {
-            out.push_str("<redacted>");
-            rest = &after_prefix[hex_len..];
-        } else {
-            out.push_str(SESSION_TOKEN_PREFIX);
-            rest = after_prefix;
-        }
-    }
-    out.push_str(rest);
-    out
+    crate::ledger::redact::scrub_text(raw)
 }
 
 fn nz_u16(value: u16) -> std::num::NonZeroU16 {

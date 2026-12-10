@@ -282,7 +282,23 @@ pub(crate) fn render_message(
             tier,
             binding,
             ..
-        } => format_steward_xml(msg_id, model, mode, tier, binding, &envelope.claim.text),
+        } if envelope.steward_verified => {
+            format_steward_xml(msg_id, model, mode, tier, binding, &envelope.claim.text)
+        }
+        EnvelopeProvenance::SystemSteward { .. } => {
+            // Defense in depth: never emit host_governor framing unless the
+            // envelope passed control-plane steward issuance verification.
+            format_peer_xml(
+                &envelope.claim.request_id,
+                "unverified-local-mailbox",
+                "unknown",
+                "",
+                "",
+                0,
+                1,
+                &envelope.claim.text,
+            )
+        }
     }
 }
 
@@ -305,13 +321,13 @@ pub(crate) fn acknowledge_read(
             msg_id,
             repo_root: prov_repo_root,
             ..
-        }
-        | EnvelopeProvenance::SystemSteward {
+        } => (msg_id.as_str(), prov_repo_root.as_str()),
+        EnvelopeProvenance::SystemSteward {
             msg_id,
             repo_root: prov_repo_root,
             ..
-        } => (msg_id.as_str(), prov_repo_root.as_str()),
-        EnvelopeProvenance::HumanConfirmed => return,
+        } if envelope.steward_verified => (msg_id.as_str(), prov_repo_root.as_str()),
+        EnvelopeProvenance::SystemSteward { .. } | EnvelopeProvenance::HumanConfirmed => return,
     };
     let (Some(root), Some(reader)) = (
         trusted_bus_root(repo_root, prov_repo_root),

@@ -175,6 +175,24 @@ final class WaylodeRustBridge {
         #endif
     }
 
+    func verifyRevocationList(
+        revocationsJson: String,
+        identityPubEd25519: Data,
+        minRevocationVersion: UInt64,
+        nowSec: Int64
+    ) throws -> UInt64 {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.verifyRevocationList(
+            revocationsJson: revocationsJson,
+            identityPubEd25519: identityPubEd25519,
+            minRevocationVersion: minRevocationVersion,
+            nowSec: nowSec
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("verify_revocation_list")
+        #endif
+    }
+
     func openPreview(
         sealedBytes: Data,
         recipientX25519Secret: Data,

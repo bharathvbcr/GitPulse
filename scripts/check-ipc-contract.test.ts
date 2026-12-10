@@ -457,8 +457,15 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // _run, _replay and _reset.
     // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
     // _export_folder, _open_session, _close_session and _apply_session.
+    // cmd_agent_connect_resolve_conflict (#168's Agent Connect duplicate conflict
+    // fix) is already part of the counts above; #168's own bump recorded it as 474
+    // against 473.
+    // 582 recounted with the scanner over the combined integration crate after
+    // #172's follow-up (its cmd_mavi_harnesses, which its own bump recorded as
+    // 474 against 473, was already counted above); several merged PRs added
+    // commands without recording a bump, so this is a recount, not a sum.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(565);
+    expect(found.size).toBe(582);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
@@ -517,6 +524,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_host_load_park")).toBe(true);
     expect(found.has("cmd_agent_connect_plan")).toBe(true);
     expect(found.has("cmd_agent_connect_apply")).toBe(true);
+    expect(found.has("cmd_agent_connect_resolve_conflict")).toBe(true);
     expect(found.has("cmd_list_op_snapshots")).toBe(true);
     expect(found.has("cmd_undo_op_snapshot")).toBe(true);
     expect(found.has("cmd_terminal_deliver_peer")).toBe(true);

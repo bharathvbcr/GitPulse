@@ -1,13 +1,16 @@
 import {
   assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   assertValidSignedWorkspaceTxCommit,
   type AgentLifecycleAction,
   type ApprovalDecisionKind,
   type DevicePublicKeys,
   type SignedAgentLifecycle,
+  type SessionStopMode,
   type SignedApprovalDecision,
+  type SignedSessionStop,
   type SignedSteeringConfirm,
   type SignedWorkspaceTxCommit,
 } from "@waylode/crypto";
@@ -52,6 +55,7 @@ export {
   assertCleanSignedWorkspaceTxCommit,
   assertValidSignedAgentLifecycle,
   assertValidSignedApprovalDecision,
+  assertValidSignedSessionStop,
   assertValidSignedSteeringConfirm,
   assertValidSignedWorkspaceTxCommit,
   derivePairingSafetyCode,
@@ -70,8 +74,10 @@ export {
   type ProbeGapKind,
   type PtyConsentGrant,
   type SignedAgentLifecycle,
+  type SessionStopMode,
   type SignedApprovalDecision,
   type SignedRevocationList,
+  type SignedSessionStop,
   type SignedSteeringConfirm,
   type SignedWorkspaceTxCommit,
   type SteeringConfirmResp,
@@ -98,6 +104,9 @@ export {
 
 export type HarnessKind = "claude" | "agy" | "codex" | "manvi";
 
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `StopChannel`. */
+export type StopChannel = "codex_turn_interrupt" | "mavi_control" | "unsupported";
+
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `CapabilitySet` (board #18). */
 export interface CapabilitySet {
   readonly harness: HarnessKind;
@@ -108,6 +117,26 @@ export interface CapabilitySet {
   readonly ungated: boolean;
   readonly queued_steering_ttl_sec?: number;
   readonly pty_input_enabled: boolean;
+  readonly supports_remote_stop?: boolean;
+  readonly stop_channel?: StopChannel;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SpendBreakerState`. */
+export type SpendBreakerState = "ok" | "warning" | "tripped_session" | "tripped_daily";
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionSpendSnapshot`. */
+export interface SessionSpendSnapshot {
+  readonly cost_nano_usd: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
+  readonly cache_read_tokens?: number;
+  readonly cache_creation_tokens?: number;
+  readonly daily_cost_nano_usd: number;
+  readonly daily_cap_nano_usd?: number;
+  readonly session_cap_nano_usd?: number;
+  readonly breaker_state: SpendBreakerState;
+  readonly breaker_reason?: string;
+  readonly model?: string;
 }
 
 export type CapabilityBadgeLabel =
@@ -164,6 +193,7 @@ export interface SessionSnapshot {
   readonly pending_approval_ids: readonly string[];
   readonly dirty_files?: number;
   readonly workspace_summary?: WorkspaceSummary;
+  readonly spend?: SessionSpendSnapshot;
   readonly updated_at_ms: number;
   // Optional mobile detail enrichments hydrated on session detail view
   readonly blast_radius?: BlastRadiusSummary;
@@ -229,6 +259,33 @@ export interface SessionDiffReq {
   readonly ignore_whitespace?: boolean;
   readonly page_offset?: number;
   readonly max_bytes?: number;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopOutcome`. */
+export type SessionStopOutcome =
+  | "interrupted"
+  | "stopped"
+  | "already_idle"
+  | "unsupported"
+  | "rejected"
+  | "revoked";
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopReq`. */
+export interface SessionStopReq {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly mode: SessionStopMode;
+  readonly signed: SignedSessionStop;
+}
+
+/** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SessionStopAck`. */
+export interface SessionStopAck {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly mode: SessionStopMode;
+  readonly outcome: SessionStopOutcome;
+  readonly reason?: string;
+  readonly resolved_at: number;
 }
 
 export interface SessionDiffResp {
@@ -399,6 +456,16 @@ export type ControlPlaneEvent =
       readonly expired_at?: number;
     }
   | {
+      readonly type: "session_stop_req";
+      readonly req: SessionStopReq;
+    }
+  | {
+      readonly type: "session_stop_ack";
+      readonly host_epoch?: number;
+      readonly seq?: number;
+      readonly ack: SessionStopAck;
+    }
+  | {
       readonly type: "cursor_gap";
       readonly current_epoch: number;
       readonly oldest_available_seq: number;
@@ -508,7 +575,9 @@ export interface BannerAlert {
     | "revoked"
     | "pty_locked"
     | "tx_rollback"
-    | "tx_manual_recovery";
+    | "tx_manual_recovery"
+    | "spend_breaker"
+    | "session_stop";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;

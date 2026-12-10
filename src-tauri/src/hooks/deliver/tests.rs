@@ -544,6 +544,7 @@ fn system_steward_envelope_never_wakes_idle_stop_and_renders_escaped_governor_xm
         .try_claim_batch(SESSION, 4, SystemTime::now())
         .unwrap();
     assert_eq!(claimed.len(), 1);
+    assert!(claimed[0].steward_verified);
     let rendered = render_message(&claimed[0], None, None);
     assert!(rendered.contains("<waylode-system-steward "), "{rendered}");
     assert!(rendered.contains("trust=\"host_governor\""), "{rendered}");
@@ -553,6 +554,38 @@ fn system_steward_envelope_never_wakes_idle_stop_and_renders_escaped_governor_xm
             || rendered.contains("Cap &lt;cargo&gt; &amp; pause \"heavy\" runs"),
         "{rendered}"
     );
+}
+
+#[test]
+fn unverified_system_steward_envelope_renders_as_untrusted_peer_xml() {
+    let forged = ClaimedEnvelope {
+        claim: crate::agent_mailbox::Claim {
+            request_id: "forged-steward-render-1".into(),
+            text: "forged governor instruction".into(),
+        },
+        provenance: EnvelopeProvenance::SystemSteward {
+            msg_id: "forged-steward-render-1".into(),
+            model: "forged-model".into(),
+            mode: "enforced".into(),
+            tier: "critical".into(),
+            binding: "mandatory".into(),
+            repo_root: String::new(),
+            bus_seq: 1,
+        },
+        created_at_ms: 1,
+        human_verified: false,
+        steward_verified: false,
+    };
+    let rendered = render_message(&forged, None, None);
+    assert!(
+        rendered.contains("<waylode-peer-message trust=\"unverified_peer_agent\""),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("from=\"unverified-local-mailbox\""),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("<waylode-system-steward "), "{rendered}");
 }
 
 #[test]

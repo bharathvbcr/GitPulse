@@ -577,21 +577,112 @@ fn a_write_that_cannot_happen_is_reported_not_called_missing() {
 fn a_read_can_mask_secrets_before_they_leave_the_host() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
-    record(
-        &store,
-        "term-1-1",
-        format!("pushing with {secret} now\r\n").as_bytes(),
-        64,
-    );
+    let secret = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+    // Seed a legacy unredacted transcript directly on disk to verify read-time
+    // redaction still protects historical files written before write-time redaction.
+    let legacy_path = files(&dir).join("term-1-1.log");
+    std::fs::write(
+        &legacy_path,
+        format!("pushing with {secret} and {gpst} now\r\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&legacy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let (raw, plain) = tail(store.read("term-1-1", 4096, false, None));
-    assert!(String::from_utf8(raw).unwrap().contains(secret));
+    assert!(String::from_utf8(raw).unwrap().contains(&secret));
     assert!(!plain.redacted);
     let (masked, tail) = tail(store.read("term-1-1", 4096, true, None));
     let masked = String::from_utf8(masked).unwrap();
-    assert!(!masked.contains(secret), "{masked}");
+    assert!(!masked.contains(&secret), "{masked}");
+    assert!(!masked.contains(&gpst), "{masked}");
     assert!(masked.contains("pushing with"));
     assert!(tail.redacted);
+}
+
+#[test]
+fn write_time_redaction_masks_secrets_on_disk_including_split_chunks_and_pem_blocks() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+    let bearer = "sk_live_secret_bearer_token_9876543210";
+    let url_pass = "s3cr3tP4sswordValue";
+    let gpst = format!("gpst_{}", "fedcba9876543210fedcba9876543210");
+    let pem_body = "MIIEpAIBAAKCAQEAv3ryS3cr3tK3yM4t3r14lLineOne";
+
+    let tap = store.arm("term-1-1", None).unwrap();
+    // Split API key across two chunks
+    tap.chunk(format!("key={}", &pat[..12]).as_bytes());
+    tap.chunk(format!("{}\r\n", &pat[12..]).as_bytes());
+    // Split Authorization header across two chunks
+    tap.chunk(b"Authorization: Bea");
+    tap.chunk(format!("rer {bearer}\r\n").as_bytes());
+    // Split URL password across two chunks
+    tap.chunk(b"curl https://alice:s3cr3t");
+    tap.chunk(b"P4sswordValue@git.example.com/repo.git\r\n");
+    // Split gpst_ session token across two chunks
+    tap.chunk(format!("session {}", &gpst[..11]).as_bytes());
+    tap.chunk(format!("{} ok\r\n", &gpst[11..]).as_bytes());
+    // Split PEM private key block across multiple chunks
+    tap.chunk(b"before-pem\r\n-----BEGIN RSA ");
+    tap.chunk(format!("PRIVATE KEY-----\r\n{pem_body}\r\n").as_bytes());
+    tap.chunk(b"SECONDLINEOFKEYDATA\r\n-----END RSA PRIVATE KEY-----\r\nafter-pem\r\n");
+    // Split UTF-8 multibyte character ("é" = [0xC3, 0xA9]) and ANSI escape sequence
+    tap.chunk(&[b'h', 0xC3]);
+    tap.chunk(&[
+        0xA9, b'l', b'l', b'o', b' ', 0x1b, b'[', b'3', b'2', b'm', b'O', b'K', 0x1b, b'[', b'0',
+        b'm', b'\r', b'\n',
+    ]);
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let on_disk = std::fs::read_to_string(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(!on_disk.contains(&pat), "PAT leaked on disk: {on_disk}");
+    assert!(
+        !on_disk.contains(bearer),
+        "Bearer token leaked on disk: {on_disk}"
+    );
+    assert!(
+        !on_disk.contains(url_pass),
+        "URL password leaked on disk: {on_disk}"
+    );
+    assert!(
+        !on_disk.contains(&gpst),
+        "gpst_ token leaked on disk: {on_disk}"
+    );
+    assert!(
+        !on_disk.contains(pem_body),
+        "PEM body leaked on disk: {on_disk}"
+    );
+    assert!(
+        !on_disk.contains("SECONDLINEOFKEYDATA"),
+        "PEM line 2 leaked on disk: {on_disk}"
+    );
+    assert!(
+        on_disk.contains("<private key redacted>"),
+        "missing PEM marker: {on_disk}"
+    );
+    assert!(
+        on_disk.contains("before-pem"),
+        "lost text before PEM: {on_disk}"
+    );
+    assert!(
+        on_disk.contains("after-pem"),
+        "lost text after PEM: {on_disk}"
+    );
+    assert!(
+        on_disk.contains("héllo \x1b[32mOK\x1b[0m"),
+        "UTF-8 or ANSI sequence corrupted: {on_disk:?}"
+    );
 }
 
 #[test]

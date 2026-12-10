@@ -18,6 +18,10 @@ import type {
   ControlPlaneTransport,
   EncryptedTunnelSocket,
 } from "./ControlPlaneClient";
+import {
+  createSecureRevocationVersionStore,
+  type RevocationVersionStore,
+} from "./revocationStore";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -39,6 +43,7 @@ export interface RawCarrierSocketLike {
 
 export interface PairedRelayHost {
   readonly hostId: string;
+  readonly accountId?: string;
   readonly hostLabel?: string;
   readonly relayUrl?: string;
   readonly remoteCertJson: string;
@@ -65,6 +70,8 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
+  readonly getAccountKey?: () => string;
+  readonly revocationVersionStore?: RevocationVersionStore;
   readonly createRawSocket?: (
     url: string,
     headers: Record<string, string>,
@@ -307,6 +314,8 @@ export function createNoiseRelayTransport(
   const handshakeTimeoutMs = Math.max(1, options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS);
   const scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+  const revocationStore =
+    options.revocationVersionStore ?? createSecureRevocationVersionStore();
   const httpBase = toHttpBaseUrl(options.relayBaseUrl);
   const wsOrigin = toWsOrigin(options.relayBaseUrl);
 
@@ -555,6 +564,7 @@ export function createNoiseRelayTransport(
       let outSeq = 0;
       let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
       const pendingOutbound: string[] = [];
+      let decryptQueue: Promise<void> = Promise.resolve();
 
       const clearHandshakeTimer = () => {
         if (handshakeTimer !== null) {
@@ -717,17 +727,29 @@ export function createNoiseRelayTransport(
               );
             }
 
+            const accountKey =
+              options.getAccountKey?.() ||
+              activeHost.accountId ||
+              `host:${activeHost.hostId}`;
+            const storedMinVersion = await revocationStore.getMinVersion(accountKey);
+            if (revocations.version < storedMinVersion) {
+              throw new Error(
+                `Fail-closed: SignedRevocationList version rollback detected (got ${revocations.version}, min ${storedMinVersion}).`,
+              );
+            }
+
             const hostEpoch = options.getHostEpoch();
             const streamId = `${activeHost.hostId}:${hostEpoch}`;
             const init = await crypto.tunnelInitiatorNew({
               remote_cert_json: activeHost.remoteCertJson,
               revocations_json: JSON.stringify(revocations),
-              min_revocation_version: revocations.version,
+              min_revocation_version: storedMinVersion,
               now_sec: Math.floor(now() / 1000),
               stream_id: streamId,
               host_epoch: hostEpoch,
             });
             assertNoRawKeyMaterial(init, "tunnelInitiatorNew");
+            await revocationStore.advanceMinVersion(accountKey, revocations.version);
             if (closed || rawWs !== socket) {
               void crypto.tunnelClose(init.session_id).catch(() => {});
               return;
@@ -845,18 +867,25 @@ export function createNoiseRelayTransport(
                   }
                 : undefined;
 
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (!closed) {
+            // Serialize inbound decrypts per connection so frames reach the Noise
+            // replay window (and handlers) strictly in arrival order.
+            const sessionId = tunnelSessionId;
+            const ciphertextB64 = frame.ciphertext_b64;
+            decryptQueue = decryptQueue.then(async () => {
+              if (closed || tunnelSessionId !== sessionId || !tunnelReady) return;
+              try {
+                const ptB64 = await crypto.tunnelDecrypt(sessionId, ciphertextB64);
+                if (!closed && tunnelSessionId === sessionId) {
                   const plaintext = base64ToUtf8(ptB64);
                   handleDecryptedTransportEvent(plaintext);
                   messageHandler?.({ data: plaintext, outerFrame: outerFrameMeta });
                 }
-              })
-              .catch((err) => {
-                errorHandler?.(err);
-              });
+              } catch (err) {
+                if (!closed) {
+                  errorHandler?.(err);
+                }
+              }
+            });
             return;
           }
 

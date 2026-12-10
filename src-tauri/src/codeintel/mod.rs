@@ -5401,6 +5401,68 @@ pub(crate) mod tests {
     fn staleness_audit_query_envelopes_preserve_unknown_freshness() {
         let repo = repo_with_one_generation();
         let root = repo.path().to_str().unwrap();
+
+        // With bounded lazy source verification enabled in `open_local_store`,
+        // a fixture whose indexed files are missing on disk must never report
+        // `fresh: true` — it returns `fresh: false` when the walk completes
+        // within the budget, or `fresh: null` if the budget expires or the
+        // query is refused before verification.
+        let unqueued_responses = [
+            serde_json::to_value(search(root, "probe", None)).unwrap(),
+            serde_json::to_value(dependencies(root, "src/caller.rs", None)).unwrap(),
+            serde_json::to_value(impact(root, "probe_callee", None)).unwrap(),
+            serde_json::to_value(trace_between(root, "probe_caller", "probe_callee", None))
+                .unwrap(),
+            serde_json::to_value(search(root, "missing", None)).unwrap(),
+        ];
+        for response in unqueued_responses {
+            let freshness = response
+                .get("source_freshness")
+                .expect("query envelopes must carry source_freshness");
+            assert!(
+                freshness.is_object(),
+                "source_freshness must be a structured object: {response}"
+            );
+            assert!(
+                matches!(
+                    freshness.get("fresh"),
+                    Some(serde_json::Value::Bool(false) | serde_json::Value::Null)
+                ),
+                "missing indexed files must never certify fresh=true: {response}"
+            );
+            assert!(
+                freshness.get("reason").and_then(|v| v.as_str()).is_some(),
+                "stale or unverified freshness must carry a reason: {response}"
+            );
+        }
+
+        // Blank query refusal returns unverified (`fresh: null`) with a reason.
+        let blank = serde_json::to_value(search(root, " ", None)).unwrap();
+        let blank_freshness = blank
+            .get("source_freshness")
+            .expect("blank query envelope must carry source_freshness");
+        assert_eq!(
+            blank_freshness.get("fresh"),
+            Some(&serde_json::Value::Null),
+            "blank query refusal must preserve unverified freshness: {blank}"
+        );
+        assert!(
+            blank_freshness
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .is_some(),
+            "unverified freshness must carry a reason: {blank}"
+        );
+
+        // When pending paths are queued, lazy verification cannot certify
+        // freshness and every query envelope must preserve `fresh: null` with a
+        // reason rather than fabricating a boolean verdict.
+        let store = Store::open(&map_path(repo.path())).expect("reopen fixture store");
+        store
+            .enqueue_pending_paths(&["src/caller.rs".to_string()])
+            .expect("enqueue pending path");
+        drop(store);
+
         let responses = [
             serde_json::to_value(search(root, "probe", None)).unwrap(),
             serde_json::to_value(dependencies(root, "src/caller.rs", None)).unwrap(),
@@ -5421,7 +5483,7 @@ pub(crate) mod tests {
             assert_eq!(
                 freshness.get("fresh"),
                 Some(&serde_json::Value::Null),
-                "query availability does not verify source freshness: {response}"
+                "unverified query availability must preserve fresh=null: {response}"
             );
             assert!(
                 freshness.get("reason").and_then(|v| v.as_str()).is_some(),
@@ -5941,16 +6003,18 @@ pub(crate) mod tests {
     #[test]
     fn missing_and_zero_generation_store_errors_include_build_command() {
         let missing_repo = git_repo();
-        let missing_err =
-            open_local_store(missing_repo.path()).expect_err("missing store must error");
+        let missing_err = open_local_store(missing_repo.path())
+            .err()
+            .expect("missing store must error");
         assert!(
             missing_err.contains("devmap build --manifest"),
             "missing store error must suggest devmap build --manifest: {missing_err}"
         );
 
         let empty_repo = repo_with_empty_store();
-        let empty_err =
-            open_local_indexed_store(empty_repo.path()).expect_err("0-generation store must error");
+        let empty_err = open_local_indexed_store(empty_repo.path())
+            .err()
+            .expect("0-generation store must error");
         assert!(
             empty_err.contains("devmap build --manifest"),
             "0-generation store error must suggest devmap build --manifest: {empty_err}"

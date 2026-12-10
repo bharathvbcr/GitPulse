@@ -154,10 +154,43 @@ fn suggested_file_name(format: ExportFormat, suggested: &str) -> String {
     format!("{stem}{suffix}")
 }
 
+/// Prepares the bytes to write for `kind`.
+///
+/// Terminal output may contain credentials printed during a session, so it is
+/// scrubbed through the shared redactor before touching disk. Theme and pulse
+/// card exports are structured non-terminal assets and pass through intact.
+pub(crate) fn prepare_export_payload(kind: ExportKind, data: String) -> String {
+    match kind {
+        ExportKind::TerminalOutput => crate::ledger::redact::scrub_text(&data),
+        ExportKind::Theme | ExportKind::PulseCard => data,
+    }
+}
+
 /// Writes the export to the path the person picked, replacing what is there
-/// (the panel has already asked about replacing it).
+/// (the panel has already asked about replacing it). Creates files with
+/// owner-only `0600` permissions on Unix.
 pub(crate) fn write_export(path: &Path, data: &[u8]) -> Result<(), String> {
-    std::fs::write(path, data).map_err(|error| write_failure(path, &error))
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| write_failure(path, &error))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| write_failure(path, &error))?;
+        file.write_all(data)
+            .map_err(|error| write_failure(path, &error))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data).map_err(|error| write_failure(path, &error))
+    }
 }
 
 /// One plain sentence for a failed write, naming the file.
@@ -207,7 +240,11 @@ pub async fn cmd_save_export(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| plan.file_name.clone());
-    off_thread(move || write_export(&path, data.as_bytes()).map_err(CommandError::from)).await?;
+    off_thread(move || {
+        let payload = prepare_export_payload(kind, data);
+        write_export(&path, payload.as_bytes()).map_err(CommandError::from)
+    })
+    .await?;
     Ok(Some(saved_name))
 }
 
@@ -365,5 +402,48 @@ mod export_tests {
         assert_eq!(csv.format.extension, "csv");
         assert_eq!(csv.file_name, "audit.csv");
         assert!(serde_json::from_str::<ExportKind>(r#""anything_else""#).is_err());
+    }
+
+    #[test]
+    fn terminal_output_export_is_redacted_while_theme_and_pulse_card_stay_intact() {
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+        let raw_terminal = format!("Authorization: Bearer secret123\n{pat}\n{gpst}\n");
+        let prepared = prepare_export_payload(ExportKind::TerminalOutput, raw_terminal);
+        assert!(!prepared.contains(&pat), "{prepared}");
+        assert!(!prepared.contains(&gpst), "{prepared}");
+        assert!(!prepared.contains("secret123"), "{prepared}");
+
+        let theme = format!(r#"{{"schema":"gitpulse-theme/1","note":"{pat}"}}"#);
+        assert_eq!(
+            prepare_export_payload(ExportKind::Theme, theme.clone()),
+            theme
+        );
+        let card = format!("<svg><text>{pat}</text></svg>");
+        assert_eq!(
+            prepare_export_payload(ExportKind::PulseCard, card.clone()),
+            card
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_sets_0600_permissions_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("terminal-output.txt");
+        write_export(&path, b"clean output\n").expect("write");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
+
+        // Overwriting a previously wider-permission file also tightens it to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_export(&path, b"updated output\n").expect("overwrite");
+        let mode_after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode_after, 0o600,
+            "expected 0600 after overwrite, got {mode_after:o}"
+        );
     }
 }

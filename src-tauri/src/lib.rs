@@ -19,6 +19,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub(crate) mod atomic_file;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
@@ -663,9 +664,22 @@ pub fn run() {
             }
             // Start the desktop approval broker before any hooks or session
             // notifications run so `gitpulse-hook` can verify HumanConfirmed
-            // mailbox issuances fail-closed.
-            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
-                log::warn!(target: "alerts", "approval broker did not start at launch: {error}");
+            // and SystemSteward mailbox issuances fail-closed.
+            #[cfg(unix)]
+            match alerts::approval_broker::start_default_broker() {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::info!(
+                        target: "alerts",
+                        "approval broker socket already owned by another control-plane host"
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "alerts",
+                        "approval broker socket did not start: {error}"
+                    );
+                }
             }
             // Session notifications share the notification centre installed
             // above, so they start after it — but unconditionally, because a
@@ -1553,7 +1567,8 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
-                alerts::approval_broker::shutdown_desktop_broker();
+                #[cfg(unix)]
+                alerts::approval_broker::stop_default_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
