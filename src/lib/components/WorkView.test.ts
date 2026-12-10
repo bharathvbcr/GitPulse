@@ -117,7 +117,7 @@ describe("WorkView", () => {
       source.slice(source.indexOf(needle), source.indexOf("</div>", source.indexOf(needle)));
     for (const needle of ["Couldn't check overlapping files", "<span>{degraded}</span>"]) {
       const body = banner(needle);
-      expect(body).toContain(">Rescan</button>");
+      expect(body).toMatch(/>\s*Rescan\s*<\/button>/);
       expect(body).toContain("void refresh($repoStore.currentPath)");
     }
   });
@@ -180,7 +180,7 @@ describe("WorkView", () => {
   });
 
   it("resets the row page without tracking the limit write", () => {
-    const start = source.indexOf("void facet; void query; void $currentRepoPath");
+    const start = source.search(/void facet;\s*void query;\s*void \$currentRepoPath/);
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, start + 160);
     expect(effect).toContain("untrack(() => {");
@@ -456,8 +456,8 @@ describe("WorkView's lazily loaded disclosures", () => {
   it("can retry a chunk that failed to load instead of replaying the rejection", () => {
     expect(source).toContain("cleanupModule = null;");
     expect(source).toContain("activityModule = null;");
-    expect(source).toContain("onclick={() => cleanupAttempt++}>Try again</button>");
-    expect(source).toContain("onclick={() => activityAttempt++}>Try again</button>");
+    expect(source).toMatch(/onclick=\{\(\) => cleanupAttempt\+\+\}\s*>\s*Try again\s*<\/button>/);
+    expect(source).toMatch(/onclick=\{\(\) => activityAttempt\+\+\}\s*>\s*Try again\s*<\/button>/);
     expect(source).toContain("{#key cleanupAttempt}");
     expect(source).toContain("{#key activityAttempt}");
   });

@@ -175,7 +175,9 @@ describe("WorkOverviewPane", () => {
     state.retained = 2;
     const body = pane();
     expect(body).toContain(DRAFTS);
-    expect(body).toContain("2 conflict drafts kept from an earlier merge or rebase.");
+    expect(body.replace(/\s+/g, " ")).toContain(
+      "2 conflict drafts kept from an earlier merge or rebase.",
+    );
     expect(body).toContain("Review drafts");
     expect(body).not.toContain(EDITOR);
     expect(body).toContain(OVERVIEW);

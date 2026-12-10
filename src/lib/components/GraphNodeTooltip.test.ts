@@ -48,7 +48,7 @@ describe("GraphNodeTooltip", () => {
     expect(body).toContain("feature/tooltips");
     expect(body).toContain("v1.2.0");
     expect(body).toContain("Merge commit");
-    expect(body).toContain("2 parents");
+    expect(body.replace(/\s+/g, " ")).toContain("2 parents");
     // Context strips are variant-only: a plain node hover shows none.
     expect(body).not.toContain("Merges into");
     expect(body).not.toContain("Branch line");
@@ -142,11 +142,12 @@ describe("GraphNodeTooltip", () => {
     const window = render(GraphNodeTooltip, { props: { row: cut, hasMore: true } });
     expect(window.body).toContain('data-testid="dangling-strip"');
     expect(window.body).toContain("973005e");
-    expect(window.body).toContain("outside the loaded history");
-    expect(window.body).toContain("load older history to follow it");
+    const flatWindow = window.body.replace(/\s+/g, " ");
+    expect(flatWindow).toContain("outside the loaded history");
+    expect(flatWindow).toContain("load older history to follow it");
 
     const exhausted = render(GraphNodeTooltip, { props: { row: cut, hasMore: false } });
-    expect(exhausted.body).toContain("outside the loaded history");
+    expect(exhausted.body.replace(/\s+/g, " ")).toContain("outside the loaded history");
     expect(exhausted.body).not.toContain("load older history");
 
     // Filters never produce stubs (the backend relinks survivors to their
@@ -160,7 +161,9 @@ describe("GraphNodeTooltip", () => {
       connections: [cut.connections[0], { ...cut.connections[0], is_merge: true }],
     };
     const counted = render(GraphNodeTooltip, { props: { row: octopus } });
-    expect(counted.body).toContain("and 1 more are outside the loaded history");
+    expect(counted.body.replace(/\s+/g, " ")).toContain(
+      "and 1 more are outside the loaded history",
+    );
 
     // Live edges never earn the strip; a hostile dangling edge with no
     // parent id behind it is ignored rather than rendered as "Parent ".
@@ -206,11 +209,11 @@ describe("GraphNodeTooltip id line layout", () => {
     // tooltip left it 6px wide and rendered the 40-character id one glyph
     // per line (an 800px-tall card). The line must wrap so the id keeps
     // its width and the chips flow onto the next line.
-    const idLine = source.slice(
-      source.indexOf('<span class="select-all break-all">{row.id}</span>') - 400,
-      source.indexOf('<span class="select-all break-all">{row.id}</span>'),
+    const spanIdx = source.search(
+      /<span\s+class="select-all break-all"\s*>\s*\{row\.id\}\s*<\/span>/,
     );
-    const container = idLine.slice(idLine.lastIndexOf("<div class="));
+    const idLine = source.slice(spanIdx - 400, spanIdx);
+    const container = idLine.slice(idLine.lastIndexOf("<div"));
     expect(container).toContain("flex-wrap");
     expect(container).toContain("gap-x-2");
   });

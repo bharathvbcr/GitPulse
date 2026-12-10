@@ -50,8 +50,8 @@ describe("TerminalDock", () => {
     // A launch from a task sheet must start its agent without opening the
     // dock or showing the repository; the queued request is what asks for
     // the panel. Matched by the same identity rule the panel consumes with.
-    expect(source).toContain(
-      "awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() })",
+    expect(source).toMatch(
+      /awaitedTabIds\(\s*\$repoStore\.openTabs,\s*\$taskTerminalRequests,\s*\{\s*caseInsensitive: isCaseInsensitiveFs\(\),?\s*\},?\s*\)/,
     );
     expect(source).toMatch(/nextHostedTerminals\(\s*hostedIds,[\s\S]*?open,\s*awaited,?\s*\)/);
     const body = render(TerminalDock, {
@@ -221,7 +221,7 @@ describe("TerminalDock modes", () => {
     expect(source).toContain('motionMs("fast")');
     expect(source).not.toContain("motionExitMs(");
     // Floating, the shadow is the sheet's, and nothing clips it.
-    expect(source).toContain("{overlay ? 'shadow-float' : ''}");
+    expect(source).toMatch(/\{overlay\s*\?\s*["']shadow-float["']\s*:\s*["']["']\}/);
     expect(source).not.toMatch(/data-terminal-dock[\s\S]{0,40}overflow-hidden/);
     // Never unmounted: hiding is display:none, so the PTY survives the exit.
     expect(source).toContain("{#if mounted}");
@@ -229,10 +229,8 @@ describe("TerminalDock modes", () => {
 
   it("resumes an interrupted slide from where the sheet is, read before the DOM changes", () => {
     // $effect.pre: once `open` flips, the sheet can already be display:none.
-    const pre = source.slice(
-      source.indexOf("$effect.pre("),
-      source.indexOf("$effect(() => {\n    const isOpen = open;"),
-    );
+    const preStart = source.indexOf("$effect.pre(");
+    const pre = source.slice(preStart, source.indexOf("$effect(() => {", preStart));
     expect(pre).toContain("pendingSlideFrom = inFlightOffset();");
     expect(source).toContain('animation.playState === "running"');
     expect(source).toContain("slideFrom = pendingSlideFrom;");
@@ -247,7 +245,7 @@ describe("TerminalDock modes", () => {
       source.indexOf("$effect.pre("),
       source.indexOf("$effect(() => {\n    const isOpen = open;"),
     );
-    expect(pre).toContain("!host?.contains(active) && !active.closest(DOCK_TRIGGER)");
+    expect(pre).toMatch(/!host\?\.contains\(active\) &&\s*!active\.closest\(DOCK_TRIGGER\)/);
     expect(pre).toContain("target.focus({ preventScroll: true });");
     expect(pre).toContain("active.blur();");
   });
@@ -292,14 +290,14 @@ describe("App hosts the terminal as a dock, not a view", () => {
     // view can shrink the dock; App still binds the dock to it and hides the
     // view from it.
     expect(app).toContain('import { terminalDockExpanded } from "./lib/terminal/dockExpansion";');
-    expect(app).toContain(
-      "bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}",
+    expect(app).toMatch(
+      /bind:expanded=\{\s*\(\) => \$terminalDockExpanded,\s*\(next\) => terminalDockExpanded\.set\(next\)\s*\}/,
     );
     expect(app).toContain(
       "const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);",
     );
     expect(app).toMatch(
-      /<div class="gp-view[^"]*" style:visibility=\{viewCoveredByTerminal \? "hidden" : null\} inert=\{viewCoveredByTerminal\}>/,
+      /<div\s+class="gp-view[^"]*"\s+style:visibility=\{viewCoveredByTerminal \? "hidden" : null\}\s+inert=\{viewCoveredByTerminal\}\s*>/,
     );
   });
 
@@ -325,8 +323,8 @@ describe("App hosts the terminal as a dock, not a view", () => {
     // vitest never runs $effect, so this pins the wiring; the judgement of
     // which targets count is panelDismiss.test.ts's, and the real double-click
     // is harness/terminal.html's "double-click on the page hides the dock".
-    expect(source).toContain(
-      'const scope = { panel: "[data-terminal-dock]", trigger: DOCK_TRIGGER, column, page: "[data-viewbar]" };',
+    expect(source).toMatch(
+      /const scope = \{\s*panel: "\[data-terminal-dock\]",\s*trigger: DOCK_TRIGGER,\s*column,\s*page: "\[data-viewbar\]",?\s*\};/,
     );
     expect(source).toMatch(
       /if \(isWindowDragDoubleClick\(event\.composedPath\(\)\)\) return;\s*if \(pageDoubleClickHidesPanel\(event\.target, scope\)\) onClose\(\);/,

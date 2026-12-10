@@ -49,7 +49,7 @@ describe("NativeNotificationBridgeView", () => {
     });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toMatch(/import Logo from "\.\/Logo\.svelte";/);
-    expect(source.match(/aria-hidden="true"[^>]*><Logo\b/g)).toHaveLength(2);
+    expect(source.match(/aria-hidden="true"[^>]*>\s*<Logo\b/g)).toHaveLength(2);
   });
 
   it("renders nothing when no activation or error is present", () => {

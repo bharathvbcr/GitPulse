@@ -178,7 +178,7 @@ describe("ViewSectionTabs", () => {
     expect(sectionBar).toContain("gp-liquid-selection");
     // The label is always rendered; below 1100px an inactive tab hides it
     // (the icon and the destination guide stand in) and the active one keeps it.
-    expect(sectionBar).toContain("data-section-label>{section.label}</span>");
+    expect(sectionBar).toMatch(/data-section-label\s*>\s*\{section\.label\}\s*<\/span>/);
   });
 
   it("ships a destination guide instead of a label-only title", () => {

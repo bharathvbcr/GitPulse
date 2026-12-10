@@ -117,7 +117,9 @@ describe("HealthPanel source contracts", () => {
 describe("HealthPanel scan-failure banner", () => {
   it("strips a trailing full stop from the error before adding its own", () => {
     // errorMsg often ends in "." already; appending another read "..".
-    expect(source).toContain('{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}');
+    expect(source.replace(/\s+/g, " ")).toContain(
+      '{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}',
+    );
   });
 });
 

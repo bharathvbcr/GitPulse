@@ -155,7 +155,7 @@ describe("the Health row for memory protection", () => {
       props: { outcome: stale(), now: NOW, requested: true },
     }).body;
     expect(requested).toContain("host-relief-requested-stale");
-    expect(requested).toContain("If the supervisor is not running");
+    expect(requested.replace(/\s+/g, " ")).toContain("If the supervisor is not running");
     expect(requested).toContain("kill -CONT");
     expect(requested).not.toContain("resumes them on its next check");
     const live = render(HostReliefPanel, {
@@ -521,7 +521,7 @@ describe("reading and resuming", () => {
         ),
       );
       expect(html).toContain('data-testid="host-relief-ending-row"');
-      expect(html).toContain("Not confirmed gone yet");
+      expect(html.replace(/\s+/g, " ")).toContain("Not confirmed gone yet");
       expect(html).toContain('data-testid="host-relief-ended-row"');
       expect(html).toContain("confirmed gone");
       expect(reliefHeadline(fresh(status({ frozen: [], ending: [tree()] })))).toContain(

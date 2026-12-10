@@ -77,7 +77,7 @@ describe("CommandPalette", () => {
   });
 
   it("resets paging without tracking the page/highlight writes", () => {
-    const start = source.indexOf("void query; void repoPath");
+    const start = source.search(/void query;\s*void repoPath/);
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, start + 220);
     expect(effect).toContain("untrack(() => {");
@@ -88,7 +88,9 @@ describe("CommandPalette", () => {
   });
 
   it("keeps the path visible with an Active badge and surfaces inline feedback for disabled commands", () => {
-    expect(source).toContain("cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category)");
+    expect(source.replace(/\s+/g, " ")).toContain(
+      "cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category)",
+    );
     expect(source).toContain('badge: tab.isActive ? "Active" : undefined');
     expect(source).toContain("actionNotice = command.disabledReason");
     expect(source).toContain("data-palette-notice");

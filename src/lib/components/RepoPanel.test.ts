@@ -77,9 +77,11 @@ describe("RepoPanel section headers on a failed read", () => {
   // list empty and `*Loaded` true, so without an error arm the header would
   // state "No remotes configured" / "has no submodules" as fact.
   const header = (name: string) => {
-    const at = source.indexOf(`{${name}Error ? "Couldn't read ${name}"`);
+    const at = source.search(new RegExp(`\\{${name}Error\\s*\\?\\s*"Couldn't read ${name}"`));
     expect(at, `${name} header has no error arm`).toBeGreaterThan(-1);
-    return source.slice(source.lastIndexOf("<span", at), source.indexOf("</span>", at));
+    return source
+      .slice(source.lastIndexOf("<span", at), source.indexOf("</span>", at))
+      .replace(/\s+/g, " ");
   };
 
   it("names the failure instead of describing an empty list", () => {
@@ -153,7 +155,7 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain(
       'const loadCodeViewer: ViewLoader = () => import("./files/CodeViewer.svelte");',
     );
-    expect(source).toContain('<LazyView load={loadCodeViewer} name="Stash preview"');
+    expect(source).toMatch(/<LazyView\s+load=\{loadCodeViewer\}\s+name="Stash preview"/);
     expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
 });

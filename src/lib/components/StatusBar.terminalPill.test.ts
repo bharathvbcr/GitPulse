@@ -154,7 +154,7 @@ describe("terminal pill", () => {
     expect(menu).toContain("Show dock");
     expect(menu).toContain("Hide dock");
     expect(menu).toContain("Focus session");
-    expect(menu).toContain("Switch to ");
+    expect(menu).toMatch(/Switch to(?:\s|&nbsp;)/);
     expect(menu).toContain("New {launcherLabel($interfaceStore.terminalLauncher)} session");
     expect(menu).toContain("onToggleDock()");
     expect(menu).toContain("focusListed(");

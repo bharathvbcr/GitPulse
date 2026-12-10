@@ -13,14 +13,14 @@ const source = readFileSync(new URL("./RebaseModal.svelte", import.meta.url), "u
  */
 describe("RebaseModal plan validation", () => {
   it("derives the plan problem from the shared validator", () => {
-    expect(source).toContain("import { rebasePlanProblem");
+    expect(source).toMatch(/import\s*\{[\s\S]*?\brebasePlanProblem\b/);
     expect(source).toContain("$derived(rebasePlanProblem(items))");
   });
 
   it("disables Execute and refuses to run while the plan has a problem", () => {
     expect(source).toMatch(/disabled=\{[^}]*planProblem !== null[^}]*\}/);
     expect(source).toMatch(
-      /async function executeRebase\(\)[\s\S]*?planProblem !== null\) return;/,
+      /async function executeRebase\(\)[\s\S]*?planProblem !== null\)\s*return;/,
     );
   });
 
@@ -44,10 +44,10 @@ describe("RebaseModal scroll edge", () => {
   it("fades the plan list's clipped edge and pads its scroll by the fade band", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../ui/scrollEdgeFade";');
     expect(source).toMatch(
-      /<div class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/,
+      /<div\s+class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*"\s+data-dialog-body\s+use:scrollEdgeFade\s*>/,
     );
     expect(source).toMatch(
-      /overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/,
+      /overflow-y-auto scroll-py-8"\s+data-dialog-body\s+use:scrollEdgeFade\s*>\s*\{#each items as commit\b[^}]*\}/,
     );
   });
 });

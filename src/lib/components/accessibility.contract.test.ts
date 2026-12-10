@@ -40,7 +40,7 @@ describe("segmented-control semantics", () => {
     // Manvi's pane switcher was the other group here; its cards now live on
     // Overview, Remote and Settings, so it has no modes left to announce.
     const markdev = source("files/MarkDevViewer.svelte");
-    expect(markdev).toContain('class="gp-segmented" role="group" aria-label="Markdown view"');
+    expect(markdev).toMatch(/class="gp-segmented"\s+role="group"\s+aria-label="Markdown view"/);
     expect(markdev).toContain('aria-pressed={viewMode === "rendered"}');
     expect(markdev).toContain('aria-pressed={viewMode === "split"}');
     expect(markdev).toContain('aria-pressed={viewMode === "raw"}');

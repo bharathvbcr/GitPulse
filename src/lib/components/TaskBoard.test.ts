@@ -26,10 +26,10 @@ describe("TaskBoard source contracts", () => {
 
   it("lets the shared material paint the board instead of covering it with opaque local fills", () => {
     for (const selector of ["workbench", "search", "column-title", "card", "ghost"]) {
-      const rule = source.match(new RegExp(`\\.${selector}\\{([^}]*)\\}`))?.[1];
+      const rule = source.match(new RegExp(`\\.${selector}\\s*\\{([^}]*)\\}`))?.[1];
       expect(rule, `missing .${selector} rule`).toBeDefined();
       expect(rule, `.${selector} covers the shared material`).not.toMatch(
-        /(?:^|;)background(?:-color)?:/,
+        /(?:^|[;\n])\s*background(?:-color)?\s*:/,
       );
     }
   });

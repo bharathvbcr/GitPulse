@@ -135,8 +135,8 @@ describe("OperationBanner bisect controls", () => {
 describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, ConflictEditor, RebaseModal, MaviBridge, StatusBar", () => {
   it("wires DiffViewer keyboard staging, unviewed jump, editor launch, 4k notice, font-scaled ROW_HEIGHT, and review comments", () => {
     const source = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
-    expect(source).toContain(
-      'scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100))',
+    expect(source).toMatch(
+      /scaledRowHeight\(\s*rowHeight\("diff", \$densityStore\),\s*Math\.round\(\(\$interfaceStore\.uiFontScale \|\| 1\) \* 100\),?\s*\)/,
     );
     expect(source).toContain('lower === "s"');
     expect(source).toContain('lower === "u"');
@@ -163,7 +163,7 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain('"cmd_worktree_merge_batch"');
     expect(source).toContain("let batchVerifyInScratch = $state(true);");
     expect(source).toContain('label="Verify in scratch"');
-    expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
+    expect(source).toMatch(/\{\s*verifyInScratch:\s*batchVerifyInScratch,?\s*\}/);
   });
 
   it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {

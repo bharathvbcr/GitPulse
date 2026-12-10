@@ -119,7 +119,7 @@ describe("the panel's template", () => {
 
   it("renders the record's error as its own role=alert paragraph, not inside the line", () => {
     expect(source).toMatch(
-      /<p role="alert" data-testid="session-alerts-hook-record-error">\{misses\.error\}<\/p>/,
+      /<p\s+role="alert"\s+data-testid="session-alerts-hook-record-error">\s*\{misses\.error\}\s*<\/p>/,
     );
     expect(source).toMatch(/<p data-testid="session-alerts-hook-misses">\{misses\.line\}<\/p>/);
   });

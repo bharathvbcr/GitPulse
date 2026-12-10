@@ -29,8 +29,8 @@ describe("TaskManviAssist", () => {
     // that has to be running, Apple's about a Mac setting or a size limit.
     // Reporting Manvi's reason while Apple is selected would send the reader
     // to the wrong settings pane.
-    expect(source).toContain(
-      'error = gate ?? (engine === "apple" ? appleAsk.reason : fieldReason)',
+    expect(source).toMatch(
+      /error =\s*gate \?\?\s*\(engine === "apple" \? appleAsk\.reason : fieldReason\)/,
     );
   });
 
@@ -73,7 +73,7 @@ describe("TaskManviAssist", () => {
     // The on-device side reads the model's own state, never `appleAsk.ok`,
     // which is also false for an empty field selection.
     expect(source).toMatch(
-      /const noModel = \$derived\(\s*!disabled && !acting && !liveAttempt\s*&& \(engine === "apple" \? apple !== null && apple\.state !== "available" : !configPending && !manviReady\),/,
+      /const noModel = \$derived\(\s*!disabled\s*&&\s*!acting\s*&&\s*!liveAttempt\s*&&\s*\(engine === "apple"\s*\?\s*apple !== null && apple\.state !== "available"\s*:\s*!configPending && !manviReady\),/,
     );
   });
   // Compose copy on a new task and improve copy on a saved one are rendered
@@ -88,7 +88,7 @@ describe("TaskManviAssist", () => {
     // the review that shows the diff". This is the seam's shape: the only
     // things crossing it are the flash and the status.
     expect(source).toContain("onFlash?: (fields: EnhancementField[]) => void");
-    expect(source).toContain("$effect(() => { onFlash([...flash]); })");
+    expect(source).toMatch(/\$effect\(\(\) => \{\s*onFlash\(\[\.\.\.flash\]\);\s*\}\)/);
     expect(source).toContain(
       "onStatus?: (status: { state: string | null; uncertain: boolean }) => void",
     );
@@ -118,7 +118,7 @@ describe("TaskManviAssist", () => {
       /if \(method === "enhancements\.accept"\) \{[\s\S]*?flash = \[\.\.\.changed\]/,
     );
     expect(source).toContain("const changed = proposal.accepted_fields.filter(");
-    expect(source).toMatch(/flashTimer = setTimeout\(\(\) => \{ flash = \[\]; \}, 1600\)/);
+    expect(source).toMatch(/flashTimer = setTimeout\(\(\) => \{\s*flash = \[\];\s*\}, 1600\)/);
     // And exactly one function writes it.
     expect([...source.matchAll(/flash = \[\.\.\./g)]).toHaveLength(1);
   });
@@ -179,22 +179,24 @@ describe("TaskManviAssist", () => {
     // ft-0ff882a6: each one-second poll of a live suggestion also re-read the
     // history (two requests) whether or not anything changed.
     expect(source).toContain("if (!enhancementMoved(proposal, next)) return;");
-    expect(source).toContain("void follow(id); }, 2000)");
+    expect(source).toMatch(/void follow\(id\);\s*\}, 2000\)/);
     expect(source).toContain(
       "if (disposed || latestActive?.id !== id || !enhancementMoved(latestActive, next)) return;",
     );
     // Both loops stay on the visibility-aware timer.
     expect(source).not.toMatch(/\bsetInterval\(/);
-    expect(source).toContain("return createAdaptiveTimer(() => { void poll(id); }, 1000);");
-    expect(source).toContain(
-      "return createAdaptiveTimer(() => { if (!acting && !editing) void follow(id); }, 2000);",
+    expect(source).toMatch(
+      /return createAdaptiveTimer\(\(\) => \{\s*void poll\(id\);\s*\}, 1000\);/,
+    );
+    expect(source).toMatch(
+      /return createAdaptiveTimer\(\(\) => \{\s*if \(!acting && !editing\) void follow\(id\);\s*\}, 2000\);/,
     );
   });
 
   it("keeps typing in a revised suggestion from marking the task sheet dirty", () => {
     // The sheet marks itself dirty from any input inside its form, and dirty blocks Accept.
-    expect(source).toContain(
-      "<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea",
+    expect(source).toMatch(
+      /<label\s+oninput=\{\(event\) => event\.stopPropagation\(\)\}\s+onchange=\{\(event\) => event\.stopPropagation\(\)\}\s*>\s*Revised \{field\}\s*<textarea/,
     );
   });
 });

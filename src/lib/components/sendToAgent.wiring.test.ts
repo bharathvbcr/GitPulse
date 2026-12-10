@@ -24,7 +24,7 @@ describe("sending code to an agent: wiring that has no other test", () => {
 
   it("the panel's send reports a refusal to the caller, and inserts through the checked path", () => {
     expect(panel).toContain("insertChecked(reference, { focus: true })");
-    expect(panel).toContain("claimed.complete(reference ? sendReferenceToAgent(");
+    expect(panel).toMatch(/claimed\.complete\(\s*reference\s*\?\s*sendReferenceToAgent\(/);
   });
 
   it("the panel picks the recipient by the shared rule and publishes its sessions for the viewers' label", () => {
@@ -34,7 +34,7 @@ describe("sending code to an agent: wiring that has no other test", () => {
   });
 
   it("the viewer binds three chords: the key for the reference and the content, the physical key under Option for the tray", () => {
-    expect(code).toContain('e.altKey && !e.shiftKey && e.code === "KeyL"');
+    expect(code).toMatch(/e\.altKey\s*&&\s*!e\.shiftKey\s*&&\s*e\.code === "KeyL"/);
     expect(code).toMatch(/!e\.altKey && e\.shiftKey && e\.key\.toLowerCase\(\) === "l"/);
     expect(code).toMatch(/!e\.altKey && !e\.shiftKey && e\.key\.toLowerCase\(\) === "l"/);
   });
@@ -43,8 +43,8 @@ describe("sending code to an agent: wiring that has no other test", () => {
     expect(code).toContain("lines: rawLines.slice(selectionRange.lo - 1, selectionRange.hi)");
     // The shared document's draft decides when the host supplies one (a draft
     // typed in the other view counts); otherwise the viewer's own editor does.
-    expect(code).toContain(
-      "unsaved: draftContent !== null ? draftContent !== editBaseline : isEditing && editDraft !== editBaseline",
+    expect(code).toMatch(
+      /unsaved:\s*draftContent !== null\s*\?\s*draftContent !== editBaseline\s*:\s*isEditing && editDraft !== editBaseline/,
     );
   });
 

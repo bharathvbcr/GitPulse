@@ -16,18 +16,18 @@ describe("ProductTour scroll edge", () => {
   it("scrolls the body, not the card, and fades the body's clipped edge", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../../ui/scrollEdgeFade";');
     expect(source).toMatch(
-      /<div class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/,
+      /<div\s+class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*"\s+data-dialog-body\s+use:scrollEdgeFade\s*>/,
     );
     expect(source).toMatch(/\.tour-card \{[^}]*overflow: hidden;/);
     expect(source).not.toMatch(/\.tour-card \{[^}]*overflow: auto;/);
   });
 
   it("keeps the heading on the type scale and names surfaces as proper nouns", () => {
-    expect(source).toMatch(/<h1 id="product-tour-title"[^>]*class="text-lg /);
+    expect(source).toMatch(/<h1\s+id="product-tour-title"[^>]*class="text-lg /);
     expect(source).not.toMatch(/\btext-xl\b/);
-    expect(source).toContain(">Open Tasks</button>");
-    expect(source).toContain(">Open Settings</button>");
-    expect(source).toContain(">Open Privacy &amp; Permissions</button>");
+    expect(source).toMatch(/>\s*Open Tasks\s*<\/button>/);
+    expect(source).toMatch(/>\s*Open Settings\s*<\/button>/);
+    expect(source).toMatch(/>\s*Open Privacy &amp; Permissions\s*<\/button>/);
   });
 
   it("covers all 9 steps with interactive chapter pills", () => {

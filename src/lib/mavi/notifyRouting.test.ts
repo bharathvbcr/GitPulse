@@ -124,7 +124,7 @@ describe("the approval card in a Bypass thread", () => {
       props: { tool: rm, root: "/repo", onAnswer, bypass: true },
     });
     expect(body).toContain("data-bypass-note");
-    expect(body).toContain("some of its own safety checks stay on in Bypass");
+    expect(body.replace(/\s+/g, " ")).toContain("some of its own safety checks stay on in Bypass");
   });
 
   it("says nothing of Bypass outside it, or on a question", () => {

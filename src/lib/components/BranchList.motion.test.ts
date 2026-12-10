@@ -83,8 +83,8 @@ describe("BranchList hover motion", () => {
     }
     // Branch and tag rows both take their surface from the one owner.
     expect(markup).toContain("{rowSurface(branch.is_current, selected, isRowSelected)}");
-    expect(markup).toContain(
-      "{rowSurface(false, $filterStore.selectedBranch === row.tag.name, isRowSelected)}",
+    expect(markup).toMatch(
+      /\{rowSurface\(\s*false,\s*\$filterStore\.selectedBranch === row\.tag\.name,\s*isRowSelected,?\s*\)\}/,
     );
   });
 

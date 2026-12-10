@@ -306,13 +306,16 @@ describe("ConflictEditor custom draft lifecycle", () => {
     for (const label of ["Accept all current (ours)", "Accept all incoming (theirs)"]) {
       expect(openingTagContaining("button", label), label).toContain("disabled={isSaving}");
     }
-    expect(source).toContain("<ConflictComparison {chunk} disabled={isSaving}");
+    expect(source).toMatch(/<ConflictComparison\s+\{chunk\}\s+disabled=\{isSaving\}/);
     const comparison = readFileSync(
       new URL("./ConflictComparison.svelte", import.meta.url),
       "utf8",
     );
-    expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === accept}");
-    expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === both}");
+    const flatComparison = comparison.replace(/\s+/g, " ");
+    expect(flatComparison).toContain(
+      "<button {disabled} aria-pressed={chunk.resolution === accept}",
+    );
+    expect(flatComparison).toContain("<button {disabled} aria-pressed={chunk.resolution === both}");
     expect(openingTagContaining("textarea", "Type the exact content this conflict")).toContain(
       "disabled={isSaving}",
     );
@@ -356,7 +359,7 @@ describe("ConflictEditor materials", () => {
     expect(menu).not.toMatch(/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-/);
     // The custom resolution box is the shared multi-line field; its macOS glass
     // fill comes from the same owner rule as the select below.
-    expect(source).toMatch(/<textarea class="gp-field-multi"/);
+    expect(source).toMatch(/<textarea\s+class="gp-field-multi"/);
     const box = source.match(/\btextarea \{([^}]*)\}/)?.[1] ?? "";
     expect(box).not.toMatch(/background(?:-color)?:|border(?:-radius)?:/);
     expect(appCss).toMatch(

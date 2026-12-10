@@ -38,7 +38,7 @@ describe("LocalModelServers", () => {
     const usable = functionBody(source, "usable");
     expect(usable).toContain("!model.capabilities_known || model.supports_completion");
     // Three states: unknown is never rendered as "no tools".
-    expect(source).toContain('!model.capabilities_known ? "unknown"');
+    expect(source.replace(/\s+/g, " ")).toContain('!model.capabilities_known ? "unknown"');
   });
 
   it("prefers the pinned model over discovery when marking the selection", () => {

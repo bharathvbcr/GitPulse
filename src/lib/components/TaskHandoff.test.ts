@@ -36,8 +36,8 @@ describe("the agent handoff has one implementation", () => {
     // rather than launching.
     expect(form).toContain("HOST_PRESSURE_REFUSAL");
     expect(form).toContain("refusedByPressure");
-    expect(form).toContain(">Try again</button>");
-    expect(form).toContain(">Admit anyway</button>");
+    expect(form).toMatch(/>\s*Try again\s*<\/button>/);
+    expect(form).toMatch(/>\s*Admit anyway\s*<\/button>/);
     expect(form).toMatch(
       /await admitAnyway\(\);\s*\} catch \(cause\) \{\s*error = explainError\(cause\);\s*return;/,
     );
@@ -116,12 +116,12 @@ describe("the agent handoff has one implementation", () => {
       expect(form).toContain(`modelOverrideChoices(settings.provider, "${field}")`);
     }
     expect(form).toMatch(
-      /<select class="gp-select" aria-label="Model"[\s\S]*?\{#each choices as id \(id\)\}/,
+      /<select\s+class="gp-select"\s+aria-label="Model"[\s\S]*?\{#each choices as id \(id\)\}/,
     );
     expect(form).toMatch(
-      /<select class="gp-select" aria-label="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/,
+      /<select\s+class="gp-select"\s+aria-label="Advisor model"[\s\S]*?\{#each choices as id \(id\)\}/,
     );
-    expect(form).toMatch(/\{:else\}\s*<input class="gp-field" aria-label="Model"/);
+    expect(form).toMatch(/\{:else\}\s*<input\s+class="gp-field"\s+aria-label="Model"/);
   });
 
   it("sends the sheet's key and button through one guard that refuses after a preparation", () => {
@@ -132,7 +132,9 @@ describe("the agent handoff has one implementation", () => {
       /function launch\(\)\s*\{\s*if \(prepared \|\| busy \|\| !gate\.ok\) return;/,
     );
     expect(sheet.match(/form\?\.launch\(\)/g)).toHaveLength(1);
-    expect(sheet).toContain('event.key === "Enter") { event.preventDefault(); launch(); }');
+    expect(sheet).toMatch(
+      /event\.key === "Enter"\)\s*\{\s*event\.preventDefault\(\);\s*launch\(\);\s*\}/,
+    );
     expect(sheet).toContain("onclick={launch}");
   });
 
@@ -142,7 +144,7 @@ describe("the agent handoff has one implementation", () => {
     // reads with no bound. Close, Escape and Done must not wait on that.
     expect(sheet).toContain("const closable = $derived(!busy || prepared);");
     expect(sheet).toContain('event.key === "Escape" && closable)');
-    expect(sheet).toContain('aria-label="Close agent handoff" disabled={!closable}');
+    expect(sheet).toMatch(/aria-label="Close agent handoff"\s+disabled=\{!closable\}/);
     expect(sheet).toMatch(/\{#if prepared\}\s*<span class="meta gate">/);
     expect(sheet).not.toContain("{#if prepared && !busy}");
   });
@@ -177,7 +179,7 @@ describe("the agent handoff has one implementation", () => {
       handler.indexOf("if (disposed) return;"),
     );
     // The way out is deliberate and says what it cannot know.
-    expect(form).toContain("onclick={discard}>Discard it</button>");
+    expect(form).toMatch(/onclick=\{discard\}\s*>\s*Discard it\s*<\/button>/);
     expect(form).toMatch(
       /function discard\(\) \{\s*if \(!pending \|\| busy\) return;\s*releasePendingPreparation\(pending\.task_id, pending\.id\);/,
     );
@@ -230,8 +232,8 @@ describe("the agent handoff has one implementation", () => {
     // One named exception: Discard is the way out of the lock, so it is
     // usable exactly while the lock holds, and refused only mid-request.
     const discard =
-      '<button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>';
-    expect(form).toContain(discard);
+      /<button\s+type="button"\s+class="gp-btn discard"\s+data-size="sm"\s+disabled=\{busy\}\s+onclick=\{discard\}\s*>\s*Discard it\s*<\/button>/;
+    expect(form).toMatch(discard);
     const markup = form.slice(form.indexOf("</script>")).replace(discard, "");
     const gates = markup.match(/\sdisabled=\{[^}]*\}/g) ?? [];
     expect(gates.length).toBeGreaterThanOrEqual(9);
@@ -239,7 +241,7 @@ describe("the agent handoff has one implementation", () => {
   });
 
   it("publishes a prepared run before anything that can fail afterwards", () => {
-    const launch = form.slice(form.indexOf("const run = await bounded(prepareTaskRun"));
+    const launch = form.slice(form.search(/const run = await bounded\(\s*prepareTaskRun/));
     expect(launch.indexOf("onPrepared?.(run)")).toBeGreaterThan(-1);
     expect(launch.indexOf("onPrepared?.(run)")).toBeLessThan(launch.indexOf("await starting"));
     // An accepted attempt is started before anything asks whether this form
@@ -267,8 +269,8 @@ describe("the agent handoff has one implementation", () => {
     // (sanitizeHandoff). What only the source shows: the form does not store
     // the handoff itself, and the owner downgrades before it stores.
     expect(form).not.toContain("setTaskHandoff");
-    expect(owner).toContain(
-      'deps.remember(settings.permission === "bypass" ? { ...settings, permission: defaultHandoff().permission } : settings);',
+    expect(owner).toMatch(
+      /deps\.remember\(\s*settings\.permission === "bypass"\s*\?\s*\{ \.\.\.settings, permission: defaultHandoff\(\)\.permission \}\s*:\s*settings,?\s*\);/,
     );
   });
   it("shows the run before the form once one is live", () => {
@@ -283,8 +285,8 @@ describe("the agent handoff has one implementation", () => {
       "const rows = allRuns.filter((run) => runHoldsCheckout(run, clock)).map(monitor);",
     );
     expect(panel).toContain("const live = $derived(monitored.map((row) => row.run));");
-    expect(panel).toContain(
-      "const ended = $derived(allRuns.filter((run) => !runHoldsCheckout(run, clock))",
+    expect(panel).toMatch(
+      /const ended = \$derived\(\s*allRuns\s*\.filter\(\(run\) => !runHoldsCheckout\(run, clock\)\)/,
     );
     expect(panel).not.toMatch(/LIVE\.includes/);
     // Open by default only for a task whose history has been read and has
@@ -294,7 +296,7 @@ describe("the agent handoff has one implementation", () => {
     );
     // Tailwind preflight's `[hidden]` has zero specificity; without this the
     // fold would be decorative and the form would stay on screen.
-    expect(panel).toContain("#task-agent-launch[hidden]{display:none}");
+    expect(panel).toMatch(/#task-agent-launch\[hidden\]\s*\{\s*display:\s*none;?\s*\}/);
   });
 
   it("keeps polling scoped to runs that still hold a checkout, by the shared helper", () => {
@@ -326,8 +328,8 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain('data-testid="handoff-keep-warm"');
     expect(form).toContain("Keep session warm for follow-ups");
     expect(form).toContain("choose({ keepWarm:");
-    expect(form).toContain(
-      'settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });',
+    expect(form).toMatch(
+      /settings = reconcileHandoff\(\{\s*provider: pending\.provider,\s*kind: pending\.kind \?\? "external_terminal",\s*permission: pending\.permission_mode,\s*keepWarm: settings\.keepWarm,?\s*\}\);/,
     );
   });
 });

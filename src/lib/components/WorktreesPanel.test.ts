@@ -53,7 +53,7 @@ describe("WorktreesPanel agent worktree affordances", () => {
   it("reads task bindings through the shared bounded reader, not one at a time", () => {
     // A serial loop made each worktree wait for the previous one's
     // repository check and ledger lookup.
-    expect(source).toContain("loadWorktreeTasks(invoke, repo,");
+    expect(source).toMatch(/loadWorktreeTasks\(\s*invoke,\s*repo,/);
     expect(source).not.toContain('await invoke<string | null>("cmd_worktree_task"');
   });
 
@@ -71,8 +71,8 @@ describe("WorktreesPanel agent worktree affordances", () => {
   it("labels the agent chip for a person, and a GitPulse task worktree as one", () => {
     // The chip used to print the raw directory name, so GitPulse's own task
     // worktrees read as an agent called "gitpulse".
-    expect(source).toContain("{agentKindLabel(kind)}</span>");
-    expect(source).toContain("isGitPulseLane(kind) ? 'Waylode task worktree'");
+    expect(source).toMatch(/\{agentKindLabel\(kind\)\}\s*<\/span>/);
+    expect(source).toMatch(/isGitPulseLane\(kind\)\s*\?\s*["']Waylode task worktree["']/);
     expect(source).not.toContain("Agent session ");
     expect(source).toContain("Agent worktree (");
   });
@@ -108,7 +108,7 @@ describe("WorktreesPanel controls say what they do", () => {
     expect(source).not.toContain("in a new tab");
     expect(source).toContain('title={hasOpenTab(wt) ? "Show tab" : "Open"}');
     expect(source).toMatch(
-      /hasOpenTab = \$derived\(\(wt: WorktreeInfo\) =>\s*\$repoStore\.openTabs\.some\(\(tab\) => sameRepo\(tab\.path, wt\.path/,
+      /hasOpenTab = \$derived\(\(wt: WorktreeInfo\) =>\s*\$repoStore\.openTabs\.some\(\(tab\) =>\s*sameRepo\(tab\.path, wt\.path/,
     );
   });
 
@@ -116,7 +116,7 @@ describe("WorktreesPanel controls say what they do", () => {
     expect(source).not.toContain("Click GitMerge icon again");
     expect(source).not.toContain("Click again to confirm merge");
     expect(source.match(/again to confirm/g)?.length).toBe(1);
-    expect(source).toContain("Press merge again to confirm.");
+    expect(source.replace(/\s+/g, " ")).toContain("Press merge again to confirm.");
   });
 
   it("explains an empty list and offers the next step", () => {
@@ -178,7 +178,7 @@ describe("WorktreesPanel removal safety", () => {
     );
     expect(fn).toMatch(/repoStore\.worktreeMergeTeardown\([\s\S]*?expectedTip: wt\.head/);
     // The tab goes only with a worktree the teardown removed.
-    expect(fn).toMatch(/merged\.worktree_removed \? \$repoStore\.openTabs\.find/);
+    expect(fn).toMatch(/merged\.worktree_removed\s*\?\s*\$repoStore\.openTabs\.find/);
     expect(fn).toContain('worktreeSetupNotices(merged, "merge")');
   });
 
@@ -197,7 +197,7 @@ describe("WorktreesPanel removal safety", () => {
     expect(fn).not.toContain("squash: mergeSquash");
     expect(fn).toContain("mergeSquash = squashesByDefault(wt.branch)");
     const armed = source.slice(source.indexOf("{#if mergeConfirmPath === wt.path}"));
-    expect(armed.slice(0, 1200)).toContain("Press merge again to confirm.");
+    expect(armed.slice(0, 1400).replace(/\s+/g, " ")).toContain("Press merge again to confirm.");
     expect(armed.slice(0, 1200)).toContain("checked={mergeSquash}");
     expect(armed.slice(0, 1200)).toContain("Squash into one commit");
   });

@@ -52,7 +52,7 @@ describe("GithubAlertsSection — a failed fetch is not a missing CLI", () => {
       text.indexOf("{:else if report.error}"),
     );
     expect(unchecked).toContain("Not checked");
-    expect(unchecked).toContain("not the same as there being none");
+    expect(unchecked.replace(/\s+/g, " ")).toContain("not the same as there being none");
   });
 
   it("takes the wire types rather than redeclaring their shape", () => {

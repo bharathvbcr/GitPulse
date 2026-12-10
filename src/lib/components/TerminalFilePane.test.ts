@@ -133,8 +133,8 @@ describe("TerminalFilePane contracts", () => {
       source.indexOf("export function handleViewChord(event: KeyboardEvent): boolean"),
       source.indexOf("onDestroy(() =>"),
     );
-    expect(chord).toContain(
-      'isCommitSearchChord(event) && triggerFileSearch(paneRoot, "find", extractSelectionSeed(null, paneRoot))',
+    expect(chord).toMatch(
+      /isCommitSearchChord\(event\)\s*&&\s*triggerFileSearch\(\s*paneRoot,\s*"find",\s*extractSelectionSeed\(null, paneRoot\),?\s*\)/,
     );
     expect(chord).toContain('triggerFileSearch(paneRoot, "line")');
     expect(chord).toContain('el.addEventListener("keydown", onKeydown)');
@@ -160,7 +160,9 @@ describe("TerminalFilePane contracts", () => {
       "onclick={onOpenExplorerPage}",
     );
     // The terminal hands its host's page owner straight through.
-    expect(panelSource).toContain("onOpenExplorerPage={onOpenExplorerPage}");
+    expect(panelSource).toMatch(
+      /(?:onOpenExplorerPage=\{onOpenExplorerPage\}|\{onOpenExplorerPage\})/,
+    );
   });
 
   it("exits diff mode once per HTML preview or split open request nonce without locking Diff out", () => {
@@ -195,14 +197,14 @@ describe("TerminalFilePane contracts", () => {
     expect(body).not.toContain('data-testid="terminal-file-pane-explorer-toggle"');
     expect(body).toContain('aria-label="Copy full path"');
 
-    expect(source).toContain(
-      "loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode })",
+    expect(source).toMatch(
+      /loadDocument\(\s*repoPath,\s*target,\s*\{\s*force,\s*remount,\s*folderMode: useFolderMode,?\s*\},?\s*\)/,
     );
-    expect(source).toContain(
-      "loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode })",
+    expect(source).toMatch(
+      /loadDocument\(\s*repoPath,\s*fallbackPath,\s*\{\s*force,\s*folderMode: useFolderMode,?\s*\},?\s*\)/,
     );
     expect(source).toContain("if (effectiveFolderMode || !repoPath || !targetPath)");
-    expect(source).toContain("if (inFolderMode || !repo || !targetPath");
+    expect(source).toMatch(/if \(\s*inFolderMode \|\|\s*!repo \|\|\s*!targetPath/);
     expect(source).toContain("{#if explorerOpen && onscreen && !effectiveFolderMode}");
     expect(source).toContain("readOnly={isReadOnly}");
     expect(source).toContain("folderMode={effectiveFolderMode}");

@@ -166,9 +166,11 @@ describe("a fetch-all sweep", () => {
   it("still names every failure and skip in the panel, and announces the summary", () => {
     expect(source).toContain('report.results.filter((r) => r.status !== "ok")');
     expect(source).toContain("{result.error ?? result.reason}");
-    expect(source).toContain("data-tone={result.status === 'failed' ? 'danger' : 'warn'}");
     expect(source).toMatch(
-      /<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">\{sweepLine \?\? ""\}<\/span>/,
+      /data-tone=\{result\.status === ["']failed["'] \? ["']danger["'] : ["']warn["']\}/,
+    );
+    expect(source).toMatch(
+      /<span class="sr-only" role="status" aria-live="polite" aria-atomic="true">\s*\{sweepLine \?\? ""\}\s*<\/span>/,
     );
   });
 

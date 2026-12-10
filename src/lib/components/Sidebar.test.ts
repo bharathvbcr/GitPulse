@@ -159,7 +159,7 @@ describe("Sidebar collapse toggle", () => {
 
   it("shows the dirty-file badge with warn emphasis on the collapsed rail", () => {
     expect(source).toContain("{dirtyCount}");
-    expect(source).toMatch(/dirtyCount > 0\s*\?\s*'bg-warn\/15 text-warn/);
+    expect(source).toMatch(/dirtyCount >\s*0\s*\?\s*["']bg-warn\/15 text-warn/);
   });
 });
 
@@ -333,7 +333,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("styles conflicted paths warn-semibold in both lists via one helper", () => {
-    const uses = source.match(/pathClass\(f\.is_conflicted\)/g) ?? [];
+    const uses = source.match(/pathClass\(\s*f\.is_conflicted,?\s*\)/g) ?? [];
     expect(uses.length).toBe(2);
     expect(source).toContain('return conflicted ? "text-warn font-semibold" : "text-textPrimary";');
   });
@@ -422,8 +422,8 @@ describe("Sidebar change lists", () => {
     // ...and hands the dock the checkout it moved, so the dock shows that tree.
     expect(explorerPaneSource).toContain("requestDockExplorer(effectiveRepoPath);");
     // A focus request made while this lazy pane was loading is still answered.
-    expect(explorerPaneSource).toContain(
-      "isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1",
+    expect(explorerPaneSource).toMatch(
+      /isFreshExplorerRequest\(\$sidebarExplorerFocusRequest\)\s*\?\s*-1/,
     );
     // The dock hands focus to this tree rather than open a second one.
     expect(explorerPaneSource).toContain("$sidebarExplorerFocusRequest");

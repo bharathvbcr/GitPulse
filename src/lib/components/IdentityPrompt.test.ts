@@ -37,7 +37,7 @@ describe("IdentityPrompt initial focus", () => {
     expect(mount).toContain("const shownWith = document.activeElement;");
     expect(mount).toContain("!focusUnmoved(shownWith, document.activeElement)");
     expect(mount).toContain('firstEmptyField(name, email) === "name" ? nameEl : emailEl');
-    expect(mount).toContain("focus({ preventScroll: true })");
+    expect(mount).toMatch(/focus\(\{\s*preventScroll:\s*true,?\s*\}\)/);
   });
 
   it("takes focus only if the user has not moved it since the prompt appeared", () => {

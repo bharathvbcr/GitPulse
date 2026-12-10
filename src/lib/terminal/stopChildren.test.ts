@@ -51,6 +51,6 @@ describe("Stop children call site", () => {
     expect(close).toBeGreaterThan(ask);
     expect(body).toContain("destructive: true");
     expect(body).toContain("stopChildrenQuestion(");
-    expect(body).toMatch(/if \(!\(await askConfirm\([^\n]*\)\)\) return;/);
+    expect(body).toMatch(/if\s*\(\s*!\(await askConfirm\([\s\S]*?\)\)\s*\)\s*return;/);
   });
 });

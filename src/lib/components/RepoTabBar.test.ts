@@ -45,8 +45,8 @@ describe("RepoTabBar", () => {
     expect(tasks).toBeGreaterThan(agents);
     // Below 1100px the label gives way to icon plus badge, so the count must
     // live in the name: the badge is aria-hidden.
-    expect(source).toContain(
-      'aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}',
+    expect(source).toMatch(
+      /aria-label=\{surfaceCount > 0\s*\?\s*`\$\{spec\.label\}, \$\{surfaceCount\} \$\{spec\.countNoun \?\? ""\}`\.trim\(\)\s*:\s*spec\.label\}/,
     );
   });
 
@@ -82,10 +82,7 @@ describe("RepoTabBar", () => {
     expect(zoneTag).toContain("data-tauri-drag-region");
     // The gap is marked by the same hairline as the surfaces/repositories
     // break, and the hairline takes no pointer events so the zone still drags.
-    const rule = source.slice(
-      source.indexOf("data-drag-zone>", zone),
-      source.indexOf("</div>", zone),
-    );
+    const rule = source.slice(source.indexOf(">", zone), source.indexOf("</div>", zone));
     expect(rule).toMatch(/class="gp-separator pointer-events-none[^"]*"[^>]*data-drag-zone-rule/);
     const openTag = source.slice(
       source.lastIndexOf("<button", open),
@@ -641,7 +638,7 @@ describe("RepoTabBar", () => {
       }
       // Joining a group is a submenu row (with its arrow) that swaps in the
       // group picker page, not a prompt; its own rows live in RepoGroupPicker.
-      expect(tabMenu.match(/data-group-submenu aria-haspopup="menu"/g)?.length).toBe(2);
+      expect(tabMenu.match(/data-group-submenu\s+aria-haspopup="menu"/g)?.length).toBe(2);
       expect(tabMenu).toContain("<RepoGroupPicker");
       expect(tabMenu).not.toContain("Add to group…");
       expect(tabMenu).not.toContain("Change group…");

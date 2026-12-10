@@ -66,7 +66,7 @@ describe("SessionNotificationBridge branding and compilation", () => {
     });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
     expect(source).toMatch(/import Logo from "\.\/Logo\.svelte";/);
-    expect(source).toMatch(/aria-hidden="true"[^>]*><Logo\b/);
+    expect(source).toMatch(/aria-hidden="true"[^>]*>\s*<Logo\b/);
   });
 
   it("renders nothing when no notice is active", () => {

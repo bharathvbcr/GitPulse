@@ -121,10 +121,11 @@ describe("BlastRadiusPanel expanded disclosure", () => {
       },
       true,
     );
-    expect(body).toContain("Not in the index");
-    expect(body).toContain("src/ghost.ts");
-    expect(body).toContain("partial answer");
-    expect(body).toContain("refused layered impact");
+    const flatBody = body.replace(/\s+/g, " ");
+    expect(flatBody).toContain("Not in the index");
+    expect(flatBody).toContain("src/ghost.ts");
+    expect(flatBody).toContain("partial answer");
+    expect(flatBody).toContain("refused layered impact");
   });
 
   it("shows a loading state rather than an empty frame", () => {

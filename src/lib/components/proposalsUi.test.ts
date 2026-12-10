@@ -94,7 +94,7 @@ describe("TaskRefine renders", () => {
     // reached the form disabled Apply the moment it was ticked, so a split could
     // never be applied from the sheet.
     const editor = readFileSync(join(here, "TaskEditor.svelte"), "utf8");
-    const editorForm = /<form id="task-editor-form-[\s\S]*?\n\s*>/.exec(editor)?.[0] ?? "";
+    const editorForm = /<form[\s\S]*?id="task-editor-form-[\s\S]*?\n\s*>/.exec(editor)?.[0] ?? "";
     expect(editorForm).toMatch(/onchange=\{markDirty\}/);
     // The handler's one exemption is a staging box marked data-ephemeral; every
     // other change, a refine checkbox included, would still mark the sheet.
@@ -103,7 +103,7 @@ describe("TaskRefine renders", () => {
     expect(markDirty).toMatch(/closest\("\[data-ephemeral\]"\)\) return;\s*dirty = true;/);
     expect(readFileSync(join(here, "TaskRefine.svelte"), "utf8")).not.toMatch(/data-ephemeral/);
     const root =
-      /^<section class="refine".*$/m.exec(
+      /^<section\s+class="refine"[\s\S]*?\n>/m.exec(
         readFileSync(join(here, "TaskRefine.svelte"), "utf8"),
       )?.[0] ?? "";
     expect(root).toMatch(/oninput=\{\(event\) => event\.stopPropagation\(\)\}/);

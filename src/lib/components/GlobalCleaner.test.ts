@@ -103,9 +103,10 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
     expect(section).not.toMatch(/<button|onclick|Checkbox/);
     expect(source).toContain("could not be checked");
     expect(source).toContain('row.path.startsWith("/")');
-    expect(source).toContain("not limited to the roots above");
-    expect(source).toContain("folders that newly match since your inspection are included");
-    expect(source).toContain("approval lapses 30 days");
+    const flat = source.replace(/\s+/g, " ");
+    expect(flat).toContain("not limited to the roots above");
+    expect(flat).toContain("folders that newly match since your inspection are included");
+    expect(flat).toContain("approval lapses 30 days");
   });
 
   it("warns that no run uses a scope until the saved set was previewed", () => {
@@ -115,9 +116,11 @@ describe("GlobalCleaner reclaim scopes and clone budget", () => {
   });
 
   it("saves scopes and the clone budget through the draft, edited and cmd_cleaner_save flow", () => {
-    expect(source).toContain("draft.scopes = { ...scopesOf(draft), [key]: value }; edited();");
-    expect(source).toContain(
-      "draft.clone_budget = { ...cloneBudgetOf(draft), [key]: value }; edited();",
+    expect(source).toMatch(
+      /draft\.scopes = \{ \.\.\.scopesOf\(draft\), \[key\]: value \};\s*edited\(\);/,
+    );
+    expect(source).toMatch(
+      /draft\.clone_budget = \{ \.\.\.cloneBudgetOf\(draft\), \[key\]: value \};\s*edited\(\);/,
     );
     expect(source).toContain('invoke<CleanerState>("cmd_cleaner_save", { config })');
   });

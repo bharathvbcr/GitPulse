@@ -273,7 +273,7 @@ describe("CodeGraphCanvas globe, focus and design-rule pins", () => {
     expect(source).toContain("const globeActive = $derived(globeOn && globeAvailable);");
     // The sphere layout runs only while the globe is showing.
     expect(source).toMatch(
-      /unitPoints = \$derived\.by\(\(\) => globeActive \? layoutOnSphere\(model\) : \[\]\)/,
+      /unitPoints = \$derived\.by\(\(\) =>\s*\(?globeActive \? layoutOnSphere\(model\) : \[\]\)?,?\s*\)/,
     );
   });
 

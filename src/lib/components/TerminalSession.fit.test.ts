@@ -73,7 +73,10 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
       source.indexOf("function clearMatchFromFindBar"),
     );
     expect(body).toContain("revealPin.suspend()");
-    expect(body).not.toMatch(/^\s*revealPin\.gesture\(\);/m);
+    expect(body).toMatch(
+      /if \(cleared \|\| offscreen \|\| term\?\.buffer\.active\.viewportY !== viewportBefore\)\s+revealPin\.gesture\(\);/,
+    );
+    expect(body.match(/revealPin\.gesture\(\);/g)?.length).toBe(1);
     expect(body).toContain("resumePin()");
   });
 
@@ -100,7 +103,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   it("measures again when the display's pixel ratio changes, then clears the glyph atlas and reports the new cell size", () => {
     expect(source).toContain("watchDevicePixelRatio(");
     expect(source).toMatch(
-      /fits\.settle\(\(\) => \{ if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\); cellSizeWatch\(\); \}, "dpr"\)/,
+      /fits\.settle\(\(\) => \{\s*if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\);\s*cellSizeWatch\(\);\s*\}, "dpr"\)/,
     );
   });
 });
@@ -183,8 +186,8 @@ describe("TerminalSession fit: one show is one resize", () => {
   });
 
   it("does not fit inside the swap reveal causes; reveal fits once, after it", () => {
-    expect(source).toContain(
-      'if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap")',
+    expect(source).toMatch(
+      /if \(\s*!revealingGpu\s*&&\s*fitActionForRendererChange\(state, previous, transient, onscreen\) === "refit"\s*\)\s*fitNow\("swap"\)/,
     );
     expect(revealBody()).toContain("revealingGpu = true");
   });

@@ -46,7 +46,7 @@ describe("TerminalSession: transient rows do not take height from the grid", () 
   });
 
   it("keeps the find bar a search landmark and the notes live regions", () => {
-    expect(template).toContain('role="search" aria-label="Find in terminal"');
+    expect(template).toMatch(/role="search"\s+aria-label="Find in terminal"/);
     expect(
       template.slice(template.indexOf("{#if warning}"), template.indexOf("{#if slowInput}")),
     ).toContain('role="status"');

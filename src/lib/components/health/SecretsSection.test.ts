@@ -12,7 +12,7 @@ const panel = readFileSync(join(here, "..", "HealthPanel.svelte"), "utf8");
 
 describe("SecretsSection", () => {
   it("invokes the secrets scan command and never asks for secret fields", () => {
-    expect(source).toContain('invoke<unknown>("cmd_scan_secrets"');
+    expect(source).toMatch(/invoke<unknown>\(\s*"cmd_scan_secrets"/);
     expect(source).toContain("parseSecretsReport");
     // Kingfisher's matched context is its `snippet` field. The section uses
     // Svelte's `{#snippet}` blocks (HealthSection takes its actions as one),
@@ -86,8 +86,8 @@ describe("SecretsSection", () => {
   it("names the engines and asks Kingfisher for a second opinion only on a click", () => {
     // An automatic scan sends no `secondOpinion` argument; the Rescan click
     // sends it, and there is no second button for the same thing.
-    expect(source).toContain(
-      'invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath })',
+    expect(source).toMatch(
+      /invoke<unknown>\(\s*"cmd_scan_secrets",\s*secondOpinion \? \{ repoPath, secondOpinion: true \} : \{ repoPath \},?\s*\)/,
     );
     expect(source).toContain("onclick={() => scan(undefined, true)}");
     expect(source).not.toContain("Deep scan with Kingfisher");

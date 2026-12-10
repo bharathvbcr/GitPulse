@@ -34,7 +34,9 @@ describe("onboarding integration and native permission purposes", () => {
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
     expect(gate).toContain("onMount(() => tour.initialize());");
     expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
-    expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
+    expect(app).toMatch(
+      /<ProductTour\s+onOpenRepository=\{\(\) => repoStore\.pickAndOpenRepo\(\)\}/,
+    );
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
     expect(app).toContain("onTasks={() => interfaceStore.setTasksOpen(true)}");

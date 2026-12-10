@@ -77,8 +77,8 @@ describe("Stack merged into Overview", () => {
     const snippetBody = workSource.slice(snippetStart, snippetEnd);
     expect(snippetBody).toContain("aria-expanded={open}");
     expect(snippetBody).toContain("onclick={toggle}");
-    expect(workSource).toContain(
-      '{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), "Branch chains and stacked diffs")}',
+    expect(workSource).toMatch(
+      /\{@render detailToggle\(\s*showStackDetail,\s*\(\) => \(showStackDetail = !showStackDetail\),\s*"Branch chains and stacked diffs",?\s*\)\}/,
     );
     expect(workSource).toContain("{#if showStackDetail}");
     expect(workSource.indexOf("{@render detailToggle(showStackDetail,")).toBeLessThan(
@@ -88,9 +88,9 @@ describe("Stack merged into Overview", () => {
 
   it("mounts <LazyView load={loadStack}> strictly inside the {#if showStackDetail} block", () => {
     const toggleCall =
-      '{@render detailToggle(showStackDetail, () => (showStackDetail = !showStackDetail), "Branch chains and stacked diffs")}';
+      /\{@render detailToggle\(\s*showStackDetail,\s*\(\) => \(showStackDetail = !showStackDetail\),\s*"Branch chains and stacked diffs",?\s*\)\}/;
     const ifOpen = "{#if showStackDetail}";
-    const toggleIdx = workSource.indexOf(toggleCall);
+    const toggleIdx = workSource.search(toggleCall);
     const ifIdx = workSource.indexOf(ifOpen);
     expect(toggleIdx).toBeGreaterThan(-1);
     expect(ifIdx).toBeGreaterThan(toggleIdx);

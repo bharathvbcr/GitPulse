@@ -110,6 +110,6 @@ describe("the conflict editor's door", () => {
     expect(effect.indexOf("takeConflictsFocus();")).toBeLessThan(
       effect.indexOf("if (!showEditor) return;"),
     );
-    expect(pane).toMatch(/<section id=\{WORK_CONFLICTS_ID\} tabindex="-1"/);
+    expect(pane).toMatch(/<section\s+id=\{WORK_CONFLICTS_ID\}\s+tabindex="-1"/);
   });
 });

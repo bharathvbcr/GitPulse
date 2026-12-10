@@ -196,7 +196,7 @@ describe("TerminalPanel session ownership", () => {
 
 describe("TerminalPanel dock sections", () => {
   it("derives the pane mode from the section, so Agents and Console both take the panes off screen", () => {
-    expect(source).toContain("let section = $state<DockSection>(untrack(() => {");
+    expect(source).toMatch(/let section = \$state<DockSection>\(\s*untrack\(\(\) => \{/);
     // A dock saved in the old Files section opens in Shell with the Explorer showing.
     const init = source.slice(
       source.indexOf("let section = $state<DockSection>"),
@@ -205,8 +205,8 @@ describe("TerminalPanel dock sections", () => {
     expect(init).toContain('if (saved !== "files") return saved;');
     expect(init).toContain("terminalExplorerSidebar.setOpen(true);");
     expect(init).toContain('dockSection.set("shell");');
-    expect(source).toContain(
-      'const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");',
+    expect(source).toMatch(
+      /const mode = \$derived<PtyMode>\(\s*section === "agents" \|\| section === "console" \? "console" : "shell",?\s*\);/,
     );
     expect(source).not.toMatch(/\bmode = "(shell|console)"/);
     expect(source).toContain("dockSection.set(next);");
@@ -340,8 +340,8 @@ describe("TerminalPanel dock sections", () => {
       source.indexOf("function openFromExplorerSidebar("),
       source.indexOf("function startExplorerResize"),
     );
-    expect(open).toContain(
-      "openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })",
+    expect(open).toMatch(
+      /openFileTabFor\(\s*filePath,\s*line,\s*column,\s*\{\s*focus: true,\s*checkout,\s*keep,\s*activateRepointed: false,?\s*\},?\s*\)/,
     );
     expect(open).not.toContain("canRepointFileTab(");
     // The owner keeps a double-clicked file in whichever pane it lands in, and
@@ -363,16 +363,16 @@ describe("TerminalPanel dock sections", () => {
   });
 
   it("publishes the checkout its visible rail shows, so the Explorer page yields to it", () => {
-    expect(source).toContain(
-      'setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);',
+    expect(source).toMatch(
+      /setDockExplorerShown\(\s*railPanel,\s*visible && explorerSidebarOpen && mode === "shell"\s*\?\s*dockTreeCheckout\s*:\s*null,?\s*\);/,
     );
     expect(source).toContain("onDestroy(() => setDockExplorerShown(railPanel, null));");
   });
 
   it("tells the Console apart from Shell where a reader first meets it", () => {
     expect(source).toContain('data-testid="console-vs-shell"');
-    expect(source).toContain(
-      'data-testid="console-open-shell" onclick={() => setSection("shell")}',
+    expect(source).toMatch(
+      /data-testid="console-open-shell"\s+onclick=\{\(\) => setSection\("shell"\)\}/,
     );
   });
 
@@ -398,8 +398,8 @@ describe("TerminalPanel dock sections", () => {
       show.indexOf("setOpen(true)"),
     );
     // The rail is the saved choice only; no section peeks at it.
-    expect(source).toContain(
-      "const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);",
+    expect(source).toMatch(
+      /const explorerSidebarOpen = \$derived\(\s*Boolean\(repoPath\) && explorerPreferenceOpen && !sidebarOwnsTree,?\s*\);/,
     );
     expect(source).not.toContain('section === "files")');
     // Pressed while this checkout's tree is on screen anywhere, the sidebar included.
@@ -491,7 +491,7 @@ describe("TerminalPanel tab strip", () => {
   it("says the strip itself is full apart from the session limit", () => {
     // The fixture's session limit is reached long before the strip's bound.
     expect(source).toContain("const stripFull = $derived(!canOpenTab(tabState, MAX_STRIP_TABS))");
-    expect(source).toContain("already holds {MAX_STRIP_TABS} tabs");
+    expect(source).toMatch(/already holds\s*\{MAX_STRIP_TABS\}\s*tabs/);
   });
   it("consumes a queued request only once its tab holds a session slot", () => {
     // Consumed when the tab opened, a request lost the race for the last
@@ -626,8 +626,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("function sendPathsToPreferredSession(paths: readonly string[])");
     expect(source).toContain("repoPath={tab.checkout ?? repoPath}");
     expect(source).toContain("fallbackPath={tab.fallbackPath}");
-    expect(source).toContain(
-      "!hasPane(splitRoot, draggedTabId) && leafPaneIds(splitRoot).length >= MAX_SPLIT_PANES",
+    expect(source).toMatch(
+      /!hasPane\(splitRoot, draggedTabId\)\s*&&\s*leafPaneIds\(splitRoot\)\.length >= MAX_SPLIT_PANES/,
     );
   });
 
@@ -659,8 +659,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // Every way follow turns on goes through startFollowing, which records the pane it owns.
     expect(source.match(/followAgent = true;/g)).toHaveLength(1);
     expect(source).toContain("startFollowing(fileId);");
-    expect(source).toContain(
-      "onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}",
+    expect(source).toMatch(
+      /onclick=\{\(\) => \{\s*if \(followAgent\) stopFollowing\(\);\s*else startFollowing\(\);\s*\}\}/,
     );
   });
 
@@ -796,8 +796,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="terminal-explorer-sidebar"');
     // Tab | Split | Code | Auto, through the shared control.
     expect(source).toContain('testidPrefix: "terminal-explorer"');
-    expect(source).toContain(
-      'const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"]',
+    expect(source).toMatch(
+      /const DOCK_OPEN_TARGETS_WITH_CODE(?::[^=]+)?\s*=\s*\[\s*"auto",\s*"tab",\s*"split",\s*"code",?\s*\]/,
     );
     // The same resolver and the same stored setting as the sidebar's explorer.
     expect(source).toContain("resolveFileOpen(");
@@ -832,7 +832,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('"Switch to tab"');
     expect(source).toContain('"Split left"');
     expect(source).toContain('"Split right"');
-    expect(source).toContain('aria-hidden="true" data-testid="terminal-tab-split-slot"');
+    expect(source).toMatch(/aria-hidden="true"\s+data-testid="terminal-tab-split-slot"/);
     expect(source).not.toContain("if (!meta.filePath) continue;");
 
     // 4. Clicking + (openBeside) opens a standalone Browser tab via newTab rather than forcing a 2-pane split
@@ -913,7 +913,7 @@ describe("TerminalPanel reload restore wiring", () => {
   // effects stay thin callers and run in the order the design needs.
   it("restores the saved strip before the split hydration, which remaps through it", () => {
     const restore = source.indexOf("if (!stripRestorePending) return;");
-    const hydrate = source.indexOf("stripRestorePending || hydratedSplitForRepo === key");
+    const hydrate = source.search(/stripRestorePending\s*\|\|\s*hydratedSplitForRepo === key/);
     expect(restore).toBeGreaterThan(-1);
     expect(hydrate).toBeGreaterThan(restore);
     expect(source).toContain(
@@ -966,7 +966,7 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("warming={warming.has(tab.id)}");
     expect(effect).toContain("prewarm.begin(next, performance.now()");
     expect(effect).toContain("hasRenderedBox(panesContainerEl)");
-    expect(effect).toContain('!visible || mode !== "shell"');
+    expect(effect).toMatch(/!visible\s*\|\|\s*mode !== "shell"/);
     expect(effect).toContain("prewarm.settle(");
     expect(source).toContain("class:hidden={!isVisiblePane && !warming.has(tab.id)}");
     expect(source).toContain("class:invisible={!isVisiblePane && warming.has(tab.id)}");
@@ -980,8 +980,8 @@ describe("TerminalPanel names the route of every close", () => {
   // The panel's closes run in the Svelte component, which vitest does not
   // mount; harness/terminal.html asserts the origin each route sends at run time.
   it("sends tab_close for a single tab, batch_close for the batch routes", () => {
-    expect(source).toContain(
-      'async function requestClose(id: string, origin: KillOrigin = "tab_close")',
+    expect(source).toMatch(
+      /async function requestClose\(\s*id: string,\s*origin: KillOrigin = "tab_close",?\s*\)/,
     );
     expect(source).toContain('await requestClose(id, "batch_close");');
     expect(source).toContain("?.close(origin)");
@@ -1004,7 +1004,7 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
       join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"),
       "utf8",
     );
-    expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
+    expect(bridge).toMatch(/retryListing\(\s*\(\) =>\s*adoptDetachedSessions\(/);
   });
 });
 
@@ -1030,11 +1030,11 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
     expect(source).toContain("folderMode={Boolean(tab.folderMode)}");
     expect(source).toContain("onOpenExternalInCodeView?: (");
-    expect(source).toContain(
-      "tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))",
+    expect(source).toMatch(
+      /tab\.folderMode\s*\|\|\s*\(tab\.checkout && repoPath && !sameRepo\(tab\.checkout, repoPath, pathOpts\)\)/,
     );
-    expect(source).toContain(
-      'onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))',
+    expect(source).toMatch(
+      /onOpenExternalInCodeView\(\s*tab\.checkout \?\? repoPath \?\? "",\s*fp,\s*line,\s*Boolean\(tab\.folderMode\),?\s*\)/,
     );
   });
 
@@ -1054,14 +1054,14 @@ describe("TerminalPanel cross-repo and folderMode split wiring", () => {
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
-    expect(source).toContain(
-      'import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";',
+    expect(source).toMatch(
+      /import \{\s*gatePostureBadge,\s*isolationReducedBadge,\s*oscAttentionLabel,\s*oscStatusBadge,?\s*\} from "\.\.\/terminal\/dockAgents";/,
     );
-    expect(source).toContain(
-      "{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}",
+    expect(source).toMatch(
+      /\{#if gatePostureBadge\(tab\.launcher\)\}\{@const gate =\s*gatePostureBadge\(tab\.launcher\)\}/,
     );
-    expect(source).toContain(
-      'data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>',
+    expect(source).toMatch(
+      /data-testid="terminal-tab-no-gate"\s+title=\{gate\.title\}\s*>\s*· \{gate\.label\}\s*<\/span>/,
     );
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
   });
@@ -1069,12 +1069,14 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
   // O1: the isolation badge comes from what the session's own start reported,
   // through the same helper module, never from the launcher or the saved policy.
   it("labels a tab's reduced isolation from what its session reported", () => {
-    expect(source).toContain(
-      "onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}",
+    expect(source).toMatch(
+      /onIsolation=\{\(isolation\) => \{\s*tabIsolation = \{ \.\.\.tabIsolation, \[tab\.id\]: isolation \};\s*\}\}/,
     );
-    expect(source).toContain("{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}");
-    expect(source).toContain(
-      'data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>',
+    expect(source).toMatch(
+      /\{@const reduced =\s*isolationReducedBadge\(tabIsolation\[tab\.id\]\)\}/,
+    );
+    expect(source).toMatch(
+      /data-testid="terminal-tab-isolation-reduced"\s+title=\{reduced\.title\}\s*>\s*· \{reduced\.label\}\s*<\/span>/,
     );
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });

@@ -248,8 +248,8 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");
     expect(source).toContain("disabled={isBrowseFolder}");
     // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isBrowseFolder.
-    const browseGateStart = source.indexOf(
-      '{#if !isBrowseFolder}\n        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>',
+    const browseGateStart = source.search(
+      /\{#if !isBrowseFolder\}\s*<button[\s\S]*?onclick=\{\(\) => openInExternalEditor\(row\.path\)\}/,
     );
     expect(browseGateStart).toBeGreaterThan(-1);
   });

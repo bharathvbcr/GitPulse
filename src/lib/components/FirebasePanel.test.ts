@@ -36,8 +36,8 @@ describe("FirebasePanel", () => {
     expect(source).toContain(
       "const diagnosticsPreview = $derived(formatFirebaseDiagnostics(diagnosticsInput(null)))",
     );
-    expect(source).toContain(
-      "diagnosticsFlash.copy(formatFirebaseDiagnostics(diagnosticsInput(Date.now())))",
+    expect(source).toMatch(
+      /diagnosticsFlash\.copy\(\s*formatFirebaseDiagnostics\(diagnosticsInput\(Date\.now\(\)\)\),?\s*\)/,
     );
     const block = source.indexOf("data-firebase-diagnostics");
     // After the last state branch closes, so no state can hide it.
@@ -46,14 +46,14 @@ describe("FirebasePanel", () => {
   });
 
   it("renders a classified failure before the bare reason, for the CLI and both listings", () => {
-    expect(source).toContain(
-      '{@render failureNotice("Firebase CLI unavailable", status.cli.failure',
+    expect(source).toMatch(
+      /\{@render failureNotice\(\s*"Firebase CLI unavailable",\s*status\.cli\.failure/,
     );
-    expect(source).toContain(
-      '{@render failureNotice("Backend listing did not run", backends.failure',
+    expect(source).toMatch(
+      /\{@render failureNotice\(\s*"Backend listing did not run",\s*backends\.failure/,
     );
-    expect(source).toContain(
-      '{@render failureNotice("Rollout listing did not run", rollouts.failure',
+    expect(source).toMatch(
+      /\{@render failureNotice\(\s*"Rollout listing did not run",\s*rollouts\.failure/,
     );
   });
 

@@ -41,7 +41,7 @@ describe("BranchNameSuggestion", () => {
       'branchError = failure("suggest", "a branch name", err);',
     );
     expect(source).toContain("branchWarnings = result.warnings;");
-    expect(source).toContain("{#each branchWarnings as warning}");
+    expect(source).toMatch(/\{#each branchWarnings as warning\b[^}]*\}/);
     expect(source).toContain(
       '<div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>',
     );

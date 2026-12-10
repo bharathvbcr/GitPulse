@@ -97,8 +97,8 @@ describe("OutgoingCommitReview", () => {
   });
 
   it("reviews through cmd_review_outgoing_commits and discards a review on a repository switch", () => {
-    expect(source).toContain(
-      'invoke<CommitReviewReport>("cmd_review_outgoing_commits", { repoPath: repo })',
+    expect(source).toMatch(
+      /invoke<CommitReviewReport>\(\s*"cmd_review_outgoing_commits",\s*\{\s*repoPath:\s*repo,?\s*\},?\s*\)/,
     );
     expect(source).toContain("if ($repoStore.currentPath === repo) review = next;");
     expect(source).toContain("if (repo !== reviewedRepo) {");

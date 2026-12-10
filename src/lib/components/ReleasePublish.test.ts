@@ -104,8 +104,8 @@ describe("ReleasePublish after the secret scan refused the tag's push", () => {
     expect(source.match(/publishRelease\(true\)/g)).toHaveLength(1);
     expect(source).toContain("onclick={() => void publishRelease()}");
     expect(source).not.toContain("onclick={publishRelease}");
-    expect(source).toContain(
-      "repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets)",
+    expect(source).toMatch(
+      /repoStore\.publishRelease\(\s*tag,\s*releaseMessage\.trim\(\) \|\| `Release \$\{tag\}`,\s*allowSecrets,?\s*\)/,
     );
   });
 });
@@ -120,7 +120,7 @@ describe("ReleasePublish contracts", () => {
   });
 
   it("publishes through the gated store action and shows the verdict", () => {
-    expect(source).toContain("repoStore.publishRelease(tag,");
+    expect(source).toMatch(/repoStore\.publishRelease\(\s*tag,/);
     expect(source).toContain("verdictLabel(outcome.policy)");
     expect(source).toContain("the release workflow can now build the app");
   });

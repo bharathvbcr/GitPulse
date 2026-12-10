@@ -662,8 +662,9 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(html).toContain('data-testid="agents-repo-group"');
     expect(html).toContain('data-testid="agents-repo-group-attention"');
     expect(html).toContain('data-testid="agents-repo-group-done"');
-    expect(html).toContain("1 needs attention");
-    expect(html).toContain("1 done");
+    const flatHtml = html.replace(/\s+/g, " ");
+    expect(flatHtml).toContain("1 needs attention");
+    expect(flatHtml).toContain("1 done");
     expect(html).toContain('data-testid="agents-dismiss-all"');
     expect(html).toContain('data-testid="agents-search"');
     expect(html).toContain('data-testid="agents-columns-toggle"');

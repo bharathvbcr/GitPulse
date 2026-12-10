@@ -254,7 +254,7 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain(
       "Local file paths cannot be read directly on the remote SSH host; inline images still work.",
     );
-    expect(newThreadSource).toContain(
+    expect(newThreadSource.replace(/\s+/g, " ")).toContain(
       "Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.",
     );
   });
@@ -318,7 +318,7 @@ describe("MaviTimeline attachments", () => {
     expect(editorialHtml).toContain("mavi-user-editorial");
     expect(editorialHtml).toContain("readme.md");
     expect(editorialHtml).toContain("preview.png");
-    expect(timelineSource).toContain(
+    expect(timelineSource.replace(/\s+/g, " ")).toContain(
       "<MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />",
     );
   });

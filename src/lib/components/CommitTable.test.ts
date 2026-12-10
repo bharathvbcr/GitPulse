@@ -33,8 +33,8 @@ describe("CommitTable graph node hover", () => {
 
   it("does not let $state-proxied scrollLeft retrigger the clamp effect", () => {
     const effect = source.slice(
-      source.indexOf("graphViewportWidth;\n    graphContentWidth;"),
-      source.indexOf("$effect(() => {\n    filteredRows;"),
+      source.indexOf("void graphViewportWidth;\n    void graphContentWidth;"),
+      source.indexOf("$effect(() => {\n    void filteredRows;"),
     );
     expect(effect).toContain("untrack(() => {");
     expect(effect).toContain("viewport.scrollLeft = next");
@@ -144,11 +144,11 @@ describe("CommitTable palette invalidation", () => {
     // `$interfaceStore.accent` inside the effect invalidated every tile on
     // unrelated emissions. The accent is read through a strictly-equal derived.
     expect(source).toContain("const graphAccent = $derived($interfaceStore.accent);");
-    const marker = source.indexOf("    graphAccent;\n");
+    const marker = source.indexOf("    void graphAccent;\n");
     expect(marker).toBeGreaterThan(-1);
     const start = source.lastIndexOf("$effect(() => {", marker);
     const effect = source.slice(start, source.indexOf("\n  });\n", marker));
-    expect(effect).toContain("$themeStore;");
+    expect(effect).toContain("void $themeStore;");
     expect(effect).toContain("graphCache.invalidate();");
     expect(effect).not.toContain("$interfaceStore");
   });

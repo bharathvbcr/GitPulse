@@ -89,8 +89,8 @@ describe("a history that could not be read is not an empty task", () => {
       /const formOpen = \$derived\(expandedForm \?\? \(readOnce && live\.length === 0\)\);/,
     );
     expect(source).toContain("readOnce = true;");
-    const banner = /\{#if historyError\}[^\n]*\{\/if\}/.exec(source)?.[0] ?? "";
-    expect(banner).toContain(">Try again</button>");
+    const banner = /\{#if historyError\}[\s\S]*?\{\/if\}/.exec(source)?.[0] ?? "";
+    expect(banner).toMatch(/>\s*Try again\s*<\/button>/);
   });
 });
 

@@ -79,7 +79,7 @@ describe("background work shares one foreground rule", () => {
     );
     expect(loader).toMatch(/canRun: \(\) => [^\n]*liveOnScreen\(\)/);
     expect(loader).not.toContain("readBackgroundDocument");
-    expect(board).toMatch(/function scheduleRefresh\(\) \{ background\.schedule\(\); \}/);
+    expect(board).toMatch(/function scheduleRefresh\(\)\s*\{\s*background\.schedule\(\);\s*\}/);
     expect(board).toContain("bindForegroundChanges");
     expect(board).not.toContain('window.addEventListener("focus", scheduleRefresh)');
 
@@ -92,7 +92,7 @@ describe("background work shares one foreground rule", () => {
     );
     expect(tasks).toMatch(/canRun: \(\) => liveOnScreen\(\)/);
     expect(tasks).toMatch(
-      /function scheduleRefreshRepoTasks\(\) \{ repoTaskLoader\.schedule\(\); \}/,
+      /function scheduleRefreshRepoTasks\(\)\s*\{\s*repoTaskLoader\.schedule\(\);\s*\}/,
     );
     expect(ops).toContain("bindForegroundChanges");
     expect(ops).toContain("changed: scheduleRefreshRepoTasks");

@@ -83,8 +83,9 @@ describe("S2-07 single resume-argv owner contract", () => {
       if (rel === "src/lib/terminal/hostedAgent.ts") {
         // `hostedAgent.ts` may inspect pre-existing caller flags (`SESSION_FLAGS`
         // / `namedSessionId`), never return or push CLI session flags in argv.
+        const withoutSessionFlags = code.replace(/\bconst\s+SESSION_FLAGS\b[\s\S]*?\]\);/g, "");
         const flagMatch = /"--(?:resume|conversation|session-id|continue|fork-session)"/g;
-        for (const line of code.split("\n")) {
+        for (const line of withoutSessionFlags.split("\n")) {
           if (!flagMatch.test(line)) continue;
           flagMatch.lastIndex = 0;
           if (line.includes("SESSION_FLAGS") || line.includes("namedSessionId(")) continue;

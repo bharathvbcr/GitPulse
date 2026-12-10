@@ -141,9 +141,11 @@ describe("side columns are floating cards", () => {
   it("the Tasks navigator floats unless it is the overlay, and the overlay keeps its own fill", () => {
     const board = read("../components/TaskBoard.svelte");
     expect(tagWith(board, 'id="task-scope-rail"')).toContain("class:gp-float-card={!overlay}");
-    expect(board).toContain(".navigator{width:188px;flex-shrink:0;padding:10px 8px;overflow:auto}");
     expect(board).toMatch(
-      /\.navigator\.is-overlay\{background:var\(--mac-fill-surface,rgb\(var\(--c-surface\)\)\);/,
+      /\.navigator\s*\{\s*width:\s*188px;\s*flex-shrink:\s*0;\s*padding:\s*10px 8px;\s*overflow:\s*auto;?\s*\}/,
+    );
+    expect(board).toMatch(
+      /\.navigator\.is-overlay\s*\{\s*background:\s*var\(--mac-fill-surface,\s*rgb\(var\(--c-surface\)\)\);/,
     );
   });
 

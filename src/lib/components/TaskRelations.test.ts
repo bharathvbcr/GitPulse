@@ -174,7 +174,7 @@ describe("TaskRelations Linear-style subtask breakdown & collaboration", () => {
       /<TaskRelations[^>]*?acceptanceCriteria=\{current\?\.acceptance_criteria \?\? \[\]\}/,
     );
     expect(editorSource).toMatch(
-      /<TaskRelations[^>]*?criteriaUnsaved=\{criteriaList\.join\("\\n"\) !== \(current\?\.acceptance_criteria \?\? \[\]\)\.join\("\\n"\)\}/,
+      /<TaskRelations[^>]*?criteriaUnsaved=\{criteriaList\.join\("\\n"\)\s*!==\s*\(current\?\.acceptance_criteria \?\? \[\]\)\.join\("\\n"\)\}/,
     );
     expect(editorSource).toMatch(/<TaskRelations[^>]*?\brepositories=\{known\}/);
   });

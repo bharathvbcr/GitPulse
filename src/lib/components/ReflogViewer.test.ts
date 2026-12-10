@@ -21,7 +21,7 @@ describe("ReflogViewer interaction contract", () => {
       source.indexOf("{/each}", source.indexOf("{#each shown as entry (entry.selector)}")),
     );
 
-    expect(row).toContain('<button\n                    type="button"');
+    expect(row).toMatch(/<button\s+type="button"/);
     expect(row).toContain("aria-label={`Inspect ${entry.selector}");
     expect(row).toContain("onclick={() => inspectEntry(entry)}");
     expect(row).toContain("focus-visible:ring-accent");

@@ -82,8 +82,8 @@ describe("IssueTaskActions task integration", () => {
 
   it("confirms, then adds every unimported open issue in one batch", () => {
     expect(source).toContain("addAllIssuesToTasks");
-    expect(source).toContain(
-      "const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));",
+    expect(source).toMatch(
+      /const unimportedIssues = \$derived\(\s*issues\.filter\(\(issue\) => !findTaskForIssue\(repoTasks, issue\.number\)\),?\s*\);/,
     );
     expect(source).toContain("await askConfirm({");
     expect(source).toContain("batchCreateTasksFromIssues(pending, repoPath, repoTasks)");
@@ -102,7 +102,9 @@ describe("IssueTaskActions task integration", () => {
   it("subscribes to workbench-changed with an on-screen-gated live loader and tears it down", () => {
     expect(source).toContain("changed: scheduleRefreshRepoTasks");
     expect(source).toContain("canRun: () => liveOnScreen()");
-    expect(source).toContain("function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }");
+    expect(source).toMatch(
+      /function scheduleRefreshRepoTasks\(\)\s*\{\s*repoTaskLoader\.schedule\(\);\s*\}/,
+    );
     expect(source).toContain("bindForegroundChanges");
     expect(source).toContain("createListenerTracker()");
     expect(source).toContain("listeners.dispose();");

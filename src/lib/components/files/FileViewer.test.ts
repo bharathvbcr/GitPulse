@@ -69,12 +69,16 @@ describe("FileViewer", () => {
       source.indexOf("function persistTabs"),
       source.indexOf("function previewFile"),
     );
-    expect(persist).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
+    expect(persist).toMatch(
+      /claimDocuments\(\s*repo,\s*HOLDER,\s*tabState\.tabs\.map\(\(tab\) => tab\.path\),?\s*\)/,
+    );
     const hydrate = source.slice(
       source.indexOf("let cached = tabCache.get(repo)"),
       source.indexOf("const storeSelection"),
     );
-    expect(hydrate).toContain("claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path))");
+    expect(hydrate).toMatch(
+      /claimDocuments\(\s*repo,\s*HOLDER,\s*tabState\.tabs\.map\(\(tab\) => tab\.path\),?\s*\)/,
+    );
   });
 
   it("leaves the app-close registry to the store, the one owner of editor drafts", () => {
@@ -358,14 +362,16 @@ describe("FileViewer", () => {
       storeSource.indexOf("function refuse"),
     );
     expect(save).toContain("expectedBase: judged.base");
-    expect(save).toContain(
-      "saveBase(doc?.draft ?? undefined, doc?.blob?.disk_base ?? null, options.overrideBase)",
+    expect(save).toMatch(
+      /saveBase\(\s*doc\?\.draft \?\? undefined,\s*doc\?\.blob\?\.disk_base \?\? null,\s*options\.overrideBase,?\s*\)/,
     );
     expect(save).toContain('judged === "unbased"');
     expect(storeSource).toContain("disk_base: savedBase");
     // The first dirtying keystroke is what records the base.
     expect(source).toContain("editDocument(repo, path, newContent, sourceContent)");
-    expect(storeSource).toContain("base: existing ? existing.base : doc.blob?.disk_base ?? null");
+    expect(storeSource).toMatch(
+      /base:\s*existing \? existing\.base : \(?doc\.blob\?\.disk_base \?\? null\)?/,
+    );
   });
 
   it("answers a changed_on_disk refusal with a kept draft and Reload / Overwrite / Compare", () => {
@@ -461,7 +467,7 @@ describe("FileViewer", () => {
     expect(source).toContain('throw new Error("Browsed folders are read-only")');
     expect(source).toContain("onOpenRepo={openOtherRepo}");
     expect(source).toContain("supportsBrowseFolder={true}");
-    expect(source).toContain('isBrowseFolder ? "clean" : classifyFileChange');
+    expect(source.replace(/\s+/g, " ")).toContain('isBrowseFolder ? "clean" : classifyFileChange');
     expect(source).toContain("if (browsingNow && prevRepo !== null)");
     // Browsed folders must not persist into repository localStorage editor tabs.
     const persist = source.slice(

@@ -187,14 +187,17 @@ function scanSource(
   const hits: Hit[] = [];
   let inTemplate = !file.endsWith(".svelte");
   let state: CommentState = "code";
-  source.split("\n").forEach((line, index) => {
+  const normalized = stripMapperCalls
+    ? source.replace(MAPPER_CALL, (match) => match.replace(/[^\n]/g, ""))
+    : source;
+  normalized.split("\n").forEach((line, index) => {
     const outside = outsideComments(line, state);
     state = outside.next;
     if (outside.visible.includes("</script>")) {
       inTemplate = true;
       return;
     }
-    const mapped = stripMapperCalls ? outside.visible.replace(MAPPER_CALL, "") : outside.visible;
+    const mapped = outside.visible;
     for (const candidate of visibleText(file, mapped, inTemplate)) {
       if (pattern.test(candidate)) {
         hits.push({ file, line: index + 1, text: candidate.trim().slice(0, 90) });

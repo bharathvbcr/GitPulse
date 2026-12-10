@@ -348,8 +348,8 @@ describe("BranchList virtual window tail guarantee", () => {
     expect(source).toContain("let rowOffsets = $derived(buildRowOffsets(rowHeights));");
     expect(source).toContain("totalRowHeight(rowOffsets)");
     expect(source).toContain("rowTop(rowOffsets, win.start)");
-    expect(source).toContain(
-      "scrollOffsetToReveal(rowOffsets, index, containerEl.scrollTop, containerEl.clientHeight, CUE_CLEAR_PX)",
+    expect(source).toMatch(
+      /scrollOffsetToReveal\(\s*rowOffsets,\s*index,\s*containerEl\.scrollTop,\s*containerEl\.clientHeight,\s*CUE_CLEAR_PX,?\s*\)/,
     );
     expect(source).toContain("scrollOffsetToCenter(rowOffsets, idx, viewportHeight)");
     // No surviving uniform-height arithmetic.
@@ -442,8 +442,8 @@ describe("BranchList two-line branch rows", () => {
   });
 
   it("keeps line three's height when a branch has nothing to put there", () => {
-    expect(source).toContain(
-      '<span class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2.5">',
+    expect(source).toMatch(
+      /<span\s+class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2\.5"\s*>/,
     );
   });
 

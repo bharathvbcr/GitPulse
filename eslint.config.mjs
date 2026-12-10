@@ -16,6 +16,7 @@ export default tseslint.config(
       "coverage/**",
       ".vite/**",
       ".svelte-kit/**",
+      ".build-evidence/**",
       "src-tauri/**",
       "crates/**",
       "go/**",

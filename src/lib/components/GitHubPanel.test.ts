@@ -50,7 +50,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
     const body = source.slice(source.indexOf("async function reloadThenNotice"));
     expect(body.indexOf("await loadAll()")).toBeLessThan(body.indexOf("actionNotice = message"));
     expect(source).toContain("onChanged={(message) => void reloadThenNotice(message)}");
-    expect(source).toContain("void reloadThenNotice(message); }}");
+    expect(source).toMatch(/void reloadThenNotice\(message\);\s*\}\}/);
     // The old shape: the notice set first, then wiped by loadAll's own reset.
     expect(source).not.toMatch(/actionNotice = message;\s*void loadAll\(\)/);
   });
@@ -62,7 +62,7 @@ describe("GitHubPanel confirmation and refresh contracts", () => {
     );
     expect(row).toContain("onChanged: (message: string) => void;");
     expect(row).not.toContain("let notice");
-    expect(row).toContain(">Try again</button>");
+    expect(row).toMatch(/>\s*Try again\s*<\/button>/);
   });
 
   it("hands the run timeline the panel's own refresh as its Rescan, not a new fetch path", () => {
@@ -149,10 +149,10 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
 
   it("mounts the three cards where the design puts them", () => {
     expect(source).toContain("<OutgoingCommitReview />");
-    expect(source).toContain(
-      "<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>",
+    expect(source).toMatch(
+      /<IssueTaskActions\s+issues=\{ctx\.issues\}\s+onReported=\{\(\) => void loadAll\(\)\}\s*>/,
     );
-    expect(source).toContain("runs={runs}");
+    expect(source).toMatch(/(?:runs=)?\{runs\}/);
   });
 });
 

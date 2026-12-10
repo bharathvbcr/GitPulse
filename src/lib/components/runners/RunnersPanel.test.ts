@@ -12,7 +12,7 @@ describe("RunnersPanel", () => {
   it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain('data-testid="runners-panel"');
-    expect(body).toContain(
+    expect(body.replace(/\s+/g, " ")).toContain(
       "Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.",
     );
     expect(body).not.toContain("zero sign-in");

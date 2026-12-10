@@ -19,6 +19,6 @@ describe("PulsePunchCard component", () => {
   });
 
   it("states that the after-hours reading never leaves the machine", () => {
-    expect(source).toContain("never leaves your machine");
+    expect(source.replace(/\s+/g, " ")).toContain("never leaves your machine");
   });
 });

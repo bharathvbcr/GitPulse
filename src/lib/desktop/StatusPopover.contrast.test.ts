@@ -96,17 +96,16 @@ function alphas(theme: Theme): {
   const found = rules(styles);
   const material = found.filter((rule) => rule.selector.includes("data-material"));
   // The light arm is the one that EXCLUDES the dark selectors: `:not(:global(...))`.
-  const ladder = material.find(
-    (rule) => rule.body.includes("--bg:") && !rule.selector.includes(":not(:global"),
-  );
+  const isLightNot = (selector: string) => /:not\(\s*:global/.test(selector);
+  const ladder = material.find((rule) => rule.body.includes("--bg:") && !isLightNot(rule.selector));
   const darkArm = material.find(
     (rule) =>
       rule.body.includes("--glass-sheen-top") &&
       rule.selector.includes(".dark") &&
-      !rule.selector.includes(":not(:global"),
+      !isLightNot(rule.selector),
   );
   const lightArm = material.find(
-    (rule) => rule.body.includes("--glass-sheen-top") && rule.selector.includes(":not(:global"),
+    (rule) => rule.body.includes("--glass-sheen-top") && isLightNot(rule.selector),
   );
   expect(
     ladder && darkArm && lightArm,

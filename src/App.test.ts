@@ -309,7 +309,7 @@ describe("App overlay wiring", () => {
     expect(managed).toBeLessThan(body.indexOf("decideQuitTerminals({"));
     expect(body).toContain("listRuns: listAllLiveRuns");
     expect(body).toMatch(
-      /if \(managedRuns\.cancelled\) \{ cancelNativeExitRequest\(\); return; \}/,
+      /if \(managedRuns\.cancelled\)\s*\{\s*cancelNativeExitRequest\(\);\s*return;\s*\}/,
     );
     expect(source).toContain('import { listAllLiveRuns } from "./lib/workbench/client"');
   });
@@ -432,7 +432,7 @@ describe("App chrome preferences", () => {
     const start = source.indexOf('paneCrashes.report("status"');
     expect(start).toBeGreaterThan(-1);
     const window = source.slice(Math.max(0, start - 220), start + 160);
-    expect(window).toContain("<svelte:boundary failed={paneFailed}");
+    expect(window).toMatch(/<svelte:boundary\s+failed=\{paneFailed\}/);
     expect(window).toContain("<StatusBar");
   });
 
@@ -441,8 +441,8 @@ describe("App chrome preferences", () => {
     // Tasks, Open, Recents and the app-wide keydown listener.
     const idx = source.indexOf("<RepoTabBar");
     expect(idx).toBeGreaterThan(-1);
-    expect(source).toContain(
-      "<RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />",
+    expect(source).toMatch(
+      /<RepoTabBar\s+onOpen=\{\(\) => void repoStore\.pickAndOpenRepo\(\)\}\s+onClone=\{openCloneDialog\}\s*\/>/,
     );
     expect(source.slice(Math.max(0, idx - 160), idx)).not.toContain("autoHideRepoTabs");
   });
@@ -544,7 +544,7 @@ describe("the two header rows", () => {
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
     expect(source).toContain("bind:shown={statusBarShown}");
     expect(source).toMatch(
-      /manviInStatusBar = \$derived\(\$interfaceStore\.globalSurface === "repository" && statusBarShown\)/,
+      /manviInStatusBar = \$derived\(\s*\$interfaceStore\.globalSurface === "repository" && statusBarShown,?\s*\)/,
     );
   });
 

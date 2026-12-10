@@ -524,8 +524,8 @@ it("opens the bundled installers in verify, with the tools the runner image alre
   expect(verify).toContain("The dmg and both AppImages are not opened.");
   // The names it requires come from Cargo.toml, not from this workflow.
   expect(verify).not.toContain("waylode-hook");
-  expect(stateScript).toContain(
-    'declaredBinaryNames(readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml")',
+  expect(stateScript).toMatch(
+    /declaredBinaryNames\(\s*readFileSync\(path\.join\(REPO_ROOT,\s*"src-tauri",\s*"Cargo\.toml"\)/,
   );
   expect(stateScript).toContain("downloadDir: process.env.RELEASE_DOWNLOAD_DIR");
 });

@@ -61,7 +61,7 @@ describe("ImageDiffViewer states", () => {
       join(dirname(fileURLToPath(import.meta.url)), "ImageDiffViewer.svelte"),
       "utf8",
     );
-    expect(source).toContain("onclick={onRetry}>Try again</button>");
+    expect(source).toMatch(/onclick=\{onRetry\}\s*>\s*Try again\s*<\/button>/);
   });
 
   it("offers Light, Dark, and Grid canvas toggles and propagates explicit canvas surface onto the stage", () => {
@@ -91,7 +91,7 @@ describe("ImageDiffViewer states", () => {
       join(dirname(fileURLToPath(import.meta.url)), "ImageDiffViewer.svelte"),
       "utf8",
     );
-    expect(source).toContain(
+    expect(source.replace(/\s+/g, " ")).toContain(
       'isSvgDiff ? "w-full h-full object-contain p-3" : "max-w-full max-h-full object-contain"',
     );
   });

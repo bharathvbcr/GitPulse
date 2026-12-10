@@ -79,8 +79,8 @@ describe("CommitDetails", () => {
   });
 
   it("labels the signature from the one-commit verification, not from the details", () => {
-    expect(source).toContain(
-      "signatureLabel(details?.signature_check, details != null && details.signature_check === undefined)",
+    expect(source).toMatch(
+      /signatureLabel\(\s*details\?\.signature_check,\s*details != null && details\.signature_check === undefined,?\s*\)/,
     );
     expect(source).not.toContain("gpg_status");
     expect(source).not.toContain('"Unsigned"');
@@ -178,10 +178,10 @@ describe("CommitDetails single current commit", () => {
 
   it("tells a failed details read apart from an empty commit and offers Try again", () => {
     expect(source).toContain("{#if detailsFailure}");
-    expect(source).toContain('detailsStatus === "error" ? describeFailure');
+    expect(source.replace(/\s+/g, " ")).toContain('detailsStatus === "error" ? describeFailure');
     expect(source).toContain('{ verb: "load", object: "commit details" }');
     expect(source).toContain("{failureLine(detailsFailure)}");
-    expect(source).toContain("Try again</button>");
+    expect(source).toMatch(/Try again\s*<\/button>/);
     expect(source).toContain("onclick={retryDetails}");
     // Retry re-reads the same selection; it must not drop a HEAD-moves or
     // Suspects pin (held by graphStore.offGraph.test.ts).

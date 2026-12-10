@@ -77,14 +77,14 @@ describe("TerminalSession hosted conversation records", () => {
   it("settles every end through settleConversation", () => {
     const exit = source.slice(source.indexOf("exit(event) {"), source.indexOf("reset() {"));
     expect(exit).toContain("settleHosted(event, event.id);");
-    expect(exit).toContain('closed() { settleHosted("closed", null); }');
+    expect(exit).toMatch(/closed\(\) \{\s*settleHosted\("closed", null\);\s*\}/);
     expect(source).toContain("settleConversation(hostedClaude, conversation, end)");
   });
 
   // S2-01: the conversation is decided after the attach branch is known.
   it("decides a start's conversation in conversationForStart, never minting one for an attach", () => {
     expect(source).toContain("conversationForStart(hostedClaude, {");
-    expect(source).toContain("attach: attachTo, resumeId, args: cfg.args,");
+    expect(source).toMatch(/attach: attachTo,\s*resumeId,\s*args: cfg\.args,/);
     expect(source).not.toContain("withSessionId(");
   });
 
@@ -150,19 +150,19 @@ describe("TerminalSession PTY contracts", () => {
     // The release puts the configured limit back once the trim is done; a
     // terminal left at 0 reflows into a buffer shorter than its screen.
     const releaseCall =
-      "releaseEndedScrollback(current, terminalScrollbackFor({ launcher, taskRunId }, $interfaceStore))";
-    expect(source).toContain(releaseCall);
+      /releaseEndedScrollback\(\s*current,\s*terminalScrollbackFor\(\{ launcher, taskRunId \}, \$interfaceStore\),?\s*\)/;
+    expect(source).toMatch(releaseCall);
     // Once per release: a second trim after the hidden dock was fitted to a
     // sliver discards the rows that reflow back onto the last screen.
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
-    expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
+    expect(onceGuard).toBeLessThan(source.search(releaseCall));
     // The trim keeps the last screen. Replaying the tail on top of it would
     // duplicate the transcript, so the write is gated on an empty viewport.
     expect(source).toContain("if (retainedOutput().trim()) return;");
     // A restart or resume reset the screen before `exited` went false; the
     // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
+    expect(source).toMatch(/if \(!exited\) \{\s*forgetEndedTail\(id\);\s*return;\s*\}/);
     expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
   });
 
@@ -349,8 +349,8 @@ describe("TerminalSession surface colour", () => {
   it("opens split file links in hosted worktrees with subdir fallbackPath, passes hintArtifactDir, and clears OSC 7501 badges on clear", () => {
     expect(source).not.toContain("!checkout && onOpenFileSplit");
     expect(source).not.toContain("!checkout && artifact.repo_relative_path");
-    expect(source).toContain(
-      "onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)",
+    expect(source).toMatch(
+      /onOpenFileSplit\?\.\(\s*resolved\.path,\s*resolved\.line,\s*resolved\.column,\s*resolved\.fallbackPath,?\s*\)/,
     );
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
@@ -449,8 +449,8 @@ describe("TerminalSession prompt box", () => {
 
   it("sends Return only to the session that took the text", () => {
     expect(source).toContain("target = { term, lifecycle };");
-    expect(source).toContain(
-      'if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";',
+    expect(source).toMatch(
+      /if \(term !== target\.term \|\| lifecycle !== target\.lifecycle\)\s*return "The session restarted before the prompt was submitted\.";/,
     );
   });
 });
@@ -582,8 +582,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(body).toMatch(
       /<span class="sr-only" role="status" aria-live="polite" data-terminal-announcer="">\s*<\/span>/,
     );
-    expect(source).toContain(
-      'const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");',
+    expect(source).toMatch(
+      /const statusAnnouncement = \$derived\(\s*spawning \? startingLabel : !error && exited \? endedLabel : "",?\s*\);/,
     );
     const region = source.indexOf("data-terminal-announcer");
     expect(region).toBeGreaterThan(
@@ -604,7 +604,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // names the Trust button beside it; never a truncated or tooltip-only one.
     const alert =
       source.match(
-        /<span role="alert"[^>]*>\{(?:error|trustNeeded[\s\S]*?: error)\}<\/span>/,
+        /<span\s+role="alert"[^>]*>\s*\{(?:error|trustNeeded[\s\S]*?: error)\}\s*<\/span>/,
       )?.[0] ?? "";
     expect(alert).not.toBe("");
     expect(alert).not.toContain("truncate");
@@ -652,8 +652,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
       "createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)",
     );
     expect(source).toContain("devServerUrl = devServer.answer(ports, options);");
-    expect(source).toContain(
-      "if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen",
+    expect(source).toMatch(
+      /if \(\s*!devServerUrl\s*\|\|\s*devServerUrl === dismissedDevServerUrl\s*\|\|\s*!onscreen/,
     );
     // Replayed history names no server running now.
     expect(source).toMatch(/const readyUrl = replay\s*\?\s*null\s*:\s*scanChunkForServerUrl\(/);
@@ -671,8 +671,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain(
       "const resumeId = resumeOverride ?? forkedId ?? resume?.sessionId ?? null;",
     );
-    expect(source).toContain(
-      "const fork = Boolean(!hadResumeOverride && !forkedId && !attachTo && resume?.fork && resumeId);",
+    expect(source).toMatch(
+      /const fork = Boolean\(\s*!hadResumeOverride && !forkedId && !attachTo && resume\?\.fork && resumeId,?\s*\);/,
     );
     expect(source).toContain("sessionId: !spawnResume || spawnResume.fork ? hostedId : null,");
     expect(source).toContain("if (resume?.fork && !forkedId) forkedId = hostedId;");
@@ -722,17 +722,21 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('data-testid="terminal-ctx-html-code"');
     // Snapshot the Svelte 5 `{@const}` target before `closeContextMenu` clears `$state`
     expect(source).toContain("const target = htmlTarget;");
-    expect(source).toContain('openContextHtml(target, "preview"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextHtml(target, "split"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextHtml(target, "code"); }, { focusTerminal: false }');
+    expect(source).toMatch(
+      /openContextHtml\(target, "preview"\);\s*\},\s*\{ focusTerminal: false \}/,
+    );
+    expect(source).toMatch(
+      /openContextHtml\(target, "split"\);\s*\},\s*\{ focusTerminal: false \}/,
+    );
+    expect(source).toMatch(/openContextHtml\(target, "code"\);\s*\},\s*\{ focusTerminal: false \}/);
     expect(source).toContain(
       "requestHtmlViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)",
     );
   });
 
   it("gives .svg paths Preview hover verb parity and right-click Preview, Code & Preview, and SVG Code actions", () => {
-    expect(source).toContain(
-      '(isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open"',
+    expect(source).toMatch(
+      /\(isHtmlFile\(action\.path\) \|\| isSvgFile\(action\.path\)\) && action\.line === null\s*\?\s*"Preview"\s*:\s*"Open"/,
     );
     expect(source).toContain(
       "resolveTerminalSvgCandidate(hoveredAtPointer, workPath, activeCwdSubdir)",
@@ -746,9 +750,11 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('data-testid="terminal-ctx-svg-code"');
     // Snapshot the Svelte 5 `{@const}` target before `closeContextMenu` clears `$state`
     expect(source).toContain("const target = svgTarget;");
-    expect(source).toContain('openContextSvg(target, "preview"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextSvg(target, "split"); }, { focusTerminal: false }');
-    expect(source).toContain('openContextSvg(target, "code"); }, { focusTerminal: false }');
+    expect(source).toMatch(
+      /openContextSvg\(target, "preview"\);\s*\},\s*\{ focusTerminal: false \}/,
+    );
+    expect(source).toMatch(/openContextSvg\(target, "split"\);\s*\},\s*\{ focusTerminal: false \}/);
+    expect(source).toMatch(/openContextSvg\(target, "code"\);\s*\},\s*\{ focusTerminal: false \}/);
     expect(source).toContain(
       "requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)",
     );
@@ -789,8 +795,8 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     expect(source).toContain("let activeOsc7Path = $state<string | null>(null);");
     expect(source).toContain("activeOsc7Path = oscPath;");
     expect(source).toContain("allowExternalPaths: true,");
-    expect(source).toContain(
-      "openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),",
+    expect(source).toMatch(
+      /openRepoPaths: get\(repoStore\)\s*\.openTabs\.map\(\(t\) => t\.path\)\s*\.filter\(Boolean\),/,
     );
     expect(source).toContain("cwdPath: activeOsc7Path,");
     expect(source).toContain("resolveLinkAction(text, workPath, activeCwdSubdir, opts)");

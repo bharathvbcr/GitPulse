@@ -169,9 +169,9 @@ describe("the exports route through saveExport", () => {
   });
 
   it("each export names its kind", () => {
-    expect(sources.theme).toContain('saveExport({ kind: "theme"');
+    expect(sources.theme).toMatch(/saveExport\(\{\s*kind:\s*"theme"/);
     expect(sources.pulse).toMatch(/saveExport\(\{\s*kind: "pulse_card"/);
-    expect(sources.terminal).toContain('saveExport({ kind: "terminal_output"');
+    expect(sources.terminal).toMatch(/saveExport\(\{\s*kind:\s*"terminal_output"/);
   });
 
   it("a cancelled save says nothing, and a failure is described", () => {

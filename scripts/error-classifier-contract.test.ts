@@ -41,17 +41,17 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   },
   {
     file: "lib/components/CommitRow.svelte",
-    line: "const match = msg.match(/^([a-zA-Z]+)(\\([^\\)]+\\))?(!)?:\\s/);",
+    line: "const match = msg.match(/^([a-zA-Z]+)(\\([^)]+\\))?(!)?:\\s/);",
     why: "parses a commit subject's conventional-commit prefix, which is data the user wrote",
   },
   {
     file: "lib/diagnostics/diagnostics.ts",
-    line: "return /effect_update_depth_exceeded/i.test(message)",
+    line: "/effect_update_depth_exceeded/i.test(message) ||",
     why: "recognises the webview's own console noise, not a backend error",
   },
   {
     file: "lib/diagnostics/diagnostics.ts",
-    line: "|| /svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message);",
+    line: "/svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message)",
     why: "recognises the webview's own console noise, not a backend error",
   },
   {
@@ -76,12 +76,12 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   },
   {
     file: "lib/diagnostics/diagnostics.ts",
-    line: "return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\\.?$/.test(text);",
+    line: "return /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications)\\.?$/.test(",
     why: "recognises the browser's own console noise",
   },
   {
     file: "lib/diagnostics/diagnostics.ts",
-    line: '&& entry.message.trim() === "xterm.js: null"',
+    line: 'entry.message.trim() === "xterm.js: null"',
     why: "drops a restored console entry that @xterm/addon-webgl logged on a lost WebGL context in older builds; webview console noise from a third-party renderer, not a backend error",
   },
   {
@@ -142,7 +142,7 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   },
   {
     file: "lib/stores/sourceScan.ts",
-    line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);",
+    line: "const next = rest.search(/\\n {2}(?:async )?function \\w+\\(|\\n<\\/script>/);",
     why: "searches source text for the next function, in a source scan",
   },
   {
@@ -288,7 +288,7 @@ const REMAINING_TEXT_READERS: readonly Entry[] = [
   },
   {
     file: "lib/terminal/consoleDiagnostics.ts",
-    line: 'if (/no matching package named|failed to select a version/i.test(output) && context?.stacks?.includes("rust")) {',
+    line: "/no matching package named|failed to select a version/i.test(output) &&",
     why: "classifies the Console output of a user-run cargo command to propose an update; third-party text, not a backend error",
   },
   {
@@ -303,12 +303,12 @@ const REMAINING_TEXT_READERS: readonly Entry[] = [
   },
   {
     file: "lib/terminal/consoleDiagnostics.ts",
-    line: "if (/CONFLICT \\(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(cleanOutput)) {",
+    line: "/CONFLICT \\(|Automatic merge failed|fix conflicts|unmerged paths|unresolved conflict/i.test(",
     why: "reads git's merge conflict wording in a Console command's output to offer the resolver; git's output, not a backend error",
   },
   {
     file: "lib/terminal/consoleDiagnostics.ts",
-    line: "if (/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(cleanOutput)) {",
+    line: "/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(",
     why: "reads git's dirty-tree refusal wording in a Console command's output to offer a stash; git's output, not a backend error",
   },
   {
@@ -318,7 +318,7 @@ const REMAINING_TEXT_READERS: readonly Entry[] = [
   },
   {
     file: "lib/terminal/consoleDiagnostics.ts",
-    line: "if (/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(cleanOutput)) {",
+    line: "/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(",
     why: "classifies the shell's and runtimes' own missing-executable wording in a Console command's output; third-party text, not a backend error",
   },
   {
@@ -338,12 +338,12 @@ const REMAINING_TEXT_READERS: readonly Entry[] = [
   },
   {
     file: "lib/workbench/repositoryRelink.ts",
-    line: 'if (NOT_A_REPOSITORY.test(message)) return { state: "missing", path, detail: `${repo.name} was not found at ${path}. It was moved or deleted; relink it to where it is now.` };',
+    line: "if (NOT_A_REPOSITORY.test(message))",
     why: "reads the not-a-repository refusal of a workbench command; those commands reject with plain strings and need a kind of their own",
   },
   {
     file: "lib/workbench/taskModel.ts",
-    line: 'if (lower.includes("not served") || lower.includes("errnotserved") || lower.includes("capability is unavailable")) {',
+    line: 'lower.includes("capability is unavailable")',
     count: 1,
     why: "classifies a Manvi worker's failure text for the task UI; the worker is a separate process with its own wording and no typed channel",
   },

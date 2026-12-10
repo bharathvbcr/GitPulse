@@ -223,7 +223,7 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     const start = app.indexOf("async function answerNativeExitRequest()");
     const body = app.slice(start, app.indexOf("\n  }\n", start));
     expect(body).toMatch(
-      /await loadQuitCode\(\);\s*\} catch \(error\) \{\s*diagnostics\.error\("desktop:quit-guard", error\);\s*toastStore\.error\([^\n]*\);\s*cancelNativeExitRequest\(\);\s*return;/,
+      /await loadQuitCode\(\);\s*\} catch \(error\) \{\s*diagnostics\.error\("desktop:quit-guard", error\);\s*toastStore\.error\([\s\S]*?\);\s*cancelNativeExitRequest\(\);\s*return;/,
     );
   });
 });

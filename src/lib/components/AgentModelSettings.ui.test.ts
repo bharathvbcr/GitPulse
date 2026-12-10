@@ -96,7 +96,7 @@ describe("agent models", () => {
     const effect = auto.slice(0, auto.indexOf("\n  });"));
     expect(effect).toContain('how === "known"');
     expect(effect).not.toContain('"listed"');
-    expect(markup).toContain("onclick={() => void loadAgentModels(row.kind");
+    expect(markup.replace(/\s+/g, " ")).toContain("onclick={() => void loadAgentModels(row.kind");
     expect(markup).toContain("{#if listed}");
   });
 
@@ -114,7 +114,9 @@ describe("agent models", () => {
     expect(markup).toContain("agent-commit-models-${launcher}-unlisted");
     expect(markup).toContain("agent-models-${launcher}-unlisted");
     expect(markup).toContain('The commit model "{model}" is not in the list');
-    expect(markup.match(/is not in the list your account returned/g)?.length).toBe(2);
+    expect(
+      markup.replace(/\s+/g, " ").match(/is not in the list your account returned/g)?.length,
+    ).toBe(2);
   });
 
   it("decides unlisted per model: a listed slug is not warned about, an unlisted one is", () => {
@@ -135,7 +137,7 @@ describe("agent models", () => {
   });
 
   it("says what it cannot check and what it does not reach", () => {
-    const note = row.slice(row.indexOf('data-testid="agent-models-note"'));
+    const note = row.slice(row.indexOf('data-testid="agent-models-note"')).replace(/\s+/g, " ");
     expect(note).toContain("not that the model exists");
     expect(note).toContain("falls back to its default model");
     expect(note).toContain("Managed sessions are not affected");

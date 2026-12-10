@@ -6,6 +6,7 @@ build/
 coverage/
 .vite/
 .svelte-kit/
+.build-evidence/
 .cache/
 
 # Native / non-JS workspaces
@@ -32,6 +33,7 @@ yarn.lock
 # Non-target asset and documentation trees
 brand/
 src/lib/components/Logo.svelte
+src/lib/motion/springs.generated.ts
 contracts/
 docs/
 plugins/

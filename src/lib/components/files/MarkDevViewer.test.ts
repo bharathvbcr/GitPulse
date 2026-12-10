@@ -126,9 +126,9 @@ describe("MarkDevViewer", () => {
     );
     // Stacked panes share the height and scroll themselves; side by side, each
     // keeps a minimum width and the row scrolls sideways.
-    expect(rawTag).toContain("'w-full min-w-0 min-h-0'");
+    expect(rawTag).toMatch(/['"]w-full min-w-0 min-h-0['"]/);
     expect(rawTag).toContain("min-w-[260px]");
-    expect(rawTag).toContain("layout.splitDirection === 'vertical'");
+    expect(rawTag).toMatch(/layout\.splitDirection ===\s*['"]vertical['"]/);
     // Mutually exclusive min-* branches: static class before the split expression must not set min-h-0 or min-w-0.
     expect(
       rawTag.slice(rawTag.indexOf('class="'), rawTag.indexOf("{layout.splitDirection")),
@@ -138,11 +138,11 @@ describe("MarkDevViewer", () => {
       source.lastIndexOf("<div", source.indexOf("data-markdev-split-preview")),
       source.indexOf(">", source.indexOf("data-markdev-split-preview")) + 1,
     );
-    expect(previewTag).toContain("'w-full min-w-0 min-h-0'");
+    expect(previewTag).toMatch(/['"]w-full min-w-0 min-h-0['"]/);
     expect(previewTag).toContain("min-w-[260px]");
     // A stacked split must not be one scroller around both panes: every pane
     // scroller contains overscroll, so the wheel would never reach it.
-    expect(source).toContain("? 'flex-col overflow-hidden'");
+    expect(source).toMatch(/\?\s*['"]flex-col overflow-hidden['"]/);
     expect(source).not.toContain("flex-col overflow-y-auto overflow-x-hidden");
     expect(
       previewTag.slice(previewTag.indexOf('class="'), previewTag.indexOf("{layout.splitDirection")),

@@ -69,7 +69,7 @@ describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   });
 
   it("the '?' shortcut stands down while another modal is open", () => {
-    expect(shortcuts).toContain("!isOpen && !isModalOccupied()");
+    expect(shortcuts).toMatch(/!isOpen\s*&&\s*!isModalOccupied\(\)/);
   });
 });
 

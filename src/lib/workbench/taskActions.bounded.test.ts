@@ -46,8 +46,8 @@ describe("TaskHandoffForm", () => {
       new URL("../components/TaskHandoffForm.svelte", import.meta.url),
       "utf8",
     );
-    expect(source).toContain(
-      "bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined)",
+    expect(source).toMatch(
+      /bounded\(\s*prepareTaskRun\(preparation\),\s*preparation\.worktree \? WORKTREE_PREPARE_TIMEOUT_MS : undefined,?\s*\)/,
     );
     expect(source).toContain("running this repository's setup");
   });

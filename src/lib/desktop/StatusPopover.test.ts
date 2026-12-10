@@ -106,12 +106,12 @@ describe("compact status popover", () => {
     // is the lowest round value that clears both. The glass is unaffected: the
     // hue field, sheen and tint above all still paint, and a fifth of the
     // desktop still shows through.
-    expect(nativeBlock).toContain("--bg:rgb(var(--base) / .8)");
+    expect(nativeBlock).toMatch(/--bg:\s*rgb\(var\(--base\) \/ 0?\.8\)/);
     // The inner cards sit ON the panel rather than on the desktop, so they are
     // free to stay thin — their backdrop is already the panel above.
-    expect(nativeBlock).toContain("--surface:rgb(var(--card-base) / .4)");
+    expect(nativeBlock).toMatch(/--surface:\s*rgb\(var\(--card-base\) \/ 0?\.4\)/);
     // Liquid-ease cubic-bezier on interactive elements.
-    expect(nativeBlock).toContain("--liquid-ease:var(--gp-ease-effect)");
+    expect(nativeBlock).toMatch(/--liquid-ease:\s*var\(--gp-ease-effect\)/);
     expect(nativeBlock).toContain("scale(0.97)");
   });
   it("tunes the browser fixture from the same rules as the native material", () => {
@@ -235,8 +235,8 @@ describe("reduced transparency in the status popover", () => {
     // repeating it would only add scoped widget-dialect selectors (rule 12).
     expect(attribute).toEqual(media.slice(0, 2));
     const [, , cards] = media;
-    expect(cards[1]).toBe("background:var(--surface); border-color:var(--line);");
-    expect(styles).toMatch(/--line:var\(--glass-edge\)/);
+    expect(cards[1]).toBe("background: var(--surface); border-color: var(--line);");
+    expect(styles).toMatch(/--line:\s*var\(--glass-edge\)/);
   });
 
   it("does not react to the unknown state", () => {
@@ -285,7 +285,7 @@ describe("status popover logo and agent requests overhaul", () => {
     });
     expect(body).not.toContain('data-testid="status-agent-requests"');
     expect(body).toContain('data-testid="status-agent-quiet"');
-    expect(body).toContain("1 notice");
+    expect(body.replace(/\s+/g, " ")).toContain("1 notice");
     expect(body).toContain("2 running · none waiting");
     expect(body).toContain('data-tone="info"');
   });

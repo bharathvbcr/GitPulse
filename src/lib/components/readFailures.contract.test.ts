@@ -9,14 +9,14 @@ const read = (name: string) => readFileSync(join(here, name), "utf8");
 
 describe("ft-038e6ba5 wiring", () => {
   it("a typed answer withdraws the notifier's alert", () => {
-    expect(read("TerminalSession.svelte")).toContain(
+    expect(read("TerminalSession.svelte").replace(/\s+/g, " ")).toContain(
       "sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId)",
     );
   });
 
   it("a failed notification read can be dismissed and clears on the next good read", () => {
     const bridge = read("NativeNotificationBridgeView.svelte");
-    expect(bridge).toContain('onclick={() => { error = ""; }}>Dismiss');
+    expect(bridge).toMatch(/onclick=\{\(\) => \{\s*error = "";\s*\}\}\s*>\s*Dismiss/);
     expect(bridge).toMatch(
       /pendingNotificationActivation\(\);\s*if \(disposed\) return;[^]*?error = "";\s*if \(!activation\) return;/,
     );

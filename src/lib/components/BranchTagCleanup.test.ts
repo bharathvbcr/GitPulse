@@ -24,7 +24,7 @@ describe("BranchTagCleanup tag retention", () => {
   it("says when a count describes a sample rather than the whole repository", () => {
     // Three separate caps, three separate admissions: the tag listing itself,
     // the retained rows, and the deletable rows.
-    expect(source).toContain(
+    expect(source.replace(/\s+/g, " ")).toContain(
       "The tag listing was capped, so these counts describe a sample of this repository's tags",
     );
     expect(source).toContain("{#if tagPlan.retained.length < tagPlan.retained_count}");

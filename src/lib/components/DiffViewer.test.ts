@@ -107,7 +107,7 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('data-tone="unknown" role="alert"');
     expect(source).not.toContain("Could not read this diff");
     expect(source).not.toContain("animate-spin");
-    expect(source.split(">Try again</button>").length - 1).toBe(2); // the diff read and the file list
+    expect(source.match(/>\s*Try again\s*<\/button>/g)?.length ?? 0).toBe(2); // the diff read and the file list
     // The commit-history entry from d27e808e stays on the toolbar.
     expect(source).toContain("data-diff-history-toggle");
   });

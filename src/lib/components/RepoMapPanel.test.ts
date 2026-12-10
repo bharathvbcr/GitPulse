@@ -169,7 +169,9 @@ describe("RepoMapPanel template honesty", () => {
     expect(source).toContain("brokenLinksSection(");
     expect(source).toContain("brokenError = reportMapFailure(");
     expect(source).toContain('data-testid="docs-broken-error"');
-    expect(template).toContain("Couldn't check links. {boundStrip(brokenError)}");
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "Couldn't check links. {boundStrip(brokenError)}",
+    );
     const empty = template.indexOf('{:else if brokenSection === "empty"}');
     const noneFound = template.indexOf("None found in the indexed vault.");
     expect(empty).toBeGreaterThan(-1);
@@ -353,7 +355,7 @@ describe("RepoMapPanel map view tablist", () => {
     expect(template.replace(TREEITEM_SELECTED, "")).not.toMatch(/aria-selected=/);
     expect(source).toContain("const MAP_VIEWS");
     for (const id of ["navigator", "files", "symbols", "subsystems", "docgraph", "docs", "links"]) {
-      expect(source).toContain(`{ id: "${id}"`);
+      expect(source).toMatch(new RegExp(`\\{\\s*id:\\s*"${id}"`));
     }
   });
 
@@ -656,7 +658,7 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).toContain("neighborRowKey(areaRows, neighbor)");
     expect(template).toContain("onclick={() => selectKey(neighborKey)}");
     // A neighbor outside the map stays text.
-    expect(template).toMatch(/\{:else\}\s*<span class="gp-chip font-mono text-textMuted"/);
+    expect(template).toMatch(/\{:else\}\s*<span\s+class="gp-chip font-mono text-textMuted"/);
     expect(template).not.toContain("selected.neighbors.join");
   });
 
@@ -702,7 +704,7 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).toContain("No code map yet");
     expect(template).not.toContain("Loading…");
     expect(template).not.toContain(">Retry<");
-    expect(template).toContain(">Try again<");
+    expect(template).toMatch(/>\s*Try again\s*</);
     expect(template).not.toMatch(
       /title="(?:schema_outdated|coverage_gaps|generation_id|devmap status is_fresh)"/,
     );
@@ -742,8 +744,12 @@ describe("RepoMapPanel long lists preview five rows", () => {
       expect(template, call).toContain(call);
     }
     // The snippets slice by list and bind the toggle to that list's flag.
-    expect(template).toContain("previewSlice(paths, expandedLists[list], LIST_PREVIEW_ROWS)");
-    expect(template).toContain("previewSlice(rows, expandedLists[list], LIST_PREVIEW_ROWS)");
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "previewSlice(paths, expandedLists[list], LIST_PREVIEW_ROWS)",
+    );
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "previewSlice(rows, expandedLists[list], LIST_PREVIEW_ROWS)",
+    );
     expect(template.match(/bind:expanded=\{expandedLists\[list\]\}/g)).toHaveLength(2);
     // Lists drawn in place.
     for (const key of ["neighbors", "hits", "broken", "links"] as const) {
@@ -753,7 +759,9 @@ describe("RepoMapPanel long lists preview five rows", () => {
     expect(template).toContain(
       "previewSlice(selected.neighbors, expandedLists.neighbors, LIST_PREVIEW_ROWS)",
     );
-    expect(template).toContain("previewSlice(docsHits, expandedLists.hits, LIST_PREVIEW_ROWS)");
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "previewSlice(docsHits, expandedLists.hits, LIST_PREVIEW_ROWS)",
+    );
     expect(template).toContain(
       "previewSlice(brokenDisplay.shown, expandedLists.broken, LIST_PREVIEW_ROWS)",
     );
@@ -825,7 +833,9 @@ describe("RepoMapPanel states say plainly what happened", () => {
   });
 
   it("says a stale index is stale, and acts only on a status that said so", () => {
-    expect(template).toContain("statusPayload && statusPayload.is_fresh === false");
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "statusPayload && statusPayload.is_fresh === false",
+    );
     expect(template).toContain('data-testid="map-index-stale"');
     expect(template).toContain("The index is out of date.");
     expect(source).toContain("boundStrip(reason)");
@@ -838,10 +848,12 @@ describe("RepoMapPanel states say plainly what happened", () => {
     expect(source).toContain("map.liveness_meta?.unavailable");
     expect(template).toContain('data-testid="map-unavailable"');
     // In words, never the producer's snake_case key (design-lint cannot see a dynamic string).
-    expect(template).toContain(
-      'Couldn\'t check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(", ")}.',
+    expect(template).toMatch(
+      /Couldn't check \{unavailableAnalyses\s*\.map\(\(\[name\]\) => unavailableAnalysisLabel\(name\)\)\s*\.join\(", "\)\}\./,
     );
-    expect(template).toContain("{unavailableAnalysisLabel(name)}: {boundStrip(reason)}");
+    expect(template.replace(/\s+/g, " ")).toContain(
+      "{unavailableAnalysisLabel(name)}: {boundStrip(reason)}",
+    );
     expect(template).not.toMatch(/\{name\}:/);
     // The unreachable list already says it is hidden; the notice does not repeat it.
     expect(source).toContain(

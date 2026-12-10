@@ -50,7 +50,8 @@ function svelteFiles(dir: string): string[] {
 /** Balanced `{...}` body starting at or after `from`, or "" if unbalanced. */
 function body(source: string, from: number): string {
   const open = source.indexOf("{", from);
-  if (open === -1) return "";
+  const semi = source.indexOf(";", from);
+  if (open === -1 || (semi !== -1 && semi < open)) return "";
   let depth = 0;
   for (let i = open; i < source.length; i += 1) {
     if (source[i] === "{") depth += 1;
