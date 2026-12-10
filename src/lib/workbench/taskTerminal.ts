@@ -720,7 +720,7 @@ async function startRemoteAttempt(
     return { ok: true, run };
   } catch (cause) {
     deps.toast.dismiss(toastId);
-    const error = startFailure(`remote ${label}`, explainError(cause));
+    const error = describeFailureText({ verb: "start", object: `remote ${label}` }, explainError(cause));
     noteAttempt(run.id, "failed", error, deps.now());
     deps.toast.error(error);
     return { ok: false, run, error };
