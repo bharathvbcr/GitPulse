@@ -1,7 +1,10 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { writable } from "svelte/store";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createRepoStore, type InvokeFn } from "../stores/repoStore";
 import type { ChangeKind, RepoChange } from "./events";
 import { CHANGE_KINDS, readRepoChange, routeRepoChange } from "./changeScope";
+import { memoryStorage } from "./persist";
 
 const REPO = "/repos/app";
 
@@ -12,7 +15,7 @@ function change(kinds: ChangeKind[], paths: string[] = []): RepoChange {
 function route(touched: RepoChange | null, blocked = false, path: string | null = REPO) {
   const calls: string[] = [];
   routeRepoChange(path ?? undefined, touched, blocked, {
-    repoState: (repo) => calls.push(`state:${repo ?? "current"}`),
+    repoState: (repo, given) => calls.push(`state:${repo ?? "current"}:${given === touched}`),
     metrics: (repo, given) => calls.push(`metrics:${repo}:${given === touched}`),
     codeIndex: (repo) => calls.push(`index:${repo}`),
     docs: (repo) => calls.push(`docs:${repo}`),
@@ -22,41 +25,176 @@ function route(touched: RepoChange | null, blocked = false, path: string | null 
 
 describe("routing a repository change to the views that depend on it", () => {
   it("a fetch refreshes repository state but neither the code index nor the documents", () => {
-    expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
+    expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}:true`, `metrics:${REPO}:true`]);
   });
 
   it("a source edit reaches the code index but not the document vault", () => {
     expect(route(change(["worktree"], ["src"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`,
+      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`,
     ]);
   });
 
   it("a document edit reaches the vault", () => {
     expect(route(change(["worktree", "documents"], ["README.md"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
     ]);
   });
 
   it("an index write may have rewritten any tracked file, so it reaches every content view", () => {
     for (const kinds of [["index"], ["ignore"]] as ChangeKind[][]) {
       expect(route(change(kinds))).toEqual([
-        `state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+        `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
       ]);
     }
   });
 
   it("an unknown change, or none, refreshes every view", () => {
-    const all = [`state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
+    const all = [`state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
     expect(route(change(["config", "unknown"]))).toEqual(all);
     expect(route(null)).toEqual(all);
   });
 
   it("a repository awaiting trust refreshes its state and nothing derived from its files", () => {
-    expect(route(change(["worktree", "documents"]), true)).toEqual([`state:${REPO}`]);
+    expect(route(change(["worktree", "documents"]), true)).toEqual([`state:${REPO}:true`]);
   });
 
   it("a pathless event still refreshes the current repository's state", () => {
-    expect(route(change(["worktree"]), false, null)).toEqual(["state:current"]);
+    expect(route(change(["worktree"]), false, null)).toEqual(["state:current:true"]);
+  });
+});
+
+describe("routing repository state changes into repoStore.handleRepoChanged", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeRepoStoreHarness() {
+    const calls: Record<string, number> = {};
+    const loadGraph = vi.fn(async () => {});
+    const invoke: InvokeFn = async (cmd, args) => {
+      calls[cmd] = (calls[cmd] ?? 0) + 1;
+      const repoPath = String(args?.repoPath ?? REPO);
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return {
+            path: repoPath,
+            name: repoPath.split("/").pop() ?? "app",
+            is_bare: false,
+            common_dir: `${repoPath}/.git`,
+          } as never;
+        case "cmd_get_status":
+          return [] as never;
+        case "cmd_list_branches":
+          return [
+            {
+              name: "main",
+              is_current: true,
+              is_remote: false,
+              tip_commit_id: "a1b2c3d4",
+              ahead_count: 0,
+              behind_count: 0,
+              is_default: true,
+              is_gone: false,
+              last_commit_timestamp: 1700000000,
+              last_author: "Alice",
+              last_summary: "initial",
+            },
+          ] as never;
+        case "cmd_list_tags":
+          return { tags: [], truncated: false } as never;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false } as never;
+        case "cmd_repo_operation":
+          return null as never;
+        case "cmd_last_fetch_at":
+          return null as never;
+        case "cmd_watch_repo":
+          return repoPath as never;
+        case "cmd_branch_stats":
+          return {
+            compared_to: "main",
+            updates: [],
+            computed: 0,
+            cached: 0,
+            capped: false,
+            compute_failures: 0,
+          } as never;
+        default:
+          return undefined as never;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke,
+      storage: memoryStorage(),
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+      terminals: { countFor: () => 0, hostedFor: () => 0 },
+    });
+
+    const resetCounts = () => {
+      for (const key of Object.keys(calls)) calls[key] = 0;
+      loadGraph.mockClear();
+    };
+
+    const routeIntoStore = (touched: RepoChange | null) => {
+      routeRepoChange(REPO, touched, false, {
+        repoState: (repo, forwarded) => void store.handleRepoChanged(repo, forwarded),
+        metrics: () => {},
+        codeIndex: () => {},
+        docs: () => {},
+      });
+    };
+
+    return { store, calls, loadGraph, resetCounts, routeIntoStore };
+  }
+
+  it("runs only the status facet when a worktree change is routed", async () => {
+    vi.useFakeTimers();
+    const { store, calls, loadGraph, resetCounts, routeIntoStore } = makeRepoStoreHarness();
+
+    await store.openRepo(REPO);
+    await vi.advanceTimersByTimeAsync(300);
+    resetCounts();
+
+    routeIntoStore(change(["worktree"], ["src/main.ts"]));
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(calls.cmd_get_status).toBe(1);
+    expect(calls.cmd_list_branches ?? 0).toBe(0);
+    expect(calls.cmd_list_tags ?? 0).toBe(0);
+    expect(calls.cmd_stash_list ?? 0).toBe(0);
+    expect(calls.cmd_repo_operation ?? 0).toBe(0);
+    expect(calls.cmd_last_fetch_at ?? 0).toBe(0);
+    expect(loadGraph).not.toHaveBeenCalled();
+  });
+
+  it("runs a full refresh when null or an unknown change is routed", async () => {
+    vi.useFakeTimers();
+    const { store, calls, loadGraph, resetCounts, routeIntoStore } = makeRepoStoreHarness();
+
+    await store.openRepo(REPO);
+    await vi.advanceTimersByTimeAsync(300);
+
+    for (const payload of [null, change(["unknown"])]) {
+      resetCounts();
+      routeIntoStore(payload);
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(calls.cmd_get_status).toBe(1);
+      expect(calls.cmd_list_branches).toBe(1);
+      expect(calls.cmd_list_tags).toBe(1);
+      expect(calls.cmd_stash_list).toBe(1);
+      expect(calls.cmd_repo_operation).toBe(1);
+      expect(calls.cmd_last_fetch_at).toBe(1);
+      expect(loadGraph).toHaveBeenCalledTimes(1);
+    }
   });
 });
 
