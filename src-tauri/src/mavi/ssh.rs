@@ -69,6 +69,11 @@ pub(crate) const SSH_RECONNECT_DELAYS: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 
+/// Minimum time a reconnected SSH child must stay alive before consecutive
+/// reconnect attempts reset to zero. Kept well above `ConnectTimeout=10` so
+/// failed connection attempts and rapid crash loops still exhaust retries.
+pub(crate) const SSH_RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+
 /// Returns `true` when an SSH process exit looks like a transient transport,
 /// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
 /// refusal.
