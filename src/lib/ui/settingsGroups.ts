@@ -168,7 +168,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     label: "Mobile pairing",
     settings: ["remote-pairing-qr", "remote-paired-devices"],
   },
-  { section: "remote", label: "PTY consent", settings: ["remote-pty-consent"] },
+  { section: "remote", label: "Terminal consent", settings: ["remote-pty-consent"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

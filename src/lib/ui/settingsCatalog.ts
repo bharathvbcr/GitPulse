@@ -260,7 +260,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "remote-pty-consent",
     section: "remote",
-    label: "Per-session PTY input consent leases",
+    label: "Per-session interactive terminal input consent leases",
     keywords: "pty input terminal consent lease ttl 15m mobile keyboard grant revoke",
   },
   {

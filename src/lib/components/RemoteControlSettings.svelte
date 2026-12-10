@@ -237,7 +237,7 @@
     const ttl = Math.min(900, Math.max(60, Number.parseInt(ptyTtlSecs, 10) || 900));
     const granted = await runAction(
       () => remotePtyConsentGrant(ptySessionId.trim(), ptyMobileDeviceId.trim(), ttl),
-      "In-memory PTY input consent lease granted.",
+      "In-memory interactive terminal input consent lease granted.",
     );
     if (granted) {
       await refresh();
@@ -247,7 +247,7 @@
   async function handleRevokePtyConsent(tokenId: string) {
     const removed = await runAction(
       () => remotePtyConsentRevoke(tokenId),
-      "PTY input consent lease revoked.",
+      "Interactive terminal input consent lease revoked.",
     );
     if (removed !== null) {
       await refresh();
@@ -277,21 +277,15 @@
 
 <div class="space-y-4">
   {#if error}
-    <div
-      class="gp-card p-3 border border-[var(--gp-danger)]/40 bg-[var(--gp-danger)]/10 text-xs text-[var(--gp-danger)] flex items-start gap-2"
-      role="alert"
-    >
-      <TriangleAlert size={14} class="shrink-0 mt-0.5" />
+    <div class="gp-notice px-3 py-2.5 text-xs" data-tone="danger" role="alert">
+      <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       <span>{error}</span>
     </div>
   {/if}
 
   {#if notice}
-    <div
-      class="gp-card p-3 border border-[var(--gp-success)]/40 bg-[var(--gp-success)]/10 text-xs text-[var(--gp-success)] flex items-center gap-2"
-      role="status"
-    >
-      <Check size={14} class="shrink-0" />
+    <div class="gp-notice px-3 py-2.5 text-xs" data-tone="ok" role="status">
+      <Check size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
       <span>{notice}</span>
     </div>
   {/if}
@@ -301,16 +295,15 @@
     <div class="gp-card p-4 space-y-4">
       <div class="flex items-center justify-between gap-2">
         <div>
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--gp-text-muted)]">
-            Connection &amp; Daemon
-          </h3>
-          <p class="text-[11px] text-[var(--gp-text-muted)] mt-0.5">
-            Supervises the standalone <code>wayloded --relay</code> sidecar with end-to-end Noise IK encryption.
+          <h3 class="gp-label">Connection &amp; daemon</h3>
+          <p class="text-meta text-textMuted mt-0.5">
+            Supervises the standalone <code>wayloded --relay</code> daemon with end-to-end Noise IK encryption.
           </p>
         </div>
         <button
           type="button"
-          class="gp-btn gp-btn-ghost text-xs flex items-center gap-1.5"
+          class="gp-btn"
+          data-variant="ghost"
           disabled={busy || loading}
           onclick={() => void refresh()}
           title="Refresh remote control status"
@@ -329,21 +322,13 @@
           onchange={(checked) => void handleToggleEnabled(checked)}
         />
 
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--gp-border)]/60">
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
           <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span
-              class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium {snapshot?.relay_running
-                ? 'bg-[var(--gp-success)]/15 text-[var(--gp-success)]'
-                : 'bg-[var(--gp-surface-2)] text-[var(--gp-text-muted)]'}"
-            >
-              <span
-                class="w-1.5 h-1.5 rounded-full {snapshot?.relay_running
-                  ? 'bg-[var(--gp-success)]'
-                  : 'bg-[var(--gp-text-muted)]'}"
-              ></span>
+            <span class="gp-chip" data-tone={snapshot?.relay_running ? "ok" : "neutral"}>
+              <span class="w-1.5 h-1.5 rounded-full bg-current" aria-hidden="true"></span>
               Relay: {relayStatusLabel}
             </span>
-            <span class="px-2 py-0.5 rounded-full text-[11px] bg-[var(--gp-surface-2)] text-[var(--gp-text-muted)]">
+            <span class="gp-chip" data-tone="neutral">
               Approvals: {approvalStateLabel}
             </span>
           </div>
@@ -352,7 +337,8 @@
             {#if snapshot?.relay_running}
               <button
                 type="button"
-                class="gp-btn gp-btn-danger text-xs flex items-center gap-1.5"
+                class="gp-btn"
+                data-variant="danger"
                 disabled={busy}
                 onclick={() => void handleRelayStop()}
               >
@@ -362,7 +348,8 @@
             {:else}
               <button
                 type="button"
-                class="gp-btn gp-btn-primary text-xs flex items-center gap-1.5"
+                class="gp-btn"
+                data-variant="primary"
                 disabled={busy || !config.remote_control_enabled || config.tier === "free"}
                 onclick={() => void handleRelayStart()}
               >
@@ -374,7 +361,7 @@
         </div>
 
         {#if config.tier === "free"}
-          <p class="text-[11px] text-[var(--gp-warning)] flex items-center gap-1.5">
+          <p class="text-meta text-warn flex items-center gap-1.5">
             <TriangleAlert size={12} />
             Free tier blocks relay connections before opening any network socket. Select Pro, Team, or Enterprise below.
           </p>
@@ -384,14 +371,14 @@
       <div
         data-setting="remote-relay-config"
         hidden={!shown("remote-relay-config")}
-        class="space-y-3 pt-3 border-t border-[var(--gp-border)]/60"
+        class="space-y-3 pt-3"
       >
         <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-[var(--gp-text)]">Relay URL (wss://)</span>
+            <span class="text-xs font-medium text-textPrimary">Relay URL (wss://)</span>
             <input
               type="url"
-              class="gp-input w-full text-xs font-mono"
+              class="gp-field w-full font-mono"
               placeholder="wss://relay.waylode.dev"
               value={config.relay_url ?? ""}
               oninput={(e) => {
@@ -403,21 +390,22 @@
           </label>
 
           <div class="space-y-1">
-            <span class="text-xs font-medium text-[var(--gp-text)] block">Entitlement Tier</span>
+            <span class="text-xs font-medium text-textPrimary block">Entitlement tier</span>
             <SettingSegment
+              ariaLabel="Entitlement tier"
               options={TIER_OPTIONS}
               value={config.tier}
-              onchange={(val) => {
+              onselect={(val) => {
                 config = { ...config, tier: val as RemoteTier };
               }}
             />
           </div>
 
           <label class="block space-y-1">
-            <span class="text-xs font-medium text-[var(--gp-text)]">Keychain Access Group</span>
+            <span class="text-xs font-medium text-textPrimary">Keychain access group</span>
             <input
               type="text"
-              class="gp-input w-full text-xs font-mono"
+              class="gp-field w-full font-mono"
               bind:value={config.keychain_access_group}
               disabled={busy}
             />
@@ -425,8 +413,8 @@
 
           <div class="flex items-end">
             <SettingToggle
-              label="PTY Input Entitlement"
-              description="Allow granting time-bounded in-memory PTY input leases (off by default)."
+              label="Interactive terminal input entitlement"
+              description="Allow granting time-bounded, in-memory interactive terminal input leases (off by default)."
               checked={config.pty_input_entitled}
               disabled={busy}
               onchange={(checked) => void handleTogglePtyEntitled(checked)}
@@ -437,7 +425,8 @@
         <div class="flex justify-end">
           <button
             type="button"
-            class="gp-btn gp-btn-primary text-xs"
+            class="gp-btn"
+            data-variant="primary"
             disabled={!canSaveConfig}
             onclick={() => void handleSaveConfig()}
           >
@@ -453,48 +442,39 @@
     <div class="gp-card p-4 space-y-3" data-setting="remote-trust-anchors" hidden={!shown("remote-trust-anchors")}>
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2">
-          <KeyRound size={15} class="text-[var(--gp-accent)]" />
+          <KeyRound size={15} class="text-accent" />
           <div>
-            <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--gp-text-muted)]">
-              OS Keychain Trust Anchors
-            </h3>
-            <p class="text-[11px] text-[var(--gp-text-muted)]">
+            <h3 class="gp-label">OS Keychain Trust Anchors</h3>
+            <p class="text-meta text-textMuted">
               Pinned Ed25519 identity key &amp; X25519 host key stored in macOS Data Protection Keychain or Linux Secret Service.
             </p>
           </div>
         </div>
-        <div class="flex items-center gap-2 text-[11px]">
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full {snapshot?.keychain_status.state === 'unlocked'
-              ? 'bg-[var(--gp-success)]/15 text-[var(--gp-success)]'
-              : 'bg-[var(--gp-warning)]/15 text-[var(--gp-warning)]'}"
-          >
+        <div class="flex items-center gap-2">
+          <span class="gp-chip" data-tone={snapshot?.keychain_status.state === "unlocked" ? "ok" : "warn"}>
             <Lock size={11} />
             Keychain: {keychainLabel}
           </span>
-          <span
-            class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full {snapshot?.trust_anchors_provisioned
-              ? 'bg-[var(--gp-success)]/15 text-[var(--gp-success)]'
-              : 'bg-[var(--gp-surface-2)] text-[var(--gp-text-muted)]'}"
-          >
+          <span class="gp-chip" data-tone={snapshot?.trust_anchors_provisioned ? "ok" : "neutral"}>
             {#if snapshot?.trust_anchors_provisioned}
               <ShieldCheck size={11} />
               Provisioned
             {:else}
               <ShieldOff size={11} />
-              Not Provisioned
+              Not provisioned
             {/if}
           </span>
         </div>
       </div>
 
       <div class="flex items-center justify-between gap-2">
-        <p class="text-[11px] text-[var(--gp-text-muted)]">
+        <p class="text-meta text-textMuted">
           Fail-closed: never falls back to plaintext files or in-memory keys in production.
         </p>
         <button
           type="button"
-          class="gp-btn gp-btn-primary text-xs flex items-center gap-1.5"
+          class="gp-btn"
+          data-variant="primary"
           disabled={busy}
           onclick={() => void handleProvisionTrustAnchors()}
         >
@@ -509,12 +489,10 @@
   {#if !filtering || any(["remote-pairing-qr", "remote-paired-devices"])}
     <div class="gp-card p-4 space-y-4">
       <div class="flex items-center gap-2">
-        <Smartphone size={15} class="text-[var(--gp-accent)]" />
+        <Smartphone size={15} class="text-accent" />
         <div>
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--gp-text-muted)]">
-            Mobile Pairing &amp; Devices
-          </h3>
-          <p class="text-[11px] text-[var(--gp-text-muted)]">
+          <h3 class="gp-label">Mobile pairing &amp; devices</h3>
+          <p class="text-meta text-textMuted">
             Pair mobile devices over Noise IK with a short-lived QR code and 6-digit safety code.
           </p>
         </div>
@@ -522,10 +500,11 @@
 
       <div data-setting="remote-pairing-qr" hidden={!shown("remote-pairing-qr")} class="space-y-3">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-xs font-medium text-[var(--gp-text)]">Pair mobile device (QR &amp; safety code)</span>
+          <span class="text-xs font-medium text-textPrimary">Pair mobile device (QR &amp; safety code)</span>
           <button
             type="button"
-            class="gp-btn gp-btn-primary text-xs flex items-center gap-1.5"
+            class="gp-btn"
+            data-variant="primary"
             disabled={busy}
             onclick={() => void handleGenerateQr()}
           >
@@ -535,9 +514,9 @@
         </div>
 
         {#if qrPayload}
-          <div class="p-3 rounded-lg bg-[var(--gp-surface-2)]/70 border border-[var(--gp-border)]/70 flex flex-col sm:flex-row gap-4 items-center">
+          <div class="p-3 rounded-lg bg-background/50 flex flex-col sm:flex-row gap-4 items-center">
             {#if qrMatrix}
-              <div class="p-2.5 bg-white rounded-md shrink-0 shadow-sm">
+              <div class="p-2.5 rounded-md shrink-0 shadow-sm" style="background-color: rgb(var(--c-qr-paper))">
                 <svg
                   width="156"
                   height="156"
@@ -546,27 +525,28 @@
                   role="img"
                   aria-label="Mobile pairing QR code"
                 >
-                  <rect x="-4" y="-4" width={qrMatrix.size + 8} height={qrMatrix.size + 8} fill="#ffffff" />
-                  <path d={qrMatrix.svgPath} fill="#000000" />
+                  <rect x="-4" y="-4" width={qrMatrix.size + 8} height={qrMatrix.size + 8} fill="rgb(var(--c-qr-paper))" />
+                  <path d={qrMatrix.svgPath} fill="rgb(var(--c-qr-ink))" />
                 </svg>
               </div>
             {/if}
 
             <div class="space-y-2 text-xs min-w-0 flex-1">
               <div class="flex items-center gap-2">
-                <span class="text-[var(--gp-text-muted)]">Safety Code:</span>
-                <code class="text-base font-bold tracking-widest text-[var(--gp-text)] bg-[var(--gp-surface-1)] px-2 py-0.5 rounded">
+                <span class="text-textMuted">Safety code:</span>
+                <code class="text-base font-semibold tracking-widest text-textPrimary bg-surface px-2 py-0.5 rounded">
                   {qrPayload.safety_code}
                 </code>
               </div>
-              <div class="text-[11px] text-[var(--gp-text-muted)] space-y-0.5">
+              <div class="text-meta text-textMuted space-y-0.5">
                 <div>Host ID: <code class="font-mono">{qrPayload.host_id}</code></div>
                 <div>Relay: <code class="font-mono">{qrPayload.relay_url}</code></div>
                 <div>Expires in: <strong>{formatTtlCountdown(Math.floor(qrPayload.expires_at_ms / 1000), nowSecs)}</strong></div>
               </div>
               <button
                 type="button"
-                class="gp-btn gp-btn-ghost text-xs flex items-center gap-1.5"
+                class="gp-btn"
+                data-variant="ghost"
                 onclick={() => void handleCopyQrPayload()}
               >
                 {#if copiedQr}
@@ -581,42 +561,47 @@
           </div>
         {/if}
 
-        <details class="text-xs border border-[var(--gp-border)]/60 rounded-md p-2.5">
-          <summary class="cursor-pointer font-medium text-[var(--gp-text-muted)]">
+        <details class="text-xs rounded-md bg-background/50 p-2.5">
+          <summary class="cursor-pointer font-medium text-textMuted">
             Issue DeviceCertificate v2 manually (for mobile public keys)
           </summary>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5 mt-3">
             <input
               type="text"
-              class="gp-input text-xs font-mono"
-              placeholder="Device ID (e.g. dev_ios_1)"
+              class="gp-field font-mono"
+              aria-label="Device ID"
+              placeholder="Device ID from the mobile app"
               bind:value={pairDeviceId}
               disabled={busy}
             />
             <input
               type="text"
-              class="gp-input text-xs"
-              placeholder="Device Name (e.g. Bharath's iPhone)"
+              class="gp-field"
+              aria-label="Device name"
+              placeholder="Device name (e.g. Bharath's iPhone)"
               bind:value={pairDeviceName}
               disabled={busy}
             />
             <input
               type="text"
-              class="gp-input text-xs font-mono"
+              class="gp-field font-mono"
+              aria-label="Mobile X25519 public key"
               placeholder="Mobile X25519 pubkey (base64, 32 bytes)"
               bind:value={pairMobileX25519}
               disabled={busy}
             />
             <input
               type="text"
-              class="gp-input text-xs font-mono"
+              class="gp-field font-mono"
+              aria-label="Mobile Ed25519 public key"
               placeholder="Mobile Ed25519 pubkey (base64, 32 bytes)"
               bind:value={pairMobileEd25519}
               disabled={busy}
             />
             <input
               type="text"
-              class="gp-input text-xs font-mono md:col-span-2"
+              class="gp-field font-mono md:col-span-2"
+              aria-label="Mobile P-256 approval public key (optional)"
               placeholder="Mobile P-256 approval pubkey (base64, optional)"
               bind:value={pairMobileP256}
               disabled={busy}
@@ -625,7 +610,8 @@
           <div class="flex justify-end mt-2.5">
             <button
               type="button"
-              class="gp-btn gp-btn-primary text-xs"
+              class="gp-btn"
+              data-variant="primary"
               disabled={busy || !pairDeviceId.trim() || !pairMobileX25519.trim() || !pairMobileEd25519.trim()}
               onclick={() => void handlePairDevice()}
             >
@@ -638,45 +624,40 @@
       <div
         data-setting="remote-paired-devices"
         hidden={!shown("remote-paired-devices")}
-        class="space-y-2.5 pt-3 border-t border-[var(--gp-border)]/60"
+        class="space-y-2.5 pt-3"
       >
         <div class="flex items-center justify-between text-xs">
-          <span class="font-medium text-[var(--gp-text)]">Paired devices &amp; revocation</span>
-          <span class="text-[11px] text-[var(--gp-text-muted)]">
+          <span class="font-medium text-textPrimary">Paired devices &amp; revocation</span>
+          <span class="text-meta text-textMuted">
             Revocation list v{snapshot?.revocation_version ?? 0}
           </span>
         </div>
 
         {#if !snapshot || snapshot.paired_devices.length === 0}
-          <p class="text-[11px] text-[var(--gp-text-muted)]">No mobile devices paired yet.</p>
+          <p class="text-meta text-textMuted">No mobile devices paired yet.</p>
         {:else}
-          <div class="divide-y divide-[var(--gp-border)]/50 border border-[var(--gp-border)]/60 rounded-md">
+          <div class="space-y-1">
             {#each snapshot.paired_devices as device (device.device_id)}
-              <div class="p-2.5 flex items-center justify-between gap-2 text-xs">
+              <div class="p-2.5 rounded-md bg-background/50 flex items-center justify-between gap-2 text-xs">
                 <div class="min-w-0">
-                  <div class="font-medium text-[var(--gp-text)] flex items-center gap-2">
+                  <div class="font-medium text-textPrimary flex items-center gap-2">
                     <span>{device.name}</span>
-                    <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gp-surface-2)] text-[var(--gp-text-muted)]">
-                      {device.kind}
-                    </span>
+                    <span class="gp-chip" data-tone="neutral">{device.kind}</span>
                     {#if device.revoked}
-                      <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gp-danger)]/15 text-[var(--gp-danger)]">
-                        Revoked
-                      </span>
+                      <span class="gp-chip" data-tone="danger">Revoked</span>
                     {:else if device.expires_at <= nowSecs}
-                      <span class="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gp-warning)]/15 text-[var(--gp-warning)]">
-                        Expired
-                      </span>
+                      <span class="gp-chip" data-tone="warn">Expired</span>
                     {/if}
                   </div>
-                  <div class="text-[11px] font-mono text-[var(--gp-text-muted)] truncate">
+                  <div class="text-meta font-mono text-textMuted truncate">
                     {device.device_id}
                   </div>
                 </div>
                 {#if !device.revoked}
                   <button
                     type="button"
-                    class="gp-btn gp-btn-danger text-xs flex items-center gap-1 shrink-0"
+                    class="gp-btn shrink-0"
+                    data-variant="danger"
                     disabled={busy}
                     onclick={() => void handleRevokeDevice(device.device_id)}
                   >
@@ -692,16 +673,14 @@
     </div>
   {/if}
 
-  <!-- Group 4: Per-Session PTY Input Consent -->
+  <!-- Group 4: Per-session interactive terminal input consent -->
   {#if !filtering || shown("remote-pty-consent")}
     <div class="gp-card p-4 space-y-3" data-setting="remote-pty-consent" hidden={!shown("remote-pty-consent")}>
       <div class="flex items-center gap-2">
-        <Terminal size={15} class="text-[var(--gp-accent)]" />
+        <Terminal size={15} class="text-accent" />
         <div>
-          <h3 class="text-xs font-semibold uppercase tracking-wide text-[var(--gp-text-muted)]">
-            Per-Session PTY Input Consent Leases
-          </h3>
-          <p class="text-[11px] text-[var(--gp-text-muted)]">
+          <h3 class="gp-label">Per-session interactive terminal input consent leases</h3>
+          <p class="text-meta text-textMuted">
             Off by default and held strictly in memory (max 15m TTL). Grants a single paired device keyboard access to one terminal session.
           </p>
         </div>
@@ -709,11 +688,11 @@
 
       <div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
         <label class="block space-y-1">
-          <span class="text-xs font-medium text-[var(--gp-text)]">Session ID</span>
+          <span class="text-xs font-medium text-textPrimary">Session ID</span>
           <input
             type="text"
-            class="gp-input w-full text-xs font-mono"
-            placeholder="session_..."
+            class="gp-field w-full font-mono"
+            placeholder="Pick an open terminal session"
             list="remote-active-sessions"
             bind:value={ptySessionId}
             disabled={busy}
@@ -726,11 +705,11 @@
         </label>
 
         <label class="block space-y-1">
-          <span class="text-xs font-medium text-[var(--gp-text)]">Mobile Device ID</span>
+          <span class="text-xs font-medium text-textPrimary">Mobile device ID</span>
           <input
             type="text"
-            class="gp-input w-full text-xs font-mono"
-            placeholder="dev_..."
+            class="gp-field w-full font-mono"
+            placeholder="Pick a paired device"
             list="remote-paired-device-ids"
             bind:value={ptyMobileDeviceId}
             disabled={busy}
@@ -743,11 +722,12 @@
         </label>
 
         <div class="space-y-1">
-          <span class="text-xs font-medium text-[var(--gp-text)] block">Lease TTL (max 15m)</span>
+          <span class="text-xs font-medium text-textPrimary block">Lease TTL (max 15m)</span>
           <SettingSegment
+            ariaLabel="Lease TTL"
             options={PTY_TTL_OPTIONS}
             value={ptyTtlSecs}
-            onchange={(val) => {
+            onselect={(val) => {
               ptyTtlSecs = val;
             }}
           />
@@ -757,7 +737,8 @@
       <div class="flex justify-end">
         <button
           type="button"
-          class="gp-btn gp-btn-primary text-xs"
+          class="gp-btn"
+          data-variant="primary"
           disabled={busy || !ptySessionId.trim() || !ptyMobileDeviceId.trim()}
           onclick={() => void handleGrantPtyConsent()}
         >
@@ -766,20 +747,21 @@
       </div>
 
       {#if snapshot && snapshot.active_consents.length > 0}
-        <div class="divide-y divide-[var(--gp-border)]/50 border border-[var(--gp-border)]/60 rounded-md">
+        <div class="space-y-1">
           {#each snapshot.active_consents as consent (consent.token_id)}
-            <div class="p-2.5 flex items-center justify-between gap-2 text-xs">
+            <div class="p-2.5 rounded-md bg-background/50 flex items-center justify-between gap-2 text-xs">
               <div class="min-w-0">
-                <div class="font-mono text-[var(--gp-text)] truncate">
+                <div class="font-mono text-textPrimary truncate">
                   {consent.session_id} &larr; {consent.mobile_device_id}
                 </div>
-                <div class="text-[11px] text-[var(--gp-text-muted)]">
+                <div class="text-meta text-textMuted">
                   Remaining: {formatTtlCountdown(consent.expires_at, nowSecs)}
                 </div>
               </div>
               <button
                 type="button"
-                class="gp-btn gp-btn-danger text-xs shrink-0"
+                class="gp-btn shrink-0"
+                data-variant="danger"
                 disabled={busy}
                 onclick={() => void handleRevokePtyConsent(consent.token_id)}
               >
@@ -789,7 +771,7 @@
           {/each}
         </div>
       {:else}
-        <p class="text-[11px] text-[var(--gp-text-muted)]">No active PTY input consent leases.</p>
+        <p class="text-meta text-textMuted">No active interactive terminal input consent leases.</p>
       {/if}
     </div>
   {/if}

@@ -110,7 +110,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "remote",
     label: "Remote Control",
     summary:
-      "End-to-end encrypted mobile relay daemon, OS keychain trust anchors, device pairing, and time-bounded PTY input consent.",
+      "End-to-end encrypted mobile relay daemon, OS keychain trust anchors, device pairing, and time-bounded interactive terminal input consent.",
     advanced: true,
   },
 ];

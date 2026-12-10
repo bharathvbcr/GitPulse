@@ -979,7 +979,7 @@ describe("SettingsModal Keep Awake panel", () => {
     const remotePanel = panel(open(), "remote");
     expect(remotePanel).toContain("wayloded --relay");
     expect(remotePanel).toContain("OS Keychain Trust Anchors");
-    expect(remotePanel).toContain("Per-Session PTY Input Consent Leases");
+    expect(remotePanel).toContain("Per-session interactive terminal input consent leases");
     for (const entry of remoteEntries) {
       expect(remotePanel).toContain(`data-setting="${entry.id}"`);
     }

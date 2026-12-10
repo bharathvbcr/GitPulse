@@ -3958,3 +3958,13 @@ html.dark {
     outline-offset: -2px;
   }
 }
+
+/* ===== PAIRING QR TOKENS ===================================================
+   A QR code is scanned by a phone camera, not read against the theme: the
+   quiet zone stays light and the modules dark in every appearance, because
+   many scanners reject an inverted code. Settings -> Remote Control draws the
+   mobile pairing code with these; they deliberately do not follow html.dark. */
+:root {
+  --c-qr-paper: 255 255 255;
+  --c-qr-ink: 0 0 0;
+}
