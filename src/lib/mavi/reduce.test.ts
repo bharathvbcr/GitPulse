@@ -462,4 +462,59 @@ describe("mavi_mode", () => {
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
   });
+
+  it("updates active streaming blocks via the Scratch active-item cache without backward scans", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "msg1" } } }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking" } } }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "tu1", name: "Read" } },
+      }),
+    );
+
+    // Push a sentinel item after the active blocks; a backward scan would read its `kind`.
+    let sentinelKindReads = 0;
+    const sentinel = { kind: "notice" as const, id: "sentinel", turn: 1, tone: "info" as const, text: "marker" };
+    Object.defineProperty(sentinel, "kind", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        sentinelKindReads += 1;
+        return "notice";
+      },
+    });
+    state.items.push(sentinel);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "pondering" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "hello" } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: '{"file_path":"a.ts"}' } },
+      }),
+    );
+
+    expect(sentinelKindReads).toBe(0);
+    expect(state.items.find((i) => i.id === "msg1:0")).toMatchObject({ kind: "thinking", text: "pondering" });
+    expect(state.items.find((i) => i.id === "msg1:1")).toMatchObject({ kind: "assistant", text: "hello" });
+    expect(state.items.find((i) => i.id === "tu1")).toMatchObject({ kind: "tool", partialInput: '{"file_path":"a.ts"}' });
+  });
 });

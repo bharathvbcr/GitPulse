@@ -609,7 +609,7 @@ describe("maviStore", () => {
     expect(store.record(key)?.mode).toBe("edit");
     resolveOldSession(summary("s3", { phase: "idle", mode: "inspect", last_activity_ms: 55 }));
     await oldInFlight;
-    expect(store.summaries.s3?.phase).toBe("ended");
+    expect(store.summaries.s3).toBeUndefined();
     expect(store.record(key)?.sessionId).toBe("s4");
     expect(store.record(key)?.mode).toBe("edit");
   });
@@ -874,5 +874,172 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+});
+
+describe("maviStore rAF batching, LRU eviction, and summary cleanup", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("batches concurrent multi-pane mavi-event entries into one animation frame while keeping onFileChanged immediate", async () => {
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.fn((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    const caf = vi.fn();
+    vi.stubGlobal("requestAnimationFrame", raf);
+    vi.stubGlobal("cancelAnimationFrame", caf);
+
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+
+    const changedFiles: string[] = [];
+    const off = store.onFileChanged((record, path) => changedFiles.push(`${record.key}:${path}`));
+
+    // Multiple batches across two panes within the same frame.
+    host.entries!("s1", [
+      { seq: 1, line: line({ type: "mavi_user", text: "first", turn: 1 }) },
+      { seq: 2, line: line({ type: "user", tool_use_result: { filePath: "/repo/src/a.ts" } }) },
+    ]);
+    host.entries!("s1", [{ seq: 3, line: line({ type: "mavi_user", text: "second", turn: 2 }) }]);
+    host.entries!("s2", [{ seq: 1, line: line({ type: "mavi_user", text: "remote", turn: 1 }) }]);
+
+    // File listeners fire immediately; timeline mutations wait for the single rAF flush.
+    expect(changedFiles).toEqual([`${a}:src/a.ts`]);
+    expect(raf).toHaveBeenCalledTimes(1);
+    expect(store.timelines[a]!.items).toHaveLength(0);
+    expect(store.timelines[b]!.items).toHaveLength(0);
+
+    // Executing the single animation frame applies all buffered entries for both sessions.
+    frames.shift()!(16);
+    expect(store.timelines[a]!.items.filter((i) => i.kind === "user")).toHaveLength(2);
+    expect(store.timelines[b]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+    off();
+  });
+
+  it("flushes buffered entries via a fallback timer when document.hidden is true", async () => {
+    vi.useFakeTimers();
+    const raf = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", raf);
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    vi.stubGlobal("document", { hidden: true });
+
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+
+    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "hidden-tab", turn: 1 }) }]);
+    expect(raf).not.toHaveBeenCalled();
+    expect(store.timelines[a]!.items).toHaveLength(0);
+
+    vi.advanceTimersByTime(20);
+    expect(store.timelines[a]!.items.filter((i) => i.kind === "user")).toHaveLength(1);
+  });
+
+  it("evicts least-recently-used hidden timelines past the cap, pins visible panes and in-flight loads, and replays cleanly on reopen", async () => {
+    const store = await freshStore();
+    const { MAX_LOADED_TIMELINES } = await import("./store.svelte");
+    const { maviClient } = await import("./client");
+
+    // Create MAX_LOADED_TIMELINES + 3 threads in the single pane so older ones become hidden.
+    const keys: string[] = [];
+    for (let i = 0; i < MAX_LOADED_TIMELINES + 3; i++) {
+      const k = await store.create({
+        target: { kind: "ssh", host: `h${i}`, dir: `~/d${i}` },
+        mode: "ask",
+        firstMessage: `thread ${i}`,
+      });
+      host.replays.set(`s${i + 1}`, {
+        entries: [{ seq: 1, line: line({ type: "mavi_user", text: `replayed ${i}`, turn: 1 }) }],
+      });
+      keys.push(k);
+    }
+
+    // Loaded timelines are bounded to MAX_LOADED_TIMELINES; oldest hidden threads were evicted.
+    expect(Object.keys(store.timelines)).toHaveLength(MAX_LOADED_TIMELINES);
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+    expect(store.timelines[keys[1]!]).toBeUndefined();
+    expect(store.timelines[keys[2]!]).toBeUndefined();
+    expect(store.timelines[keys[keys.length - 1]!]).toBeDefined();
+
+    // Events for an evicted hidden thread do not recreate or mutate a timeline.
+    host.entries!("s1", [{ seq: 2, line: line({ type: "mavi_user", text: "ignored while evicted", turn: 2 }) }]);
+    expect(store.timelines[keys[0]!]).toBeUndefined();
+
+    // Pin an in-flight load for keys[0] while opening another thread in a second pane.
+    let resolveReplay!: () => void;
+    vi.mocked(maviClient.events).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveReplay = () =>
+            resolve({
+              entries: host.replays.get("s1")!.entries,
+              next_seq: 2,
+              summary: summary("s1", { mode: "ask" }),
+            });
+        }),
+    );
+
+    const reopenPromise = store.open(keys[0]!);
+    // While keys[0] is replaying in #loads, split and open keys[1] in a second pane.
+    await store.split(keys[1]!);
+    resolveReplay();
+    await reopenPromise;
+
+    // Reopened thread replayed cleanly and both visible panes remain loaded.
+    expect(store.timelines[keys[0]!]?.items.some((i) => i.kind === "user")).toBe(true);
+    expect(store.timelines[keys[1]!]?.items.some((i) => i.kind === "user")).toBe(true);
+    expect(Object.keys(store.timelines).length).toBeLessThanOrEqual(MAX_LOADED_TIMELINES);
+
+    // clearPane and closePane keep the store within the LRU cap.
+    store.clearPane(store.panes[0]!.id);
+    store.closePane(store.panes[1]!.id);
+    expect(Object.keys(store.timelines).length).toBeLessThanOrEqual(MAX_LOADED_TIMELINES);
+  });
+
+  it("deletes replaced sessionId entries from summaries in resume, adopt, and #start", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "first" });
+    expect(store.summaries.s1).toBeDefined();
+
+    // resume replaces s1 with s2 and deletes s1 from summaries.
+    host.status!(summary("s1", { phase: "ended", conversation_id: "conv-1" }));
+    await store.resume(key);
+    expect(store.record(key)?.sessionId).toBe("s2");
+    expect(store.summaries.s1).toBeUndefined();
+    expect(store.summaries.s2).toBeDefined();
+
+    // adopt replaces s2 with s3 and deletes s2 from summaries.
+    host.status!(summary("s2", { phase: "ended", conversation_id: "conv-1" }));
+    await store.adopt({ root: "/repo", conversationId: "conv-1", mode: "edit" });
+    expect(store.record(key)?.sessionId).toBe("s3");
+    expect(store.summaries.s2).toBeUndefined();
+    expect(store.summaries.s3).toBeDefined();
+
+    // #start prunes dead sessionIds from summaries when host no longer lists them.
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "k-dead",
+          sessionId: "dead-session",
+          title: "Dead",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    host.live = [];
+    const restarted = await freshStore();
+    expect(restarted.record("k-dead")?.sessionId).toBeNull();
+    expect(restarted.summaries["dead-session"]).toBeUndefined();
   });
 });

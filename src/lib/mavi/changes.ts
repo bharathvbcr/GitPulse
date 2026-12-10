@@ -231,41 +231,127 @@ export interface TurnTotals {
   removed: number;
 }
 
+interface TurnAggregate {
+  files: Set<string>;
+  added: number;
+  removed: number;
+}
+
+interface TurnTotalsCache {
+  root: string | null;
+  items: readonly unknown[];
+  firstItem: unknown;
+  lastPrefixItem: unknown;
+  prefixEnd: number;
+  prefixByTurn: Map<number, TurnAggregate>;
+}
+
+const turnTotalsCache = new WeakMap<ThreadState, TurnTotalsCache>();
+
+function aggregateOf(map: Map<number, TurnAggregate>, turn: number): TurnAggregate {
+  let agg = map.get(turn);
+  if (!agg) {
+    agg = { files: new Set(), added: 0, removed: 0 };
+    map.set(turn, agg);
+  }
+  return agg;
+}
+
 /**
  * Every turn's footer totals in one pass over the thread, instead of one
- * pass per turn. A file counts once it was written (or moved outside the
- * edit tools); one only proposed, refused or failed does not.
+ * pass per turn. Finalized prefix items are memoized per thread so streaming
+ * deltas and new tail items only scan the active tail.
  */
 export function allTurnTotals(state: ThreadState, root: string | null): Map<number, TurnTotals> {
-  const files = new Map<number, Set<string>>();
+  const items = state.items;
+  const cached = turnTotalsCache.get(state);
+  const canReuse =
+    cached !== undefined &&
+    cached.root === root &&
+    cached.items === items &&
+    items.length >= cached.prefixEnd &&
+    (cached.prefixEnd === 0 ||
+      (items[0] === cached.firstItem && items[cached.prefixEnd - 1] === cached.lastPrefixItem));
+
+  const start = canReuse ? cached.prefixEnd : 0;
+  const prefixByTurn = canReuse ? cached.prefixByTurn : new Map<number, TurnAggregate>();
+  const tailByTurn = new Map<number, TurnAggregate>();
+
+  let canAdvance = true;
+  let nextPrefixEnd = start;
+
+  for (let i = start; i < items.length; i++) {
+    const item = items[i]!;
+    if (item.kind !== "tool") {
+      if (canAdvance) nextPrefixEnd = i + 1;
+      continue;
+    }
+    const settled = item.status !== "running" && item.approval?.state !== "open";
+    if (!settled) canAdvance = false;
+
+    const edit = editOf(item);
+    const path = edit && toolPath(item);
+    if (edit && path && counts(edit)) {
+      const target = canAdvance ? aggregateOf(prefixByTurn, item.turn) : aggregateOf(tailByTurn, item.turn);
+      target.files.add(shortPath(path, root));
+      const { added, removed } = countLines(edit.hunks);
+      target.added += added;
+      target.removed += removed;
+    }
+
+    if (canAdvance) nextPrefixEnd = i + 1;
+  }
+
+  turnTotalsCache.set(state, {
+    root,
+    items,
+    firstItem: items[0],
+    lastPrefixItem: nextPrefixEnd > 0 ? items[nextPrefixEnd - 1] : undefined,
+    prefixEnd: nextPrefixEnd,
+    prefixByTurn,
+  });
+
   const totals = new Map<number, TurnTotals>();
-  const of = (turn: number) => {
+  const mergedFiles = new Map<number, Set<string>>();
+
+  for (const [turn, agg] of prefixByTurn) {
+    totals.set(turn, { files: agg.files.size, added: agg.added, removed: agg.removed });
+  }
+
+  const ensureFilesSet = (turn: number): Set<string> => {
+    let set = mergedFiles.get(turn);
+    if (!set) {
+      const base = prefixByTurn.get(turn)?.files;
+      set = base ? new Set(base) : new Set();
+      mergedFiles.set(turn, set);
+    }
+    return set;
+  };
+
+  for (const [turn, agg] of tailByTurn) {
     let t = totals.get(turn);
     if (!t) {
       t = { files: 0, added: 0, removed: 0 };
       totals.set(turn, t);
-      files.set(turn, new Set());
     }
-    return t;
-  };
-  for (const item of state.items) {
-    if (item.kind !== "tool") continue;
-    const edit = editOf(item);
-    const path = edit && toolPath(item);
-    if (!edit || !path || !counts(edit)) continue;
-    const t = of(item.turn);
-    files.get(item.turn)!.add(shortPath(path, root));
-    const { added, removed } = countLines(edit.hunks);
-    t.added += added;
-    t.removed += removed;
+    t.added += agg.added;
+    t.removed += agg.removed;
+    const set = ensureFilesSet(turn);
+    for (const file of agg.files) set.add(file);
   }
+
   for (const [turnText, moved] of Object.entries(state.turnFiles)) {
     const turn = Number(turnText);
     if (!moved.moved.length) continue;
-    of(turn);
-    for (const m of moved.moved) files.get(turn)!.add(m.path);
+    if (!totals.has(turn)) totals.set(turn, { files: 0, added: 0, removed: 0 });
+    const set = ensureFilesSet(turn);
+    for (const m of moved.moved) set.add(m.path);
   }
-  for (const [turn, set] of files) totals.get(turn)!.files = set.size;
+
+  for (const [turn, set] of mergedFiles) {
+    totals.get(turn)!.files = set.size;
+  }
+
   return totals;
 }
 

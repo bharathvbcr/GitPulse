@@ -82,3 +82,73 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 });
+
+describe("allTurnTotals incremental caching", () => {
+  it("memoizes finalized turns without rescanning settled prefix items on tail appends", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t1", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [{ type: "tool_use", id: "e1", name: "Edit", input: { file_path: "/r/a.ts", old_string: "a", new_string: "b\nc" } }],
+        },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "e1", content: "ok" }] },
+      }),
+    );
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success" }));
+
+    const settledTool = state.items.find((i) => i.kind === "tool")!;
+    let kindReads = 0;
+    Object.defineProperty(settledTool, "kind", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        kindReads += 1;
+        return "tool";
+      },
+    });
+
+    const first = allTurnTotals(state, "/r");
+    expect(first.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+
+    // Appending turn 2 and streaming assistant text does not rescan settled turn 1.
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t2", turn: 2 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m2",
+          content: [{ type: "tool_use", id: "e2", name: "Edit", input: { file_path: "/r/b.ts", old_string: "x", new_string: "y" } }],
+        },
+      }),
+    );
+    const readsBeforeSecond = kindReads;
+    const second = allTurnTotals(state, "/r");
+    expect(second.get(1)).toEqual({ files: 1, added: 2, removed: 1 });
+    expect(second.get(2)).toEqual({ files: 1, added: 1, removed: 1 });
+    expect(kindReads).toBe(readsBeforeSecond);
+
+    // Late turnFiles on turn 1 still merges accurately without rescanning turn 1 items.
+    applyLine(state, JSON.stringify({ type: "mavi_turn_files", turn: 1, available: true, moved: [{ path: "extra.ts", code: " M" }] }));
+    const readsBeforeThird = kindReads;
+    const third = allTurnTotals(state, "/r");
+    expect(third.get(1)).toEqual({ files: 2, added: 2, removed: 1 });
+    expect(kindReads).toBe(readsBeforeThird);
+
+    // Front splice invalidates the cache cleanly.
+    state.items.splice(0, 2);
+    const afterTrim = allTurnTotals(state, "/r");
+    expect(afterTrim.get(1)).toEqual({ files: 1, added: 0, removed: 0 });
+    expect(afterTrim.get(2)).toEqual({ files: 1, added: 1, removed: 1 });
+  });
+});

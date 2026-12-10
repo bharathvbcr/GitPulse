@@ -115,12 +115,22 @@
   let initialSettlingUntil = untrack(() => autoScroll) ? performance.now() + 1200 : 0;
   let prevAutoScroll = untrack(() => autoScroll);
   let jumpTimer: ReturnType<typeof setTimeout> | undefined;
+  let metricsFrame: number | null = null;
+  let pendingScrollToBottom = false;
 
   function clearJumpTimer() {
     if (jumpTimer !== undefined) {
       clearTimeout(jumpTimer);
       jumpTimer = undefined;
     }
+  }
+
+  function cancelMetricsFrame() {
+    if (metricsFrame !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(metricsFrame);
+      metricsFrame = null;
+    }
+    pendingScrollToBottom = false;
   }
 
   function scheduleJumpTimer(delayMs: number) {
@@ -131,7 +141,10 @@
     }, Math.max(16, delayMs));
   }
 
-  onDestroy(clearJumpTimer);
+  onDestroy(() => {
+    clearJumpTimer();
+    cancelMetricsFrame();
+  });
 
   function readMetrics(el: HTMLElement): ScrollMetrics {
     return {
@@ -180,22 +193,42 @@
     pin = reducePointerEnd(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
   }
 
-  async function toBottom() {
-    await tick();
+  function flushMetricsFrame() {
+    metricsFrame = null;
+    const wantBottom = pendingScrollToBottom;
+    pendingScrollToBottom = false;
     if (!scroller) return;
-    // Re-check after tick: user may have scrolled up, grabbed the scrollbar, or disabled autoScroll.
-    if (!pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
+    const metrics = readMetrics(scroller);
+    // Re-check inside the frame: user may have scrolled up, grabbed the scrollbar, or disabled autoScroll.
+    if (!wantBottom || !pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
+      pin = syncMetrics(pin, metrics, autoScroll);
       return;
     }
-    const metrics = readMetrics(scroller);
     const targetTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
-    if (Math.abs(scroller.scrollTop - targetTop) <= 1) {
+    if (Math.abs(metrics.scrollTop - targetTop) <= 1) {
       pin = syncMetrics(pin, metrics, autoScroll);
       return;
     }
     pin = markProgrammaticScroll(pin, targetTop, performance.now(), metrics);
     scroller.scrollTop = targetTop;
+  }
+
+  /**
+   * Coalesces `toBottom`, `tailKey`, and `handleLaneResize` metric reads into
+   * at most one layout read (`readMetrics`) per animation frame.
+   */
+  function scheduleMetrics(scrollToBottom: boolean) {
+    if (scrollToBottom) pendingScrollToBottom = true;
+    if (metricsFrame !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      metricsFrame = requestAnimationFrame(flushMetricsFrame);
+    } else {
+      void tick().then(flushMetricsFrame);
+    }
+  }
+
+  function toBottom() {
+    scheduleMetrics(true);
   }
 
   $effect(() => {
@@ -204,7 +237,7 @@
     prevAutoScroll = nextAutoScroll;
     untrack(() => {
       pin = setAutoScroll(pin, nextAutoScroll, scroller ? readMetrics(scroller) : undefined);
-      if (nextAutoScroll && pin.pinned && !pin.pointerActive) void toBottom();
+      if (nextAutoScroll && pin.pinned && !pin.pointerActive) toBottom();
     });
   });
 
@@ -215,13 +248,7 @@
     prevTailKey = nextKey;
     lastTailGrowthAt = performance.now();
     untrack(() => {
-      if (shouldFollow && pin.pinned && !pin.pointerActive && !pin.jumping) {
-        void toBottom();
-      } else {
-        void tick().then(() => {
-          if (scroller) pin = syncMetrics(pin, readMetrics(scroller), shouldFollow);
-        });
-      }
+      scheduleMetrics(shouldFollow && pin.pinned && !pin.pointerActive && !pin.jumping);
     });
   });
 
@@ -233,11 +260,7 @@
     const now = performance.now();
     if (!pin.pinned) initialSettlingUntil = 0;
     const tailRecentlyGrew = now - lastTailGrowthAt < 300 || now < initialSettlingUntil;
-    if (shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew)) {
-      void toBottom();
-    } else {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
-    }
+    scheduleMetrics(shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew));
   }
 
   $effect(() => {
@@ -503,6 +526,9 @@
   }
   .mavi-row {
     margin-top: var(--mavi-row-gap, 10px);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 64px;
+    contain: layout style;
   }
   .mavi-user-row {
     display: flex;
