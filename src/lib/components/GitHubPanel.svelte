@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import RunInspectorDrawer from "./github/RunInspectorDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -118,6 +119,7 @@
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let inspectedRun = $state<WorkflowRunInfo | null>(null);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
@@ -1617,7 +1619,14 @@
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
                 <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
+                  <button
+                    type="button"
+                    class="min-w-0 flex-1 text-left cursor-pointer"
+                    onclick={() => (inspectedRun = run)}
+                    title="Inspect jobs and failure logs"
+                    aria-label={`Inspect jobs for ${run.title || run.name}`}
+                    data-testid="github-run-inspect-row"
+                  >
                     <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
                       <Play size={14} class="text-accent shrink-0" />
                       <span class="truncate">{run.title || run.name}</span>
@@ -1632,8 +1641,18 @@
                       {/if}
                       <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
                     </div>
-                  </div>
+                  </button>
                   <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onclick={() => (inspectedRun = run)}
+                      class="gp-btn"
+                      data-size="sm"
+                      title="Inspect jobs and step logs"
+                      data-testid="github-run-inspect-btn"
+                    >
+                      Jobs
+                    </button>
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -1789,4 +1808,14 @@
       }}
     />
   {/if}
+  <RunInspectorDrawer
+    open={inspectedRun !== null}
+    repoPath={$currentRepoPath ?? ""}
+    runId={inspectedRun?.id ?? null}
+    title={inspectedRun?.title || inspectedRun?.name || ""}
+    subtitle={inspectedRun ? [inspectedRun.name, inspectedRun.head_branch, inspectedRun.event].filter(Boolean).join(" · ") : ""}
+    runUrl={inspectedRun?.url ?? ""}
+    cacheKey={inspectedRun?.updated_at ?? ""}
+    onClose={() => (inspectedRun = null)}
+  />
 </div>
