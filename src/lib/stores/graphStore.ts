@@ -1,4 +1,4 @@
-import { get, writable } from "svelte/store";
+import { get, readable, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
@@ -602,6 +602,18 @@ export function createGraphStore(
     latestState = value;
   });
 
+  function field<T>(select: (state: GraphState) => T): Readable<T> {
+    return readable(select(get({ subscribe })), (setValue) => {
+      let held: { value: T } | null = null;
+      return subscribe((state) => {
+        const value = select(state);
+        if (held !== null && Object.is(held.value, value)) return;
+        held = { value };
+        setValue(value);
+      });
+    });
+  }
+
   function bump(path: string): number {
     const next = ++epochSource;
     generations.set(path, next);
@@ -777,6 +789,8 @@ export function createGraphStore(
 
   const api = {
     subscribe,
+    rows: field((state) => state.rows),
+    refs: field((state) => state.refs),
     showRepo: (path: string | null) => {
       visiblePath = path;
       if (!path) {

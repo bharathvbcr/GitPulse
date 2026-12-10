@@ -53,13 +53,17 @@
   } = $props();
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
-  const rows = $derived($graphStore.rows);
+  // Field stores keep rows and refsByCommit isolated from unrelated store publishes.
+  const graphRowsStore = graphStore.rows;
+  const graphRefsStore = graphStore.refs;
+  const repoTagsStore = repoStore.tags;
+  const rows = $derived($graphRowsStore);
   const loading = $derived($graphStore.isLoading);
   const error = $derived($graphStore.error);
   const hasActiveFilter = $derived(
     $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
   );
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  const refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
