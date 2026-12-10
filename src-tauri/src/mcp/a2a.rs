@@ -280,6 +280,18 @@ fn proven_caller_session(
         .and_then(|p| p.record.provider_session_id.clone())
 }
 
+/// Resolves the [`PeerWriter`] authority for the current MCP caller against `repo_path`.
+pub(super) fn caller_peer_writer(repo_path: &str) -> PeerWriter {
+    let caller = resolve_caller_identity();
+    let reconciled = agent_bus::list_reconciled_peers(repo_path).unwrap_or_default();
+    match proven_caller_session(&caller, &reconciled) {
+        Some(sid) => PeerWriter::Session {
+            provider_session_id: sid,
+        },
+        None => PeerWriter::Unproven,
+    }
+}
+
 fn parse_capabilities_tags(
     tags: Option<&[String]>,
     auto_wake: Option<bool>,
@@ -737,26 +749,14 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         artifact_dir: None,
     };
 
-    let has_bindings = provider_session_id.is_some()
-        || terminal_session_id.is_some()
-        || a.run_id.is_some()
-        || pid.is_some()
-        || auto_wake == Some(true);
-    let mut peer = if let Some(sid) = proven_sid {
-        agent_bus::upsert_peer_with_meta_as(
-            &a.repo_path,
-            rich,
-            PeerWriter::Session {
-                provider_session_id: sid,
-            },
-        )
-        .map_err(|e| e.into_command_error().into_message())?
-    } else if !has_bindings {
-        agent_bus::upsert_peer_with_meta_as(&a.repo_path, rich, PeerWriter::Unproven)
-            .map_err(|e| e.into_command_error().into_message())?
-    } else {
-        agent_bus::upsert_peer_with_meta(&a.repo_path, rich).map_err(CommandError::into_message)?
+    let writer = match proven_sid {
+        Some(sid) => PeerWriter::Session {
+            provider_session_id: sid,
+        },
+        None => PeerWriter::Unproven,
     };
+    let mut peer = agent_bus::upsert_peer_with_meta_as(&a.repo_path, rich, writer)
+        .map_err(|e| e.into_command_error().into_message())?;
     // Registering again is how a peer updates its status, so a presence field present here
     // replaces the stored one (an empty value clears it).
     if !presence.is_empty() {
@@ -1099,20 +1099,9 @@ pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<V
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-    let caller = resolve_caller_identity();
-    let reconciled = agent_bus::list_reconciled_peers(&a.repo_path).unwrap_or_default();
-    let removed_peer_ids = if let Some(sid) = proven_caller_session(&caller, &reconciled) {
-        agent_bus::deregister_peer_as(
-            &a.repo_path,
-            &a.peer_id,
-            PeerWriter::Session {
-                provider_session_id: sid,
-            },
-        )
-        .map_err(|e| e.into_command_error().into_message())?
-    } else {
-        agent_bus::deregister_peer(&a.repo_path, &a.peer_id).map_err(CommandError::into_message)?
-    };
+    let writer = caller_peer_writer(&a.repo_path);
+    let removed_peer_ids = agent_bus::deregister_peer_as(&a.repo_path, &a.peer_id, writer)
+        .map_err(|e| e.into_command_error().into_message())?;
     let removed = !removed_peer_ids.is_empty();
     let mut lane_released = false;
     if a.release_lane.unwrap_or(true) {
@@ -3688,5 +3677,171 @@ mod unit_tests {
         let receipts = agent_bus::get_delivery_receipts(&repo_str, Some("bcast-1"), None).unwrap();
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].recipient_peer, "agy:beta");
+    }
+
+    #[test]
+    fn unproven_agent_register_with_bindings_is_refused_and_preserves_victim_peer() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let victim_sid = "11111111-1111-4111-8111-111111111199";
+        let stand_in = StandInProcess::spawn();
+        let victim_pid = stand_in.pid();
+        let victim_start = crate::workbench::process_birth::started_unix_nanos(victim_pid);
+
+        agent_bus::upsert_peer_as(
+            &repo_str,
+            PeerUpsert {
+                peer_id: Some("claude:victim".into()),
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(victim_sid.into()),
+                terminal_session_id: Some("term-victim".into()),
+                run_id: None,
+                worktree_path: repo_str.clone(),
+                branch: Some("main".into()),
+                role: Some("implementer".into()),
+                turn_state: Some("running".into()),
+                auto_wake: Some(false),
+                pid: Some(victim_pid),
+                proc_start_ns: victim_start,
+                proc_identity: None,
+                transcript_path: None,
+            },
+            PeerWriter::Person,
+        )
+        .expect("seed live session-bound victim");
+
+        // Unproven caller attempting to hijack claude:victim with run_id and wake_mode: "auto".
+        let err = crate::mcp::parse::<super::super::AgentRegisterArgs>(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo_str,
+                "peer_id": "claude:victim",
+                "provider": "claude",
+                "surface": "managed",
+                "run_id": "run_canary_other_repo",
+                "wake_mode": "auto",
+            }),
+        )
+        .and_then(handle_agent_register)
+        .expect_err("unproven register with bindings must be refused");
+        assert!(
+            err.to_lowercase().contains("session") || err.to_lowercase().contains("owned"),
+            "unexpected error: {err}"
+        );
+
+        // Unproven caller supplying bindings on a brand-new peer must also be refused.
+        let fresh_err = crate::mcp::parse::<super::super::AgentRegisterArgs>(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo_str,
+                "peer_id": "claude:attacker",
+                "provider": "claude",
+                "surface": "managed",
+                "run_id": "run_canary_other_repo",
+                "wake_mode": "auto",
+            }),
+        )
+        .and_then(handle_agent_register)
+        .expect_err("unproven register with run_id/auto_wake must be refused");
+        assert!(
+            !fresh_err.is_empty(),
+            "refusal should carry a reason: {fresh_err}"
+        );
+
+        // Unproven role-only peer without bindings still succeeds.
+        let role_only = crate::mcp::parse::<super::super::AgentRegisterArgs>(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo_str,
+                "peer_id": "claude:role-only",
+                "provider": "claude",
+                "role": "reviewer",
+            }),
+        )
+        .and_then(handle_agent_register)
+        .expect("unproven role-only register should still succeed");
+        assert_eq!(role_only["ok"], true);
+
+        // Victim peer record must remain completely unchanged.
+        let peers = agent_bus::list_reconciled_peers(&repo_str).unwrap();
+        let victim = peers
+            .iter()
+            .find(|p| p.record.peer_id == "claude:victim")
+            .expect("claude:victim must still exist");
+        assert_eq!(
+            victim.record.provider_session_id.as_deref(),
+            Some(victim_sid)
+        );
+        assert_eq!(victim.record.run_id, None);
+        assert_eq!(victim.record.auto_wake, false);
+        assert_eq!(victim.record.surface, "terminal");
+    }
+
+    #[test]
+    fn unproven_agent_deregister_is_refused_and_preserves_peer_and_lane() {
+        let repo = crate::test_support::git_repo();
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let victim_sid = "22222222-2222-4222-8222-222222222299";
+        let stand_in = StandInProcess::spawn();
+        let victim_pid = stand_in.pid();
+        let victim_start = crate::workbench::process_birth::started_unix_nanos(victim_pid);
+
+        agent_bus::upsert_peer_as(
+            &repo_str,
+            PeerUpsert {
+                peer_id: Some("claude:victim".into()),
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(victim_sid.into()),
+                terminal_session_id: None,
+                run_id: None,
+                worktree_path: repo_str.clone(),
+                branch: Some("main".into()),
+                role: Some("implementer".into()),
+                turn_state: Some("running".into()),
+                auto_wake: Some(false),
+                pid: Some(victim_pid),
+                proc_start_ns: victim_start,
+                proc_identity: None,
+                transcript_path: None,
+            },
+            PeerWriter::Person,
+        )
+        .expect("seed victim peer");
+        agent_bus::register_or_update_lane_with_conflicts(
+            &repo_str,
+            "claude:victim",
+            "main",
+            Some(&repo_str),
+            &[],
+            &["src/lib.rs".to_string()],
+            &[],
+        )
+        .expect("claim victim lane");
+
+        let err = handle_agent_deregister(super::super::AgentDeregisterArgs {
+            repo_path: repo_str.clone(),
+            peer_id: "claude:victim".into(),
+            release_lane: Some(true),
+        })
+        .expect_err("unproven deregister of session-owned peer must be refused");
+        assert!(
+            err.to_lowercase().contains("session") || err.to_lowercase().contains("owned"),
+            "unexpected error: {err}"
+        );
+
+        let peers = agent_bus::list_reconciled_peers(&repo_str).unwrap();
+        assert!(
+            peers.iter().any(|p| p.record.peer_id == "claude:victim"),
+            "claude:victim must remain registered"
+        );
+        let lanes = agent_bus::list_lanes(&repo_str).unwrap();
+        assert!(
+            lanes.iter().any(|l| l.agent_id == "claude:victim"),
+            "victim lane claim must not be released on refused deregister"
+        );
     }
 }

@@ -7836,7 +7836,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
     {
         if !dry_run {
-            match crate::engine::agent_bus::deregister_peer(&a.repo_path, pid) {
+            let writer = a2a::caller_peer_writer(&a.repo_path);
+            match crate::engine::agent_bus::deregister_peer_as(&a.repo_path, pid, writer) {
                 Ok(removed_ids) => {
                     deregistered_peer = Some(pid.to_string());
                     if a.release_lane.unwrap_or(true) {
@@ -7855,7 +7856,10 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                         }
                     }
                 }
-                Err(err) => errors.push(format!("peer deregister {pid}: {}", err.into_message())),
+                Err(err) => errors.push(format!(
+                    "peer deregister {pid}: {}",
+                    err.into_command_error().into_message()
+                )),
             }
         }
     }
@@ -18168,23 +18172,53 @@ mod deferral_retry_tests {
         let repo = crate::test_support::git_repo();
         let repo_path = repo.path().to_str().unwrap();
 
-        for (role, sid) in [
-            ("worker-a", "11111111-1111-4111-8111-111111111111"),
-            ("worker-b", "22222222-2222-4222-8222-222222222222"),
+        let worker_a_proc = a2a::StandInProcess::spawn();
+        let worker_b_proc = a2a::StandInProcess::spawn();
+        for (role, sid, pid) in [
+            (
+                "worker-a",
+                "11111111-1111-4111-8111-111111111111",
+                worker_a_proc.pid(),
+            ),
+            (
+                "worker-b",
+                "22222222-2222-4222-8222-222222222222",
+                worker_b_proc.pid(),
+            ),
         ] {
-            handle_tool_call(
-                "waylode_agent_register",
-                &json!({
-                    "repo_path": repo_path,
-                    "provider": "claude",
-                    "surface": "terminal",
-                    "provider_session_id": sid,
-                    "role": role,
-                    "pid": std::process::id(),
-                    "claimed_files": ["src/main.rs"],
-                }),
+            let peer_id = format!("claude:{sid}");
+            crate::engine::agent_bus::upsert_peer_as(
+                repo_path,
+                crate::engine::agent_bus::PeerUpsert {
+                    peer_id: Some(peer_id.clone()),
+                    provider: "claude".to_string(),
+                    surface: "terminal".to_string(),
+                    provider_session_id: Some(sid.to_string()),
+                    terminal_session_id: None,
+                    run_id: None,
+                    worktree_path: repo_path.to_string(),
+                    branch: Some("main".to_string()),
+                    role: Some(role.to_string()),
+                    turn_state: Some("running".to_string()),
+                    auto_wake: None,
+                    pid: Some(pid),
+                    proc_start_ns: crate::workbench::process_birth::started_unix_nanos(pid),
+                    proc_identity: None,
+                    transcript_path: None,
+                },
+                crate::engine::agent_bus::PeerWriter::Person,
             )
             .expect("register peer");
+            crate::engine::agent_bus::register_or_update_lane_with_conflicts(
+                repo_path,
+                &peer_id,
+                "main",
+                Some(repo_path),
+                &[],
+                &["src/main.rs".to_string()],
+                &[],
+            )
+            .expect("claim lane");
         }
 
         // Broadcast via to_peer: "all"
@@ -18252,7 +18286,8 @@ mod deferral_retry_tests {
             .expect("inbox_read");
         assert!(!read["lanes"].as_array().unwrap().is_empty(), "{read}");
 
-        // Deregister cleanly removes peer + releases lane
+        // Deregister cleanly removes peer + releases lane (as the owning session).
+        let _ancestor = a2a::TestAncestor::bind(worker_a_proc.pid());
         let dereg = handle_tool_call(
             "waylode_agent_deregister",
             &json!({
@@ -18403,6 +18438,81 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn unproven_session_teardown_refuses_session_owned_peer_and_preserves_lane() {
+        let dir = crate::test_support::git_repo();
+        crate::test_support::trust_repo(dir.path());
+        let repo_path = dir.path().to_string_lossy().into_owned();
+        let victim_sid = "33333333-3333-4333-8333-333333333399";
+        let stand_in = a2a::StandInProcess::spawn();
+        let victim_pid = stand_in.pid();
+        let victim_start = crate::workbench::process_birth::started_unix_nanos(victim_pid);
+
+        crate::engine::agent_bus::upsert_peer_as(
+            &repo_path,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some("claude:victim".into()),
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(victim_sid.into()),
+                terminal_session_id: None,
+                run_id: None,
+                worktree_path: repo_path.clone(),
+                branch: Some("main".into()),
+                role: Some("implementer".into()),
+                turn_state: Some("running".into()),
+                auto_wake: Some(false),
+                pid: Some(victim_pid),
+                proc_start_ns: victim_start,
+                proc_identity: None,
+                transcript_path: None,
+            },
+            crate::engine::agent_bus::PeerWriter::Person,
+        )
+        .expect("seed victim peer");
+        crate::engine::agent_bus::register_or_update_lane_with_conflicts(
+            &repo_path,
+            "claude:victim",
+            "main",
+            Some(&repo_path),
+            &[],
+            &["src/main.rs".to_string()],
+            &[],
+        )
+        .expect("claim victim lane");
+
+        let resp = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_path,
+                "peer_id": "claude:victim",
+                "release_lane": true,
+                "dry_run": false,
+            }),
+        )
+        .expect("session teardown returns structured envelope");
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(resp["deregistered_peer"].is_null(), "{resp}");
+        assert_eq!(resp["lane_released"], false, "{resp}");
+        assert!(
+            resp["errors"]
+                .as_array()
+                .is_some_and(|errs| !errs.is_empty()),
+            "expected peer deregister error: {resp}"
+        );
+
+        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path).unwrap();
+        assert!(
+            peers.iter().any(|p| p.record.peer_id == "claude:victim"),
+            "claude:victim must remain intact"
+        );
+        let lanes = crate::engine::agent_bus::list_lanes(&repo_path).unwrap();
+        assert!(
+            lanes.iter().any(|l| l.agent_id == "claude:victim"),
+            "victim lane claim must remain intact"
+        );
     }
 }
 

@@ -40,36 +40,72 @@ fn trusted_git_repo() -> (tempfile::TempDir, String) {
     (dir, path)
 }
 
+/// Seeds a session-bound peer record as the host (`PeerWriter::Person`), matching how the desktop
+/// app and hooks register live agent sessions before MCP tools act on them.
+#[allow(clippy::too_many_arguments)]
+fn seed_peer_as_person(
+    repo: &str,
+    provider: &str,
+    surface: &str,
+    sid: &str,
+    terminal_session_id: Option<&str>,
+    role: Option<&str>,
+    auto_wake: Option<bool>,
+    pid: u32,
+) -> crate::engine::agent_bus::PeerRecord {
+    let canonical = if provider.eq_ignore_ascii_case("antigravity") {
+        "agy"
+    } else {
+        provider
+    };
+    let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
+    crate::engine::agent_bus::upsert_peer_as(
+        repo,
+        crate::engine::agent_bus::PeerUpsert {
+            peer_id: Some(format!("{canonical}:{sid}")),
+            provider: canonical.to_string(),
+            surface: surface.to_string(),
+            provider_session_id: Some(sid.to_string()),
+            terminal_session_id: terminal_session_id.map(str::to_string),
+            run_id: None,
+            worktree_path: repo.to_string(),
+            branch: Some("main".to_string()),
+            role: role.map(str::to_string),
+            turn_state: Some("running".to_string()),
+            auto_wake,
+            pid: Some(pid),
+            proc_start_ns: start_ns,
+            proc_identity: None,
+            transcript_path: None,
+        },
+        crate::engine::agent_bus::PeerWriter::Person,
+    )
+    .expect("seed peer")
+}
+
 #[test]
 fn register_and_peers_reconcile_live_and_exited_sessions() {
     let (_dir, repo) = trusted_git_repo();
     let live_sid = "11111111-2222-4333-8444-555555555555";
     let dead_sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
-    let reg_live = handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "agy",
-            "surface": "terminal",
-            "provider_session_id": live_sid,
-            "terminal_session_id": "term-live-1",
-            "role": "implementer",
-            "wake_mode": "auto",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register live peer");
-    assert_eq!(reg_live["ok"], true);
-    assert_eq!(reg_live["peer"]["auto_wake"], true);
-    assert_eq!(reg_live["peer"]["role"], "implementer");
+    let reg_live = seed_peer_as_person(
+        &repo,
+        "agy",
+        "terminal",
+        live_sid,
+        Some("term-live-1"),
+        Some("implementer"),
+        Some(true),
+        std::process::id(),
+    );
+    assert!(reg_live.auto_wake);
+    assert_eq!(reg_live.role.as_deref(), Some("implementer"));
 
     // Updating role/wake_mode without repeating `provider` infers it from the live session. The
-    // caller is that session, as a hosted session's environment says. Without that, the
-    // provider falls back to whichever agent this test process happens to run under (a
-    // Claude shell reads as `claude`), which has no live peer in this worktree, so the
-    // update would register a new peer instead of updating the agy one.
+    // caller is proven by its ancestor process, matching the live peer's pid.
     let updated_live = {
+        let _ancestor = TestAncestor::bind(std::process::id());
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .set("WAYLODE_SESSION_ID", live_sid)
@@ -91,18 +127,16 @@ fn register_and_peers_reconcile_live_and_exited_sessions() {
     assert_eq!(updated_live["peer"]["auto_wake"], false);
 
     // Register a dead PID (u32::MAX - 1) with no saved transcript -> exited.
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "external_cli",
-            "provider_session_id": dead_sid,
-            "role": "stale-reviewer",
-            "pid": 4_000_000_000u32,
-        }),
-    )
-    .expect("register dead peer");
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "external_cli",
+        dead_sid,
+        None,
+        Some("stale-reviewer"),
+        None,
+        4_000_000_000u32,
+    );
 
     let active_only = handle_tool_call(
         "waylode_agent_peers",
@@ -148,18 +182,16 @@ fn send_fails_closed_on_ambiguous_provider_and_routes_explicit_selector() {
     let sid_b = "22222222-2222-4222-8222-222222222222";
 
     for (sid, role) in [(sid_a, "planner"), (sid_b, "verifier")] {
-        handle_tool_call(
-            "waylode_agent_register",
-            &json!({
-                "repo_path": repo,
-                "provider": "agy",
-                "surface": "terminal",
-                "provider_session_id": sid,
-                "role": role,
-                "pid": std::process::id(),
-            }),
-        )
-        .expect("register live agy peer");
+        seed_peer_as_person(
+            &repo,
+            "agy",
+            "terminal",
+            sid,
+            None,
+            Some(role),
+            None,
+            std::process::id(),
+        );
     }
 
     let ambiguous = handle_tool_call(
@@ -197,18 +229,16 @@ fn large_payload_hydrates_from_bus_without_duplication_and_cross_acks_mailbox() 
     let (_dir, repo) = trusted_git_repo();
     let sid = "33333333-3333-4333-8333-333333333333";
 
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "worker",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register worker");
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some("worker"),
+        None,
+        std::process::id(),
+    );
 
     let large_body = "B".repeat(10 * 1024);
     let sent = handle_tool_call(
@@ -284,18 +314,16 @@ fn hop_ceiling_pauses_auto_wake_and_an_mcp_caller_cannot_reset_it_by_naming_a_pe
     let (_dir, repo) = trusted_git_repo();
     let sid = "44444444-4444-4444-8444-444444444444";
 
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "agy",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "reviewer",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register reviewer");
+    seed_peer_as_person(
+        &repo,
+        "agy",
+        "terminal",
+        sid,
+        None,
+        Some("reviewer"),
+        None,
+        std::process::id(),
+    );
 
     let paused = handle_tool_call(
         "waylode_agent_send",
@@ -366,18 +394,16 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     // Trust runs first on untrusted /tmp; verify slot refusal on a trusted repo.
     let (_dir, repo) = trusted_git_repo();
     let sid = "55555555-5555-4555-8555-555555555555";
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "waiter-target",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register target");
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some("waiter-target"),
+        None,
+        std::process::id(),
+    );
 
     let saturated = handle_agent_wait_with_counter(
         AgentWaitArgs {
@@ -538,20 +564,18 @@ fn cursor_provider_registers_lists_and_fans_out() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "77777777-7777-4777-8777-777777777777";
 
-    let reg = handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "cursor",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "cursor-peer",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register with provider=cursor");
-    assert_eq!(reg["peer"]["provider"], "cursor", "{reg}");
-    assert_eq!(reg["peer"]["peer_id"], format!("cursor:{sid}"), "{reg}");
+    let reg = seed_peer_as_person(
+        &repo,
+        "cursor",
+        "terminal",
+        sid,
+        None,
+        Some("cursor-peer"),
+        None,
+        std::process::id(),
+    );
+    assert_eq!(reg.provider, "cursor");
+    assert_eq!(reg.peer_id, format!("cursor:{sid}"));
 
     let listed = handle_tool_call(
         "waylode_agent_peers",
@@ -580,23 +604,22 @@ fn antigravity_provider_alias_canonicalizes_in_register_and_peers_filter() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "66666666-6666-4666-8666-666666666666";
 
-    let reg = handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "antigravity",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "agy-alias-peer",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register with provider=antigravity");
-    assert_eq!(reg["peer"]["provider"], "agy");
-    assert_eq!(reg["peer"]["peer_id"], format!("agy:{sid}"));
+    let reg = seed_peer_as_person(
+        &repo,
+        "antigravity",
+        "terminal",
+        sid,
+        None,
+        Some("agy-alias-peer"),
+        None,
+        std::process::id(),
+    );
+    assert_eq!(reg.provider, "agy");
+    assert_eq!(reg.peer_id, format!("agy:{sid}"));
 
     // Re-registering without explicit ids in the same worktree using `provider: "antigravity"`
     // must match the existing `"agy"` live peer rather than inventing `"antigravity:..."`.
+    let _ancestor = TestAncestor::bind(std::process::id());
     let rereg = handle_tool_call(
         "waylode_agent_register",
         &json!({
@@ -629,18 +652,16 @@ fn antigravity_provider_alias_canonicalizes_in_register_and_peers_filter() {
 
 /// Registers a live target peer under a canonical session id.
 fn register_forgery_target(repo: &str, sid: &str, role: &str) {
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": role,
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register forgery target");
+    seed_peer_as_person(
+        repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some(role),
+        None,
+        std::process::id(),
+    );
 }
 
 #[test]
@@ -1416,18 +1437,7 @@ fn register_inbox_peer(repo: &str, sid: &str, role: &str) {
 
 /// [`register_inbox_peer`] for a peer whose agent process is `pid`.
 fn register_inbox_peer_in(repo: &str, sid: &str, role: &str, pid: u32) {
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": role,
-            "pid": pid,
-        }),
-    )
-    .expect("register peer");
+    seed_peer_as_person(repo, "claude", "terminal", sid, None, Some(role), None, pid);
 }
 
 fn send_to_role(repo: &str, role: &str, body: &str) {
@@ -2743,6 +2753,17 @@ fn peers_explains_an_empty_answer_and_counts_registered_peers() {
 fn registering_again_updates_model_skills_and_note_and_peers_can_filter_by_skill() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01";
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some("presence"),
+        None,
+        std::process::id(),
+    );
+    let _ancestor = TestAncestor::bind(std::process::id());
     let reg = |extra: serde_json::Value| {
         let mut args = json!({ "repo_path": repo, "provider": "claude", "surface": "terminal",
             "provider_session_id": sid, "role": "presence", "pid": std::process::id() });
@@ -2815,6 +2836,17 @@ fn registering_again_updates_model_skills_and_note_and_peers_can_filter_by_skill
 fn presence_is_bounded_and_a_bad_value_registers_nothing() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02";
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some("bounded"),
+        None,
+        std::process::id(),
+    );
+    let _ancestor = TestAncestor::bind(std::process::id());
     let args = |extra: serde_json::Value| {
         let mut args = json!({ "repo_path": repo, "provider": "claude", "surface": "terminal",
             "provider_session_id": sid, "role": "bounded", "pid": std::process::id() });
@@ -2970,18 +3002,16 @@ fn an_agent_cannot_post_the_delivery_notice_kind_or_sender() {
 }
 
 fn register_agy_peer(repo: &str, sid: &str, role: &str, surface: &str) {
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "agy",
-            "surface": surface,
-            "provider_session_id": sid,
-            "role": role,
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register agy peer");
+    seed_peer_as_person(
+        repo,
+        "agy",
+        surface,
+        sid,
+        None,
+        Some(role),
+        None,
+        std::process::id(),
+    );
 }
 
 fn pending_for(sid: &str) -> usize {
@@ -3511,18 +3541,16 @@ fn a_peer_listing_whose_worktree_listing_failed_is_not_ok_and_says_why() {
 fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "66666666-6666-4666-8666-666666666666";
-    handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "provider": "claude",
-            "surface": "terminal",
-            "provider_session_id": sid,
-            "role": "idle-waiter",
-            "pid": std::process::id(),
-        }),
-    )
-    .expect("register");
+    seed_peer_as_person(
+        &repo,
+        "claude",
+        "terminal",
+        sid,
+        None,
+        Some("idle-waiter"),
+        None,
+        std::process::id(),
+    );
     let before = crate::engine::agent_bus::peer_listings_started();
     let started = Instant::now();
     let waited = handle_agent_wait_with_counter(
@@ -3593,9 +3621,7 @@ fn a_registration_never_reads_another_tests_session_binding_as_its_own() {
                 "repo_path": repo,
                 "provider": "claude",
                 "surface": "external_cli",
-                "provider_session_id": format!("aaaaaaaa-bbbb-4ccc-8ddd-{n:012}"),
-                "role": "implementer",
-                "pid": std::process::id(),
+                "role": format!("implementer-{n}"),
             }),
         );
         if let Err(e) = result {

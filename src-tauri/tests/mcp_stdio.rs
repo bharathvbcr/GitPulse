@@ -1239,3 +1239,147 @@ fn a_refusal_over_the_byte_bound_still_gets_a_bounded_answer() {
         reply.to_string().len()
     );
 }
+
+#[test]
+fn unproven_stdio_caller_cannot_hijack_or_deregister_session_bound_peer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    let init = Command::new("git")
+        .args(["init", "-q", repo.to_str().unwrap()])
+        .status()
+        .expect("git init");
+    assert!(init.success(), "git init failed");
+
+    let repo_str = std::fs::canonicalize(&repo)
+        .unwrap_or(repo.clone())
+        .to_string_lossy()
+        .into_owned();
+
+    // Seed .git/gitpulse/lanes/peers.json with a live session-bound peer `claude:victim`.
+    let victim_sid = "11111111-1111-4111-8111-111111111111";
+    let mut sleeper = Command::new("sleep")
+        .arg("60")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_locked()
+        .expect("spawn stand-in process");
+    let victim_pid = sleeper.id();
+    let lanes_dir = repo.join(".git").join("gitpulse").join("lanes");
+    std::fs::create_dir_all(&lanes_dir).expect("create lanes dir");
+    let peers_path = lanes_dir.join("peers.json");
+    let initial_peers = json!({
+        "version": 1,
+        "peers": [{
+            "peer_id": "claude:victim",
+            "provider": "claude",
+            "surface": "terminal",
+            "provider_session_id": victim_sid,
+            "terminal_session_id": "term-victim",
+            "run_id": null,
+            "worktree_path": repo_str,
+            "branch": "main",
+            "role": "implementer",
+            "turn_state": "running",
+            "auto_wake": false,
+            "pid": victim_pid,
+            "updated_at_ms": 1_700_000_000_000u64,
+        }]
+    });
+    std::fs::write(
+        &peers_path,
+        serde_json::to_vec_pretty(&initial_peers).expect("serialize peers"),
+    )
+    .expect("write peers.json");
+
+    let repo_for_trust = repo_str.clone();
+    let mut session = Session::open_with(|home, command| {
+        let xdg_data = home.join("data");
+        let xdg_config = home.join("config");
+        let xdg_state = home.join("state");
+        command
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state);
+        let trust = Command::new(mcp_bin())
+            .args(["trust", "--yes", &repo_for_trust])
+            .env("HOME", home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_CONFIG_HOME", &xdg_config)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .output()
+            .expect("run waylode-mcp trust");
+        assert!(
+            trust.status.success(),
+            "waylode-mcp trust failed: {}",
+            String::from_utf8_lossy(&trust.stderr)
+        );
+    });
+    let reg_args = json!({
+        "repo_path": repo_str,
+        "peer_id": "claude:victim",
+        "provider": "claude",
+        "surface": "managed",
+        "run_id": "run_canary_other_repo",
+        "wake_mode": "auto",
+    });
+    let dereg_args = json!({
+        "repo_path": repo_str,
+        "peer_id": "claude:victim",
+    });
+    let replies = session.ask(
+        vec![
+            call_frame(201, "waylode_agent_register", &reg_args.to_string()),
+            call_frame(202, "waylode_agent_deregister", &dereg_args.to_string()),
+        ],
+        WAIT,
+    );
+
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+
+    let reg_resp = &replies[&201];
+    let dereg_resp = &replies[&202];
+    assert_eq!(
+        reg_resp["result"]["isError"], true,
+        "register must fail: {reg_resp}"
+    );
+    assert_eq!(
+        dereg_resp["result"]["isError"], true,
+        "deregister must fail: {dereg_resp}"
+    );
+    let reg_err = reg_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let dereg_err = dereg_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reg_err.contains("bound to another session"),
+        "expected PeerWriteError refusal for register, got: {reg_err}"
+    );
+    assert!(
+        dereg_err.contains("bound to another session"),
+        "expected PeerWriteError refusal for deregister, got: {dereg_err}"
+    );
+
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&peers_path).expect("read peers.json"))
+            .expect("parse peers.json");
+    let peers = after["peers"].as_array().expect("peers array");
+    assert_eq!(
+        peers.len(),
+        1,
+        "peers.json must retain claude:victim: {after}"
+    );
+    assert_eq!(peers[0]["peer_id"], "claude:victim");
+    assert_eq!(peers[0]["provider_session_id"], victim_sid);
+    assert!(
+        peers[0]["run_id"].is_null(),
+        "run_id must remain null: {after}"
+    );
+    assert_eq!(
+        peers[0]["auto_wake"], false,
+        "auto_wake must remain false: {after}"
+    );
+}
