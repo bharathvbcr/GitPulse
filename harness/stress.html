@@ -139,13 +139,14 @@
                      tool_detail: "cargo-llvm-cov 0.6", duration_hint: "first scan ~2s" }],
         languages: [{ language: "Rust", color_hex: "#dea584", files: 3, lines_found: 50, lines_hit: 40, percentage: 80 }],
         artifacts: [{ path: "lcov.info", format: "lcov", family: "rust", skipped: false,
-                      skip_reason: null, totals: { lines_found: 50, lines_hit: 40, percentage: 80 } }],
+                      skip_reason: null, totals: { lines_found: 50, lines_hit: 40, percentage: 80 }, modified_at_ms: null }],
         files: [{ path: "src/a.rs", language: "Rust", color_hex: "#dea584", lines_found: 50, lines_hit: 40, percentage: 80 }],
         overall: { lines_found: 50, lines_hit: 40, percentage: 80 },
         truncated: false,
         limit_notices: [],
         go_modules: [],
         go_modules_partial: false,
+        stale_files: [],
       });
       // Complete FileCoverage, per src/lib/coverage/types.ts. CoverageViewer
       // loads this when a file is selected; a null here would throw on

@@ -1,4 +1,4 @@
-import { formatCoveragePercent } from "./format";
+import { formatArtifactDroppedCounts, formatCoveragePercent } from "./format";
 import { coverageCommandsAreCumulative } from "./scripts";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
@@ -239,13 +239,7 @@ export function formatCoverageReport(
       }
       // Data the scanner refused to count: say so, or the totals read as the
       // whole report.
-      const dropped = [
-        [artifact.stale_files, "stale file"],
-        [artifact.unresolved_files, "unresolved file"],
-        [artifact.lines_past_eof, "line past end of file"],
-      ]
-        .filter(([count]) => typeof count === "number" && count > 0)
-        .map(([count, what]) => `${count} ${what}${count === 1 ? "" : "s"}`);
+      const dropped = formatArtifactDroppedCounts(artifact);
       if (dropped.length > 0) line += ` — dropped from totals: ${dropped.join(", ")}`;
       out.push(line);
     }

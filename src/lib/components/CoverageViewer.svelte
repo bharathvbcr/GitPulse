@@ -49,6 +49,8 @@
   import {
     coverageBarColor,
     coverageHitClass,
+    formatArtifactAge,
+    formatArtifactDroppedCounts,
     formatCoveragePercent,
   } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
@@ -95,7 +97,7 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFileRow, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -136,13 +138,36 @@
     void artifactsRepo;
     artifactsExpanded = false;
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
-  const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
+  const allSidebarFiles = $derived.by<CoverageFileRow[]>(() => {
+    const measured = report?.files ?? [];
+    const stale = report?.stale_files ?? [];
+    if (stale.length === 0) return measured;
+    const measuredKeys = new Set(measured.map((f) => f.path.toLowerCase()));
+    const staleRows: CoverageFileRow[] = stale
+      .filter((f) => !measuredKeys.has(f.path.toLowerCase()))
+      .map((f) => ({
+        path: f.path,
+        language: f.language,
+        color_hex: f.color_hex,
+        lines_found: 0,
+        lines_hit: 0,
+        percentage: 0,
+        stale: true,
+      }));
+    return [...measured, ...staleRows];
+  });
+  const visibleFiles = $derived.by(() => filterCoverageFiles(allSidebarFiles, fileQuery, languageFilter, coverageFilter, fileSort));
+  const filterLanguages = $derived.by(() => [...new Set(allSidebarFiles.map(file => file.language))].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
-  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
+  const selectedStaleFile = $derived.by(() =>
+    selectedFile
+      ? undefined
+      : (report?.stale_files ?? []).find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()),
+  );
+  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError || selectedStaleFile ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
-  const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
+  const selectedVisible = $derived(visibleFiles.some(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
 
   $effect(() => {
     void visibleFiles;
@@ -203,12 +228,16 @@
     reportCache.set(repo, next);
     // Case-insensitive on purpose: the backend folds case when serving
     // detail lookups, so a path differing only in case from the artifact's
-    // recorded form must not be reset to files[0].
+    // recorded form must not be reset to files[0]. Also preserve selection
+    // when an open file moves from measured to stale after an edit.
     const wanted = selectedPath;
+    const staleList = next.stale_files ?? [];
     const retained =
-      wanted !== null && next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase());
+      wanted !== null &&
+      (next.files.some((f) => f.path.toLowerCase() === wanted.toLowerCase()) ||
+        staleList.some((f) => f.path.toLowerCase() === wanted.toLowerCase()));
     if (!retained) {
-      const first = next.files[0]?.path ?? null;
+      const first = next.files[0]?.path ?? staleList[0]?.path ?? null;
       selectedPath = first;
       // The auto-pick is a real selection: echo it into the per-repo session
       // store so persistence and the other views agree on what is showing.
@@ -217,10 +246,20 @@
     // Identical totals can hide a different set of missed lines. Refresh
     // details for each new measurement; duplicate publications of the same
     // measurement still keep the existing gutter.
-    const nextEntry = selectedPath ? next.files.find((f) => f.path === selectedPath) : undefined;
+    const nextEntry = selectedPath
+      ? next.files.find((f) => f.path.toLowerCase() === selectedPath!.toLowerCase())
+      : undefined;
     const prevEntry =
-      prev && selectedPath ? prev.files.find((f) => f.path === selectedPath) : undefined;
-    if (newMeasurement || !prevEntry || !nextEntry || !sameCoverageSummary(prevEntry, nextEntry)) {
+      prev && selectedPath
+        ? prev.files.find((f) => f.path.toLowerCase() === selectedPath!.toLowerCase())
+        : undefined;
+    const sameStale =
+      !prevEntry &&
+      !nextEntry &&
+      selectedPath !== null &&
+      Boolean(prev?.stale_files?.some((f) => f.path.toLowerCase() === selectedPath!.toLowerCase())) &&
+      staleList.some((f) => f.path.toLowerCase() === selectedPath!.toLowerCase());
+    if (newMeasurement || (!sameStale && (!prevEntry || !nextEntry || !sameCoverageSummary(prevEntry, nextEntry)))) {
       reportVersion += 1;
     }
   }
@@ -422,11 +461,19 @@
   let unfoundViews = $derived(familyViews.filter((view) => !view.found));
   let foundViews = $derived(familyViews.filter((view) => view.found));
   /**
-   * A scan landed and no artifact contributed a file. The wide pane then
-   * carries the per-family guidance, so the strip and the file sidebar do not
-   * repeat it.
+   * A scan landed and no artifact contributed a measured or stale file. The
+   * wide pane then carries the per-family guidance, so the strip and the file
+   * sidebar do not repeat it.
    */
-  let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
+  let noCoverageFiles = $derived(
+    report !== null && report.files.length === 0 && (report.stale_files?.length ?? 0) === 0,
+  );
+  let artifactAge = $derived(
+    formatArtifactAge(
+      report?.artifacts,
+      lastScanAt !== null ? Math.max(lastScanAt, Date.now()) : Date.now(),
+    ),
+  );
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
@@ -1368,34 +1415,38 @@
       fileLoaded = false;
       linesTruncated = false;
       scanTruncated = false;
+      const isStale = Boolean(selectedStaleFile);
       void (async () => {
         try {
-          const [detail, contentOutcome] = await Promise.all([
-            fetchFileCoverage(repo, path),
-            invoke<string>("cmd_get_file_content", {
-              repoPath: repo,
-              filePath: path,
-              commitId: null,
-            }).then(
-              (content) => ({ ok: true as const, content }),
-              (err: unknown) => {
-                const reason = formatError(err);
-                // coverage.py emits SF:__main__.py for `python -m` runs; that
-                // path is often neither on disk nor in the index. The empty
-                // state already says so — a diagnostics warning is noise.
-                if (isMissingFileError(reason)) {
-                  return { ok: false as const, reason };
-                }
-                return { ok: false as const, reason: reportPanelError("coverage", err) };
+          const contentPromise = invoke<string>("cmd_get_file_content", {
+            repoPath: repo,
+            filePath: path,
+            commitId: null,
+          }).then(
+            (content) => ({ ok: true as const, content }),
+            (err: unknown) => {
+              const reason = formatError(err);
+              // coverage.py emits SF:__main__.py for `python -m` runs; that
+              // path is often neither on disk nor in the index. The empty
+              // state already says so — a diagnostics warning is noise.
+              if (isMissingFileError(reason)) {
+                return { ok: false as const, reason };
               }
-            ),
+              return { ok: false as const, reason: reportPanelError("coverage", err) };
+            }
+          );
+          const [detail, contentOutcome] = await Promise.all([
+            // Never render outdated line-hit gutters on stale files: line
+            // numbers shift after edits.
+            isStale ? Promise.resolve(null) : fetchFileCoverage(repo, path),
+            contentPromise,
           ]);
           if (cancelled) return;
-          hitMap = buildHitMap(detail.lines);
-          linesTruncated = detail.lines_truncated;
+          hitMap = detail ? buildHitMap(detail.lines) : new Map();
+          linesTruncated = detail ? detail.lines_truncated : false;
           // The backend flags a capped scan explicitly so absence here reads as
           // "unknown", not "uncovered"; surfacing it keeps that contract.
-          scanTruncated = detail.truncated;
+          scanTruncated = detail ? detail.truncated : report?.truncated === true;
           let lines: string[] = [];
           if (contentOutcome.ok) {
             fileLoaded = true;
@@ -1518,13 +1569,15 @@
       {#if scanReasons.length > 0}
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
-      <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
+      <!-- Qualifies a report that was read. Uses the oldest non-skipped
+           artifact's disk mtime when present, falling back to unknown only
+           when no timestamp exists. -->
       {#if report?.artifacts.some((artifact) => !artifact.skipped)}
         <span
           class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+          data-coverage-artifact-age
+          title={artifactAge.title}
+        >{artifactAge.label}</span>
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1672,6 +1725,7 @@
       {#if stripFamilies.length > 0 || report.truncated}
       <div class="px-4 py-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
         {#each stripFamilies as view (view.family)}
+          {@const skipped = report.artifacts.filter((artifact) => artifact.skipped && artifact.family === view.family)}
           <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
             <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
             <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
@@ -1679,6 +1733,13 @@
             {#if view.toolDetail}
               <span class="text-warn truncate min-w-0 max-w-[32rem]" data-width-cap="one truncating line of tool output beside the family label" title={view.toolDetail}>{view.toolDetail}</span>
             {/if}
+            {#each skipped as artifact, i (`${i}:${artifact.path}`)}
+              <span
+                class="text-warn truncate min-w-0 max-w-[36rem]"
+                data-width-cap="one truncating line of skipped artifact diagnostic beside the family label"
+                title={`Skipped ${artifact.path}${artifact.skip_reason ? `: ${artifact.skip_reason}` : ""}`}
+              >skipped <span class="font-mono">{artifact.path}</span>{#if artifact.skip_reason}: {artifact.skip_reason}{/if}</span>
+            {/each}
             {#if view.pipeline}
               <button
                 type="button"
@@ -1844,7 +1905,7 @@
     <div class="gp-float-card w-72 max-w-[40%] min-w-40 shrink-0 flex flex-col p-1.5 min-h-0" data-coverage-file-card>
       {#if isScanning && !report}
         <div class="flex-1 flex items-center justify-center text-textMuted font-sans">Scanning coverage…</div>
-      {:else if report && report.files.length > 0}
+      {:else if report && allSidebarFiles.length > 0}
         <!-- The app's own field and select chrome (`gp-field` / `gp-select`),
              which ~20 other panels already wear. These four controls were the
              only square-cornered system widgets in the window, which is most
@@ -1863,7 +1924,7 @@
             <option value="missed">Sort: most missed lines</option><option value="coverage">Sort: lowest coverage</option><option value="path">Sort: file path</option>
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
-            <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
+            <span role="status">Showing {visibleFiles.length} of {allSidebarFiles.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
             {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
@@ -1876,13 +1937,16 @@
           {#snippet row(file)}
             {#if file}
               {@const label = pathLabel(file.path)}
+              {@const isSelected = selectedPath?.toLowerCase() === file.path.toLowerCase()}
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
-                aria-current={selectedPath === file.path ? "true" : undefined}
+                aria-label={file.stale
+                  ? `${file.path}, stale coverage`
+                  : `${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                aria-current={isSelected ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
-                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
+                class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {isSelected ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
               >
                 <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {file.color_hex}"></span>
                 <span class="min-w-0 flex-1 truncate font-mono text-meta text-textPrimary" title={file.path}
@@ -1890,7 +1954,11 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {#if file.stale}
+                  <span class="text-micro font-medium text-warn shrink-0" title="File changed after the coverage report was written">Stale</span>
+                {:else}
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {/if}
               </button>
             {/if}
           {/snippet}
@@ -1940,13 +2008,22 @@
       {/if}
 
       {#if report && report.artifacts.length > 0}
-        <div class="p-2 text-micro text-textMuted font-sans max-h-28 overflow-auto">
+        <div class="p-2 text-micro text-textMuted font-sans max-h-28 overflow-auto" data-coverage-artifacts>
           {#each previewSlice(report.artifacts, artifactsExpanded, LIST_PREVIEW_ROWS) as artifact, i (`${i}:${artifact.path}`)}
-            <div class="truncate" title={artifact.skip_reason || artifact.format}>
+            {@const dropped = formatArtifactDroppedCounts(artifact)}
+            {@const titleParts = [
+              artifact.format,
+              ...(artifact.skipped ? [artifact.skip_reason ? `skipped: ${artifact.skip_reason}` : "skipped"] : []),
+              ...(dropped.length > 0 ? [`dropped from totals: ${dropped.join(", ")}`] : []),
+            ]}
+            <div class="truncate" title={titleParts.join(" · ")}>
               {artifact.path}
               <span class="text-faint">({artifact.format})</span>
               {#if artifact.skipped}
                 <span class="text-warn"> skipped</span>
+              {/if}
+              {#if dropped.length > 0}
+                <span class="text-warn"> · {dropped.join(", ")}</span>
               {/if}
             </div>
           {/each}
@@ -1969,8 +2046,8 @@
             <button type="button" class="gp-btn" data-size="sm" aria-label="Previous missed block" title={prevBlockTip} aria-keyshortcuts="Alt+ArrowUp" disabled={!missedBlocks.length} onclick={() => jumpMissed(-1)}>↑ Prev</button>
             <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
           </div>
-          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
-          {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
+          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : selectedStaleFile ? "Coverage stale — line hits hidden" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          {#if (selectedFile || selectedStaleFile) && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
           <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
@@ -1978,6 +2055,15 @@
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+        </div>
+      {/if}
+      {#if selectedStaleFile && !noCoverageFiles}
+        <div class="px-4 py-1.5 font-sans shrink-0">
+          <div class="gp-notice text-meta" data-tone="warn" role="status" data-coverage-stale-banner>
+            <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1">This file changed after the coverage report was written. Line hits are hidden because line numbers may have shifted — regenerate coverage and rescan to measure it again.</div>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Rescan</button>
+          </div>
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -2119,14 +2205,16 @@
       {:else if selectedPath}
         <EmptyState
           icon={FileCode}
-          title={!contentError && hitMap.size === 0 ? "Not in any coverage report" : "No source available"}
+          title={!contentError && hitMap.size === 0 && !selectedStaleFile ? "Not in any coverage report" : "No source available"}
           hint={contentError
             ? `The source for this path couldn't be loaded: ${contentError}`
-            : hitMap.size === 0
-              ? scanTruncated
-                ? "The scan was capped, so this file's absence may be incomplete rather than a real zero."
-                : "This file was not instrumented by the coverage artifacts found in the repository."
-              : "The source for this path couldn't be loaded."}
+            : selectedStaleFile
+              ? "This file changed after the coverage report was written, and its current source couldn't be loaded."
+              : hitMap.size === 0
+                ? scanTruncated
+                  ? "The scan was capped, so this file's absence may be incomplete rather than a real zero."
+                  : "This file was not instrumented by the coverage artifacts found in the repository."
+                : "The source for this path couldn't be loaded."}
         />
       {:else}
         <EmptyState

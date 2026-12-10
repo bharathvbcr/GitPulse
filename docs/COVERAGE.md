@@ -57,10 +57,16 @@ or partial line details remain explicit. Uncheck **Focus on …** to return to t
 repository task. Changing selection updates the focused prompt.
 
 The status strip distinguishes measured, unmeasured, partial and failed scans.
-**Last scanned** is when Waylode read the report. Artifact generation timestamps
-and test outcomes are unavailable to the scanner, so it explicitly shows
-**Artifact age unknown**. A failed rescan retains the previous snapshot with a
-stale label and **Try again** action.
+**Last scanned** is when Waylode read the report. When coverage artifacts on
+disk have readable filesystem modification timestamps, the header shows the
+relative age of the oldest non-skipped artifact (for example,
+**Report updated 4m ago**); it falls back to **Artifact age unknown** only when
+no artifact modification timestamp is available. Test outcomes remain
+unavailable to the scanner. Files edited after an artifact was written stay
+visible with a **Stale** label, switch the status to **Partial coverage**, and
+display current source with a stale warning banner instead of outdated line-hit
+gutters. A failed rescan retains the previous snapshot with a stale label and
+**Try again** action.
 
 The launch syntax uses the interactive positional prompt supported by
 [Codex](https://developers.openai.com/codex/cli/reference/) and
