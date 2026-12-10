@@ -48,7 +48,7 @@ fn feature(n: usize) -> (tempfile::TempDir, PathBuf, String, Vec<String>) {
 }
 
 fn rebase(p: &Path, onto: &str, steps: &[RebaseStep]) -> Result<(), CommandError> {
-    GitWriter::execute_rebase_sequence(p.to_str().unwrap(), onto, steps)
+    GitWriter::execute_rebase_sequence(p.to_str().unwrap(), onto, steps).map(|_| ())
 }
 
 /// The tree `feature` holds: sorted tracked file names.

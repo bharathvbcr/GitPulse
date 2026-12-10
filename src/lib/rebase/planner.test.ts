@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  buildQuickRebaseRequest,
+  computeHeadLineage,
+  moveRebaseItem,
+  rebasePlanProblem,
+  seedRebasePlan,
+  seedRebasePlanFromRange,
+  shouldReseed,
+  shouldSeed,
+  type PlannerAction,
+} from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -151,5 +161,70 @@ describe("moveRebaseItem", () => {
     expect(moveRebaseItem(items, 2, 1)).toBe(items);
     expect(moveRebaseItem(items, -1, 1)).toBe(items);
     expect(moveRebaseItem(items, 99, -1)).toBe(items);
+  });
+});
+
+describe("Edit action, range seeding, and HEAD lineage helpers", () => {
+  it("treats Edit as a kept commit in rebasePlanProblem", () => {
+    expect(
+      rebasePlanProblem([
+        { id: "c1000000", action: "Edit" },
+        { id: "c2000000", action: "Squash" },
+      ]),
+    ).toBeNull();
+    expect(
+      rebasePlanProblem([
+        { id: "c1000000", action: "Drop" },
+        { id: "c2000000", action: "Edit" },
+        { id: "c3000000", action: "Fixup" },
+      ]),
+    ).toBeNull();
+  });
+
+  it("seeds all 25 commits from backend range without slicing to 12 and applies preseed", () => {
+    const range = Array.from({ length: 25 }, (_, i) => ({
+      id: `commit-${i}`,
+      summary: `msg ${i}`,
+    }));
+    const items = seedRebasePlanFromRange(range, { commitId: "commit-18", action: "Edit" });
+    expect(items).toHaveLength(25);
+    expect(items[0]?.id).toBe("commit-0");
+    expect(items[24]?.id).toBe("commit-24");
+    expect(items[18]?.action).toBe("Edit");
+    expect(items[17]?.action).toBe("Pick");
+  });
+
+  it("computes HEAD lineage and builds quick-rebase requests accurately", () => {
+    const c0 = { id: "c0000000", summary: "root", parent_ids: [] };
+    const c1 = { id: "c1111111", summary: "base", parent_ids: ["c0000000"] };
+    const c2 = { id: "c2222222", summary: "mid", parent_ids: ["c1111111"] };
+    const c3 = { id: "c3333333", summary: "head", parent_ids: ["c2222222"] };
+    const side = { id: "s9999999", summary: "other branch", parent_ids: ["c1111111"] };
+    const commits = [c3, side, c2, c1, c0];
+    const byId = new Map(commits.map((c) => [c.id, c]));
+
+    const lineage = computeHeadLineage(commits, "c3333333");
+    expect(lineage.has("c3333333")).toBe(true);
+    expect(lineage.has("c2222222")).toBe(true);
+    expect(lineage.has("c1111111")).toBe(true);
+    expect(lineage.has("c0000000")).toBe(true);
+    expect(lineage.has("s9999999")).toBe(false);
+
+    expect(buildQuickRebaseRequest(c3, "Interactive", byId, "c3333333")).toBeNull();
+    expect(buildQuickRebaseRequest(c1, "Interactive", byId, "c3333333")).toEqual({
+      onto: "c1111111",
+      ontoLabel: "c1111111 — base",
+    });
+    expect(buildQuickRebaseRequest(c3, "Edit", byId, "c3333333")).toEqual({
+      onto: "c2222222",
+      ontoLabel: "c2222222 — mid",
+      preseed: { commitId: "c3333333", action: "Edit" },
+    });
+    expect(buildQuickRebaseRequest(c3, "Squash", byId, "c3333333")).toEqual({
+      onto: "c1111111",
+      ontoLabel: "c1111111 — base",
+      preseed: { commitId: "c3333333", action: "Squash" },
+    });
+    expect(buildQuickRebaseRequest(c1, "Squash", byId, "c3333333")).toBeNull();
   });
 });

@@ -75,6 +75,11 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
+  import {
+    buildQuickRebaseRequest,
+    computeHeadLineage,
+    type QuickRebaseAction,
+  } from "../rebase/planner";
   import { GitCommit, Loader } from "@lucide/svelte";
   import CommitRow from "./CommitRow.svelte";
   import EmptyState from "./EmptyState.svelte";
@@ -331,6 +336,17 @@
   }
 
   let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let headCommitId = $derived(
+    $graphStore.refs.find((r) => r.kind === "head" || r.is_head)?.commit_id ?? null,
+  );
+  let commitsById = $derived(new Map($graphStore.commits.map((c) => [c.id, c])));
+  let headLineage = $derived(computeHeadLineage($graphStore.commits, headCommitId));
+
+  function launchRebaseForCommit(row: VisualCommitRow, action: QuickRebaseAction) {
+    const request = buildQuickRebaseRequest(row, action, commitsById, headCommitId);
+    if (!request) return;
+    window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: request }));
+  }
 
   let totalCommits = $derived(filteredRows.length);
 
@@ -1023,6 +1039,8 @@
         style="transform: translate3d(0, {startIndex * rowHeight}px, 0); width: 100%;"
       >
         {#each visibleRows as row (row.id)}
+          {@const onHeadLineage = headLineage.has(row.id)}
+          {@const parentRow = row.parent_ids[0] ? commitsById.get(row.parent_ids[0]) : undefined}
           <CommitRow
             {row}
             density={$densityStore}
@@ -1035,6 +1053,10 @@
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            canRebaseFromHere={onHeadLineage && headCommitId !== null && row.id !== headCommitId}
+            canRewriteCommit={onHeadLineage && row.parent_ids.length > 0}
+            canFoldIntoParent={onHeadLineage && Boolean(parentRow && parentRow.parent_ids.length > 0)}
+            onRebaseAction={(action) => launchRebaseForCommit(row, action)}
           />
         {/each}
       </div>

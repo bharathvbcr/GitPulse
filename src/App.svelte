@@ -277,8 +277,18 @@
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
 
+  let rebaseRequest = $state<import("./lib/rebase/planner").RebaseLaunchRequest | null>(null);
   function openCloneDialog() { isCloneModalOpen = true; }
-  function openRebaseDialog() { isRebaseModalOpen = true; }
+  function openRebaseDialog(eventOrRequest?: Event | import("./lib/rebase/planner").RebaseLaunchRequest) {
+    if (eventOrRequest instanceof CustomEvent) {
+      rebaseRequest = (eventOrRequest.detail as import("./lib/rebase/planner").RebaseLaunchRequest | null) ?? null;
+    } else if (eventOrRequest && !(eventOrRequest instanceof Event)) {
+      rebaseRequest = eventOrRequest;
+    } else {
+      rebaseRequest = null;
+    }
+    isRebaseModalOpen = true;
+  }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
@@ -2129,7 +2139,7 @@
        down the log that records it. -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("overlays", error)}>
     {#if rebaseMounted}
-      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }} />
+      <LazyMount load={loadRebaseModal} name="The rebase planner" props={{ isOpen: isRebaseModalOpen, initialRequest: rebaseRequest, onClose: () => { isRebaseModalOpen = false; rebaseRequest = null; } }} />
     {/if}
     {#if cloneMounted}
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
