@@ -448,9 +448,31 @@ export function paneShown(state: {
   );
 }
 
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]+/g;
+
+export const UNTRUSTED_DOM_OPEN = "<untrusted-dom-data>";
+export const UNTRUSTED_DOM_CLOSE = "</untrusted-dom-data>";
+
+/**
+ * Wraps page-controlled DOM metadata in an explicit untrusted-data delimiter
+ * block, neutralizing any embedded opening or closing delimiter tags (including
+ * nested or case-variant attempts) so page content cannot break out of framing.
+ */
+export function wrapUntrustedDomData(content: string): string {
+  let safe = content;
+  const tagPattern = /<\/?\s*untrusted-dom-data\b[^>]*>/gi;
+  let prev: string;
+  do {
+    prev = safe;
+    safe = safe.replace(tagPattern, "[filtered-tag]");
+  } while (safe !== prev);
+  safe = safe.replace(/<\/?\s*untrusted-dom-data/gi, "[filtered-tag]");
+  return `${UNTRUSTED_DOM_OPEN}${safe}${UNTRUSTED_DOM_CLOSE}`;
+}
+
 function sanitizeInlineToken(raw: string, maxChars: number): string {
   return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
+    .replace(CONTROL_CHARS_RE, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
@@ -461,7 +483,7 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
  * single-line multimodal `@path` prompt reference for `claude` / `agy`.
  */
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
-  const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+  const cleanPath = pngPath.replace(CONTROL_CHARS_RE, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
   const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
   const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
@@ -469,7 +491,8 @@ export function formatPickedElementReference(pngPath: string, pick: BrowserEleme
   const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
-  return `@${formattedPath} [${urlPart}<${cleanSelector}>${textPart}] `;
+  const domBlock = wrapUntrustedDomData(`[${urlPart}<${cleanSelector}>${textPart}]`);
+  return `@${formattedPath} ${domBlock} `;
 }
 
 export interface ElementCropBox {

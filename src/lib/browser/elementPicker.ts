@@ -4,10 +4,15 @@
  */
 
 import { bytesToBase64, MAX_CLIPBOARD_IMAGE_BYTES } from "../terminal/clipboardImage";
+import { MAX_MAVI_IMAGE_BYTES } from "../mavi/attachments";
+import type { MaviAttachmentDraft } from "../mavi/types";
+import { isPromptLauncher } from "../terminal/launchRequests";
+import { pickRecipient, type RecipientCandidate } from "../terminal/recipient";
 import {
   computeSmartCropPadding,
   cropSnapshotToElementBlob,
   formatPickedElementReference,
+  wrapUntrustedDomData,
   type BrowserBoxModel,
   type BrowserBoxSides,
   type BrowserComputedStyles,
@@ -18,6 +23,142 @@ import {
 export { computeSmartCropPadding, cropSnapshotToElementBlob };
 
 export type PickerCaptureMode = "crop" | "annotated" | "none";
+
+export type PickerSendTarget =
+  | { kind: "mavi_thread"; key: string }
+  | { kind: "mavi_new" }
+  | { kind: "terminal" };
+
+export interface PickerMaviThreadOption {
+  readonly key: string;
+  readonly title: string;
+}
+
+export function serializePickerTarget(target: PickerSendTarget): string {
+  if (target.kind === "mavi_thread") return `mavi:${target.key}`;
+  return target.kind;
+}
+
+export function parsePickerTarget(raw: string): PickerSendTarget {
+  if (raw === "terminal") return { kind: "terminal" };
+  if (raw === "mavi_new") return { kind: "mavi_new" };
+  if (raw.startsWith("mavi:")) {
+    const key = raw.slice("mavi:".length);
+    if (key) return { kind: "mavi_thread", key };
+  }
+  return { kind: "mavi_new" };
+}
+
+/**
+ * Picks the effective send target for the element picker:
+ * 1. Keep the remembered target when it is still valid.
+ * 2. Otherwise prefer the first active local Mavi thread (Mavi-first).
+ * 3. Else use the terminal agent when one is live and allowed.
+ * 4. Otherwise fall back to "New Mavi thread".
+ */
+export function resolvePickerTarget(params: {
+  remembered: PickerSendTarget | null | undefined;
+  maviThreads: readonly PickerMaviThreadOption[];
+  allowTerminal: boolean;
+  hasLiveTerminalAgent: boolean;
+}): PickerSendTarget {
+  const { remembered, maviThreads, allowTerminal, hasLiveTerminalAgent } = params;
+  if (remembered) {
+    if (remembered.kind === "mavi_new") return remembered;
+    if (remembered.kind === "terminal" && allowTerminal) return remembered;
+    if (remembered.kind === "mavi_thread" && maviThreads.some((t) => t.key === remembered.key)) {
+      return remembered;
+    }
+  }
+  if (maviThreads.length > 0) {
+    return { kind: "mavi_thread", key: maviThreads[0]!.key };
+  }
+  if (allowTerminal && hasLiveTerminalAgent) {
+    return { kind: "terminal" };
+  }
+  return { kind: "mavi_new" };
+}
+
+/**
+ * Returns the selected terminal recipient only if it is a live prompt-launcher
+ * agent (Claude, Codex, Grok, Antigravity), blocking automatic fallback to a
+ * plain shell PTY tab.
+ */
+export function liveTerminalPromptRecipient(
+  candidates: readonly RecipientCandidate[],
+  options: { checkout: string | null; stickyId?: string | null },
+): RecipientCandidate | null {
+  const picked = pickRecipient(candidates, options);
+  return picked && isPromptLauncher(picked.launcher) ? picked : null;
+}
+
+export function extractPngBase64FromDataUrl(dataUrl: string): string | null {
+  const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
+  return match?.[1] ?? null;
+}
+
+export function base64ByteLength(base64: string): number {
+  const clean = base64.replace(/\s+/g, "");
+  if (!clean) return 0;
+  const padding = clean.endsWith("==") ? 2 : clean.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+let pickerAttachmentSeq = 0;
+
+/**
+ * Builds an in-memory PNG `MaviAttachmentDraft` from a cropped or annotated
+ * element screenshot so Mavi stages it directly in the thread composer.
+ */
+export function buildMaviScreenshotAttachment(
+  pngBase64: string,
+  picks: readonly BrowserElementPick[],
+  captureMode: PickerCaptureMode,
+): MaviAttachmentDraft | null {
+  const clean = pngBase64.replace(/\s+/g, "");
+  if (!clean) return null;
+  const sizeBytes = base64ByteLength(clean);
+  if (sizeBytes === 0 || sizeBytes > MAX_MAVI_IMAGE_BYTES) return null;
+
+  pickerAttachmentSeq += 1;
+  let id = `picker-shot-${Date.now()}-${pickerAttachmentSeq}`;
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      id = crypto.randomUUID();
+    }
+  } catch {
+    /* keep fallback id */
+  }
+
+  const label = picks.length === 1 ? pickDisplayLabel(picks[0]!) : `${picks.length}-elements`;
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40) || "element";
+  const suffix = captureMode === "annotated" || picks.length > 1 ? "annotated" : "crop";
+
+  return {
+    id,
+    path: null,
+    relativePath: null,
+    name: `browser-${slug}-${suffix}.png`,
+    kind: "image",
+    mimeType: "image/png",
+    sizeBytes,
+    previewDataUrl: `data:image/png;base64,${clean}`,
+    dataBase64: clean,
+  };
+}
+
+/** Appends a framed DOM prompt onto any existing unsent Mavi thread draft. */
+export function mergeMaviDraftText(existingDraft: string | undefined, nextPrompt: string): string {
+  const trimmedNext = nextPrompt.trim();
+  const trimmedExisting = (existingDraft ?? "").trimEnd();
+  if (!trimmedExisting) return trimmedNext;
+  if (!trimmedNext) return trimmedExisting;
+  return `${trimmedExisting}\n\n${trimmedNext}`;
+}
 
 export interface OverlayBoxPercent {
   left: number;
@@ -521,9 +662,11 @@ export async function annotateSnapshotWithPicksBase64(
   }
 }
 
+const INLINE_CONTROL_RE = /[\r\n\x00-\x1f\x7f-\x9f]+/g;
+
 function sanitizeInline(raw: string, maxChars: number): string {
   return raw
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+    .replace(INLINE_CONTROL_RE, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, maxChars);
@@ -694,7 +837,7 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
-  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
+  const cleanPath = pngPath ? pngPath.replace(INLINE_CONTROL_RE, "").trim() : "";
   const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
@@ -709,7 +852,7 @@ export function formatRichElementPrompt(
     !picks[0].in_iframe
   ) {
     return formatPickedElementReference(cleanPath, picks[0])
-      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+      .replace(INLINE_CONTROL_RE, " ")
       .replace(/ +$/g, " ");
   }
 
@@ -743,8 +886,9 @@ export function formatRichElementPrompt(
     return `${prefix}<${cleanSelector}> ${w}x${h}${testIdPart}${rolePart}${shadowPart}${iframePart}${textPart}${ancestorsPart}${stylesPart}`;
   });
 
+  const framedDom = wrapUntrustedDomData(`[${urlPart}${items.join(" | ")}]`);
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
-  const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const raw = `${formattedPath}${framedDom}${notePart}`;
+  const singleLine = raw.replace(INLINE_CONTROL_RE, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
 }

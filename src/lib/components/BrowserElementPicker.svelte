@@ -37,10 +37,16 @@
     cropSnapshotToElementBlob,
     formatComputedStylesCss,
     isSameElementNode,
+    parsePickerTarget,
     pickDisplayLabel,
     rectToOverlayPercent,
+    resolvePickerTarget,
+    serializePickerTarget,
     type PickerCaptureMode,
+    type PickerMaviThreadOption,
+    type PickerSendTarget,
   } from "../browser/elementPicker";
+  import { maviStore } from "../mavi/store.svelte";
   import { copyImageBlob, createCopyFlash } from "../desktop/clipboard";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -71,6 +77,10 @@
     preview,
     busy = false,
     snapshotVersion = 0,
+    sendTarget,
+    onSelectTarget,
+    allowTerminalTarget = true,
+    terminalAgentLabel = null,
     onInspectPoint,
     onConfirmSend,
     onRefreshSnapshot,
@@ -79,6 +89,10 @@
     preview: BrowserSnapshotPreview;
     busy?: boolean;
     snapshotVersion?: number;
+    sendTarget?: PickerSendTarget;
+    onSelectTarget?: (target: PickerSendTarget) => void;
+    allowTerminalTarget?: boolean;
+    terminalAgentLabel?: string | null;
     onInspectPoint: (
       x: number,
       y: number,
@@ -98,7 +112,8 @@
       captureMode: PickerCaptureMode;
       note: string;
       includeStyles: boolean;
-    }) => Promise<void> | void;
+      target: PickerSendTarget;
+    }) => Promise<string | void> | string | void;
     onRefreshSnapshot?: () => Promise<void> | void;
     onCancel: () => void;
   } = $props();
@@ -110,6 +125,55 @@
   let activeTab = $state<InspectorTab>("info");
   let note = $state("");
   let includeStyles = $state(false);
+  let localTarget = $state<PickerSendTarget | null>(null);
+
+  const maviThreadOptions = $derived.by((): PickerMaviThreadOption[] => {
+    const focusedKey = maviStore.openKey;
+    return maviStore.records
+      .filter((record) => {
+        if (record.target.kind !== "local" || record.movedToTerminalAt !== null) return false;
+        const summary = maviStore.summaryOf(record);
+        const active = summary !== null && summary.phase !== "ended";
+        const shown = Boolean(maviStore.paneShowing(record.key));
+        return active || shown;
+      })
+      .sort((a, b) => {
+        if (a.key === focusedKey) return -1;
+        if (b.key === focusedKey) return 1;
+        return b.lastActivityAt - a.lastActivityAt;
+      })
+      .slice(0, 20)
+      .map((record) => ({
+        key: record.key,
+        title: record.title || "Untitled thread",
+      }));
+  });
+
+  const effectiveTarget = $derived(
+    resolvePickerTarget({
+      remembered: localTarget ?? sendTarget,
+      maviThreads: maviThreadOptions,
+      allowTerminal: allowTerminalTarget,
+      hasLiveTerminalAgent: Boolean(terminalAgentLabel),
+    }),
+  );
+
+  const targetSelectValue = $derived(serializePickerTarget(effectiveTarget));
+
+  const sendButtonLabel = $derived.by(() => {
+    const countSuffix = effectivePicks.length > 1 ? ` (${effectivePicks.length})` : "";
+    if (effectiveTarget.kind === "mavi_thread") return `Stage in Mavi${countSuffix}`;
+    if (effectiveTarget.kind === "mavi_new") return `New Mavi thread${countSuffix}`;
+    return effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent";
+  });
+
+  function handleTargetChange(event: Event) {
+    const raw = (event.currentTarget as HTMLSelectElement).value;
+    const next = parsePickerTarget(raw);
+    localTarget = next;
+    inspectError = null;
+    onSelectTarget?.(next);
+  }
 
   let hoverCursor = $state<{ xPct: number; yPct: number } | null>(null);
   let hoverPick = $state.raw<BrowserElementPick | null>(null);
@@ -826,12 +890,23 @@
     sending = true;
     inspectError = null;
     try {
-      await onConfirmSend({
+      const target = effectiveTarget;
+      localTarget = target;
+      onSelectTarget?.(target);
+      const err = await onConfirmSend({
         picks: targets,
         captureMode,
         note,
         includeStyles,
+        target,
       });
+      if (!disposed && typeof err === "string" && err) {
+        inspectError = err;
+      }
+    } catch (cause) {
+      if (!disposed) {
+        inspectError = cause instanceof Error ? cause.message : "Couldn't send selection.";
+      }
     } finally {
       if (!disposed) sending = false;
     }
@@ -941,6 +1016,7 @@
       target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
           target.isContentEditable),
     );
 
@@ -975,6 +1051,7 @@
     }
 
     if (event.key === "Enter") {
+      if (target?.tagName === "SELECT") return;
       if (!inInput && target?.tagName === "BUTTON") return;
       if ((lockedPick || picks.length > 0) && onConfirmSend) {
         event.preventDefault();
@@ -1943,16 +2020,35 @@
           </div>
         {/if}
 
-        <div class="flex items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5">
           <input
             bind:value={note}
             type="text"
             placeholder="Add a note for the agent…"
             aria-label="Note for agent"
             data-testid="browser-pick-note"
-            class="gp-field flex-1 min-w-0"
+            class="gp-field flex-1 min-w-36"
             data-size="sm"
           />
+          <select
+            aria-label="Send target"
+            title="Choose where to send this selection"
+            data-testid="browser-pick-target"
+            class="gp-select max-w-44 shrink-0 text-micro!"
+            data-size="sm"
+            value={targetSelectValue}
+            onchange={handleTargetChange}
+          >
+            {#each maviThreadOptions as thread (thread.key)}
+              <option value="mavi:{thread.key}">Mavi: {thread.title}</option>
+            {/each}
+            <option value="mavi_new">New Mavi thread</option>
+            {#if allowTerminalTarget}
+              <option value="terminal">
+                {terminalAgentLabel ? `Terminal: ${terminalAgentLabel}` : "Terminal agent"}
+              </option>
+            {/if}
+          </select>
           <button
             type="button"
             class="gp-chip cursor-pointer shrink-0"
@@ -1985,7 +2081,7 @@
             class="gp-btn shrink-0"
             data-variant="primary"
             data-size="sm"
-            title="Send selection to active agent (Enter)"
+            title="Send selection (Enter)"
             data-testid="browser-pick-send"
             disabled={sending || busy || effectivePicks.length === 0}
             onclick={() => void confirmSend()}
@@ -1995,7 +2091,7 @@
             {:else}
               <Send size={11} />
             {/if}
-            <span>{effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent"}</span>
+            <span>{sendButtonLabel}</span>
           </button>
         </div>
       {/if}
@@ -2030,16 +2126,38 @@
           </span>
         {/each}
       </div>
-      <div class="flex items-center gap-1.5">
+      {#if inspectError}
+        <div class="text-micro text-danger" role="status">{inspectError}</div>
+      {/if}
+      <div class="flex flex-wrap items-center gap-1.5">
         <input
           bind:value={note}
           type="text"
           placeholder="Add a note for the agent…"
           aria-label="Note for agent"
           data-testid="browser-pick-note"
-          class="gp-field flex-1 min-w-0"
+          class="gp-field flex-1 min-w-36"
           data-size="sm"
         />
+        <select
+          aria-label="Send target"
+          title="Choose where to send this selection"
+          data-testid="browser-pick-target"
+          class="gp-select max-w-44 shrink-0 text-micro!"
+          data-size="sm"
+          value={targetSelectValue}
+          onchange={handleTargetChange}
+        >
+          {#each maviThreadOptions as thread (thread.key)}
+            <option value="mavi:{thread.key}">Mavi: {thread.title}</option>
+          {/each}
+          <option value="mavi_new">New Mavi thread</option>
+          {#if allowTerminalTarget}
+            <option value="terminal">
+              {terminalAgentLabel ? `Terminal: ${terminalAgentLabel}` : "Terminal agent"}
+            </option>
+          {/if}
+        </select>
         <button
           type="button"
           class="gp-chip cursor-pointer shrink-0"
@@ -2060,7 +2178,7 @@
           onclick={() => void confirmSend()}
         >
           <Send size={11} />
-          <span>{effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent"}</span>
+          <span>{sendButtonLabel}</span>
         </button>
       </div>
     </div>
