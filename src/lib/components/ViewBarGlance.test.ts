@@ -63,6 +63,9 @@ describe("ViewBarGlance", () => {
     // Hidden whole and out of the tab order, never clipped mid-chip.
     expect(source).toContain("chip.inert = out;");
     expect(source).toContain("shrink-[1000]");
+    // Single-line strip height matches the 24px interactive gp-chip floor.
+    expect(source).toMatch(/data-glance-strip/);
+    expect(/<div\b[^>]*data-glance-strip[^>]*>/.exec(glance())?.[0]).toMatch(/class="[^"]*\bh-6\b/);
   });
 
   it("shows the stash count with its sentence for screen readers, and the fetch age as a button that fetches", () => {

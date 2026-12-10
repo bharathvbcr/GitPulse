@@ -37,9 +37,9 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
   // 26, not the 24 the old padding produced: the redrawn explorer rows
   // carry indent guides and a status mark, and stating the height is what
   // keeps a row inside the slot VirtualList placed it in.
-  fileTree: { spacious: 26, compact: 22 },
+  fileTree: { spacious: 26, compact: 24 },
   blame: { spacious: 24, compact: 20 },
-  coverageFile: { spacious: 26, compact: 22 },
+  coverageFile: { spacious: 26, compact: 24 },
   coverageSource: { spacious: 24, compact: 20 },
 };
 
@@ -53,9 +53,9 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
 const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
   diff: { compact: 17, comfortable: 20, spacious: 23 },
   code: { compact: 17, comfortable: 20, spacious: 23 },
-  fileTree: { compact: 22, comfortable: 26, spacious: 30 },
+  fileTree: { compact: 24, comfortable: 26, spacious: 30 },
   blame: { compact: 20, comfortable: 24, spacious: 28 },
-  coverageFile: { compact: 22, comfortable: 26, spacious: 30 },
+  coverageFile: { compact: 24, comfortable: 26, spacious: 30 },
   coverageSource: { compact: 20, comfortable: 24, spacious: 28 },
 };
 
