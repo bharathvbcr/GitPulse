@@ -21,9 +21,21 @@ import {
   type SteeringPreviewResp,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import { sha256HexOfBase64 } from "../pty/ptyComposer";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+
+export const DEFAULT_PTY_TRANSCRIPT_MAX_BYTES = 64 * 1024;
+
+export interface PtyTranscriptResponse {
+  readonly request_id: string;
+  readonly session_key: string;
+  readonly data_b64: string;
+  readonly truncated: boolean;
+  readonly redacted: boolean;
+  readonly error?: string;
+}
 
 export type ConnectionState =
   | "disconnected"
@@ -142,11 +154,15 @@ export class ControlPlaneClient {
 
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
-  private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private ptyOutputListeners = new Set<
+    (sessionKey: string, dataB64: string, chunkSeq: number) => void
+  >();
+  private ptyTranscriptListeners = new Set<(resp: PtyTranscriptResponse) => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private transcriptReqCounter = 0;
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -181,11 +197,41 @@ export class ControlPlaneClient {
     };
   }
 
-  subscribePtyOutput(listener: (sessionKey: string, chunkB64: string) => void): () => void {
+  subscribePtyOutput(
+    listener: (sessionKey: string, dataB64: string, chunkSeq: number) => void,
+  ): () => void {
     this.ptyOutputListeners.add(listener);
     return () => {
       this.ptyOutputListeners.delete(listener);
     };
+  }
+
+  subscribePtyTranscript(listener: (resp: PtyTranscriptResponse) => void): () => void {
+    this.ptyTranscriptListeners.add(listener);
+    return () => {
+      this.ptyTranscriptListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Requests bounded read-only scrollback from `waylode-ptyd` via `pty_transcript_req`
+   * without attaching or altering Desktop terminal geometry.
+   */
+  requestPtyTranscript(
+    sessionKey: string,
+    maxBytes: number = DEFAULT_PTY_TRANSCRIPT_MAX_BYTES,
+    redact = true,
+  ): string {
+    this.transcriptReqCounter += 1;
+    const requestId = `pty-tr-${this.now()}-${this.transcriptReqCounter}`;
+    this.sendControlFrame({
+      type: "pty_transcript_req",
+      request_id: requestId,
+      session_key: sessionKey,
+      max_bytes: Math.max(1, maxBytes),
+      redact,
+    });
+    return requestId;
   }
 
   connect(): void {
@@ -355,13 +401,15 @@ export class ControlPlaneClient {
   }
 
   /**
-   * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent, local biometric step-up,
+   * and a hardware P-256 `SignedApprovalDecision` bound to `consent_grant_id` and
+   * `sha256(decoded data_b64)` are all valid. Fails closed otherwise.
    */
   sendPtyInput(
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
+    stepUp: SignedApprovalDecision,
   ): void {
     const grant = this.state.ptyGrants[sessionKey];
     const unlocked = isPtyInputUnlocked({
@@ -384,11 +432,35 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus P0-7): pty_input refused because Desktop consent or biometric step-up is missing/expired.",
       );
     }
+
+    assertValidSignedApprovalDecision(stepUp);
+    if (stepUp.decision !== "allow_once") {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): pty_input step_up decision must be allow_once.",
+      );
+    }
+    if (
+      stepUp.ticket_id !== grant.audit_id ||
+      stepUp.host_id !== grant.host_id ||
+      stepUp.device_id !== this.options.deviceId
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): pty_input step_up metadata does not match active Desktop consent grant.",
+      );
+    }
+    const expectedSha256 = sha256HexOfBase64(dataB64);
+    if (stepUp.input_sha256 !== expectedSha256) {
+      throw new Error(
+        "SECURITY VIOLATION (Opus P0-7): pty_input step_up input_sha256 does not match payload bytes.",
+      );
+    }
+
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
+      step_up: stepUp,
     });
   }
 
@@ -533,7 +605,22 @@ export class ControlPlaneClient {
 
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+          listener(event.session_key, event.data_b64, event.chunk_seq);
+        }
+        break;
+      }
+
+      case "pty_transcript_resp": {
+        const resp: PtyTranscriptResponse = {
+          request_id: event.request_id,
+          session_key: event.session_key,
+          data_b64: event.data_b64,
+          truncated: event.truncated,
+          redacted: event.redacted,
+          error: event.error,
+        };
+        for (const listener of this.ptyTranscriptListeners) {
+          listener(resp);
         }
         break;
       }
@@ -574,6 +661,8 @@ export class ControlPlaneClient {
       case "steering_preview_resp":
       case "steering_confirm_resp":
       case "snapshot_resync_req":
+      case "pty_input":
+      case "pty_transcript_req":
       case "ping":
       case "pong":
         break;

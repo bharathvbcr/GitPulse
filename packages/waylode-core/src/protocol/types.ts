@@ -378,6 +378,23 @@ export type ControlPlaneEvent =
       session_key: string;
       consent_grant_id: string;
       data_b64: string;
+      step_up: SignedApprovalDecision;
+    }
+  | {
+      type: "pty_transcript_req";
+      request_id: string;
+      session_key: string;
+      max_bytes: number;
+      redact: boolean;
+    }
+  | {
+      type: "pty_transcript_resp";
+      request_id: string;
+      session_key: string;
+      data_b64: string;
+      truncated: boolean;
+      redacted: boolean;
+      error?: string;
     }
   | {
       type: "revocation_list_update";

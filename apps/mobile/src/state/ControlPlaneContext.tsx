@@ -17,6 +17,7 @@ import {
 import {
   type ApprovalTicket,
   type SessionSnapshot,
+  type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -51,7 +52,13 @@ export interface ControlPlaneContextValue {
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
+    stepUp: SignedApprovalDecision,
   ) => void;
+  readonly requestPtyTranscript: (
+    sessionKey: string,
+    maxBytes?: number,
+    redact?: boolean,
+  ) => string;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
@@ -242,8 +249,10 @@ export function ControlPlaneProvider({
       },
       previewSteering: (req) => client.previewSteering(req),
       confirmSteering: (req) => client.confirmSteering(req),
-      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
-        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
+      sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs, stepUp) =>
+        client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs, stepUp),
+      requestPtyTranscript: (sessionKey, maxBytes, redact) =>
+        client.requestPtyTranscript(sessionKey, maxBytes, redact),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),

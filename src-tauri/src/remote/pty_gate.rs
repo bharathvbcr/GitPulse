@@ -37,7 +37,8 @@ use std::sync::Mutex;
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
 use waylode_protocol::wire::{
-    ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision, MAX_PTY_FRAME_BYTES,
+    ApprovalDecisionKind, ControlPlaneEvent, DeviceCertificate, SignedApprovalDecision,
+    MAX_PTY_FRAME_BYTES,
 };
 
 /// Re-exported `<= 16 KiB` PTY chunk ceiling from `waylode-protocol`.
@@ -150,6 +151,38 @@ impl LossyPtyStreamBuffer {
     pub fn dropped_bytes(&self) -> u64 {
         self.dropped_bytes
     }
+
+    /// Pops the oldest buffered PTY chunk (at most `MAX_PTY_CHUNK_BYTES`) and
+    /// wraps it as a [`ControlPlaneEvent::PtyOutput`] with a monotonically
+    /// incremented `chunk_seq`.
+    pub fn pop_pty_output_event(
+        &mut self,
+        session_key: &str,
+        next_chunk_seq: &mut u64,
+    ) -> Option<ControlPlaneEvent> {
+        let chunk = self.pop()?;
+        let chunk_seq = *next_chunk_seq;
+        *next_chunk_seq = next_chunk_seq.saturating_add(1);
+        Some(ControlPlaneEvent::PtyOutput {
+            session_key: session_key.to_string(),
+            chunk_seq,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&chunk),
+        })
+    }
+
+    /// Drains all currently queued chunks into [`ControlPlaneEvent::PtyOutput`]
+    /// frames while preserving lossy drop-oldest backpressure bounds.
+    pub fn drain_pty_output_events(
+        &mut self,
+        session_key: &str,
+        next_chunk_seq: &mut u64,
+    ) -> Vec<ControlPlaneEvent> {
+        let mut events = Vec::with_capacity(self.queue.len());
+        while let Some(evt) = self.pop_pty_output_event(session_key, next_chunk_seq) {
+            events.push(evt);
+        }
+        events
+    }
 }
 
 /// In-memory Desktop-granted, time-boxed consent token authorizing one mobile
@@ -174,6 +207,27 @@ pub struct SignedPtyInputRequest {
     pub payload_b64: String,
     /// Hardware P-256 step-up authorization verified via `waylode-protocol`.
     pub step_up: SignedApprovalDecision,
+}
+
+impl SignedPtyInputRequest {
+    /// Converts a [`ControlPlaneEvent::PtyInput`] wire frame directly into a
+    /// [`SignedPtyInputRequest`] ready for [`PtyInputGate::authorize_input`].
+    pub fn from_wire_event(event: &ControlPlaneEvent) -> Option<Self> {
+        match event {
+            ControlPlaneEvent::PtyInput {
+                session_key,
+                consent_grant_id,
+                data_b64,
+                step_up,
+            } => Some(Self {
+                session_id: session_key.clone(),
+                consent_token_id: consent_grant_id.clone(),
+                payload_b64: data_b64.clone(),
+                step_up: step_up.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Why a `pty.input` request was refused.

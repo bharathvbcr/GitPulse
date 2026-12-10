@@ -639,11 +639,11 @@ pub enum ControlPlaneEvent {
         /// Standard base64-encoded UTF-8/VT100 bytes.
         data_b64: String,
     },
-    /// Opt-in PTY keyboard input (Opus P0-7: requires Desktop-granted time-boxed consent + step-up).
+    /// Opt-in PTY input (Opus P0-7: requires Desktop-granted time-boxed consent + hardware P-256 step-up).
     ///
-    /// Accepted residual risk (Opus review #23): individual `pty_input` keystrokes within
-    /// an active Desktop-granted consent window are authenticated by the Noise `IK` tunnel
-    /// rather than signed per keystroke by the hardware P-256 key.
+    /// Every submitted payload carries a hardware P-256 [`SignedApprovalDecision`]
+    /// (`ticket_id == consent_grant_id`, `input_sha256 == sha256(decoded data_b64)`)
+    /// verified by `PtyInputGate::authorize_input`.
     PtyInput {
         /// Target session key.
         session_key: String,
@@ -651,6 +651,37 @@ pub enum ControlPlaneEvent {
         consent_grant_id: String,
         /// Standard base64-encoded input bytes.
         data_b64: String,
+        /// Hardware P-256 step-up authorization verified by `PtyInputGate::authorize_input`.
+        step_up: SignedApprovalDecision,
+    },
+    /// Request bounded read-only scrollback transcript for a PTY session from `waylode-ptyd`
+    /// without attaching or altering Desktop terminal dimensions.
+    PtyTranscriptReq {
+        /// Client-generated correlation identifier.
+        request_id: String,
+        /// Target session key.
+        session_key: String,
+        /// Maximum tail bytes to return (host clamps to `MAX_TRANSCRIPT_TAIL_BYTES`).
+        max_bytes: usize,
+        /// Whether to redact secrets on the host before returning bytes.
+        #[serde(default = "default_true")]
+        redact: bool,
+    },
+    /// Bounded read-only scrollback transcript response for a PTY session.
+    PtyTranscriptResp {
+        /// Echoed correlation identifier from [`ControlPlaneEvent::PtyTranscriptReq`].
+        request_id: String,
+        /// Target session key.
+        session_key: String,
+        /// Standard base64-encoded UTF-8/VT100 scrollback bytes (empty if unavailable/missing).
+        data_b64: String,
+        /// True if earlier output was rotated or clipped before `data_b64`.
+        truncated: bool,
+        /// True if secrets were masked on the host before encoding.
+        redacted: bool,
+        /// Optional error/unavailable reason if transcript could not be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Updated IdentityKey-signed revocation list pushed over the tunnel.
     RevocationListUpdate {
@@ -667,4 +698,8 @@ pub enum ControlPlaneEvent {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
     },
+}
+
+fn default_true() -> bool {
+    true
 }
