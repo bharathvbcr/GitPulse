@@ -6,25 +6,27 @@
 //! anything touches the network.
 
 use crate::engine::git_cli::{
-    git_bytes_capped, git_text, git_with_index, git_with_stdin, git_with_timeout, validate_repo,
+    git_text, git_with_index, git_with_stdin, git_with_timeout, validate_repo,
 };
 use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name};
+use crate::engine::process::build_capture_command;
 use crate::ipc_error::CommandError;
+use crate::procguard;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const FORMAT_VERSION: u32 = 1;
 const MAX_OBJECTS: usize = 200_000;
-const MAX_SCAN_BLOBS: usize = 20_000;
-const MAX_SCAN_BLOB_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_SCAN_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
+const MAX_SCAN_BLOBS: usize = 200_000;
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const RAW_CAP: usize = 4 * 1024 * 1024;
+const MAX_SCAN_LINE_BYTES: usize = 256 * 1024;
 const NAMED: usize = 10;
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
@@ -47,7 +49,7 @@ pub struct SnapshotManifest {
     pub files_changed: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewedFile {
     pub path: String,
     pub status: String,
@@ -62,6 +64,8 @@ pub struct SnapshotReview {
     pub quarantine_ref: String,
     pub manifest: SnapshotManifest,
     pub merge_base: String,
+    #[serde(default)]
+    pub diverged: bool,
     pub files: Vec<ReviewedFile>,
     pub files_total: usize,
     pub files_truncated: bool,
@@ -397,7 +401,63 @@ fn looks_like_secret(line: &str) -> bool {
     line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----")
 }
 
-/// Scans every unpublished blob using `dc_redact`, failing closed on findings or unreadable objects.
+/// Scans a single blob's byte stream line-by-line (bounded per-line buffer) using `dc_redact`,
+/// allowing arbitrarily large blobs and multi-100 MiB deltas to be scanned in constant memory.
+fn scan_blob_stream<R: BufRead>(
+    mut reader: R,
+    name: &str,
+    findings: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut line_buf = Vec::new();
+    let mut line_no: u32 = 0;
+    loop {
+        line_buf.clear();
+        let mut total_read = 0usize;
+        let mut hit_eof = false;
+        loop {
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                hit_eof = true;
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                let take = (pos + 1).min(MAX_SCAN_LINE_BYTES.saturating_sub(total_read));
+                line_buf.extend_from_slice(&available[..take]);
+                reader.consume(pos + 1);
+                break;
+            }
+            let avail_len = available.len();
+            let space = MAX_SCAN_LINE_BYTES.saturating_sub(total_read);
+            if space > 0 {
+                let take = avail_len.min(space);
+                line_buf.extend_from_slice(&available[..take]);
+                total_read += take;
+            }
+            reader.consume(avail_len);
+            if total_read >= MAX_SCAN_LINE_BYTES {
+                // Scan this chunk boundary and continue scanning the remainder of the long line.
+                break;
+            }
+        }
+        if line_buf.is_empty() && hit_eof {
+            break;
+        }
+        line_no = line_no.saturating_add(1);
+        let text = String::from_utf8_lossy(&line_buf);
+        let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
+        if looks_like_secret(trimmed) {
+            findings.push(format!("{name} (line {line_no}, credential)"));
+        }
+        if hit_eof {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Scans every unpublished blob using `dc_redact` by streaming blob-by-blob from
+/// `git cat-file --batch`, failing closed on findings, `.env` files, or unreadable objects
+/// without a 40 MiB buffered ceiling.
 pub fn check_for_secrets(
     repo: &Path,
     commit: &str,
@@ -452,54 +512,89 @@ pub fn check_for_secrets(
         }
         let name = paths.get(oid).copied().unwrap_or(oid);
         match size.parse::<u64>() {
-            Ok(size) if size <= MAX_SCAN_BLOB_BYTES => blobs.push((oid, size)),
-            _ => unreadable.push(format!("{name} (too large to check)")),
+            Ok(size) => blobs.push((oid, size)),
+            Err(_) => unreadable.push(format!("{name} (unreadable)")),
         }
     }
-    let mut total = 0u64;
-    for (_, size) in &blobs {
-        total = total.saturating_add(*size);
-    }
-    if blobs.len() > MAX_SCAN_BLOBS || total > MAX_SCAN_TOTAL_BYTES {
+    if blobs.len() > MAX_SCAN_BLOBS {
         return Err(LocalBundleError::SecretsFound(
-            "This snapshot carries too much new content to check for secrets, so it was not sent."
+            "This snapshot carries too many blobs to check for secrets, so it was not sent."
                 .to_string(),
         ));
     }
     let mut findings: Vec<String> = Vec::new();
     if !blobs.is_empty() {
-        let mut want = String::new();
-        for (oid, _) in &blobs {
-            want.push_str(oid);
-            want.push('\n');
-        }
-        let batch = git_with_stdin(repo, &hardened(&["cat-file", "--batch"]), want.as_bytes())
-            .map_err(git_failed)?;
-        let mut at = 0usize;
+        let args = hardened(&["cat-file", "--batch"]);
+        let path_var = std::env::var_os("PATH");
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let mut cmd = build_capture_command(
+            "git",
+            &args,
+            Some(repo),
+            &[],
+            path_var.as_deref(),
+            home.as_deref(),
+        );
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, registration) = procguard::spawn(
+            &mut cmd,
+            "waylode-bundle-secret-scan",
+            procguard::Ownership::Owned,
+        )
+        .map_err(|e| snapshot_refused(format!("git cat-file --batch spawn failed: {e}")))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| snapshot_refused("git cat-file stdin unavailable"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| snapshot_refused("git cat-file stdout unavailable"))?;
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+
         for (oid, size) in &blobs {
             let name = paths.get(oid).copied().unwrap_or(oid);
-            let header_end = batch[at..].iter().position(|b| *b == b'\n').map(|n| at + n);
-            let Some(header_end) = header_end else {
-                unreadable.push(format!("{name} (unreadable)"));
-                break;
-            };
-            let header = String::from_utf8_lossy(&batch[at..header_end]).into_owned();
-            let start = header_end + 1;
-            let end = start + *size as usize;
-            let well_formed = header.starts_with(oid) && header.ends_with(&format!(" {size}"));
-            if !well_formed || end > batch.len() {
+            if writeln!(stdin, "{oid}").is_err() || stdin.flush().is_err() {
                 unreadable.push(format!("{name} (unreadable)"));
                 break;
             }
-            let text = String::from_utf8_lossy(&batch[start..end]);
-            for (n, line) in text.lines().enumerate() {
-                if looks_like_secret(line) {
-                    let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
-                    findings.push(format!("{name} (line {line_no}, credential)"));
+            header.clear();
+            match reader.read_line(&mut header) {
+                Ok(0) | Err(_) => {
+                    unreadable.push(format!("{name} (unreadable)"));
+                    break;
                 }
+                Ok(_) => {}
             }
-            at = end + 1;
+            let header_trimmed = header.trim_end_matches(&['\r', '\n'][..]);
+            let well_formed =
+                header_trimmed.starts_with(oid) && header_trimmed.ends_with(&format!(" {size}"));
+            if !well_formed {
+                unreadable.push(format!("{name} (unreadable)"));
+                break;
+            }
+            let mut limited = (&mut reader).take(*size);
+            if scan_blob_stream(&mut limited, name, &mut findings).is_err() {
+                unreadable.push(format!("{name} (unreadable)"));
+                break;
+            }
+            // Drain any unread bytes if scan stopped early, plus the trailing LF delimiter.
+            if std::io::copy(&mut limited, &mut std::io::sink()).is_err() {
+                unreadable.push(format!("{name} (unreadable)"));
+                break;
+            }
+            let mut nl = [0u8; 1];
+            if reader.read_exact(&mut nl).is_err() || nl[0] != b'\n' {
+                unreadable.push(format!("{name} (unreadable)"));
+                break;
+            }
         }
+        drop(stdin);
+        let _ = registration.stop_and_reap(&mut child, Duration::from_secs(5));
     }
     if findings.is_empty() && unreadable.is_empty() {
         return Ok(());
@@ -706,7 +801,24 @@ pub fn import_into_quarantine(
         return Err(snapshot_refused("Fetched tip does not match manifest."));
     }
 
-    let raw = git_bytes_capped(
+    let is_ancestor = git_out(
+        &repo,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &manifest.base_oid,
+            &fetched_tip,
+        ],
+    )
+    .is_ok();
+    let diverged = !is_ancestor;
+    let merge_base = git_out(&repo, &["merge-base", &manifest.base_oid, &fetched_tip])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| is_hex_oid(s))
+        .unwrap_or_else(|| manifest.base_oid.clone());
+
+    let raw = git_with_timeout(
         &repo,
         &hardened(&[
             "diff-tree",
@@ -717,9 +829,8 @@ pub fn import_into_quarantine(
             &manifest.base_oid,
             &fetched_tip,
         ]),
-        RAW_CAP,
+        BUNDLE_TIMEOUT,
     )
-    .map(|(bytes, _)| bytes)
     .map_err(git_failed)?;
 
     let mut files = parse_raw_diff_z(&raw);
@@ -731,12 +842,27 @@ pub fn import_into_quarantine(
         id,
         lane: manifest.lane.clone(),
         quarantine_ref,
-        merge_base: manifest.base_oid.clone(),
+        merge_base,
+        diverged,
         manifest,
         files,
         files_total,
         files_truncated,
     })
+}
+
+/// Paginates diff entries for a quarantined snapshot past the initial 500-file preview
+/// without truncation, reporting divergence and `160000` submodule gitlink changes.
+pub fn review_quarantine_page(
+    repo_text: &str,
+    base_oid: &str,
+    tip_oid: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<crate::daemon::protocol::WorkspaceReviewPageResult, LocalBundleError> {
+    let repo = validate_repo(repo_text).map_err(LocalBundleError::Command)?;
+    crate::daemon::sync::compute_review_page(&repo, base_oid, tip_oid, offset, limit)
+        .map_err(|e| snapshot_refused(e.message))
 }
 
 fn init_scratch_bare(repo: &Path, scratch: &Scratch) -> Result<PathBuf, LocalBundleError> {

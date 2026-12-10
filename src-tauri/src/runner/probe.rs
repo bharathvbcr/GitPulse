@@ -16,9 +16,10 @@ use super::registry::Tools;
 use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
-    PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
-    PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
-    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT, PROBE_DEVMAP_PATH,
+    PROBE_DEVMAP_VERSION, PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODED_PATH, PROBE_WAYLODED_VERSION,
+    PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION, PROBE_WAYLODE_MCP_PATH,
+    PROBE_WAYLODE_MCP_VERSION, PROBE_WAYLODE_PTYD_PATH, PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -502,6 +503,56 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
             )
         }
     });
+    let wayloded = waylode_tool("wayloded", PROBE_WAYLODED_PATH, PROBE_WAYLODED_VERSION);
+    let ptyd = waylode_tool(
+        "waylode-ptyd",
+        PROBE_WAYLODE_PTYD_PATH,
+        PROBE_WAYLODE_PTYD_VERSION,
+    );
+    let devmap = waylode_tool("devmap", PROBE_DEVMAP_PATH, PROBE_DEVMAP_VERSION);
+    checks.push(match (wayloded, ptyd, devmap) {
+        (Err(_), Err(_), Err(_)) => not_reported(
+            "daemon_tools",
+            false,
+            "wayloded, waylode-ptyd and devmap",
+        ),
+        (Ok(Some(d)), Ok(Some(p)), Ok(Some(m))) => check(
+            "daemon_tools",
+            false,
+            CheckStatus::Pass,
+            format!("{d}, {p}, {m}"),
+        ),
+        (d, p, m) => {
+            let found: Vec<&str> = [d.as_ref().ok(), p.as_ref().ok(), m.as_ref().ok()]
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_deref())
+                .collect();
+            let missing: Vec<&str> = [
+                (d.as_ref().ok(), "wayloded"),
+                (p.as_ref().ok(), "waylode-ptyd"),
+                (m.as_ref().ok(), "devmap"),
+            ]
+            .into_iter()
+            .filter(|(v, _)| !matches!(v, Some(Some(_))))
+            .map(|(_, name)| name)
+            .collect();
+            let detail = if found.is_empty() {
+                format!(
+                    "{} not on the runner's login PATH; consent-gated bootstrap is available or \
+                     tmux + SSH bundle fallback stays active.",
+                    missing.join(", ")
+                )
+            } else {
+                format!(
+                    "Found {}; missing {} (consent-gated bootstrap available; tmux fallback active).",
+                    found.join(", "),
+                    missing.join(", ")
+                )
+            };
+            check("daemon_tools", false, CheckStatus::Fail, detail)
+        }
+    });
     checks.push(match (facts.get("claude_path"), waylode_plugin_installed(facts)) {
         (Some(""), _) | (None, _) => {
             not_reported("waylode_plugin", false, "whether the Waylode plugin is installed")
@@ -650,6 +701,9 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
             SignIn::SignedOut => Some(false),
             SignIn::Unknown => None,
         },
+        wayloded: optional(PROBE_WAYLODED_PATH)?,
+        waylode_ptyd: optional(PROBE_WAYLODE_PTYD_PATH)?,
+        devmap: optional(PROBE_DEVMAP_PATH)?,
     };
     if tools.claude.is_none() && tools.codex.is_none() {
         return Err("neither claude_path nor codex_path is a path".to_string());

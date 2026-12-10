@@ -5,21 +5,30 @@
 use crate::codeintel::{CodeintelEdge, CodeintelResponse, CodeintelSymbolHit};
 use crate::daemon::protocol::{
     DaemonCapabilities, HandshakeResult, PingResult, PtydSessionsResult, RpcError, RpcRequest,
-    RpcResponse, WorktreesResult, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    RpcResponse, WorkspaceGetChunkParams, WorkspaceGetChunkResult, WorkspacePutChunkParams,
+    WorkspacePutChunkResult, WorkspaceReviewPageParams, WorkspaceReviewPageResult,
+    WorkspaceSyncStatusResult, WorktreesResult, DEFAULT_SYNC_CHUNK_BYTES, MAX_FRAME_BYTES,
+    MAX_SYNC_CHUNK_BYTES, PROTOCOL_VERSION,
 };
+use crate::daemon::sync::{refuse_unsafe_file_target, sha256_file};
 use crate::engine::process::build_capture_command;
 use crate::insights::InsightsSnapshot;
 use crate::ndjson::{read_frame, FrameError};
 use crate::procguard::{self, Registration};
 use crate::runner::error::Code;
 use crate::runner::ssh::{classify_failure, scrubbed_env_names, sh_quote};
+use crate::runner::transport::remote_ops::{normalize_sha256_hex, sha256_hex};
 use crate::runner::transport::via::ViaTransport;
 use crate::runner::transport::{apply_no_window, valid_remote_dir, valid_ssh_destination};
 use crate::supervisor;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -408,6 +417,16 @@ pub struct TunnelStats {
     pub connected: bool,
     pub reconnect_attempts: u64,
     pub successful_reconnects: u64,
+}
+
+/// Summary of a completed resumable download via `workspace.get_chunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamDownloadResult {
+    pub transfer_id: String,
+    pub total_bytes: u64,
+    pub total_chunks: u32,
+    pub verified_sha256: String,
+    pub path: PathBuf,
 }
 
 /// Multiplexed NDJSON client driving a remote `waylode daemon --serve-stdio`.
@@ -813,6 +832,329 @@ impl RemoteWorkspaceClient {
         let val = self.call("ptyd.list_sessions", Value::Null, None)?;
         serde_json::from_value(val)
             .map_err(|e| TunnelError::Protocol(format!("invalid ptyd.list_sessions reply: {e}")))
+    }
+
+    /// Queries live dirty-tree, HEAD, rebase, divergence, and `160000` submodule gitlink status.
+    pub fn workspace_sync_status(
+        &self,
+        repo_path: &str,
+        base_oid: Option<&str>,
+    ) -> Result<WorkspaceSyncStatusResult, TunnelError> {
+        let val = self.call(
+            "workspace.sync_status",
+            json!({
+                "repo_path": repo_path,
+                "base_oid": base_oid,
+            }),
+            None,
+        )?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid workspace.sync_status reply: {e}")))
+    }
+
+    /// Sends one chunk of a resumable upload framed inside `MAX_FRAME_BYTES`.
+    pub fn workspace_put_chunk(
+        &self,
+        params: &WorkspacePutChunkParams,
+    ) -> Result<WorkspacePutChunkResult, TunnelError> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| TunnelError::Protocol(format!("serialize put_chunk: {e}")))?;
+        let val = self.call("workspace.put_chunk", payload, None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid workspace.put_chunk reply: {e}")))
+    }
+
+    /// Fetches one chunk of a resumable download framed inside `MAX_FRAME_BYTES`.
+    pub fn workspace_get_chunk(
+        &self,
+        params: &WorkspaceGetChunkParams,
+    ) -> Result<WorkspaceGetChunkResult, TunnelError> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| TunnelError::Protocol(format!("serialize get_chunk: {e}")))?;
+        let val = self.call("workspace.get_chunk", payload, None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid workspace.get_chunk reply: {e}")))
+    }
+
+    /// Fetches one paginated diff page past 500 entries with divergence and submodule metadata.
+    pub fn workspace_review_page(
+        &self,
+        params: &WorkspaceReviewPageParams,
+    ) -> Result<WorkspaceReviewPageResult, TunnelError> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| TunnelError::Protocol(format!("serialize review_page: {e}")))?;
+        let val = self.call("workspace.review_page", payload, None)?;
+        serde_json::from_value(val)
+            .map_err(|e| TunnelError::Protocol(format!("invalid workspace.review_page reply: {e}")))
+    }
+
+    /// Streams an arbitrarily large payload (including > 64 MiB deltas) in resumable chunks
+    /// framed within `MAX_FRAME_BYTES`, with per-chunk and end-to-end SHA-256 verification
+    /// and automatic `ReconnectPolicy` recovery on transient SSH drops.
+    pub fn upload_stream_resumable(
+        &self,
+        repo_path: &str,
+        transfer_id: &str,
+        reader: &mut dyn Read,
+        total_bytes: u64,
+        final_sha256: &str,
+        chunk_size: usize,
+    ) -> Result<WorkspacePutChunkResult, TunnelError> {
+        let expected_final =
+            normalize_sha256_hex(final_sha256).map_err(|e| TunnelError::Protocol(e.message))?;
+        let effective_chunk = if chunk_size == 0 {
+            DEFAULT_SYNC_CHUNK_BYTES
+        } else {
+            chunk_size.clamp(1024, MAX_SYNC_CHUNK_BYTES)
+        };
+        let total_chunks = if total_bytes == 0 {
+            1u32
+        } else {
+            total_bytes.div_ceil(effective_chunk as u64) as u32
+        };
+
+        let mut buf = vec![0u8; effective_chunk];
+        let mut offset = 0u64;
+        let mut seq = 0u32;
+        let mut last_result: Option<WorkspacePutChunkResult> = None;
+
+        if total_bytes == 0 {
+            let chunk_sha = sha256_hex(&[]);
+            let res = self.workspace_put_chunk(&WorkspacePutChunkParams {
+                repo_path: Some(repo_path.to_string()),
+                transfer_id: transfer_id.to_string(),
+                seq: 0,
+                total_chunks: 1,
+                offset: 0,
+                total_bytes: 0,
+                chunk_sha256: chunk_sha,
+                final_sha256: expected_final,
+                payload_b64: String::new(),
+                is_last: true,
+            })?;
+            return Ok(res);
+        }
+
+        while offset < total_bytes {
+            let want = ((total_bytes - offset) as usize).min(effective_chunk);
+            let mut filled = 0usize;
+            while filled < want {
+                let n =
+                    reader
+                        .read(&mut buf[filled..want])
+                        .map_err(|e| TunnelError::Transport {
+                            message: format!("failed to read upload stream: {e}"),
+                            transient: false,
+                        })?;
+                if n == 0 {
+                    return Err(TunnelError::Protocol(format!(
+                        "unexpected EOF in upload stream at offset {} (expected {total_bytes})",
+                        offset + filled as u64
+                    )));
+                }
+                filled += n;
+            }
+
+            let slice = &buf[..filled];
+            let chunk_sha = sha256_hex(slice);
+            let is_last = offset + filled as u64 >= total_bytes;
+            let params = WorkspacePutChunkParams {
+                repo_path: Some(repo_path.to_string()),
+                transfer_id: transfer_id.to_string(),
+                seq,
+                total_chunks,
+                offset,
+                total_bytes,
+                chunk_sha256: chunk_sha.clone(),
+                final_sha256: expected_final.clone(),
+                payload_b64: STANDARD.encode(slice),
+                is_last,
+            };
+
+            let ack = self.workspace_put_chunk(&params)?;
+            if ack.chunk_sha256 != chunk_sha {
+                return Err(TunnelError::Protocol(format!(
+                    "chunk {seq} ack SHA-256 mismatch: expected {chunk_sha}, got {}",
+                    ack.chunk_sha256
+                )));
+            }
+            offset += filled as u64;
+            seq += 1;
+            last_result = Some(ack);
+        }
+
+        last_result.ok_or_else(|| TunnelError::Protocol("no chunks uploaded".to_string()))
+    }
+
+    /// Streams a local file to the remote daemon via [`Self::upload_stream_resumable`],
+    /// computing its SHA-256 without loading the file into memory.
+    pub fn upload_file_resumable(
+        &self,
+        repo_path: &str,
+        transfer_id: &str,
+        source_path: &Path,
+        chunk_size: usize,
+    ) -> Result<WorkspacePutChunkResult, TunnelError> {
+        let (final_sha, total_bytes) = sha256_file(source_path).map_err(|e| {
+            TunnelError::Protocol(format!("failed to hash local upload file: {}", e.message))
+        })?;
+        let mut file = fs::File::open(source_path).map_err(|e| TunnelError::Transport {
+            message: format!("failed to open local upload file: {e}"),
+            transient: false,
+        })?;
+        self.upload_stream_resumable(
+            repo_path,
+            transfer_id,
+            &mut file,
+            total_bytes,
+            &final_sha,
+            chunk_size,
+        )
+    }
+
+    /// Downloads a staged transfer or live workspace snapshot in resumable chunks within
+    /// `MAX_FRAME_BYTES`, verifying per-chunk and final SHA-256 into a `0600` temp file with
+    /// pre-open symlink/FIFO guards before atomic rename into `dest_path`.
+    pub fn download_stream_resumable(
+        &self,
+        repo_path: &str,
+        transfer_id: &str,
+        base_oid: Option<&str>,
+        prepare_snapshot: bool,
+        dest_path: &Path,
+        chunk_size: usize,
+    ) -> Result<StreamDownloadResult, TunnelError> {
+        refuse_unsafe_file_target(dest_path).map_err(|e| TunnelError::Protocol(e.message))?;
+        let effective_chunk = if chunk_size == 0 {
+            DEFAULT_SYNC_CHUNK_BYTES
+        } else {
+            chunk_size.clamp(1024, MAX_SYNC_CHUNK_BYTES)
+        };
+        let parent = dest_path.parent().ok_or_else(|| {
+            TunnelError::Protocol("download destination has no parent dir".into())
+        })?;
+        let file_name = dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| TunnelError::Protocol("download destination has invalid name".into()))?;
+        let temp_path = parent.join(format!(".{file_name}.{transfer_id}.part"));
+        refuse_unsafe_file_target(&temp_path).map_err(|e| TunnelError::Protocol(e.message))?;
+
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp_path).map_err(|e| TunnelError::Transport {
+            message: format!("failed to create local download temp file: {e}"),
+            transient: false,
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+        let mut seq = 0u32;
+        let mut expected_final_sha: Option<String> = None;
+        let mut total_bytes = 0u64;
+        let mut total_chunks = 0u32;
+
+        loop {
+            let chunk = self.workspace_get_chunk(&WorkspaceGetChunkParams {
+                repo_path: Some(repo_path.to_string()),
+                transfer_id: transfer_id.to_string(),
+                seq,
+                offset,
+                chunk_size: Some(effective_chunk),
+                base_oid: base_oid.map(str::to_string),
+                prepare_snapshot: prepare_snapshot && seq == 0,
+            })?;
+
+            let decoded = STANDARD.decode(&chunk.payload_b64).map_err(|_| {
+                let _ = fs::remove_file(&temp_path);
+                TunnelError::Protocol("invalid base64 in workspace.get_chunk reply".into())
+            })?;
+            let actual_chunk_sha = sha256_hex(&decoded);
+            if actual_chunk_sha != chunk.chunk_sha256 {
+                let _ = fs::remove_file(&temp_path);
+                return Err(TunnelError::Protocol(format!(
+                    "download chunk {seq} SHA-256 mismatch: expected {}, got {actual_chunk_sha}",
+                    chunk.chunk_sha256
+                )));
+            }
+            if let Some(ref prev_sha) = expected_final_sha {
+                if prev_sha != &chunk.final_sha256 {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(TunnelError::Protocol(
+                        "remote final_sha256 changed mid-download".into(),
+                    ));
+                }
+            } else {
+                expected_final_sha = Some(chunk.final_sha256.clone());
+                total_bytes = chunk.total_bytes;
+                total_chunks = chunk.total_chunks;
+            }
+
+            hasher.update(&decoded);
+            file.write_all(&decoded).map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                TunnelError::Transport {
+                    message: format!("failed writing downloaded chunk: {e}"),
+                    transient: false,
+                }
+            })?;
+            offset = offset.saturating_add(decoded.len() as u64);
+            seq += 1;
+
+            if chunk.is_last {
+                break;
+            }
+        }
+
+        file.flush().map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            TunnelError::Transport {
+                message: format!("failed flushing downloaded file: {e}"),
+                transient: false,
+            }
+        })?;
+        drop(file);
+
+        let digest = hasher.finalize();
+        let mut actual_final_sha = String::with_capacity(64);
+        for b in digest {
+            actual_final_sha.push_str(&format!("{b:02x}"));
+        }
+        let expected_final = expected_final_sha.unwrap_or_default();
+        if offset != total_bytes || actual_final_sha != expected_final {
+            let _ = fs::remove_file(&temp_path);
+            return Err(TunnelError::Protocol(format!(
+                "download final SHA-256/size mismatch: expected {expected_final} ({total_bytes}B), \
+                 got {actual_final_sha} ({offset}B)"
+            )));
+        }
+
+        refuse_unsafe_file_target(dest_path).map_err(|e| TunnelError::Protocol(e.message))?;
+        fs::rename(&temp_path, dest_path).map_err(|e| {
+            let _ = fs::remove_file(&temp_path);
+            TunnelError::Transport {
+                message: format!("failed atomic rename of downloaded file: {e}"),
+                transient: false,
+            }
+        })?;
+
+        Ok(StreamDownloadResult {
+            transfer_id: transfer_id.to_string(),
+            total_bytes,
+            total_chunks,
+            verified_sha256: actual_final_sha,
+            path: dest_path.to_path_buf(),
+        })
     }
 
     /// Gracefully shuts down the remote daemon and closes the SSH tunnel.

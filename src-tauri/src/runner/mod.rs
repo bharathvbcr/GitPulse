@@ -6,7 +6,7 @@
 //! `known_hosts` files.
 
 pub mod approval;
-pub(crate) mod bundle;
+pub mod bundle;
 pub mod cloud;
 pub mod error;
 pub mod hostkey;
