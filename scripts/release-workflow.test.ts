@@ -178,11 +178,20 @@ describe("release workflow contracts", () => {
     expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "macos-frontend", "macos-arch", "macos-bundle", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
-    expect(needs("release")).toEqual(["preflight"]);
+    expect(needs("release")).toEqual(["preflight", "tests"]);
     expect(needs("macos-frontend")).toEqual(["preflight"]);
     expect(needs("macos-arch")).toEqual(["preflight", "macos-frontend"]);
-    expect(needs("macos-bundle")).toEqual(["preflight", "macos-arch"]);
+    expect(needs("macos-bundle")).toEqual(["preflight", "tests", "macos-arch"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
+    // Every job holding OS signing credentials runs in the protected release-signing
+    // environment with Bun and Rust caches disabled.
+    for (const signingJob of ["release", "macos-bundle"]) {
+      const block = job(signingJob);
+      expect(block, signingJob).toContain("environment: release-signing");
+      expect(block, signingJob).toMatch(/uses: oven-sh\/setup-bun@[0-9a-f]{40} # v2\n\s+with:\n(?:\s+[\w-]+: [^\n]+\n)*\s+no-cache: true/);
+      expect(block, signingJob).not.toContain("Swatinem/rust-cache");
+      expect(block, signingJob).not.toContain("actions/cache");
+    }
     // The workflow default is read-only, so a job with no permissions block cannot write.
     expect(workflowWriteGrants(workflow)).toEqual([]);
     for (const name of jobNames) {
@@ -637,7 +646,7 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
   const release = job("release");
-  expect(release).toContain("cache-on-failure: true");
+  expect(release).not.toContain("Swatinem/rust-cache");
   expect(job("macos-arch")).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
   expect(job("macos-bundle")).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");

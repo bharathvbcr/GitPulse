@@ -138,10 +138,12 @@ describe("release asset completeness contract", () => {
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
+    const pkg = expectedInstallerNames("0.0.3").filter((name) => name.endsWith(".pkg"));
     expect(arm).toHaveLength(5);
+    expect(pkg).toHaveLength(1);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+      .toEqual([...arm, ...pkg, ...supplements].sort());
+    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && !pkg.includes(name)));
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -234,10 +236,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects eleven installers and no rpm for a beta, thirteen with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -256,7 +258,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(14);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -282,7 +284,7 @@ describe("a beta ships no rpm", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 11 installers; AppImage, dmg and pkg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -328,9 +330,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -751,7 +753,7 @@ describe("bundle contents", () => {
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.coverage).toBe("opened 7 of 13 installers; AppImage, dmg, pkg and rpm are not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
@@ -1052,7 +1054,7 @@ describe("bundle contents", () => {
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stdout)).toContain("opened 3 of 13 installers");
   });
 });
 
