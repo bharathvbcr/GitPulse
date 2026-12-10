@@ -16,9 +16,12 @@ import {
   createBudget,
   credentialFreeEnv,
   declaredBinaryNames,
+  extractAppImageWithUnsquashfs,
+  extractRpmWithCpio,
   extractWithSevenZip,
   expectedAssetNames,
   expectedInstallerNames,
+  findAppImageSquashFsOffset,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
@@ -264,25 +267,36 @@ describe("a beta ships no rpm", () => {
     expect(result.violations.sort()).toEqual(["missing: Waylode-0.2.0-1.aarch64.rpm", "missing: Waylode-0.2.0-1.x86_64.rpm"]);
   });
 
-  it("bundles a beta's Linux legs as deb and AppImage only, and leaves every other leg and every stable release to the config's targets", () => {
+  it("bundles Linux legs explicitly for both beta (deb,appimage) and stable (deb,appimage,rpm), and leaves macOS/Windows to config targets", () => {
+    const tauriConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")) as {
+      bundle: { targets: string[] };
+    };
+    expect(tauriConf.bundle.targets).toContain("rpm");
+
     for (const platform of ["ubuntu-22.04", "ubuntu-22.04-arm"]) {
       expect(bundleArgs(platform, beta)).toEqual(["--bundles", "deb,appimage"]);
-      expect(bundleArgs(platform, "0.2.0")).toEqual([]);
+      expect(bundleArgs(platform, "0.2.0")).toEqual(["--bundles", "deb,appimage,rpm"]);
       // The formats selected are exactly the ones the manifest expects.
-      const formats = PLATFORM_INSTALLERS[platform](beta).map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
-      expect(formats).toEqual(bundleArgs(platform, beta)[1].split(",").sort());
+      for (const version of [beta, "0.2.0"]) {
+        const formats = PLATFORM_INSTALLERS[platform](version).map((name) => name.slice(name.lastIndexOf(".") + 1).toLowerCase()).sort();
+        expect(formats).toEqual(bundleArgs(platform, version)[1].split(",").sort());
+      }
     }
     for (const platform of ["macos-latest", "windows-latest", "windows-11-arm"]) {
       expect(bundleArgs(platform, beta)).toEqual([]);
+      expect(bundleArgs(platform, "0.2.0")).toEqual([]);
     }
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
   });
 
-  it("opens the same seven installers for a beta and says no rpm was expected", () => {
+  it("opens nine installers for a beta (no rpm) and eleven for stable, with only dmg unopened in verify", () => {
+    expect(bundleSpecs(beta)).toHaveLength(9);
+    expect(bundleSpecs(beta).some((spec) => spec.format === "rpm")).toBe(false);
+    expect(bundleSpecs("1.2.3")).toHaveLength(11);
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
-      .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
+      .toEqual(bundleSpecs("1.2.3").filter((spec) => spec.format !== "rpm").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 10 installers; dmg is not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -502,14 +516,40 @@ const debControl = (version = VERSION, arch = "amd64", pkg = "waylode") =>
 const debOf = (dataName: string, data: Buffer, control: Buffer = debControl()) =>
   Buffer.concat([Buffer.from("!<arch>\n"), arMember("debian-binary", Buffer.from("2.0\n")), arMember("control.tar.gz", control), arMember(dataName, data)]);
 
-type Extracted = Record<string, Buffer | { symlink: string } | { hardlink: string }>;
+type Extracted = Record<string, Buffer | { data: Buffer; mode?: number } | { symlink: string } | { hardlink: string } | { dir: true }>;
 
-/** A scratch dir holding all seven bundled installers, with per-asset overrides. */
+/** Builds a minimal synthetic Type 2 AppImage (64-bit LE ELF header + SquashFS v4 superblock). */
+function fakeAppImage(machine = 0x3e, extraPadding = 0): Buffer {
+  const elfSize = 256;
+  const sqfsSize = 128;
+  const totalSize = elfSize + extraPadding + sqfsSize;
+  const buf = Buffer.alloc(totalSize);
+  buf.writeUInt32BE(0x7f454c46, 0); // \x7fELF
+  buf[4] = 2; // 64-bit
+  buf[5] = 1; // little-endian
+  buf.writeUInt16LE(machine, 18);
+  if (extraPadding === 0) {
+    // Set section header table to end cleanly at elfSize
+    buf.writeBigUInt64LE(BigInt(elfSize - 64), 40);
+    buf.writeUInt16LE(64, 58);
+    buf.writeUInt16LE(1, 60);
+  }
+  const sqfsOffset = elfSize + extraPadding;
+  buf.write("hsqs", sqfsOffset, "latin1");
+  buf.writeUInt32LE(131072, sqfsOffset + 12); // block_size = 128 KiB
+  buf.writeUInt16LE(17, sqfsOffset + 22); // block_log = 17
+  buf.writeUInt16LE(4, sqfsOffset + 28); // s_major = 4
+  buf.writeUInt16LE(0, sqfsOffset + 30); // s_minor = 0
+  buf.writeBigUInt64LE(BigInt(sqfsSize), sqfsOffset + 40); // bytes_used
+  return buf;
+}
+
+/** A scratch dir holding all eleven bundled installers, with per-asset overrides. */
 async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins = BINS) {
   const dir = await mkdtemp(path.join(tmpdir(), "waylode-bundles-"));
   tempDirs.push(dir);
   const files: Record<string, string> = {};
-  const windows = new Map<string, Extracted>();
+  const extracted = new Map<string, { format: string; layout: Extracted }>();
   for (const spec of bundleSpecs(VERSION)) {
     const target = path.join(dir, spec.asset);
     files[spec.asset] = target;
@@ -531,23 +571,45 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
           debControl(VERSION, debArch),
         );
       writeFileSync(target, body);
+    } else if (spec.format === "rpm" || spec.format === "appimage") {
+      const machine = spec.arch === "arm64" ? 0xb7 : 0x3e;
+      writeFileSync(target, override instanceof Buffer ? override : spec.format === "appimage" ? fakeAppImage(machine) : "rpm");
+      const layout = override === undefined || Buffer.isBuffer(override) ? undefined : override;
+      extracted.set(target, {
+        format: spec.format,
+        layout: layout ?? Object.fromEntries(bins.map((bin) => [`usr/bin/${bin}`, elf(machine)])),
+      });
     } else {
       writeFileSync(target, "installer");
       const machine = spec.arch === "arm64" ? 0xaa64 : 0x8664;
       const id = (bin: string) => (spec.format === "msi" ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`);
       const layout = override === undefined || Buffer.isBuffer(override) ? undefined : override;
-      windows.set(target, layout ?? Object.fromEntries(bins.map((bin) => [id(bin), pe(machine)])));
+      extracted.set(target, {
+        format: spec.format,
+        layout: layout ?? Object.fromEntries(bins.map((bin) => [id(bin), pe(machine)])),
+      });
     }
   }
   const extract = (archive: string, outDir: string) => {
-    const layout = windows.get(archive);
-    if (!layout) throw new Error(`unexpected archive ${archive}`);
-    for (const [name, content] of Object.entries(layout)) {
+    const entry = extracted.get(archive);
+    if (!entry) throw new Error(`unexpected archive ${archive}`);
+    for (const [name, content] of Object.entries(entry.layout)) {
       const dest = path.join(outDir, name);
-      mkdirSync(path.dirname(dest), { recursive: true });
-      if (Buffer.isBuffer(content)) writeFileSync(dest, content);
-      else if ("symlink" in content) symlinkSync(content.symlink, dest);
-      else linkSync(path.join(outDir, content.hardlink), dest);
+      if (Buffer.isBuffer(content)) {
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, content, { mode: name.startsWith("usr/bin/") ? 0o755 : 0o644 });
+      } else if ("data" in content) {
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, content.data, { mode: content.mode ?? 0o755 });
+      } else if ("dir" in content) {
+        mkdirSync(dest, { recursive: true });
+      } else if ("symlink" in content) {
+        mkdirSync(path.dirname(dest), { recursive: true });
+        symlinkSync(content.symlink, dest);
+      } else {
+        mkdirSync(path.dirname(dest), { recursive: true });
+        linkSync(path.join(outDir, content.hardlink), dest);
+      }
     }
   };
   return { files, extract, dir };
@@ -555,6 +617,10 @@ async function bundles(overrides: Record<string, Buffer | Extracted> = {}, bins 
 const check = (made: Awaited<ReturnType<typeof bundles>>, binaries = BINS, extra: Record<string, unknown> = {}) =>
   inspectBundleContents({ version: VERSION, binaries, files: made.files, extract: made.extract, ...extra });
 const MAC = `Waylode_${VERSION}_universal.app.tar.gz`;
+const RPM = `Waylode-${VERSION}-1.x86_64.rpm`;
+const RPM_ARM = `Waylode-${VERSION}-1.aarch64.rpm`;
+const APPIMAGE = `Waylode_${VERSION}_amd64.AppImage`;
+const APPIMAGE_ARM = `Waylode_${VERSION}_aarch64.AppImage`;
 const DEB = `Waylode_${VERSION}_amd64.deb`;
 const DEB_ARM = `Waylode_${VERSION}_arm64.deb`;
 const MSI = `Waylode_${VERSION}_x64_en-US.msi`;
@@ -706,7 +772,7 @@ describe("one time budget for the bundle check", () => {
     expect(() => budget.callTimeout(1)).toThrow(BudgetExhausted);
   });
 
-  it("stops inspecting, by name and as unreadable, when the 7z calls use the budget up", async () => {
+  it("stops inspecting, by name and as unreadable, when external extractor calls use the budget up", async () => {
     const made = await bundles();
     let now = 0;
     const granted: number[] = [];
@@ -719,44 +785,48 @@ describe("one time budget for the bundle check", () => {
         made.extract(archive, outDir);
       },
     });
-    // The two tar bundles and the first deb need no 7z; NSIS and MSI x64 take
-    // 300 ms each of the 500, so the third Windows installer finds nothing left.
+    // macOS app-tar needs no external extractor; x64 rpm and AppImage take
+    // 300 ms each of the 500, x64 deb needs no extractor, so arm64 rpm finds nothing left.
     expect(granted).toEqual([500, 200]);
     expect(result.ok).toBe(false);
     expect(result.invalid).toBe(true);
-    expect(result.opened).toHaveLength(5);
-    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 7 bundles"]);
+    expect(result.opened).toHaveLength(4);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 4 of 11 bundles"]);
   });
 
-  it("calls a 7z killed by a budget-clamped timeout the budget running out, not an unreadable installer", async () => {
+  it("calls an extractor killed by a budget-clamped timeout the budget running out, not an unreadable installer", async () => {
     const made = await bundles();
     const result = inspectBundleContents({
       version: VERSION, binaries: BINS, files: made.files,
       extract: () => { throw new BudgetExhausted(); },
     });
-    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 1 of 11 bundles"]);
   });
 });
 
 describe("bundle contents", () => {
-  it("opens exactly the seven bundled installers, derived from the release matrix", () => {
+  it("opens all eleven non-dmg bundled installers, derived from the release matrix", () => {
     const specs = bundleSpecs(VERSION);
-    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort());
+    expect(specs.map((spec) => spec.asset).sort()).toEqual(
+      [MAC, RPM, RPM_ARM, APPIMAGE, APPIMAGE_ARM, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort(),
+    );
     for (const spec of specs) expect(expectedInstallerNames(VERSION)).toContain(spec.asset);
-    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(3);
+    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(5);
   });
 
   it("passes when every installer holds every binary, and states what was not opened", async () => {
     const result = check(await bundles());
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.opened).toHaveLength(11);
+    expect(result.coverage).toBe("opened 11 of 12 installers; dmg is not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
     const made = await bundles({
       [MAC]: macTar(...allMacBins("waylode-hook")),
+      [RPM]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`usr/bin/${bin}`, elf(0x3e)])),
+      [APPIMAGE_ARM]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`usr/bin/${bin}`, elf(0xb7)])),
       [DEB]: debOf("data.tar.gz", gzipSync(tarball(...BINS.filter((bin) => bin !== "waylode-hook").map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e)))))),
       [MSI]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
       [NSIS_ARM]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`${bin}.exe`, pe(0xaa64)])),
@@ -766,7 +836,9 @@ describe("bundle contents", () => {
     expect(result.invalid).toBe(false);
     expect(result.violations).toEqual([
       `${MAC}: missing: waylode-hook`,
+      `${RPM}: missing: waylode-hook`,
       `${DEB}: missing: waylode-hook`,
+      `${APPIMAGE_ARM}: missing: waylode-hook`,
       `${MSI}: missing: waylode-hook`,
       `${NSIS_ARM}: missing: waylode-hook`,
     ]);
@@ -774,7 +846,7 @@ describe("bundle contents", () => {
 
   it("requires a sixth [[bin]] the moment one is declared", async () => {
     const result = check(await bundles(), [...BINS, "waylode-newtool"]);
-    expect(result.violations).toHaveLength(7);
+    expect(result.violations).toHaveLength(11);
     expect(result.violations.every((violation) => violation.endsWith(": missing: waylode-newtool"))).toBe(true);
   });
 
@@ -784,7 +856,7 @@ describe("bundle contents", () => {
     const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: rest, extract: made.extract });
     expect(result.ok).toBe(false);
     expect(result.violations).toEqual([`missing: ${DEB} was not provided for inspection`]);
-    expect(result.opened).toHaveLength(6);
+    expect(result.opened).toHaveLength(10);
   });
 
   describe("architecture", () => {
@@ -820,6 +892,20 @@ describe("bundle contents", () => {
         [MSI]: layout(0x8664, true, 0xaa64), [NSIS]: layout(0x8664, false, 0xaa64),
       }));
       expect(result.violations).toEqual([NSIS, MSI, NSIS_ARM, MSI_ARM].map((asset) => `${asset}: wrong-arch: wayloded`));
+    });
+
+    it("fails wrong ELF architecture in .rpm and .AppImage installers across x64 and arm64", async () => {
+      const linuxLayout = (machine: number, bad: number): Extracted =>
+        Object.fromEntries(BINS.map((bin) => [`usr/bin/${bin}`, elf(bin === "wayloded" ? bad : machine)]));
+      const result = check(await bundles({
+        [RPM]: linuxLayout(0x3e, 0xb7),
+        [RPM_ARM]: linuxLayout(0xb7, 0x3e),
+        [APPIMAGE]: linuxLayout(0x3e, 0xb7),
+        [APPIMAGE_ARM]: linuxLayout(0xb7, 0x3e),
+      }));
+      expect(result.ok).toBe(false);
+      expect(result.invalid).toBe(false);
+      expect(result.violations).toEqual([RPM, APPIMAGE, RPM_ARM, APPIMAGE_ARM].map((asset) => `${asset}: wrong-arch: wayloded`));
     });
   });
 
@@ -972,14 +1058,155 @@ describe("bundle contents", () => {
       expect(check(await bundles({ [NSIS]: without })).violations).toEqual([`${NSIS}: missing: waylode-ptyd`]);
     });
 
-    it("exits through a thrown error, never a pass, when 7z is missing", async () => {
+    it("exits through a thrown error, never a pass, when an external extractor is missing", async () => {
       const made = await bundles();
       const missing = Object.assign(new Error("spawn 7z ENOENT"), { code: "ENOENT" });
       const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: made.files, extract: () => { throw missing; } });
       expect(result.ok).toBe(false);
       expect(result.invalid).toBe(true);
-      expect(result.violations).toHaveLength(4);
+      expect(result.violations).toHaveLength(8);
       expect(result.violations[0]).toContain("cannot be opened: spawn 7z ENOENT");
+    });
+  });
+
+  describe("rpm and AppImage inspection", () => {
+    const linuxLayout = (change?: (layout: Extracted) => void): Extracted => {
+      const layout: Extracted = Object.fromEntries(BINS.map((bin) => [`usr/bin/${bin}`, elf(0x3e)]));
+      change?.(layout);
+      return layout;
+    };
+
+    it("fails symlink, hardlink, empty, directory, and non-executable binaries in .rpm and .AppImage", async () => {
+      const cases: [string, (layout: Extracted) => void][] = [
+        ["symlink", (layout) => { layout["usr/bin/waylode-hook"] = { symlink: "waylode" }; }],
+        ["hardlink", (layout) => {
+          delete layout["usr/bin/waylode-hook"];
+          layout["usr/bin/spare"] = elf(0x3e);
+          layout["usr/bin/waylode-hook"] = { hardlink: "usr/bin/spare" };
+        }],
+        ["empty", (layout) => { layout["usr/bin/waylode-hook"] = Buffer.alloc(0); }],
+        ["not-regular", (layout) => { layout["usr/bin/waylode-hook"] = { dir: true }; }],
+        ...(process.platform === "win32" ? [] : [["not-executable", (layout: Extracted) => {
+          layout["usr/bin/waylode-hook"] = { data: elf(0x3e), mode: 0o644 };
+        }] as [string, (layout: Extracted) => void]]),
+      ];
+      for (const asset of [RPM, APPIMAGE]) {
+        for (const [violation, change] of cases) {
+          const result = check(await bundles({ [asset]: linuxLayout(change) }));
+          expect(result.ok, `${asset} ${violation}`).toBe(false);
+          expect(result.violations, `${asset} ${violation}`).toEqual([`${asset}: ${violation}: waylode-hook`]);
+        }
+      }
+    });
+
+    it("fails .rpm and .AppImage when .map files or sourceMappingURL comments are present", async () => {
+      const result = check(await bundles({
+        [RPM]: linuxLayout((layout) => {
+          layout["usr/lib/waylode/leak.js.map"] = Buffer.from("{}");
+          layout["usr/lib/waylode/app.js"] = Buffer.from("console.log(1);\n//# sourceMappingURL=app.js.map\n");
+        }),
+        [APPIMAGE]: linuxLayout((layout) => {
+          layout["usr/share/waylode/styles.css.map"] = Buffer.from("{}");
+          layout["usr/share/waylode/styles.css"] = Buffer.from("body{}\n/*# sourceMappingURL=styles.css.map */");
+        }),
+      }));
+      expect(result.ok).toBe(false);
+      expect(result.invalid).toBe(false);
+      expect(result.violations).toEqual([
+        `${RPM}: sourcemap-ref: usr/lib/waylode/app.js`,
+        `${RPM}: sourcemap: usr/lib/waylode/leak.js.map`,
+        `${APPIMAGE}: sourcemap-ref: usr/share/waylode/styles.css`,
+        `${APPIMAGE}: sourcemap: usr/share/waylode/styles.css.map`,
+      ]);
+    });
+
+    it("locates embedded SquashFS v4 offsets in amd64 and aarch64 AppImages without executing them", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "waylode-appimage-offset-"));
+      tempDirs.push(dir);
+      const exactX64 = path.join(dir, "x64.AppImage");
+      writeFileSync(exactX64, fakeAppImage(0x3e, 0));
+      expect(findAppImageSquashFsOffset(exactX64)).toBe(256);
+
+      const paddedArm64 = path.join(dir, "arm64.AppImage");
+      writeFileSync(paddedArm64, fakeAppImage(0xb7, 48));
+      expect(findAppImageSquashFsOffset(paddedArm64)).toBe(304);
+
+      const notElf = path.join(dir, "bad.AppImage");
+      writeFileSync(notElf, Buffer.alloc(512, 0x41));
+      expect(() => findAppImageSquashFsOffset(notElf)).toThrow(/64-bit little-endian ELF/);
+
+      const noSqfs = path.join(dir, "nosqfs.AppImage");
+      writeFileSync(noSqfs, Buffer.concat([elf(0x3e), Buffer.alloc(256)]));
+      expect(() => findAppImageSquashFsOffset(noSqfs)).toThrow(/no valid SquashFS v4 payload/);
+    });
+
+    it.skipIf(process.platform === "win32")("extracts RPM via rpm2cpio + cpio with credential-free env and rejects .. traversal (stub tools on PATH)", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "waylode-stub-rpm-"));
+      tempDirs.push(dir);
+      const envSeen = path.join(dir, "env.txt");
+      const extractedMark = path.join(dir, "extracted");
+      writeFileSync(path.join(dir, "rpm2cpio"), `#!/bin/bash\nenv >> "${envSeen}"\necho "fake-cpio-bytes"\n`, { mode: 0o755 });
+      writeFileSync(
+        path.join(dir, "cpio"),
+        `#!/bin/bash\nenv >> "${envSeen}"\nif [ "$1" = "-t" ]; then cat "$FAKE_CPIO_LIST"; exit 0; fi\ntouch "${extractedMark}"\n`,
+        { mode: 0o755 },
+      );
+      const archive = path.join(dir, "sample.rpm");
+      writeFileSync(archive, "rpm-bytes");
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir);
+
+      const previous = { path: process.env.PATH, list: process.env.FAKE_CPIO_LIST, token: process.env.GH_TOKEN };
+      process.env.PATH = `${dir}${path.delimiter}${process.env.PATH ?? ""}`;
+      process.env.GH_TOKEN = "ghs_must_not_reach_rpm_tools";
+      try {
+        writeFileSync(path.join(dir, "list.txt"), "./usr/bin/waylode\n../escape\n");
+        process.env.FAKE_CPIO_LIST = path.join(dir, "list.txt");
+        expect(() => extractRpmWithCpio(archive, outDir)).toThrow(/leaves the output directory/);
+        expect(existsSync(extractedMark)).toBe(false);
+
+        writeFileSync(path.join(dir, "list.txt"), "./usr/bin/waylode\n");
+        extractRpmWithCpio(archive, outDir);
+        expect(existsSync(extractedMark)).toBe(true);
+        const envText = readFileSync(envSeen, "utf8");
+        expect(envText).not.toContain("ghs_must_not_reach_rpm_tools");
+      } finally {
+        process.env.PATH = previous.path;
+        for (const [name, value] of [["FAKE_CPIO_LIST", previous.list], ["GH_TOKEN", previous.token]] as const) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+
+    it.skipIf(process.platform === "win32")("extracts AppImage via unsquashfs -offset with credential-free env (stub unsquashfs on PATH)", () => {
+      const dir = mkdtempSync(path.join(tmpdir(), "waylode-stub-unsquashfs-"));
+      tempDirs.push(dir);
+      const argsSeen = path.join(dir, "args.txt");
+      const envSeen = path.join(dir, "env.txt");
+      writeFileSync(
+        path.join(dir, "unsquashfs"),
+        `#!/bin/bash\nprintf "%s\\n" "$@" > "${argsSeen}"\nenv > "${envSeen}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const archive = path.join(dir, "Waylode_1.2.3_aarch64.AppImage");
+      writeFileSync(archive, fakeAppImage(0xb7, 32));
+      const outDir = path.join(dir, "out");
+      mkdirSync(outDir);
+
+      const previous = { path: process.env.PATH, token: process.env.GH_TOKEN };
+      process.env.PATH = `${dir}${path.delimiter}${process.env.PATH ?? ""}`;
+      process.env.GH_TOKEN = "ghs_must_not_reach_unsquashfs";
+      try {
+        extractAppImageWithUnsquashfs(archive, outDir);
+        const args = readFileSync(argsSeen, "utf8").trim().split("\n");
+        expect(args).toEqual(["-f", "-offset", "288", "-no-progress", "-d", outDir, archive]);
+        expect(readFileSync(envSeen, "utf8")).not.toContain("ghs_must_not_reach_unsquashfs");
+      } finally {
+        process.env.PATH = previous.path;
+        if (previous.token === undefined) delete process.env.GH_TOKEN;
+        else process.env.GH_TOKEN = previous.token;
+      }
     });
   });
 
@@ -1041,14 +1268,18 @@ describe("bundle contents", () => {
     });
   });
 
-  it("exits 2 from the CLI when the extraction tool is absent, and 1 when installers are not there", async () => {
+  it("exits 2 from the CLI when extraction tools are absent, and 1 when installers are not there", async () => {
     const made = await bundles();
     const env = { ...process.env, PATH: path.join(made.dir, "no-tools") };
     const args = ["--contents", made.dir, "--tag", `v${VERSION}`];
-    const noSevenZip = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
-    expect(noSevenZip.code).toBe(2);
-    expect(String(noSevenZip.stderr)).toContain("7z could not run");
-    for (const asset of [MSI, MSI_ARM, NSIS, NSIS_ARM]) await rm(path.join(made.dir, asset));
+    const noTools = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
+    expect(noTools.code).toBe(2);
+    expect(String(noTools.stderr)).toContain("7z could not run");
+    expect(String(noTools.stderr)).toContain("rpm2cpio could not run");
+    expect(String(noTools.stderr)).toContain("unsquashfs could not run");
+    for (const asset of [RPM, RPM_ARM, APPIMAGE, APPIMAGE_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM]) {
+      await rm(path.join(made.dir, asset));
+    }
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
@@ -1064,6 +1295,15 @@ describe("bundle contents", () => {
 describe("bundle contents: adversarial bundles", () => {
   /** What real v1.3.1 Windows installers extract to: every binary at the root of the tree (checked with 7z 23.01 on both). */
   const windowsExtract = (place: (bin: string, id: string) => string, extraFile?: (outDir: string) => void) => (archive: string, outDir: string) => {
+    if (archive.endsWith(".rpm") || archive.endsWith(".AppImage")) {
+      const machine = archive.includes("aarch64") ? 0xb7 : 0x3e;
+      for (const bin of BINS) {
+        const dest = path.join(outDir, "usr", "bin", bin);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, elf(machine), { mode: 0o755 });
+      }
+      return;
+    }
     const msi = archive.endsWith(".msi");
     const machine = archive.includes("arm64") ? 0xaa64 : 0x8664;
     for (const bin of BINS) {
@@ -1427,5 +1667,66 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
     expect(universalOnlyErr.code).toBe(2);
+
+    const verifySigOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--verify-signature"]).catch((error) => error);
+    expect(verifySigOnlyErr.code).toBe(2);
+  });
+
+  it("verifies code signatures with codesign --verify --deep --strict when verifySignature is enabled", async () => {
+    const app = makeApp(undefined, BINS, universal);
+    const seenPaths: string[] = [];
+    const ok = inspectAppBundle({
+      appPath: app,
+      binaries: BINS,
+      universal: true,
+      verifySignature: true,
+      runCodesign: (target) => {
+        seenPaths.push(target);
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(ok).toEqual({ ok: true, invalid: false, violations: [] });
+    expect(seenPaths).toEqual([path.resolve(app)]);
+
+    const badSig = inspectAppBundle({
+      appPath: app,
+      binaries: BINS,
+      universal: true,
+      verifySignature: true,
+      runCodesign: () => ({ status: 1, stdout: "", stderr: "code object is not signed at all" }),
+    });
+    expect(badSig).toEqual({
+      ok: false,
+      invalid: false,
+      violations: ["codesign-verify: code object is not signed at all"],
+    });
+
+    const missingTool = inspectAppBundle({
+      appPath: app,
+      binaries: BINS,
+      universal: true,
+      verifySignature: true,
+      runCodesign: () => ({ status: null, stdout: "", stderr: "", error: new Error("spawn codesign ENOENT") }),
+    });
+    expect(missingTool.ok).toBe(false);
+    expect(missingTool.invalid).toBe(true);
+    expect(missingTool.violations[0]).toContain("codesign could not run");
+
+    // Exercise --verify-signature via CLI with a stub codesign on PATH
+    const stubDir = mkdtempSync(path.join(tmpdir(), "waylode-stub-codesign-"));
+    tempDirs.push(stubDir);
+    const recorded = path.join(stubDir, "codesign-args.txt");
+    writeFileSync(
+      path.join(stubDir, "codesign"),
+      `#!/bin/bash\nprintf "%s\\n" "$@" > "${recorded}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const cliOk = await execFileAsync(
+      process.execPath,
+      [scriptPath, "--app", app, "--universal", "--verify-signature"],
+      { env: { ...process.env, PATH: `${stubDir}${path.delimiter}${process.env.PATH ?? ""}` } },
+    );
+    expect(cliOk.stdout).toContain("OK: Waylode.app holds every declared binary and no source maps");
+    expect(readFileSync(recorded, "utf8").trim().split("\n")).toEqual(["--verify", "--deep", "--strict", path.resolve(app)]);
   });
 });
