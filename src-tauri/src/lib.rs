@@ -530,6 +530,12 @@ pub fn run() {
                 }
                 }
             }
+            // Start the desktop approval broker before any hooks or session
+            // notifications run so `gitpulse-hook` can verify HumanConfirmed
+            // mailbox issuances fail-closed.
+            if let Err(error) = alerts::approval_broker::start_desktop_broker() {
+                log::warn!(target: "alerts", "approval broker did not start at launch: {error}");
+            }
             // Session notifications share the notification centre installed
             // above, so they start after it — but unconditionally, because a
             // centre that failed to install is a fault the status readout has
@@ -1164,6 +1170,7 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                alerts::approval_broker::shutdown_desktop_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
