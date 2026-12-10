@@ -577,8 +577,9 @@ describe("BranchList menu keyboard accessibility", () => {
 });
 
 describe("BranchList tree container a11y", () => {
-  it("labels the role=tree region while keeping the deliberate design comment", () => {
-    expect(source).toMatch(/role="tree"\s*aria-label="Branches"/s);
+  it("labels the role=region landmark without role=tree while keeping the deliberate design comment", () => {
+    expect(source).toMatch(/role="region"\s*aria-label="Branches"/s);
+    expect(source).not.toContain('role="tree"');
     // The non-ARIA-tree rationale must survive the change.
     expect(source).toContain("Deliberately NOT a strict ARIA tree");
   });
