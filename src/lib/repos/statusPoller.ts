@@ -21,17 +21,6 @@ import { needsFullPoll } from "./watchState";
  */
 export const STATUS_UNAVAILABLE_AFTER_FAILURES = 3;
 
-/**
- * How many poll ticks between re-asserting the active repository's watch.
- *
- * A watch can die AFTER it was established — the backend reaps a session
- * whose event stream closes, whose thread panics, or whose repository
- * disappears. Re-asserting repairs rather than merely reports: `cmd_watch_repo`
- * returns immediately when the session is still registered, and creates a fresh
- * watcher when it was reaped.
- */
-export const WATCH_REASSERT_EVERY_MS = 60_000;
-
 export type SessionPatchOrFn =
   | Partial<RepoSession>
   | ((current: RepoSession) => Partial<RepoSession>);
@@ -47,7 +36,7 @@ export interface StatusPollerDeps {
   deletePollRun(id: string): void;
   /** The poll's read is about to be applied; a snapshot read started earlier is now older than it. */
   notePollApplied(id: string): void;
-  acquireWatch(id: string, path: string, foreground: boolean): Promise<void>;
+  acquireWatch?: (id: string, path: string, foreground: boolean) => Promise<void>;
   hydrate(id: string, path: string, generation: number): Promise<void>;
   decideCadence?: (input: { baseMs: number; lagMs: number; paused: boolean }) => CadenceDecision;
   isBackground?: () => boolean;
@@ -69,8 +58,8 @@ export function createStatusPoller(deps: StatusPollerDeps) {
   let wanted = false;
   let inflight = false;
   let sequenceSource = 0;
-  let lastWatchReassertAt = now();
   let lastDurationMs: number | null = null;
+  let unchangedPolls = 0;
 
   const polledChangeListeners = new Set<(path: string, change: RepoChange) => void>();
 
@@ -88,8 +77,12 @@ export function createStatusPoller(deps: StatusPollerDeps) {
 
   function arm(): void {
     if (!wanted || timer !== null || typeof setTimeout === "undefined") return;
+    const session = deps.activeSession();
+    const degraded = Boolean(
+      session && (session.watch.status === "degraded" || session.watch.nonRecursiveFallback),
+    );
     const decision = cadence({
-      baseMs: statusPollRestMs({ lastDurationMs }),
+      baseMs: statusPollRestMs({ lastDurationMs, degraded, unchangedPolls }),
       lagMs: readEventLoopDelay(),
       paused: isBackground(),
     });
@@ -127,6 +120,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
 
   function resetDuration(): void {
     lastDurationMs = null;
+    unchangedPolls = 0;
   }
 
   function onPolledChange(listener: (path: string, change: RepoChange) => void): () => void {
@@ -152,12 +146,8 @@ export function createStatusPoller(deps: StatusPollerDeps) {
     const generation = session!.generation;
     const sessionId = session!.id;
 
-    if (now() - lastWatchReassertAt >= WATCH_REASSERT_EVERY_MS) {
-      lastWatchReassertAt = now();
-      void deps.acquireWatch(sessionId, path, true);
-    }
-
     if (needsFullPoll(session!.watch)) {
+      const before = session!.statuses;
       inflight = true;
       const startedAt = now();
       try {
@@ -165,6 +155,12 @@ export function createStatusPoller(deps: StatusPollerDeps) {
       } finally {
         inflight = false;
         lastDurationMs = now() - startedAt;
+        const after = deps.sessionById(sessionId);
+        if (after && after.generation === generation && statusesEqual(after.statuses, before)) {
+          unchangedPolls += 1;
+        } else {
+          unchangedPolls = 0;
+        }
       }
       return;
     }
@@ -218,8 +214,10 @@ export function createStatusPoller(deps: StatusPollerDeps) {
           live.generation === generation &&
           statusesEqual(statuses, live.statuses)
         ) {
+          unchangedPolls += 1;
           return;
         }
+        unchangedPolls = 0;
         const before = live && live.generation === generation ? live.statuses : [];
         deps.applyToSession(sessionId, generation, { statuses });
         const polled = changeFromStatusPoll(before, statuses);

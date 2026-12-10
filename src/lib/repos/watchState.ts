@@ -40,6 +40,8 @@ export interface WatchState {
   status: WatchStatus;
   /** Why it is degraded, in the backend's words. Null otherwise. */
   reason: string | null;
+  /** True when the backend fell back to non-recursive watching (e.g. Linux inotify limit). */
+  nonRecursiveFallback?: boolean;
 }
 
 export const WATCH_UNKNOWN: WatchState = { status: "unknown", reason: null };
@@ -136,5 +138,10 @@ export function describeWatch(state: WatchState): string {
  * equality would republish the whole store to every subscriber each time.
  */
 export function watchStatesEqual(a: WatchState, b: WatchState): boolean {
-  return a === b || (a.status === b.status && a.reason === b.reason);
+  return (
+    a === b ||
+    (a.status === b.status &&
+      a.reason === b.reason &&
+      Boolean(a.nonRecursiveFallback) === Boolean(b.nonRecursiveFallback))
+  );
 }

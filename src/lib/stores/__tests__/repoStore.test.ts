@@ -4258,11 +4258,7 @@ describe("repoStore live-update health", () => {
 });
 
 describe("repoStore watch self-healing", () => {
-  it("re-asserts the watch periodically so a reaped watcher recovers", async () => {
-    // The backend reaps a watch whose event stream closes or whose thread
-    // panics, and nothing tells the frontend. Re-asserting repairs it:
-    // cmd_watch_repo returns immediately when still registered, and creates a
-    // fresh watcher when it was reaped.
+  it("does not poll cmd_watch_repo every 60s while idle, and self-heals on backend watch-ended push", async () => {
     vi.useFakeTimers();
     try {
       let watchCalls = 0;
@@ -4277,65 +4273,56 @@ describe("repoStore watch self-healing", () => {
       await store.openRepo("/r/live");
       expect(watchCalls).toBe(1);
 
-      // Nine ticks: no re-assert yet, so the 6s path stays subprocess-free.
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 9 + 10);
+      // Even past 2 minutes of idle ticks, no periodic cmd_watch_repo re-assert runs.
+      await vi.advanceTimersByTimeAsync(120_000);
       expect(watchCalls).toBe(1);
 
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS + 10);
+      // When the backend pushes watch-ended, the coordinator immediately re-acquires.
+      await store.handleWatchEnded("/r/live", "event stream closed");
       expect(watchCalls).toBe(2);
+      expect(get(store).watch.status).toBe("watching");
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("downgrades to degraded when a re-assert reveals the watch is gone", async () => {
-    vi.useFakeTimers();
-    try {
-      let healthy = true;
-      const { store } = makeStore(
-        makeInvoke({
-          cmd_watch_repo: async (_cmd, args) => {
-            if (!healthy) throw new Error("watch session was reaped");
-            return String(args?.repoPath) as never;
-          },
-        }),
-      );
-      await store.openRepo("/r/live");
-      expect(get(store).watch.status).toBe("watching");
+  it("downgrades to degraded when watch-ended triggers a re-acquire that fails", async () => {
+    let healthy = true;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_watch_repo: async (_cmd, args) => {
+          if (!healthy) throw new Error("watch session was reaped");
+          return String(args?.repoPath) as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/live");
+    expect(get(store).watch.status).toBe("watching");
 
-      // The watcher dies out from under us.
-      healthy = false;
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 10 + 50);
+    healthy = false;
+    await store.handleWatchEnded("/r/live", "event stream closed");
 
-      const state = get(store).watch;
-      expect(state.status).toBe("degraded");
-      expect(state.reason).toContain("reaped");
-    } finally {
-      vi.useRealTimers();
-    }
+    const state = get(store).watch;
+    expect(state.status).toBe("degraded");
+    expect(state.reason).toContain("reaped");
   });
 
-  it("recovers back to live when a later re-assert succeeds", async () => {
-    vi.useFakeTimers();
-    try {
-      let healthy = false;
-      const { store } = makeStore(
-        makeInvoke({
-          cmd_watch_repo: async (_cmd, args) => {
-            if (!healthy) throw new Error("watch table full");
-            return String(args?.repoPath) as never;
-          },
-        }),
-      );
-      await store.openRepo("/r/flaky");
-      expect(get(store).watch.status).toBe("degraded");
+  it("recovers back to live when watch-ended re-acquire succeeds", async () => {
+    let healthy = false;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_watch_repo: async (_cmd, args) => {
+          if (!healthy) throw new Error("watch table full");
+          return String(args?.repoPath) as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/flaky");
+    expect(get(store).watch.status).toBe("degraded");
 
-      healthy = true;
-      await vi.advanceTimersByTimeAsync(STATUS_POLL_INTERVAL_MS * 10 + 50);
-      expect(get(store).watch.status).toBe("watching");
-    } finally {
-      vi.useRealTimers();
-    }
+    healthy = true;
+    await store.handleWatchEnded("/r/flaky", "backend restarted");
+    expect(get(store).watch.status).toBe("watching");
   });
 });
 

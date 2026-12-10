@@ -13,25 +13,22 @@
 //! - App process only: nothing is watched until [`install`] runs, which the
 //!   app's setup does. `waylode-mcp`, hooks and headless runs never register a
 //!   stream.
-//! - macOS only: elsewhere a watch is not recursive and cannot vouch.
+//! - All platforms: recursive worktree watching (scoped on macOS/Windows,
+//!   budgeted on Linux) lets a scan watch vouch wherever the backend is
+//!   recursive.
 //! - At most [`SCAN_WATCH_CAP`] scan watches. A worktree past the cap is read.
-//! - One registration at a time, from one thread: `fseventsd` serves stream
-//!   registrations one by one for every client, so a burst of scan watches
-//!   never queues more than one ahead of a tab's.
+//! - One registration at a time, driven by the shared watcher reactor thread
+//!   (`gitpulse-fs-reactor`), so no separate `gitpulse-scan-watch` thread or
+//!   periodic `REAP_TICK` exists.
 //! - A worktree a tab watches gets no scan watch, and a scan watch is retired
 //!   once a tab watch covers its worktree.
-//! - A scan watch no scan asked for in [`SCAN_WATCH_IDLE`] is retired. A
-//!   removed worktree's watch loop reaps itself, as a tab's does.
-//!
-//! What a scan watch costs is a tab watch's cost: a stream (whose registered
-//! roots include the repository's common git directory, so every commit in the
-//! family moves its epoch), its loop thread, and the git reads its ignore
-//! rules and narrowing take on start and after index writes.
+//! - A scan watch no scan asked for in [`SCAN_WATCH_IDLE`] is retired via the
+//!   reactor's timer wheel. A removed worktree's watch reaps itself, as a
+//!   tab's does.
 
 use super::{start_watch_observed, unwatch, WatcherState};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,11 +36,6 @@ use std::time::{Duration, Instant};
 pub(crate) const SCAN_WATCH_CAP: usize = 32;
 /// A scan watch nobody asked for in this long is retired.
 pub(crate) const SCAN_WATCH_IDLE: Duration = Duration::from_secs(10 * 60);
-/// How often idle scan watches are looked for when no request arrives.
-const REAP_TICK: Duration = Duration::from_secs(60);
-/// Requests waiting for the registration thread. A full queue drops the ask:
-/// the next scan asks again.
-const QUEUE: usize = 64;
 
 struct ScanWatches {
     /// The scan watches' own sessions.
@@ -52,7 +44,6 @@ struct ScanWatches {
     tabs: WatcherState,
     /// When each worktree (canonical path) was last asked for.
     wanted: Mutex<HashMap<String, Instant>>,
-    requests: SyncSender<String>,
 }
 
 fn installed() -> &'static OnceLock<ScanWatches> {
@@ -64,36 +55,13 @@ fn installed() -> &'static OnceLock<ScanWatches> {
 /// both vouch to the status cell. Called once, from the app's setup.
 pub fn install(tabs: &WatcherState) {
     super::vouch::install(tabs);
-    if !cfg!(target_os = "macos") {
-        return;
-    }
-    let (tx, rx) = sync_channel::<String>(QUEUE);
     let scan = ScanWatches {
         state: WatcherState::default(),
         tabs: tabs.clone(),
         wanted: Mutex::new(HashMap::new()),
-        requests: tx,
     };
     super::vouch::install(&scan.state);
-    if installed().set(scan).is_err() {
-        return;
-    }
-    let started = crate::supervisor::spawn_once("gitpulse-scan-watch", "scan watches", move || {
-        let Some(scan) = installed().get() else {
-            return;
-        };
-        loop {
-            let asked = match rx.recv_timeout(REAP_TICK) {
-                Ok(key) => Some(key),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            };
-            scan.step(asked, Instant::now());
-        }
-    });
-    if let Err(error) = started {
-        log::warn!(target: "watcher", "scan watches not started: {error}");
-    }
+    let _ = installed().set(scan);
 }
 
 /// A scan that opted in to reuse read `dir` (a canonical worktree path).
@@ -108,11 +76,32 @@ pub(crate) fn want(dir: &Path) {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key.clone(), Instant::now());
     if super::vouch::voucher_for(dir).is_none() {
-        let _ = scan.requests.try_send(key);
+        super::reactor::send_scan_watch_request(key);
     }
 }
 
+/// Runs one scan-watch registration/reap step on the shared watcher reactor
+/// thread and returns the earliest instant at which a remaining scan watch
+/// will become idle (`None` if no scan watches are active).
+pub(crate) fn step_from_reactor(asked: Option<String>, now: Instant) -> Option<Instant> {
+    let scan = installed().get()?;
+    scan.step(asked, now);
+    scan.next_reap_at(now)
+}
+
 impl ScanWatches {
+    fn next_reap_at(&self, now: Instant) -> Option<Instant> {
+        let watched = self.state.watched_roots();
+        if watched.is_empty() {
+            return None;
+        }
+        let wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        watched
+            .iter()
+            .map(|key| wanted.get(key).map_or(now, |at| *at + SCAN_WATCH_IDLE))
+            .min()
+    }
+
     fn step(&self, asked: Option<String>, now: Instant) {
         let watched: HashSet<String> = self.state.watched_roots().into_iter().collect();
         let wanted = self

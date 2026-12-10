@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 /// A kept read older than this is not served. A silently dead stream (or a
 /// global git setting no worktree watch can see) leaves the answer stale for at
 /// most this long; the real read at the cap is also what convicts it.
-pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(60);
+pub(crate) const KEPT_STATUS_MAX_AGE: Duration = Duration::from_secs(300);
 /// How long a suspect watch is given for an event to arrive before it is
 /// convicted. The stream's own latency is milliseconds.
 pub(crate) const SUSPECT_GRACE: Duration = Duration::from_secs(3);
@@ -86,9 +86,9 @@ pub(crate) const SUSPECT_GRACE: Duration = Duration::from_secs(3);
 /// holds, and a worktree that busy is rarely idle.
 pub(crate) const MAX_KEPT_ROWS: usize = 4096;
 
-/// The directory a watch was registered on, by identity (device, inode): a
-/// root that moved or was replaced sends no event. Only unix has one; the
-/// non-recursive platforms never get this far.
+/// The directory a watch was registered on, by identity: `(dev, ino)` on Unix
+/// and `(volume_serial, file_index)` on Windows. A root that moved or was
+/// replaced sends no event; its identity is the witness.
 type RootId = (u64, u64);
 
 #[cfg(unix)]
@@ -98,7 +98,51 @@ fn root_id(path: &Path) -> Option<RootId> {
     Some((metadata.dev(), metadata.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn root_id(path: &Path) -> Option<RootId> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated. `dwDesiredAccess = 0` queries metadata
+    // without locking the directory, and full share flags ensure we never block
+    // renames or deletions. `FILE_FLAG_BACKUP_SEMANTICS` is required to open a
+    // directory handle on Windows, and we close the handle immediately after.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return None;
+    }
+    let volume = u64::from(info.dwVolumeSerialNumber);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((volume, index))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn root_id(_path: &Path) -> Option<RootId> {
     None
 }
@@ -287,9 +331,10 @@ pub(crate) struct Begin {
 }
 
 pub(crate) struct PollSkip {
-    /// The root watch is recursive. Where it is not, nothing can show a
-    /// worktree unchanged and the poll always reads.
-    recursive: bool,
+    /// The root watch is recursive. Where it is not (including Linux `ENOSPC`
+    /// fallback to `NonRecursive`), nothing can show a worktree unchanged and
+    /// the poll always reads.
+    recursive: AtomicBool,
     has_root: bool,
     epoch: AtomicU64,
     ended: AtomicBool,
@@ -306,7 +351,7 @@ pub(crate) struct PollSkip {
 impl PollSkip {
     pub(crate) fn new(root: Option<&Path>, recursive: bool) -> Self {
         Self {
-            recursive,
+            recursive: AtomicBool::new(recursive),
             has_root: root.is_some(),
             epoch: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -317,6 +362,16 @@ impl PollSkip {
             max_age_ms: AtomicU64::new(KEPT_STATUS_MAX_AGE.as_millis() as u64),
             grace_ms: AtomicU64::new(SUSPECT_GRACE.as_millis() as u64),
             counts: Counts::new(),
+        }
+    }
+
+    /// Updates whether the root watch is recursive. Turning it off (e.g. after
+    /// Linux `ENOSPC` fallback) immediately makes `unavailable` return
+    /// [`Why::NotRecursive`] and clears any kept read.
+    pub(crate) fn set_recursive(&self, recursive: bool) {
+        self.recursive.store(recursive, Ordering::Release);
+        if !recursive {
+            self.lock().kept = None;
         }
     }
 
@@ -345,7 +400,7 @@ impl PollSkip {
         self.trust.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn set_timings(&self, max_age: Duration, grace: Duration) {
         self.max_age_ms
             .store(max_age.as_millis() as u64, Ordering::Release);
@@ -353,16 +408,16 @@ impl PollSkip {
             .store(grace.as_millis() as u64, Ordering::Release);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn is_convicted(&self) -> bool {
         self.lock().convicted
     }
 
     /// Why this watch cannot vouch for the worktree, if it cannot.
-    fn unavailable(&self) -> Option<Why> {
+    pub(crate) fn unavailable(&self) -> Option<Why> {
         if !self.has_root {
             Some(Why::NoRoot)
-        } else if !self.recursive {
+        } else if !self.recursive.load(Ordering::Acquire) {
             Some(Why::NotRecursive)
         } else if self.ended.load(Ordering::Acquire) {
             Some(Why::Ended)
@@ -408,7 +463,7 @@ impl PollSkip {
         Ok(epoch)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn cover_at(&self, now: Instant) -> Option<u64> {
         self.cover(now).ok()
     }
@@ -438,7 +493,7 @@ impl PollSkip {
         Ok(Arc::clone(&kept.rows))
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn serve(&self, epoch: u64, now: Instant) -> Option<Arc<Vec<FileStatus>>> {
         self.serve_kept(epoch, now).ok()
     }
@@ -469,7 +524,7 @@ impl PollSkip {
         TOTALS.add(outcome);
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn counted(&self, outcome: Outcome) -> u64 {
         self.counts.get(outcome)
     }
@@ -567,7 +622,7 @@ impl PollSkip {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
 
@@ -742,7 +797,6 @@ mod tests {
     }
 
     /// A root that moved away sends no event; its identity is the witness.
-    #[cfg(unix)]
     #[test]
     fn a_root_that_moved_or_was_replaced_vouches_for_nothing() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -913,11 +967,10 @@ mod portable_tests {
     }
 }
 
-/// Where the platform gives no root identity (Windows) a recursive watch still
-/// cannot vouch: the poll reads every time. Compiled only there, so it is
-/// checked for Windows by clippy from the Mac and run by Windows CI.
-#[cfg(all(test, not(unix)))]
-mod non_unix_tests {
+/// Where the platform gives no root identity (non-Unix, non-Windows) a
+/// recursive watch still cannot vouch: the poll reads every time.
+#[cfg(all(test, not(any(unix, windows))))]
+mod no_identity_tests {
     use super::*;
 
     #[test]

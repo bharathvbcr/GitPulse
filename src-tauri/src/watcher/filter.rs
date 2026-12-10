@@ -58,18 +58,16 @@ use super::{event_has_signal, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
 use notify::{Event, RecursiveMode};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
-/// How the worktree root is registered. Recursive only where the backend's
-/// recursion is a user-space filter over a kernel-recursive stream (FSEvents).
-pub(crate) const ROOT_WATCH_MODE: RecursiveMode = if cfg!(target_os = "macos") {
-    RecursiveMode::Recursive
-} else {
-    RecursiveMode::NonRecursive
-};
+/// How the worktree root is registered. Recursive on all desktop platforms:
+/// macOS FSEvents, Windows ReadDirectoryChangesW (scoped via `WatchScope::Narrow`),
+/// and budgeted Linux inotify (falling back to `NonRecursive` on `ENOSPC`).
+pub(crate) const ROOT_WATCH_MODE: RecursiveMode = RecursiveMode::Recursive;
 
 pub(crate) struct EventFilter {
-    recursive: bool,
+    recursive: AtomicBool,
     root: PathBuf,
     root_canonical: Option<PathBuf>,
     internal_roots: Vec<PathBuf>,
@@ -106,7 +104,7 @@ impl EventFilter {
     ) -> Arc<Self> {
         let recursive = root.is_some() && root_mode == RecursiveMode::Recursive;
         Arc::new(Self {
-            recursive,
+            recursive: AtomicBool::new(recursive),
             skip: PollSkip::new(root, recursive),
             root: root.map(Path::to_path_buf).unwrap_or_default(),
             root_canonical: root.and_then(|root| root.canonicalize().ok()),
@@ -231,9 +229,17 @@ impl EventFilter {
         self.callbacks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// True when the root watch is recursive, i.e. on macOS.
+    /// True when the root watch is currently recursive (false for bare repos,
+    /// explicit `NonRecursive` watches, or Linux `ENOSPC` fallback).
     pub(crate) fn recursive(&self) -> bool {
-        self.recursive
+        self.recursive.load(Ordering::Acquire)
+    }
+
+    /// Updates whether the root watch is recursive (e.g. when Linux `inotify`
+    /// degrades to `NonRecursive` on `ENOSPC`), propagating to [`PollSkip`].
+    pub(crate) fn set_recursive(&self, recursive: bool) {
+        self.recursive.store(recursive, Ordering::Release);
+        self.skip.set_recursive(recursive);
     }
 
     /// Whether every path of `event` is an ignored file the listing printed
@@ -265,7 +271,7 @@ impl EventFilter {
     /// Whether `res` is handed to the debounce loop. Runs on the backend's
     /// thread: it spawns nothing and takes only the rule set's read lock.
     pub(crate) fn admit(&self, res: &Result<Event, notify::Error>) -> bool {
-        if !self.recursive {
+        if !self.recursive.load(Ordering::Acquire) {
             return true;
         }
         // Whatever this is, the poll may not skip on the strength of a read

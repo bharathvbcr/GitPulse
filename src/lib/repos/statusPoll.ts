@@ -26,6 +26,15 @@ export const STATUS_POLL_MAX_INTERVAL_MS = CADENCE_CEILING_MS;
 export interface PollRestInput {
   /** How long the last poll's `git status` took; null before the first. */
   lastDurationMs: number | null;
+  /**
+   * True when the watch is degraded or running in a non-recursive fallback
+   * (e.g. Linux `inotify` watch limit). Enables exponential idle backoff
+   * across consecutive unchanged polls, bounded by
+   * {@link STATUS_POLL_MAX_INTERVAL_MS}.
+   */
+  degraded?: boolean;
+  /** Consecutive polls that observed no status change. */
+  unchangedPolls?: number;
 }
 
 /**
@@ -34,20 +43,22 @@ export interface PollRestInput {
  * {@link STATUS_POLL_INTERVAL_MS}, and never shorter than
  * {@link STATUS_POLL_COST_FACTOR} times what the last poll cost.
  *
- * There is deliberately NO longer rest for a repository that looks quiet. On
- * Linux and Windows the worktree watch is non-recursive
- * (`watcher/debouncer.rs`), so an unstaged edit to a nested file writes
- * nothing under `.git` and raises no event: this poll is the primary detector
- * of ordinary edits there. On macOS the watch is recursive but its event
- * filter may be wrong about delivery (`watcher/filter.rs`), and a wrongly
- * dropped event is covered by this poll; the backend answers a poll from the
- * read it kept when the stream delivered no event at all since
- * ({@link statusPollRequest}), so the cadence stays and the git process goes.
- * Either way a quiet minute must not make the first edit after it up to a
- * minute late.
+ * When a watch is healthy and recursive, the backend answers unchanged polls
+ * from its kept read without spawning `git`, so the base cadence stays flat.
+ * When degraded (such as a `NonRecursive` Linux `inotify` fallback or a lost
+ * watch), consecutive unchanged polls back off exponentially up to
+ * {@link STATUS_POLL_MAX_INTERVAL_MS} so an idle repository does not spawn
+ * `git status` every 6 seconds.
  */
 export function statusPollRestMs(input: PollRestInput): number {
-  const base = STATUS_POLL_INTERVAL_MS;
+  const idleShift =
+    input.degraded &&
+    typeof input.unchangedPolls === "number" &&
+    Number.isFinite(input.unchangedPolls) &&
+    input.unchangedPolls > 0
+      ? Math.min(4, Math.floor(input.unchangedPolls))
+      : 0;
+  const base = STATUS_POLL_INTERVAL_MS * 2 ** idleShift;
   const cost =
     input.lastDurationMs !== null && Number.isFinite(input.lastDurationMs) && input.lastDurationMs > 0
       ? input.lastDurationMs * STATUS_POLL_COST_FACTOR

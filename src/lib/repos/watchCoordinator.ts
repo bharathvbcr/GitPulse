@@ -255,6 +255,39 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     });
   }
 
+  /**
+   * Handles a backend `watch-ended` push event (e.g. closed event stream or
+   * isolated session panic). Marks the session degraded immediately and, if
+   * the watch was admitted and the window is visible, attempts a one-shot
+   * re-acquire so the watch self-heals without 60-second polling.
+   */
+  async function handleWatchEnded(endedPath: string, reason?: string): Promise<void> {
+    const session = deps.findSessionByPath(endedPath);
+    if (!session || session.missing) return;
+    setWatch(session.id, watchFailed(reason || "the filesystem watcher ended unexpectedly"));
+    if (session.trustRequired || !watchPool.has(session.id) || isHidden()) {
+      return;
+    }
+    const active = deps.activeSession();
+    const isActive = Boolean(active && sameRepo(active.path, session.path, options));
+    await acquireWatch(session.id, session.path, isActive);
+  }
+
+  /**
+   * Records whether a live watch degraded to non-recursive fallback (e.g.
+   * Linux `inotify` watch limit) so status polling can apply idle backoff.
+   */
+  function handleWatchDegraded(degradedPath: string, fallbackNonRecursive: boolean): void {
+    const session = deps.findSessionByPath(degradedPath);
+    if (!session || session.missing) return;
+    if (session.watch.status === "watching") {
+      setWatch(session.id, {
+        ...session.watch,
+        nonRecursiveFallback: fallbackNonRecursive,
+      });
+    }
+  }
+
   return {
     watch,
     reassertWatches,
@@ -269,5 +302,7 @@ export function createWatchCoordinator(deps: WatchCoordinatorDeps) {
     onActivated,
     handleRepoChanged,
     markRepoGone,
+    handleWatchEnded,
+    handleWatchDegraded,
   };
 }

@@ -6,7 +6,7 @@ use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,17 +30,30 @@ pub struct RepoFileWatcher {
     /// native callback can wake whoever is blocked on it (see
     /// [`Self::waker`]). It also means the receiver no longer disconnects when
     /// the backend dies; [`Self::backend_alive`] is how that is noticed.
+    #[cfg_attr(not(test), allow(dead_code))]
     wake: SyncSender<Result<Event, notify::Error>>,
     /// Shared with the native callback, which filters with it; the debounce
     /// loop publishes the ignore rules it classifies with (see [`super::filter`]).
     filter: Arc<EventFilter>,
 }
 
+/// Where [`Forwarder`] delivers admitted events: either a per-watcher channel
+/// (used by standalone [`RepoFileWatcher`] tests) or the shared multiplexed
+/// reactor's bounded channel tagged with `session_id`.
+pub(crate) enum ForwardTarget {
+    Direct(SyncSender<Result<Event, notify::Error>>),
+    Reactor {
+        session_id: u64,
+        queued: Arc<AtomicUsize>,
+        sink: Arc<super::reactor::ReactorChannel>,
+    },
+}
+
 /// What the native callback does with an event, and what a re-registration
 /// does with the synthetic ones it injects: the SAME path, so the poll-skip
 /// epoch moves and the loop refreshes exactly as for a native event.
 pub(crate) struct Forwarder {
-    tx: SyncSender<Result<Event, notify::Error>>,
+    target: ForwardTarget,
     overflow: Arc<AtomicBool>,
     filter: Arc<EventFilter>,
 }
@@ -48,7 +61,33 @@ pub(crate) struct Forwarder {
 impl Forwarder {
     fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
-            forward_event(&self.tx, &self.overflow, res);
+            match &self.target {
+                ForwardTarget::Direct(tx) => forward_event(tx, &self.overflow, res),
+                ForwardTarget::Reactor {
+                    session_id,
+                    queued,
+                    sink,
+                } => sink.push_event(*session_id, queued, &self.overflow, res),
+            }
+        }
+    }
+}
+
+/// Held by each native notify callback. When the last callback drops (either on
+/// deliberate shutdown or unexpected backend death), `active_callbacks` hits 0
+/// and the shared reactor is notified immediately without polling.
+struct CallbackLifeGuard {
+    _life: Sender<()>,
+    active_callbacks: Arc<AtomicUsize>,
+    reactor_session: Option<u64>,
+}
+
+impl Drop for CallbackLifeGuard {
+    fn drop(&mut self) {
+        if self.active_callbacks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(session_id) = self.reactor_session {
+                super::reactor::notify_backend_dropped(session_id);
+            }
         }
     }
 }
@@ -149,7 +188,7 @@ enum Mode {
 /// Lock order: `refresh_lock`, then `state`. The native callback never takes
 /// either.
 pub(crate) struct Registration {
-    /// What the kqueue thread holds, so it never keeps a watch alive.
+    /// What the kqueue thread holds on macOS, so it never keeps a watch alive.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     me: Weak<Registration>,
     target: Target,
@@ -158,6 +197,11 @@ pub(crate) struct Registration {
     /// before the watcher is dropped, or the disconnect that says the backend
     /// has released its callbacks never arrives.
     lifetime: Mutex<Option<Sender<()>>>,
+    /// Number of live native callbacks currently owned by `notify`. Drops to 0
+    /// on unexpected backend death or shutdown, triggering event-driven
+    /// notification to the shared reactor.
+    active_callbacks: Arc<AtomicUsize>,
+    reactor_session: Option<u64>,
     /// Serialises plan-then-install, so two threads do not plan against each
     /// other's stale view. Never taken by [`Self::widen_for_evidence`].
     refresh_lock: Mutex<()>,
@@ -187,14 +231,43 @@ impl Registration {
     }
 
     /// Builds a new native watcher over `paths` and starts it. If recursive
-    /// registration hits Linux's `inotify` watch limit (`MaxFilesWatch` /
-    /// `ENOSPC`), it degrades to non-recursive watches with explicit diagnostic
-    /// state rather than failing silently.
+    /// registration exceeds Linux's per-repo `inotify` budget or hits
+    /// `MaxFilesWatch` / `ENOSPC`, it degrades to non-recursive watches with
+    /// explicit diagnostic state rather than failing silently.
     fn build_with_fallback(
         &self,
         paths: &[(PathBuf, RecursiveMode)],
     ) -> Result<BuiltWatcher, String> {
         let mut effective = paths.to_vec();
+
+        #[cfg(target_os = "linux")]
+        if let Some(budget_reason) = check_linux_inotify_budget(&effective) {
+            effective = degrade_paths_non_recursive(&effective);
+            let diag = WatchDegradation {
+                kind: WatchDegradationKind::InotifyWatchLimit,
+                fallback_non_recursive: true,
+                message: format!(
+                    "inotify watch budget exceeded; degraded to non-recursive watch with poll fallback (raise fs.inotify.max_user_watches): {budget_reason}"
+                ),
+            };
+            log::warn!(target: "watcher", "{}: {}", self.describe(), diag.message);
+            return match self.try_build_exact(&effective) {
+                Ok(watcher) => Ok(BuiltWatcher {
+                    watcher,
+                    paths: effective,
+                    degradation: Some(diag),
+                }),
+                Err((fallback_err, fallback_detail)) => {
+                    if is_inotify_watch_limit_error(&fallback_err) {
+                        Err(format!(
+                            "inotify watch limit reached (ENOSPC) even after non-recursive fallback; raise fs.inotify.max_user_watches: {fallback_detail}"
+                        ))
+                    } else {
+                        Err(fallback_detail)
+                    }
+                }
+            };
+        }
 
         match self.try_build_exact(&effective) {
             Ok(watcher) => Ok(BuiltWatcher {
@@ -252,11 +325,18 @@ impl Registration {
             (notify::Error::generic(&msg), msg)
         })?;
         let forwarder = Arc::clone(&self.forwarder);
+        self.active_callbacks.fetch_add(1, Ordering::AcqRel);
+        let guard = CallbackLifeGuard {
+            _life: life,
+            active_callbacks: Arc::clone(&self.active_callbacks),
+            reactor_session: self.reactor_session,
+        };
         let mut watcher = RecommendedWatcher::new(
             move |res| {
-                // The sender's lifetime follows every native callback owner.
-                // It is never sent to: disconnect is the shutdown receipt.
-                std::hint::black_box(&life);
+                // The guard's lifetime follows every native callback owner.
+                // Dropping the last one signals shutdown receipt and notifies
+                // the shared reactor on unexpected backend death.
+                std::hint::black_box(&guard);
                 #[cfg(all(test, target_os = "macos"))]
                 forwarder.filter.count_callback();
                 forwarder.deliver(res);
@@ -298,6 +378,7 @@ impl Registration {
         target: Target,
         forwarder: Arc<Forwarder>,
         lifetime: Sender<()>,
+        reactor_session: Option<u64>,
         scope: WatchScope,
     ) -> Result<Arc<Self>, String> {
         let filter = Arc::clone(&forwarder.filter);
@@ -322,6 +403,8 @@ impl Registration {
             target,
             forwarder,
             lifetime: Mutex::new(Some(lifetime)),
+            active_callbacks: Arc::new(AtomicUsize::new(0)),
+            reactor_session,
             refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 watcher: None,
@@ -380,7 +463,10 @@ impl Registration {
         }
         let paths = match &plan {
             Plan::Whole(_) => self.whole_paths(),
-            Plan::Narrow(layout) => layout.paths.clone(),
+            Plan::Narrow(layout) => match &self.target.root {
+                Some(root) => narrow_paths_for_platform(root, layout),
+                None => layout.paths.clone(),
+            },
         };
         #[cfg(target_os = "macos")]
         self.sync_ancestors(state, &plan)?;
@@ -392,6 +478,15 @@ impl Registration {
         // The new stream is running; only now does the old one stop.
         let old = state.watcher.replace(watcher);
         drop(old);
+        // If Linux inotify degraded to NonRecursive, PollSkip must immediately
+        // stop vouching (Why::NotRecursive) and EventFilter must forward all
+        // top-level events.
+        if degradation
+            .as_ref()
+            .is_some_and(|d| d.fallback_non_recursive)
+        {
+            self.forwarder.filter.set_recursive(false);
+        }
         // A wider registration now covers directories whose earlier writes no
         // event announced, so no read kept before the swap may vouch past it.
         self.forwarder.filter.skip().event();
@@ -636,10 +731,9 @@ impl Registration {
         self.refresh(Mode::Recompute, false);
     }
 
-    /// The kqueue says a split ancestor changed: if its entry names are not
-    /// what was registered, plan again. An atomic save (a temporary name that
-    /// came and went) leaves the names as they were and costs nothing.
-    #[cfg(target_os = "macos")]
+    /// A split ancestor changed: if its entry names are not what was
+    /// registered, plan again. An atomic save (a temporary name that came and
+    /// went) leaves the names as they were and costs nothing.
     pub(crate) fn ancestors_changed(&self) {
         let Some(root) = &self.target.root else {
             return;
@@ -786,6 +880,7 @@ impl Registration {
     /// Records explicit diagnostic state when an `inotify` watch-limit error
     /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream.
     pub(crate) fn note_inotify_limit(&self, fallback_non_recursive: bool, detail: &str) {
+        self.forwarder.filter.set_recursive(false);
         let mut state = lock_or_recover(&self.state);
         if state.degradation.is_none() {
             let message = format!(
@@ -799,6 +894,91 @@ impl Registration {
             });
         }
     }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        lock_or_recover(&self.state).shut
+    }
+
+    pub(crate) fn active_callbacks(&self) -> usize {
+        self.active_callbacks.load(Ordering::Acquire)
+    }
+}
+
+/// Platform-appropriate watch paths for a narrowed layout.
+///
+/// On macOS, FSEvents watches `layout.paths` directly while a kqueue
+/// (`AncestorWatch`) watches the split ancestors.
+///
+/// On Linux and Windows, `inotify` and `ReadDirectoryChangesW` natively support
+/// `NonRecursive` directory watches in the same `RecommendedWatcher`: watching
+/// each split ancestor `NonRecursive` covers all direct child files and detects
+/// newly created directories without opening redundant per-file handles or
+/// spawning a separate ancestor thread.
+fn narrow_paths_for_platform(root: &Path, layout: &scope::Layout) -> Vec<(PathBuf, RecursiveMode)> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = root;
+        layout.paths.clone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut paths: Vec<(PathBuf, RecursiveMode)> = layout
+            .paths
+            .iter()
+            .filter(|(_, mode)| *mode == RecursiveMode::Recursive)
+            .cloned()
+            .collect();
+        for ancestor in scope::ancestor_dirs(root, layout) {
+            if !paths.iter().any(|(existing, _)| existing == &ancestor) {
+                paths.push((ancestor, RecursiveMode::NonRecursive));
+            }
+        }
+        paths
+    }
+}
+
+/// Bounds recursive `inotify` directory registration on Linux so a single huge
+/// repository cannot exhaust `fs.inotify.max_user_watches` for the whole user.
+#[cfg(target_os = "linux")]
+fn check_linux_inotify_budget(paths: &[(PathBuf, RecursiveMode)]) -> Option<String> {
+    let has_recursive = paths
+        .iter()
+        .any(|(_, mode)| *mode == RecursiveMode::Recursive);
+    if !has_recursive {
+        return None;
+    }
+    let max_watches: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(8192);
+    // Allow at most 25% of the system limit (clamped to [256, 8192]) per repo.
+    let budget = (max_watches / 4).clamp(256, 8192);
+    let mut dirs = 0usize;
+    let mut stack: Vec<PathBuf> = paths
+        .iter()
+        .filter(|(_, mode)| *mode == RecursiveMode::Recursive)
+        .map(|(p, _)| p.clone())
+        .collect();
+    while let Some(dir) = stack.pop() {
+        dirs += 1;
+        if dirs > budget {
+            return Some(format!(
+                "recursive directory count exceeds per-repository inotify budget ({budget} of {max_watches})"
+            ));
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                stack.push(entry.path());
+            }
+        }
+    }
+    None
 }
 
 impl RepoFileWatcher {
@@ -813,6 +993,7 @@ impl RepoFileWatcher {
     }
 
     /// A sender onto this watcher's event channel, for waking its reader.
+    #[cfg(test)]
     pub(crate) fn waker(&self) -> SyncSender<Result<Event, notify::Error>> {
         self.wake.clone()
     }
@@ -821,10 +1002,12 @@ impl RepoFileWatcher {
     /// the channel's disconnecting used to say before it had a second sender.
     /// A watcher whose backend was shut down on purpose is not alive either.
     pub(crate) fn backend_alive(&self) -> bool {
-        !matches!(
-            self.retired.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected)
-        )
+        !self.registration.is_shut_down()
+            && self.registration.active_callbacks() > 0
+            && !matches!(
+                self.retired.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+            )
     }
 
     #[cfg(test)]
@@ -933,7 +1116,34 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         scope: WatchScope,
     ) -> Result<Self, String> {
-        Self::watch_repo_inner(git_dir, worktree_root, common_dir, ROOT_WATCH_MODE, scope)
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            None,
+        )
+    }
+
+    /// Creates a watcher whose native callback routes admitted events into the
+    /// shared multiplexed reactor tagged with `session_id`.
+    pub(crate) fn watch_repo_for_reactor(
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        session_id: u64,
+        reactor_channel: Arc<super::reactor::ReactorChannel>,
+    ) -> Result<Self, String> {
+        Self::watch_repo_inner(
+            git_dir,
+            worktree_root,
+            common_dir,
+            ROOT_WATCH_MODE,
+            scope,
+            Some((session_id, reactor_channel)),
+        )
     }
 
     /// [`Self::watch_repo`] with the worktree root's mode named, so a test can
@@ -951,6 +1161,7 @@ impl RepoFileWatcher {
             common_dir,
             root_mode,
             WatchScope::default(),
+            None,
         )
     }
 
@@ -960,6 +1171,7 @@ impl RepoFileWatcher {
         common_dir: Option<&Path>,
         root_mode: RecursiveMode,
         scope: WatchScope,
+        reactor: Option<(u64, Arc<super::reactor::ReactorChannel>)>,
     ) -> Result<Self, String> {
         if !git_dir.exists() {
             return Err(format!(
@@ -993,8 +1205,19 @@ impl RepoFileWatcher {
         }
         let root = worktree_root.filter(|root| *root != git_dir);
         let filter = EventFilter::new(root, internal_roots, root_mode);
+        let (reactor_session, forward_target) = match reactor {
+            Some((session_id, sink)) => (
+                Some(session_id),
+                ForwardTarget::Reactor {
+                    session_id,
+                    queued: Arc::new(AtomicUsize::new(0)),
+                    sink,
+                },
+            ),
+            None => (None, ForwardTarget::Direct(tx)),
+        };
         let forwarder = Arc::new(Forwarder {
-            tx,
+            target: forward_target,
             overflow: Arc::clone(&overflow),
             filter: Arc::clone(&filter),
         });
@@ -1003,11 +1226,10 @@ impl RepoFileWatcher {
             common: common_dir.map(Path::to_path_buf),
             root: root.map(Path::to_path_buf),
             root_mode,
-            narrowable: cfg!(target_os = "macos")
-                && root_mode == RecursiveMode::Recursive
-                && root.is_some(),
+            narrowable: root_mode == RecursiveMode::Recursive && root.is_some(),
         };
-        let registration = Registration::start(target, forwarder, lifetime, scope)?;
+        let registration =
+            Registration::start(target, forwarder, lifetime, reactor_session, scope)?;
 
         Ok(Self {
             registration,

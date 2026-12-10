@@ -135,4 +135,12 @@ describe("createStatusPoller", () => {
     await untrustedHarness.poller.run();
     expect(untrustedInvoke).not.toHaveBeenCalled();
   });
+
+  it("does not periodically re-assert cmd_watch_repo after 60s of idle polling", async () => {
+    const h = harness();
+    await h.poller.run();
+    h.advanceClock(120_000);
+    await h.poller.run();
+    expect(h.acquireWatch).not.toHaveBeenCalled();
+  });
 });

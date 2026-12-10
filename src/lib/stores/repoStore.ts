@@ -807,6 +807,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     onPolledChange: statusPoller.onPolledChange,
     handleRepoChanged: watchCoordinator.handleRepoChanged,
     markRepoGone: watchCoordinator.markRepoGone,
+    handleWatchEnded: watchCoordinator.handleWatchEnded,
+    handleWatchDegraded: watchCoordinator.handleWatchDegraded,
     flushPersistedWorkspace: () => {
       flushPersist(true);
     },

@@ -5,6 +5,7 @@ mod ancestors;
 pub mod bench_seam;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod reactor;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -56,6 +57,7 @@ type WakeSender = std::sync::mpsc::SyncSender<Result<Event, notify::Error>>;
 pub(crate) struct StopSignal {
     stopped: AtomicBool,
     wake: Mutex<Option<WakeSender>>,
+    reactor_session: Mutex<Option<u64>>,
 }
 
 impl StopSignal {
@@ -63,11 +65,13 @@ impl StopSignal {
         Arc::new(Self {
             stopped: AtomicBool::new(false),
             wake: Mutex::new(None),
+            reactor_session: Mutex::new(None),
         })
     }
 
     /// Gives the signal the channel to wake. A signal already stopped wakes it
     /// now, so a stop that raced the loop's start is not lost.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn arm(&self, wake: WakeSender) {
         let mut slot = crate::supervisor::lock_or_recover(&self.wake);
         *slot = Some(wake);
@@ -76,9 +80,23 @@ impl StopSignal {
         }
     }
 
+    /// Associates this signal with a session hosted by the shared reactor.
+    /// If already stopped, unregisters immediately so a stop that raced
+    /// registration is never lost.
+    pub(crate) fn arm_reactor(&self, session_id: u64) {
+        let mut slot = crate::supervisor::lock_or_recover(&self.reactor_session);
+        *slot = Some(session_id);
+        if self.stopped.load(Ordering::SeqCst) {
+            reactor::unregister_session(session_id);
+        }
+    }
+
     pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         Self::send_wake(crate::supervisor::lock_or_recover(&self.wake).as_ref());
+        if let Some(session_id) = *crate::supervisor::lock_or_recover(&self.reactor_session) {
+            reactor::unregister_session(session_id);
+        }
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -326,19 +344,6 @@ impl WatcherState {
         let mut keys: Vec<String> = guard.keys().cloned().collect();
         keys.sort();
         keys
-    }
-
-    /// Drops a reserved slot only if it is still the session we inserted.
-    /// Used when thread spawn fails after the sessions lock has been released.
-    fn abandon_watch_slot(&self, key: &str, stop: &Arc<StopSignal>) -> Result<(), String> {
-        let mut guard = self.lock_sessions()?;
-        let same = guard
-            .get(key)
-            .is_some_and(|session| Arc::ptr_eq(&session.stop, stop));
-        if same {
-            guard.remove(key);
-        }
-        Ok(())
     }
 }
 
@@ -1153,14 +1158,9 @@ fn scan_is_due(
         && last_scan.is_none_or(|previous| now.saturating_duration_since(previous) >= SCAN_COALESCE)
 }
 
-/// How often a loop with nothing to do looks anyway. It is the bound on the
-/// two things no event announces: a repository that vanished without a
-/// filesystem event reaching us, and a backend that died. Everything else wakes
-/// the loop by sending to it.
-const IDLE_HEARTBEAT: Duration = Duration::from_secs(30);
 /// How soon a repository that has just been missed is looked for again, so
 /// that the loop's three consecutive misses take as long as they ever did
-/// rather than three heartbeats.
+/// rather than waiting for the next coalesced liveness sweep.
 const DEAD_RECHECK: Duration = Duration::from_millis(200);
 
 /// When a failed ignore-rules query is next due for its retry, if one is.
@@ -1180,18 +1180,23 @@ struct WaitPlan {
     rules_retry_at: Option<Instant>,
 }
 
-/// How long the loop may sleep before something it owns is due.
+/// How long a session may sleep before something it owns is due, or `None`
+/// when completely idle (no pending debounce, no missed-repo recheck, and no
+/// ignore-rules retry).
 ///
 /// The earliest of: the pending refresh becoming emittable (quiet for
 /// [`DEBOUNCE_QUIET`] or [`DEBOUNCE_MAX_WAIT`] old, but not before
 /// [`SCAN_COALESCE`] after the last scan, exactly [`scan_is_due`]'s rule), the
-/// ignore-rules retry, a repository that was just missed being looked at
-/// again, and [`IDLE_HEARTBEAT`]. An event or a stop ends the wait sooner by
-/// arriving.
-fn next_wait(plan: &WaitPlan) -> Duration {
-    let mut wait = IDLE_HEARTBEAT;
+/// ignore-rules retry, and a repository that was just missed being looked at
+/// again. An event, control message, or coalesced visible-window sweep wakes
+/// the reactor sooner.
+fn next_wait(plan: &WaitPlan) -> Option<Duration> {
+    let mut wait: Option<Duration> = None;
+    let mut min_wait = |candidate: Duration| {
+        wait = Some(wait.map_or(candidate, |current| current.min(candidate)));
+    };
     if plan.dead_misses > 0 {
-        wait = wait.min(DEAD_RECHECK);
+        min_wait(DEAD_RECHECK);
     }
     if plan.pending {
         let quiet_at = plan.last_event + DEBOUNCE_QUIET;
@@ -1201,10 +1206,10 @@ fn next_wait(plan: &WaitPlan) -> Duration {
         let due_at = plan
             .last_scan
             .map_or(emit_at, |scan| emit_at.max(scan + SCAN_COALESCE));
-        wait = wait.min(due_at.saturating_duration_since(plan.now));
+        min_wait(due_at.saturating_duration_since(plan.now));
     }
     if let Some(at) = plan.rules_retry_at {
-        wait = wait.min(at.saturating_duration_since(plan.now));
+        min_wait(at.saturating_duration_since(plan.now));
     }
     wait
 }
@@ -1214,6 +1219,7 @@ fn next_wait(plan: &WaitPlan) -> Duration {
 /// `git_dir` is the liveness probe target, `internal_roots` scopes the
 /// noise filter (always contains `git_dir`, plus the common dir for linked
 /// worktrees), and `emit_path` is the payload handed to `on_change`.
+#[cfg_attr(not(test), allow(dead_code))]
 struct WatchLoopContext {
     git_dir: std::path::PathBuf,
     internal_roots: Vec<std::path::PathBuf>,
@@ -1242,18 +1248,20 @@ enum WatchLoopExit {
 /// monotonic clock and the notify channel ([`RealLoopEnv`]); a test supplies a
 /// clock it advances itself and events it schedules, so the debounce rules run
 /// with no sleeping. Monomorphised, so production pays nothing for the seam.
+#[cfg_attr(not(test), allow(dead_code))]
 trait LoopEnv {
     fn now(&self) -> Instant;
-    /// The next event, waiting at most `wait`.
+    /// The next event, waiting at most `wait` (`None` means wait until an event arrives).
     fn recv(
         &self,
         watcher: &RepoFileWatcher,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>;
     /// An event already queued behind the one just received, without waiting.
     fn try_next(&self, watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>>;
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct RealLoopEnv;
 
 impl LoopEnv for RealLoopEnv {
@@ -1263,15 +1271,22 @@ impl LoopEnv for RealLoopEnv {
     fn recv(
         &self,
         watcher: &RepoFileWatcher,
-        wait: Duration,
+        wait: Option<Duration>,
     ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
-        watcher.receiver.recv_timeout(wait)
+        match wait {
+            Some(duration) => watcher.receiver.recv_timeout(duration),
+            None => watcher
+                .receiver
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        }
     }
     fn try_next(&self, watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>> {
         watcher.receiver.try_recv().ok()
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_watch_loop<F>(
     watcher: &RepoFileWatcher,
     ctx: WatchLoopContext,
@@ -1294,6 +1309,7 @@ where
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_watch_loop_with<E, F>(
     env: &E,
     watcher: &RepoFileWatcher,
@@ -1578,8 +1594,36 @@ pub struct RepoGonePayload {
     pub path: String,
 }
 
+/// Emitted when an active repository watch ends unexpectedly (for example, the
+/// native backend stream closed or a session panicked) so the frontend can
+/// mark the watch degraded and self-heal without 60-second `cmd_watch_repo`
+/// reassert polling.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WatchEndedPayload {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Emitted when a repository watch degrades to non-recursive fallback (e.g.
+/// Linux `inotify` watch limit) so the frontend can apply idle poll backoff.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WatchDegradedPayload {
+    pub path: String,
+    pub reason: String,
+    pub fallback_non_recursive: bool,
+}
+
+/// Records whether the main window is currently on screen so the shared
+/// watcher reactor suppresses periodic liveness sweeps while hidden.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn note_main_window_on_screen(on_screen: bool) {
+    reactor::set_window_visible(on_screen);
+}
+
 /// Debounced git-directory watcher that emits `repo-changed` after writes
-/// settle, and `repo-gone` once if the repository disappears.
+/// settle, `repo-gone` once if the repository disappears, and `watch-ended`
+/// if the watch terminates unexpectedly.
 ///
 /// Concurrent watches are keyed by canonical repository path. Re-watching an
 /// existing path is idempotent. Returns the canonical path used as the map key.
@@ -1591,7 +1635,9 @@ pub fn start_watch(
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    let ended_app = app.clone();
+    let degraded_app = app.clone();
+    let key = start_watch_scoped_with_ended(
         state,
         repo_path,
         scope,
@@ -1605,7 +1651,28 @@ pub fn start_watch(
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }
         },
-    )
+        move |payload| {
+            if let Err(e) = ended_app.emit("watch-ended", &payload) {
+                log::warn!(target: "watcher", "watch-ended emit failed for {}: {e}", payload.path);
+            }
+        },
+    )?;
+    if let Some(degradation) = state.lock_sessions().ok().and_then(|guard| {
+        guard
+            .get(&key)
+            .and_then(|s| s.registration.as_ref())
+            .and_then(|reg| reg.degradation())
+    }) {
+        let payload = WatchDegradedPayload {
+            path: key.clone(),
+            reason: degradation.message,
+            fallback_non_recursive: degradation.fallback_non_recursive,
+        };
+        if let Err(e) = degraded_app.emit("watch-degraded", &payload) {
+            log::warn!(target: "watcher", "watch-degraded emit failed for {}: {e}", payload.path);
+        }
+    }
+    Ok(key)
 }
 
 /// [`start_watch_observed`] for a caller that does not need `repo-gone`.
@@ -1654,6 +1721,22 @@ where
     F: Fn(RepoChangedPayload) + Send + 'static,
     G: FnOnce(RepoGonePayload) + Send + 'static,
 {
+    start_watch_scoped_with_ended(state, repo_path, scope, on_change, on_gone, |_| {})
+}
+
+pub(crate) fn start_watch_scoped_with_ended<F, G, H>(
+    state: &WatcherState,
+    repo_path: String,
+    scope: Option<WatchScope>,
+    on_change: F,
+    on_gone: G,
+    on_ended: H,
+) -> Result<String, CommandError>
+where
+    F: Fn(RepoChangedPayload) + Send + 'static,
+    G: FnOnce(RepoGonePayload) + Send + 'static,
+    H: FnOnce(WatchEndedPayload) + Send + 'static,
+{
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: validate repository");
     // A watch only reads: it registers OS watches on the work tree and the Git
@@ -1668,8 +1751,8 @@ where
     let git_dir = resolve_git_dir(&canonical)?;
     // Bare repos have no separate worktree root (git dir == repo); a normal
     // checkout and a linked worktree both do. The worktree watch is what makes
-    // unstaged edits fire `repo-changed` (recursive on macOS, top-level
-    // entries elsewhere; see `RepoFileWatcher::watch_repo`).
+    // unstaged edits fire `repo-changed` (scoped recursive across macOS,
+    // Windows, and Linux with budgeted inotify fallback).
     let worktree_root = if git_dir == canonical {
         None
     } else {
@@ -1713,11 +1796,14 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped(
+    let session_id = reactor::next_session_id();
+    let watcher = RepoFileWatcher::watch_repo_for_reactor(
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
         scope.unwrap_or_default(),
+        session_id,
+        reactor::channel(),
     )?;
 
     #[cfg(test)]
@@ -1741,95 +1827,32 @@ where
             }
         }
     };
-    // Before the loop exists: a stop that lands in between is replayed here.
-    stop.arm(watcher.waker());
+    // Before registration enters the reactor: a stop that lands in between is
+    // replayed immediately.
+    stop.arm_reactor(session_id);
 
-    // Release the sessions mutex before spawn. Holding it across spawn can
-    // deadlock if the watch thread (or `on_change`) needs the same lock.
-    // The noise filter needs every watched git-internal root (private git dir
-    // plus the shared common dir) to scope its rules; the worktree root is
-    // deliberately NOT in this set — worktree-top-level files are content.
+    // Release the sessions mutex before handing off to the shared reactor.
     let mut internal_roots = vec![git_dir.clone()];
     if let Some(common) = &common_dir {
         if common != &git_dir && !internal_roots.contains(common) {
             internal_roots.push(common.clone());
         }
     }
-    let emit_path = key.clone();
-    let thread_stop = stop.clone();
-    let session_stop = stop.clone();
-    let loop_sessions = state.sessions.clone();
-    if let Err(e) = crate::supervisor::spawn_one_of_many(
-        "gitpulse-fs-watch",
-        "file watcher",
-        move || {
-            // The loop runs under catch_unwind so a panic inside it can
-            // neither kill its thread silently nor leak the session slot:
-            // the supervisor logs the outcome and, on panic, performs the
-            // same ptr_eq-guarded reap the DeadRepo path uses.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_watch_loop(
-                    &watcher,
-                    WatchLoopContext {
-                        git_dir,
-                        internal_roots,
-                        emit_path: emit_path.clone(),
-                        timer_wakes: Default::default(),
-                    },
-                    thread_stop,
-                    Some(loop_sessions.clone()),
-                    session_stop.clone(),
-                    on_change,
-                )
-            }));
-            match result {
-                Ok(WatchLoopExit::Stopped) => {
-                    log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
-                }
-                Ok(WatchLoopExit::DeadRepo) => {
-                    log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
-                    // One announcement, not a change: nothing may refresh a
-                    // path that no longer exists.
-                    on_gone(RepoGonePayload {
-                        path: emit_path.clone(),
-                    });
-                }
-                Ok(WatchLoopExit::EventStreamClosed) => {
-                    log::warn!(
-                        target: "watcher",
-                        "watch event stream closed unexpectedly for {emit_path}; \
-                         UI refresh for this repo is dead until it is re-watched"
-                    );
-                }
-                Err(panic) => {
-                    crate::supervisor::note_stopped("file watcher", &*panic);
-                    log::error!(
-                        target: "watcher",
-                        "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
-                        panic_payload_text(&*panic)
-                    );
-                    if let Ok(mut guard) = loop_sessions.lock() {
-                        if guard
-                            .get(&emit_path)
-                            .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
-                        {
-                            guard.remove(&emit_path);
-                        }
-                    }
-                }
-            }
-            // Release the callback and native handles before acknowledging
-            // retirement. No sessions mutex is held while waiting here.
-            let retired = watcher.shutdown();
-            if let Err(error) = &retired {
-                log::warn!(target: "watcher", "{emit_path}: {error}");
-            }
-            let _ = retired_tx.send(retired);
-        },
-    ) {
-        let _ = state.abandon_watch_slot(&key, &stop);
-        return Err(format!("Failed to start watcher: {}", e).into());
-    }
+    let spec = reactor::RegisterSessionSpec {
+        session_id,
+        watcher,
+        git_dir,
+        internal_roots,
+        emit_path: key.clone(),
+        stop: stop.clone(),
+        sessions: state.sessions.clone(),
+        retired_tx,
+        on_change: Box::new(on_change),
+        on_gone: Box::new(on_gone),
+        on_ended: Box::new(on_ended),
+    };
+    reactor::register_session(spec);
+    reactor::notify_tab_watch_started();
     Ok(key)
 }
 
@@ -1954,6 +1977,13 @@ fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     for session in &sessions {
         session.stop.stop();
+    }
+    // When called from inside the shared reactor thread (for example, when
+    // `scan_watch` retires an idle watch), waiting for `retired_rx` would
+    // deadlock because this thread itself processes the `Unregister` message
+    // on its next loop iteration.
+    if reactor::is_reactor_thread() {
+        return Ok(());
     }
     let mut errors = Vec::new();
     for session in &mut sessions {
@@ -5332,14 +5362,14 @@ mod tests {
         fn recv(
             &self,
             _watcher: &RepoFileWatcher,
-            wait: Duration,
+            wait: Option<Duration>,
         ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
             self.calls.set(self.calls.get() + 1);
             assert!(
                 self.calls.get() < 10_000,
                 "the watch loop spun without time advancing"
             );
-            let limit = (self.elapsed.get() + wait).min(self.horizon);
+            let limit = wait.map_or(self.horizon, |w| (self.elapsed.get() + w).min(self.horizon));
             if let Some(event) = self.pop_due(limit) {
                 return Ok(Ok(event));
             }
@@ -5501,11 +5531,11 @@ mod tests {
         fn recv(
             &self,
             _watcher: &RepoFileWatcher,
-            wait: Duration,
+            wait: Option<Duration>,
         ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
             self.calls.set(self.calls.get() + 1);
             assert!(self.calls.get() < 10_000, "the watch loop spun");
-            let limit = (self.elapsed.get() + wait).min(self.horizon);
+            let limit = wait.map_or(self.horizon, |w| (self.elapsed.get() + w).min(self.horizon));
             let due = self
                 .script
                 .borrow()
@@ -5729,7 +5759,7 @@ mod tests {
     #[test]
     fn adv_idle_loop_wakes_once_per_heartbeat() {
         let got = drive(&[], 100_000, Cfg::default());
-        assert_eq!(got.wakes, 3, "30 s, 60 s and 90 s");
+        assert_eq!(got.wakes, 0, "idle loop has no periodic heartbeat");
         assert!(got.emits.is_empty());
     }
 
@@ -6015,7 +6045,7 @@ mod tests {
 
     #[test]
     fn an_idle_loop_waits_for_its_heartbeat() {
-        assert_eq!(next_wait(&plan(Instant::now())), IDLE_HEARTBEAT);
+        assert_eq!(next_wait(&plan(Instant::now())), None);
     }
 
     #[test]
@@ -6023,7 +6053,7 @@ mod tests {
         let now = Instant::now();
         let mut p = plan(now);
         p.dead_misses = 1;
-        assert_eq!(next_wait(&p), DEAD_RECHECK);
+        assert_eq!(next_wait(&p), Some(DEAD_RECHECK));
     }
 
     #[test]
@@ -6032,14 +6062,17 @@ mod tests {
         let mut p = plan(now);
         p.pending = true;
         p.first_pending = Some(now);
-        assert_eq!(next_wait(&p), DEBOUNCE_QUIET);
+        assert_eq!(next_wait(&p), Some(DEBOUNCE_QUIET));
         p.last_event = now - Duration::from_millis(150);
-        assert_eq!(next_wait(&p), DEBOUNCE_QUIET - Duration::from_millis(150));
+        assert_eq!(
+            next_wait(&p),
+            Some(DEBOUNCE_QUIET - Duration::from_millis(150))
+        );
         // Quiet already: due now, not later.
         p.last_event = now - DEBOUNCE_QUIET;
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
         p.last_event = now - DEBOUNCE_QUIET - Duration::from_secs(5);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6049,9 +6082,9 @@ mod tests {
         p.pending = true;
         p.last_event = now - Duration::from_millis(10);
         p.first_pending = Some(now - DEBOUNCE_MAX_WAIT + Duration::from_millis(100));
-        assert_eq!(next_wait(&p), Duration::from_millis(100));
+        assert_eq!(next_wait(&p), Some(Duration::from_millis(100)));
         p.first_pending = Some(now - DEBOUNCE_MAX_WAIT);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     /// Without this the loop would be told "due now" by the quiet rule and
@@ -6064,9 +6097,12 @@ mod tests {
         p.first_pending = Some(now - Duration::from_secs(1));
         p.last_event = now - DEBOUNCE_QUIET;
         p.last_scan = Some(now - Duration::from_millis(500));
-        assert_eq!(next_wait(&p), SCAN_COALESCE - Duration::from_millis(500));
+        assert_eq!(
+            next_wait(&p),
+            Some(SCAN_COALESCE - Duration::from_millis(500))
+        );
         p.last_scan = Some(now - SCAN_COALESCE);
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6086,7 +6122,7 @@ mod tests {
             p.last_event = now - Duration::from_millis(quiet_for);
             p.first_pending = Some(now - Duration::from_millis(pending_for));
             p.last_scan = scanned_ago.map(|ms| now - Duration::from_millis(ms));
-            let wait = next_wait(&p);
+            let wait = next_wait(&p).expect("pending refresh must have a deadline");
             let due =
                 |at: Instant| scan_is_due(true, p.last_event, p.first_pending, p.last_scan, at);
             assert!(
@@ -6107,11 +6143,11 @@ mod tests {
         let now = Instant::now();
         let mut p = plan(now);
         p.rules_retry_at = Some(now + Duration::from_secs(5));
-        assert_eq!(next_wait(&p), Duration::from_secs(5));
+        assert_eq!(next_wait(&p), Some(Duration::from_secs(5)));
         p.rules_retry_at = Some(now + Duration::from_secs(90));
-        assert_eq!(next_wait(&p), IDLE_HEARTBEAT);
+        assert_eq!(next_wait(&p), Some(Duration::from_secs(90)));
         p.rules_retry_at = Some(now - Duration::from_secs(1));
-        assert_eq!(next_wait(&p), Duration::ZERO);
+        assert_eq!(next_wait(&p), Some(Duration::ZERO));
     }
 
     #[test]
@@ -6123,7 +6159,7 @@ mod tests {
         p.first_pending = Some(now);
         p.last_event = now - Duration::from_millis(350);
         p.rules_retry_at = Some(now + Duration::from_secs(1));
-        assert_eq!(next_wait(&p), Duration::from_millis(50));
+        assert_eq!(next_wait(&p), Some(Duration::from_millis(50)));
     }
 
     #[test]
@@ -6172,15 +6208,12 @@ mod tests {
         }
     }
 
-    /// The rule per platform, with its reason: FSEvents is recursive in the
-    /// kernel and the backend's `NonRecursive` mode only discards nested paths
-    /// in user space; inotify and ReadDirectoryChangesW pay for recursion.
+    /// Cross-platform scoped recursive watching: macOS (FSEvents), Windows
+    /// (ReadDirectoryChangesW), and Linux (budgeted inotify with fallback) all
+    /// default to recursive root watching.
     #[test]
     fn the_root_is_watched_recursively_only_where_the_kernel_already_is() {
-        assert_eq!(
-            filter::ROOT_WATCH_MODE == notify::RecursiveMode::Recursive,
-            cfg!(target_os = "macos")
-        );
+        assert_eq!(filter::ROOT_WATCH_MODE, notify::RecursiveMode::Recursive);
     }
 
     /// Before this change the root watch dropped every path below the top
@@ -7060,13 +7093,13 @@ mod tests {
             fn recv(
                 &self,
                 _watcher: &RepoFileWatcher,
-                wait: Duration,
+                wait: Option<Duration>,
             ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>
             {
                 if !self.sent.replace(true) {
                     return Ok(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
                 }
-                let next = self.elapsed.get() + wait;
+                let next = wait.map_or(Duration::from_millis(2_000), |w| self.elapsed.get() + w);
                 self.elapsed.set(next);
                 if next >= Duration::from_millis(2_000) {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
