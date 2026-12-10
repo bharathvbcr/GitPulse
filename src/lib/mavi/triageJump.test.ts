@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nextNeedsYouThread, stepRailThreadKey } from "./triageJump";
+import { classifyRailKeyAction, nextNeedsYouThread, stepRailThreadKey } from "./triageJump";
 import type { ThreadRecord, ThreadStatus } from "./threads";
 
 function rec(key: string, lastActivityAt: number): ThreadRecord {
@@ -47,10 +47,59 @@ describe("stepRailThreadKey", () => {
   it("steps cleanly up and down clamped to the visible rail list", () => {
     const keys = ["t1", "t2", "t3"];
     expect(stepRailThreadKey(keys, null, 1)).toBe("t1");
+    expect(stepRailThreadKey(keys, null, -1)).toBe("t3");
+    expect(stepRailThreadKey(keys, "missing", 1)).toBe("t1");
+    expect(stepRailThreadKey(keys, "missing", -1)).toBe("t3");
     expect(stepRailThreadKey(keys, "t1", 1)).toBe("t2");
     expect(stepRailThreadKey(keys, "t3", 1)).toBe("t3");
     expect(stepRailThreadKey(keys, "t2", -1)).toBe("t1");
     expect(stepRailThreadKey(keys, "t1", -1)).toBe("t1");
     expect(stepRailThreadKey([], "t1", 1)).toBeNull();
+  });
+});
+
+describe("classifyRailKeyAction", () => {
+  const base = {
+    renaming: false,
+    isInput: false,
+    targetThreadKey: null as string | null,
+    flatKeys: ["t1", "t2", "t3"],
+    focusedKey: "t1",
+    openKey: "t2",
+  };
+
+  it("moves focus with ArrowDown, ArrowUp, j, and k", () => {
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown" })).toEqual({ kind: "focus", key: "t2" });
+    expect(classifyRailKeyAction({ ...base, key: "j" })).toEqual({ kind: "focus", key: "t2" });
+    expect(classifyRailKeyAction({ ...base, key: "J" })).toEqual({ kind: "focus", key: "t2" });
+    expect(classifyRailKeyAction({ ...base, focusedKey: "t2", key: "ArrowUp" })).toEqual({ kind: "focus", key: "t1" });
+    expect(classifyRailKeyAction({ ...base, focusedKey: "t2", key: "k" })).toEqual({ kind: "focus", key: "t1" });
+    expect(classifyRailKeyAction({ ...base, focusedKey: null, key: "ArrowDown" })).toEqual({ kind: "focus", key: "t3" });
+  });
+
+  it("ignores j/k inside inputs but allows ArrowDown/ArrowUp", () => {
+    expect(classifyRailKeyAction({ ...base, isInput: true, key: "j" })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, isInput: true, key: "k" })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, isInput: true, key: "ArrowDown" })).toEqual({ kind: "focus", key: "t2" });
+    expect(classifyRailKeyAction({ ...base, isInput: true, key: "Enter", targetThreadKey: "t1" })).toEqual({ kind: "none" });
+  });
+
+  it("opens a thread on Enter only when targetThreadKey matches a visible thread row", () => {
+    expect(classifyRailKeyAction({ ...base, key: "Enter", targetThreadKey: "t2" })).toEqual({ kind: "open", key: "t2" });
+    expect(classifyRailKeyAction({ ...base, key: "Enter", targetThreadKey: "missing" })).toEqual({ kind: "none" });
+    // Non-thread buttons (New, Clear filter, Split, Rename, Remove) have targetThreadKey === null
+    // and must NOT fall back to focusedKey or openKey.
+    expect(classifyRailKeyAction({ ...base, key: "Enter", targetThreadKey: null })).toEqual({ kind: "none" });
+  });
+
+  it("returns none when defaultPrevented, composing, renaming, modified, empty, or unrelated key", () => {
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", defaultPrevented: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", isComposing: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", renaming: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", metaKey: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", ctrlKey: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", altKey: true })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "ArrowDown", flatKeys: [] })).toEqual({ kind: "none" });
+    expect(classifyRailKeyAction({ ...base, key: "Space", targetThreadKey: "t1" })).toEqual({ kind: "none" });
   });
 });

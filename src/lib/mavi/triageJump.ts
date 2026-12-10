@@ -52,3 +52,66 @@ export function stepRailThreadKey(
   const nextIdx = Math.max(0, Math.min(flatKeys.length - 1, idx + delta));
   return flatKeys[nextIdx] ?? null;
 }
+
+export interface RailKeydownInput {
+  key: string;
+  defaultPrevented?: boolean;
+  isComposing?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  /** True while an inline thread rename input is open. */
+  renaming: boolean;
+  /** True when the event target is a text input, textarea, select, or contenteditable. */
+  isInput: boolean;
+  /** Thread key from `target.closest("[data-thread-key]")`, or null when focus is on a non-thread control. */
+  targetThreadKey: string | null;
+  flatKeys: readonly string[];
+  focusedKey: string | null;
+  openKey: string | null;
+}
+
+export type RailKeyAction =
+  | { kind: "none" }
+  | { kind: "focus"; key: string }
+  | { kind: "open"; key: string };
+
+/**
+ * Classifies a `keydown` event bubbling inside `MaviRail`.
+ *
+ * `ArrowDown`/`ArrowUp` (and `j`/`k` outside text inputs) step focus across
+ * visible thread rows. `Enter` opens a thread *only* when the event target is
+ * inside a `[data-thread-key]` row — never falling back to `focusedKey` or
+ * `openKey` — so pressing `Enter` on non-thread controls (New, Clear filter,
+ * Split, Rename, Remove) lets the button activate normally.
+ */
+export function classifyRailKeyAction(input: RailKeydownInput): RailKeyAction {
+  if (input.defaultPrevented || input.isComposing || input.renaming) {
+    return { kind: "none" };
+  }
+  if (input.metaKey || input.ctrlKey || input.altKey) {
+    return { kind: "none" };
+  }
+
+  const lower = input.key.toLowerCase();
+  const isDown = input.key === "ArrowDown" || (!input.isInput && lower === "j");
+  const isUp = input.key === "ArrowUp" || (!input.isInput && lower === "k");
+
+  if (isDown || isUp) {
+    if (input.flatKeys.length === 0) return { kind: "none" };
+    const nextKey = stepRailThreadKey(
+      input.flatKeys,
+      input.focusedKey ?? input.openKey,
+      isDown ? 1 : -1,
+    );
+    return nextKey ? { kind: "focus", key: nextKey } : { kind: "none" };
+  }
+
+  if (input.key === "Enter" && !input.isInput) {
+    if (input.targetThreadKey && input.flatKeys.includes(input.targetThreadKey)) {
+      return { kind: "open", key: input.targetThreadKey };
+    }
+  }
+
+  return { kind: "none" };
+}

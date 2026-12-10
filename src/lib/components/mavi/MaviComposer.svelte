@@ -32,6 +32,7 @@
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
@@ -177,6 +178,16 @@
   );
   let effectiveSelectedIndex = $derived(
     itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
+  );
+  const comboboxUid = $props.id();
+  const comboboxIds = createTriggerComboboxIds(comboboxUid);
+  let comboboxAttrs = $derived(
+    triggerComboboxAttrs({
+      uid: comboboxUid,
+      open: activeTrigger !== null,
+      itemCount,
+      activeIndex: effectiveSelectedIndex,
+    }),
   );
 
   let lastTriggerSignature = "";
@@ -574,6 +585,8 @@
     <div class="relative">
       <MaviTriggerMenu
         trigger={activeTrigger}
+        listboxId={comboboxIds.listboxId}
+        optionId={comboboxIds.optionId}
         commands={slashCommands}
         files={matchedFiles}
         {filesLoading}
@@ -625,6 +638,7 @@
           class="mavi-input {textClass} text-textPrimary"
           {placeholder}
           aria-label="Message to the agent"
+          {...comboboxAttrs}
           {disabled}
           onkeydown={onKeydown}
           onkeyup={syncCaret}

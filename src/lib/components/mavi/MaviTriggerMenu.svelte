@@ -24,6 +24,10 @@
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
   import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import { createTriggerComboboxIds } from "../../mavi/triggerCombobox";
+
+  const fallbackUid = $props.id();
+  const fallbackIds = createTriggerComboboxIds(fallbackUid);
 
   let {
     trigger,
@@ -34,6 +38,8 @@
     modelsLoading = false,
     selectedIndex,
     placement = "above",
+    listboxId = fallbackIds.listboxId,
+    optionId = fallbackIds.optionId,
     onSelectCommand,
     onSelectFile,
     onSelectAgentModel,
@@ -48,6 +54,8 @@
     modelsLoading?: boolean;
     selectedIndex: number;
     placement?: "above" | "below";
+    listboxId?: string;
+    optionId?: (index: number) => string;
     onSelectCommand: (cmd: SlashCommandItem) => void;
     onSelectFile: (path: string) => void;
     onSelectAgentModel: (opt: AgentModelOption) => void;
@@ -122,6 +130,7 @@
 
     <div
       bind:this={listEl}
+      id={listboxId}
       class="mavi-trigger-list"
       role="listbox"
       aria-label={categoryTitle}
@@ -134,6 +143,7 @@
             {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -167,6 +177,7 @@
             {@const parts = splitPath(path)}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}
@@ -195,6 +206,7 @@
           {#each agentModels as opt, i (opt.id)}
             <button
               type="button"
+              id={optionId(i)}
               role="option"
               aria-selected={i === selectedIndex}
               data-trigger-index={i}

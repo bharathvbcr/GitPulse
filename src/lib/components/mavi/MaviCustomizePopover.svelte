@@ -4,10 +4,6 @@
    * Mounts in the header on both the start page and active threads.
    */
   import { RotateCcw, SlidersHorizontal } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import {
@@ -20,25 +16,12 @@
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
   import Toggle from "../Toggle.svelte";
+  import MaviPopoverDialog from "./MaviPopoverDialog.svelte";
 
   const uid = $props.id();
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
   let triggerEl: HTMLButtonElement | undefined = $state();
-
-  const dismissal: PopoverOptions = $derived({
-    anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
-    inset: 8,
-    dismiss: {
-      inside: `[data-mavi-customize="${uid}"]`,
-      escape: "capture",
-      resize: true,
-    },
-    onDismiss: (reason) => {
-      open = false;
-      if (reason === "escape") restoreFocusTo(triggerEl);
-    },
-  });
 
   const WIDTH_OPTIONS: readonly { value: MaviChatWidth; label: string }[] = [
     { value: "compact", label: "Compact" },
@@ -92,20 +75,17 @@
     <SlidersHorizontal size={14} aria-hidden="true" />
   </button>
 
-  {#if open}
-    <div
-      use:portal={"body"}
-      use:popover={dismissal}
-      in:popupEnter
-      out:popoverExit
-      data-mavi-customize={uid}
-      data-testid="mavi-customize-popover"
-      class="mavi-customize-panel fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
-      role="dialog"
-      aria-label="Customize Mavi"
-    >
-      <div class="p-2.5 flex flex-col gap-3">
+  <MaviPopoverDialog
+    bind:open
+    anchor={triggerEl}
+    align="end"
+    inside={`[data-mavi-customize="${uid}"]`}
+    label="Customize Mavi"
+    testId="mavi-customize-popover"
+    widthClass="w-80"
+    maxHeight="min(82vh, 42rem)"
+  >
+    <div class="p-2.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2">
           <span class="text-xs font-semibold text-textPrimary">Customize</span>
           <button
@@ -266,14 +246,6 @@
             />
           </div>
         </div>
-      </div>
     </div>
-  {/if}
+  </MaviPopoverDialog>
 </div>
-
-<style>
-  .mavi-customize-panel {
-    max-height: min(82vh, 42rem);
-    overflow-y: auto;
-  }
-</style>

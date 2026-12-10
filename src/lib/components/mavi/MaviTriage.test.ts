@@ -1,9 +1,10 @@
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
 import MaviRail from "./MaviRail.svelte";
+import { classifyRailKeyAction } from "../../mavi/triageJump";
 import type { ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";
@@ -63,7 +64,7 @@ describe("MaviApproval keyboard triage", () => {
 });
 
 describe("MaviRail keyboard navigation", () => {
-  it("renders without crashing and binds j/k/Arrow/Enter handlers", () => {
+  it("renders without crashing and delegates key classification to classifyRailKeyAction", () => {
     const { body } = render(MaviRail, {
       props: {
         onNew: () => {},
@@ -73,12 +74,74 @@ describe("MaviRail keyboard navigation", () => {
     expect(body).toContain('aria-label="Mavi threads"');
 
     const source = readFileSync(new URL("./MaviRail.svelte", import.meta.url), "utf8");
-    expect(source).toContain("stepRailThreadKey");
-    expect(source).toContain('lower === "j"');
-    expect(source).toContain('lower === "k"');
-    expect(source).toContain('event.key === "ArrowDown"');
-    expect(source).toContain('event.key === "ArrowUp"');
-    expect(source).toContain('event.key === "Enter"');
+    expect(source).toContain("classifyRailKeyAction");
+    expect(source).toContain('target?.closest?.("[data-thread-key]")');
+    expect(source).not.toContain("focusedKey ??\n        maviStore.openKey");
+  });
+
+  it("never hijacks Enter on New, Clear filter, Split, Rename, or Remove buttons", () => {
+    const onOpen = vi.fn();
+    const flatKeys = ["thread-a", "thread-b"];
+
+    function simulateRailEnter(button: {
+      label: string;
+      threadKey: string | null;
+      activate: () => void;
+    }) {
+      const target = {
+        tagName: "BUTTON",
+        isContentEditable: false,
+        closest: (selector: string) =>
+          selector === "[data-thread-key]" && button.threadKey
+            ? { dataset: { threadKey: button.threadKey } }
+            : null,
+      };
+      const targetThreadKey =
+        target.closest("[data-thread-key]")?.dataset.threadKey ?? null;
+      const action = classifyRailKeyAction({
+        key: "Enter",
+        renaming: false,
+        isInput: false,
+        targetThreadKey,
+        flatKeys,
+        focusedKey: "thread-a",
+        openKey: "thread-b",
+      });
+      if (action.kind === "open") {
+        onOpen(action.key);
+      } else {
+        button.activate();
+      }
+      return action;
+    }
+
+    const nonThreadButtons = [
+      { label: "New", activate: vi.fn() },
+      { label: "Clear filter", activate: vi.fn() },
+      { label: "Split", activate: vi.fn() },
+      { label: "Rename", activate: vi.fn() },
+      { label: "Remove", activate: vi.fn() },
+    ];
+
+    for (const btn of nonThreadButtons) {
+      const action = simulateRailEnter({
+        label: btn.label,
+        threadKey: null,
+        activate: btn.activate,
+      });
+      expect(action, btn.label).toEqual({ kind: "none" });
+      expect(btn.activate, btn.label).toHaveBeenCalledTimes(1);
+    }
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Pressing Enter on an actual thread row button opens that thread.
+    const threadRowAction = simulateRailEnter({
+      label: "Thread A",
+      threadKey: "thread-a",
+      activate: vi.fn(),
+    });
+    expect(threadRowAction).toEqual({ kind: "open", key: "thread-a" });
+    expect(onOpen).toHaveBeenCalledWith("thread-a");
   });
 });
 

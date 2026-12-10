@@ -56,7 +56,9 @@
 
 <div class="mavi-hunks font-mono text-meta select-text" role="table" aria-label="Changes">
   {#each blocks.out as block, b (b)}
-    <div class="mavi-hunk-head px-2.5 py-1 text-micro text-textMuted" role="row">{block.header}</div>
+    <div class="mavi-hunk-head px-2.5 py-1 text-micro text-textMuted" role="row">
+      <span role="cell">{block.header}</span>
+    </div>
     {#each block.lines as line, i (i)}
       <div
         class="mavi-line flex"
@@ -72,14 +74,17 @@
           class="mavi-sign"
           class:text-ok={line.sign === "+"}
           class:text-danger={line.sign === "-"}
+          role="cell"
           aria-label={line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}
         >{line.sign}</span>
-        <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary">{line.text || " "}</span>
+        <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary" role="cell">{line.text || " "}</span>
       </div>
     {/each}
   {/each}
   {#if blocks.hidden > 0}
-    <div class="px-2.5 py-1.5 text-micro text-textMuted">{blocks.hidden} more lines not shown</div>
+    <div class="px-2.5 py-1.5 text-micro text-textMuted" role="row">
+      <span role="cell">{blocks.hidden} more lines not shown</span>
+    </div>
   {/if}
 </div>
 
