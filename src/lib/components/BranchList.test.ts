@@ -705,3 +705,14 @@ describe("BranchList keyboard reveal", () => {
     expect(body).not.toContain("viewportHeight");
   });
 });
+
+describe("BranchList compare routing", () => {
+  it("resolves branch tip OIDs (falling back to cmd_get_head_id) and routes to selectCompareDiff", () => {
+    const body = functionBody(source, "runCompare");
+    expect(body).toContain("resolveBranchCompareTargets(");
+    expect(body).toContain('invoke<string>("cmd_get_head_id"');
+    expect(body).toContain("toastStore.warning(resolved.reason)");
+    expect(body).toContain("repoStore.selectCompareDiff(resolved.from, resolved.to)");
+    expect(body).not.toContain("selectRangeDiff");
+  });
+});
