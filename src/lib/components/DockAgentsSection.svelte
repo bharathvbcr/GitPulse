@@ -21,6 +21,7 @@
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { sessionActivity } from "../terminal/sessionActivity";
   import {
     collectDockAttentionAndDone,
     dockRowSecondary,
@@ -93,9 +94,15 @@
       elsewhere.filter((row) => Boolean(row.done) && !row.attention).length,
   );
   const hasActivityTimestamp = $derived(
-    here.some((row) => typeof row.lastActivityAt === "number" && row.lastActivityAt > 0) ||
-      elsewhere.some((row) => typeof row.lastActivityAt === "number" && row.lastActivityAt > 0),
+    here.some((row) => Boolean(row.sessionId) || (typeof row.lastActivityAt === "number" && row.lastActivityAt > 0)) ||
+      elsewhere.some((row) => Boolean(row.sessionId) || (typeof row.lastActivityAt === "number" && row.lastActivityAt > 0)),
   );
+
+  function rowLastActivityAt(row: DockAgentRow, _tick: number = now): number | null {
+    const liveAt = row.sessionId ? sessionActivity.getLastOutputAt(row.sessionId) : null;
+    if (typeof liveAt === "number" && liveAt > 0) return liveAt;
+    return typeof row.lastActivityAt === "number" && row.lastActivityAt > 0 ? row.lastActivityAt : null;
+  }
 
   $effect(() => {
     if (!hasActivityTimestamp) return;
@@ -284,6 +291,7 @@
 {#snippet agentRow(row: DockAgentRow, onPick: (id: string) => void, isHere: boolean, showRepoLogo: boolean, preferCheckout: boolean)}
   {@const running = isDockAgentRunning(row)}
   {@const secondary = dockRowSecondary(row, preferCheckout)}
+  {@const lastAt = rowLastActivityAt(row, now)}
   <li>
     <button
       type="button"
@@ -350,8 +358,8 @@
           <CheckCircle2 size={12} class="text-ok shrink-0" aria-hidden="true" data-testid="dock-agent-done" />
         {/if}
         <span class="shrink-0 text-micro {row.status ? row.status.cls : 'text-textMuted'}" data-testid="dock-agent-status">{row.status ? row.status.label : "Idle"}</span>
-        {#if typeof row.lastActivityAt === "number" && row.lastActivityAt > 0}
-          <span class="shrink-0 tabular-nums text-micro text-textMuted" data-testid="dock-agent-age">{formatAge(row.lastActivityAt, now)}</span>
+        {#if lastAt !== null}
+          <span class="shrink-0 tabular-nums text-micro text-textMuted" data-testid="dock-agent-age">{formatAge(lastAt, now)}</span>
         {/if}
       </span>
       <ArrowRight size={12} class="shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
@@ -609,6 +617,7 @@
                 {@const trayRepoPath = row.repoPath?.trim() || (item.isHere ? currentRepoPath : "") || ""}
                 {@const trayRepoName = row.repoName?.trim() || (item.isHere ? currentRepoName : "") || undefined}
                 {@const trayContext = trayRowContext(row, item.isHere)}
+                {@const lastAt = rowLastActivityAt(row, now)}
                 <li>
                   <button
                     type="button"
@@ -658,10 +667,10 @@
                         <span class="truncate text-micro text-textMuted">{row.attentionDetail}</span>
                       {/if}
                     </span>
-                    {#if typeof row.lastActivityAt === "number" && row.lastActivityAt > 0}
-                      <span class="ml-auto shrink-0 tabular-nums text-micro text-textMuted">{formatAge(row.lastActivityAt, now)}</span>
+                    {#if lastAt !== null}
+                      <span class="ml-auto shrink-0 tabular-nums text-micro text-textMuted">{formatAge(lastAt, now)}</span>
                     {/if}
-                    <ArrowRight size={12} class="{typeof row.lastActivityAt === 'number' && row.lastActivityAt > 0 ? '' : 'ml-auto'} shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
+                    <ArrowRight size={12} class="{lastAt !== null ? '' : 'ml-auto'} shrink-0 text-textMuted opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
                   </button>
                 </li>
               {/each}
