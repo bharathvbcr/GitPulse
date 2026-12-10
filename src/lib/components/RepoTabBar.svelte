@@ -1655,7 +1655,6 @@
   {@const member = memberOf(info, current)}
   {@const colorInfo = tabColorInfo(current)}
   {@const dropHere = dropTarget?.unit === `stack:${info.key}`}
-  {@const switcherOpen = stackMenu?.key === info.key}
   <!-- One header for every checkout of a repository. Folded, it is a tab for
        the checkout it shows plus a switcher for the rest; unfolded, it is a
        label in front of the checkouts' own tabs. -->
