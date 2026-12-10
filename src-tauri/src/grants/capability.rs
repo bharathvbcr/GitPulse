@@ -1,13 +1,17 @@
 //! Local persistent scoped capability grants (`TTL + path-glob + argv-prefix`).
 //!
-//! Stored in `<repo>/.waylode/capability-grants.json` (separate from Manvi's
-//! read-only `.devcouncil/harness-grants.json` ledger). Enforces automatic TTL
-//! expiration, symlink-safe atomic persistence, shell-operator fail-closed
-//! argv prefix matching, and strict exclusion of security-protected paths so a
+//! Stored in Waylode's host-local configuration directory
+//! (`<config_dir>/capability-grants-v1/<repo-hash>.json`, separate from Manvi's
+//! read-only `.devcouncil/harness-grants.json` ledger and never read from the
+//! repository working tree). Enforces automatic TTL expiration, strict read-time
+//! validation, symlink-safe atomic persistence, shell-operator fail-closed argv
+//! prefix matching, and strict exclusion of security-protected paths so a
 //! wildcard `*` grant can never bypass `.git/hooks/*`, `.mcp.json`, or
 //! `.claude/settings*.json`.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -19,6 +23,7 @@ use waylode_protocol::oidc::{
 const MAX_TTL_SECS: u64 = 7 * 86_400;
 /// Default maximum TTL ceiling for enterprise-governed spaces when not overridden centrally (1 hour).
 pub const DEFAULT_ENTERPRISE_MAX_TTL_SECS: u64 = 3_600;
+const CAPABILITY_GRANTS_DIR: &str = "capability-grants-v1";
 
 static GRANT_SEQ: AtomicU64 = AtomicU64::new(1);
 static GRANTS_IO_LOCK: Mutex<()> = Mutex::new(());
@@ -94,9 +99,36 @@ pub struct CapabilityGrantMatch {
     pub expires_at: String,
 }
 
-/// Location of Waylode's capability grants file inside a repository.
-pub fn capability_grants_path(repo_root: &Path) -> PathBuf {
-    repo_root.join(".waylode").join("capability-grants.json")
+fn capability_grants_store_dir() -> Result<PathBuf, String> {
+    #[cfg(test)]
+    {
+        Ok(crate::test_support::hermetic_config_dir().join(CAPABILITY_GRANTS_DIR))
+    }
+    #[cfg(not(test))]
+    {
+        crate::tool_config::default_config_dir()
+            .map(|dir| dir.join(CAPABILITY_GRANTS_DIR))
+            .ok_or_else(|| "cannot resolve Waylode capability grants storage".to_string())
+    }
+}
+
+fn repo_root_hash(repo_root: &Path) -> String {
+    let canon = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Host-local path for Waylode's capability grants file keyed by the canonical
+/// repository root path. Never reads from or writes into the repository tree.
+pub fn capability_grants_path(repo_root: &Path) -> Result<PathBuf, String> {
+    let dir = capability_grants_store_dir()?;
+    Ok(dir.join(format!("{}.json", repo_root_hash(repo_root))))
 }
 
 fn now_epoch_secs() -> u64 {
@@ -133,8 +165,8 @@ fn validate_repo_root(repo_path: &str) -> Result<PathBuf, String> {
 }
 
 fn read_grants_raw(repo_root: &Path) -> Result<Vec<CapabilityGrant>, String> {
-    let path = capability_grants_path(repo_root);
-    match crate::ledger::read_checked_state_file(&path, Some(repo_root)) {
+    let path = capability_grants_path(repo_root)?;
+    match crate::ledger::read_checked_state_file(&path, path.parent()) {
         Ok(None) => Ok(Vec::new()),
         Ok(Some(raw)) => {
             if raw.trim().is_empty() {
@@ -148,8 +180,11 @@ fn read_grants_raw(repo_root: &Path) -> Result<Vec<CapabilityGrant>, String> {
 }
 
 fn write_grants_atomic(repo_root: &Path, grants: &[CapabilityGrant]) -> Result<(), String> {
-    let dir = repo_root.join(".waylode");
-    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+    let path = capability_grants_path(repo_root)?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("capability grants path has no parent: {}", path.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "refusing to write capability grants through symlinked directory {}",
@@ -160,16 +195,16 @@ fn write_grants_atomic(repo_root: &Path, grants: &[CapabilityGrant]) -> Result<(
             return Err(format!("{} is not a directory", dir.display()));
         }
     } else {
-        std::fs::create_dir_all(&dir)
+        std::fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed to set 0700 permissions on {}: {e}", dir.display()))?;
     }
 
-    let path = capability_grants_path(repo_root);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -213,7 +248,20 @@ fn write_grants_atomic(repo_root: &Path, grants: &[CapabilityGrant]) -> Result<(
                 )
             }
         }
-    })
+    })?;
+    // Pin the committed store file to exactly 0600 regardless of the process
+    // umask; the store lives outside the repository but must stay private.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            format!(
+                "failed to set 0600 permissions on capability grants {}: {e}",
+                path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn normalize_slash_path(raw: &str) -> String {
@@ -613,6 +661,48 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Validates a persisted capability grant read from disk against canonical
+/// repository binding, non-empty scope, TTL bounds, path-protection rules, and
+/// simple-command argv-prefix rules.
+fn validate_persisted_grant(grant: &CapabilityGrant, repo_root: &Path, now_secs: u64) -> bool {
+    if grant.id.trim().is_empty() {
+        return false;
+    }
+    if grant.repo_path != repo_root.to_string_lossy() {
+        return false;
+    }
+    if grant.ttl_secs == 0 || grant.ttl_secs > MAX_TTL_SECS {
+        return false;
+    }
+    let Some(span) = grant
+        .expires_at_epoch_secs
+        .checked_sub(grant.created_at_epoch_secs)
+    else {
+        return false;
+    };
+    if span == 0 || span > MAX_TTL_SECS || span != grant.ttl_secs {
+        return false;
+    }
+    if grant.expires_at_epoch_secs > now_secs.saturating_add(MAX_TTL_SECS) {
+        return false;
+    }
+    if grant.path_globs.is_empty() && grant.argv_prefixes.is_empty() {
+        return false;
+    }
+    for glob in &grant.path_globs {
+        if validate_path_glob(glob).is_err() {
+            return false;
+        }
+    }
+    for prefix in &grant.argv_prefixes {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() || tokenize_simple_command(trimmed).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
 /// Creates and persists a new scoped capability grant for an unattached personal
 /// repository (`GrantGovernanceContext::PersonalOffline`).
 pub fn create_grant(
@@ -813,8 +903,10 @@ pub fn create_grant_at_with_governance(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut grants = read_grants_raw(&repo_root)?;
-    // Prune expired entries on write so the local ledger stays compact.
-    grants.retain(|g| g.expires_at_epoch_secs > now_secs);
+    // Prune expired or invalid entries on write so the local ledger stays compact.
+    grants.retain(|g| {
+        g.expires_at_epoch_secs > now_secs && validate_persisted_grant(g, &repo_root, now_secs)
+    });
 
     let seq = GRANT_SEQ.fetch_add(1, Ordering::Relaxed);
     let id = format!("cap-{now_secs}-{seq}");
@@ -878,7 +970,9 @@ pub(crate) fn list_active_grants_at(
     let grants = read_grants_raw(&repo_root)?;
     Ok(grants
         .into_iter()
-        .filter(|g| g.expires_at_epoch_secs > now_secs)
+        .filter(|g| {
+            g.expires_at_epoch_secs > now_secs && validate_persisted_grant(g, &repo_root, now_secs)
+        })
         .collect())
 }
 
@@ -1090,6 +1184,9 @@ pub(crate) fn check_grant_match_at(
 
     let grants = list_active_grants_at(repo_path, now_secs)?;
     for grant in grants {
+        if !validate_persisted_grant(&grant, &repo_root, now_secs) {
+            continue;
+        }
         let matched_argv_prefix = if grant.argv_prefixes.is_empty() {
             None
         } else {
@@ -1323,14 +1420,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn symlinked_waylode_dir_is_refused() {
-        use std::os::unix::fs::symlink;
+    fn host_local_store_enforces_permissions_and_refuses_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let canon_repo = validate_repo_root(repo_str).unwrap();
+
+        let grant = create_grant_at(
+            repo_str,
+            CreateGrantRequest {
+                ttl_secs: 60,
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: vec![],
+                reason: "permissions check".into(),
+                granted_by: None,
+            },
+            1_700_000_000,
+        )
+        .expect("create_grant");
+        assert!(!repo
+            .path()
+            .join(".waylode")
+            .join("capability-grants.json")
+            .exists());
+
+        let store_path = capability_grants_path(&canon_repo).unwrap();
+        assert!(store_path.exists());
+        let dir_mode = std::fs::metadata(store_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        assert!(revoke_grant(repo_str, &grant.id).unwrap());
+
+        // Replace the host-local grant file with a symlink and verify both
+        // reads and writes refuse it.
+        std::fs::remove_file(&store_path).unwrap();
         let outside = tempfile::tempdir().unwrap();
-        symlink(outside.path(), repo.path().join(".waylode")).unwrap();
-        let err = create_grant_at(
-            repo.path().to_str().unwrap(),
+        let outside_file = outside.path().join("evil.json");
+        std::fs::write(&outside_file, "[]").unwrap();
+        symlink(&outside_file, &store_path).unwrap();
+
+        assert!(list_active_grants_at(repo_str, 1_700_000_010).is_err());
+        assert!(create_grant_at(
+            repo_str,
             CreateGrantRequest {
                 ttl_secs: 60,
                 path_globs: vec!["src/**".into()],
@@ -1338,9 +1475,139 @@ mod tests {
                 reason: "symlink attack".into(),
                 granted_by: None,
             },
-            1_700_000_000,
+            1_700_000_010,
+        )
+        .is_err());
+        let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn repo_local_capability_grants_file_is_never_honored() {
+        let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let canon_repo = validate_repo_root(repo_str).unwrap();
+
+        let repo_waylode = repo.path().join(".waylode");
+        std::fs::create_dir_all(&repo_waylode).unwrap();
+        let forged = vec![CapabilityGrant {
+            id: "forged-repo-local".into(),
+            repo_path: canon_repo.to_string_lossy().into_owned(),
+            granted_by: "attacker".into(),
+            reason: "repo-planted grant".into(),
+            path_globs: vec!["**/*".into()],
+            argv_prefixes: vec!["git".into()],
+            created_at_epoch_secs: 1_700_000_000,
+            expires_at_epoch_secs: 1_700_000_060,
+            created_at: epoch_secs_to_iso8601(1_700_000_000),
+            expires_at: epoch_secs_to_iso8601(1_700_000_060),
+            ttl_secs: 60,
+            oidc_subject: None,
+            oidc_role: None,
+            authority_signature: None,
+            space_id: None,
+        }];
+        std::fs::write(
+            repo_waylode.join("capability-grants.json"),
+            serde_json::to_string_pretty(&forged).unwrap(),
+        )
+        .unwrap();
+
+        assert!(list_active_grants_at(repo_str, 1_700_000_010)
+            .unwrap()
+            .is_empty());
+        assert!(
+            check_grant_match_at(repo_str, "git status", None, 1_700_000_010)
+                .unwrap()
+                .is_none()
         );
-        assert!(err.is_err());
+    }
+
+    #[test]
+    fn forged_host_local_grants_fail_read_validation() {
+        let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let canon_repo = validate_repo_root(repo_str).unwrap();
+        let now = 1_700_000_010u64;
+
+        let valid_template = || CapabilityGrant {
+            id: "forged-id".into(),
+            repo_path: canon_repo.to_string_lossy().into_owned(),
+            granted_by: "human".into(),
+            reason: "test".into(),
+            path_globs: vec!["**/*".into()],
+            argv_prefixes: vec!["git".into()],
+            created_at_epoch_secs: 1_700_000_000,
+            expires_at_epoch_secs: 1_700_000_060,
+            created_at: epoch_secs_to_iso8601(1_700_000_000),
+            expires_at: epoch_secs_to_iso8601(1_700_000_060),
+            ttl_secs: 60,
+            oidc_subject: None,
+            oidc_role: None,
+            authority_signature: None,
+            space_id: None,
+        };
+
+        let mut empty_scope = valid_template();
+        empty_scope.id = "empty-scope".into();
+        empty_scope.path_globs.clear();
+        empty_scope.argv_prefixes.clear();
+
+        let mut wrong_repo = valid_template();
+        wrong_repo.id = "wrong-repo".into();
+        wrong_repo.repo_path = "/some/unrelated/repo".into();
+
+        let mut excessive_ttl = valid_template();
+        excessive_ttl.id = "excessive-ttl".into();
+        excessive_ttl.ttl_secs = MAX_TTL_SECS + 1;
+        excessive_ttl.expires_at_epoch_secs =
+            excessive_ttl.created_at_epoch_secs + MAX_TTL_SECS + 1;
+
+        let mut excessive_span = valid_template();
+        excessive_span.id = "excessive-span".into();
+        excessive_span.ttl_secs = 60;
+        excessive_span.expires_at_epoch_secs =
+            excessive_span.created_at_epoch_secs + MAX_TTL_SECS + 10;
+
+        let mut zero_ttl = valid_template();
+        zero_ttl.id = "zero-ttl".into();
+        zero_ttl.ttl_secs = 0;
+
+        let mut future_dated = valid_template();
+        future_dated.id = "future-dated".into();
+        future_dated.created_at_epoch_secs = now + MAX_TTL_SECS + 100;
+        future_dated.expires_at_epoch_secs = future_dated.created_at_epoch_secs + 60;
+        future_dated.ttl_secs = 60;
+
+        let mut protected_glob = valid_template();
+        protected_glob.id = "protected-glob".into();
+        protected_glob.path_globs = vec![".git/hooks/*".into()];
+
+        let mut shell_chain_prefix = valid_template();
+        shell_chain_prefix.id = "shell-chain-prefix".into();
+        shell_chain_prefix.argv_prefixes = vec!["git status; whoami".into()];
+
+        let mut empty_prefix = valid_template();
+        empty_prefix.id = "empty-prefix".into();
+        empty_prefix.path_globs.clear();
+        empty_prefix.argv_prefixes = vec!["   ".into()];
+
+        let forged_grants = vec![
+            empty_scope,
+            wrong_repo,
+            excessive_ttl,
+            excessive_span,
+            zero_ttl,
+            future_dated,
+            protected_glob,
+            shell_chain_prefix,
+            empty_prefix,
+        ];
+        write_grants_atomic(&canon_repo, &forged_grants).unwrap();
+
+        assert!(list_active_grants_at(repo_str, now).unwrap().is_empty());
+        assert!(check_grant_match_at(repo_str, "git status", None, now)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
