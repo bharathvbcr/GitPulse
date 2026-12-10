@@ -454,6 +454,7 @@ if(params.has("check")) {
     const selectedRow = () => scroller.querySelector(".bg-surfaceHover");
     const tree = document.querySelector('[role="region"][aria-label="Branches"]');
     tree.focus();
+    check("the Branches region can receive keyboard focus", document.activeElement === tree);
     // The scroll that reveals a row may animate, so "in view" is awaited with
     // a bound rather than read once: a row that never arrives is the failure.
     const arrives = async () => {
