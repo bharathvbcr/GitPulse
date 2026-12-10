@@ -998,6 +998,8 @@ impl Mailbox {
     }
 
     fn lock_session(&self, session_uuid: &str) -> Result<AdvisoryLock, MailboxError> {
+        #[cfg(test)]
+        test_counters::record_lock_session();
         self.ensure_root()?;
         let locks_dir = self.root.join(".locks");
         private_dir(&locks_dir)?;
@@ -1165,7 +1167,7 @@ impl Mailbox {
             let Ok(Some(_session_lock)) = self.try_lock_session(&name) else {
                 continue;
             };
-            self.expire_session(&name, &dir, now);
+            let _ = self.expire_session(&name, &dir, now);
             let empty = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_none());
             let old = std::fs::metadata(&dir)
                 .and_then(|m| m.modified())
@@ -1181,8 +1183,14 @@ impl Mailbox {
         }
     }
 
-    /// Removes what has outlived its time.
-    fn expire_session(&self, session_uuid: &str, dir: &Path, now: SystemTime) {
+    /// Removes what has outlived its time and returns every entry that survived.
+    fn expire_session(
+        &self,
+        session_uuid: &str,
+        dir: &Path,
+        now: SystemTime,
+    ) -> Vec<(String, SystemTime)> {
+        let mut surviving = Vec::new();
         for (name, modified) in regular_files(dir) {
             let ttl = if name.starts_with("p-") {
                 PENDING_TTL
@@ -1193,6 +1201,7 @@ impl Mailbox {
             } else if is_waiter_name(&name) {
                 WAITER_STALE
             } else {
+                surviving.push((name, modified));
                 continue;
             };
             if age(now, modified) > ttl && std::fs::remove_file(dir.join(&name)).is_ok() {
@@ -1202,8 +1211,11 @@ impl Mailbox {
                     }
                     self.remove_provenance(session_uuid, id);
                 }
+            } else {
+                surviving.push((name, modified));
             }
         }
+        surviving
     }
 
     /// Directory of the expired-delivery records, beside the session directories (it is not a
@@ -1414,8 +1426,7 @@ impl Mailbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.ensure_session(&key, now)?;
         let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        let files = regular_files(&dir);
+        let files = self.expire_session(&key, &dir, now);
         let overflow_notice = is_overflow_notice(request_id, &provenance);
         for (name, _) in &files {
             if let Some((kind, stamp, id)) = parse_message_name(name) {
@@ -1669,56 +1680,65 @@ impl Mailbox {
     where
         F: Fn(&EnvelopeProvenance) -> bool,
     {
+        self.claim_batch_reporting_refused_snapshot(session, max_items, now, accept)
+            .map(|(claimed, refused)| (claimed, !refused.is_empty()))
+    }
+
+    /// [`Self::try_claim_batch_filtered`] that also returns the sorted `(name, modified)` list of
+    /// pending `p-*` files refused by `accept` under the same session lock.
+    fn claim_batch_reporting_refused_snapshot<F>(
+        &self,
+        session: &str,
+        max_items: usize,
+        now: SystemTime,
+        accept: F,
+    ) -> Result<(Vec<ClaimedEnvelope>, PendingSnapshot), MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
         if max_items == 0 {
-            return Ok((Vec::new(), false));
+            return Ok((Vec::new(), Vec::new()));
         }
         let key = session_key(session)?;
         let dir = self.root.join(&key);
         match std::fs::symlink_metadata(&dir) {
             Ok(_) => private_dir(&dir)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), Vec::new()));
+            }
             Err(e) => return Err(io("could not look at the session's mailbox", &e)),
         }
         let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        let mut pending: Vec<String> = regular_files(&dir)
+        let mut pending: Vec<(String, SystemTime)> = self
+            .expire_session(&key, &dir, now)
             .into_iter()
-            .map(|(name, _)| name)
-            .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
+            .filter(|(name, _)| name.starts_with("p-") && parse_message_name(name).is_some())
             .collect();
-        pending.sort();
+        pending.sort_by(|a, b| a.0.cmp(&b.0));
         let mut claimed_batch = Vec::new();
-        let mut refused = false;
-        for name in pending {
+        let mut refused_pending = Vec::new();
+        for (name, modified) in pending {
             if claimed_batch.len() >= max_items {
                 break;
             }
-            if let Some((_, _, id)) = parse_message_name(&name) {
-                if let (Ok(text), Ok(prov)) = (
-                    read_message(&dir.join(&name)),
-                    self.read_provenance(&key, id),
-                ) {
-                    let (effective, _) = self.authenticate_provenance(&key, id, &text, prov);
-                    if !accept(&effective) {
-                        refused = true;
-                        continue;
-                    }
-                }
-            }
-            if !rename_to_claimed(&dir, &name, now)? {
+            let Some((_, created_at_ms, id)) = parse_message_name(&name) else {
                 continue;
-            }
-            let claimed = format!("c-{}", &name[2..]);
-            let (created_at_ms, id) = parse_message_name(&claimed)
-                .map(|(_, stamp, id)| (stamp, id.to_owned()))
-                .unwrap_or_default();
+            };
+            let id = id.to_owned();
             match (
-                read_message(&dir.join(&claimed)),
+                read_message(&dir.join(&name)),
                 self.read_provenance(&key, &id),
             ) {
                 (Ok(text), Ok(provenance)) => {
                     let (provenance, human_verified) =
                         self.authenticate_provenance(&key, &id, &text, provenance);
+                    if !accept(&provenance) {
+                        refused_pending.push((name, modified));
+                        continue;
+                    }
+                    if !rename_to_claimed(&dir, &name, now)? {
+                        continue;
+                    }
                     claimed_batch.push(ClaimedEnvelope {
                         claim: Claim {
                             request_id: id,
@@ -1730,13 +1750,17 @@ impl Mailbox {
                     });
                 }
                 (Err(error), _) | (_, Err(error)) => {
+                    if !rename_to_claimed(&dir, &name, now)? {
+                        continue;
+                    }
                     log::warn!(target: "mailbox", "dropped an unreadable envelope: {error}");
+                    let claimed = format!("c-{}", &name[2..]);
                     let _ = std::fs::remove_file(dir.join(&claimed));
                     self.remove_provenance(&key, &id);
                 }
             }
         }
-        Ok((claimed_batch, refused))
+        Ok((claimed_batch, refused_pending))
     }
 
     /// Non-destructively reads up to `max_items` oldest pending envelopes
@@ -1783,8 +1807,8 @@ impl Mailbox {
             Err(e) => return Err(io("could not look at the session's mailbox", &e)),
         }
         let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        let mut pending: Vec<String> = regular_files(&dir)
+        let mut pending: Vec<String> = self
+            .expire_session(&key, &dir, now)
             .into_iter()
             .map(|(name, _)| name)
             .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
@@ -1887,8 +1911,7 @@ impl Mailbox {
             Err(e) => return Err(io("could not look at the session's mailbox", &e)),
         }
         let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        for (name, _) in regular_files(&dir) {
+        for (name, _) in self.expire_session(&key, &dir, now) {
             if let Some(('p', _, id)) = parse_message_name(&name) {
                 if id == request_id {
                     return rename_to_claimed(&dir, &name, now);
@@ -1931,8 +1954,8 @@ impl Mailbox {
             Err(e) => return Err(io("could not look at the session's mailbox", &e)),
         }
         let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        let mut pending: Vec<String> = regular_files(&dir)
+        let mut pending: Vec<String> = self
+            .expire_session(&key, &dir, now)
             .into_iter()
             .map(|(name, _)| name)
             .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
@@ -2164,8 +2187,10 @@ impl Mailbox {
     fn live_waiters(&self, now: SystemTime) -> Vec<(String, String)> {
         let mut found = Vec::new();
         for session in self.session_names() {
-            for (name, modified) in regular_files(&self.root.join(&session)) {
-                if is_waiter_name(&name) && age(now, modified) <= WAITER_STALE {
+            for (name, modified) in
+                regular_files_matching(&self.root.join(&session), is_waiter_name)
+            {
+                if age(now, modified) <= WAITER_STALE {
                     found.push((session.clone(), name));
                 }
             }
@@ -2256,18 +2281,35 @@ impl Mailbox {
             Err(other) => return Err(other),
         };
         let mut last_beat = Instant::now();
+        let mut last_refused_pending: Option<PendingSnapshot> = None;
         loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
-            }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
-            }
+            let now = SystemTime::now();
+            let pending_snapshot = match waiter.poll_state(now)? {
+                WaiterPoll::Displaced(reason) => return Ok(EnvelopeWait::Declined(reason)),
+                WaiterPoll::Active { pending } => pending,
+            };
+            let refused = if pending_snapshot.is_empty() {
+                last_refused_pending = None;
+                false
+            } else if last_refused_pending.as_ref() == Some(&pending_snapshot)
+                && pending_snapshot
+                    .iter()
+                    .all(|(_, modified)| age(now, *modified) <= PENDING_TTL)
+            {
+                true
+            } else {
+                // One lock acquisition both claims the first acceptable envelope (skipping any
+                // `accept` refuses, such as a peer message at its hop limit) and records the
+                // refused ones still pending, so the two cannot disagree.
+                let (mut claimed, refused_pending) =
+                    self.claim_batch_reporting_refused_snapshot(&key, 1, now, &accept)?;
+                if let Some(envelope) = claimed.pop() {
+                    return Ok(EnvelopeWait::Message(envelope));
+                }
+                let has_refused = !refused_pending.is_empty();
+                last_refused_pending = has_refused.then_some(refused_pending);
+                has_refused
+            };
             let spent = started.elapsed();
             if spent >= limit {
                 // Refused envelopes do not end the wait early (an acceptable one may still
@@ -2562,29 +2604,44 @@ impl Waiter {
         Ok(self.displaced_reason()?.is_some())
     }
 
-    /// Returns `Some(reason)` when either a newer user turn bumped `turn_epoch`
-    /// on this session or [`MAX_WAITERS_PER_SESSION`] newer waiters arrived.
+    #[cfg(test)]
     fn displaced_reason(&mut self) -> Result<Option<String>, MailboxError> {
+        Ok(match self.poll_state(SystemTime::now())? {
+            WaiterPoll::Displaced(reason) => Some(reason),
+            WaiterPoll::Active { .. } => None,
+        })
+    }
+
+    /// Checks whether a newer turn or newer waiters displaced this waiter, while
+    /// collecting the sorted `p-*` `(name, modified)` snapshot from the same
+    /// directory scan.
+    fn poll_state(&mut self, now: SystemTime) -> Result<WaiterPoll, MailboxError> {
         if !self.session_uuid.is_empty() {
             let current_epoch = self
                 .mailbox
                 .read_u64_counter(".epochs", &self.session_uuid)?;
             if current_epoch > self.registered_epoch {
-                return Ok(Some(
+                return Ok(WaiterPoll::Displaced(
                     "a newer turn started on this session; prior stop waiter displaced.".into(),
                 ));
             }
         }
-        let now = SystemTime::now();
         let (mut newer, mut present) = (0, false);
-        for (name, modified) in regular_files(&self.dir) {
-            if !is_waiter_name(&name) || age(now, modified) > WAITER_STALE {
-                continue;
-            }
-            if name == self.name {
-                present = true;
-            } else if name > self.name {
-                newer += 1;
+        let mut pending = Vec::new();
+        for (name, modified) in regular_files_matching(&self.dir, |name| {
+            is_waiter_name(name) || (name.starts_with("p-") && parse_message_name(name).is_some())
+        }) {
+            if is_waiter_name(&name) {
+                if age(now, modified) > WAITER_STALE {
+                    continue;
+                }
+                if name == self.name {
+                    present = true;
+                } else if name > self.name {
+                    newer += 1;
+                }
+            } else {
+                pending.push((name, modified));
             }
         }
         if !present {
@@ -2599,11 +2656,12 @@ impl Waiter {
             }
         }
         if newer >= MAX_WAITERS_PER_SESSION {
-            Ok(Some(format!(
+            Ok(WaiterPoll::Displaced(format!(
                 "{MAX_WAITERS_PER_SESSION} newer hooks are waiting on this session."
             )))
         } else {
-            Ok(None)
+            pending.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(WaiterPoll::Active { pending })
         }
     }
 
@@ -2618,9 +2676,28 @@ impl Drop for Waiter {
     }
 }
 
+type PendingSnapshot = Vec<(String, SystemTime)>;
+
+enum WaiterPoll {
+    Displaced(String),
+    Active { pending: PendingSnapshot },
+}
+
 /// Regular files directly in `dir` with their modification times, at most
 /// [`SCAN_LIMIT`] entries looked at.
 fn regular_files(dir: &Path) -> Vec<(String, SystemTime)> {
+    #[cfg(test)]
+    test_counters::record_regular_files();
+    regular_files_matching(dir, |_| true)
+}
+
+/// Regular files directly in `dir` whose names satisfy `keep`, with their
+/// modification times, at most [`SCAN_LIMIT`] directory entries looked at.
+/// Entries rejected by `keep` skip `symlink_metadata` and privacy checks.
+fn regular_files_matching(
+    dir: &Path,
+    mut keep: impl FnMut(&str) -> bool,
+) -> Vec<(String, SystemTime)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -2629,6 +2706,9 @@ fn regular_files(dir: &Path) -> Vec<(String, SystemTime)> {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if !keep(&name) {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -2765,6 +2845,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), MailboxError> {
 /// Reads one message through a descriptor that is checked, not through a path
 /// that was: a regular file this user owns, no larger than a message can be.
 fn read_message(path: &Path) -> Result<String, MailboxError> {
+    #[cfg(test)]
+    test_counters::record_read_message();
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2795,6 +2877,50 @@ fn read_message(path: &Path) -> Result<String, MailboxError> {
         .map_err(|e| io("could not read a message", &e))?;
     validate_message(&text)?;
     Ok(text)
+}
+
+#[cfg(test)]
+mod test_counters {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        static REGULAR_FILES_CALLS: AtomicUsize = const { AtomicUsize::new(0) };
+        static READ_MESSAGE_CALLS: AtomicUsize = const { AtomicUsize::new(0) };
+        static LOCK_SESSION_CALLS: AtomicUsize = const { AtomicUsize::new(0) };
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub(super) struct CounterSnapshot {
+        pub(super) regular_files: usize,
+        pub(super) read_message: usize,
+        pub(super) lock_session: usize,
+    }
+
+    pub(super) fn reset() {
+        REGULAR_FILES_CALLS.with(|c| c.store(0, Ordering::SeqCst));
+        READ_MESSAGE_CALLS.with(|c| c.store(0, Ordering::SeqCst));
+        LOCK_SESSION_CALLS.with(|c| c.store(0, Ordering::SeqCst));
+    }
+
+    pub(super) fn snapshot() -> CounterSnapshot {
+        CounterSnapshot {
+            regular_files: REGULAR_FILES_CALLS.with(|c| c.load(Ordering::SeqCst)),
+            read_message: READ_MESSAGE_CALLS.with(|c| c.load(Ordering::SeqCst)),
+            lock_session: LOCK_SESSION_CALLS.with(|c| c.load(Ordering::SeqCst)),
+        }
+    }
+
+    pub(super) fn record_regular_files() {
+        REGULAR_FILES_CALLS.with(|c| c.fetch_add(1, Ordering::SeqCst));
+    }
+
+    pub(super) fn record_read_message() {
+        READ_MESSAGE_CALLS.with(|c| c.fetch_add(1, Ordering::SeqCst));
+    }
+
+    pub(super) fn record_lock_session() {
+        LOCK_SESSION_CALLS.with(|c| c.fetch_add(1, Ordering::SeqCst));
+    }
 }
 
 #[cfg(test)]

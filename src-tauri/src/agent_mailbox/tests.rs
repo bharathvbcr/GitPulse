@@ -2210,3 +2210,363 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+struct SpyHumanVerifier {
+    calls: Arc<AtomicUsize>,
+    accept: bool,
+}
+
+impl HumanIssuanceVerifier for SpyHumanVerifier {
+    fn verify_human_issuance(
+        &self,
+        _root: &Path,
+        _session_uuid: &str,
+        _request_id: &str,
+        _text_sha256: &str,
+    ) -> bool {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.accept
+    }
+}
+
+#[test]
+fn claim_batch_reporting_refused_scans_reads_and_verifies_once_per_accepted_human_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let verifier = Arc::new(SpyHumanVerifier {
+        calls: Arc::clone(&verify_calls),
+        accept: true,
+    });
+    let mailbox = Mailbox::with_verifier(dir.path().join("agent-mailbox"), verifier);
+    let now = SystemTime::now();
+
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "human-1",
+            "please deploy",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+
+    test_counters::reset();
+    verify_calls.store(0, Ordering::SeqCst);
+    let (claimed, refused) = mailbox
+        .claim_batch_reporting_refused(SESSION, 1, now, |_| true)
+        .unwrap();
+    let counts = test_counters::snapshot();
+    assert_eq!(claimed.len(), 1);
+    assert!(!refused);
+    assert!(claimed[0].human_verified);
+    assert_eq!(claimed[0].claim.text, "please deploy");
+    assert_eq!(counts.regular_files, 1, "expire_session should be reused");
+    assert_eq!(counts.read_message, 1, "accepted envelope read once");
+    assert_eq!(counts.lock_session, 1);
+    assert_eq!(
+        verify_calls.load(Ordering::SeqCst),
+        1,
+        "HumanConfirmed envelope verified once"
+    );
+
+    // Corrupt/missing-provenance envelope is dropped and does not block a readable one behind it.
+    let session_dir = mailbox.root.join(SESSION);
+    let corrupt_name = format!("p-{:013}-corrupt.msg", millis(now) + 1);
+    write_private(&session_dir.join(&corrupt_name), b"orphan payload").unwrap();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "human-2",
+            "second message",
+            EnvelopeProvenance::HumanConfirmed,
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+
+    test_counters::reset();
+    verify_calls.store(0, Ordering::SeqCst);
+    let (claimed, refused) = mailbox
+        .claim_batch_reporting_refused(SESSION, 2, now + Duration::from_secs(1), |_| true)
+        .unwrap();
+    let counts = test_counters::snapshot();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].claim.request_id, "human-2");
+    assert!(!refused);
+    assert_eq!(counts.regular_files, 1);
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !session_dir.join(&corrupt_name).exists(),
+        "corrupt pending file should be removed"
+    );
+    assert!(
+        !session_dir
+            .join(format!("c-{}", &corrupt_name[2..]))
+            .exists(),
+        "corrupt claimed file should be cleaned up"
+    );
+}
+
+#[test]
+fn single_pass_expire_session_reused_by_peek_prepare_has_pending_mark_claimed_and_deposit() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+
+    // Ensure session exists first so deposit only measures the session-locked deposit path.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "seed-1",
+            "seed",
+            EnvelopeProvenance::HumanConfirmed,
+            now,
+        )
+        .unwrap();
+
+    test_counters::reset();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "req-1",
+            "hello",
+            EnvelopeProvenance::HumanConfirmed,
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "deposit_with_provenance should scan once"
+    );
+
+    test_counters::reset();
+    let peeked = mailbox
+        .peek_pending(SESSION, 4, now + Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(peeked.len(), 2);
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "peek_pending should scan once"
+    );
+
+    test_counters::reset();
+    let prepared = mailbox
+        .prepare_delivery(
+            SESSION,
+            4,
+            now + Duration::from_secs(1),
+            |_| true,
+            |env| env.claim.request_id.clone(),
+        )
+        .unwrap();
+    assert!(!prepared.is_empty());
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "prepare_delivery should scan once"
+    );
+    drop(prepared);
+
+    test_counters::reset();
+    assert!(mailbox
+        .has_pending(SESSION, now + Duration::from_secs(1))
+        .unwrap());
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "has_pending should scan once"
+    );
+
+    test_counters::reset();
+    assert!(mailbox
+        .has_pending_matching(SESSION, now + Duration::from_secs(1), |_| true)
+        .unwrap());
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "has_pending_matching should scan once"
+    );
+
+    test_counters::reset();
+    assert!(mailbox
+        .mark_claimed_by_id(SESSION, "req-1", now + Duration::from_secs(1))
+        .unwrap());
+    assert_eq!(
+        test_counters::snapshot().regular_files,
+        1,
+        "mark_claimed_by_id should scan once"
+    );
+}
+
+#[test]
+fn wait_in_pool_filtered_skips_extra_locks_and_reads_on_idle_and_static_refused_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let verify_calls = Arc::new(AtomicUsize::new(0));
+    let verifier = Arc::new(SpyHumanVerifier {
+        calls: Arc::clone(&verify_calls),
+        accept: true,
+    });
+    let mailbox = Mailbox::with_verifier(dir.path().join("agent-mailbox"), verifier);
+    let now = SystemTime::now();
+
+    // 1. Empty mailbox over multiple POLL ticks: zero session locks and zero reads.
+    test_counters::reset();
+    verify_calls.store(0, Ordering::SeqCst);
+    let idle = mailbox
+        .wait_in_pool_filtered(
+            SESSION,
+            Duration::from_millis(700),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    let idle_counts = test_counters::snapshot();
+    assert_eq!(idle, EnvelopeWait::TimedOut);
+    assert_eq!(
+        idle_counts.lock_session, 0,
+        "idle wait should not lock session"
+    );
+    assert_eq!(
+        idle_counts.read_message, 0,
+        "idle wait should not read messages"
+    );
+    assert_eq!(
+        idle_counts.regular_files, 0,
+        "idle wait uses targeted waiter poll"
+    );
+
+    // 2. 100 c-* files + 1 refused p-* file over a 1.5s wait (6+ POLL ticks).
+    let session_dir = mailbox.root.join(SESSION);
+    for i in 0..100 {
+        let claimed_name = format!("c-{:013}-old-{i}.msg", millis(now));
+        write_private(&session_dir.join(claimed_name), b"already claimed").unwrap();
+    }
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "hop-capped",
+            "at hop limit",
+            peer_provenance("hop-capped", 3, 3),
+            now,
+        )
+        .unwrap();
+
+    test_counters::reset();
+    verify_calls.store(0, Ordering::SeqCst);
+    let waited = mailbox
+        .wait_in_pool_filtered(
+            SESSION,
+            Duration::from_millis(1500),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    let wait_counts = test_counters::snapshot();
+    let wait_verify = verify_calls.load(Ordering::SeqCst);
+    assert_eq!(waited, EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into()));
+    eprintln!(
+        "METRIC wait_1500ms_100c_1refused: regular_files={} read_message={} lock_session={} verify_human_issuance={}",
+        wait_counts.regular_files, wait_counts.read_message, wait_counts.lock_session, wait_verify
+    );
+    assert_eq!(
+        wait_counts.lock_session, 1,
+        "static refused wait should lock session once"
+    );
+    assert_eq!(
+        wait_counts.read_message, 1,
+        "static refused wait should read refused envelope once"
+    );
+    assert_eq!(
+        wait_counts.regular_files, 1,
+        "static refused wait should run full regular_files once"
+    );
+    assert_eq!(wait_verify, 0);
+
+    // 3. Wakes immediately when a new acceptable message arrives beside the refused one.
+    let mailbox_for_sender = mailbox.clone();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        mailbox_for_sender
+            .deposit_with_provenance(
+                SESSION,
+                "human-wake",
+                "wake up now",
+                EnvelopeProvenance::HumanConfirmed,
+                SystemTime::now(),
+            )
+            .unwrap();
+    });
+
+    test_counters::reset();
+    verify_calls.store(0, Ordering::SeqCst);
+    let woke = mailbox
+        .wait_in_pool_filtered(
+            SESSION,
+            Duration::from_secs(3),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    sender.join().unwrap();
+    let wake_counts = test_counters::snapshot();
+    match woke {
+        EnvelopeWait::Message(env) => {
+            assert_eq!(env.claim.request_id, "human-wake");
+            assert_eq!(env.claim.text, "wake up now");
+            assert!(env.human_verified);
+        }
+        other => panic!("expected EnvelopeWait::Message, got {other:?}"),
+    }
+    assert_eq!(
+        wake_counts.lock_session, 2,
+        "should lock once for initial refused snapshot and once when new message arrives"
+    );
+    assert_eq!(
+        verify_calls.load(Ordering::SeqCst),
+        1,
+        "new HumanConfirmed message should be verified once"
+    );
+
+    // 4. Refused p-* file that ages past PENDING_TTL during a wait is expired and not treated as paused.
+    let expired_session = session_n(99);
+    mailbox
+        .deposit_with_provenance(
+            &expired_session,
+            "expiring-hop",
+            "about to expire",
+            peer_provenance("expiring-hop", 3, 3),
+            now,
+        )
+        .unwrap();
+    let exp_dir = mailbox.root.join(&expired_session);
+    let exp_file = names(&mailbox, &expired_session)
+        .into_iter()
+        .find(|n| n.starts_with("p-"))
+        .unwrap();
+    let exp_path = exp_dir.join(&exp_file);
+    let expired_mtime = SystemTime::now() - PENDING_TTL - Duration::from_secs(5);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&exp_path)
+        .unwrap()
+        .set_modified(expired_mtime)
+        .unwrap();
+
+    let after_expiry = mailbox
+        .wait_in_pool_filtered(
+            &expired_session,
+            Duration::from_millis(300),
+            WaitPool::Hosted,
+            EnvelopeProvenance::can_wake,
+        )
+        .unwrap();
+    assert_eq!(
+        after_expiry,
+        EnvelopeWait::TimedOut,
+        "expired refused envelope should expire and return TimedOut"
+    );
+    assert!(
+        !exp_path.exists(),
+        "expired refused envelope should be removed from disk"
+    );
+}
