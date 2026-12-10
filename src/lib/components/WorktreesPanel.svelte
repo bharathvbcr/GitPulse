@@ -7,6 +7,7 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadWorktreeBatchSummary: ViewLoader = () => import("./WorktreeBatchSummary.svelte");
 </script>
 
 <script lang="ts">
@@ -27,6 +28,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import {
     FolderGit2,
+    FolderOpen,
     Plus,
     Trash2,
     ExternalLink,
@@ -48,6 +50,7 @@
     dirtyReviewQueue,
     eligibleLandWorktrees,
     stepReviewQueue,
+    suggestSiblingWorktreePath,
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
@@ -92,8 +95,11 @@
   let error = $state<string | null>(null);
   let isCreating = $state(false);
   let removingPath = $state<string | null>(null);
+  let removingInFlightPath = $state<string | null>(null);
   let showAddForm = $state(false);
   let newPath = $state("");
+  let newPathEdited = $state(false);
+  let pickedParentDir = $state<string | null>(null);
   let newBranch = $state("");
   let startPoint = $state("");
   let cowCaches = $state(true);
@@ -164,7 +170,9 @@
   let forkTarget: MutationTarget | null = null;
   let forkTimer: ReturnType<typeof setTimeout> | null = null;
   /** Rows with a lock or unlock in flight: a second click waits for the first, whose answer decides which one it is. */
-  const locking = new Set<string>();
+  let lockingPaths = $state<Set<string>>(new Set());
+  let isPruning = $state(false);
+  let syncingPaths = $state<Set<string>>(new Set());
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
   let aiSummaries = $state<Record<string, string>>({});
   let loadingSummaries = $state<Record<string, boolean>>({});
@@ -172,7 +180,9 @@
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
+  let batchInFlightCount = $state(0);
   let batchConfirm = $state(false);
+  let batchConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
 
@@ -213,6 +223,7 @@
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = null;
       removingPath = null;
+      removingInFlightPath = null;
       removeTarget = null;
       mergeTarget = null;
       if (mergeTimer !== null) clearTimeout(mergeTimer);
@@ -224,6 +235,9 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      if (batchConfirmTimer !== null) clearTimeout(batchConfirmTimer);
+      batchConfirmTimer = null;
+      batchConfirm = false;
     };
   });
 
@@ -252,8 +266,14 @@
       error = null;
       isLoading = path !== null;
       isCreating = false;
+      removingInFlightPath = null;
+      lockingPaths = new Set();
+      isPruning = false;
+      syncingPaths = new Set();
       showAddForm = false;
       newPath = "";
+      newPathEdited = false;
+      pickedParentDir = null;
       newBranch = "";
       startPoint = "";
       cowCaches = true;
@@ -273,8 +293,11 @@
       forkConfirmPath = null;
       forkingPath = null;
       batchSelected = new Set();
+      if (batchConfirmTimer !== null) clearTimeout(batchConfirmTimer);
+      batchConfirmTimer = null;
       batchConfirm = false;
       batchBusy = false;
+      batchInFlightCount = 0;
       batchResult = null;
     },
   );
@@ -439,9 +462,9 @@
 
   async function toggleLock(wt: WorktreeInfo) {
     const target = repoStore.captureTarget();
-    if (!target || locking.has(wt.path)) return;
+    if (!target || lockingPaths.has(wt.path)) return;
     const epoch = tabScope.epoch;
-    locking.add(wt.path);
+    lockingPaths = new Set([...lockingPaths, wt.path]);
     try {
       const outcome = wt.is_locked
         ? await repoStore.unlockWorktree(wt.path, target, true)
@@ -452,21 +475,46 @@
       if (!tabScope.isCurrent(epoch)) return;
       await load();
     } finally {
-      locking.delete(wt.path);
+      if (tabScope.isCurrent(epoch)) {
+        const next = new Set(lockingPaths);
+        next.delete(wt.path);
+        lockingPaths = next;
+      }
     }
   }
 
   async function prune() {
+    if (isPruning) return;
     // The repository the click was made in, held across the queue.
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.pruneWorktrees(target);
-    if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
-    // `load()` reads the ACTIVE repository; after a switch that is not the
-    // one this prune was for.
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
+    isPruning = true;
+    try {
+      const outcome = await repoStore.pruneWorktrees(target);
+      if (!reportFailure(outcome, "Couldn't prune worktrees")) return;
+      toastStore.success("Pruned stale worktree metadata.");
+      // `load()` reads the ACTIVE repository; after a switch that is not the
+      // one this prune was for.
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) isPruning = false;
+    }
+  }
+
+  async function pickWorktreeFolder() {
+    const epoch = tabScope.epoch;
+    try {
+      const folder = await invoke<string | null>("cmd_pick_folder");
+      if (!folder || !tabScope.isCurrent(epoch)) return;
+      pickedParentDir = folder;
+      newPathEdited = false;
+      const suggested = suggestSiblingWorktreePath($currentRepoPath, newBranch, folder);
+      newPath = suggested || folder;
+    } catch (err: unknown) {
+      if (tabScope.isCurrent(epoch)) error = reportPanelError("worktrees", err);
+    }
   }
 
   async function create() {
@@ -504,6 +552,8 @@
       for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) toastStore.warning(notice);
       if (!repoStore.targetIsActive(target)) return;
       newPath = "";
+      newPathEdited = false;
+      pickedParentDir = null;
       newBranch = "";
       startPoint = "";
       sparsePathsInput = "";
@@ -518,6 +568,7 @@
 
   /** Armed-confirm label; names the discard cost when changes would be lost. */
   function removeArmTitle(wt: WorktreeInfo): string {
+    if (removingInFlightPath === wt.path) return "Removing worktree…";
     if (removingPath !== wt.path) return "Remove this worktree";
     if (wt.dirty_files === null || wt.dirty_files === undefined) {
       return "Not scanned for changes — click again to try a clean remove";
@@ -529,6 +580,7 @@
 
   async function remove(wt: WorktreeInfo) {
     const targetPath = wt.path;
+    if (removingInFlightPath === targetPath) return;
     // Two-step confirm: the first click arms, the second removes. No native
     // dialog, so the flow stays keyboard-reachable and testable. The arming
     // timer is tracked so destroy (effect cleanup above) can clear it.
@@ -545,41 +597,52 @@
       return;
     }
     removingPath = null;
+    if (confirmTimer !== null) {
+      clearTimeout(confirmTimer);
+      confirmTimer = null;
+    }
     const target = removeTarget;
     removeTarget = null;
     if (!target) return;
     const epoch = tabScope.epoch;
+    removingInFlightPath = targetPath;
     // --force destroys uncommitted work. An unscanned worktree (null) is
     // not a verified-clean one: never force-remove it. A scanned dirty
     // tree is force-removed only after the armed confirm named the cost.
     const force = typeof wt.dirty_files === "number" && wt.dirty_files > 0;
-    // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
-    let trusted: string | null;
     try {
-      trusted = await repoStore.trustRepo(targetPath);
-    } catch (cause) {
-      return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      // The trust check can itself fail (the path is no longer a repository): said, not thrown away.
+      let trusted: string | null;
+      try {
+        trusted = await repoStore.trustRepo(targetPath);
+      } catch (cause) {
+        return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't remove the worktree", epoch);
+      }
+      if (!trusted) return;
+      // The trust prompt can sit open while the reader goes elsewhere: the
+      // removal runs only in the repository whose row was confirmed, and says so
+      // when that is no longer in front.
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
+        return;
+      }
+      const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
+      if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
+      // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
+      for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
+      // T-F09: a tab on the removed directory is stranded on a deleted path,
+      // active or not. Only the active one used to close; a background tab
+      // stayed open, held a tab slot, and was re-reported by every workspace
+      // sync. Closing the active one activates a surviving neighbor.
+      const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
+      if (stranded) await repoStore.closeTab(stranded.id);
+      if (!repoStore.targetIsActive(target)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch) && removingInFlightPath === targetPath) {
+        removingInFlightPath = null;
+      }
     }
-    if (!trusted) return;
-    // The trust prompt can sit open while the reader goes elsewhere: the
-    // removal runs only in the repository whose row was confirmed, and says so
-    // when that is no longer in front.
-    if (!repoStore.targetIsActive(target)) {
-      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
-      return;
-    }
-    const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
-    if (!outcome.ok) return showFailure(outcome, "Couldn't remove the worktree", epoch);
-    // The worktree is gone; files that could not be deleted after it are a notice, not a failure.
-    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "remove")) toastStore.warning(notice);
-    // T-F09: a tab on the removed directory is stranded on a deleted path,
-    // active or not. Only the active one used to close; a background tab
-    // stayed open, held a tab slot, and was re-reported by every workspace
-    // sync. Closing the active one activates a surviving neighbor.
-    const stranded = $repoStore.openTabs.find((tab) => tab.path === targetPath);
-    if (stranded) await repoStore.closeTab(stranded.id);
-    if (!repoStore.targetIsActive(target)) return;
-    await load();
   }
 
   function open(wt: WorktreeInfo) {
@@ -818,13 +881,24 @@
   }
 
   async function syncCowCaches(wt: WorktreeInfo) {
+    if (syncingPaths.has(wt.path)) return;
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
-    const outcome = await repoStore.worktreeCowSync(wt.path, target);
-    if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
-    if (!tabScope.isCurrent(epoch)) return;
-    await load();
+    syncingPaths = new Set([...syncingPaths, wt.path]);
+    try {
+      const outcome = await repoStore.worktreeCowSync(wt.path, target);
+      if (!reportFailure(outcome, "Couldn't sync the build cache")) return;
+      toastStore.success(`Synced build cache for ${wt.name}.`);
+      if (!tabScope.isCurrent(epoch)) return;
+      await load();
+    } finally {
+      if (tabScope.isCurrent(epoch)) {
+        const next = new Set(syncingPaths);
+        next.delete(wt.path);
+        syncingPaths = next;
+      }
+    }
   }
 
   async function refreshRoutes(wt: WorktreeInfo) {
@@ -860,30 +934,49 @@
     }
   }
 
+  function disarmBatchConfirm() {
+    if (batchConfirmTimer !== null) {
+      clearTimeout(batchConfirmTimer);
+      batchConfirmTimer = null;
+    }
+    batchConfirm = false;
+  }
+
+  function armBatchConfirm() {
+    batchConfirm = true;
+    if (batchConfirmTimer !== null) clearTimeout(batchConfirmTimer);
+    batchConfirmTimer = setTimeout(() => {
+      batchConfirmTimer = null;
+      batchConfirm = false;
+    }, 6000);
+  }
+
   function toggleBatchSelect(path: string, checked: boolean) {
     const next = new Set(batchSelected);
     if (checked) next.add(path);
     else next.delete(path);
     batchSelected = next;
-    batchConfirm = false;
+    disarmBatchConfirm();
   }
 
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
-      batchConfirm = true;
+      armBatchConfirm();
       return;
     }
-    batchConfirm = false;
+    disarmBatchConfirm();
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
+    batchInFlightCount = batchSelected.size;
     batchBusy = true;
     error = null;
     batchResult = null;
     try {
       const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
       if (lanes.length === 0) return;
+      batchInFlightCount = lanes.length;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
         const trusted = await repoStore.trustRepo(lane.worktree_path);
@@ -922,7 +1015,10 @@
       if (tabScope.isCurrent(epoch)) error = msg;
       else toastStore.error(`Land Queue failed: ${msg}`);
     } finally {
-      if (tabScope.isCurrent(epoch)) batchBusy = false;
+      if (tabScope.isCurrent(epoch)) {
+        batchBusy = false;
+        batchInFlightCount = 0;
+      }
     }
   }
 
@@ -985,6 +1081,17 @@
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
     return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
   });
+
+  $effect(() => {
+    if (!showAddForm) {
+      newPathEdited = false;
+      pickedParentDir = null;
+      return;
+    }
+    if (newPathEdited) return;
+    const suggested = suggestSiblingWorktreePath($currentRepoPath, newBranch, pickedParentDir);
+    if (suggested) newPath = suggested;
+  });
 </script>
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />
@@ -998,9 +1105,10 @@
     <div class="flex items-center gap-1">
       <button
         onclick={prune}
-        title="Prune stale worktree metadata"
+        disabled={isPruning}
+        title={isPruning ? "Pruning stale worktree metadata…" : "Prune stale worktree metadata"}
         aria-label="Prune stale worktree metadata"
-        class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent transition-colors"
+        class="p-0.5 rounded-full transition-colors {isPruning ? 'opacity-50 cursor-not-allowed animate-pulse' : 'hover:bg-surfaceHover hover:text-accent'}"
       >
         <Eraser size={11} />
       </button>
@@ -1023,12 +1131,26 @@
         void create();
       }}
     >
-      <input
-        bind:value={newPath}
-        placeholder="/absolute/path for the worktree"
-        required
-        class="gp-field w-full font-mono"
-      />
+      <div class="flex items-center gap-1.5">
+        <input
+          bind:value={newPath}
+          oninput={() => (newPathEdited = true)}
+          placeholder="/absolute/path for the worktree"
+          required
+          class="gp-field flex-1 min-w-0 font-mono"
+        />
+        <button
+          type="button"
+          onclick={() => void pickWorktreeFolder()}
+          title="Choose parent folder"
+          aria-label="Choose parent folder"
+          data-testid="worktree-pick-folder"
+          class="gp-btn px-2! shrink-0"
+          data-size="sm"
+        >
+          <FolderOpen size={12} />
+        </button>
+      </div>
       <div class="flex gap-1.5">
         <input
           bind:value={newBranch}
@@ -1148,29 +1270,43 @@
             onclick={() => {
               if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
               else batchSelected = new Set(eligibleLand.map((w) => w.path));
-              batchConfirm = false;
+              disarmBatchConfirm();
             }}
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1">
+            {#if batchConfirm && !batchBusy}
+              <button
+                type="button"
+                class="gp-btn px-1.5! text-micro"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="worktrees-land-queue-cancel"
+                onclick={disarmBatchConfirm}
+              >
+                Cancel
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy
+                  ? `Landing ${batchInFlightCount || batchSelected.size}…`
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
@@ -1190,19 +1326,19 @@
           </p>
         {/if}
       {/if}
-      {#if batchResult}
-        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
-          {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
-            </div>
-          {/each}
-        </div>
-      {/if}
     </div>
+  {/if}
+
+  {#if batchResult}
+    <LazyView
+      load={loadWorktreeBatchSummary}
+      name="Land Queue summary"
+      props={{
+        result: batchResult,
+        onDismiss: () => (batchResult = null),
+        onOpen: (path: string) => void repoStore.openRepo(path),
+      }}
+    />
   {/if}
 
   {#if isLoading && worktrees.length === 0}
@@ -1305,31 +1441,34 @@
               </button>
               <button
                 onclick={() => void syncCowCaches(wt)}
-                title="Sync build cache via CoW reflink"
+                disabled={syncingPaths.has(wt.path)}
+                title={syncingPaths.has(wt.path) ? "Syncing build cache…" : "Sync build cache via CoW reflink"}
                 aria-label="Sync build cache"
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full {syncingPaths.has(wt.path) ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
-                <RefreshCw size={10} />
+                <RefreshCw size={10} class={syncingPaths.has(wt.path) ? "animate-spin" : ""} />
               </button>
               <button
                 onclick={() => void toggleLock(wt)}
-                title={wt.is_locked ? "Unlock this worktree" : "Lock this worktree"}
+                disabled={lockingPaths.has(wt.path)}
+                title={lockingPaths.has(wt.path) ? (wt.is_locked ? "Unlocking…" : "Locking…") : (wt.is_locked ? "Unlock this worktree" : "Lock this worktree")}
                 aria-label={wt.is_locked ? `Unlock ${wt.name}` : `Lock ${wt.name}`}
-                class="p-0.5 rounded-full hover:bg-surfaceHover hover:text-accent"
+                class="p-0.5 rounded-full {lockingPaths.has(wt.path) ? 'opacity-50 cursor-not-allowed' : 'hover:bg-surfaceHover hover:text-accent'}"
               >
                 {#if wt.is_locked}
-                  <Unlock size={11} />
+                  <Unlock size={11} class={lockingPaths.has(wt.path) ? "animate-pulse" : ""} />
                 {:else}
-                  <Lock size={11} />
+                  <Lock size={11} class={lockingPaths.has(wt.path) ? "animate-pulse" : ""} />
                 {/if}
               </button>
               <button
                 onclick={() => void remove(wt)}
-                title={removeArmTitle(wt)}
+                disabled={removingInFlightPath === wt.path}
+                title={removingInFlightPath === wt.path ? "Removing worktree…" : removeArmTitle(wt)}
                 aria-label={removeArmTitle(wt)}
-                class="p-0.5 rounded-full {removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
+                class="p-0.5 rounded-full {removingInFlightPath === wt.path ? 'opacity-50 cursor-not-allowed' : removingPath === wt.path ? 'text-danger' : 'hover:text-danger'}"
               >
-                <Trash2 size={11} />
+                <Trash2 size={11} class={removingInFlightPath === wt.path ? "animate-pulse" : ""} />
               </button>
             {/if}
             <button

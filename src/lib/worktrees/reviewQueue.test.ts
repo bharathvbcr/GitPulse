@@ -5,6 +5,7 @@ import {
   dirtyReviewQueue,
   eligibleLandWorktrees,
   stepReviewQueue,
+  suggestSiblingWorktreePath,
 } from "./reviewQueue";
 
 function wt(over: Partial<WorktreeInfo>): WorktreeInfo {
@@ -75,3 +76,53 @@ describe("worktree reviewQueue and batch land helpers", () => {
     ]);
   });
 });
+
+describe("suggestSiblingWorktreePath", () => {
+  it("builds a sibling folder path beside the repository from repoPath and branch", () => {
+    expect(suggestSiblingWorktreePath("/Users/dev/GitPulse", "feat/land-queue")).toBe(
+      "/Users/dev/GitPulse-feat-land-queue",
+    );
+    expect(suggestSiblingWorktreePath("/Users/dev/GitPulse/", "  fix/bug #42  ")).toBe(
+      "/Users/dev/GitPulse-fix-bug-42",
+    );
+  });
+
+  it("defaults the suffix when branch is empty or blank", () => {
+    expect(suggestSiblingWorktreePath("/Users/dev/GitPulse", "")).toBe("/Users/dev/GitPulse-worktree");
+    expect(suggestSiblingWorktreePath("/Users/dev/GitPulse", "   ")).toBe("/Users/dev/GitPulse-worktree");
+    expect(suggestSiblingWorktreePath("/Users/dev/GitPulse", "///")).toBe("/Users/dev/GitPulse-worktree");
+  });
+
+  it("supports Windows paths and root-level repositories", () => {
+    expect(suggestSiblingWorktreePath("C:\\dev\\GitPulse", "feat/win")).toBe(
+      "C:\\dev\\GitPulse-feat-win",
+    );
+    expect(suggestSiblingWorktreePath("/GitPulse", "feat/root")).toBe("/GitPulse-feat-root");
+  });
+
+  it("never suggests a path inside .gitpulse/worktrees even when invoked from a task worktree or override", () => {
+    const fromTaskWorktree = suggestSiblingWorktreePath(
+      "/Users/dev/GitPulse/.gitpulse/worktrees/task-123",
+      "feat/next",
+    );
+    expect(fromTaskWorktree).toBe("/Users/dev/GitPulse-feat-next");
+    expect(fromTaskWorktree).not.toContain(".gitpulse/worktrees");
+
+    const withReservedOverride = suggestSiblingWorktreePath(
+      "/Users/dev/GitPulse",
+      "feat/next",
+      "/Users/dev/GitPulse/.gitpulse/worktrees",
+    );
+    expect(withReservedOverride).toBe("/Users/dev/GitPulse-feat-next");
+    expect(withReservedOverride).not.toContain(".gitpulse/worktrees");
+  });
+
+  it("uses parentOverride when selecting another parent directory", () => {
+    expect(
+      suggestSiblingWorktreePath("/Users/dev/GitPulse", "feat/ui", "/Volumes/FastSSD/worktrees"),
+    ).toBe("/Volumes/FastSSD/worktrees/GitPulse-feat-ui");
+    expect(suggestSiblingWorktreePath(null, "feat/ui")).toBe("");
+    expect(suggestSiblingWorktreePath("", "feat/ui")).toBe("");
+  });
+});
+

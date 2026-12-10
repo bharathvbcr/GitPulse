@@ -5,6 +5,12 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { escapeRegExp } from "../text/lineSearch";
 import WorktreesPanel from "./WorktreesPanel.svelte";
+import WorktreeBatchSummary, {
+  CONFLICT_PREVIEW_LIMIT,
+  formatBatchOutcomeStatus,
+  formatHeldReason,
+} from "./WorktreeBatchSummary.svelte";
+import type { WorktreeMergeBatchOutcome, WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "WorktreesPanel.svelte"),
@@ -456,3 +462,187 @@ describe("WorktreesPanel fork lane flow", () => {
     }
   });
 });
+
+function makeBatchOutcome(over: Partial<WorktreeMergeBatchOutcome> = {}): WorktreeMergeBatchOutcome {
+  return {
+    branch: "feat/demo",
+    worktree_path: "/Users/dev/GitPulse-feat-demo",
+    ok: true,
+    already_landed: false,
+    source_oid: "1111111abcdef",
+    landed_oid: "2222222abcdef",
+    before_oid: "0000000abcdef",
+    batch_tip: "2222222abcdef",
+    checkout_advanced: true,
+    checkout_note: null,
+    green_ref_note: null,
+    would_refuse: null,
+    worktree_removed: true,
+    removal_error: null,
+    branch_deleted: true,
+    branch_error: null,
+    error_code: null,
+    error: null,
+    conflict_paths: [],
+    held_reason: null,
+    ...over,
+  };
+}
+
+describe("WorktreeBatchSummary rendering and formatting", () => {
+  it("maps ok, already_landed, held_reason, and error_code to plain-language labels", () => {
+    expect(formatBatchOutcomeStatus(makeBatchOutcome({ ok: true, already_landed: false }))).toBe("Landed");
+    expect(formatBatchOutcomeStatus(makeBatchOutcome({ ok: true, already_landed: true }))).toBe("Already landed");
+    expect(formatBatchOutcomeStatus(makeBatchOutcome({ ok: false, error_code: "conflict" }))).toBe("Merge conflict");
+    expect(
+      formatBatchOutcomeStatus(makeBatchOutcome({ ok: false, error_code: "held", held_reason: "checkout_dirty" })),
+    ).toBe("Held");
+    expect(formatHeldReason("checkout_dirty")).toBe("Held: checkout has uncommitted changes");
+    expect(formatHeldReason("commit_hooks")).toBe("Held: commit hooks are active");
+  });
+
+  it("renders conflict paths capped at five with a show-more toggle, hold reasons, teardown notices, Open, and Dismiss", () => {
+    const conflicts = [
+      "src/a.ts",
+      "src/b.ts",
+      "src/c.ts",
+      "src/d.ts",
+      "src/e.ts",
+      "src/f.ts",
+      "src/g.ts",
+    ];
+    const result: WorktreeMergeBatchResult = {
+      target_branch: "main",
+      before_oid: "0000000",
+      after_oid: "2222222",
+      policy: {
+        decision: "allow",
+        reason: "ok",
+        advisories: [],
+        evaluated_at: "2026-12-10T00:00:00Z",
+      } as unknown as WorktreeMergeBatchResult["policy"],
+      outcomes: [
+        makeBatchOutcome({
+          branch: "feat/clean",
+          worktree_path: "/Users/dev/GitPulse-feat-clean",
+          ok: true,
+          worktree_removed: true,
+        }),
+        makeBatchOutcome({
+          branch: "feat/conflict",
+          worktree_path: "/Users/dev/GitPulse-feat-conflict",
+          ok: false,
+          error_code: "conflict",
+          error: "Merge conflicted on 7 files",
+          conflict_paths: conflicts,
+          worktree_removed: false,
+          branch_deleted: false,
+          removal_error: "Directory busy",
+          branch_error: "Branch still checked out",
+          checkout_note: "Main checkout left untouched",
+          would_refuse: "No verification ran",
+        }),
+        makeBatchOutcome({
+          branch: "feat/held",
+          worktree_path: "/Users/dev/GitPulse-feat-held",
+          ok: false,
+          error_code: "held",
+          held_reason: "checkout_locked",
+          worktree_removed: false,
+          branch_deleted: false,
+        }),
+      ],
+    };
+
+    const { body } = render(WorktreeBatchSummary, {
+      props: {
+        result,
+        onDismiss: () => {},
+        onOpen: () => {},
+      },
+    });
+
+    expect(CONFLICT_PREVIEW_LIMIT).toBe(5);
+    expect(body).toContain('data-testid="worktrees-land-queue-result"');
+    expect(body).toContain('data-testid="worktrees-batch-dismiss"');
+    expect(body).toContain("Dismiss");
+    expect(body).toContain("Land Queue · main");
+    expect(body).toContain("Merge conflict");
+    expect(body).toContain("Merge conflicted on 7 files");
+    expect(body).toContain("src/a.ts");
+    expect(body).toContain("src/e.ts");
+    expect(body).not.toContain("src/f.ts");
+    expect(body).toContain("Show 2 more");
+    expect(body).toContain("Directory busy");
+    expect(body).toContain("Branch still checked out");
+    expect(body).toContain("Main checkout left untouched");
+    expect(body).toContain("No verification ran");
+    expect(body).toContain("Held: checkout is locked");
+    // Open button rendered for remaining worktrees (conflict + held), not the removed clean one.
+    expect(body.match(/data-testid="worktrees-batch-open"/g)?.length).toBe(2);
+  });
+});
+
+describe("WorktreesPanel persistent batch summary, busy-state guards, and path assist", () => {
+  it("mounts WorktreeBatchSummary outside the dirtyQueue/eligibleLand guard and clears batchResult on repo switch", () => {
+    expect(source).toContain('import("./WorktreeBatchSummary.svelte")');
+    const queueGuardStart = source.indexOf("{#if dirtyQueue.length > 0 || eligibleLand.length > 0}");
+    const summaryIdx = source.indexOf("load={loadWorktreeBatchSummary}");
+    expect(queueGuardStart).toBeGreaterThan(-1);
+    expect(summaryIdx).toBeGreaterThan(queueGuardStart);
+    const between = source.slice(queueGuardStart, summaryIdx);
+    expect(between).toContain("{#if batchResult}");
+    // The queue bar closes before {#if batchResult} starts.
+    expect(between.indexOf("</div>\n  {/if}")).toBeLessThan(between.indexOf("{#if batchResult}"));
+
+    const reset = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    );
+    expect(reset).toContain("batchResult = null;");
+    expect(reset).toContain("clearTimeout(batchConfirmTimer)");
+  });
+
+  it("adds Cancel and a 6-second auto-disarm timer to batchConfirm and displays active count while batchBusy", () => {
+    expect(source).toContain('data-testid="worktrees-land-queue-cancel"');
+    expect(source).toContain("}, 6000);");
+    expect(source).toContain("`Landing ${batchInFlightCount || batchSelected.size}…`");
+    const effect = source.slice(
+      source.indexOf("const generation = $derived($repoStore.generation);"),
+      source.indexOf("async function load"),
+    );
+    expect(effect).toContain("clearTimeout(batchConfirmTimer)");
+    expect(effect).toContain("batchConfirm = false;");
+  });
+
+  it("tracks reactive in-flight state for remove, lock, prune, and cache sync and emits completion toasts", () => {
+    expect(source).toContain("let removingInFlightPath = $state<string | null>(null);");
+    expect(source).toContain("disabled={removingInFlightPath === wt.path}");
+    expect(source).toContain("let lockingPaths = $state<Set<string>>(new Set());");
+    expect(source).not.toContain("const locking = new Set<string>();");
+    expect(source).toContain("disabled={lockingPaths.has(wt.path)}");
+    expect(source).toContain("let isPruning = $state(false);");
+    expect(source).toContain("disabled={isPruning}");
+    expect(source).toContain('toastStore.success("Pruned stale worktree metadata.");');
+    expect(source).toContain("let syncingPaths = $state<Set<string>>(new Set());");
+    expect(source).toContain("disabled={syncingPaths.has(wt.path)}");
+    expect(source).toContain("toastStore.success(`Synced build cache for ${wt.name}.`);");
+
+    const reset = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("\n  );", source.indexOf("const tabScope = repoScope(")),
+    );
+    expect(reset).toContain("removingInFlightPath = null;");
+    expect(reset).toContain("lockingPaths = new Set();");
+    expect(reset).toContain("isPruning = false;");
+    expect(reset).toContain("syncingPaths = new Set();");
+  });
+
+  it("prefills sibling worktree path and provides a cmd_pick_folder picker button in the add form", () => {
+    expect(source).toContain("suggestSiblingWorktreePath($currentRepoPath, newBranch, pickedParentDir)");
+    expect(source).toContain('invoke<string | null>("cmd_pick_folder")');
+    expect(source).toContain('data-testid="worktree-pick-folder"');
+    expect(source).toContain("oninput={() => (newPathEdited = true)}");
+  });
+});
+
