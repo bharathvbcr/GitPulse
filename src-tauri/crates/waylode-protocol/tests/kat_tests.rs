@@ -251,6 +251,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        false,
     )
     .expect("signing bytes");
     assert!(signing_bytes.starts_with(b"gitpulse-approval/v1\n{"));
@@ -265,6 +266,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        false,
     )
     .expect("signed decision");
 
@@ -445,6 +447,81 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
             "tkt_1001",
             &input_hash,
             RevocationPolicy::NeverIssued { min_version: 0 },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Tamper 6: flipping step_up_confirmed (false -> true) invalidates the P-256 signature.
+    let mut tampered_step_up = decision.clone();
+    tampered_step_up.step_up_confirmed = true;
+    assert!(matches!(
+        verify_approval_decision(
+            &tampered_step_up,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Positive + tamper check when signed with step_up_confirmed = true:
+    let mut step_up_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut step_up_nonce_bytes).expect("os rng");
+    let step_up_nonce =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(step_up_nonce_bytes);
+    let step_up_decision = sign_approval_decision_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        &step_up_nonce,
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("step-up signed decision");
+    assert!(step_up_decision.step_up_confirmed);
+    assert_eq!(
+        verify_approval_decision(
+            &step_up_decision,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        )
+        .expect("step-up decision verifies"),
+        ApprovalDecisionKind::AllowOnce
+    );
+    let mut downgraded_step_up = step_up_decision.clone();
+    downgraded_step_up.step_up_confirmed = false;
+    assert!(matches!(
+        verify_approval_decision(
+            &downgraded_step_up,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
             NOW,
         ),
         Err(ProtocolError::BadSignature(_))
@@ -982,6 +1059,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         "n2",
         NOW - 1,
         NOW + 60,
+        false,
     )
     .unwrap();
     assert!(matches!(
@@ -1256,6 +1334,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
 
     let decision_kind: ApprovalDecisionKind =
         serde_json::from_value(app_vec["decision"].clone()).unwrap();
+    let step_up_confirmed = app_vec["step_up_confirmed"].as_bool().unwrap_or(false);
     let signing_bytes = approval_signing_bytes(
         app_vec["host_id"].as_str().unwrap(),
         app_vec["ticket_id"].as_str().unwrap(),
@@ -1264,6 +1343,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_confirmed,
     )
     .unwrap();
     assert_eq!(
@@ -1290,6 +1370,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_confirmed,
     )
     .unwrap();
     // RFC 6979 deterministic ECDSA-P256 matches vector signature byte-for-byte.

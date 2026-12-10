@@ -1019,6 +1019,7 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
             nonce,
             now - 5,
             now + 30,
+            true,
         )
         .unwrap();
         if tamper_sig {
@@ -1295,12 +1296,12 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
         }
     };
 
@@ -1322,6 +1323,29 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         ),
         Err(ManviTicketError::StepUpRequired)
     );
+
+    // Tampering step_up_confirmed after signing must fail P-256 signature verification
+    // under RemoteApprovalPolicy::StepUp instead of granting!
+    let mut tamper_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut tamper_nonce_bytes).expect("os rng");
+    let tamper_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tamper_nonce_bytes);
+    let mut tampered = make_decision(false, false, &tamper_nonce);
+    tampered.signed.step_up_confirmed = true;
+    assert!(matches!(
+        bridge.apply_mobile_decision(&tampered, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+
+    // Legacy outer unsigned `step_up_confirmed` field must be rejected by deny_unknown_fields.
+    let mut legacy_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut legacy_nonce_bytes).expect("os rng");
+    let legacy_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(legacy_nonce_bytes);
+    let legacy_json = serde_json::json!({
+        "signed": make_decision(false, false, &legacy_nonce).signed,
+        "cache_requested": false,
+        "step_up_confirmed": true
+    });
+    assert!(serde_json::from_value::<ManviMobileDecision>(legacy_json).is_err());
 
     let grant = match bridge
         .apply_mobile_decision(
@@ -1389,6 +1413,88 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     assert!(audit.iter().any(|e| e.event == "grant_issued"));
     assert!(audit.iter().any(|e| e.event == "grant_redeemed"));
     assert!(audit.iter().any(|e| e.outcome == "cached_grant_forbidden"));
+}
+
+#[test]
+fn manvi_action_hash_frames_fields_and_blocks_newline_collision_redemption() {
+    let h1 = compute_manvi_action_sha256(
+        "/repo",
+        "t1\nrule=command.force_push\ntarget=git push --force",
+        "scope.unplanned",
+        "benign.rs",
+    );
+    let h2 = compute_manvi_action_sha256(
+        "/repo",
+        "t1",
+        "command.force_push",
+        "git push --force\nrule=scope.unplanned\ntarget=benign.rs",
+    );
+    assert_ne!(h1, h2);
+
+    // Also verify NUL bytes and arbitrary UTF-8 cannot shift field boundaries.
+    let h3 = compute_manvi_action_sha256("/repo\0a", "b", "scope.unplanned", "c");
+    let h4 = compute_manvi_action_sha256("/repo", "a\0b", "scope.unplanned", "c");
+    assert_ne!(h3, h4);
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = bridge
+        .open_ticket(
+            "/repo",
+            "t1\nrule=command.force_push\ntarget=git push --force",
+            "scope.unplanned",
+            "benign.rs",
+            "soft rule with newline in task_id",
+            120,
+            now,
+        )
+        .expect("soft rule ticket opens");
+    let mut frame_nonce_bytes = [0u8; 16];
+    getrandom::fill(&mut frame_nonce_bytes).expect("os rng");
+    let frame_nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(frame_nonce_bytes);
+    let signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        &frame_nonce,
+        now,
+        now + 60,
+        true,
+    )
+    .unwrap();
+    let grant = match bridge
+        .apply_mobile_decision(
+            &ManviMobileDecision {
+                signed,
+                cache_requested: false,
+            },
+            &mob_cert,
+            &rev_cache,
+            now,
+        )
+        .expect("soft rule grant minted")
+    {
+        ManviDecisionOutcome::Granted(g) => g,
+        other => panic!("expected Granted, got {other:?}"),
+    };
+
+    // Attempting to redeem the soft-rule grant for a shifted hard-deny tuple must fail!
+    assert_eq!(
+        bridge.redeem_grant(
+            &grant.grant_id,
+            "/repo",
+            "t1",
+            "command.force_push",
+            "git push --force\nrule=scope.unplanned\ntarget=benign.rs",
+            now + 5,
+        ),
+        Err(ManviTicketError::ActionHashMismatch)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,6 +1708,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         issued_at: appr_vec["issued_at"].as_i64().unwrap(),
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
+        step_up_confirmed: appr_vec["step_up_confirmed"].as_bool().unwrap_or(false),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
@@ -1672,6 +1779,7 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
             &format!("nonce-{idx}"),
             now - 5,
             now + 60,
+            true,
         )
         .unwrap();
         let req = SignedPtyInputRequest {
