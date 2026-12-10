@@ -25,7 +25,8 @@ describe("ProductTour scroll edge", () => {
     expect(source).not.toMatch(/\btext-xl\b/);
     expect(source).toContain(">Open Tasks</button>");
     expect(source).toContain(">Open Settings</button>");
-    expect(source).toContain(">Open Privacy &amp; Permissions</button>");
+    expect(source).toContain(">Open Security &amp; Permissions</button>");
+    expect(source).toContain('data-testid="tour-open-security-wizard"');
   });
 
   it("covers all 9 steps with interactive chapter pills", () => {

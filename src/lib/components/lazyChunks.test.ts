@@ -59,6 +59,7 @@ const DEFERRED = [
   "ShortcutsModal",
   "DiagnosticsModal",
   "onboarding/SetupWizard",
+  "onboarding/SecuritySetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",
 ];

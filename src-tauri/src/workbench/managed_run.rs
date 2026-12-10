@@ -205,6 +205,132 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
     )
 }
 
+/// Resolves runtime isolation for a managed Manvi run against the active
+/// `IsolationPolicy`.
+///
+/// - `Native`: host-native execution with Waylode trust/command/hook gates.
+/// - `Contained`: delegates to provider-owned sandboxes (`ProviderCodex`,
+///   `ProviderClaude`, `ProviderAgy`) without double-wrapping in Seatbelt/bwrap,
+///   or validates host OS sandbox availability (`sandbox-exec`/`bwrap`) for
+///   sandbox-less providers, failing closed if unavailable.
+/// - `Container`: audits `.devcontainer/devcontainer.json` and verifies an
+///   available container runtime backend via `select_backend` (injectable for tests).
+pub(crate) fn resolve_managed_run_isolation<F>(
+    row: &Value,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    select_container_backend: F,
+) -> Result<Option<crate::isolation::policy::IsolationSpawnSpec>, WorkbenchError>
+where
+    F: FnOnce(
+        crate::isolation::policy::ContainerRuntimeKind,
+    ) -> Result<Box<dyn crate::isolation::backend::ContainerBackend>, String>,
+{
+    use crate::isolation::policy::{IsolationPosture, IsolationSpawnSpec, SandboxOwner};
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, resolve_contained_strategy,
+    };
+
+    let item = &row["item"];
+    let provider = item["provider"].as_str().unwrap_or_default();
+    let permission_mode = item["permission_mode"]
+        .as_str()
+        .or_else(|| item["mode"].as_str());
+    let repo_root_str = item["worktree_path"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| item["repo_path"].as_str().filter(|s| !s.trim().is_empty()))
+        .or_else(|| item["cwd"].as_str().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(".");
+    let repo_root = std::path::Path::new(repo_root_str);
+    let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+
+    match policy.posture {
+        IsolationPosture::Native => Ok(None),
+        IsolationPosture::Contained => {
+            if permission_mode
+                .map(str::trim)
+                .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
+            {
+                return Err(WorkbenchError::new(
+                    "isolation_policy_violation",
+                    "Refusing bypass permission mode on a managed run under Contained posture.",
+                ));
+            }
+            let strategy = resolve_contained_strategy(
+                Some(provider),
+                permission_mode,
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )
+            .map_err(|msg| WorkbenchError::new("isolation_error", msg))?;
+
+            // Provider-owned sandboxes (ProviderCodex, ProviderClaude, ProviderAgy)
+            // MUST NEVER be double-wrapped in outer Seatbelt/bwrap.
+            if strategy.needs_os_sandbox {
+                // Verify the host OS sandbox binary is available (fail closed if missing).
+                crate::isolation::os_sandbox::wrap_command(provider, &[], &strategy.spawn_spec)
+                    .map_err(|msg| WorkbenchError::new("isolation_backend_unavailable", msg))?;
+            }
+            Ok(Some(strategy.spawn_spec))
+        }
+        IsolationPosture::Container => {
+            if permission_mode
+                .map(str::trim)
+                .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
+            {
+                return Err(WorkbenchError::new(
+                    "isolation_policy_violation",
+                    "Refusing bypass permission mode on a managed run under Container posture.",
+                ));
+            }
+            let strict = !policy.break_glass_devcontainer;
+            let audit =
+                crate::isolation::devcontainer::audit_devcontainer_in_repo(repo_root, strict)
+                    .map_err(|msg| WorkbenchError::new("isolation_error", msg))?;
+            if audit.found && !audit.admitted {
+                return Err(WorkbenchError::new(
+                    "isolation_devcontainer_blocked",
+                    "Repository devcontainer configuration was rejected by hardened isolation policy.",
+                ));
+            }
+            let backend = select_container_backend(policy.runtime)
+                .map_err(|msg| WorkbenchError::new("isolation_backend_unavailable", msg))?;
+            let owner = match backend.kind() {
+                crate::isolation::policy::ContainerRuntimeKind::AppleContainer => {
+                    SandboxOwner::AppleMicrovm
+                }
+                crate::isolation::policy::ContainerRuntimeKind::RemoteSsh => {
+                    SandboxOwner::RemoteContainer
+                }
+                _ => SandboxOwner::OciContainer,
+            };
+            Ok(Some(IsolationSpawnSpec {
+                posture: IsolationPosture::Container,
+                owner,
+                runtime: backend.kind(),
+                egress: policy.egress.clone(),
+                limits: policy.limits.sanitized(),
+                repo_root: Some(repo_root.to_string_lossy().into_owned()),
+                git_common_dir: git_common_dir.map(|p| p.to_string_lossy().into_owned()),
+                deny_read: policy.deny_read.clone(),
+                deny_write: policy.deny_write.clone(),
+                allow_write: policy.writable_roots.clone(),
+                claude_settings_json: None,
+                devcontainer_path: audit.path,
+                lane_id: item["id"].as_str().map(str::to_owned),
+                provider: (!provider.is_empty()).then(|| provider.to_owned()),
+                egress_proxy_addr: None,
+                degraded_reason: None,
+            }))
+        }
+    }
+}
+
 fn launch_with(
     state: &WorkbenchState,
     input: &str,
@@ -224,19 +350,12 @@ fn launch_with(
         crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
             release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
         })?;
-    if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-        return Err(release_unclaimed(
-            state,
-            &id,
-            WorkbenchError::new(
-                "isolation_unsupported",
-                format!(
-                    "Managed Manvi runs execute in host-native posture and do not enforce '{}' runtime isolation; switch the attempt to a terminal adapter or set runtime isolation posture to Native.",
-                    isolation_policy.posture.as_str()
-                ),
-            ),
-        ));
-    }
+    let _isolation_spec = resolve_managed_run_isolation(
+        &row,
+        &isolation_policy,
+        crate::isolation::backend::select_backend,
+    )
+    .map_err(|error| release_unclaimed(state, &id, error))?;
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
@@ -2071,5 +2190,107 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn managed_run_isolation_supports_contained_and_container_without_isolation_unsupported() {
+        use crate::isolation::backend::{
+            BackendProbe, ContainerBackend, ContainerLaneStats, ContainerLaunchConfig,
+            ManagedContainerInfo,
+        };
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, IsolationPolicy, IsolationPosture, SandboxOwner,
+        };
+
+        struct FakeBackend;
+        impl ContainerBackend for FakeBackend {
+            fn kind(&self) -> ContainerRuntimeKind {
+                ContainerRuntimeKind::Docker
+            }
+            fn probe(&self) -> BackendProbe {
+                BackendProbe {
+                    kind: ContainerRuntimeKind::Docker,
+                    available: true,
+                    version: Some("27.0".into()),
+                    detail: "fake".into(),
+                }
+            }
+            fn build_run_args(&self, _: &ContainerLaunchConfig) -> Result<Vec<String>, String> {
+                Ok(Vec::new())
+            }
+            fn start_lane(&self, cfg: &ContainerLaunchConfig) -> Result<String, String> {
+                Ok(cfg.lane_id.clone())
+            }
+            fn stop_lane(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn pause_lane(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn unpause_lane(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn lane_stats(&self, lane_id: &str) -> Result<ContainerLaneStats, String> {
+                Ok(ContainerLaneStats {
+                    lane_id: lane_id.into(),
+                    memory_used_bytes: None,
+                    memory_limit_bytes: None,
+                    cpu_percent: None,
+                    pids_current: None,
+                })
+            }
+            fn list_managed(&self) -> Result<Vec<ManagedContainerInfo>, String> {
+                Ok(Vec::new())
+            }
+            fn remove_container(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let row = json!({
+            "item": {
+                "id": "run-iso-1",
+                "provider": "claude",
+                "mode": "ask",
+                "repo_path": dir.path().to_string_lossy()
+            }
+        });
+
+        // Contained posture delegates to ProviderClaude without returning isolation_unsupported.
+        let contained_policy = IsolationPolicy::default();
+        assert_eq!(contained_policy.posture, IsolationPosture::Contained);
+        let contained_spec =
+            resolve_managed_run_isolation(&row, &contained_policy, |_| unreachable!())
+                .unwrap()
+                .expect("Contained produces a spawn spec");
+        assert_eq!(contained_spec.posture, IsolationPosture::Contained);
+        assert_eq!(contained_spec.owner, SandboxOwner::ProviderClaude);
+
+        // Container posture resolves OciContainer via the container backend.
+        let container_policy = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            ..IsolationPolicy::default()
+        };
+        let container_spec =
+            resolve_managed_run_isolation(&row, &container_policy, |_| Ok(Box::new(FakeBackend)))
+                .unwrap()
+                .expect("Container produces a spawn spec");
+        assert_eq!(container_spec.posture, IsolationPosture::Container);
+        assert_eq!(container_spec.owner, SandboxOwner::OciContainer);
+        assert_eq!(container_spec.runtime, ContainerRuntimeKind::Docker);
+
+        // Bypass mode is refused under Contained/Container.
+        let bypass_row = json!({
+            "item": {
+                "id": "run-iso-2",
+                "provider": "codex",
+                "mode": "bypass",
+                "repo_path": dir.path().to_string_lossy()
+            }
+        });
+        let err = resolve_managed_run_isolation(&bypass_row, &contained_policy, |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(err.code, "isolation_policy_violation");
     }
 }

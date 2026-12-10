@@ -359,6 +359,324 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     Ok(root.to_path_buf())
 }
 
+/// Merges a key/value entry into a `--settings <json>` argument in `args`,
+/// creating `--settings` if absent. Mirrors `terminal_command::merge_settings_value_into_args`.
+fn merge_mavi_claude_settings(
+    args: &mut Vec<String>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    if let Some(pos) = args.iter().position(|a| a == "--settings") {
+        let existing_raw = args
+            .get(pos + 1)
+            .ok_or_else(|| "malformed --settings argument".to_owned())?;
+        let mut obj: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(existing_raw)
+                .map_err(|e| format!("failed to parse existing --settings JSON: {e}"))?;
+        obj.insert(key.to_owned(), value);
+        args[pos + 1] = serde_json::Value::Object(obj).to_string();
+    } else {
+        let mut obj = serde_json::Map::new();
+        obj.insert(key.to_owned(), value);
+        args.push("--settings".to_owned());
+        args.push(serde_json::Value::Object(obj).to_string());
+    }
+    Ok(())
+}
+
+/// Prepared Mavi isolation outcome for a local session.
+pub(crate) struct PreparedMaviIsolation {
+    pub effective: crate::isolation::policy::EffectiveIsolation,
+    pub cleanup: Option<Box<dyn FnOnce() + Send>>,
+    /// When `Some`, replaces the host command with an isolated wrapper command
+    /// (OS sandbox or container `exec -i`).
+    pub wrapped_command: Option<Command>,
+}
+
+/// Resolves and applies Waylode's runtime isolation (`Contained` or `Container`)
+/// for a local Mavi Claude stream-json session.
+///
+/// - `Native`: leaves `args` unchanged.
+/// - `Contained`: uses `resolve_contained_strategy` (`ProviderClaude`) to inject
+///   `sandbox` and `permissions` into `--settings` JSON and strips
+///   `--allow-dangerously-skip-permissions`. Never double-wraps in Seatbelt/bwrap.
+/// - `Container`: audits `.devcontainer/devcontainer.json`, starts an ephemeral
+///   container lane on an Option A shallow clone via `select_container_backend`,
+///   and returns a `<runtime> exec -i <container> claude ...` command with a
+///   teardown guard.
+pub(crate) fn apply_mavi_claude_isolation<F>(
+    args: &mut Vec<String>,
+    repo_root: &Path,
+    mode: &str,
+    lane_id: &str,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    select_container_backend: F,
+) -> Result<PreparedMaviIsolation, String>
+where
+    F: FnOnce(
+        crate::isolation::policy::ContainerRuntimeKind,
+    ) -> Result<Box<dyn crate::isolation::backend::ContainerBackend>, String>,
+{
+    use crate::isolation::policy::{
+        EffectiveIsolation, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    };
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    match policy.posture {
+        IsolationPosture::Native => Ok(PreparedMaviIsolation {
+            effective: EffectiveIsolation {
+                owner: SandboxOwner::None,
+                posture: IsolationPosture::Native,
+                runtime: policy.runtime,
+                egress_mode: policy.egress.mode,
+                limits: policy.limits.sanitized(),
+                degraded_reason: None,
+            },
+            cleanup: None,
+            wrapped_command: None,
+        }),
+        IsolationPosture::Contained => {
+            args.retain(|flag| flag != ALLOW_BYPASS_SWITCH);
+            reject_bypass_args(args)?;
+            let strategy = resolve_contained_strategy(
+                Some("claude"),
+                Some(mode),
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+            for (key, value) in strategy.claude_settings_entries() {
+                merge_mavi_claude_settings(args, key, value)?;
+            }
+            let effective = strategy.spawn_spec.effective();
+            Ok(PreparedMaviIsolation {
+                effective,
+                cleanup: None,
+                wrapped_command: None,
+            })
+        }
+        IsolationPosture::Container => {
+            args.retain(|flag| flag != ALLOW_BYPASS_SWITCH);
+            reject_bypass_args(args)?;
+            let strict = !policy.break_glass_devcontainer;
+            let audit =
+                crate::isolation::devcontainer::audit_devcontainer_in_repo(repo_root, strict)?;
+            if audit.found && !audit.admitted {
+                return Err(
+                    "Repository devcontainer configuration was rejected by hardened isolation policy."
+                        .into(),
+                );
+            }
+            let image = audit
+                .safe_image
+                .clone()
+                .ok_or_else(|| {
+                    "Container posture for Mavi requires an admitted .devcontainer/devcontainer.json image with the agent CLI installed."
+                        .to_owned()
+                })?;
+            let backend = select_container_backend(policy.runtime)?;
+            let runtime_kind = backend.kind();
+            let cli_binary = runtime_kind.cli_binary().unwrap_or("docker").to_owned();
+
+            let lane_branch = format!("waylode-lane/{lane_id}");
+            if !crate::isolation::git_boundary::is_safe_lane_branch(&lane_branch) {
+                return Err(format!(
+                    "refusing unsafe container lane branch '{lane_branch}'"
+                ));
+            }
+            let lane_root = crate::isolation::git_boundary::default_container_lane_root(lane_id);
+            let clone_dir = lane_root.join("workspace");
+            std::fs::create_dir_all(&lane_root)
+                .map_err(|e| format!("failed to create container lane dir: {e}"))?;
+            let isolated_git = match crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+                repo_root,
+                &clone_dir,
+                &lane_branch,
+            ) {
+                Ok(lane) => lane,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&lane_root);
+                    return Err(err);
+                }
+            };
+
+            let repo_hash =
+                crate::isolation::backend::short_repo_hash(&repo_root.to_string_lossy());
+            let launch_cfg = crate::isolation::backend::ContainerLaunchConfig {
+                lane_id: lane_id.to_owned(),
+                boot_id: crate::isolation::reconcile::current_boot_id().to_owned(),
+                repo_hash,
+                image,
+                workspace_host_path: isolated_git.clone_dir,
+                git_common_dir: git_common_dir.clone(),
+                limits: policy.limits.sanitized(),
+                egress: policy.egress.clone(),
+                egress_proxy_addr: None,
+                env: HashMap::new(),
+                command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                extra_ro_mounts: Vec::new(),
+                use_linux_named_caches: true,
+            };
+            if let Err(err) = backend.start_lane(&launch_cfg) {
+                let _ = std::fs::remove_dir_all(&lane_root);
+                return Err(err);
+            }
+
+            let container_name = crate::isolation::backend::container_name_for_lane(lane_id);
+            let mut exec_cmd = Command::new(&cli_binary);
+            exec_cmd
+                .arg("exec")
+                .arg("-i")
+                .arg("-w")
+                .arg("/workspace")
+                .arg(&container_name)
+                .arg("claude")
+                .args(args.iter());
+
+            let owner = match runtime_kind {
+                crate::isolation::policy::ContainerRuntimeKind::AppleContainer => {
+                    SandboxOwner::AppleMicrovm
+                }
+                crate::isolation::policy::ContainerRuntimeKind::RemoteSsh => {
+                    SandboxOwner::RemoteContainer
+                }
+                _ => SandboxOwner::OciContainer,
+            };
+            let spec = IsolationSpawnSpec {
+                posture: IsolationPosture::Container,
+                owner,
+                runtime: runtime_kind,
+                egress: policy.egress.clone(),
+                limits: policy.limits.sanitized(),
+                repo_root: Some(repo_root.to_string_lossy().into_owned()),
+                git_common_dir: git_common_dir.map(|p| p.to_string_lossy().into_owned()),
+                deny_read: policy.deny_read.clone(),
+                deny_write: policy.deny_write.clone(),
+                allow_write: policy.writable_roots.clone(),
+                claude_settings_json: None,
+                devcontainer_path: audit.path,
+                lane_id: Some(lane_id.to_owned()),
+                provider: Some("claude".to_owned()),
+                egress_proxy_addr: None,
+                degraded_reason: None,
+            };
+            let cleanup_lane = lane_id.to_owned();
+            let cleanup_root = lane_root;
+            let cleanup: Box<dyn FnOnce() + Send> = Box::new(move || {
+                if let Ok(b) = crate::isolation::backend::select_backend(runtime_kind) {
+                    let _ = b.stop_lane(&cleanup_lane);
+                }
+                let _ = std::fs::remove_dir_all(&cleanup_root);
+            });
+
+            Ok(PreparedMaviIsolation {
+                effective: spec.effective(),
+                cleanup: Some(cleanup),
+                wrapped_command: Some(exec_cmd),
+            })
+        }
+    }
+}
+
+/// Applies Waylode's runtime isolation policy to a local Mavi ACP launcher config.
+///
+/// Sandbox-less custom ACP binaries are wrapped via `os_sandbox::wrap_command`
+/// under `Contained` posture (never double-wrapping provider-owned sandboxes).
+pub(crate) fn apply_mavi_acp_isolation(
+    cfg: &mut crate::acp::AcpLaunchConfig,
+    repo_root: &Path,
+    mode: &str,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<crate::isolation::policy::EffectiveIsolation, String> {
+    use crate::isolation::policy::{EffectiveIsolation, IsolationPosture, SandboxOwner};
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    match policy.posture {
+        IsolationPosture::Native => Ok(EffectiveIsolation {
+            owner: SandboxOwner::None,
+            posture: IsolationPosture::Native,
+            runtime: policy.runtime,
+            egress_mode: policy.egress.mode,
+            limits: policy.limits.sanitized(),
+            degraded_reason: None,
+        }),
+        IsolationPosture::Contained => {
+            reject_bypass_args(&cfg.args)?;
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from);
+            let strategy = resolve_contained_strategy(
+                Some(&cfg.program),
+                Some(mode),
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+            if strategy.needs_os_sandbox {
+                let wrapped = crate::isolation::os_sandbox::wrap_command(
+                    &cfg.program,
+                    &cfg.args,
+                    &strategy.spawn_spec,
+                )?;
+                cfg.program = wrapped.program;
+                cfg.args = wrapped.args;
+                for (k, v) in wrapped.env {
+                    cfg.env.insert(k, v);
+                }
+                for stripped in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
+                    .iter()
+                    .chain(wrapped.env_remove.iter())
+                {
+                    cfg.env.remove(*stripped);
+                }
+            }
+            Ok(strategy.spawn_spec.effective())
+        }
+        IsolationPosture::Container => {
+            reject_bypass_args(&cfg.args)?;
+            let strict = !policy.break_glass_devcontainer;
+            let audit =
+                crate::isolation::devcontainer::audit_devcontainer_in_repo(repo_root, strict)?;
+            if audit.found && !audit.admitted {
+                return Err(
+                    "Repository devcontainer configuration was rejected by hardened isolation policy."
+                        .into(),
+                );
+            }
+            let backend = crate::isolation::backend::select_backend(policy.runtime)?;
+            let owner = match backend.kind() {
+                crate::isolation::policy::ContainerRuntimeKind::AppleContainer => {
+                    SandboxOwner::AppleMicrovm
+                }
+                crate::isolation::policy::ContainerRuntimeKind::RemoteSsh => {
+                    SandboxOwner::RemoteContainer
+                }
+                _ => SandboxOwner::OciContainer,
+            };
+            Ok(EffectiveIsolation {
+                owner,
+                posture: IsolationPosture::Container,
+                runtime: backend.kind(),
+                egress_mode: policy.egress.mode,
+                limits: policy.limits.sanitized(),
+                degraded_reason: None,
+            })
+        }
+    }
+}
+
 fn start(
     state: &MaviState,
     request: StartRequest,
@@ -372,11 +690,25 @@ fn start(
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let claude_command_args = if request.backend == MaviBackend::Claude {
+    let isolation_policy = if request.host.is_none() {
+        crate::isolation::effective::effective_isolation_policy().map_err(CommandError::plain)?
+    } else {
+        crate::isolation::policy::IsolationPolicy {
+            posture: crate::isolation::policy::IsolationPosture::Native,
+            ..crate::isolation::policy::IsolationPolicy::default()
+        }
+    };
+    let mut claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
     } else {
         None
     };
+    let id = format!(
+        "mavi-{}-{}",
+        session::now_ms(),
+        state.counter.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut claude_isolation: Option<PreparedMaviIsolation> = None;
     let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
@@ -385,13 +717,32 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
-                let (program, path) = resolve("claude")?;
-                let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
+            let cmd = if let Some(args) = claude_command_args.as_mut() {
+                let prepared = apply_mavi_claude_isolation(
+                    args,
+                    Path::new(&root_text),
+                    &request.mode,
+                    &id,
+                    &isolation_policy,
+                    crate::isolation::backend::select_backend,
+                )
+                .map_err(CommandError::plain)?;
+                let mut command = if let Some(wrapped) = prepared.wrapped_command {
+                    wrapped
+                } else {
+                    let (program, path) = resolve("claude")?;
+                    let mut c = command_for(&program, path);
+                    c.args(args.iter()).current_dir(&root_text);
+                    c
+                };
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
+                claude_isolation = Some(PreparedMaviIsolation {
+                    effective: prepared.effective,
+                    cleanup: prepared.cleanup,
+                    wrapped_command: None,
+                });
                 Some(command)
             } else {
                 None
@@ -499,11 +850,6 @@ fn start(
             keys,
         }
     };
-    let id = format!(
-        "mavi-{}-{}",
-        session::now_ms(),
-        state.counter.fetch_add(1, Ordering::Relaxed)
-    );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     if let Some(m) = model.as_deref() {
@@ -541,7 +887,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            let s = Session::spawn_with_reconnect(
                 id.clone(),
                 target,
                 mode,
@@ -550,21 +896,99 @@ fn start(
                 emit,
                 history,
                 reconnect,
-            )?
+            )?;
+            if let Some(iso) = claude_isolation {
+                s.set_isolation(iso.effective, iso.cleanup);
+            }
+            s
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+            if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native
+                && sandbox_mode
+                    == crate::remote::codex_app_server::CodexSandboxMode::DangerFullAccess
+            {
+                return Err(CommandError::plain(
+                    "Refusing bypass/danger-full-access Codex mode under isolated posture.",
+                ));
+            }
             let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
+            };
+            let effective_iso = match isolation_policy.posture {
+                crate::isolation::policy::IsolationPosture::Native => {
+                    crate::isolation::policy::EffectiveIsolation {
+                        owner: crate::isolation::policy::SandboxOwner::None,
+                        posture: crate::isolation::policy::IsolationPosture::Native,
+                        runtime: isolation_policy.runtime,
+                        egress_mode: isolation_policy.egress.mode,
+                        limits: isolation_policy.limits.sanitized(),
+                        degraded_reason: None,
+                    }
+                }
+                crate::isolation::policy::IsolationPosture::Contained => {
+                    let git_common_dir =
+                        crate::isolation::provider_sandbox::detect_git_common_dir_best_effort(
+                            Path::new(root),
+                        );
+                    let home_dir = std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from);
+                    let strategy = crate::isolation::provider_sandbox::resolve_contained_strategy(
+                        Some("codex"),
+                        Some(&mode),
+                        Path::new(root),
+                        git_common_dir.as_deref(),
+                        &isolation_policy,
+                        home_dir.as_deref(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    strategy.spawn_spec.effective()
+                }
+                crate::isolation::policy::IsolationPosture::Container => {
+                    let strict = !isolation_policy.break_glass_devcontainer;
+                    let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(
+                        Path::new(root),
+                        strict,
+                    )
+                    .map_err(CommandError::plain)?;
+                    if audit.found && !audit.admitted {
+                        return Err(CommandError::plain(
+                            "Repository devcontainer configuration was rejected by hardened isolation policy.",
+                        ));
+                    }
+                    let backend =
+                        crate::isolation::backend::select_backend(isolation_policy.runtime)
+                            .map_err(CommandError::plain)?;
+                    let owner = match backend.kind() {
+                        crate::isolation::policy::ContainerRuntimeKind::AppleContainer => {
+                            crate::isolation::policy::SandboxOwner::AppleMicrovm
+                        }
+                        crate::isolation::policy::ContainerRuntimeKind::RemoteSsh => {
+                            crate::isolation::policy::SandboxOwner::RemoteContainer
+                        }
+                        _ => crate::isolation::policy::SandboxOwner::OciContainer,
+                    };
+                    crate::isolation::policy::EffectiveIsolation {
+                        owner,
+                        posture: crate::isolation::policy::IsolationPosture::Container,
+                        runtime: backend.kind(),
+                        egress_mode: isolation_policy.egress.mode,
+                        limits: isolation_policy.limits.sanitized(),
+                        degraded_reason: None,
+                    }
+                }
             };
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            let s = Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?;
+            s.set_isolation(effective_iso, None);
+            s
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,7 +1014,12 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            let effective_iso =
+                apply_mavi_acp_isolation(&mut cfg, Path::new(&cwd), &mode, &isolation_policy)
+                    .map_err(CommandError::plain)?;
+            let s = Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?;
+            s.set_isolation(effective_iso, None);
+            s
         }
     };
     let summary = session.summary();
@@ -1233,5 +1662,52 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn mavi_claude_contained_posture_injects_provider_sandbox_without_double_wrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = crate::isolation::policy::IsolationPolicy::default();
+        assert_eq!(
+            policy.posture,
+            crate::isolation::policy::IsolationPosture::Contained
+        );
+        let mut args = vec![
+            "-p".to_owned(),
+            "--input-format".to_owned(),
+            "stream-json".to_owned(),
+            ALLOW_BYPASS_SWITCH.to_owned(),
+        ];
+        let prepared = apply_mavi_claude_isolation(
+            &mut args,
+            dir.path(),
+            "ask",
+            "mavi-test-1",
+            &policy,
+            |_| unreachable!("Contained posture must not select a container backend"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.effective.owner,
+            crate::isolation::policy::SandboxOwner::ProviderClaude
+        );
+        assert_eq!(
+            prepared.effective.posture,
+            crate::isolation::policy::IsolationPosture::Contained
+        );
+        // ProviderClaude must never be wrapped in an outer Seatbelt/bwrap command.
+        assert!(prepared.wrapped_command.is_none());
+        // Bypass switch must be stripped under Contained posture.
+        assert!(!args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        let settings_idx = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("Claude --settings injected");
+        let parsed: serde_json::Value = serde_json::from_str(&args[settings_idx + 1]).unwrap();
+        assert_eq!(parsed["sandbox"]["enabled"], true);
+        assert_eq!(
+            parsed["permissions"]["disableBypassPermissionsMode"],
+            "disable"
+        );
     }
 }

@@ -3,6 +3,8 @@
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
 
+import type { EffectiveIsolation } from "../isolation/types";
+
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
@@ -35,6 +37,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Effective runtime isolation posture enforced for this local Mavi session. */
+  readonly isolation?: EffectiveIsolation;
 }
 
 export interface MaviEntry {

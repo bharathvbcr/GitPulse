@@ -101,7 +101,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   },
   {
     id: "permissions",
-    label: "Privacy & Permissions",
+    label: "Security & Permissions",
     summary: PRIVACY_PERMISSIONS_SUMMARY,
   },
   {

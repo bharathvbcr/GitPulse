@@ -587,15 +587,15 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   },
   {
     id: "agent-isolation",
-    section: "agents",
+    section: "permissions",
     label: "Runtime isolation level",
-    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress security",
   },
   {
     id: "trusted-folders",
-    section: "agents",
+    section: "permissions",
     label: "Trusted folders",
-    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
+    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove security",
   },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.

@@ -173,6 +173,8 @@
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
+  const loadSecuritySetupWizard = () => import("./lib/components/onboarding/SecuritySetupWizard.svelte");
+  import { openSecurityWizard, securityWizardStore } from "./lib/stores/securityWizardStore";
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
@@ -272,6 +274,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let securityWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -303,6 +306,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
+    if ($securityWizardStore.open) securityWizardMounted = true;
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -852,6 +856,12 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
+    const handleOpenSecurityWizard = () => {
+      isSettingsModalOpen = false;
+      openSecurityWizard();
+    };
+    window.addEventListener("waylode:open-security-wizard", handleOpenSecurityWizard);
+    track(() => window.removeEventListener("waylode:open-security-wizard", handleOpenSecurityWizard));
     void refreshToolsStatus();
     void refreshToolConfig();
 
@@ -2080,6 +2090,9 @@
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
+  {/if}
+  {#if securityWizardMounted}
+    <LazyMount load={loadSecuritySetupWizard} name="The security setup wizard" />
   {/if}
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
