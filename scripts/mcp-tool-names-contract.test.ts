@@ -24,6 +24,11 @@ const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const SKIP_DIRS = new Set(["node_modules", "dist", ".git", "coverage", "target", "__tests__"]);
 const LEGACY_LITERAL = /\bgitpulse_[a-z][a-z0-9_]*\b/g;
+const RUST_CHAR_LITERAL = /'(?:\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'\n])'/y;
+const RUST_RAW_STRING_OPEN = /[bc]?r(#*)"/y;
+const RUST_STRUCT_SCAN = /\/[/*]|(?<![A-Za-z0-9_])[bc]?r#*"|"|'|[{}()[\];]/g;
+const RUST_STRIP_SCAN = /\/[/*]|(?<![A-Za-z0-9_])[bc]?r#*"|"|'|#\[cfg\((?:all\()?test\b[^\n]*\]/g;
+const RUST_TOKEN_SCAN = /\/[/*]|(?<![A-Za-z0-9_])[bc]?r#*"|"|'/g;
 
 /**
  * Explicit allowlist of non-tool `gitpulse_<name>` string literals that must
@@ -80,96 +85,89 @@ function lineNumberAt(text: string, offset: number): number {
 
 /**
  * Where the Rust comment, string literal, or char literal starting at `i` ends,
- * or `i` when none starts there.
+ * or `i` when none starts there. Returns negative `-end` for string literals
+ * to avoid per-token object allocations.
  */
-function rustTokenEnd(text: string, i: number): { end: number; isString: boolean } {
+function rustTokenEnd(text: string, i: number): number {
   const c = text[i];
   if (c === "/" && text[i + 1] === "/") {
-    const nl = text.indexOf("\n", i);
-    return { end: nl < 0 ? text.length : nl, isString: false };
+    const nl = text.indexOf("\n", i + 2);
+    return nl < 0 ? text.length : nl;
   }
   if (c === "/" && text[i + 1] === "*") {
-    let depth = 0;
-    for (let j = i; j < text.length - 1; j++) {
-      const pair = text.slice(j, j + 2);
-      if (pair === "/*") (depth++, j++);
-      else if (pair === "*/") {
-        j++;
-        if (--depth === 0) return { end: j + 1, isString: false };
+    let depth = 1;
+    let j = i + 2;
+    while (j < text.length - 1) {
+      const nextOpen = text.indexOf("/*", j);
+      const nextClose = text.indexOf("*/", j);
+      if (nextClose < 0) return text.length;
+      if (nextOpen >= 0 && nextOpen < nextClose) {
+        depth++;
+        j = nextOpen + 2;
+      } else {
+        j = nextClose + 2;
+        if (--depth === 0) return j;
       }
     }
-    return { end: text.length, isString: false };
-  }
-  if (c === "r" || ((c === "b" || c === "c") && text[i + 1] === "r")) {
-    const prev = i > 0 ? text[i - 1] : "";
-    if (!/[A-Za-z0-9_]/.test(prev)) {
-      const raw = /[bc]?r(#*)"/y;
-      raw.lastIndex = i;
-      const open = raw.exec(text);
-      if (open) {
-        const close = text.indexOf(`"${open[1]}`, i + open[0].length);
-        return {
-          end: close < 0 ? text.length : close + 1 + open[1].length,
-          isString: true,
-        };
-      }
-    }
-  }
-  if ((c === "b" || c === "c") && text[i + 1] === '"') {
-    const prev = i > 0 ? text[i - 1] : "";
-    if (!/[A-Za-z0-9_]/.test(prev)) {
-      for (let j = i + 2; j < text.length; j++) {
-        if (text[j] === "\\") j++;
-        else if (text[j] === '"') return { end: j + 1, isString: true };
-      }
-      return { end: text.length, isString: true };
-    }
+    return text.length;
   }
   if (c === '"') {
     for (let j = i + 1; j < text.length; j++) {
       if (text[j] === "\\") j++;
-      else if (text[j] === '"') return { end: j + 1, isString: true };
+      else if (text[j] === '"') return -(j + 1);
     }
-    return { end: text.length, isString: true };
+    return -text.length;
   }
   if (c === "'") {
-    const ch = /'(?:\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'\n])'/y;
-    ch.lastIndex = i;
-    const m = ch.exec(text);
-    return { end: m ? i + m[0].length : i, isString: false };
+    RUST_CHAR_LITERAL.lastIndex = i;
+    const m = RUST_CHAR_LITERAL.exec(text);
+    return m ? i + m[0].length : i;
   }
-  return { end: i, isString: false };
+  RUST_RAW_STRING_OPEN.lastIndex = i;
+  const open = RUST_RAW_STRING_OPEN.exec(text);
+  if (open) {
+    const close = text.indexOf(`"${open[1]}`, i + open[0].length);
+    return -(close < 0 ? text.length : close + 1 + open[1].length);
+  }
+  return i;
 }
 
 function rustBlockEnd(text: string, open: number): number {
   let depth = 0;
-  for (let i = open; i < text.length; ) {
-    const tok = rustTokenEnd(text, i);
-    if (tok.end > i) {
-      i = tok.end;
-      continue;
+  RUST_STRUCT_SCAN.lastIndex = open;
+  for (let m = RUST_STRUCT_SCAN.exec(text); m !== null; m = RUST_STRUCT_SCAN.exec(text)) {
+    const idx = m.index;
+    const tok = m[0];
+    if (tok === "{") {
+      depth++;
+    } else if (tok === "}") {
+      if (--depth === 0) return idx + 1;
+    } else if (tok !== "(" && tok !== ")" && tok !== "[" && tok !== "]" && tok !== ";") {
+      const end = Math.abs(rustTokenEnd(text, idx));
+      if (end > idx) RUST_STRUCT_SCAN.lastIndex = end;
     }
-    if (text[i] === "{") depth++;
-    else if (text[i] === "}" && --depth === 0) return i + 1;
-    i++;
   }
   return text.length;
 }
 
 function rustItemEnd(text: string, from: number): number {
   let parens = 0;
-  for (let i = from; i < text.length; ) {
-    const tok = rustTokenEnd(text, i);
-    if (tok.end > i) {
-      i = tok.end;
-      continue;
+  RUST_STRUCT_SCAN.lastIndex = from;
+  for (let m = RUST_STRUCT_SCAN.exec(text); m !== null; m = RUST_STRUCT_SCAN.exec(text)) {
+    const idx = m.index;
+    const tok = m[0];
+    if (tok === "(" || tok === "[") {
+      parens++;
+    } else if (tok === ")" || tok === "]") {
+      parens--;
+    } else if (tok === ";" && parens <= 0) {
+      return idx + 1;
+    } else if (tok === "{" && parens <= 0) {
+      return rustBlockEnd(text, idx);
+    } else if (tok !== "{" && tok !== "}" && tok !== ";") {
+      const end = Math.abs(rustTokenEnd(text, idx));
+      if (end > idx) RUST_STRUCT_SCAN.lastIndex = end;
     }
-    const c = text[i];
-    if (c === "(" || c === "[") parens++;
-    else if (c === ")" || c === "]") parens--;
-    else if (c === ";" && parens <= 0) return i + 1;
-    else if (c === "{" && parens <= 0) return rustBlockEnd(text, i);
-    i++;
   }
   return text.length;
 }
@@ -179,53 +177,56 @@ function rustItemEnd(text: string, from: number): number {
  * preserving line breaks so reported line numbers stay exact.
  */
 function stripRustCfgTest(text: string): string {
-  const attr = /#\[cfg\((?:all\()?test\b[^\n]*\]/y;
-  let out = "";
-  for (let i = 0; i < text.length; ) {
-    const tok = rustTokenEnd(text, i);
-    if (tok.end > i) {
-      out += text.slice(i, tok.end);
-      i = tok.end;
+  if (!text.includes("#[cfg(")) return text;
+  const parts: string[] = [];
+  let keepFrom = 0;
+  RUST_STRIP_SCAN.lastIndex = 0;
+  for (let m = RUST_STRIP_SCAN.exec(text); m !== null; m = RUST_STRIP_SCAN.exec(text)) {
+    const idx = m.index;
+    const tok = m[0];
+    if (tok.startsWith("#[cfg(")) {
+      const end = rustItemEnd(text, idx + tok.length);
+      parts.push(text.slice(keepFrom, idx), text.slice(idx, end).replace(/[^\n]/g, ""));
+      keepFrom = end;
+      RUST_STRIP_SCAN.lastIndex = end;
       continue;
     }
-    attr.lastIndex = i;
-    const found = text[i] === "#" ? attr.exec(text) : null;
-    if (!found) {
-      out += text[i++];
-      continue;
-    }
-    const end = rustItemEnd(text, i + found[0].length);
-    out += text.slice(i, end).replace(/[^\n]/g, "");
-    i = end;
+    const end = Math.abs(rustTokenEnd(text, idx));
+    if (end > idx) RUST_STRIP_SCAN.lastIndex = end;
   }
-  return out;
+  if (parts.length === 0) return text;
+  if (keepFrom < text.length) parts.push(text.slice(keepFrom));
+  return parts.join("");
 }
 
 function scanRustSource(file: string, source: string): Finding[] {
+  if (!source.includes("gitpulse_")) return [];
   const prod = stripRustCfgTest(source);
+  if (!prod.includes("gitpulse_")) return [];
   const allowed = ALLOWLIST[file];
   const findings: Finding[] = [];
 
-  for (let i = 0; i < prod.length; ) {
-    const tok = rustTokenEnd(prod, i);
-    if (tok.end > i) {
-      if (tok.isString) {
-        const chunk = prod.slice(i, tok.end);
+  RUST_TOKEN_SCAN.lastIndex = 0;
+  for (let m = RUST_TOKEN_SCAN.exec(prod); m !== null; m = RUST_TOKEN_SCAN.exec(prod)) {
+    const idx = m.index;
+    const signedEnd = rustTokenEnd(prod, idx);
+    const end = Math.abs(signedEnd);
+    if (signedEnd < 0) {
+      const chunk = prod.slice(idx, end);
+      if (chunk.includes("gitpulse_")) {
         for (const match of chunk.matchAll(LEGACY_LITERAL)) {
           const literal = match[0];
           if (!allowed?.has(literal)) {
             findings.push({
               file,
-              line: lineNumberAt(prod, i + (match.index ?? 0)),
+              line: lineNumberAt(prod, idx + (match.index ?? 0)),
               literal,
             });
           }
         }
       }
-      i = tok.end;
-      continue;
     }
-    i++;
+    if (end > idx) RUST_TOKEN_SCAN.lastIndex = end;
   }
   return findings;
 }
@@ -235,6 +236,7 @@ function scanRustSource(file: string, source: string): Finding[] {
  * inside quoted string literals and template literals, skipping comments.
  */
 function scanTsSource(file: string, source: string): Finding[] {
+  if (!source.includes("gitpulse_")) return [];
   const allowed = ALLOWLIST[file];
   const findings: Finding[] = [];
   const isSvelte = file.endsWith(".svelte");
