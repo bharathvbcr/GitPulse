@@ -7676,17 +7676,85 @@ fn command_is_one_of(args: &[String], allowed: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when a Cargo argument can override toolchain/runner
+/// configuration or enable unstable code-execution surfaces.
+fn cargo_arg_is_forbidden(arg: &str) -> bool {
+    let lower = arg.to_ascii_lowercase();
+    if lower == "--config" || lower.starts_with("--config=") {
+        return true;
+    }
+    if arg == "-Z" || arg.starts_with("-Z") {
+        return true;
+    }
+    // Catch bundled short flags like `-qZ` or `-vZ` that smuggle `-Z`.
+    arg.strip_prefix('-')
+        .filter(|short| !short.starts_with('-'))
+        .and_then(|short| short.split_once('Z'))
+        .is_some_and(|(before, _)| {
+            !before.is_empty() && before.chars().all(|c| matches!(c, 'q' | 'v'))
+        })
+}
+
+/// Validates Cargo subcommands and ensures no trailing argument (including
+/// after `--`) introduces configuration-override or unstable flags.
+fn cargo_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    if kind == ManviActionKind::CoverageGenerator && cargo_llvm_cov_install_allowed(args) {
+        return true;
+    }
+    let allowed_subcommands: &[&str] = match kind {
+        ManviActionKind::Health => &["audit", "update", "test", "check", "clippy", "tree"],
+        ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
+            &["llvm-cov", "tarpaulin", "test", "nextest"]
+        }
+    };
+    command_is_one_of(args, allowed_subcommands)
+        && !args.iter().skip(2).any(|arg| cargo_arg_is_forbidden(arg))
+}
+
+/// Returns `true` when a Go flag can execute an arbitrary host program or
+/// inject compiler/linker/overlay overrides. Go accepts both `-flag` and
+/// `--flag` as well as `=`-joined values.
+fn go_arg_is_forbidden(arg: &str) -> bool {
+    let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+        return false;
+    };
+    let flag_name = stripped
+        .split_once('=')
+        .map_or(stripped, |(name, _)| name)
+        .to_ascii_lowercase();
+    matches!(
+        flag_name.as_str(),
+        "exec" | "toolexec" | "overlay" | "gcflags" | "ldflags" | "asmflags" | "gccgoflags"
+    )
+}
+
 /// `go test ...` or `go -C <dir> test ...`. `-C` must be first (see `go help`).
 fn go_coverage_test_allowed(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
-        Some("test") => true,
+        Some("test") => !args.iter().skip(2).any(|arg| go_arg_is_forbidden(arg)),
         Some("-C") => {
             let dir = args.get(2).map(String::as_str).unwrap_or("");
             !dir.is_empty()
                 && !dir.starts_with('-')
                 && args.get(3).map(String::as_str) == Some("test")
+                && !args.iter().skip(4).any(|arg| go_arg_is_forbidden(arg))
         }
         _ => false,
+    }
+}
+
+/// Validates Go subcommands and ensures no trailing argument (including
+/// after `--` or `go -C <dir> test`) introduces code-execution or toolchain
+/// override flags.
+fn go_command_allowed(args: &[String], kind: ManviActionKind) -> bool {
+    match kind {
+        ManviActionKind::Health => {
+            command_is_one_of(args, &["get", "mod", "test", "list"])
+                && !args.iter().skip(2).any(|arg| go_arg_is_forbidden(arg))
+        }
+        ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
+            go_coverage_test_allowed(args)
+        }
     }
 }
 
@@ -8310,19 +8378,7 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
             ) && local_js_runner(args, 1)
         }
-        "cargo" => match kind {
-            ManviActionKind::Health => command_is_one_of(
-                args,
-                &["audit", "update", "test", "check", "clippy", "tree"],
-            ),
-            ManviActionKind::Coverage => {
-                command_is_one_of(args, &["llvm-cov", "tarpaulin", "test", "nextest"])
-            }
-            ManviActionKind::CoverageGenerator => {
-                command_is_one_of(args, &["llvm-cov", "tarpaulin", "test", "nextest"])
-                    || cargo_llvm_cov_install_allowed(args)
-            }
-        },
+        "cargo" => cargo_command_allowed(args, kind),
         "rustup" => kind == ManviActionKind::CoverageGenerator && rustup_llvm_tools_allowed(args),
         "python" | "python3" | "py" => {
             python_module_allowed(args, kind, repo_local == Some("python"))
@@ -8343,12 +8399,7 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
                 ManviActionKind::Coverage | ManviActionKind::CoverageGenerator
             ) && command_is_one_of(args, &["run", "report", "html", "xml", "json", "lcov"])
         }
-        "go" => match kind {
-            ManviActionKind::Health => command_is_one_of(args, &["get", "mod", "test", "list"]),
-            ManviActionKind::Coverage | ManviActionKind::CoverageGenerator => {
-                go_coverage_test_allowed(args)
-            }
-        },
+        "go" => go_command_allowed(args, kind),
         "govulncheck" => kind == ManviActionKind::Health,
         "composer" => match kind {
             ManviActionKind::Health => command_is_one_of(
@@ -11219,6 +11270,314 @@ mod tests {
                 .expect_err("an allowed keyword must not bless a different executable/task");
             assert!(err.contains("allowlist"), "{argv:?}: {err}");
         }
+    }
+
+    #[test]
+    fn cargo_and_go_code_execution_flags_are_refused_across_all_action_kinds() {
+        let cargo_bad: Vec<(Vec<String>, ManviActionKind)> = vec![
+            (
+                vec![
+                    "cargo".into(),
+                    "check".into(),
+                    "--offline".into(),
+                    "--config".into(),
+                    "build.rustc-wrapper=\"echo\"".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "--config=build.rustc=\"sh\"".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "--config=build.rustc-wrapper=\"echo\"".into(),
+                ],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "llvm-cov".into(),
+                    "--workspace".into(),
+                    "--config".into(),
+                    "target.x86_64-unknown-linux-gnu.runner=\"sh\"".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "--".into(),
+                    "--config=build.rustc-wrapper=\"echo\"".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "check".into(),
+                    "-Z".into(),
+                    "unstable-options".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec!["cargo".into(), "test".into(), "-Zunstable-options".into()],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "check".into(),
+                    "-qZ".into(),
+                    "unstable-options".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+        ];
+
+        for (argv, kind) in cargo_bad {
+            let Err(err) = validate_manvi_action(&argv, kind) else {
+                panic!("cargo exec/config flag must be refused: {argv:?}");
+            };
+            assert!(err.contains("allowlist"), "{argv:?}: {err}");
+        }
+
+        let go_bad: Vec<(Vec<String>, ManviActionKind)> = vec![
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-v".into(),
+                    "-exec".into(),
+                    "echo MANVI_GO_EXEC_CANARY".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--exec".into(),
+                    "echo hi".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-exec=echo hi".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--exec=echo hi".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-toolexec".into(),
+                    "env".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--toolexec=env".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "-C".into(),
+                    "sub".into(),
+                    "test".into(),
+                    "-exec".into(),
+                    "echo hi".into(),
+                    "./...".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--".into(),
+                    "-exec".into(),
+                    "echo hi".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-overlay".into(),
+                    "overlay.json".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--overlay=overlay.json".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-gcflags=all=-N".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "--ldflags=-X main.v=1".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::Coverage,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "test".into(),
+                    "-asmflags".into(),
+                    "all=-D".into(),
+                    ".".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "list".into(),
+                    "--gccgoflags=-O0".into(),
+                    "./...".into(),
+                ],
+                ManviActionKind::Health,
+            ),
+        ];
+
+        for (argv, kind) in go_bad {
+            let Err(err) = validate_manvi_action(&argv, kind) else {
+                panic!("go exec/toolchain flag must be refused: {argv:?}");
+            };
+            assert!(err.contains("allowlist"), "{argv:?}: {err}");
+        }
+
+        // Legitimate Cargo and Go commands continue to pass.
+        for (argv, kind) in [
+            (
+                vec!["cargo".into(), "check".into(), "--offline".into()],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "llvm-cov".into(),
+                    "--workspace".into(),
+                    "--lcov".into(),
+                    "--output-path".into(),
+                    "lcov.info".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec![
+                    "cargo".into(),
+                    "install".into(),
+                    "cargo-llvm-cov".into(),
+                    "--locked".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+            (
+                vec!["go".into(), "test".into(), "-v".into(), "./...".into()],
+                ManviActionKind::Health,
+            ),
+            (
+                vec![
+                    "go".into(),
+                    "-C".into(),
+                    "sub".into(),
+                    "test".into(),
+                    "./...".into(),
+                    "-coverprofile=coverage.out".into(),
+                ],
+                ManviActionKind::CoverageGenerator,
+            ),
+        ] {
+            validate_manvi_action(&argv, kind)
+                .unwrap_or_else(|e| panic!("legitimate command refused ({argv:?}): {e}"));
+        }
+    }
+
+    #[test]
+    fn run_manvi_action_refuses_cargo_config_and_go_exec_before_spawn() {
+        let dir = TempDir::new().unwrap();
+        init_test_repo(dir.path());
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/test\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let repo = dir.path().to_str().unwrap();
+
+        let go_args: Vec<String> = vec![
+            "go".into(),
+            "test".into(),
+            "-v".into(),
+            "-exec".into(),
+            "echo MANVI_GO_EXEC_CANARY".into(),
+            ".".into(),
+        ];
+        assert!(run_manvi_action(repo, &go_args, ManviActionKind::Health, Some(30)).is_err());
+
+        let cargo_args: Vec<String> = vec![
+            "cargo".into(),
+            "check".into(),
+            "--offline".into(),
+            "--config".into(),
+            "build.rustc-wrapper=\"echo\"".into(),
+        ];
+        assert!(run_manvi_action(repo, &cargo_args, ManviActionKind::Health, Some(30)).is_err());
     }
 
     /// The virtualenv interpreter is the one program GitPulse executes that
