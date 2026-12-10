@@ -376,6 +376,17 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            {
+                use tauri::Emitter as _;
+                let handle = app.handle().clone();
+                workbench::cooldown_scheduler::CooldownScheduler::shared().set_emitter(
+                    std::sync::Arc::new(move |event, payload| {
+                        if let Err(e) = handle.emit(event, payload) {
+                            log::warn!(target: "cooldown", "failed to emit {event}: {e}");
+                        }
+                    }),
+                );
+            }
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -691,6 +702,8 @@ pub fn run() {
             workbench::cmd_workbench_relink_repository,
             workbench::cmd_workbench_launch_terminal,
             workbench::cmd_inbox_decompose_task,
+            workbench::cooldown_scheduler::cmd_cooldown_list,
+            workbench::cooldown_scheduler::cmd_cooldown_action,
             host_platform::cmd_host_platform,
             native_rendering::cmd_native_rendering_apply,
             browser::commands::cmd_browser_open,

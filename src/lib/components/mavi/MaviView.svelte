@@ -18,6 +18,7 @@
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { cooldownStore } from "../../workbench/cooldownStore.svelte";
   import { hasAnyChange } from "../../mavi/changes";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
@@ -165,6 +166,7 @@
   }
 
   onMount(() => {
+    cooldownStore.init();
     maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal

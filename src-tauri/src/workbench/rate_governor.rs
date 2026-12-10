@@ -17,6 +17,10 @@ pub const DEFAULT_PROVIDER_MAX_CONCURRENT: usize = 4;
 pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(500);
 /// Default maximum backoff ceiling for exponential 429 decay.
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Sanity ceiling for explicit provider usage-limit reset windows (24 hours).
+pub const DEFAULT_MAX_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
+/// Default base step between staggered wakeups on the same provider.
+pub const DEFAULT_STAGGER_STEP: Duration = Duration::from_secs(15);
 /// Default +/- jitter ratio (25%) to desynchronize parallel lane retries.
 pub const DEFAULT_JITTER_RATIO: f64 = 0.25;
 /// Maximum exponent applied to `base_backoff * 2^exp`.
@@ -397,6 +401,87 @@ impl RateGovernor {
         drop(guard);
         self.inner.changed.notify_all();
         delay
+    }
+
+    /// Records a long provider usage-limit cooldown window beyond the 60-second
+    /// `DEFAULT_MAX_BACKOFF` cap (clamped to [`DEFAULT_MAX_COOLDOWN`]) so parallel
+    /// launches respect the provider's reset window.
+    pub fn record_provider_cooldown(&self, provider: &str, duration: Duration) -> Duration {
+        let key = Self::canonical_provider(provider);
+        let clamped = duration.min(DEFAULT_MAX_COOLDOWN);
+        if clamped.is_zero() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let new_until = now + clamped;
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.providers.entry(key).or_default();
+        entry.consecutive_429s = entry.consecutive_429s.saturating_add(1);
+        entry.blocked_until = Some(match entry.blocked_until {
+            Some(existing) if existing > new_until => existing,
+            _ => new_until,
+        });
+        drop(guard);
+        self.inner.changed.notify_all();
+        clamped
+    }
+
+    /// Clears any active provider cooldown window (used when the user triggers
+    /// an explicit manual `Resume now`).
+    pub fn clear_provider_cooldown(&self, provider: &str) {
+        let key = Self::canonical_provider(provider);
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.providers.get_mut(&key) {
+            entry.blocked_until = None;
+            entry.consecutive_429s = 0;
+        }
+        drop(guard);
+        self.inner.changed.notify_all();
+    }
+
+    /// Applies +/- configured jitter to `duration` using the governor's atomic RNG.
+    pub fn jitter_duration(&self, duration: Duration) -> Duration {
+        let jitter_ratio = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.config.jitter_ratio.clamp(0.0, 0.9)
+        };
+        let unit = self.next_jitter_unit();
+        let factor = (1.0 - jitter_ratio) + (2.0 * jitter_ratio * unit);
+        let ms = (duration.as_secs_f64() * 1000.0 * factor).max(1.0).round() as u64;
+        Duration::from_millis(ms)
+    }
+
+    /// Computes a monotonic-by-slot jittered wakeup stagger offset for parallel
+    /// sessions sharing a provider. Slot 0 wakes immediately; slot `k >= 1`
+    /// wakes at `k * base_step` plus a positive jitter in `[0, base_step * jitter_ratio]`.
+    pub fn stagger_offset(&self, slot_index: usize, base_step: Duration) -> Duration {
+        if slot_index == 0 || base_step.is_zero() {
+            return Duration::ZERO;
+        }
+        let jitter_ratio = {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.config.jitter_ratio.clamp(0.0, 0.9)
+        };
+        let unit = self.next_jitter_unit();
+        let base_ms = (base_step.as_secs_f64() * 1000.0) * (slot_index as f64);
+        let jitter_ms = (base_step.as_secs_f64() * 1000.0) * jitter_ratio * unit;
+        Duration::from_millis((base_ms + jitter_ms).round() as u64)
     }
 
     /// Records a clean provider completion, decaying any accumulated `429`

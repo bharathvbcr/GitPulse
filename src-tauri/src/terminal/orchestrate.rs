@@ -3848,8 +3848,7 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn record_agent_output_rate_limit(
+pub(crate) fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
     governor: &crate::workbench::rate_governor::RateGovernor,

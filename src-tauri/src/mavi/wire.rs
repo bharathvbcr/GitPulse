@@ -87,6 +87,13 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent hit a provider rate/usage limit (Claude `rate_limit_event` or synthetic `mavi_rate_limit`).
+    RateLimit {
+        provider: Option<String>,
+        resets_at_ms: Option<u64>,
+        retry_after_secs: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -208,6 +215,36 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             {
                 Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
                 None => Signal::None,
+            }
+        }
+        "rate_limit_event" => {
+            let status = value
+                .pointer("/rate_limit_info/status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if status == "allowed" || status == "allowed_warning" {
+                Signal::None
+            } else {
+                let parsed = crate::workbench::cooldown_scheduler::extract_rate_limit_from_json(
+                    &value,
+                    Some("claude"),
+                );
+                Signal::RateLimit {
+                    provider: parsed.provider,
+                    resets_at_ms: parsed.resets_at_ms,
+                    retry_after_secs: parsed.retry_after_secs,
+                    message: parsed.message,
+                }
+            }
+        }
+        "mavi_rate_limit" => {
+            let parsed =
+                crate::workbench::cooldown_scheduler::extract_rate_limit_from_json(&value, None);
+            Signal::RateLimit {
+                provider: parsed.provider,
+                resets_at_ms: parsed.resets_at_ms,
+                retry_after_secs: parsed.retry_after_secs,
+                message: parsed.message,
             }
         }
         _ => Signal::None,

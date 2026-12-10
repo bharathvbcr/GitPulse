@@ -203,6 +203,13 @@ pub enum TelemetryEvent {
     AgentPrompt {
         detail: String,
     },
+    /// A Claude Code or Codex usage-limit / rate-limit banner detected in PTY output.
+    UsageLimit {
+        provider: Option<String>,
+        resets_at_ms: Option<u64>,
+        retry_after_secs: Option<u64>,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,6 +265,7 @@ pub struct Scanner {
     line_overflowed: bool,
     last_loopback_url: Option<String>,
     last_osc_title: Option<String>,
+    last_usage_limit_line: Option<String>,
     /// Whether to watch for an agent's interactive permission dialog.
     agent_prompts: bool,
     /// A "Requesting permission for:" line was seen and its question has not
@@ -322,6 +330,7 @@ impl Scanner {
             line_overflowed: false,
             last_loopback_url: None,
             last_osc_title: None,
+            last_usage_limit_line: None,
             agent_prompts: true,
             prompt_arm: None,
             csi_buf: [0; 16],
@@ -384,6 +393,33 @@ impl Scanner {
             return;
         }
         push_prompt_detail(&mut arm.detail, line);
+    }
+
+    /// Inspects one finished ANSI-stripped screen line for Claude Code or Codex
+    /// usage-limit / rate-limit banners and emits [`TelemetryEvent::UsageLimit`].
+    fn observe_usage_limit_line(&mut self) {
+        if self.line_buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.line_buf);
+        let trimmed = line.trim();
+        if trimmed.len() < 10 {
+            return;
+        }
+        let Some((provider, resets_at_ms, retry_after_secs)) = detect_usage_limit_banner(trimmed)
+        else {
+            return;
+        };
+        if self.last_usage_limit_line.as_deref() == Some(trimmed) {
+            return;
+        }
+        self.last_usage_limit_line = Some(trimmed.to_owned());
+        self.record_telemetry(TelemetryEvent::UsageLimit {
+            provider,
+            resets_at_ms,
+            retry_after_secs,
+            message: trimmed.chars().take(MAX_PROMPT_DETAIL_BYTES).collect(),
+        });
     }
 
     /// Signals this scanner produced but could not return within a feed's cap.
@@ -467,6 +503,7 @@ impl Scanner {
                 0x1b => self.state = State::Escape,
                 b'\r' | b'\n' => {
                     self.observe_prompt_line();
+                    self.observe_usage_limit_line();
                     self.flush_line_token(true);
                 }
                 b' ' | b'\t' | b')' | b']' | b'>' | b'"' | b'\'' => {
@@ -1286,6 +1323,39 @@ fn is_loopback_url_with_port(candidate: &str) -> bool {
         return false;
     }
     matches!(port_str.parse::<u32>(), Ok(1..=65535))
+}
+
+/// Detects Claude Code or Codex usage-limit / rate-limit banners in an ANSI-stripped
+/// terminal line and extracts an optional provider hint and reset timestamp / duration.
+pub(crate) fn detect_usage_limit_banner(
+    line: &str,
+) -> Option<(Option<String>, Option<u64>, Option<u64>)> {
+    let lower = line.to_ascii_lowercase();
+    let is_limit = lower.contains("usage limit reached")
+        || lower.contains("hit your limit")
+        || lower.contains("hit your usage limit")
+        || lower.contains("claude usage limit")
+        || lower.contains("codex usage limit")
+        || lower.contains("rate limit exceeded")
+        || lower.contains("rate_limit_error")
+        || lower.contains("429 too many requests")
+        || (lower.contains("too many requests")
+            && (lower.contains("429") || lower.contains("limit") || lower.contains("retry")))
+        || (lower.contains("quota exceeded")
+            && (lower.contains("codex") || lower.contains("claude") || lower.contains("api")));
+    if !is_limit {
+        return None;
+    }
+    let provider = if lower.contains("codex") {
+        Some("codex".to_owned())
+    } else if lower.contains("claude") {
+        Some("claude".to_owned())
+    } else {
+        None
+    };
+    let (resets_at_ms, retry_after_secs) =
+        crate::workbench::cooldown_scheduler::parse_reset_from_text(line);
+    Some((provider, resets_at_ms, retry_after_secs))
 }
 
 #[cfg(test)]

@@ -351,4 +351,36 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
       unreadable_count: 0,
     });
   });
+
+  it("reopens exited rate_limited codex sessions with their recorded mode", async () => {
+    const { describeEndState } = await import("./sessionLedger");
+    expect(describeEndState("rate_limited")).toBe("Rate limited");
+
+    const codexOffer = makeOffer({
+      row_id: "row-codex-rl",
+      launcher: "codex",
+      native_id: UUID_1,
+      end_state: "rate_limited",
+      mode: "edit",
+      title: "Codex bridge tests",
+    });
+    setSessionLedgerViewForTest({ offers: [codexOffer], reopenable_count: 1, unreadable_count: 0 });
+    const enqueued: TaskTerminalRequest[] = [];
+    const outcome = await reopenSessionLedgerOffer(codexOffer, {
+      check: async () => ({ offer: codexOffer }),
+      repo: {
+        showRepositorySurface: () => {},
+        snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+        activateTab: async () => {},
+        openRepo: async () => true,
+        setTerminalOpen: () => true,
+        identity: { caseInsensitive: false },
+      },
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(outcome.reopened).toBe(true);
+    expect(enqueued[0]?.provider).toBe("codex");
+    expect(enqueued[0]?.resume?.sessionId).toBe(UUID_1);
+    expect(enqueued[0]?.resume?.mode).toBe("edit");
+  });
 });

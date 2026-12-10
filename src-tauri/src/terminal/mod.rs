@@ -2735,6 +2735,9 @@ pub(crate) fn apply_telemetry_events(
                 state.last_prompt_event_seq = state.last_prompt_event_seq.saturating_add(1);
                 notify = true;
             }
+            crate::alerts::scan::TelemetryEvent::UsageLimit { .. } => {
+                // Handled directly in `SessionWatcher::observe` with provider/session context.
+            }
         }
     }
     (notify, herdr_notices, saw_probe)
@@ -2953,6 +2956,25 @@ impl SessionWatcher {
             });
         }
         let telemetry_events = self.scanner.drain_telemetry();
+        // Extract any usage-limit banners before applying telemetry so live
+        // terminal output updates RateGovernor and CooldownScheduler immediately.
+        let mut usage_limits: Vec<(Option<String>, Option<u64>, Option<u64>, String)> = Vec::new();
+        for ev in &telemetry_events {
+            if let crate::alerts::scan::TelemetryEvent::UsageLimit {
+                provider,
+                resets_at_ms,
+                retry_after_secs,
+                message,
+            } = ev
+            {
+                usage_limits.push((
+                    provider.clone(),
+                    *resets_at_ms,
+                    *retry_after_secs,
+                    message.clone(),
+                ));
+            }
+        }
         // An answer given since the last read is said before anything this
         // read raises: one read can carry both the redraw after the answer and
         // agy's next dialog, and resolving after would find the new dialog
@@ -3015,6 +3037,45 @@ impl SessionWatcher {
                     fully_idle: None,
                     provider_session_id: None,
                 });
+            }
+            for (hinted_provider, resets_at_ms, retry_after_secs, message) in usage_limits {
+                let provider = hinted_provider
+                    .or_else(|| self.foreground_agent().map(str::to_owned))
+                    .unwrap_or_else(|| {
+                        let lower = self.label.to_ascii_lowercase();
+                        if lower.contains("codex") {
+                            "codex".to_owned()
+                        } else if lower.contains("claude") {
+                            "claude".to_owned()
+                        } else {
+                            "shell".to_owned()
+                        }
+                    });
+                let governor = crate::workbench::rate_governor::RateGovernor::shared();
+                let _ = orchestrate::record_agent_output_rate_limit(&provider, &message, governor);
+                if provider != "shell" {
+                    let terminal_id = self
+                        .key
+                        .strip_prefix("terminal:")
+                        .unwrap_or(&self.key)
+                        .to_owned();
+                    let cooldown_id = format!("terminal:{terminal_id}");
+                    crate::workbench::cooldown_scheduler::CooldownScheduler::shared().schedule(
+                        crate::workbench::cooldown_scheduler::ScheduleRequest {
+                            id: cooldown_id,
+                            surface:
+                                crate::workbench::cooldown_scheduler::CooldownSurface::Terminal,
+                            target_id: terminal_id,
+                            provider,
+                            label: Some(self.label.clone()),
+                            turn_key: 0,
+                            resets_at_ms,
+                            retry_after_secs,
+                            message: Some(message),
+                            on_resume: None,
+                        },
+                    );
+                }
             }
         }
         self.resolve_answered_prompt();
@@ -6381,6 +6442,9 @@ pub fn write_to_session(
     session_id: &str,
     data: &str,
 ) -> Result<(), String> {
+    if !data.is_empty() {
+        crate::workbench::cooldown_scheduler::CooldownScheduler::shared().cancel(session_id);
+    }
     write_input(state, session_id, data.as_bytes())
 }
 
@@ -6942,6 +7006,7 @@ pub fn kill_session_as(
         "terminal close requested: session={who} origin={origin} caller={caller_text} launcher={launcher} repo={repo}"
     );
     ledger.set_closed_by(session_id, origin);
+    crate::workbench::cooldown_scheduler::CooldownScheduler::shared().cancel(session_id);
     ledger.record_lifecycle(
         "kill_request",
         serde_json::json!({

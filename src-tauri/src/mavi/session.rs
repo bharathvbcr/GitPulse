@@ -90,6 +90,8 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Waiting for a provider rate/usage-limit cooldown before auto-resume.
+    RateLimited,
     Ended,
 }
 
@@ -121,6 +123,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Active provider cooldown snapshot, when the thread is rate-limited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<crate::workbench::cooldown_scheduler::CooldownSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +154,7 @@ struct LineOutcome {
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    rate_limit: Option<(String, u64, Option<u64>, Option<u64>, Option<String>)>,
 }
 
 struct Core {
@@ -710,6 +716,18 @@ impl Session {
         self.summary_of(&core)
     }
 
+    fn cooldown_id(&self) -> String {
+        format!("mavi:{}", self.id)
+    }
+
+    fn provider_name(&self) -> &'static str {
+        match self.backend {
+            MaviBackend::Claude => "claude",
+            MaviBackend::Codex => "codex",
+            MaviBackend::Acp => "acp",
+        }
+    }
+
     fn summary_of(&self, core: &Core) -> MaviSummary {
         MaviSummary {
             id: self.id.clone(),
@@ -729,6 +747,8 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            cooldown: crate::workbench::cooldown_scheduler::CooldownScheduler::shared()
+                .get(&self.cooldown_id()),
         }
     }
 
@@ -885,7 +905,7 @@ impl Session {
                 MaviPhase::Working | MaviPhase::Approval => {
                     return Err("A turn is still running; send this when it ends.".into())
                 }
-                MaviPhase::Ready | MaviPhase::Idle => {
+                MaviPhase::Ready | MaviPhase::Idle | MaviPhase::RateLimited => {
                     if core.reconnecting {
                         return Err("Reconnecting SSH session; try again in a moment.".into());
                     }
@@ -944,8 +964,77 @@ impl Session {
             self.emit_status();
             return Err(e);
         }
+        // User manual input immediately cancels any pending auto-resume cooldown.
+        let cid = self.cooldown_id();
+        let scheduler = crate::workbench::cooldown_scheduler::CooldownScheduler::shared();
+        scheduler.cancel(&cid);
+        scheduler.record_clean_turn(&cid);
         self.emit_status();
         Ok(u64::from(turn))
+    }
+
+    /// Sends an automatic continuation turn after a rate-limit cooldown expires.
+    ///
+    /// Never escalates permissions or auto-approves pending tool requests:
+    /// refuses to run if the session has ended, is already working, or has
+    /// open permission approvals.
+    pub(crate) fn auto_resume_turn(&self) {
+        let should_send = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            matches!(core.phase, MaviPhase::RateLimited | MaviPhase::Idle)
+                && core.pending.len() == 0
+                && !core.reconnecting
+                && !core.stopped
+        };
+        if !should_send {
+            return;
+        }
+        let line = match wire::user_message("Continue.") {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let turn = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if !matches!(core.phase, MaviPhase::RateLimited | MaviPhase::Idle)
+                || core.pending.len() > 0
+                || core.reconnecting
+                || core.stopped
+            {
+                return;
+            }
+            core.turns += 1;
+            core.phase = MaviPhase::Working;
+            core.baseline = baseline;
+            core.no_repo = baseline_note == Some("no_repo");
+            core.interrupting = false;
+            core.last_activity_ms = now_ms();
+            core.turns
+        };
+        self.note(
+            "mavi_user",
+            json!({
+                "text": "Continue.",
+                "turn": turn,
+                "at": now_ms(),
+                "baseline": baseline_note,
+                "auto_resume": true,
+            }),
+        );
+        let deliver = if self.has_backend_ctrl() {
+            self.send_backend(super::codex::BackendControl::SendTurn {
+                text: "Continue.".to_owned(),
+            })
+        } else {
+            self.write(line)
+        };
+        if deliver.is_err() {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Working {
+                core.phase = MaviPhase::Idle;
+            }
+        }
+        self.emit_status();
     }
 
     /// Answers one open permission request.
@@ -1002,9 +1091,23 @@ impl Session {
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
+        let cid = self.cooldown_id();
+        let cancelled_cooldown =
+            crate::workbench::cooldown_scheduler::CooldownScheduler::shared().cancel(&cid);
         let request_id = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::RateLimited {
+                core.phase = MaviPhase::Idle;
+                drop(core);
+                self.emit_status();
+                return Ok(());
+            }
             if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                if cancelled_cooldown {
+                    drop(core);
+                    self.emit_status();
+                    return Ok(());
+                }
                 return Err("No turn is running.".into());
             }
             core.interrupts += 1;
@@ -1105,6 +1208,8 @@ impl Session {
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
+        crate::workbench::cooldown_scheduler::CooldownScheduler::shared()
+            .cancel(&self.cooldown_id());
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1200,6 +1305,30 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some((provider, turn_key, resets_at_ms, retry_after_secs, message)) =
+                        outcome.rate_limit
+                    {
+                        let weak = Arc::downgrade(&self);
+                        let sched =
+                            crate::workbench::cooldown_scheduler::CooldownScheduler::shared();
+                        sched.schedule(crate::workbench::cooldown_scheduler::ScheduleRequest {
+                            id: self.cooldown_id(),
+                            surface: crate::workbench::cooldown_scheduler::CooldownSurface::Mavi,
+                            target_id: self.id.clone(),
+                            provider,
+                            label: None,
+                            turn_key,
+                            resets_at_ms,
+                            retry_after_secs,
+                            message,
+                            on_resume: Some(Arc::new(move || {
+                                if let Some(session) = weak.upgrade() {
+                                    session.auto_resume_turn();
+                                }
+                            })),
+                        });
+                        status_dirty = true;
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1294,6 +1423,8 @@ impl Session {
                     continue;
                 }
                 Some(Msg::Exit((exit, success))) => {
+                    crate::workbench::cooldown_scheduler::CooldownScheduler::shared()
+                        .cancel(&self.cooldown_id());
                     let unfinished = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.reconnecting = false;
@@ -1419,6 +1550,7 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut rate_limit = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1434,10 +1566,6 @@ impl Session {
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Idle;
-                }
-                core.pending.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
                     == Some("success")
@@ -1445,6 +1573,21 @@ impl Session {
                         .and_then(|v| v.get("is_error"))
                         .and_then(Value::as_bool)
                         != Some(true);
+                if succeeded {
+                    let cid = self.cooldown_id();
+                    let sched = crate::workbench::cooldown_scheduler::CooldownScheduler::shared();
+                    sched.cancel(&cid);
+                    sched.record_clean_turn(&cid);
+                }
+                let keep_rate_limited = !succeeded
+                    && (core.phase == MaviPhase::RateLimited
+                        || crate::workbench::cooldown_scheduler::CooldownScheduler::shared()
+                            .get(&self.cooldown_id())
+                            .is_some());
+                if core.phase != MaviPhase::Ended && !keep_rate_limited {
+                    core.phase = MaviPhase::Idle;
+                }
+                core.pending.clear();
                 core.last_turn = Some(
                     if succeeded {
                         "ok"
@@ -1470,6 +1613,27 @@ impl Session {
                     core.cost_usd = cost;
                 }
                 dirty = true;
+            }
+            Signal::RateLimit {
+                provider,
+                resets_at_ms,
+                retry_after_secs,
+                message,
+            } => {
+                if !matches!(core.phase, MaviPhase::Ended | MaviPhase::Approval) {
+                    core.phase = MaviPhase::RateLimited;
+                    let resolved_provider = provider
+                        .clone()
+                        .unwrap_or_else(|| self.provider_name().to_owned());
+                    rate_limit = Some((
+                        resolved_provider,
+                        u64::from(core.turns),
+                        *resets_at_ms,
+                        *retry_after_secs,
+                        message.clone(),
+                    ));
+                    dirty = true;
+                }
             }
             Signal::Init { session_id } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
@@ -1567,6 +1731,7 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            rate_limit,
         }
     }
 

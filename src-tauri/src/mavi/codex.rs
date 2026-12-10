@@ -312,6 +312,9 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
+            if is_error && is_codex_rate_limit_payload(params) {
+                out.lines.push(build_codex_rate_limit_line(params));
+            }
             let mut result_obj = json!({
                 "type": "result",
                 "subtype": subtype,
@@ -323,10 +326,94 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
             }
             out.lines.push(result_obj.to_string());
         }
+        "error"
+        | "turn/error"
+        | "codex/event/error"
+        | "rateLimit/updated"
+        | "account/rateLimits/updated"
+        | "codex/event/rate_limit" => {
+            if is_codex_rate_limit_method(&notif.method, params) {
+                out.lines.push(build_codex_rate_limit_line(params));
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+fn is_codex_rate_limit_method(method: &str, params: &Value) -> bool {
+    if matches!(
+        method,
+        "rateLimit/updated" | "account/rateLimits/updated" | "codex/event/rate_limit"
+    ) {
+        let status = params
+            .get("status")
+            .or_else(|| params.pointer("/rateLimits/status"))
+            .or_else(|| params.pointer("/rate_limits/status"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(status, "allowed" | "ok" | "available") {
+            return false;
+        }
+        // Only treat rate-limit updates as active limits if blocked/exhausted or carrying reset info.
+        return matches!(
+            status,
+            "rejected" | "rate_limited" | "exhausted" | "limited"
+        ) || params.get("limited").and_then(Value::as_bool) == Some(true)
+            || is_codex_rate_limit_payload(params);
+    }
+    is_codex_rate_limit_payload(params)
+}
+
+fn is_codex_rate_limit_payload(params: &Value) -> bool {
+    let candidates = [
+        params.get("code").and_then(Value::as_str),
+        params.get("error_code").and_then(Value::as_str),
+        params.get("errorCode").and_then(Value::as_str),
+        params.get("message").and_then(Value::as_str),
+        params.get("error").and_then(Value::as_str),
+        params.pointer("/error/code").and_then(Value::as_str),
+        params.pointer("/error/type").and_then(Value::as_str),
+        params.pointer("/error/message").and_then(Value::as_str),
+        params.pointer("/turn/error/code").and_then(Value::as_str),
+        params
+            .pointer("/turn/error/message")
+            .and_then(Value::as_str),
+    ];
+    for text in candidates.into_iter().flatten() {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("rate_limit")
+            || lower.contains("rate limit")
+            || lower.contains("usage_limit")
+            || lower.contains("usage limit")
+            || lower.contains("too many requests")
+            || lower.contains("429")
+            || lower.contains("quota exceeded")
+            || lower.contains("hit your limit")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_codex_rate_limit_line(params: &Value) -> String {
+    let parsed =
+        crate::workbench::cooldown_scheduler::extract_rate_limit_from_json(params, Some("codex"));
+    let mut payload = json!({
+        "provider": parsed.provider.unwrap_or_else(|| "codex".to_owned()),
+    });
+    if let Some(resets_at_ms) = parsed.resets_at_ms {
+        payload["resets_at_ms"] = json!(resets_at_ms);
+    }
+    if let Some(retry_after_secs) = parsed.retry_after_secs {
+        payload["retry_after_seconds"] = json!(retry_after_secs);
+    }
+    if let Some(message) = parsed.message {
+        payload["message"] = json!(message);
+    }
+    super::wire::synthetic("mavi_rate_limit", payload)
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)

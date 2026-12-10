@@ -12,7 +12,32 @@ export type MaviTarget =
 export type MaviBackend = "claude" | "codex" | "acp";
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
+export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+
+/** Where a scheduled provider cooldown originated. */
+export type CooldownSource = "mavi" | "terminal";
+
+/** Actions accepted by `cmd_cooldown_action`. */
+export type CooldownAction = "resume_now" | "pause" | "unpause" | "cancel";
+
+/** Active provider cooldown snapshot (`CooldownSnapshot` in cooldown_scheduler.rs). */
+export interface CooldownSnapshot {
+  readonly id: string;
+  readonly source: CooldownSource;
+  readonly provider: string;
+  readonly label: string | null;
+  readonly started_at_ms: number;
+  readonly resume_at_ms: number;
+  readonly resets_at_ms: number | null;
+  readonly paused: boolean;
+  readonly attempt: number;
+  readonly max_attempts: number;
+  readonly stagger_slot: number;
+  readonly stagger_total: number;
+  readonly stagger_offset_ms: number;
+  readonly detail: string | null;
+  readonly retry_cap_reached: boolean;
+}
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
@@ -35,6 +60,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Active provider cooldown metadata when phase === "rate_limited". */
+  readonly cooldown?: CooldownSnapshot;
 }
 
 export interface MaviEntry {
@@ -280,6 +307,12 @@ export interface ThreadState {
   stderr: string[];
   ended: string | null;
   lastSeq: number;
+  /** Most recently parsed provider rate-limit reset metadata from the wire. */
+  rateLimit: {
+    resetsAtMs: number | null;
+    retryAfterSeconds: number | null;
+    message: string | null;
+  } | null;
 }
 
 export type MaviSummaryEngine = "claude" | "ai";

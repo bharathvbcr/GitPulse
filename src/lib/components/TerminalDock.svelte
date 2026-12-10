@@ -44,11 +44,16 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { ChevronDown, PanelBottom } from "@lucide/svelte";
+  import {
+    cooldownStore,
+    formatCountdown,
+    providerDisplayName,
+  } from "../workbench/cooldownStore.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import type { MutationTarget } from "../repos/storeTypes";
@@ -516,6 +521,12 @@
     interfaceStore.setTerminalDockHeight(next);
   }
 
+  const terminalCooldowns = $derived(cooldownStore.terminalCooldowns);
+
+  onMount(() => {
+    cooldownStore.init();
+  });
+
   onDestroy(() => {
     if (leaveTimer) clearTimeout(leaveTimer);
     // A dock torn down mid-drag still keeps the height the reader chose.
@@ -575,6 +586,68 @@
         : ''}"
     ></div>
 
+    {#if terminalCooldowns.length > 0}
+      <div class="dock-cooldown-list shrink-0" data-testid="terminal-cooldown-strip">
+        {#each terminalCooldowns as cd (cd.id)}
+          {@const remainingMs = cooldownStore.remainingMs(cd)}
+          {@const staggerSecs = Math.round(cd.stagger_offset_ms / 1000)}
+          <div
+            class="dock-cooldown-strip flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
+            role="status"
+            aria-live="polite"
+          >
+            <div class="flex items-center gap-2 min-w-0 text-meta text-textPrimary">
+              <span class="dock-cooldown-dot shrink-0" aria-hidden="true"></span>
+              <span class="truncate">
+                {providerDisplayName(cd.provider)} usage limit detected ·
+                {#if cd.retry_cap_reached}
+                  Auto-resume stopped after {cd.max_attempts} retries
+                {:else if cd.paused}
+                  Auto-resume paused ({formatCountdown(remainingMs)} remaining)
+                {:else}
+                  Scheduled auto-resume in
+                  <span class="dock-cooldown-time text-warn">{formatCountdown(remainingMs)}</span>{#if staggerSecs > 0} (staggered +{staggerSecs}s){/if}
+                {/if}
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                onclick={() => void cooldownStore.resumeNow(cd.id)}
+              >
+                Resume now
+              </button>
+              {#if !cd.retry_cap_reached}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  aria-pressed={cd.paused}
+                  onclick={() => void cooldownStore.togglePause(cd)}
+                >
+                  {cd.paused ? "Resume timer" : "Pause"}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                aria-label="Cancel auto-resume"
+                onclick={() => void cooldownStore.cancel(cd.id)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
     {#if hostedTabs.length === 0}
     <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
       <PanelBottom size={12} class="text-accent shrink-0" />
@@ -628,3 +701,21 @@
   </div>
   </div>
 {/if}
+
+<style>
+  .dock-cooldown-strip {
+    border-top: 1px solid rgb(var(--c-warn) / 0.35);
+    border-bottom: 1px solid rgb(var(--c-warn) / 0.35);
+    background: rgb(var(--c-warn) / 0.08);
+  }
+  .dock-cooldown-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-warn));
+  }
+  .dock-cooldown-time {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+</style>

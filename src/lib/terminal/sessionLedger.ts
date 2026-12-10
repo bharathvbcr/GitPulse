@@ -25,6 +25,7 @@ export type SessionEndState =
   | "running"
   | "exited_clean"
   | "exited_signal"
+  | "rate_limited"
   | "app_quit"
   | "lost"
   | "unreadable";
@@ -314,6 +315,8 @@ export function describeEndState(state: SessionEndState, signal?: string | null)
       return "Lost (crash or reboot)";
     case "exited_signal":
       return signal ? `Signal (${signal})` : "Exited by signal";
+    case "rate_limited":
+      return "Rate limited";
     case "unreadable":
       return "unreadable";
     case "exited_clean":
@@ -360,13 +363,13 @@ export async function reopenSessionLedgerOffer(
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
-  if (latest.launcher !== "claude" && latest.launcher !== "agy") {
+  if (latest.launcher !== "claude" && latest.launcher !== "agy" && latest.launcher !== "codex") {
     const error = latest.reason ?? "not restorable";
     const updated = recordOfferError(latest.row_id, error) ?? { ...latest, last_error: error };
     return { reopened: false, offer: updated, error };
   }
 
-  const provider: "claude" | "agy" = latest.launcher;
+  const provider: "claude" | "agy" | "codex" = latest.launcher;
   const mode: PermissionMode | null = isPermissionMode(latest.mode) ? latest.mode : null;
   const repo = deps.repo ?? repoStoreFocus;
   const enqueue = deps.enqueue ?? enqueueTaskTerminal;

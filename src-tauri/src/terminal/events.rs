@@ -131,7 +131,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 "cwd": ended.cwd,
             }),
         );
-        if self.session_ledger.record_exit(
+        let mut ledger_changed = self.session_ledger.record_exit(
             &ended.payload.id,
             session_ledger::ExitFacts {
                 ended_by_gitpulse: ended.ended_by_gitpulse,
@@ -140,7 +140,19 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 error: ended.payload.error.as_deref(),
                 reaped: ended.payload.reaped,
             },
-        ) {
+        );
+        let scheduler = crate::workbench::cooldown_scheduler::CooldownScheduler::shared();
+        if ended.ended_by_gitpulse {
+            scheduler.cancel(&ended.payload.id);
+        } else if let Some(cooldown) = scheduler.get(&ended.payload.id) {
+            if self
+                .session_ledger
+                .mark_rate_limited(&ended.payload.id, cooldown.detail.as_deref())
+            {
+                ledger_changed = true;
+            }
+        }
+        if ledger_changed {
             self.session_ledger.emit_view(&self.app);
         }
         incident::report_exit(
