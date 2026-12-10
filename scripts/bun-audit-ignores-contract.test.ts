@@ -50,8 +50,10 @@ describe("bun audit ignores", () => {
 
   it("still audits: the job runs bun audit and the ignore is the only relaxation", () => {
     const audits = workflow.split("\n").filter((l) => /^\s+run: bun audit\b/.test(l));
-    expect(audits).toHaveLength(1);
-    expect(audits[0]).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)+$/);
+    expect(audits).toHaveLength(3);
+    for (const line of audits) {
+      expect(line).toMatch(/^\s+run: bun audit(?: --ignore=GHSA-[0-9a-z-]+)*$/);
+    }
   });
 
   describe("the rule fails on the shapes it is for", () => {

@@ -18,12 +18,75 @@ updates:
       - dependency-name: svelte
         versions: ["5.58.1", "5.59.0", "5.59.1"]
 
+  - package-ecosystem: bun
+    directory: /apps/mobile
+    schedule:
+      interval: weekly
+    groups:
+      mobile-bun-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: bun
+    directory: /packages/waylode-core
+    schedule:
+      interval: weekly
+    groups:
+      waylode-core-bun-dependencies:
+        patterns:
+          - "*"
+
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
       interval: weekly
     groups:
       cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /crates/waylode-worktree
+    schedule:
+      interval: weekly
+    groups:
+      waylode-worktree-cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /crates/waylode-gate-proxy
+    schedule:
+      interval: weekly
+    groups:
+      waylode-gate-proxy-cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /src-tauri/crates/waylode-vt
+    schedule:
+      interval: weekly
+    groups:
+      waylode-vt-cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /src-tauri/crates/waylode-protocol
+    schedule:
+      interval: weekly
+    groups:
+      waylode-protocol-cargo-dependencies:
+        patterns:
+          - "*"
+
+  - package-ecosystem: cargo
+    directory: /src-tauri/crates/waylode-protocol/fuzz
+    schedule:
+      interval: weekly
+    groups:
+      waylode-protocol-fuzz-cargo-dependencies:
         patterns:
           - "*"
 

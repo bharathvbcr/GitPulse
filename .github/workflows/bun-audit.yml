@@ -2,30 +2,58 @@ name: Dependency audit
 
 # GitHub's dependency graph does not read bun.lock, so Dependabot raises no
 # alerts or security PRs for transitive JS dependencies. The bun job covers
-# that. cargo-deny covers src-tauri: RustSec advisories (including unsound,
-# unmaintained and yanked crates), licences and sources, under
-# src-tauri/deny.toml. The weekly run catches advisories published against an
-# unchanged lockfile.
+# root and the companion JS packages. cargo-deny covers src-tauri and the
+# companion Rust crates: RustSec advisories (including unsound, unmaintained
+# and yanked crates), licences and sources, under src-tauri/deny.toml. The
+# weekly run catches advisories published against an unchanged lockfile.
 on:
   push:
     paths:
       - "package.json"
       - "bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-gate-proxy/Cargo.toml"
+      - "crates/waylode-gate-proxy/Cargo.lock"
+      - "src-tauri/crates/waylode-vt/Cargo.toml"
+      - "src-tauri/crates/waylode-vt/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/fuzz/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/fuzz/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   pull_request:
     paths:
       - "package.json"
       - "bun.lock"
+      - "apps/mobile/package.json"
+      - "apps/mobile/bun.lock"
+      - "packages/waylode-core/package.json"
+      - "packages/waylode-core/bun.lock"
       - "src-tauri/Cargo.toml"
       - "src-tauri/Cargo.lock"
       - "src-tauri/deny.toml"
       - "src-tauri/framework/**/Cargo.toml"
       - "src-tauri/vendored/**/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.toml"
+      - "crates/waylode-worktree/Cargo.lock"
+      - "crates/waylode-gate-proxy/Cargo.toml"
+      - "crates/waylode-gate-proxy/Cargo.lock"
+      - "src-tauri/crates/waylode-vt/Cargo.toml"
+      - "src-tauri/crates/waylode-vt/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/Cargo.lock"
+      - "src-tauri/crates/waylode-protocol/fuzz/Cargo.toml"
+      - "src-tauri/crates/waylode-protocol/fuzz/Cargo.lock"
       - ".github/workflows/bun-audit.yml"
   schedule:
     - cron: "0 6 * * 1"
@@ -58,6 +86,12 @@ jobs:
       # scripts/bun-audit-ignores-contract.test.ts fails after that date.
       - name: bun audit
         run: bun audit --ignore=GHSA-gcqx-w48m-w2h4 --ignore=GHSA-fc5q-39xc-vjpf
+      - name: bun audit (apps/mobile)
+        working-directory: apps/mobile
+        run: bun audit
+      - name: bun audit (packages/waylode-core)
+        working-directory: packages/waylode-core
+        run: bun audit
 
   cargo-deny:
     name: cargo deny (src-tauri)
@@ -75,3 +109,33 @@ jobs:
           manifest-path: src-tauri/Cargo.toml
           command: check
           arguments: --all-features
+      - name: cargo deny check (crates/waylode-worktree)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: crates/waylode-worktree/Cargo.toml
+          command: check
+          arguments: --config src-tauri/deny.toml --all-features
+      - name: cargo deny check (crates/waylode-gate-proxy)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: crates/waylode-gate-proxy/Cargo.toml
+          command: check
+          arguments: --config src-tauri/deny.toml --all-features
+      - name: cargo deny check (src-tauri/crates/waylode-vt)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: src-tauri/crates/waylode-vt/Cargo.toml
+          command: check
+          arguments: --config src-tauri/deny.toml --all-features
+      - name: cargo deny check (src-tauri/crates/waylode-protocol)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: src-tauri/crates/waylode-protocol/Cargo.toml
+          command: check
+          arguments: --config src-tauri/deny.toml --all-features
+      - name: cargo deny check (src-tauri/crates/waylode-protocol/fuzz)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          manifest-path: src-tauri/crates/waylode-protocol/fuzz/Cargo.toml
+          command: check
+          arguments: --config src-tauri/deny.toml --all-features
