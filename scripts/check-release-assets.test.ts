@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -23,7 +24,9 @@ import {
   inspectBundleContents,
   inspectBundles,
   inspectReleaseAssets,
+  sha256File,
   supplementNames,
+  writeInstallerDigestManifest,
 } from "./check-release-assets.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -1429,3 +1432,70 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     expect(universalOnlyErr.code).toBe(2);
   });
 });
+
+describe("per-platform sidecar digest manifest helper", () => {
+  it("computes SHA-256 digests sorted by code point and writes a canonical sha256sum file", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-digests-helper-"));
+    tempDirs.push(root);
+    const assetsDir = path.join(root, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const names = PLATFORM_INSTALLERS["ubuntu-22.04"]("1.2.3");
+    for (const name of names) {
+      writeFileSync(path.join(assetsDir, name), Buffer.from(`installer:${name}`));
+    }
+    const outputPath = path.join(root, "digests", "ubuntu-22.04.sha256");
+    const result = writeInstallerDigestManifest({
+      platform: "ubuntu-22.04",
+      version: "1.2.3",
+      assetsDir,
+      outputPath,
+    });
+    expect(existsSync(outputPath)).toBe(true);
+    const written = readFileSync(outputPath, "utf8");
+    expect(written).toBe(result.manifest);
+    const lines = written.trimEnd().split("\n");
+    expect(lines).toHaveLength(3);
+    // Code-point order places '-' (0x2d) before '_' (0x5f).
+    expect(lines.map((line) => line.slice(66))).toEqual([
+      "Waylode-1.2.3-1.x86_64.rpm",
+      "Waylode_1.2.3_amd64.AppImage",
+      "Waylode_1.2.3_amd64.deb",
+    ]);
+    for (const name of names) {
+      const expectedHex = createHash("sha256").update(Buffer.from(`installer:${name}`)).digest("hex");
+      expect(sha256File(path.join(assetsDir, name))).toBe(expectedHex);
+      expect(result.digests[name]).toBe(`sha256:${expectedHex}`);
+      expect(lines).toContain(`${expectedHex}  ${name}`);
+    }
+  });
+
+  it("refuses unknown platforms, missing or unexpected installers, and empty files", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-digests-err-"));
+    tempDirs.push(root);
+    const assetsDir = path.join(root, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    const outputPath = path.join(root, "out.sha256");
+
+    expect(() =>
+      writeInstallerDigestManifest({ platform: "solaris", version: "1.2.3", assetsDir, outputPath }),
+    ).toThrow(/unknown release platform/);
+
+    expect(() =>
+      writeInstallerDigestManifest({ platform: "macos-latest", version: "1.2.3", assetsDir, outputPath }),
+    ).toThrow(/missing: Waylode_1\.2\.3_universal\.app\.tar\.gz/);
+
+    writeFileSync(path.join(assetsDir, "Waylode_1.2.3_universal.app.tar.gz"), "app");
+    writeFileSync(path.join(assetsDir, "Waylode_1.2.3_universal.dmg"), "dmg");
+    writeFileSync(path.join(assetsDir, "stray.sha256"), "stray");
+    expect(() =>
+      writeInstallerDigestManifest({ platform: "macos-latest", version: "1.2.3", assetsDir, outputPath }),
+    ).toThrow(/unexpected: stray\.sha256/);
+
+    rmSync(path.join(assetsDir, "stray.sha256"));
+    writeFileSync(path.join(assetsDir, "Waylode_1.2.3_universal.dmg"), "");
+    expect(() =>
+      writeInstallerDigestManifest({ platform: "macos-latest", version: "1.2.3", assetsDir, outputPath }),
+    ).toThrow(/is empty/);
+  });
+});
+

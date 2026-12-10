@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
+import { bundleSpecs, expectedAssetNames, expectedInstallerNames, PLATFORM_INSTALLERS, supplementNames, writeInstallerDigestManifest } from "./check-release-assets.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, loadPlatformDigestManifests, MAX_API_PAGES, parseChecksumsManifest, parseInstallerDigests, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
@@ -23,6 +23,8 @@ const canonicalSumsBytes = Buffer.from(
 /** The bytes the stub download writes for an asset; the draft's size and digest describe exactly these. */
 const stubBytes = (name: string) => (name === checksumsAssetName ? canonicalSumsBytes : rawStubBytes(name));
 const stubDigest = (name: string) => `sha256:${createHash("sha256").update(stubBytes(name)).digest("hex")}`;
+const stubInstallerDigests = (version = "1.2.3") =>
+  Object.fromEntries(expectedInstallerNames(version).map((name) => [name, rawStubDigest(name)]));
 function draft() {
   return {id: 42, tag_name: tag, name: `Waylode ${tag}`, target_commitish: commit, draft: true, prerelease: false,
     immutable: false, published_at: null, body: "pending",
@@ -128,12 +130,12 @@ function fixture(change: {
         release = {...release, assets: [...assets, {id: 1900 + assets.length, name, size: 0, state: "starter", digest: null}]};
         return respond({message: "Bad Gateway"}, 502);
       }
-      const payload = readFileSync(source, "utf8");
-      const hash = createHash("sha256").update(change.corruptUpload ? `${payload}!` : payload, "utf8").digest("hex");
+      const payload = readFileSync(source);
+      const hash = createHash("sha256").update(change.corruptUpload ? Buffer.concat([payload, Buffer.from("!")]) : payload).digest("hex");
       const assets = release && Array.isArray(release.assets) ? release.assets : [];
-      const asset = {id: 1000 + assets.length, name, size: Buffer.byteLength(payload), state: "uploaded", digest: `sha256:${hash}`};
+      const asset = {id: 1000 + assets.length, name, size: payload.length, state: "uploaded", digest: `sha256:${hash}`};
       release = {...release, assets: [...assets, asset]};
-      uploadedBytes.set(name, Buffer.from(payload, "utf8"));
+      uploadedBytes.set(name, payload);
       return respond(asset, 201);
     }
     if (args[3] === "POST") { release = {...draft(), ...JSON.parse(input ?? "{}")}; return change.uncertainPost ? {status: null, failed: true, stdout: ""} : respond(release, 201); }
@@ -236,7 +238,7 @@ describe("remote release lifecycle", () => {
     const finLegacy = {...draft(), name: `GitPulse ${tag}`};
     const fin = fixture({release: finLegacy});
     const deps = bundleDeps();
-    expect(runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "release notes", ...deps}, fin.run).release_id).toBe("42");
+    expect(runReleaseStage({...options, stage: "finalize", releaseId: "42", notes: "release notes", installerDigests: stubInstallerDigests(), ...deps}, fin.run).release_id).toBe("42");
     expect(fin.patches).toHaveLength(1);
     expect(JSON.parse(fin.patches[0])).toMatchObject({tag_name: tag, name: `Waylode ${tag}`, body: "release notes"});
   });
@@ -558,7 +560,7 @@ describe("remote release lifecycle", () => {
   it("checks the prepared release ID before uploads", () => {
     expect(() => runReleaseStage({...options, stage: "check", releaseId: "43"}, fixture().run)).toThrow(/ID changed/);
   });
-  const finalize = {...options, stage: "finalize", releaseId: "42", notes: "notes\n".repeat(9_000), ...bundleDeps()};
+  const finalize = {...options, stage: "finalize", releaseId: "42", notes: "notes\n".repeat(9_000), installerDigests: stubInstallerDigests(), ...bundleDeps()};
   it("round trips large notes without environment variables and leaves a draft", () => {
     expect(runReleaseStage(finalize, fixture().run).stage).toBe("finalize");
   });
@@ -693,7 +695,7 @@ describe("remote release lifecycle", () => {
   ])("refuses incomplete or changing finalization evidence %j", change => {
     expect(() => runReleaseStage(finalize, fixture(change).run)).toThrow();
   });
-  it.each([{tag: ""}, {commit: "main"}, {repo: "../escape"}, {stage: "publish"}])("refuses invalid inputs without subprocesses %j", change => {
+  it.each([{tag: ""}, {commit: "main"}, {repo: "../escape"}, {stage: "unknown"}])("refuses invalid inputs without subprocesses %j", change => {
     const {run, calls} = fixture();
     expect(() => runReleaseStage({...options, ...change}, run)).toThrow();
     expect(calls).toHaveLength(0);
@@ -812,7 +814,7 @@ describe("remote release lifecycle", () => {
 
 describe("attest stage", () => {
   const sboms = {spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}'};
-  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms};
+  const attest = {stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms, installerDigests: stubInstallerDigests()};
   const names = supplementNames("1.2.3");
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
   function installersOnly(extra: {id: number, name: string}[] = []) {
@@ -1117,7 +1119,7 @@ describe.skipIf(process.platform === "win32")("finalize with the real download a
     const {run, patches} = fixture();
     const deps = bundleDeps();
     const inspected: unknown[] = [];
-    const request = {...options, stage: "finalize", releaseId: "42", notes: "notes", downloadDir: deps.downloadDir, binaries,
+    const request = {...options, stage: "finalize", releaseId: "42", notes: "notes", installerDigests: stubInstallerDigests(), downloadDir: deps.downloadDir, binaries,
       inspect: (input: unknown) => { inspected.push(input); throw new Error("must not be reached"); }};
     withGh(mode, () => expect(() => runReleaseStage(request, run)).toThrow(expected));
     expect(patches).toHaveLength(0);
@@ -1171,3 +1173,243 @@ describe.skipIf(process.platform === "win32")("finalize with the real download a
     }
   });
 });
+
+describe("publish stage and sidecar installer digest verification", () => {
+  function stageLocalArtifacts(version = "1.2.3") {
+    const root = mkdtempSync(path.join(tmpdir(), "waylode-publish-stage-"));
+    scratch.push(root);
+    const assetsDir = path.join(root, "assets");
+    const digestsDir = path.join(root, "digests");
+    mkdirSync(assetsDir, { recursive: true });
+    mkdirSync(digestsDir, { recursive: true });
+    for (const [platform, namesForPlatform] of Object.entries(PLATFORM_INSTALLERS)) {
+      const platAssets = path.join(root, `plat-${platform}`);
+      mkdirSync(platAssets, { recursive: true });
+      for (const name of namesForPlatform(version)) {
+        const bytes = rawStubBytes(name);
+        writeFileSync(path.join(platAssets, name), bytes);
+        writeFileSync(path.join(assetsDir, name), bytes);
+      }
+      writeInstallerDigestManifest({
+        platform,
+        version,
+        assetsDir: platAssets,
+        outputPath: path.join(digestsDir, `${platform}.sha256`),
+      });
+    }
+    return { assetsDir, digestsDir };
+  }
+
+  const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
+
+  it("verifies all five platform manifests, hashes installers locally, uploads them, re-reads the draft, and exports installer_digests", () => {
+    const { assetsDir, digestsDir } = stageLocalArtifacts("1.2.3");
+    const emptyDraft = { ...draft(), assets: [] };
+    const { run, calls } = fixture({ release: emptyDraft });
+    const result = runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, run);
+    expect(result.stage).toBe("publish");
+    expect(result.release_id).toBe("42");
+    expect(result.installer_digests).toEqual(stubInstallerDigests("1.2.3"));
+    expect(uploads(calls)).toHaveLength(12);
+  });
+
+  it("publishes ten installers for a beta release without requiring rpms", () => {
+    const betaVersion = "0.2.0-beta.1";
+    const betaTag = `v${betaVersion}`;
+    const { assetsDir, digestsDir } = stageLocalArtifacts(betaVersion);
+    const betaDraft = {
+      ...draft(),
+      tag_name: betaTag,
+      name: `Waylode ${betaTag}`,
+      prerelease: true,
+      assets: [],
+    };
+    const { run, calls } = fixture({ release: betaDraft, remote: `${commit}\trefs/tags/${betaTag}\n` });
+    const result = runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag: betaTag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, run);
+    expect(result.installer_digests).toEqual(stubInstallerDigests(betaVersion));
+    expect(uploads(calls)).toHaveLength(10);
+  });
+
+  it("rejects missing, unexpected, or malformed platform manifests before reaching GitHub", () => {
+    const missing = stageLocalArtifacts("1.2.3");
+    rmSync(path.join(missing.digestsDir, "macos-latest.sha256"));
+    const fixMissing = fixture({ release: { ...draft(), assets: [] } });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir: missing.assetsDir, digestsDir: missing.digestsDir,
+    }, fixMissing.run)).toThrow(/missing: macos-latest\.sha256/);
+    expect(fixMissing.calls).toHaveLength(0);
+
+    const extra = stageLocalArtifacts("1.2.3");
+    writeFileSync(path.join(extra.digestsDir, "rogue.sha256"), `${"a".repeat(64)}  rogue.bin\n`);
+    expect(() => loadPlatformDigestManifests({ digestsDir: extra.digestsDir, version: "1.2.3" }))
+      .toThrow(/unexpected: rogue\.sha256/);
+
+    const malformed = stageLocalArtifacts("1.2.3");
+    writeFileSync(path.join(malformed.digestsDir, "windows-latest.sha256"), "not a valid manifest\n");
+    expect(() => loadPlatformDigestManifests({ digestsDir: malformed.digestsDir, version: "1.2.3" }))
+      .toThrow(/malformed/);
+  });
+
+  it("rejects a locally corrupted or substituted installer before uploading any file", () => {
+    const { assetsDir, digestsDir } = stageLocalArtifacts("1.2.3");
+    writeFileSync(path.join(assetsDir, "Waylode_1.2.3_universal.dmg"), Buffer.from("tampered-dmg-bytes"));
+    const { run, calls } = fixture({ release: { ...draft(), assets: [] } });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, run)).toThrow(/Staged installer Waylode_1\.2\.3_universal\.dmg SHA-256 mismatch before upload/);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects tampered installer sets (missing or unexpected files in assetsDir) before reaching GitHub", () => {
+    const missing = stageLocalArtifacts("1.2.3");
+    rmSync(path.join(missing.assetsDir, "Waylode-1.2.3-1.x86_64.rpm"));
+    const fix1 = fixture({ release: { ...draft(), assets: [] } });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir: missing.assetsDir, digestsDir: missing.digestsDir,
+    }, fix1.run)).toThrow(/missing: Waylode-1\.2\.3-1\.x86_64\.rpm/);
+    expect(fix1.calls).toHaveLength(0);
+
+    const extra = stageLocalArtifacts("1.2.3");
+    writeFileSync(path.join(extra.assetsDir, "ubuntu-22.04.sha256"), "leaked-digest-file");
+    const fix2 = fixture({ release: { ...draft(), assets: [] } });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir: extra.assetsDir, digestsDir: extra.digestsDir,
+    }, fix2.run)).toThrow(/unexpected: ubuntu-22\.04\.sha256/);
+    expect(fix2.calls).toHaveLength(0);
+  });
+
+  it("retries transient 408/429/5xx installer uploads after wiping partial leftovers and fails fast on 422", () => {
+    const { assetsDir, digestsDir } = stageLocalArtifacts("1.2.3");
+    const flaky = fixture({ release: { ...draft(), assets: [] }, flakyUploads: 2 });
+    const result = runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, flaky.run);
+    expect(result.stage).toBe("publish");
+    expect(uploads(flaky.calls)).toHaveLength(14);
+    expect(flaky.calls.filter(call => call.includes("DELETE"))).toHaveLength(2);
+
+    const perm = fixture({ release: { ...draft(), assets: [] }, uploadStatus: 422 });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, perm.run)).toThrow(/HTTP 422/);
+    expect(uploads(perm.calls)).toHaveLength(1);
+  });
+
+  it("rejects a mismatched post-upload asset.digest returned by GitHub", () => {
+    const { assetsDir, digestsDir } = stageLocalArtifacts("1.2.3");
+    const { run } = fixture({ release: { ...draft(), assets: [] }, corruptUpload: true });
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, run)).toThrow(/digest disagrees with build manifest/);
+  });
+
+  it("rejects draft tampering detected when re-reading the draft after all uploads", () => {
+    const { assetsDir, digestsDir } = stageLocalArtifacts("1.2.3");
+    const base = fixture({ release: { ...draft(), assets: [] } });
+    let uploadedCount = 0;
+    const tamperedRead: Runner = (program, args, input) => {
+      if (args[3] === "POST" && String(args[4] ?? "").startsWith("https://uploads.github.com/")) {
+        uploadedCount += 1;
+        return base.run(program, args, input);
+      }
+      const res = base.run(program, args, input);
+      if (uploadedCount === 12 && args[3] === "GET" && /\/releases\/42$/.test(String(args[4] ?? ""))) {
+        const bodyStart = res.stdout.indexOf("\r\n\r\n") + 4;
+        const parsed = JSON.parse(res.stdout.slice(bodyStart)) as { assets: Array<{ name: string; digest: string }> };
+        parsed.assets = parsed.assets.map(asset =>
+          asset.name === "Waylode_1.2.3_universal.dmg" ? { ...asset, digest: `sha256:${"f".repeat(64)}` } : asset
+        );
+        return { ...res, stdout: `${res.stdout.slice(0, bodyStart)}${JSON.stringify(parsed)}` };
+      }
+      return res;
+    };
+    expect(() => runReleaseStage({
+      stage: "publish", repo: "owner/repo", tag, commit, releaseId: "42",
+      assetsDir, digestsDir,
+    }, tamperedRead)).toThrow(/Waylode_1\.2\.3_universal\.dmg digest disagrees with build manifest on re-read/);
+  });
+
+  it("rejects missing or invalid RELEASE_INSTALLER_DIGESTS in attest and finalize before any GitHub call", () => {
+    const sboms = { spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}' };
+    for (const bad of [undefined, "", "not-json", JSON.stringify({ only: `sha256:${"a".repeat(64)}` })]) {
+      expect(() => parseInstallerDigests(bad, "1.2.3")).toThrow(/RELEASE_INSTALLER_DIGESTS/);
+      const attestFix = fixture();
+      expect(() => runReleaseStage({
+        stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms,
+        installerDigests: bad as unknown as string,
+      }, attestFix.run)).toThrow(/RELEASE_INSTALLER_DIGESTS/);
+      expect(attestFix.calls).toHaveLength(0);
+
+      const finFix = fixture();
+      const deps = bundleDeps();
+      expect(() => runReleaseStage({
+        stage: "finalize", repo: "owner/repo", tag, commit, releaseId: "42", notes: "notes",
+        installerDigests: bad as unknown as string, ...deps,
+      }, finFix.run)).toThrow(/RELEASE_INSTALLER_DIGESTS/);
+      expect(finFix.calls).toHaveLength(0);
+    }
+  });
+
+  it.each([
+    "Waylode_1.2.3_universal.dmg",
+    "Waylode-1.2.3-1.x86_64.rpm",
+    "Waylode_1.2.3_amd64.AppImage",
+  ])("rejects a tampered draft installer (%s) in both attest and finalize even when SHA256SUMS.txt matches the tampered draft", (tamperedName) => {
+    const sboms = { spdx: '{"spdxVersion":"SPDX-2.3"}', cargo: '{"bomFormat":"CycloneDX"}' };
+    const forgedDigest = `sha256:${"f".repeat(64)}`;
+    const expectedDigests = stubInstallerDigests("1.2.3");
+
+    // 1. attest rejects before uploading any SBOM or SHA256SUMS.txt.
+    const installersOnlyRelease = {
+      ...draft(),
+      assets: draft().assets
+        .filter(asset => expectedInstallerNames("1.2.3").includes(asset.name))
+        .map(asset => (asset.name === tamperedName ? { ...asset, digest: forgedDigest } : asset)),
+    };
+    const attestFix = fixture({ release: installersOnlyRelease });
+    expect(() => runReleaseStage({
+      stage: "attest", repo: "owner/repo", tag, commit, releaseId: "42", sboms,
+      installerDigests: expectedDigests,
+    }, attestFix.run)).toThrow(new RegExp(`Installer ${tamperedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} digest disagrees with published build digest`));
+    expect(uploads(attestFix.calls)).toHaveLength(0);
+
+    // 2. finalize rejects even if SHA256SUMS.txt on the draft was forged to match the tampered asset.
+    const tamperedDraft = draft();
+    tamperedDraft.assets = tamperedDraft.assets.map(asset =>
+      asset.name === tamperedName ? { ...asset, digest: forgedDigest } : asset
+    );
+    const forgedSums = formatChecksumsManifest(
+      tamperedDraft.assets
+        .filter(asset => asset.name !== checksumsAssetName)
+        .map(asset => ({ name: asset.name, digest: asset.digest })),
+    );
+    const forgedSumsDigest = `sha256:${createHash("sha256").update(forgedSums, "utf8").digest("hex")}`;
+    tamperedDraft.assets = tamperedDraft.assets.map(asset =>
+      asset.name === checksumsAssetName
+        ? { ...asset, size: Buffer.byteLength(forgedSums, "utf8"), digest: forgedSumsDigest }
+        : asset
+    );
+    const finFix = fixture({ release: tamperedDraft });
+    const deps = bundleDeps();
+    expect(() => runReleaseStage({
+      stage: "finalize", repo: "owner/repo", tag, commit, releaseId: "42", notes: "notes",
+      installerDigests: expectedDigests, ...deps,
+    }, finFix.run)).toThrow(new RegExp(`Draft installer ${tamperedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} digest disagrees with published build digest`));
+    expect(deps.fetched).toEqual([]);
+    expect(finFix.patches).toHaveLength(0);
+  });
+});
+

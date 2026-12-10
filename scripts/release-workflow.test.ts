@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -430,9 +430,11 @@ function boundedCallsInFinalize(): number {
     return {status: 0, failed: false, stdout: `HTTP/2.0 200 Status\nContent-Type: application/json\r\n\r\n${JSON.stringify(release)}`};
   };
   const downloadDir = mkdtempSync(path.join(tmpdir(), "waylode-finalize-calls-"));
+  const installerDigests = Object.fromEntries(expectedInstallerNames("1.2.3").map((name) => [name, rawDigest(name)]));
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
+      installerDigests,
       binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
@@ -600,10 +602,11 @@ it("builds macOS as one frontend, two compiles that embed it, and a bundle that 
   const uploaded = (name: string) => [...job(name).matchAll(/uses: actions\/upload-artifact@[^\n]*\n {8}with:\n {10}name: ([^\n]+)\n/g)].map(match => match[1]);
   expect(uploaded("macos-frontend")).toEqual(["macos-frontend-dist"]);
   expect(uploaded("macos-arch")).toEqual(["macos-bins-${{ matrix.triple }}"]);
-  expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest"]);
+  expect(uploaded("macos-bundle")).toEqual(["release-assets-macos-latest", "release-digests-macos-latest"]);
   expect(arch).toContain(`          name: ${uploaded("macos-frontend")[0]}\n          path: \${{ runner.temp }}/frontend\n`);
   expect(uploaded("macos-arch")[0].startsWith("macos-bins-")).toBe(true);
   expect(job("publish")).toContain("pattern: release-assets-*");
+  expect(job("publish")).toContain("pattern: release-digests-*");
   for (const name of [...uploaded("macos-frontend"), ...uploaded("macos-arch")]) expect(name.startsWith("release-assets-")).toBe(false);
 });
 
@@ -648,3 +651,29 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   expect(stateScript).toContain("verifyChecksumsMetadata(release)");
   expect(stateScript).toContain("verifyChecksumsManifest(");
 });
+
+it("emits per-platform SHA-256 sidecar manifests in build jobs and wires installer_digests through publish, attest, and verify", () => {
+  const release = job("release");
+  expect(release).toContain("writeInstallerDigestManifest");
+  expect(release).toContain("name: release-digests-${{ matrix.platform }}");
+  expect(release).toContain("path: ${{ runner.temp }}/release-digests/${{ matrix.platform }}.sha256");
+
+  const bundle = job("macos-bundle");
+  expect(bundle).toContain("writeInstallerDigestManifest");
+  expect(bundle).toContain("name: release-digests-macos-latest");
+  expect(bundle).toContain("path: ${{ runner.temp }}/release-digests/macos-latest.sha256");
+
+  const publish = job("publish");
+  expect(publish).toContain("installer_digests: ${{ steps.publish.outputs.installer_digests }}");
+  expect(publish).toContain("pattern: release-digests-*");
+  expect(publish).toContain("RELEASE_ASSETS_DIR: ${{ runner.temp }}/release-assets");
+  expect(publish).toContain("RELEASE_DIGESTS_DIR: ${{ runner.temp }}/release-digests");
+  expect(publish).toContain("run: node scripts/release-state.mjs publish");
+
+  const attest = job("attest");
+  expect(attest).toContain("RELEASE_INSTALLER_DIGESTS: ${{ needs.publish.outputs.installer_digests }}");
+
+  const verify = job("verify");
+  expect(verify).toContain("RELEASE_INSTALLER_DIGESTS: ${{ needs.publish.outputs.installer_digests }}");
+});
+

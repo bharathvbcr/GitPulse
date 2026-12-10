@@ -10,7 +10,8 @@
  * 2 malformed input or invalid asset metadata.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,6 +97,80 @@ export function bundleArgs(platform, version) {
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Computes the lowercase hex SHA-256 digest of a file on disk in bounded chunks
+ * so large installers do not require a single contiguous buffer allocation.
+ *
+ * @param {string} filePath
+ * @returns {string}
+ */
+export function sha256File(filePath) {
+  const hash = createHash("sha256");
+  const fd = openSync(filePath, "r");
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    for (;;) {
+      const bytesRead = readSync(fd, chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      hash.update(chunk.subarray(0, bytesRead));
+    }
+    return hash.digest("hex");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Computes SHA-256 digests for the staged installers of one release platform
+ * and writes a canonical `sha256sum` manifest (`<64 lowercase hex>  <name>\n`)
+ * sorted strictly by UTF-16/ASCII code point.
+ *
+ * Refuses missing, unexpected, duplicate, symlinked, non-regular, or empty
+ * files so `release-assets-<platform>` can only hold exact installer binaries.
+ *
+ * @param {{ platform: string, version: string, assetsDir: string, outputPath: string }} input
+ * @returns {{ platform: string, version: string, digests: Record<string, string>, manifest: string, outputPath: string }}
+ */
+export function writeInstallerDigestManifest({ platform, version, assetsDir, outputPath }) {
+  const namesForPlatform = PLATFORM_INSTALLERS[platform];
+  if (!namesForPlatform) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
+  if (typeof version !== "string" || version.trim() === "") throw new Error("version must be a non-empty string");
+  if (typeof assetsDir !== "string" || assetsDir.trim() === "") throw new Error("assetsDir must be a non-empty string");
+  if (typeof outputPath !== "string" || outputPath.trim() === "") throw new Error("outputPath must be a non-empty string");
+
+  const compare = (/** @type {string} */ a, /** @type {string} */ b) => (a < b ? -1 : a > b ? 1 : 0);
+  const expected = [...namesForPlatform(version)].sort(compare);
+  const actual = readdirSync(assetsDir).sort(compare);
+  const missing = expected.filter((name) => !actual.includes(name));
+  const unexpected = actual.filter((name) => !expected.includes(name));
+  if (missing.length > 0 || unexpected.length > 0) {
+    throw new Error(`staged installers for ${platform} do not match manifest (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"})`);
+  }
+
+  /** @type {Record<string, string>} */
+  const digests = {};
+  /** @type {string[]} */
+  const lines = [];
+  for (const name of expected) {
+    const full = path.join(assetsDir, name);
+    const stat = lstatSync(full);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`staged installer ${name} is not a regular file`);
+    }
+    if (stat.size <= 0) {
+      throw new Error(`staged installer ${name} is empty`);
+    }
+    const hex = sha256File(full);
+    digests[name] = `sha256:${hex}`;
+    lines.push(`${hex}  ${name}\n`);
+  }
+
+  const manifest = lines.join("");
+  mkdirSync(path.dirname(outputPath), { recursive: true });
+  writeFileSync(outputPath, manifest, "utf8");
+  return { platform, version, digests, manifest, outputPath };
 }
 
 /**

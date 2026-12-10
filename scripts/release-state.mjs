@@ -2,12 +2,12 @@
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
-import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedInstallerNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { BudgetExhausted, PLATFORM_INSTALLERS, bundleSpecs, createBudget, declaredBinaryNames, expectedInstallerNames, inspectBundleContents, inspectReleaseAssets, sha256File, supplementNames } from "./check-release-assets.mjs";
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -335,9 +335,116 @@ export function verifyChecksumsManifest({ version, assets, manifestText }) {
   return parsed;
 }
 
-/** @param {string} file */
-function sha256File(file) {
-  return createHash("sha256").update(readFileSync(file)).digest("hex");
+/**
+ * Parses and validates the expected installer digest map passed from `publish`
+ * into `attest` and `finalize` (`RELEASE_INSTALLER_DIGESTS`).
+ *
+ * Refuses missing, malformed, non-SHA-256, missing-installer, or unexpected
+ * entries before any GitHub call is made.
+ *
+ * @param {string | Record<string, unknown> | undefined} raw
+ * @param {string} version
+ * @returns {Map<string, string>}
+ */
+export function parseInstallerDigests(raw, version) {
+  let obj;
+  if (typeof raw === "string") {
+    if (raw.trim() === "") throw new Error("Missing RELEASE_INSTALLER_DIGESTS");
+    try {
+      obj = record(JSON.parse(raw));
+    } catch {
+      throw new Error("Invalid RELEASE_INSTALLER_DIGESTS: expected a JSON object");
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = record(raw);
+  } else {
+    throw new Error("Missing RELEASE_INSTALLER_DIGESTS");
+  }
+  const expected = [...expectedInstallerNames(version)].sort(compareCodePoints);
+  const actual = Object.keys(obj).sort(compareCodePoints);
+  const missing = expected.filter(name => !Object.hasOwn(obj, name));
+  const unexpected = actual.filter(name => !expected.includes(name));
+  if (missing.length > 0 || unexpected.length > 0) {
+    throw new Error(`RELEASE_INSTALLER_DIGESTS coverage is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"})`);
+  }
+  /** @type {Map<string, string>} */
+  const digests = new Map();
+  for (const name of expected) {
+    const value = obj[name];
+    if (typeof value !== "string" || !/^sha256:[a-f0-9]{64}$/i.test(value)) {
+      throw new Error(`Invalid SHA-256 digest in RELEASE_INSTALLER_DIGESTS for ${name}`);
+    }
+    digests.set(name, value.toLowerCase());
+  }
+  return digests;
+}
+
+/**
+ * Reads and validates all five per-platform sidecar digest manifests produced
+ * by the build runners (`<platform>.sha256` inside `digestsDir`).
+ *
+ * Requires every platform in `PLATFORM_INSTALLERS` to be present with no extra
+ * files, parses each manifest strictly with `parseChecksumsManifest`, verifies
+ * per-platform coverage against `PLATFORM_INSTALLERS[platform](version)` and
+ * canonical formatting, and verifies combined coverage against
+ * `expectedInstallerNames(version)`.
+ *
+ * @param {{ digestsDir: string, version: string }} input
+ * @returns {Map<string, string>}
+ */
+export function loadPlatformDigestManifests({ digestsDir, version }) {
+  if (typeof digestsDir !== "string" || digestsDir.trim() === "") {
+    throw new Error("publish needs RELEASE_DIGESTS_DIR with the per-platform digest manifests");
+  }
+  const platforms = Object.keys(PLATFORM_INSTALLERS).sort(compareCodePoints);
+  const expectedFiles = platforms.map(platform => `${platform}.sha256`).sort(compareCodePoints);
+  /** @type {string[]} */
+  let actualFiles;
+  try {
+    actualFiles = readdirSync(digestsDir).sort(compareCodePoints);
+  } catch (error) {
+    throw new Error(`Unable to read digest manifests directory ${digestsDir}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const missingFiles = expectedFiles.filter(file => !actualFiles.includes(file));
+  const unexpectedFiles = actualFiles.filter(file => !expectedFiles.includes(file));
+  if (missingFiles.length > 0 || unexpectedFiles.length > 0) {
+    throw new Error(`Platform digest manifests are not exact (missing: ${missingFiles.join(", ") || "none"}; unexpected: ${unexpectedFiles.join(", ") || "none"})`);
+  }
+  /** @type {Map<string, string>} */
+  const combined = new Map();
+  for (const platform of platforms) {
+    const manifestFile = path.join(digestsDir, `${platform}.sha256`);
+    const stat = lstatSync(manifestFile);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new Error(`Platform digest manifest ${platform}.sha256 is not a regular file`);
+    }
+    const text = readFileSync(manifestFile, "utf8");
+    const parsed = parseChecksumsManifest(text);
+    const expectedForPlatform = [...PLATFORM_INSTALLERS[platform](version)].sort(compareCodePoints);
+    const actualForPlatform = [...parsed.keys()].sort(compareCodePoints);
+    const missing = expectedForPlatform.filter(name => !parsed.has(name));
+    const unexpected = actualForPlatform.filter(name => !expectedForPlatform.includes(name));
+    if (missing.length > 0 || unexpected.length > 0) {
+      throw new Error(`Platform digest manifest ${platform}.sha256 coverage is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"})`);
+    }
+    const canonical = formatChecksumsManifest(expectedForPlatform.map(name => ({ name, digest: parsed.get(name) ?? "" })));
+    if (text !== canonical) {
+      throw new Error(`Platform digest manifest ${platform}.sha256 is not in canonical sorted format`);
+    }
+    for (const [name, digest] of parsed) {
+      if (combined.has(name)) {
+        throw new Error(`Duplicate installer digest entry across platform manifests: ${name}`);
+      }
+      combined.set(name, digest);
+    }
+  }
+  const expectedAll = [...expectedInstallerNames(version)].sort(compareCodePoints);
+  const missingAll = expectedAll.filter(name => !combined.has(name));
+  const unexpectedAll = [...combined.keys()].filter(name => !expectedAll.includes(name));
+  if (missingAll.length > 0 || unexpectedAll.length > 0) {
+    throw new Error(`Combined installer digests are not exact (missing: ${missingAll.join(", ") || "none"}; unexpected: ${unexpectedAll.join(", ") || "none"})`);
+  }
+  return combined;
 }
 
 /** @param {unknown} value @returns {Record<string, unknown>} */
@@ -348,19 +455,23 @@ function record(value) {
 
 /**
  * `sboms` carries the two SBOM documents the attest stage uploads, as text.
+ * `publish` verifies `assetsDir` against the per-platform manifests in
+ * `digestsDir`, uploads each installer, and returns `installer_digests`.
+ * `attest` and `finalize` require `installerDigests` from `publish`.
  * `finalize` downloads the bundled installers into `downloadDir` and opens them
  * for every name in `binaries`; it refuses to run without either. `fetchAsset`
  * and `inspect` are the download and the inspection, injectable so a test needs
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
+ *   assetsDir?: string, digestsDir?: string, installerDigests?: string | Record<string, string>,
  *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
-  if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
+  const { stage, repo, tag, commit, releaseId, notes, sboms, assetsDir, digestsDir, installerDigests, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  if (!["prepare", "check", "publish", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, publish, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
   if (!parsed.ok) throw new Error(parsed.reason);
@@ -370,10 +481,51 @@ export function runReleaseStage(options, run = runCommand) {
   const prerelease = parsed.prerelease;
   if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Expected the full preflight commit SHA");
   if (stage !== "prepare" && stage !== "ready" && !/^[1-9]\d*$/.test(releaseId ?? "")) throw new Error("Expected the prepared release ID");
+  if (stage === "publish" && (typeof assetsDir !== "string" || assetsDir.trim() === "")) throw new Error("publish needs RELEASE_ASSETS_DIR with the downloaded installers");
+  if (stage === "publish" && (typeof digestsDir !== "string" || digestsDir.trim() === "")) throw new Error("publish needs RELEASE_DIGESTS_DIR with the per-platform digest manifests");
   if (stage === "finalize" && (!notes || Buffer.byteLength(notes) > 125_000)) throw new Error("Missing or oversized release notes");
   if (stage === "finalize" && (typeof downloadDir !== "string" || downloadDir === "")) throw new Error("finalize needs RELEASE_DOWNLOAD_DIR to open the bundles");
   if (stage === "finalize" && (!Array.isArray(binaries) || binaries.length === 0)) throw new Error("finalize needs the declared [[bin]] names to look for");
   if (stage === "attest") validateSbomDocuments(sboms);
+  /** @type {Map<string, string> | undefined} */
+  const expectedPublishedDigests = stage === "attest" || stage === "finalize"
+    ? parseInstallerDigests(installerDigests, releaseVersion)
+    : undefined;
+  /** @type {Map<string, string> | undefined} */
+  let stagedInstallerDigests;
+  if (stage === "publish") {
+    stagedInstallerDigests = loadPlatformDigestManifests({ digestsDir: String(digestsDir), version: releaseVersion });
+    const expected = [...expectedInstallerNames(releaseVersion)].sort(compareCodePoints);
+    /** @type {string[]} */
+    let actual;
+    try {
+      actual = readdirSync(String(assetsDir)).sort(compareCodePoints);
+    } catch (error) {
+      throw new Error(`Unable to read staged installers directory ${String(assetsDir)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const missing = expected.filter(name => !actual.includes(name));
+    const unexpected = actual.filter(name => !expected.includes(name));
+    if (missing.length > 0 || unexpected.length > 0) {
+      throw new Error(`Staged installer set is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"})`);
+    }
+    // Verify every downloaded installer's local SHA-256 against its build-stage
+    // digest manifest BEFORE touching GitHub or uploading any file.
+    for (const name of expected) {
+      const filePath = path.join(String(assetsDir), name);
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new Error(`Staged installer ${name} is not a regular file`);
+      }
+      if (stat.size <= 0 || stat.size > MAX_ASSET_BYTES) {
+        throw new Error(`Staged installer ${name} has a size outside 1..${MAX_ASSET_BYTES}`);
+      }
+      const localDigest = `sha256:${sha256File(filePath)}`;
+      const expectedDigest = stagedInstallerDigests.get(name);
+      if (localDigest !== expectedDigest) {
+        throw new Error(`Staged installer ${name} SHA-256 mismatch before upload (local ${localDigest} vs build manifest ${expectedDigest})`);
+      }
+    }
+  }
   const base = `repos/${repo}`;
   /** @param {string} endpoint @param {string} [method] @param {Record<string, unknown>} [body] @param {boolean} [allowMissing] */
   function api(endpoint, method = "GET", body, allowMissing = false) {
@@ -382,56 +534,62 @@ export function runReleaseStage(options, run = runCommand) {
     return response(result, method, endpoint, allowMissing);
   }
   /**
-   * Uploads one supplement asset through the draft's own `upload_url`, which
-   * must name this repository's prepared release on GitHub's upload host.
-   * Retries transient 5xx/429/incomplete upload failures up to
-   * `MAX_UPLOAD_ATTEMPTS` after wiping any partial (`state: "starter"`) copy of
-   * `name` from the draft. Never retries permanent 4xx errors and never touches
-   * any asset other than `name`.
+   * Uploads one asset from a local file path through the draft's own
+   * `upload_url`, which must name this repository's prepared release on
+   * GitHub's upload host. Retries transient 408/429/5xx/incomplete upload
+   * failures up to `MAX_UPLOAD_ATTEMPTS` after wiping any partial
+   * (`state: "starter"`) copy of `name` from the draft. Never retries
+   * permanent 4xx errors and never touches any asset other than `name`.
    *
    * The body goes to `gh` as a file, never over stdin. `gh api --input -` sends
    * a piped body without a Content-Length, and the upload host answers that
    * with `400 Bad Content-Length` whatever the body is (release run
-   * 47635513607: every supplement, on every attempt). api.github.com accepts a
-   * piped body, which is why `api` above still pipes its JSON. The file sits
-   * alone in a directory only this user can read and is removed on every exit
-   * path.
+   * 47635513607: every supplement, on every attempt).
+   *
+   * @param {Record<string, unknown>} release @param {string} name @param {string} filePath @param {string} contentType
+   */
+  function uploadFile(release, name, filePath, contentType) {
+    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
+    let current = release;
+    for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
+      const template = typeof current.upload_url === "string" ? current.upload_url : "";
+      if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
+      try {
+        const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
+          "-H", `Content-Type: ${contentType}`, "--input", filePath]);
+        return record(response(result, "POST", `upload ${name}`, false));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
+        current = checkDraft(record(api(`releases/${releaseId}`)));
+        const rawAssets = Array.isArray(current.assets) ? current.assets : [];
+        let deleted = false;
+        for (const raw of rawAssets) {
+          const metadata = record(raw);
+          if (String(metadata.name ?? "") !== name) continue;
+          if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+            throw new Error("Release asset ID is missing or invalid");
+          }
+          api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+          deleted = true;
+        }
+        if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
+      }
+    }
+    throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+  }
+  /**
+   * Uploads one in-memory text supplement asset by staging it to a private temp
+   * file and delegating to `uploadFile`.
    *
    * @param {Record<string, unknown>} release @param {string} name @param {string} content @param {string} contentType
    */
   function upload(release, name, content, contentType) {
-    const prefix = `https://uploads.github.com/${base}/releases/${releaseId}/assets`;
     const bodyDir = mkdtempSync(path.join(tmpdir(), "waylode-release-upload-"));
     try {
       const bodyFile = path.join(bodyDir, "body");
       writeFileSync(bodyFile, content, { encoding: "utf8", mode: 0o600 });
-      let current = release;
-      for (let attempt = 1; attempt <= MAX_UPLOAD_ATTEMPTS; attempt += 1) {
-        const template = typeof current.upload_url === "string" ? current.upload_url : "";
-        if (template !== `${prefix}{?name,label}`) throw new Error("Draft upload URL is missing or names another release");
-        try {
-          const result = run("gh", ["api", "--include", "--method", "POST", `${prefix}?name=${encodeURIComponent(name)}`,
-            "-H", `Content-Type: ${contentType}`, "--input", bodyFile]);
-          return record(response(result, "POST", `upload ${name}`, false));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (attempt >= MAX_UPLOAD_ATTEMPTS || !isTransientUploadError(message)) throw error;
-          current = checkDraft(record(api(`releases/${releaseId}`)));
-          const rawAssets = Array.isArray(current.assets) ? current.assets : [];
-          let deleted = false;
-          for (const raw of rawAssets) {
-            const metadata = record(raw);
-            if (String(metadata.name ?? "") !== name) continue;
-            if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
-              throw new Error("Release asset ID is missing or invalid");
-            }
-            api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
-            deleted = true;
-          }
-          if (deleted) current = checkDraft(record(api(`releases/${releaseId}`)));
-        }
-      }
-      throw new Error(`GitHub POST upload ${name}: exceeded retry attempts`);
+      return uploadFile(release, name, bodyFile, contentType);
     } finally {
       rmSync(bodyDir, { recursive: true, force: true });
     }
@@ -861,7 +1019,68 @@ export function runReleaseStage(options, run = runCommand) {
     release = record(api(`releases/${releaseId}`));
   }
   release = checkDraft(release);
+  /** @type {Record<string, string> | undefined} */
+  let publishedDigests;
+  if (stage === "publish") {
+    const expectedMap = /** @type {Map<string, string>} */ (stagedInstallerDigests);
+    const expectedNames = [...expectedInstallerNames(releaseVersion)].sort(compareCodePoints);
+    // On a rerun of `publish`, wipe any leftover assets on the draft before
+    // uploading so partial uploads never trigger 422 already_exists.
+    const existingAssets = Array.isArray(release.assets) ? release.assets : [];
+    if (existingAssets.length > 0) {
+      for (const raw of existingAssets) {
+        const metadata = record(raw);
+        if (typeof metadata.id !== "number" || !Number.isSafeInteger(metadata.id) || metadata.id <= 0) {
+          throw new Error("Release asset ID is missing or invalid");
+        }
+        api(`releases/assets/${metadata.id}`, "DELETE", undefined, true);
+      }
+      release = checkDraft(record(api(`releases/${releaseId}`)));
+    }
+    for (const name of expectedNames) {
+      const expectedDigest = /** @type {string} */ (expectedMap.get(name));
+      const filePath = path.join(String(assetsDir), name);
+      const uploadedAsset = uploadFile(release, name, filePath, "application/octet-stream");
+      if (uploadedAsset.state !== "uploaded") {
+        throw new Error(`Uploaded installer ${name} is not uploaded (state=${String(uploadedAsset.state)})`);
+      }
+      const returnedDigest = typeof uploadedAsset.digest === "string" ? uploadedAsset.digest.toLowerCase() : "";
+      if (returnedDigest !== expectedDigest) {
+        throw new Error(`Uploaded installer ${name} digest disagrees with build manifest (GitHub ${returnedDigest || "<missing>"} vs build manifest ${expectedDigest})`);
+      }
+    }
+    const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
+    const confirmedAssets = assetDigests(confirmed);
+    const presentNames = confirmedAssets.map(asset => asset.name);
+    const seen = new Set();
+    /** @type {string[]} */
+    const duplicates = [];
+    for (const name of presentNames) {
+      if (seen.has(name)) duplicates.push(name);
+      seen.add(name);
+    }
+    const missing = expectedNames.filter(name => !seen.has(name));
+    const unexpected = presentNames.filter(name => !expectedNames.includes(name));
+    if (duplicates.length > 0 || missing.length > 0 || unexpected.length > 0) {
+      throw new Error(`Published installer set is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}${duplicates.length > 0 ? `; duplicate: ${duplicates.join(", ")}` : ""})`);
+    }
+    for (const asset of confirmedAssets) {
+      if (asset.state !== "uploaded") {
+        throw new Error(`Published installer ${asset.name} is not uploaded (state=${String(asset.state)})`);
+      }
+      if (typeof asset.size !== "number" || !Number.isSafeInteger(asset.size) || asset.size <= 0) {
+        throw new Error(`Published installer ${asset.name} has invalid size (${String(asset.size)})`);
+      }
+      const expectedDigest = expectedMap.get(asset.name);
+      if (asset.digest !== expectedDigest) {
+        throw new Error(`Published installer ${asset.name} digest disagrees with build manifest on re-read (GitHub ${asset.digest} vs build manifest ${expectedDigest})`);
+      }
+    }
+    checkTag();
+    publishedDigests = Object.fromEntries(expectedNames.map(name => [name, /** @type {string} */ (expectedMap.get(name))]));
+  }
   if (stage === "attest") {
+    const expectedMap = /** @type {Map<string, string>} */ (expectedPublishedDigests);
     const version = parsed.version;
     const names = supplementNames(version);
     const supplements = new Set(Object.values(names));
@@ -905,11 +1124,17 @@ export function runReleaseStage(options, run = runCommand) {
     if (duplicates.length > 0 || missing.length > 0 || unexpected.length > 0) {
       throw new Error(`Installer set is not exact (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}${duplicates.length > 0 ? `; duplicate: ${duplicates.join(", ")}` : ""})`);
     }
+    // Verify every draft installer's GitHub digest against the build-stage
+    // digests verified by `publish` before generating SHA256SUMS.txt.
+    for (const asset of installers) {
+      const expectedDigest = expectedMap.get(asset.name);
+      if (asset.digest !== expectedDigest) {
+        throw new Error(`Installer ${asset.name} digest disagrees with published build digest (${asset.digest} vs ${expectedDigest ?? "<missing>"})`);
+      }
+    }
     /** @param {string} text */
     const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
     const local = new Map([[names.spdx, sha256(sboms?.spdx ?? "")], [names.cargo, sha256(sboms?.cargo ?? "")]]);
-    // GitHub's digest is computed over the stored bytes, which are exactly
-    // what a user downloads; the SBOM digests are checked against it below.
     const sums = formatChecksumsManifest([
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
@@ -933,7 +1158,17 @@ export function runReleaseStage(options, run = runCommand) {
   /** @type {string | undefined} */
   let coverage;
   if (stage === "finalize") {
+    const expectedMap = /** @type {Map<string, string>} */ (expectedPublishedDigests);
     const assets = assetSnapshot(release);
+    // Verify every draft installer's GitHub digest (including unopened .dmg,
+    // .rpm, and .AppImage files) against the build-stage digests from publish.
+    const draftByName = new Map(assetDigests(release).map(asset => [asset.name, asset.digest]));
+    for (const [name, expectedDigest] of expectedMap) {
+      const actualDigest = draftByName.get(name);
+      if (actualDigest !== expectedDigest) {
+        throw new Error(`Draft installer ${name} digest disagrees with published build digest (${actualDigest ?? "<missing>"} vs ${expectedDigest})`);
+      }
+    }
     verifyChecksumsMetadata(release);
     checkTag();
     coverage = checkBundleContents(release);
@@ -951,7 +1186,7 @@ export function runReleaseStage(options, run = runCommand) {
     if (assetSnapshot(confirmed) !== assets) throw new Error("Release assets changed during finalization");
     checkTag();
   }
-  return { release_id: String(release.id), commit, tag, stage, ...(coverage ? { bundles: coverage } : {}) };
+  return { release_id: String(release.id), commit, tag, stage, ...(publishedDigests ? { installer_digests: publishedDigests } : {}), ...(coverage ? { bundles: coverage } : {}) };
 }
 
 /**
@@ -1008,12 +1243,12 @@ export function resolveReleaseContext(env = process.env, run = runCommand) {
 export function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
     console.log(formatUsage({name: "release-state", summary: "Verify remote release provenance and manage its draft lifecycle.",
-      flags: [{flag: "prepare|check|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. attest also reads the SBOM files named by RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO. finalize also downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
+      flags: [{flag: "prepare|check|publish|attest|finalize|ready", description: "stage to run; uses GH_REPO, RELEASE_TAG, RELEASE_COMMIT and RELEASE_ID. publish verifies installers in RELEASE_ASSETS_DIR against per-platform manifests in RELEASE_DIGESTS_DIR and uploads them. attest also reads RELEASE_SBOM_SPDX, RELEASE_SBOM_CARGO and RELEASE_INSTALLER_DIGESTS. finalize also reads RELEASE_INSTALLER_DIGESTS, downloads the bundled installers into RELEASE_DOWNLOAD_DIR and opens them (needs gh and 7z). ready checks CI without mutating the draft or requiring the tag to already point here"}],
       exits: "0 stage verified; 1 release refused or verification unavailable"}));
     return 0;
   }
   try {
-    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
+    if (argv.length !== 1) throw new Error("Usage: release-state.mjs prepare|check|publish|attest|finalize|ready (RELEASE_TAG, RELEASE_COMMIT, GH_REPO, RELEASE_ID)");
     const {repo, commit, tag} = resolveReleaseContext();
     let notes;
     if (argv[0] === "finalize") {
@@ -1032,9 +1267,22 @@ export function main(argv = process.argv.slice(2)) {
       if (!spdx || !cargo) throw new Error("attest needs RELEASE_SBOM_SPDX and RELEASE_SBOM_CARGO");
       sboms = {spdx: readFileSync(spdx, "utf8"), cargo: readFileSync(cargo, "utf8")};
     }
-    const result = runReleaseStage({stage: argv[0], repo, tag,
-      commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR});
+    const result = runReleaseStage({
+      stage: argv[0],
+      repo,
+      tag,
+      commit,
+      releaseId: process.env.RELEASE_ID,
+      notes,
+      sboms,
+      assetsDir: process.env.RELEASE_ASSETS_DIR,
+      digestsDir: process.env.RELEASE_DIGESTS_DIR,
+      installerDigests: process.env.RELEASE_INSTALLER_DIGESTS,
+      binaries,
+      downloadDir: process.env.RELEASE_DOWNLOAD_DIR,
+    });
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
+    if (process.env.GITHUB_OUTPUT && result.installer_digests) appendFileSync(process.env.GITHUB_OUTPUT, `installer_digests=${JSON.stringify(result.installer_digests)}\n`);
     console.log(JSON.stringify(result));
     return 0;
   } catch (error) {
