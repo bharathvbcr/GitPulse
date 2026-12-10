@@ -1731,7 +1731,7 @@
    */
   const acks = createAckCoalescer((sessionId, bytes) => {
     void invoke("cmd_terminal_ack", { sessionId, bytes }).catch((err: unknown) => {
-      if (lifecycle?.isCurrent(sessionId)) lifecycle.fail(`Output acknowledgement failed: ${describeError(err, "terminal")}`, true);
+      if (lifecycle?.isCurrent(sessionId)) lifecycle.warn(`Output acknowledgement failed: ${describeError(err, "terminal")}`);
     });
   });
 

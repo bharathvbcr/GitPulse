@@ -112,6 +112,23 @@ pub async fn resize_async(
     }
 }
 
+/// Sends a one-way output acknowledgement to the terminal host on the
+/// dedicated ack worker, so it never queues behind slow control commands and
+/// never blocks an async-runtime worker if the Unix socket write buffer fills.
+#[cfg(unix)]
+pub async fn ack_async(
+    state: &TerminalSessions,
+    session_id: String,
+    bytes: usize,
+) -> Result<(), String> {
+    let ack = state.ack.clone();
+    let state = state.clone();
+    ack.run("terminal_ack", move || {
+        super::acknowledge_output(&state, &session_id, bytes)
+    })
+    .await
+}
+
 /// Runs a slower terminal command (reading a session's context, closing or
 /// attaching one) on the control pool. `operation` is its slow-command label.
 pub async fn control_async<T, F>(
@@ -126,4 +143,59 @@ where
     let control = state.control.clone();
     let state = state.clone();
     control.run(operation, move || body(&state)).await
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    /// `ack_async` uses its own dedicated executor so output acknowledgements
+    /// still complete promptly even if every worker and slot of the shared
+    /// `control` pool is occupied by slow commands.
+    #[test]
+    fn ack_async_does_not_queue_behind_a_saturated_control_pool() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let state = TerminalSessions::default();
+        // Saturate a separate small control executor? No: test directly on
+        // `state.ack` while blocking a job on `state.control`, verifying that
+        // `ack_async` completes well before the blocked control job finishes.
+        let started = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (s, r) = (started.clone(), release.clone());
+        let control_state = state.clone();
+        let ack_state = state.clone();
+        rt.block_on(async move {
+            let control_task = tokio::spawn(async move {
+                control_async(&control_state, "slow_control", move |_| {
+                    s.wait();
+                    r.wait();
+                    Ok(())
+                })
+                .await
+            });
+            // Wait until the slow control job is running on the control pool.
+            tokio::task::spawn_blocking(move || started.wait())
+                .await
+                .unwrap();
+
+            // `ack_async` must complete promptly via its dedicated ack worker.
+            let ack_result = tokio::time::timeout(
+                Duration::from_secs(2),
+                ack_async(&ack_state, "no-such-session".into(), 128),
+            )
+            .await
+            .expect("ack_async must not block behind slow control commands");
+            assert!(ack_result.is_ok(), "ack_async failed: {ack_result:?}");
+
+            tokio::task::spawn_blocking(move || release.wait())
+                .await
+                .unwrap();
+            control_task.await.unwrap().unwrap();
+        });
+    }
 }

@@ -984,34 +984,12 @@ impl HostClient {
         Ok(())
     }
 
-    /// Repays credit for output the view has painted, and says when the
-    /// window refused it.
+    /// Repays credit for output the view has painted using a one-way frame
+    /// without waiting for a host reply.
     pub fn ack(&self, session: &str, bytes: usize) -> Result<(), String> {
         // An acknowledgement after the connection went is for a window the
         // host has already reset when it detached the session; there is
         // nothing left to repay.
-        let Some(conn) = self.inner.current() else {
-            return Ok(());
-        };
-        conn.call(
-            Request::Ack {
-                session: session.to_owned(),
-                bytes,
-            },
-            &[],
-            CALL_DEADLINE,
-        )
-        .map(|_| ())
-    }
-
-    /// `HostClient::ack` sent without waiting for the host's answer: the
-    /// price of the one-way form, for `terminal/tests/ack_cost.rs` to read.
-    #[cfg(test)]
-    pub(in crate::terminal) fn ack_one_way(
-        &self,
-        session: &str,
-        bytes: usize,
-    ) -> Result<(), String> {
         let Some(conn) = self.inner.current() else {
             return Ok(());
         };
