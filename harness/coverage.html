@@ -117,6 +117,13 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           case "cmd_list_tags": return { tags: [], truncated: false };
           case "cmd_branch_stats": return {};
           case "cmd_repo_operation": case "cmd_workspace_sync": return null;
+          case "cmd_markdown_render":
+            return {
+              html: `<p>${String(args.text ?? "").replace(/[<>&]/g, c => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</p>`,
+              headings: [],
+              frontmatter: [],
+              omittedBytes: 0,
+            };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });

@@ -25,6 +25,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
   import { runManviAction } from "../terminal/manviAction";
+  import MarkdownSurface from "./MarkdownSurface.svelte";
   import {
     Percent,
     RefreshCw,
@@ -2200,7 +2201,7 @@
                 {/each}
               </ul>
             {/if}
-            <div class="whitespace-pre-wrap select-all leading-relaxed text-textSecondary">{aiGeneration.text}</div>
+            <MarkdownSurface source={aiGeneration.text} preset="ai-analysis" label="Coverage analysis" />
             <div class="flex justify-end">
               <button type="button" onclick={copyGeneration} class="gp-btn" data-size="sm" title="Copy the analysis">
                 <Clipboard size={12} />

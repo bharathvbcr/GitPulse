@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import MarkdownSurface from "./MarkdownSurface.svelte";
   import {
     Bot,
     Check,
@@ -2118,7 +2119,7 @@
                       {/if}
                     </div>
                   {:else}
-                    <p class="message-text">{msg.body}</p>
+                    <MarkdownSurface source={msg.body} preset="agent-message" />
                   {/if}
                 </div>
               </div>
@@ -2618,18 +2619,6 @@
   .msg-time {
     margin-left: auto;
     color: rgb(var(--c-text-muted));
-  }
-
-  /* Agent notes carry long paths and ids with no spaces: they break anywhere
-     rather than widen the pane, and a line stops at a readable measure instead
-     of running the full width of a wide window. */
-  .message-text {
-    margin: 0;
-    max-width: 110ch;
-    font-size:var(--text-xs);
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    line-height: 1.4;
   }
 
   /* Reply Composer */
