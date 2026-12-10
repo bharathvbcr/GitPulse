@@ -31,7 +31,12 @@
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
   import { formatFilterToken } from "../filter/queryTokens";
-  import { createBranchAt, resetToCommit } from "../branches/commitActions";
+  import {
+    cherryPickCommit,
+    createBranchAt,
+    resetToCommit,
+    revertCommit,
+  } from "../branches/commitActions";
   import { openBisect } from "../bisect/bisectStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
@@ -187,6 +192,24 @@
     closeMenu();
     const outcome = await repoStore.checkoutDetached(row.id);
     reportFailure(outcome, "Couldn't check out the commit");
+  }
+
+  async function cherryPickHere(noCommit = false) {
+    closeMenu();
+    await cherryPickCommit(row.id, {
+      parentIds: row.parent_ids,
+      summary: row.summary,
+      noCommit,
+    });
+  }
+
+  async function revertHere(noCommit = false) {
+    closeMenu();
+    await revertCommit(row.id, {
+      parentIds: row.parent_ids,
+      summary: row.summary,
+      noCommit,
+    });
   }
 
   function filterByAuthor() {
@@ -514,7 +537,7 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
+      onclick={() => void cherryPickHere(false)}
     >
       <GitCommitHorizontal size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
@@ -522,10 +545,26 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.revertCommits([row.id]); }}
+      onclick={() => void cherryPickHere(true)}
+    >
+      <GitCommitHorizontal size={12} class="text-textMuted" />
+      <span>Cherry-pick without committing</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void revertHere(false)}
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void revertHere(true)}
+    >
+      <Undo2 size={12} class="text-textMuted" />
+      <span>Revert without committing</span>
     </button>
     <button
       role="menuitem"

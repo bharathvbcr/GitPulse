@@ -208,6 +208,7 @@
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   const loadPatchDrawer = () => import("./lib/components/PatchDrawer.svelte");
   import type { PatchApplyMode, PatchDrawerOpenDetail, PatchExportSource } from "./lib/patches/types";
+  const loadReplayCommitModal = () => import("./lib/components/ReplayCommitModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -257,7 +258,12 @@
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
   import { installWindowStatePersistence } from "./lib/desktop/windowState";
-  import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
+  import {
+    askChoice,
+    askConfirm,
+    isPromptOpen,
+    replayPromptState,
+  } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
@@ -339,6 +345,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let patchDrawerMounted = $state(false);
+  let replayModalMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
@@ -410,6 +417,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if (isPatchDrawerOpen) patchDrawerMounted = true;
+    if ($replayPromptState !== null) replayModalMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
@@ -2436,6 +2444,9 @@
     {/if}
     {#if patchDrawerMounted}
       <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, initialSource: patchDrawerSource, initialApplyMode: patchDrawerApplyMode, onClose: () => (isPatchDrawerOpen = false) }} />
+    {/if}
+    {#if replayModalMounted}
+      <LazyMount load={loadReplayCommitModal} name="The replay options dialog" props={{}} />
     {/if}
     <LeaderHud />
     <Tooltip />

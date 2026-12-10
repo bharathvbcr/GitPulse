@@ -15,7 +15,16 @@
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { repoStore } from "../stores/repoStore";
-import { askConfirm, askSelect, askText, type SelectPromptOption } from "../stores/modalStore";
+import { graphStore } from "../stores/graphStore";
+import {
+  askConfirm,
+  askReplayOptions,
+  askSelect,
+  askText,
+  type ReplayAction,
+  type ReplayParentOption,
+  type SelectPromptOption,
+} from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
 import { formatError } from "../ui/formatError";
@@ -51,6 +60,106 @@ export const RESET_MODE_OPTIONS: readonly SelectPromptOption[] = [
 
 function isResetMode(value: string): value is ResetMode {
   return value === "soft" || value === "mixed" || value === "keep" || value === "hard";
+}
+
+export interface ReplayCommitOptions {
+  /** Commit parent OIDs in Git's 1-based order; more than one opens the mainline picker. */
+  parentIds?: readonly string[];
+  /** Optional commit summary displayed in the merge-commit options dialog. */
+  summary?: string;
+  /** Stage the replay without creating a commit (`--no-commit`). */
+  noCommit?: boolean;
+}
+
+/**
+ * Resolves 1-based parent entries for a merge commit, attaching the commit
+ * summary when that parent is currently loaded in `graphStore.rows`.
+ */
+export function resolveReplayParents(parentIds: readonly string[]): ReplayParentOption[] {
+  const rows = get(graphStore).rows;
+  const summaries = new Map<string, string>();
+  for (const row of rows) {
+    if (row.summary) summaries.set(row.id, row.summary);
+  }
+  return parentIds.map((id, idx) => {
+    const summary = summaries.get(id);
+    return summary ? { index: idx + 1, id, summary } : { index: idx + 1, id };
+  });
+}
+
+async function replayCommit(
+  action: ReplayAction,
+  commitId: string,
+  options?: ReplayCommitOptions,
+): Promise<boolean> {
+  if (!commitId) return false;
+  // Capture the repository before any dialog opens so a tab switch cannot redirect the write.
+  const target = repoStore.captureTarget();
+  const parentIds = options?.parentIds ?? [];
+  let noCommit = options?.noCommit ?? false;
+  let mainline: number | undefined;
+
+  if (parentIds.length > 1) {
+    const choice = await askReplayOptions({
+      action,
+      commitId,
+      summary: options?.summary,
+      parents: resolveReplayParents(parentIds),
+      initialNoCommit: noCommit,
+    });
+    if (!choice) return false;
+    mainline = choice.mainline;
+    noCommit = choice.noCommit;
+  }
+
+  const outcome =
+    action === "cherry-pick"
+      ? await repoStore.cherryPick([commitId], noCommit, mainline, target)
+      : await repoStore.revertCommits([commitId], noCommit, mainline, target);
+
+  const fallback =
+    action === "cherry-pick"
+      ? "Couldn't cherry-pick the commit"
+      : "Couldn't revert the commit";
+  if (!reportFailure(outcome, fallback)) return false;
+
+  const short = shortHash(commitId);
+  if (action === "cherry-pick") {
+    toastStore.success(
+      noCommit
+        ? `Staged cherry-pick of ${short} without committing`
+        : `Cherry-picked ${short}`,
+    );
+  } else {
+    toastStore.success(
+      noCommit
+        ? `Staged revert of ${short} without committing`
+        : `Reverted ${short}`,
+    );
+  }
+  return true;
+}
+
+/**
+ * Cherry-picks `commitId` onto the current branch. Merge commits open the
+ * mainline parent picker; ordinary commits execute immediately.
+ */
+export async function cherryPickCommit(
+  commitId: string,
+  options?: ReplayCommitOptions,
+): Promise<boolean> {
+  return replayCommit("cherry-pick", commitId, options);
+}
+
+/**
+ * Reverts `commitId` on the current branch. Merge commits open the mainline
+ * parent picker; ordinary commits execute immediately.
+ */
+export async function revertCommit(
+  commitId: string,
+  options?: ReplayCommitOptions,
+): Promise<boolean> {
+  return replayCommit("revert", commitId, options);
 }
 
 /**

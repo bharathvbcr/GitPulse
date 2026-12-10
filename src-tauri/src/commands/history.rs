@@ -177,12 +177,14 @@ pub async fn cmd_cherry_pick(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit)?;
+        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit, mainline);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit, mainline)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -194,12 +196,14 @@ pub async fn cmd_revert(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    mainline: Option<u32>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("revert", &commits, no_commit);
-        let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
+        let argv = GitWriter::replay_argv("revert", &commits, no_commit, mainline);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = GitWriter::revert(&repo_path, &commits, no_commit, mainline)?;
         Ok(Guarded { policy, output })
     })
     .await

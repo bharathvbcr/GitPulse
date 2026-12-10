@@ -212,4 +212,12 @@ describe("CommitDetails single current commit", () => {
     expect(openTag).toContain("focus-visible:ring-inset");
     expect(openTag).toContain("focus-visible:ring-accent");
   });
+
+  it("exposes Cherry-pick and Revert actions in the details header using shared helpers and parent_ids", () => {
+    expect(source).toContain("details?.parent_ids ?? selectedCommit?.parent_ids ?? []");
+    expect(source).toContain("cherryPickCommit(selectedCommit.id,");
+    expect(source).toContain("revertCommit(selectedCommit.id,");
+    expect(source).toContain('aria-label="Cherry-pick this commit"');
+    expect(source).toContain('aria-label="Revert this commit"');
+  });
 });
