@@ -29,10 +29,13 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
         model: "claude-sonnet-4",
       },
     });
+    expect(body).toContain("<button");
+    expect(body).toContain('type="button"');
     expect(body).toContain('data-testid="agent-activity-spend-hud"');
     expect(body).toContain("190.0k tok");
     expect(body).toContain("85% ctx");
     expect(body).toContain('data-tone="warn"');
+    expect(read("LiveSpendHud.svelte")).toContain("openSpendBreakersSettings");
   });
 
   it("mounts LiveSpendHud in StatusBar, TerminalPanel, and RunActivity", () => {

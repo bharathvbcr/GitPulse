@@ -1,9 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  computeDailySnoozeUntilUtc,
   computeLiveSpendHud,
   formatCompactTokens,
   formatUsd,
   inferContextWindowTokens,
+  isDailyOverrideActive,
+  nextDailyOverrideExpiryDelayMs,
+  openSpendBreakersSettings,
+  SPEND_BREAKERS_SETTING_ID,
+  validateSpendCapInput,
   type SpendSummary,
 } from "./spendHud";
 
@@ -93,5 +99,84 @@ describe("spendHud", () => {
     });
     expect(hud.alertLevel).toBe("tripped");
     expect(hud.alertReason).toBe("Daily $25.00 cap reached");
+  });
+
+  it("validates USD cap inputs matching Rust validate_breaker_config bounds", () => {
+    expect(validateSpendCapInput("", "Daily USD cap")).toEqual({ value: null, error: null });
+    expect(validateSpendCapInput("   ", "Daily USD cap")).toEqual({ value: null, error: null });
+    expect(validateSpendCapInput("25.5", "Daily USD cap")).toEqual({ value: 25.5, error: null });
+    expect(validateSpendCapInput("100000", "Daily USD cap")).toEqual({ value: 100_000, error: null });
+
+    for (const invalid of ["0", "-5", "100000.01", "NaN", "Infinity", "abc"]) {
+      const res = validateSpendCapInput(invalid, "Daily USD cap");
+      expect(res.value, invalid).toBeNull();
+      expect(res.error, invalid).toContain("Daily USD cap must be greater than $0.00 and at most $100000.");
+    }
+  });
+
+  it("computes UTC snooze timestamps and evaluates active daily overrides", () => {
+    const now = Date.UTC(2026, 11, 10, 14, 30, 0);
+    const oneHour = computeDailySnoozeUntilUtc("1h", now);
+    expect(oneHour).toBe("2026-12-10T15:30:00.000Z");
+    const utcDay = computeDailySnoozeUntilUtc("utc_day", now);
+    expect(utcDay).toBe("2026-12-11T00:00:00.000Z");
+
+    expect(isDailyOverrideActive({ daily_override_until_utc: oneHour }, now)).toBe(true);
+    expect(isDailyOverrideActive({ daily_override_until_utc: oneHour }, now + 3_600_000)).toBe(false);
+    expect(isDailyOverrideActive({}, now)).toBe(false);
+    expect(isDailyOverrideActive({ daily_override_until_utc: "not-a-date" }, now)).toBe(false);
+
+    expect(nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: oneHour }, now)).toBe(3_600_250);
+    expect(nextDailyOverrideExpiryDelayMs({ daily_override_until_utc: oneHour }, now + 3_600_000)).toBeNull();
+    expect(nextDailyOverrideExpiryDelayMs({}, now)).toBeNull();
+  });
+
+  it("suppresses daily 80% warning while daily snooze is active and resumes warning after expiry", () => {
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0);
+    const until = new Date(now + 60_000).toISOString();
+    const summary: SpendSummary = {
+      repo_path: "/repo",
+      period_ym: "2026-12",
+      today_utc: "2026-12-10",
+      today_cost_usd: 22.0,
+      month_cost_usd: 22.0,
+      total_input_tokens: 100_000,
+      total_output_tokens: 20_000,
+      total_cache_read_tokens: 0,
+      total_cache_creation_tokens: 0,
+      sessions: [],
+      breakers: {
+        enabled: true,
+        daily_cap_usd: 25,
+        session_cap_usd: 5,
+        daily_override_until_utc: until,
+        waived_sessions: [],
+      },
+      breaker_status: {
+        armed: true,
+        tripped: false,
+        daily_tripped: false,
+        tripped_sessions: [],
+      },
+    };
+    expect(computeLiveSpendHud({ summary, nowMs: now }).alertLevel).toBe("ok");
+    expect(computeLiveSpendHud({ summary, nowMs: now + 60_001 }).alertLevel).toBe("warn");
+  });
+
+  it("dispatches waylode:open-settings targeting agents and spend-breakers", () => {
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("window", { dispatchEvent });
+    try {
+      openSpendBreakersSettings();
+      expect(dispatchEvent).toHaveBeenCalledOnce();
+      const event = dispatchEvent.mock.calls[0][0] as CustomEvent;
+      expect(event.type).toBe("waylode:open-settings");
+      expect(event.detail).toEqual({
+        section: "agents",
+        setting: SPEND_BREAKERS_SETTING_ID,
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
