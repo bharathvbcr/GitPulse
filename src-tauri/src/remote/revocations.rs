@@ -21,9 +21,9 @@
 
 use crate::remote::config::{probe_keychain_status, KeychainStatus};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub use waylode_protocol::crypto::{
-    issue_device_certificate, issue_revocation_list, verify_device_certificate,
+    issue_device_certificate, issue_revocation_list, sign_relay_request, verify_device_certificate,
     verify_revocation_list, RevocationPolicy,
 };
 pub use waylode_protocol::wire::{DeviceCertificate, DeviceKind, SignedRevocationList};
@@ -478,6 +478,10 @@ impl RevocationCache {
         self.current_version
     }
 
+    pub fn current_list(&self) -> Option<&SignedRevocationList> {
+        self.current_list.as_ref()
+    }
+
     /// Ingests a freshly fetched [`SignedRevocationList`] via
     /// `waylode_protocol::crypto::verify_revocation_list`, enforcing strict
     /// Ed25519 verification, monotonic version progression, and expiry bounds.
@@ -551,4 +555,105 @@ impl RevocationCache {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
     }
+}
+
+/// Converts a relay WebSocket or HTTP base URL to its corresponding HTTP(S)
+/// origin, refusing cleartext schemes for non-loopback hosts.
+pub fn relay_http_base_url(relay_ws_url: &str) -> Result<String, String> {
+    let trimmed = relay_ws_url.trim().trim_end_matches('/');
+    let mut parsed =
+        url::Url::parse(trimmed).map_err(|e| format!("invalid relay url {relay_ws_url:?}: {e}"))?;
+    let host_is_loopback = parsed
+        .host_str()
+        .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"));
+    match parsed.scheme() {
+        "wss" => {
+            parsed
+                .set_scheme("https")
+                .map_err(|_| "failed converting wss scheme to https".to_string())?;
+        }
+        "https" => {}
+        "ws" => {
+            if !host_is_loopback {
+                return Err(format!(
+                    "refusing cleartext relay scheme for non-loopback host {:?}",
+                    parsed.host_str().unwrap_or("")
+                ));
+            }
+            parsed
+                .set_scheme("http")
+                .map_err(|_| "failed converting ws scheme to http".to_string())?;
+        }
+        "http" => {
+            if !host_is_loopback {
+                return Err(format!(
+                    "refusing cleartext http relay url for non-loopback host {:?}",
+                    parsed.host_str().unwrap_or("")
+                ));
+            }
+        }
+        other => {
+            return Err(format!("unsupported relay scheme {other:?}"));
+        }
+    }
+    parsed.set_path("");
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn revocation_http_client() -> Result<reqwest::Client, String> {
+    let tls = crate::remote::tunnel::relay_tls_client_config()?;
+    reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("build revocation http client: {e}"))
+}
+
+/// Fetches the Account `IdentityKey`-signed [`SignedRevocationList`] from the
+/// relay's `GET /v1/identity/revocations` endpoint using Ed25519 device request
+/// signing (`sign_relay_request`).
+pub async fn fetch_revocation_list_from_relay(
+    relay_ws_url: &str,
+    host_device_id: &str,
+    host_ed25519_seed: &[u8; 32],
+) -> Result<SignedRevocationList, String> {
+    let http_base = relay_http_base_url(relay_ws_url)?;
+    let path = "/v1/identity/revocations";
+    let full_url = format!("{http_base}{path}");
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let headers = sign_relay_request(host_device_id, host_ed25519_seed, "GET", path, now_ms, &[])
+        .map_err(|e| format!("sign GET {path}: {e}"))?;
+
+    let client = revocation_http_client()?;
+    let mut req = client.get(&full_url);
+    for (name, value) in headers.pairs() {
+        req = req.header(name, value);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {full_url} failed: {e}"))?;
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read GET {full_url} body: {e}"))?;
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes);
+        return Err(format!(
+            "GET {path} returned HTTP {}: {}",
+            status.as_u16(),
+            preview.trim()
+        ));
+    }
+    serde_json::from_slice::<SignedRevocationList>(&bytes)
+        .map_err(|e| format!("decode SignedRevocationList from {path}: {e}"))
 }

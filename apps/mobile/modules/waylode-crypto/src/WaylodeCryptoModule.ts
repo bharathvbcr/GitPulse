@@ -16,6 +16,7 @@ import {
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
   type VerifyApprovalDecisionParams,
+  type VerifyRevocationListParams,
 } from "./WaylodeCrypto.types";
 
 let injectedBindingForTests: NativeWaylodeCryptoBinding | null = null;
@@ -247,6 +248,54 @@ export const WaylodeCrypto = {
     const parsed = JSON.parse(params.decision_json) as unknown;
     assertValidSignedApprovalDecision(parsed);
     return resolveNativeBinding().verifyApprovalDecision(params);
+  },
+
+  async verifyRevocationList(params: VerifyRevocationListParams): Promise<number> {
+    if (!params.revocations_json || params.revocations_json.trim().length === 0) {
+      throw new Error("Fail-closed: revocations_json must be non-empty.");
+    }
+    if (!Number.isInteger(params.min_revocation_version) || params.min_revocation_version < 0) {
+      throw new Error("Fail-closed: min_revocation_version must be a non-negative integer.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.verifyRevocationList !== "function") {
+      throw new Error("Fail-closed: Native verifyRevocationList unavailable in this build.");
+    }
+    const verifiedVersion = await binding.verifyRevocationList(params);
+    if (!Number.isInteger(verifiedVersion) || verifiedVersion < params.min_revocation_version) {
+      throw new Error(
+        `Fail-closed: Verified revocation list version (${String(verifiedVersion)}) regressed below minimum (${params.min_revocation_version}).`,
+      );
+    }
+    return verifiedVersion;
+  },
+
+  async getMinRevocationVersion(accountKey: string): Promise<number> {
+    const trimmed = accountKey.trim();
+    if (!trimmed) {
+      throw new Error("Fail-closed: accountKey must be non-empty.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.getMinRevocationVersion !== "function") {
+      return 0;
+    }
+    const value = await binding.getMinRevocationVersion(trimmed);
+    return Number.isInteger(value) && value >= 0 ? value : 0;
+  },
+
+  async setMinRevocationVersion(accountKey: string, version: number): Promise<void> {
+    const trimmed = accountKey.trim();
+    if (!trimmed) {
+      throw new Error("Fail-closed: accountKey must be non-empty.");
+    }
+    if (!Number.isInteger(version) || version < 0) {
+      throw new Error("Fail-closed: min_revocation_version must be a non-negative integer.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.setMinRevocationVersion !== "function") {
+      return;
+    }
+    await binding.setMinRevocationVersion(trimmed, version);
   },
 
   /**

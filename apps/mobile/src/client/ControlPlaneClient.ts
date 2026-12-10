@@ -1,4 +1,8 @@
 import {
+  WaylodeCrypto,
+  type VerifyRevocationListParams,
+} from "@waylode/crypto";
+import {
   computeReconnectDelayMs as coreComputeReconnectDelayMs,
   RECONNECT_MAX_MS,
   RECONNECT_MIN_MS,
@@ -15,12 +19,17 @@ import {
   type PtyConsentGrant,
   type SessionSnapshot,
   type SignedApprovalDecision,
+  type SignedRevocationList,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
 import { assertSecureRelayUrl } from "./noiseRelayTransport";
+import {
+  createSecureRevocationVersionStore,
+  type RevocationVersionStore,
+} from "./revocationStore";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
@@ -71,7 +80,10 @@ export interface ControlPlaneTransport {
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
+  readonly accountKey?: string;
   readonly transport: ControlPlaneTransport;
+  readonly revocationVersionStore?: RevocationVersionStore;
+  readonly verifyRevocationList?: (params: VerifyRevocationListParams) => Promise<number>;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -147,11 +159,17 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private revocationQueue: Promise<void> = Promise.resolve();
 
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly revocationVersionStore: RevocationVersionStore;
+  private readonly verifyRevocationListFn: (
+    params: VerifyRevocationListParams,
+  ) => Promise<number>;
+  private readonly accountKey: string;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +186,20 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.revocationVersionStore =
+      options.revocationVersionStore ?? createSecureRevocationVersionStore();
+    this.verifyRevocationListFn =
+      options.verifyRevocationList ??
+      ((params) => WaylodeCrypto.verifyRevocationList(params));
+    this.accountKey = options.accountKey ?? `device:${options.deviceId}`;
+  }
+
+  /**
+   * Awaits completion of any in-flight cryptographic `revocation_list_update`
+   * verification queued by `applyEvent`.
+   */
+  flushPendingRevocationChecks(): Promise<void> {
+    return this.revocationQueue;
   }
 
   getState(): ControlPlaneState {
@@ -555,18 +587,7 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
-        if (revokedSet.has(this.options.deviceId)) {
-          this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
-          );
-        } else {
-          this.setState({
-            pairedDevices: this.state.pairedDevices.map((d) =>
-              revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
-            ),
-          });
-        }
+        this.enqueueRevocationListUpdate(event.revocation_list);
         break;
       }
 
@@ -590,6 +611,86 @@ export class ControlPlaneClient {
     if (parsed && typeof parsed === "object" && "type" in parsed) {
       this.applyEvent(parsed as ControlPlaneEvent);
     }
+  }
+
+  private enqueueRevocationListUpdate(list: SignedRevocationList): void {
+    this.revocationQueue = this.revocationQueue.then(async () => {
+      if (
+        !list ||
+        typeof list !== "object" ||
+        typeof list.version !== "number" ||
+        !Number.isInteger(list.version) ||
+        list.version < 0 ||
+        typeof list.issued_at !== "number" ||
+        typeof list.expires_at !== "number" ||
+        !Array.isArray(list.revoked_device_ids) ||
+        typeof list.identity_sig_b64 !== "string" ||
+        list.identity_sig_b64.trim().length === 0
+      ) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Unverified Revocation Update Rejected",
+          message:
+            "Rejected malformed or unsigned SignedRevocationList push (fail-closed).",
+        });
+        return;
+      }
+
+      const nowSec = Math.floor(this.now() / 1000);
+      if (nowSec >= list.expires_at) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Expired Revocation Update Rejected",
+          message: `Rejected expired SignedRevocationList v${list.version} (fail-closed).`,
+        });
+        return;
+      }
+
+      try {
+        const minVersion = await this.revocationVersionStore.getMinVersion(this.accountKey);
+        if (list.version < minVersion) {
+          throw new Error(
+            `SignedRevocationList version rollback (got ${list.version}, min ${minVersion}).`,
+          );
+        }
+        const verifiedVersion = await this.verifyRevocationListFn({
+          revocations_json: JSON.stringify(list),
+          min_revocation_version: minVersion,
+          now_sec: nowSec,
+        });
+        if (!Number.isInteger(verifiedVersion) || verifiedVersion < minVersion) {
+          throw new Error(
+            `Verified revocation version (${String(verifiedVersion)}) below minimum (${minVersion}).`,
+          );
+        }
+        await this.revocationVersionStore.advanceMinVersion(this.accountKey, verifiedVersion);
+      } catch (err) {
+        this.pushBanner({
+          severity: "error",
+          kind: "revoked",
+          title: "Unverified Revocation Update Rejected",
+          message: `Rejected revocation_list_update (fail-closed): ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+        return;
+      }
+
+      const revokedSet = new Set(list.revoked_device_ids);
+      if (revokedSet.has(this.options.deviceId)) {
+        this.handleRevocationOrDowngrade(
+          `This device was revoked (SignedRevocationList v${list.version}).`,
+        );
+      } else {
+        this.setState({
+          pairedDevices: this.state.pairedDevices.map((d) =>
+            revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
+          ),
+        });
+      }
+    });
   }
 
   private handleRevocationOrDowngrade(reason: string): void {

@@ -14,6 +14,7 @@ import {
   createNoiseRelayTransport,
   type PairedRelayHost,
 } from "../client/noiseRelayTransport";
+import { createSecureRevocationVersionStore } from "../client/revocationStore";
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -77,6 +78,10 @@ export function ControlPlaneProvider({
 
   pairedHostRef.current = pairedHost;
 
+  const revocationVersionStore = useMemo(() => createSecureRevocationVersionStore(), []);
+
+  const accountKey = pairedHost?.accountId ?? (pairedHost ? `host:${pairedHost.hostId}` : undefined);
+
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
@@ -84,8 +89,12 @@ export function ControlPlaneProvider({
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
+        getAccountKey: () =>
+          pairedHostRef.current?.accountId ??
+          (pairedHostRef.current ? `host:${pairedHostRef.current.hostId}` : `device:${deviceIdRef.current}`),
+        revocationVersionStore,
       }),
-    [relayWsBaseUrl],
+    [relayWsBaseUrl, revocationVersionStore],
   );
 
   const client = useMemo(
@@ -93,9 +102,11 @@ export function ControlPlaneProvider({
       new ControlPlaneClient({
         relayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
+        accountKey,
         transport: relayTransport,
+        revocationVersionStore,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [relayWsBaseUrl, deviceKeys?.device_id, accountKey, relayTransport, revocationVersionStore],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
