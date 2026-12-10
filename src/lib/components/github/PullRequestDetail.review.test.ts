@@ -83,5 +83,83 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-pending-review-banner"');
+    expect(prSource).toContain('data-testid="pr-finish-pending-review"');
+    expect(prSource).toContain('data-testid="pr-discard-pending-review"');
+    expect(prSource).toContain('data-testid="pr-pending-review-verdict"');
+  });
+
+  it("renders remote GitHub threads and pending badges separately from local agent notes", () => {
+    reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Private agent refactor note",
+    });
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        remoteComments: [
+          {
+            id: 101,
+            review_id: 500,
+            in_reply_to_id: null,
+            path: "src/auth.ts",
+            line: 11,
+            start_line: null,
+            side: "RIGHT",
+            body: "Published GitHub thread",
+            author: "alice",
+            created_at: "2026-12-01T10:00:00Z",
+            updated_at: "2026-12-01T10:00:00Z",
+            html_url: "https://github.com/acme/gitpulse/pull/42#discussion_r101",
+            is_pending: false,
+          },
+          {
+            id: 202,
+            review_id: 777,
+            in_reply_to_id: null,
+            path: "src/auth.ts",
+            line: 11,
+            start_line: null,
+            side: "RIGHT",
+            body: "Draft pending GitHub comment",
+            author: "bob",
+            created_at: "2026-12-01T11:00:00Z",
+            updated_at: "2026-12-01T11:00:00Z",
+            html_url: "https://github.com/acme/gitpulse/pull/42#discussion_r202",
+            is_pending: true,
+          },
+        ],
+        hasPendingReview: true,
+        onAddComment: () => {},
+        onRemoveComment: () => {},
+        onPostSingleComment: () => true,
+        onAddPendingReviewComment: () => true,
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-remote-comment"');
+    expect(body).toContain("@alice");
+    expect(body).toContain("Published GitHub thread");
+    expect(body).toContain("@bob");
+    expect(body).toContain("Draft pending GitHub comment");
+    expect(body).toContain('data-testid="unified-remote-comment-pending"');
+    expect(body).toContain("Pending");
+    expect(body).toContain('data-testid="unified-inline-comment"');
+    expect(body).toContain("Agent note");
+    expect(body).toContain("Private agent refactor note");
+    expect(body).toContain('data-testid="unified-file-remote-comment-count"');
+    expect(body).toContain("2 GitHub comments");
+
+    const patchViewSource = readFileSync(new URL("../UnifiedPatchView.svelte", import.meta.url), "utf8");
+    expect(patchViewSource).toContain('data-testid="unified-composer-post-single"');
+    expect(patchViewSource).toContain('data-testid="unified-composer-pending-review"');
+    expect(patchViewSource).toContain('data-testid="unified-composer-save-agent"');
   });
 });

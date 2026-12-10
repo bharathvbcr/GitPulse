@@ -235,6 +235,49 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** GitHub diff side for inline pull request review comments. */
+export type PrDiffSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/pr_reviews.rs. */
+export interface PullRequestReviewComment {
+  id: number;
+  review_id: number | null;
+  in_reply_to_id: number | null;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  side: string;
+  body: string;
+  author: string;
+  created_at: string;
+  updated_at: string;
+  html_url: string;
+  is_pending: boolean;
+}
+
+/** Mirrors `PendingPullRequestReview` in src-tauri/src/github/pr_reviews.rs. */
+export interface PendingPullRequestReview {
+  id: number;
+  node_id: string;
+  author: string;
+  body: string;
+  commit_id: string;
+  comment_count: number;
+}
+
+/** Mirrors `PullRequestReviewState` in src-tauri/src/github/pr_reviews.rs. */
+export interface PullRequestReviewState {
+  number: number;
+  comments: PullRequestReviewComment[];
+  pending_review: PendingPullRequestReview | null;
+}
+
+/** Mirrors `PendingReviewMutationResult` in src-tauri/src/github/pr_reviews.rs. */
+export interface PendingReviewMutationResult {
+  review_id: number;
+  created_review: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

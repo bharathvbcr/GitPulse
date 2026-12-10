@@ -9,6 +9,7 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_reviews;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -2260,7 +2261,7 @@ fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
 /// The body rule every text payload sent to GitHub shares: at most 64 KiB,
 /// no bidi overrides, and no control characters other than the newlines and
 /// tabs markdown uses.
-fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
+pub(crate) fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     if body.len() > 64 * 1024 {
         return Err(format!("{subject} body exceeds the 64 KiB limit"));
     }

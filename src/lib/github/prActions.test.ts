@@ -1,8 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  describeDiscardPendingPrReview,
+  describePendingPrComment,
   describePrAction,
   describePrWorktree,
+  describeSinglePrComment,
+  describeSubmitPendingPrReview,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
@@ -159,5 +163,58 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("live inline comments and pending review confirmations", () => {
+  const commentParams = {
+    number: 7,
+    commitId: pr.head_oid,
+    path: "src/auth.ts",
+    line: 11,
+    side: "RIGHT" as const,
+    body: "Fix typo here",
+  };
+
+  it("describes single comment publication with target line, commit, and repo slug", () => {
+    const confirmation = describeSinglePrComment(commentParams, "acme/gitpulse", pr);
+    expect(confirmation.title).toBe("Post Single Comment");
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("src/auth.ts:11");
+    expect(confirmation.message).toContain("ccccccc");
+    expect(confirmation.message).toContain("Fix typo here");
+    expect(confirmation.message).toContain("published immediately on GitHub (acme/gitpulse)");
+  });
+
+  it("distinguishes starting a pending review from adding to an active one", () => {
+    const start = describePendingPrComment(commentParams, "acme/gitpulse", false, pr);
+    expect(start.title).toBe("Start Pending Review");
+    expect(start.confirmLabel).toBe("Start Review");
+    expect(start.message).toContain("Start a pending GitHub review");
+
+    const append = describePendingPrComment(commentParams, "acme/gitpulse", true, pr);
+    expect(append.title).toBe("Add to Pending Review");
+    expect(append.confirmLabel).toBe("Add to Review");
+    expect(append.message).toContain("Add this comment to your pending review");
+  });
+
+  it("describes submitting and discarding a pending review", () => {
+    const submit = describeSubmitPendingPrReview(
+      { number: 7, reviewId: 99, verdict: "approve", body: "LGTM", commentCount: 2 },
+      "acme/gitpulse",
+      pr,
+    );
+    expect(submit.destructive).toBe(false);
+    expect(submit.message).toContain("Includes 2 pending inline comments.");
+    expect(submit.message).toContain("LGTM");
+
+    const discard = describeDiscardPendingPrReview(
+      { number: 7, reviewId: 99, commentCount: 2 },
+      "acme/gitpulse",
+      pr,
+    );
+    expect(discard.destructive).toBe(true);
+    expect(discard.message).toContain("2 draft comments");
+    expect(discard.message).toContain("cannot be undone");
   });
 });

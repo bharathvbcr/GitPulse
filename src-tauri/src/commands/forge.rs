@@ -198,6 +198,197 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches remote PR inline review comments and detects any active `PENDING`
+/// review owned by the signed-in user. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_state(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::pr_reviews::PullRequestReviewState, IpcError> {
+    off_thread(move || {
+        crate::github::pr_reviews::fetch_pull_request_review_state(&repo_path, number)
+    })
+    .await
+}
+
+/// Publishes one inline pull request review comment immediately via `gh api`
+/// (`POST /repos/{owner}/{repo}/pulls/{number}/comments`), staging the JSON
+/// payload in a private temporary file and gating the exact argv first.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_post_comment(
+    repo_path: String,
+    number: u64,
+    commit_id: String,
+    path: String,
+    line: u64,
+    side: String,
+    body: String,
+) -> Result<Guarded<crate::github::pr_reviews::PullRequestReviewComment>, IpcError> {
+    off_thread(move || {
+        let normalized_side = crate::github::pr_reviews::validate_line_comment(
+            number, &commit_id, &path, line, &side, &body,
+        )?;
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let payload = crate::github::pr_reviews::single_comment_payload(
+            &commit_id,
+            &path,
+            line,
+            normalized_side,
+            &body,
+        );
+        let staged = crate::github::pr_reviews::JsonPayloadFile::create(&payload)?;
+        let argv =
+            crate::github::pr_reviews::post_single_comment_argv(&remote, number, staged.path());
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let stdout = crate::github::pr_reviews::run_gh_api_mutation(&repo_path, &argv)?;
+        let output = crate::github::pr_reviews::parse_single_comment(&stdout)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Starts a server-side `PENDING` review or appends a comment thread to the
+/// authenticated user's existing `PENDING` review so GitHub never rejects a
+/// duplicate pending review with HTTP 422.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_add_pending_comment(
+    repo_path: String,
+    number: u64,
+    commit_id: String,
+    path: String,
+    line: u64,
+    side: String,
+    body: String,
+) -> Result<Guarded<crate::github::pr_reviews::PendingReviewMutationResult>, IpcError> {
+    off_thread(move || {
+        let normalized_side = crate::github::pr_reviews::validate_line_comment(
+            number, &commit_id, &path, line, &side, &body,
+        )?;
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let existing =
+            crate::github::pr_reviews::detect_pending_review(&repo_path, &remote, number)?;
+        if let Some(pending) = existing {
+            if pending.node_id.trim().is_empty() {
+                return Err(
+                    "Active pending review is missing a GraphQL node_id; refresh and try again"
+                        .to_string()
+                        .into(),
+                );
+            }
+            let payload = crate::github::pr_reviews::add_pending_thread_payload(
+                &pending.node_id,
+                &path,
+                line,
+                normalized_side,
+                &body,
+            );
+            let staged = crate::github::pr_reviews::JsonPayloadFile::create(&payload)?;
+            let argv =
+                crate::github::pr_reviews::add_pending_review_thread_argv(&remote, staged.path());
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let stdout = crate::github::pr_reviews::run_gh_api_mutation(&repo_path, &argv)?;
+            crate::github::pr_reviews::verify_graphql_response(&stdout)?;
+            Ok(Guarded {
+                policy,
+                output: crate::github::pr_reviews::PendingReviewMutationResult {
+                    review_id: pending.id,
+                    created_review: false,
+                },
+            })
+        } else {
+            let payload = crate::github::pr_reviews::start_pending_review_payload(
+                &commit_id,
+                &path,
+                line,
+                normalized_side,
+                &body,
+            );
+            let staged = crate::github::pr_reviews::JsonPayloadFile::create(&payload)?;
+            let argv = crate::github::pr_reviews::start_pending_review_argv(
+                &remote,
+                number,
+                staged.path(),
+            );
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let stdout = crate::github::pr_reviews::run_gh_api_mutation(&repo_path, &argv)?;
+            let review_id = crate::github::pr_reviews::parse_created_review_id(&stdout)?;
+            Ok(Guarded {
+                policy,
+                output: crate::github::pr_reviews::PendingReviewMutationResult {
+                    review_id,
+                    created_review: true,
+                },
+            })
+        }
+    })
+    .await
+}
+
+/// Submits an active `PENDING` review (`POST .../reviews/{review_id}/events`)
+/// with the chosen verdict and optional summary body.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_pending_review(
+    repo_path: String,
+    number: u64,
+    review_id: u64,
+    verdict: crate::github::PrReviewVerdict,
+    body: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::github::pr_reviews::validate_pr_number(number)?;
+        crate::github::pr_reviews::validate_review_id(review_id)?;
+        crate::github::validate_gh_body("Review", &body)?;
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let payload = crate::github::pr_reviews::submit_pending_review_payload(verdict, &body);
+        let staged = crate::github::pr_reviews::JsonPayloadFile::create(&payload)?;
+        let argv = crate::github::pr_reviews::submit_pending_review_argv(
+            &remote,
+            number,
+            review_id,
+            staged.path(),
+        );
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let _stdout = crate::github::pr_reviews::run_gh_api_mutation(&repo_path, &argv)?;
+        Ok(Guarded {
+            policy,
+            output: format!("Submitted pending review on #{number}."),
+        })
+    })
+    .await
+}
+
+/// Discards an active `PENDING` review (`DELETE .../reviews/{review_id}`).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_discard_pending_review(
+    repo_path: String,
+    number: u64,
+    review_id: u64,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::github::pr_reviews::validate_pr_number(number)?;
+        crate::github::pr_reviews::validate_review_id(review_id)?;
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv =
+            crate::github::pr_reviews::discard_pending_review_argv(&remote, number, review_id);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let _stdout = crate::github::pr_reviews::run_gh_api_mutation(&repo_path, &argv)?;
+        Ok(Guarded {
+            policy,
+            output: format!("Discarded pending review on #{number}."),
+        })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
