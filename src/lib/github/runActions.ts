@@ -11,6 +11,13 @@ export function canRerunRun(run: Pick<WorkflowRunInfo, "status">): boolean {
   return run.status.toLowerCase() === "completed";
 }
 
+/** Whether a workflow run settled in a failed state and can show failure logs. */
+export function isFailedRun(run: Pick<WorkflowRunInfo, "outcome" | "conclusion">): boolean {
+  if (run.outcome === "failed") return true;
+  const conclusion = (run.conclusion ?? "").trim().toLowerCase();
+  return conclusion === "failure" || conclusion === "timed_out" || conclusion === "startup_failure";
+}
+
 /**
  * An in-flight run can be cancelled (`gh run cancel`). Queued and waiting
  * count: both occupy the pipeline — `waiting` sits behind deployment

@@ -30,6 +30,18 @@
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+  import {
+    checkVerdictLabel,
+    dispatchPromptToAgent,
+    formatPrFeedbackForAgent,
+    isCheckFailing,
+    isCheckPassing,
+    primaryPrReviews,
+    reviewStateLabel,
+  } from "../../github/agentHandoff";
+  import { openExternal } from "../../desktop/openExternal";
+  import { ExternalLink } from "@lucide/svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -181,6 +193,56 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const displayedReviews = $derived(detail ? primaryPrReviews(detail) : []);
+  const selectedChecks = new SvelteSet<number>();
+  const selectedReviews = new SvelteSet<number>();
+  const selectedComments = new SvelteSet<number>();
+
+  let seededSelectionKey = "";
+
+  $effect(() => {
+    if (!detail) return;
+    const key = `${repoPath}:${detail.number}:${detail.head_oid}:${detail.checks.length}:${displayedReviews.length}:${detail.comments.length}`;
+    if (key === seededSelectionKey) return;
+    seededSelectionKey = key;
+    selectedChecks.clear();
+    selectedReviews.clear();
+    selectedComments.clear();
+    detail.checks.forEach((check, idx) => {
+      if (isCheckFailing(check)) selectedChecks.add(idx);
+    });
+    displayedReviews.forEach((rev, idx) => {
+      if (rev.state.toUpperCase() === "CHANGES_REQUESTED" || rev.body.trim().length > 0) {
+        selectedReviews.add(idx);
+      }
+    });
+    detail.comments.forEach((comment, idx) => {
+      if (comment.body.trim().length > 0) selectedComments.add(idx);
+    });
+  });
+
+  function toggleSetIndex(set: SvelteSet<number>, idx: number, checked: boolean) {
+    if (checked) set.add(idx);
+    else set.delete(idx);
+  }
+
+  function clearAllSelectedFeedback() {
+    selectedChecks.clear();
+    selectedReviews.clear();
+    selectedComments.clear();
+    reviewCommentsStore.clearScope(reviewScopeKey);
+  }
+
+  const selectedRemoteCount = $derived(
+    selectedChecks.size + selectedReviews.size + selectedComments.size,
+  );
+  const totalSelectedFeedbackCount = $derived(selectedRemoteCount + prComments.length);
+  const hasRemoteFeedbackItems = $derived(
+    Boolean(
+      detail &&
+        (detail.checks.length > 0 || displayedReviews.length > 0 || detail.comments.length > 0),
+    ),
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -191,27 +253,59 @@
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
-    if (prComments.length === 0 || sendingComments) return;
+    if (totalSelectedFeedbackCount === 0 || sendingComments) return;
     sendingComments = true;
     try {
-      const res = await dispatchReviewCommentsToAgent(
-        prComments,
-        { target, checkout: repoPath, prNumber: number },
-        {
-          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
-        },
-      );
+      const deps = {
+        sendToTerminal: (text: string, checkout?: string) => sendToAgentFromPage(text, checkout),
+        sendToMavi: (text: string) => composeMaviThread(text),
+      };
+      const res =
+        selectedRemoteCount > 0 && detail
+          ? await dispatchPromptToAgent(
+              formatPrFeedbackForAgent({
+                prNumber: number,
+                prTitle: detail.title,
+                headRef: detail.head_ref,
+                baseRef: detail.base_ref,
+                checks: detail.checks.filter((_, idx) => selectedChecks.has(idx)),
+                reviews: displayedReviews.filter((_, idx) => selectedReviews.has(idx)),
+                comments: detail.comments.filter((_, idx) => selectedComments.has(idx)),
+                localComments: prComments,
+              }),
+              { target, checkout: repoPath },
+              deps,
+            )
+          : await dispatchReviewCommentsToAgent(
+              prComments,
+              { target, checkout: repoPath, prNumber: number },
+              deps,
+            );
       if (res.sent) {
+        const count = totalSelectedFeedbackCount;
+        const noun = selectedRemoteCount > 0 ? "feedback item" : "review comment";
         toastStore.success(
           target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
+            ? `Opened Mavi composer with ${count} ${noun}${count === 1 ? "" : "s"}.`
+            : `Sent ${count} ${noun}${count === 1 ? "" : "s"} to agent.`,
         );
       }
     } finally {
       sendingComments = false;
     }
+  }
+
+  function checkToneClass(check: PullRequestDetail["checks"][number]): string {
+    if (isCheckFailing(check)) return "text-danger";
+    if (isCheckPassing(check)) return "text-ok";
+    return "text-warn";
+  }
+
+  function reviewChipTone(state: string): "ok" | "danger" | "neutral" {
+    const upper = state.toUpperCase();
+    if (upper === "APPROVED") return "ok";
+    if (upper === "CHANGES_REQUESTED") return "danger";
+    return "neutral";
   }
 
   async function loadDiff(force = false) {
@@ -326,10 +420,16 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
-        {#if prComments.length > 0}
+        {#if totalSelectedFeedbackCount > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              {#if selectedRemoteCount > 0 && prComments.length > 0}
+                {selectedRemoteCount} remote + {prComments.length} local selected
+              {:else if selectedRemoteCount > 0}
+                {selectedRemoteCount} remote item{selectedRemoteCount === 1 ? "" : "s"} selected
+              {:else}
+                {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              {/if}
             </span>
             <button
               type="button"
@@ -340,7 +440,7 @@
               data-testid="pr-send-review-comments"
               onclick={() => void sendPrCommentsToAgent("terminal")}
             >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              Send {totalSelectedFeedbackCount} {selectedRemoteCount > 0 ? "item" : "review comment"}{totalSelectedFeedbackCount === 1 ? "" : "s"} to agent
             </button>
             <button
               type="button"
@@ -357,7 +457,7 @@
               class="gp-btn ml-auto"
               data-variant="ghost"
               data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              onclick={clearAllSelectedFeedback}
             >
               Clear
             </button>
@@ -381,6 +481,160 @@
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
+    {/if}
+
+    {#if hasRemoteFeedbackItems || prComments.length > 0}
+      <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-remote-handoff-bar">
+        <span class="gp-chip" data-tone="accent" data-testid="pr-remote-handoff-count">
+          {#if totalSelectedFeedbackCount > 0}
+            {totalSelectedFeedbackCount} selected for handoff
+          {:else}
+            Select checks, reviews, or comments to hand off
+          {/if}
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={sendingComments || totalSelectedFeedbackCount === 0}
+          data-testid="pr-overview-send-agent"
+          onclick={() => void sendPrCommentsToAgent("terminal")}
+        >
+          Send to agent
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={sendingComments || totalSelectedFeedbackCount === 0}
+          data-testid="pr-overview-send-mavi"
+          onclick={() => void sendPrCommentsToAgent("mavi")}
+        >
+          Send to Mavi
+        </button>
+        {#if totalSelectedFeedbackCount > 0}
+          <button
+            type="button"
+            class="gp-btn ml-auto"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={clearAllSelectedFeedback}
+          >
+            Clear
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    {#if detail.checks.length > 0}
+      <div class="space-y-1.5" data-testid="pr-checks-list">
+        <div class="gp-label">Checks ({detail.checks.length})</div>
+        <div class="space-y-1">
+          {#each detail.checks as check, idx (`${check.name}:${check.workflow_name}:${idx}`)}
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-edge bg-surface/60 px-2.5 py-1.5">
+              <label class="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                <Checkbox
+                  ariaLabel={`Include check ${check.name}`}
+                  checked={selectedChecks.has(idx)}
+                  onchange={(next) => toggleSetIndex(selectedChecks, idx, next)}
+                />
+                <span class="truncate text-textPrimary font-mono text-meta">{check.name}</span>
+                {#if check.workflow_name}
+                  <span class="text-micro text-textMuted truncate">· {check.workflow_name}</span>
+                {/if}
+              </label>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span class="font-mono text-micro {checkToneClass(check)}">{checkVerdictLabel(check)}</span>
+                {#if check.details_url}
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    title="Open check details on GitHub"
+                    aria-label={`Open ${check.name} on GitHub`}
+                    onclick={() => void openExternal(check.details_url)}
+                  >
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    {#if displayedReviews.length > 0}
+      <div class="space-y-1.5" data-testid="pr-reviews-list">
+        <div class="gp-label">Reviews ({displayedReviews.length})</div>
+        <div class="space-y-1.5">
+          {#each displayedReviews as rev, idx (`${rev.author}:${rev.submitted_at}:${idx}`)}
+            <div class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2 space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label class="flex items-center gap-2 min-w-0 cursor-pointer">
+                  <Checkbox
+                    ariaLabel={`Include review by ${rev.author || "unknown"}`}
+                    checked={selectedReviews.has(idx)}
+                    onchange={(next) => toggleSetIndex(selectedReviews, idx, next)}
+                  />
+                  <span class="font-mono text-meta text-textPrimary truncate">@{rev.author || "unknown"}</span>
+                  <span class="gp-chip" data-tone={reviewChipTone(rev.state)}>{reviewStateLabel(rev.state)}</span>
+                </label>
+                {#if rev.url}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    title="Open review on GitHub"
+                    aria-label={`Open review by ${rev.author || "unknown"} on GitHub`}
+                    onclick={() => void openExternal(rev.url)}
+                  >
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+              {#if rev.body.trim()}
+                <div class="pl-6 max-h-32 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{rev.body}</div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    {#if detail.comments.length > 0}
+      <div class="space-y-1.5" data-testid="pr-comments-list">
+        <div class="gp-label">Comments ({detail.comments.length})</div>
+        <div class="space-y-1.5">
+          {#each detail.comments as comment, idx (`${comment.author}:${comment.created_at}:${idx}`)}
+            <div class="rounded-lg border border-edge bg-surface/60 px-2.5 py-2 space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label class="flex items-center gap-2 min-w-0 cursor-pointer">
+                  <Checkbox
+                    ariaLabel={`Include comment by ${comment.author || "unknown"}`}
+                    checked={selectedComments.has(idx)}
+                    onchange={(next) => toggleSetIndex(selectedComments, idx, next)}
+                  />
+                  <span class="font-mono text-meta text-textPrimary truncate">@{comment.author || "unknown"}</span>
+                </label>
+                {#if comment.url}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    title="Open comment on GitHub"
+                    aria-label={`Open comment by ${comment.author || "unknown"} on GitHub`}
+                    onclick={() => void openExternal(comment.url)}
+                  >
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+              {#if comment.body.trim()}
+                <div class="pl-6 max-h-32 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{comment.body}</div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </div>
     {/if}
 
     <div class="flex flex-wrap gap-1.5">

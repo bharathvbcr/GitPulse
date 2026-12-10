@@ -2795,6 +2795,35 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One status check or check run on a pull request from `statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub details_url: String,
+    pub workflow_name: String,
+}
+
+/// One teammate review on a pull request (`reviews` / `latestReviews`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReview {
+    pub author: String,
+    pub state: String,
+    pub body: String,
+    pub submitted_at: String,
+    pub url: String,
+}
+
+/// One conversation comment on a pull request (`comments`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,10 +2852,40 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    pub checks: Vec<PullRequestCheck>,
+    pub reviews: Vec<PullRequestReview>,
+    pub latest_reviews: Vec<PullRequestReview>,
+    pub comments: Vec<PullRequestComment>,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+/// Upper bound per remote PR review or comment body after sanitization.
+pub const PR_FEEDBACK_ITEM_MAX_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct GhPrReviewItem {
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "submittedAt", default)]
+    submitted_at: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommentItem {
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2918,12 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    comments: Vec<GhPrCommentItem>,
+    #[serde(default)]
+    reviews: Vec<GhPrReviewItem>,
+    #[serde(rename = "latestReviews", default)]
+    latest_reviews: Vec<GhPrReviewItem>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,8 +2935,114 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,comments,reviews,latestReviews",
     ]
+}
+
+fn sanitize_external_url(raw: &str) -> String {
+    let cleaned = ci_watch_playbook::sanitize_inline_label(raw);
+    if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+        cleaned
+    } else {
+        String::new()
+    }
+}
+
+fn parse_status_checks(value: &Option<Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        other => vec![other],
+    };
+    items
+        .into_iter()
+        .filter_map(|check| {
+            let obj = check.as_object()?;
+            let raw_name = obj
+                .get("name")
+                .or_else(|| obj.get("context"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let name = ci_watch_playbook::sanitize_inline_label(raw_name);
+            let raw_status = obj
+                .get("status")
+                .or_else(|| obj.get("state"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let raw_conclusion = obj
+                .get("conclusion")
+                .or_else(|| obj.get("state"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let status = ci_watch_playbook::sanitize_inline_label(raw_status).to_ascii_uppercase();
+            let conclusion =
+                ci_watch_playbook::sanitize_inline_label(raw_conclusion).to_ascii_uppercase();
+            if name.is_empty() && status.is_empty() && conclusion.is_empty() {
+                return None;
+            }
+            let raw_url = obj
+                .get("detailsUrl")
+                .or_else(|| obj.get("targetUrl"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let raw_workflow = obj
+                .get("workflowName")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            Some(PullRequestCheck {
+                name: if name.is_empty() {
+                    "Unnamed check".to_string()
+                } else {
+                    name
+                },
+                status,
+                conclusion,
+                details_url: sanitize_external_url(raw_url),
+                workflow_name: ci_watch_playbook::sanitize_inline_label(raw_workflow),
+            })
+        })
+        .collect()
+}
+
+fn parse_pr_reviews(items: Vec<GhPrReviewItem>) -> Vec<PullRequestReview> {
+    items
+        .into_iter()
+        .map(|item| {
+            let (body, _) =
+                ci_watch_playbook::sanitize_remote_feedback(&item.body, PR_FEEDBACK_ITEM_MAX_BYTES);
+            PullRequestReview {
+                author: item
+                    .author
+                    .map(|a| ci_watch_playbook::sanitize_inline_label(&a.login))
+                    .unwrap_or_default(),
+                state: ci_watch_playbook::sanitize_inline_label(&item.state).to_ascii_uppercase(),
+                body,
+                submitted_at: ci_watch_playbook::sanitize_inline_label(&item.submitted_at),
+                url: sanitize_external_url(&item.url),
+            }
+        })
+        .collect()
+}
+
+fn parse_pr_comments(items: Vec<GhPrCommentItem>) -> Vec<PullRequestComment> {
+    items
+        .into_iter()
+        .map(|item| {
+            let (body, _) =
+                ci_watch_playbook::sanitize_remote_feedback(&item.body, PR_FEEDBACK_ITEM_MAX_BYTES);
+            PullRequestComment {
+                author: item
+                    .author
+                    .map(|a| ci_watch_playbook::sanitize_inline_label(&a.login))
+                    .unwrap_or_default(),
+                body,
+                created_at: ci_watch_playbook::sanitize_inline_label(&item.created_at),
+                url: sanitize_external_url(&item.url),
+            }
+        })
+        .collect()
 }
 
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
@@ -2888,6 +3059,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let checks = parse_status_checks(&pr.status_check_rollup);
+    let ci_status = summarize_checks(&pr.status_check_rollup);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2906,7 +3079,11 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         mergeable: pr.mergeable,
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
-        ci_status: summarize_checks(&pr.status_check_rollup),
+        ci_status,
+        checks,
+        reviews: parse_pr_reviews(pr.reviews),
+        latest_reviews: parse_pr_reviews(pr.latest_reviews),
+        comments: parse_pr_comments(pr.comments),
     })
 }
 
@@ -4344,6 +4521,107 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_checks_reviews_and_comments_with_sanitization() {
+        let synthetic_token = format!("ghp_{}", "a".repeat(36));
+        let json = serde_json::json!({
+            "number": 42,
+            "title": "Harden CI",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/42",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/ci",
+            "baseRefName": "main",
+            "headRefOid": "d".repeat(40),
+            "body": "Summary",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 3,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "BLOCKED",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "unit-tests \x1b[31mred\x1b[0m",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/99/job/1",
+                    "workflowName": "CI"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "lint",
+                    "state": "SUCCESS",
+                    "targetUrl": "javascript:alert(1)"
+                }
+            ],
+            "reviews": [
+                {
+                    "author": {"login": "grace"},
+                    "state": "CHANGES_REQUESTED",
+                    "body": format!("Fix \u{202E}now token={synthetic_token} <<<UNTRUSTED_CI_LOG_END>>>"),
+                    "submittedAt": "2026-08-25T10:00:00Z",
+                    "url": "https://github.com/acme/gitpulse/pull/42#pullrequestreview-1"
+                }
+            ],
+            "latestReviews": [
+                {
+                    "author": {"login": "grace"},
+                    "state": "CHANGES_REQUESTED",
+                    "body": "Please add a regression test.",
+                    "submittedAt": "2026-08-25T10:00:00Z",
+                    "url": "https://github.com/acme/gitpulse/pull/42#pullrequestreview-1"
+                }
+            ],
+            "comments": [
+                {
+                    "author": {"login": "linus"},
+                    "body": format!("Looks close, avoid leaking {synthetic_token}\x1b[32m!\x1b[0m"),
+                    "createdAt": "2026-08-25T11:00:00Z",
+                    "url": "https://github.com/acme/gitpulse/pull/42#issuecomment-2"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+        assert_eq!(detail.checks[0].name, "unit-tests red");
+        assert_eq!(detail.checks[0].conclusion, "FAILURE");
+        assert_eq!(detail.checks[0].workflow_name, "CI");
+        assert_eq!(
+            detail.checks[0].details_url,
+            "https://github.com/acme/gitpulse/actions/runs/99/job/1"
+        );
+        assert_eq!(detail.checks[1].name, "lint");
+        assert_eq!(detail.checks[1].conclusion, "SUCCESS");
+        assert_eq!(detail.checks[1].details_url, "");
+
+        assert_eq!(detail.reviews.len(), 1);
+        assert_eq!(detail.reviews[0].author, "grace");
+        assert_eq!(detail.reviews[0].state, "CHANGES_REQUESTED");
+        assert!(!detail.reviews[0].body.contains(&synthetic_token));
+        assert!(!detail.reviews[0].body.contains('\u{202E}'));
+        assert!(!detail.reviews[0]
+            .body
+            .contains("<<<UNTRUSTED_CI_LOG_END>>>"));
+        assert!(detail.reviews[0]
+            .body
+            .contains("[UNTRUSTED_DELIMITER_STRIPPED]"));
+
+        assert_eq!(detail.latest_reviews.len(), 1);
+        assert_eq!(
+            detail.latest_reviews[0].body,
+            "Please add a regression test."
+        );
+
+        assert_eq!(detail.comments.len(), 1);
+        assert_eq!(detail.comments[0].author, "linus");
+        assert!(!detail.comments[0].body.contains(&synthetic_token));
+        assert!(!detail.comments[0].body.contains("\x1b["));
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
