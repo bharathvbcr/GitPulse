@@ -66,6 +66,13 @@ describe("viewRegistry", () => {
     expect(viewTabForMenuId("")).toBeUndefined();
   });
 
+  it("disambiguates repository destinations (Repo Tasks and Agent Chat with Mavi subtitle) from global surfaces", () => {
+    const workTasks = VIEW_REGISTRY.work.sections?.find((s) => s.id === "tasks");
+    expect(workTasks?.label).toBe("Repo Tasks");
+    expect(VIEW_REGISTRY.mavi.label).toBe("Agent Chat");
+    expect(VIEW_REGISTRY.mavi.subtitle).toBe("Mavi");
+  });
+
   it("keeps declaration order stable, because it is the header order", () => {
     expect(REGISTERED_VIEWS.map((view) => view.id)).toEqual([
       "work",

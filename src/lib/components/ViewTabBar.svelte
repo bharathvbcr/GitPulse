@@ -308,6 +308,9 @@
           {/if}
           <Icon size={13} aria-hidden="true" class="relative shrink-0" />
           <span>{formatViewTabLabel(item, conflictedCount)}</span>
+          {#if item.subtitle}
+            <span class="relative text-micro font-normal text-textMuted" data-view-subtitle>{item.subtitle}</span>
+          {/if}
           {#if flag}
             <b
               class="gp-attention-badge {flag.tone === 'rose' ? 'bg-danger' : 'bg-warn'} {flag.count === null ? 'gp-attention-dot' : ''}"

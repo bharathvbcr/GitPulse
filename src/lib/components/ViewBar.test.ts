@@ -76,7 +76,7 @@ describe("ViewBar", () => {
   // was inert and invisible. Now only the repository-only groups are; the
   // search field stays live as the repository palette.
   it("under a global surface stays mounted, its repository-only controls inert and hidden, the surface named, the search field live", () => {
-    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "Agents"], ["tasks", "Tasks"]] as const) {
+    for (const [surface, label] of [["fleet", "Fleet"], ["agents", "All Agents"], ["tasks", "All Tasks"]] as const) {
       interfaceStore.setGlobalSurface(surface);
       const body = bar();
       // Mounted at the same height: the nav and its controls are still there.
@@ -153,6 +153,23 @@ describe("ViewBar", () => {
     const glanceAt = source.indexOf("<Glance onOpenAgents={openAgents} />");
     expect(glanceAt).toBeGreaterThan(source.indexOf('class="h-full min-w-12 flex-1"'));
     expect(glanceAt).toBeLessThan(source.indexOf('data-testid="viewbar-agents"'));
+  });
+
+  it("renders a labeled Focus menu trigger and lazy-loads FocusMenu with all three focus switches", () => {
+    const body = bar();
+    expect(body).toContain('data-testid="agent-focus-toggle"');
+    expect(body).toContain("data-focus-menu-trigger");
+    expect(body).toContain(">Focus<");
+    expect(source).not.toContain("@min-[1600px]:inline");
+    expect(source).not.toMatch(/^\s*import\s+FocusMenu\b/m);
+    expect(source).toContain('import("./FocusMenu.svelte")');
+    const menuSource = readFileSync(new URL("./FocusMenu.svelte", import.meta.url), "utf8");
+    expect(menuSource).toContain("Workspace focus");
+    expect(menuSource).toContain("Zen layout");
+    expect(menuSource).toContain("Mute notifications");
+    expect(menuSource).toContain("focusModeStore.toggle()");
+    expect(menuSource).toContain("interfaceStore.toggleZenMode()");
+    expect(menuSource).toContain("notificationRoutingStore.toggleFocusDnd()");
   });
 
   it("has no accessibility compiler warnings", () => {

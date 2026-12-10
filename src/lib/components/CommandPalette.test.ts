@@ -86,6 +86,16 @@ describe("CommandPalette", () => {
     expect(effect).toContain("actionNotice = null");
   });
 
+  it("renders four plain-language scope tabs without horizontal scrolling and an explicit Semantic ranking pill in Code scope", () => {
+    expect(source).toContain("PALETTE_SCOPES");
+    expect(source).toContain("data-palette-scope={entry.scope}");
+    expect(source).toContain('data-testid="palette-semantic-toggle"');
+    expect(source).toContain("Semantic ranking");
+    const modesRule = source.match(/\.palette-modes \{([^}]*)\}/)?.[1] ?? "";
+    expect(modesRule).not.toContain("overflow-x:auto");
+    expect(modesRule).not.toContain("overflow-x: auto");
+  });
+
   it("keeps the path visible with an Active badge and surfaces inline feedback for disabled commands", () => {
     expect(source).toContain("cmd.badge ? (cmd.description ?? cmd.disabledReason ?? cmd.category)");
     expect(source).toContain('badge: tab.isActive ? "Active" : undefined');

@@ -75,11 +75,12 @@
     },
     "14": {
       "name": "banned-ui-terms",
-      "total": 9,
+      "total": 10,
       "files": {
         "src/lib/components/BrowserSession.svelte": 2,
         "src/lib/components/FirebasePanel.svelte": 4,
         "src/lib/secrets/agentPrompt.ts": 1,
+        "src/lib/views/viewRegistry.ts": 1,
         "src/lib/workbench/taskCompose.ts": 2
       }
     },

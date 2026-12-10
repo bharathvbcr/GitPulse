@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actionFailure, FRECENCY_KEY, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, PALETTE_MODES, parsePaletteQuery, rankItems, readFrecency, recordFrecency, type PaletteStorage } from "./model";
+import { actionFailure, detectPalettePrefix, FRECENCY_KEY, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, PALETTE_MODES, PALETTE_SCOPES, parsePaletteQuery, rankItems, readFrecency, recordFrecency, scopeForMode, stripPalettePrefix, type PaletteStorage } from "./model";
 
 const item = (id: string, label = id, description = "", disabledReason?: string) => ({ id, label, description, disabledReason, category: "Commands" });
 function storage(raw: string | null): PaletteStorage {
@@ -22,6 +22,23 @@ describe("palette query and relevance", () => {
     expect(parsePaletteQuery(":: symbol ~")).toEqual({ mode: "workspace", text: "symbol", semantic: true });
     expect(parsePaletteQuery(": symbol~").text).toBe("symbol~");
     expect(parsePaletteQuery("a".repeat(10000)).text).toHaveLength(MAX_QUERY_LENGTH);
+  });
+  it("maps legacy modes to the four plain-language scopes and strips prefixes cleanly", () => {
+    expect(PALETTE_SCOPES.map((s) => s.label)).toEqual(["All", "Code", "Git", "Commands"]);
+    expect(scopeForMode("files")).toBe("code");
+    expect(scopeForMode("symbols")).toBe("code");
+    expect(scopeForMode("workspace")).toBe("code");
+    expect(scopeForMode("branches")).toBe("git");
+    expect(scopeForMode("commits")).toBe("git");
+    expect(scopeForMode("commands")).toBe("commands");
+    expect(scopeForMode("repositories")).toBe("commands");
+    expect(scopeForMode("help")).toBe("commands");
+    expect(detectPalettePrefix(":: foo")).toBe("::");
+    expect(detectPalettePrefix("/src/app.ts")).toBe("/");
+    expect(detectPalettePrefix("plain query")).toBe("");
+    expect(stripPalettePrefix(":: foo")).toBe("foo");
+    expect(stripPalettePrefix("#abc")).toBe("abc");
+    expect(stripPalettePrefix("plain query")).toBe("plain query");
   });
   it("ranks exact and prefix matches ahead of metadata and fuzzy matches", () => {
     expect(rankItems([item("fuzzy", "f e t c h"), item("metadata", "Network", "fetch"), item("prefix", "Fetch remotes"), item("exact", "Fetch")], "fetch").map(i => i.id)).toEqual(["exact", "prefix", "metadata", "fuzzy"]);

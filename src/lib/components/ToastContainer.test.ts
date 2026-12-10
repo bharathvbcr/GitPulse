@@ -55,6 +55,13 @@ describe("ToastContainer", () => {
     expect(pile).toContain("Only notice");
   });
 
+  it("does not render a standalone Focus / DND button (managed in the header Focus menu)", () => {
+    toastStore.info("Agent finished");
+    const { body } = render(ToastContainer);
+    expect(body).not.toContain('data-testid="toast-dnd-toggle"');
+    expect(body).not.toContain("Focus / DND");
+  });
+
   it("renders the current Waylode badge Logo inside aria-hidden without trapping interactive buttons", () => {
     toastStore.info("Build finished", { label: "Inspect", onClick: () => {} });
     const { body } = render(ToastContainer);

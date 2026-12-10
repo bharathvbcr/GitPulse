@@ -121,7 +121,8 @@
         ...(elementHidden("terminal", $featureStore.disabled)
           ? []
           : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
-        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
+        { keys: ["⌘", "⇧", "Z"], description: "Toggle Workspace focus" },
+        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen layout" },
         { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
         { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },

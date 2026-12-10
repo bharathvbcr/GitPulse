@@ -21,12 +21,11 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { Bot, ChevronDown, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
-  import { hostPlatform } from "../stores/platformStore";
-  import { shortcutTextLabel } from "../ui/platformCopy";
+  import { notificationRoutingStore } from "../notifications/routing";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { plural } from "../agents/plane";
@@ -45,12 +44,39 @@
 
   let { conflictedCount = 0 }: { conflictedCount?: number } = $props();
 
-  const SURFACE_LABEL = { fleet: "Fleet", agents: "Agents", tasks: "Tasks" } as const;
+  const SURFACE_LABEL = { fleet: "Fleet", agents: "All Agents", tasks: "All Tasks" } as const;
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   let bar: HTMLElement | undefined = $state();
   let scroller: HTMLDivElement | undefined = $state();
   let slot: HTMLDivElement | undefined = $state();
+  let focusTrigger: HTMLButtonElement | undefined = $state();
+  let focusMenuOpen = $state(false);
+
+  const anyFocusActive = $derived(
+    $focusModeStore.active || $interfaceStore.zenMode || $notificationRoutingStore.focusDnd,
+  );
+  const activeFocusCount = $derived(
+    Number($focusModeStore.active) + Number($interfaceStore.zenMode) + Number($notificationRoutingStore.focusDnd),
+  );
+
+  let FocusMenuComponent = $state<(typeof import("./FocusMenu.svelte"))["default"] | null>(null);
+  let focusMenuRequested = false;
+  function toggleFocusMenu() {
+    focusMenuOpen = !focusMenuOpen;
+    if (focusMenuOpen && !focusMenuRequested) {
+      focusMenuRequested = true;
+      import("./FocusMenu.svelte").then(
+        (module) => {
+          FocusMenuComponent = module.default;
+        },
+        (error: unknown) => {
+          focusMenuRequested = false;
+          diagnostics.error("viewbar:focus-menu", error);
+        },
+      );
+    }
+  }
 
   const surface = $derived($interfaceStore.globalSurface);
   const onRepository = $derived(surface === "repository");
@@ -187,7 +213,7 @@
        the search field takes their room; the row's height never changes. -->
   <div
     class="flex h-full min-w-0 flex-1 items-center gap-2 px-2"
-    style:padding-left={concealed ? "6rem" : undefined}
+    style:padding-left={concealed ? "6.5rem" : undefined}
     data-viewbar-controls
   >
     <div bind:this={switcher} class="relative h-full min-w-0 shrink" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
@@ -256,23 +282,24 @@
     {/if}
 
     <button
+      bind:this={focusTrigger}
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
-      data-tone={$focusModeStore.active ? "accent" : "neutral"}
+      data-tone={anyFocusActive ? "accent" : "neutral"}
       data-testid="agent-focus-toggle"
-      aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
-      aria-pressed={$focusModeStore.active}
-      title={$focusModeStore.active
-        ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
-      onclick={() => focusModeStore.toggle()}
+      data-focus-menu-trigger
+      aria-label={activeFocusCount > 0 ? `Focus (${activeFocusCount} active)` : "Focus"}
+      aria-haspopup="menu"
+      aria-expanded={focusMenuOpen}
+      title="Focus options: Workspace focus, Zen layout, and Mute notifications"
+      onclick={toggleFocusMenu}
     >
       <Focus size={12} aria-hidden="true" />
-      <!-- Worded only from 1600px, with the view's own toolbar: below that the
-           search field needs the width (its copy degrades to "Search" at
-           1400px once a worded chip takes it), and the icon, aria-label and
-           tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      <span>Focus</span>
+      {#if activeFocusCount > 0}
+        <span class="font-mono tabular-nums" aria-hidden="true">{activeFocusCount}</span>
+      {/if}
+      <ChevronDown size={11} aria-hidden="true" />
     </button>
 
     <TerminalPill />
@@ -306,3 +333,7 @@
     </div>
   </div>
 </nav>
+
+{#if FocusMenuComponent && focusMenuOpen && focusTrigger}
+  <FocusMenuComponent anchor={focusTrigger} open={focusMenuOpen} onClose={() => (focusMenuOpen = false)} />
+{/if}

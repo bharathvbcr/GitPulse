@@ -4,6 +4,7 @@ import { REGISTERED_VIEWS } from "./viewRegistry";
 export interface ViewNavItem {
   id: ViewTab;
   label: string;
+  subtitle?: string;
 }
 
 /**
@@ -21,6 +22,7 @@ export interface ViewNavItem {
 export const VIEW_NAV: readonly ViewNavItem[] = REGISTERED_VIEWS.map((view) => ({
   id: view.id,
   label: view.label,
+  ...(view.subtitle ? { subtitle: view.subtitle } : {}),
 }));
 
 export function viewNavTabs(items: readonly ViewNavItem[] = VIEW_NAV): ViewTab[] {
