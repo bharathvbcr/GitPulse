@@ -4,7 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import PermissionsSettings from "./PermissionsSettings.svelte";
-import { DEFAULT_NEVER_REQUESTED_PERMISSIONS } from "../desktop/permissions";
+import {
+  DEFAULT_NEVER_REQUESTED_PERMISSIONS,
+  signingGuidance,
+} from "../desktop/permissions";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 
 const source = readFileSync(
@@ -74,5 +77,30 @@ describe("PermissionsSettings", () => {
     expect(source).toContain("translocationWarningCopy()");
     expect(source).toContain("Repository + worktrees");
     expect(source).toContain("Checkout only");
+  });
+
+  it("hides /Applications and macOS TCC details on Windows and aligns desktop notification status", () => {
+    const winGuidance = signingGuidance(
+      {
+        executable_path: "C:\\Program Files\\Waylode\\waylode.exe",
+        is_bundled: false,
+        in_applications: false,
+        translocated: false,
+        bundle_id: null,
+        signing_kind: "unknown",
+        signing_detail: "codesign unavailable",
+      },
+      "windows",
+    );
+    expect(winGuidance.label).toBe("Windows executable");
+    expect(winGuidance.summary).toContain("Windows");
+    expect(winGuidance.summary).not.toContain("/Applications");
+    expect(winGuidance.locationNote).toBe("");
+    expect(winGuidance.persistenceNote).toBe("");
+
+    expect(source).toContain('nonMacHost ? "App executable & host environment" : "App install & signing identity"');
+    expect(source).toContain("{#if !nonMacHost}");
+    expect(source).toContain("In-app inbox only");
+    expect(source).toContain("nonMacPermissionsSummary($hostPlatform.os, $hostPlatform.desktop_notifications)");
   });
 });

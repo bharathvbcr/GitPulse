@@ -45,7 +45,27 @@ pub struct HostPlatform {
     /// [`crate::native_rendering::HIGH_REFRESH`]. Whether WebKit still has the
     /// switch is likewise answered when it is applied, with the reason.
     pub high_refresh: bool,
+    /// Whether basic Keep Awake system sleep prevention is compiled in for
+    /// this host (`IOPMAssertion` on macOS, `SetThreadExecutionState` on
+    /// Windows, `systemd-inhibit` / D-Bus ScreenSaver on Linux).
+    pub keep_awake_basic: bool,
+    /// Whether macOS-exclusive lid-closed Keep Awake hardware controls
+    /// (`pmset`, CoreAudio mute/restore, Keychain hotspot failover, App Nap)
+    /// are compiled in.
+    pub keep_awake_lid_closed: bool,
+    /// Whether native desktop notification delivery is compiled in for this
+    /// host (currently macOS `UNUserNotificationCenter`).
+    pub desktop_notifications: bool,
+    /// Whether the detached terminal host daemon (`waylode-ptyd`) is compiled
+    /// in so interactive terminals survive app quit/crash (Unix only).
+    pub terminal_host_daemon: bool,
+    /// Whether automatic Claude Code pre-operation snapshot hook capture
+    /// (`refs/gitpulse/ops`) is supported on this host (macOS only).
+    pub agent_op_hooks: bool,
 }
+
+/// Alias highlighting `HostPlatform`'s role as the cross-platform capability registry.
+pub type PlatformCapabilities = HostPlatform;
 
 impl HostPlatform {
     pub fn detect() -> Self {
@@ -56,6 +76,11 @@ impl HostPlatform {
             native_material: crate::desktop::NATIVE_MATERIAL,
             liquid_glass: crate::native_rendering::LIQUID_GLASS,
             high_refresh: crate::native_rendering::HIGH_REFRESH,
+            keep_awake_basic: crate::desktop::awake::BASIC_SUPPORTED,
+            keep_awake_lid_closed: crate::desktop::awake::LID_CLOSED_SUPPORTED,
+            desktop_notifications: cfg!(target_os = "macos"),
+            terminal_host_daemon: cfg!(unix),
+            agent_op_hooks: cfg!(target_os = "macos"),
         }
     }
 }
@@ -121,6 +146,25 @@ mod tests {
         assert_eq!(platform.high_refresh, cfg!(target_os = "macos"));
     }
 
+    /// Cross-platform capability registry distinguishes portable adapters from
+    /// macOS-exclusive hardware and hook features.
+    #[test]
+    fn capability_registry_separates_portable_and_macos_exclusive_features() {
+        let caps = PlatformCapabilities::detect();
+        assert_eq!(
+            caps.keep_awake_basic,
+            cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))
+        );
+        assert_eq!(caps.keep_awake_lid_closed, cfg!(target_os = "macos"));
+        assert_eq!(caps.desktop_notifications, cfg!(target_os = "macos"));
+        assert_eq!(caps.terminal_host_daemon, cfg!(unix));
+        assert_eq!(caps.agent_op_hooks, cfg!(target_os = "macos"));
+    }
+
     /// The wire shape the frontend parses. Renaming a field silently turns the
     /// gate it feeds into `undefined`, which is falsy — a feature would vanish
     /// on every platform rather than fail loudly.
@@ -128,27 +172,21 @@ mod tests {
     fn serializes_the_fields_the_frontend_reads() {
         let json = serde_json::to_value(HostPlatform::detect()).unwrap();
         let object = json.as_object().expect("a JSON object");
-        assert!(object.contains_key("os"), "missing os: {json}");
-        assert!(
-            object.contains_key("dock_hiding"),
-            "missing dock_hiding: {json}"
-        );
-        assert!(
-            object.contains_key("browser_sessions"),
-            "missing browser_sessions: {json}"
-        );
-        assert!(
-            object.contains_key("native_material"),
-            "missing native_material: {json}"
-        );
-        assert!(
-            object.contains_key("liquid_glass"),
-            "missing liquid_glass: {json}"
-        );
-        assert!(
-            object.contains_key("high_refresh"),
-            "missing high_refresh: {json}"
-        );
-        assert_eq!(object.len(), 6, "unexpected extra fields: {json}");
+        for key in [
+            "os",
+            "dock_hiding",
+            "browser_sessions",
+            "native_material",
+            "liquid_glass",
+            "high_refresh",
+            "keep_awake_basic",
+            "keep_awake_lid_closed",
+            "desktop_notifications",
+            "terminal_host_daemon",
+            "agent_op_hooks",
+        ] {
+            assert!(object.contains_key(key), "missing {key}: {json}");
+        }
+        assert_eq!(object.len(), 11, "unexpected extra fields: {json}");
     }
 }

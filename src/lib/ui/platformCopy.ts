@@ -300,6 +300,24 @@ export function repositoryAccessGuidance(os: HostOS): string {
 export const PRIVACY_PERMISSIONS_SUMMARY =
   "macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
 
+/** OS-aware summary for the Privacy & Permissions section in Settings. */
+export function privacyPermissionsSummary(os: HostOS): string {
+  if (os === "macos") return PRIVACY_PERMISSIONS_SUMMARY;
+  return "Host executable environment, notification delivery, trusted repositories, and what Waylode never requests.";
+}
+
+/** Human-readable executable guidance for non-macOS hosts (no /Applications or TCC claims). */
+export function hostExecutableGuidance(os: HostOS): string {
+  switch (os) {
+    case "windows":
+      return "Running as a standard Windows desktop executable. File access follows your Windows user account permissions.";
+    case "linux":
+      return "Running as a standard Linux desktop executable. File access follows your user account permissions and any desktop confinement.";
+    default:
+      return "Running as a standard desktop executable. File access follows your operating system account permissions.";
+  }
+}
+
 /** Advises the reader when macOS App Translocation is active. */
 export function translocationWarningCopy(): string {
   return "Waylode is running under macOS App Translocation (likely opened directly from Downloads or a disk image). Move Waylode.app to /Applications and reopen it so macOS privacy grants and CLI links persist across launches.";
@@ -381,8 +399,72 @@ export function repoTrustBoundaryCopy(os: HostOS): string {
 export const KEEP_AWAKE_SUMMARY =
   "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.";
 
-/** Shown in place of the Keep Awake controls on every host but macOS. */
-export function keepAwakeUnavailableNotice(): string {
+/** OS-aware summary for the Keep Awake section in Settings. */
+export function keepAwakeSummary(os: HostOS): string {
+  switch (os) {
+    case "macos":
+      return KEEP_AWAKE_SUMMARY;
+    case "windows":
+      return "Keep your Windows PC awake while agents run using native SetThreadExecutionState power assertions.";
+    case "linux":
+      return "Keep your Linux session awake while agents run using native systemd-inhibit or Freedesktop ScreenSaver assertions.";
+    default:
+      return "Keep your host awake while agents run.";
+  }
+}
+
+/** Compact host capability strip metadata for Keep Awake on Windows and Linux. */
+export function keepAwakeCapabilityStrip(os: HostOS): {
+  readonly adapter: string;
+  readonly scope: string;
+  readonly excludedNote: string;
+} {
+  switch (os) {
+    case "windows":
+      return {
+        adapter: "Windows native adapter · SetThreadExecutionState",
+        scope: "Open-lid sessions",
+        excludedNote: "Lid-closed clamshell, CoreAudio, and Keychain controls are macOS-only.",
+      };
+    case "linux":
+      return {
+        adapter: "Linux native adapter · systemd-inhibit / D-Bus",
+        scope: "Open-lid sessions",
+        excludedNote: "Lid-closed clamshell, CoreAudio, and Keychain controls are macOS-only.",
+      };
+    case "macos":
+      return {
+        adapter: "macOS native adapter · IOKit & pmset",
+        scope: "Open-lid & lid-closed sessions",
+        excludedNote: "",
+      };
+    default:
+      return {
+        adapter: "Unsupported host",
+        scope: "Unavailable",
+        excludedNote: "Keep Awake is not available on this operating system.",
+      };
+  }
+}
+
+/** Short tier label for the Keep Awake session status card. */
+export function keepAwakeTierLabel(os: HostOS, isLidClosedPmset: boolean): string {
+  if (isLidClosedPmset) return "Tier: Lid-closed (pmset)";
+  switch (os) {
+    case "windows":
+      return "Native adapter: SetThreadExecutionState (open-lid)";
+    case "linux":
+      return "Native adapter: systemd-inhibit / D-Bus (open-lid)";
+    default:
+      return "Tier: Unprivileged assertion (lid open / docked)";
+  }
+}
+
+/** Shown in place of the Keep Awake controls on hosts without any Keep Awake adapter. */
+export function keepAwakeUnavailableNotice(os?: HostOS): string {
+  if (os === "unknown") {
+    return "Keep Awake is not available on this operating system.";
+  }
   return "Keep Awake is only available on macOS.";
 }
 
@@ -420,6 +502,12 @@ export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: bo
 }
 
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */
-export function nonMacPermissionsSummary(os: HostOS): string {
-  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
+export function nonMacPermissionsSummary(
+  os: HostOS,
+  desktopNotificationsAvailable = false,
+): string {
+  if (desktopNotificationsAvailable) {
+    return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and native desktop notifications without separate privacy toggles.`;
+  }
+  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and delivers alerts in the in-app inbox (native OS desktop notifications are not yet enabled on ${osDisplayName(os)}).`;
 }

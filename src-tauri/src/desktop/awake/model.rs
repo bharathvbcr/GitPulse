@@ -533,7 +533,7 @@ pub struct AwakeSummary {
 impl Default for AwakeSummary {
     fn default() -> Self {
         Self {
-            supported: cfg!(target_os = "macos"),
+            supported: super::BASIC_SUPPORTED,
             active: false,
             tier: AwakeTier::UnprivilegedAssertion,
             mode: None,
@@ -591,7 +591,7 @@ pub struct AwakeSnapshot {
 impl Default for AwakeSnapshot {
     fn default() -> Self {
         Self {
-            supported: cfg!(target_os = "macos"),
+            supported: super::BASIC_SUPPORTED,
             active: false,
             tier: AwakeTier::UnprivilegedAssertion,
             session_id: None,

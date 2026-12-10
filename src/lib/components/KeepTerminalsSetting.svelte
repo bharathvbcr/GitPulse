@@ -20,6 +20,7 @@
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";
   import { readTerminalBackend, type TerminalBackendStatus } from "../terminal/quitChoice";
   import { formatError } from "../ui/formatError";
+  import { osDisplayName } from "../ui/platformCopy";
   import SettingToggle from "./SettingToggle.svelte";
 
   let {
@@ -89,6 +90,25 @@
   }
 
   const runningInHost = $derived(backend?.backend === "host");
+  const daemonCapable = $derived($hostPlatform.terminal_host_daemon);
+  const terminalHostBadge = $derived.by(() => {
+    if (!daemonCapable && !runningInHost) {
+      return {
+        label: `In-process only on ${osDisplayName($hostPlatform.os)}`,
+        tone: "neutral" as const,
+      };
+    }
+    if (backend && !runningInHost) {
+      return {
+        label: "Fallback: in-process",
+        tone: "warn" as const,
+      };
+    }
+    return {
+      label: "Daemon-backed (waylode-ptyd)",
+      tone: "ok" as const,
+    };
+  });
 </script>
 
 <div>
@@ -98,6 +118,16 @@
     checked={chosen}
     onchange={(next) => void choose(next)}
   />
+  <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+    <span
+      class="gp-chip"
+      data-tone={terminalHostBadge.tone}
+      data-kind="label"
+      data-testid="keep-terminals-capability-badge"
+    >
+      {terminalHostBadge.label}
+    </span>
+  </div>
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="keep-terminals-note">
     {#if $hostPlatform.os === "windows" && !runningInHost}
       On Windows, terminal sessions run inside Waylode and end when Waylode quits.

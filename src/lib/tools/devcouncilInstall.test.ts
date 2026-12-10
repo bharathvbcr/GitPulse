@@ -4,6 +4,7 @@ import {
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
+  prereqRemediationFor,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
@@ -147,5 +148,24 @@ describe("buildManviInstallCommand", () => {
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
+  });
+});
+
+describe("prereqRemediationFor", () => {
+  it("returns winget commands on Windows", () => {
+    expect(prereqRemediationFor("c_compiler", "windows")?.command).toContain("winget install");
+    expect(prereqRemediationFor("go", "windows")?.command).toContain("winget install");
+    expect(prereqRemediationFor("cargo", "windows")?.command).toContain("winget install");
+  });
+
+  it("returns apt-get / rustup commands on Linux", () => {
+    expect(prereqRemediationFor("c_compiler", "linux")?.command).toContain("apt-get install");
+    expect(prereqRemediationFor("go", "linux")?.command).toContain("apt-get install");
+    expect(prereqRemediationFor("cargo", "linux")?.command).toContain("sh.rustup.rs");
+  });
+
+  it("returns macOS commands on macOS", () => {
+    expect(prereqRemediationFor("c_compiler", "macos")?.command).toContain("xcode-select --install");
+    expect(prereqRemediationFor("go", "macos")?.command).toContain("brew install go");
   });
 });

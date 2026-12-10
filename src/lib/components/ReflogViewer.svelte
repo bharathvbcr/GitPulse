@@ -20,6 +20,7 @@
   import type { Guarded } from "../stores/harnessStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
@@ -332,6 +333,17 @@
         HEAD's reflog · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
+    {#if mode === "ops" && !$hostPlatform.agent_op_hooks}
+      <span
+        class="gp-chip shrink-0"
+        data-tone="neutral"
+        data-kind="label"
+        data-testid="reflog-op-hooks-badge"
+        title="Automatic pre-write agent op-hook capture is currently macOS-only. Existing snapshots remain readable here."
+      >
+        Hook capture: macOS-only
+      </span>
+    {/if}
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
   </div>
 
@@ -488,7 +500,9 @@
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          hint={$hostPlatform.agent_op_hooks
+            ? "Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+            : "Automatic pre-write agent op-hook capture is currently macOS-only. Any existing refs/gitpulse/ops snapshots in this repository will still appear here."}
         />
       {:else if shownOps.length === 0}
         <EmptyState

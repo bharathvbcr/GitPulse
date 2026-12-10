@@ -826,13 +826,14 @@ describe("SettingsModal Updates panel", () => {
 });
 
 describe("SettingsModal Keep Awake panel", () => {
-  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
+  it("mounts AwakeSettings under the awake section and gates basic vs macOS-only entries", () => {
     expect(source).toContain('entry.id === "awake"');
     expect(source).toContain("<AwakeSettings");
     const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
     expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
+    const basicIds = new Set(["awake-session-control", "awake-auto-agents"]);
     for (const entry of awakeEntries) {
-      expect(entry.requires, entry.id).toBe("macos");
+      expect(entry.requires, entry.id).toBe(basicIds.has(entry.id) ? "keepAwakeBasic" : "macos");
     }
 
     resetHostPlatformForTests({
@@ -842,12 +843,31 @@ describe("SettingsModal Keep Awake panel", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: true,
     });
     const awakePanel = panel(open(), "awake");
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
     for (const entry of awakeEntries) {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);
     }
+
+    resetHostPlatformForTests({
+      os: "windows",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: false,
+    });
+    const windowsAwakePanel = panel(open(), "awake");
+    expect(windowsAwakePanel).toContain('data-setting="awake-session-control"');
+    expect(windowsAwakePanel).toContain('data-setting="awake-auto-agents"');
+    expect(windowsAwakePanel).toContain("Start Keep Awake");
+    expect(windowsAwakePanel).not.toContain('data-setting="awake-lid-closed"');
+    expect(windowsAwakePanel).not.toContain("Use on a stable, well-ventilated surface");
     resetHostPlatformForTests();
   });
 });

@@ -77,4 +77,10 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("surfaces a clear macOS-only hook capture capability badge when agent_op_hooks is unavailable", () => {
+    expect(source).toContain("$hostPlatform.agent_op_hooks");
+    expect(source).toContain('data-testid="reflog-op-hooks-badge"');
+    expect(source).toContain("Hook capture: macOS-only");
+  });
 });

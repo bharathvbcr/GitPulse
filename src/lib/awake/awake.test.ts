@@ -199,6 +199,11 @@ describe("AwakeSettings.svelte rendering", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: true,
+      desktop_notifications: true,
+      terminal_host_daemon: true,
+      agent_op_hooks: true,
     });
     const { body } = render(AwakeSettings, {
       props: { shown: () => true, filtering: false, active: true },
@@ -209,21 +214,38 @@ describe("AwakeSettings.svelte rendering", () => {
     expect(body).toContain("Browser Occlusion Throttling");
     expect(body).toContain("iPhone Hotspot Failover");
     expect(body).toContain("Location Services");
+    expect(body).not.toContain("Bharath");
   });
 
-  it("renders macOS-only notice on non-macOS hosts", () => {
+  it("renders native basic Keep Awake UI on Windows without macOS-only notices", () => {
     resetHostPlatformForTests({
       os: "windows",
-      dock_hiding: false,
-      browser_sessions: false,
-      native_material: false,
-      liquid_glass: false,
-      high_refresh: false,
+      keep_awake_basic: true,
+      keep_awake_lid_closed: false,
+    });
+    const visible = new Set(["awake-session-control", "awake-auto-agents"]);
+    const { body } = render(AwakeSettings, {
+      props: { shown: (id) => visible.has(id), filtering: false, active: true },
+    });
+    expect(body).toContain('data-testid="awake-capability-strip"');
+    expect(body).toContain("SetThreadExecutionState");
+    expect(body).toContain("Start Keep Awake");
+    expect(body).toContain("Until agents finish");
+    expect(body).toContain("Automatic agent sessions");
+    expect(body).not.toContain('data-testid="awake-ventilation-notice"');
+    expect(body).not.toContain("data-awake-unsupported");
+  });
+
+  it("renders unavailable notice when keep_awake_basic is false", () => {
+    resetHostPlatformForTests({
+      os: "unknown",
+      keep_awake_basic: false,
+      keep_awake_lid_closed: false,
     });
     const { body } = render(AwakeSettings, {
       props: { shown: () => false, filtering: false, active: true },
     });
-    expect(body).toContain("Keep Awake is only available on macOS.");
+    expect(body).toContain("data-awake-unsupported");
     expect(body).not.toContain('data-testid="awake-ventilation-notice"');
   });
 });

@@ -12,6 +12,7 @@
   import { AlertTriangle, Check, Clipboard, RefreshCw } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { copyText } from "../desktop/clipboard";
   import Skeleton from "./Skeleton.svelte";
   import {
@@ -35,6 +36,7 @@
   let copyNote = $state<string | null>(null);
   let commandsNote = $state<{ id: string; text: string } | null>(null);
   let loaded = $state(false);
+  const isWindows = $derived($hostPlatform.os === "windows");
 
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -61,7 +63,7 @@
     // The app's own dialog: the native confirm answers null under WKWebView.
     const ok = await askConfirm({
       title: "Connect your agent?",
-      message: connectConfirmText(plan),
+      message: connectConfirmText(plan, isWindows),
       confirmLabel: "Connect",
     });
     if (!ok) return;
@@ -80,8 +82,7 @@
 
   async function copyPrompt() {
     if (!plan) return;
-    const windows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
-    copyNote = (await copyText(buildSetupPrompt(plan, windows)))
+    copyNote = (await copyText(buildSetupPrompt(plan, isWindows)))
       ? "Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity."
       : "Couldn't copy. Try again.";
   }
@@ -112,8 +113,9 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Lets Claude Code, Codex, Cursor, and Antigravity start Waylode's MCP server. Links the bundled
-    binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
+    Lets Claude Code, Codex, Cursor, and Antigravity start Waylode's MCP server.
+    {isWindows ? "Places" : "Links"} the bundled binaries into
+    <span class="font-mono">{isWindows ? "%USERPROFILE%\\.local\\bin" : "~/.local/bin"}</span> and registers the server with each
     agent's own command or config. Previewed first; nothing is written until you confirm.
   </p>
 

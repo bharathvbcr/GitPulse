@@ -1,7 +1,12 @@
 import { invoke } from "../ipc/invoke";
-import { isTauri } from "../platform";
+import { isTauri, type HostOS } from "../platform";
 import { hostPlatformNow } from "../stores/platformStore";
-import { bundleLocationGuidance, signingGuidanceCopy } from "../ui/platformCopy";
+import {
+  bundleLocationGuidance,
+  hostExecutableGuidance,
+  osDisplayName,
+  signingGuidanceCopy,
+} from "../ui/platformCopy";
 
 /** Code-signing identity classification reported by the desktop bundle inspector. */
 export type SigningKind =
@@ -302,7 +307,19 @@ export function permissionBadge(
 }
 
 /** Summarizes bundle placement and code-signing persistence guidance. */
-export function signingGuidance(bundle: AppBundleTrustInfo): SigningGuidance {
+export function signingGuidance(
+  bundle: AppBundleTrustInfo,
+  os: HostOS = "macos",
+): SigningGuidance {
+  if (os !== "macos") {
+    return {
+      label: `${osDisplayName(os)} executable`,
+      tone: "info",
+      summary: hostExecutableGuidance(os),
+      persistenceNote: "",
+      locationNote: "",
+    };
+  }
   const copy = signingGuidanceCopy(bundle.signing_kind);
   const locationNote = bundleLocationGuidance(bundle.in_applications, bundle.is_bundled);
   const tone: BadgeTone =

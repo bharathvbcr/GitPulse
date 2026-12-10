@@ -48,14 +48,20 @@ use self::model::{
 };
 use self::screen_lock::{lock_if_enabled, PlatformScreenLocker};
 use self::setup::{build_sudoers_setup_info, probe_sudoers_status};
+#[cfg(target_os = "linux")]
+use self::sleep_guard::LinuxAssertionBackend;
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+use self::sleep_guard::NoopAssertionBackend;
+#[cfg(not(target_os = "macos"))]
+use self::sleep_guard::NoopSleepGuard;
+#[cfg(target_os = "windows")]
+use self::sleep_guard::WindowsAssertionBackend;
 use self::sleep_guard::{
-    is_foreign_sleep_disabled, PmsetCommand, ScreenAssertionKind, ScreenAwake, SleepGuardError,
-    SleepGuarding,
+    is_foreign_sleep_disabled, AssertionBackend, PmsetCommand, ScreenAssertionKind, ScreenAwake,
+    SleepGuardError, SleepGuarding,
 };
 #[cfg(target_os = "macos")]
 use self::sleep_guard::{MacAssertionBackend, PmsetSleepGuard};
-#[cfg(not(target_os = "macos"))]
-use self::sleep_guard::{NoopAssertionBackend, NoopSleepGuard};
 use self::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
@@ -65,6 +71,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Whether unprivileged basic Keep Awake (preventing idle sleep while the lid is open)
+/// is supported on this host OS.
+pub const BASIC_SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
+
+/// Whether privileged macOS lid-closed Keep Awake (`pmset disablesleep`, CoreAudio,
+/// LaunchAgent backstop, display dimming, app freezing) is supported on this host OS.
+pub const LID_CLOSED_SUPPORTED: bool = cfg!(target_os = "macos");
 
 const MONITOR_TICK: Duration = Duration::from_secs(2);
 const IDLE_TICK: Duration = Duration::from_secs(15);
@@ -106,12 +124,14 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
         });
     }));
 
-    if let Err(err) = backstop::refresh_if_stale() {
-        log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
-        manager.push_warning(err.message().to_string());
-    }
+    if LID_CLOSED_SUPPORTED {
+        if let Err(err) = backstop::refresh_if_stale() {
+            log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
+            manager.push_warning(err.message().to_string());
+        }
 
-    manager.reconcile_on_startup();
+        manager.reconcile_on_startup();
+    }
     manager.ensure_monitor_started();
     manager.publish_summary();
     manager
@@ -142,21 +162,20 @@ pub fn shutdown() {
 }
 
 type SummarySink = Arc<dyn Fn(Option<AwakeSummary>) + Send + Sync>;
+type AssertionFactory = Arc<dyn Fn() -> ScreenAwake<Box<dyn AssertionBackend>> + Send + Sync>;
 
 struct AwakeInner {
     config_dir: PathBuf,
     own_bundle_id: Option<String>,
     summary_sink: Option<SummarySink>,
+    assertion_factory: AssertionFactory,
     session: Option<AwakeSession>,
     lid_machine: LidStateMachine,
     floors: FloorRules,
     brightness: BrightnessSampler,
     failover: FailoverMachine,
     wifi_interface: Option<String>,
-    #[cfg(target_os = "macos")]
-    screen_awake: Option<ScreenAwake<MacAssertionBackend>>,
-    #[cfg(not(target_os = "macos"))]
-    screen_awake: Option<ScreenAwake<NoopAssertionBackend>>,
+    screen_awake: Option<ScreenAwake<Box<dyn AssertionBackend>>>,
     active_lpm_cause: Option<LpmCause>,
     next_audio_save_id: u64,
     audio_listener: Option<AudioListenerGuard>,
@@ -187,6 +206,7 @@ impl AwakeInner {
             config_dir,
             own_bundle_id: None,
             summary_sink: None,
+            assertion_factory: Arc::new(platform_screen_awake),
             session: None,
             lid_machine: LidStateMachine::new(LidReading::Open, LID_DEBOUNCE),
             floors: FloorRules::default(),
@@ -287,7 +307,7 @@ impl AwakeManager {
     }
 
     fn ensure_monitor_started(self: &Arc<Self>) {
-        if !cfg!(target_os = "macos") {
+        if !BASIC_SUPPORTED {
             return;
         }
         let mut inner = self.lock_inner();
@@ -488,8 +508,8 @@ impl AwakeManager {
         auto_agents: Option<bool>,
         screen_awake: Option<bool>,
     ) -> Result<AwakeSnapshot, String> {
-        if !cfg!(target_os = "macos") {
-            return Err("Lid-closed Keep Awake is only supported on macOS.".into());
+        if !BASIC_SUPPORTED {
+            return Err("Keep Awake is not supported on this operating system.".into());
         }
 
         self.ensure_monitor_started();
@@ -529,12 +549,15 @@ impl AwakeManager {
         let (owner_pid, owner_started_at_us) = current_pid_and_start();
         let boot_session = current_boot_session();
 
-        let config_dir = { self.lock_inner().config_dir.clone() };
+        let (config_dir, assertion_factory) = {
+            let inner = self.lock_inner();
+            (
+                inner.config_dir.clone(),
+                Arc::clone(&inner.assertion_factory),
+            )
+        };
         let dir = awake_dir(&config_dir);
 
-        let sudoers = probe_sudoers_status();
-        self.lock_inner().cached_sudoers_installed = Some((sudoers.installed, Instant::now()));
-        let sleep_guard = platform_sleep_guard();
         let mut start_warnings = Vec::new();
         let mut tier = AwakeTier::UnprivilegedAssertion;
         let mut session = AwakeSession {
@@ -552,6 +575,41 @@ impl AwakeManager {
             unfinished_command: None,
             last_updated_unix_ms: now_ms,
         };
+
+        let kind = if keep_screen {
+            ScreenAssertionKind::DisplaySleep
+        } else {
+            ScreenAssertionKind::SystemSleep
+        };
+
+        if !LID_CLOSED_SUPPORTED {
+            let mut assertion = (assertion_factory)();
+            if let Err(err) = assertion.acquire(kind, dur_secs) {
+                return Err(format!("Could not acquire OS sleep assertion: {err}"));
+            }
+            {
+                let mut inner = self.lock_inner();
+                inner.session = Some(session);
+                inner.screen_awake = Some(assertion);
+                inner.floors.reset();
+                inner.active_lpm_cause = None;
+                inner.auto_idle_since = None;
+                inner.auto_start_suppressed_until_idle = false;
+                inner.lid_actions_applied = false;
+                inner.last_end_reason = None;
+                inner.last_end_outcome = None;
+                inner.last_error = None;
+                inner.warnings = start_warnings;
+            }
+            SESSION_ACTIVE.store(true, Ordering::Release);
+            self.notify_monitor();
+            self.publish_summary();
+            return self.status();
+        }
+
+        let sudoers = probe_sudoers_status();
+        self.lock_inner().cached_sudoers_installed = Some((sudoers.installed, Instant::now()));
+        let sleep_guard = platform_sleep_guard();
 
         let lock = RecoveryLockHandle::acquire_blocking(&config_dir)
             .map_err(|err| format!("Could not acquire Keep Awake recovery lock: {err}"))?;
@@ -678,19 +736,14 @@ impl AwakeManager {
             }
         }
 
-        let mut assertion = platform_screen_awake();
-        let kind = if keep_screen {
-            ScreenAssertionKind::DisplaySleep
-        } else {
-            ScreenAssertionKind::SystemSleep
-        };
+        let mut assertion = (assertion_factory)();
         if let Err(err) = assertion.acquire(kind, dur_secs) {
             if tier == AwakeTier::UnprivilegedAssertion {
                 let _ = clear_state(&dir);
                 drop(lock);
-                return Err(format!("Could not acquire macOS sleep assertion: {err}"));
+                return Err(format!("Could not acquire OS sleep assertion: {err}"));
             }
-            start_warnings.push(format!("Could not acquire IOKit power assertion: {err}"));
+            start_warnings.push(format!("Could not acquire OS power assertion: {err}"));
         }
 
         if config.disable_app_nap_for_agents && !config.agent_list.is_empty() {
@@ -794,7 +847,7 @@ impl AwakeManager {
                 if let Err(err) = assertion.renew(rem) {
                     push_unique_warning(
                         &mut inner.warnings,
-                        format!("Could not renew IOKit power assertion: {err}"),
+                        format!("Could not renew OS power assertion: {err}"),
                     );
                 }
             }
@@ -802,9 +855,11 @@ impl AwakeManager {
         };
 
         let _ = new_remaining;
-        if let Ok(_lock) = RecoveryLockHandle::acquire_blocking(&config_dir) {
-            if let Err(err) = save_state(&awake_dir(&config_dir), &sess_clone) {
-                self.push_warning(format!("Could not persist extended session.json: {err}"));
+        if LID_CLOSED_SUPPORTED {
+            if let Ok(_lock) = RecoveryLockHandle::acquire_blocking(&config_dir) {
+                if let Err(err) = save_state(&awake_dir(&config_dir), &sess_clone) {
+                    self.push_warning(format!("Could not persist extended session.json: {err}"));
+                }
             }
         }
 
@@ -857,6 +912,18 @@ impl AwakeManager {
             inner.last_primary_probe_at = None;
             (inner.config_dir.clone(), sess, was_dimmed)
         };
+
+        if !LID_CLOSED_SUPPORTED {
+            SESSION_ACTIVE.store(false, Ordering::Release);
+            {
+                let mut inner = self.lock_inner();
+                inner.last_end_reason = Some(reason);
+                inner.last_end_outcome = Some(EndOutcome::Restored);
+            }
+            self.notify_monitor();
+            self.publish_summary();
+            return EndOutcome::Restored;
+        }
 
         let dir = awake_dir(&config_dir);
         let mut sess = match sess_opt {
@@ -1263,23 +1330,25 @@ impl AwakeManager {
     }
 
     fn idle_tick(self: &Arc<Self>) {
-        self.restore_reconnected_audio();
-        let display = PlatformDisplayDimmer::default();
-        let keyboard = PlatformKeyboardBacklight::default();
-        let outcome = {
-            let mut inner = self.lock_inner();
-            inner
-                .brightness
-                .reassert_if_due(Instant::now(), &display, &keyboard)
-        };
-        if let Some(o) = outcome {
-            for w in o.warnings {
-                self.push_warning(w);
+        if LID_CLOSED_SUPPORTED {
+            self.restore_reconnected_audio();
+            let display = PlatformDisplayDimmer::default();
+            let keyboard = PlatformKeyboardBacklight::default();
+            let outcome = {
+                let mut inner = self.lock_inner();
+                inner
+                    .brightness
+                    .reassert_if_due(Instant::now(), &display, &keyboard)
+            };
+            if let Some(o) = outcome {
+                for w in o.warnings {
+                    self.push_warning(w);
+                }
             }
         }
 
         let config = crate::tool_config::awake_settings();
-        if config.auto_agents_enabled && cfg!(target_os = "macos") {
+        if config.auto_agents_enabled && BASIC_SUPPORTED {
             let config_dir = { self.lock_inner().config_dir.clone() };
             let busy = crate::sysload::sampler::active_agent_work_present(&config_dir);
             let should_start = {
@@ -1303,33 +1372,42 @@ impl AwakeManager {
         let config = crate::tool_config::awake_settings();
         let config_dir = { self.lock_inner().config_dir.clone() };
         let sample = sensor.sample();
-        let raw_lid = read_current_lid();
+        let raw_lid = if LID_CLOSED_SUPPORTED {
+            read_current_lid()
+        } else {
+            None
+        };
         let now = Instant::now();
         let now_ms = now_unix_ms();
 
-        self.restore_reconnected_audio();
+        if LID_CLOSED_SUPPORTED {
+            self.restore_reconnected_audio();
 
-        // 1. Check brightness reassert & sample open-lid baseline.
-        let display = PlatformDisplayDimmer::default();
-        let keyboard = PlatformKeyboardBacklight::default();
-        let reassert_outcome = {
+            // 1. Check brightness reassert & sample open-lid baseline.
+            let display = PlatformDisplayDimmer::default();
+            let keyboard = PlatformKeyboardBacklight::default();
+            let reassert_outcome = {
+                let mut inner = self.lock_inner();
+                inner.last_sample = Some(sample);
+                if let Some(r) = raw_lid {
+                    inner.last_lid_reading = Some(r);
+                }
+                let r_eff = raw_lid.unwrap_or(LidReading::Open);
+                if r_eff == LidReading::Open {
+                    inner
+                        .brightness
+                        .sample_open_lid(now, true, &display, &keyboard);
+                }
+                inner.brightness.reassert_if_due(now, &display, &keyboard)
+            };
+            if let Some(ro) = reassert_outcome {
+                for w in ro.warnings {
+                    self.push_warning(w);
+                }
+            }
+        } else {
             let mut inner = self.lock_inner();
             inner.last_sample = Some(sample);
-            if let Some(r) = raw_lid {
-                inner.last_lid_reading = Some(r);
-            }
-            let r_eff = raw_lid.unwrap_or(LidReading::Open);
-            if r_eff == LidReading::Open {
-                inner
-                    .brightness
-                    .sample_open_lid(now, true, &display, &keyboard);
-            }
-            inner.brightness.reassert_if_due(now, &display, &keyboard)
-        };
-        if let Some(ro) = reassert_outcome {
-            for w in ro.warnings {
-                self.push_warning(w);
-            }
         }
 
         // 2. Check timer expiration & AutoAgents idle termination.
@@ -1362,6 +1440,11 @@ impl AwakeManager {
                     return;
                 }
             }
+        }
+
+        if !LID_CLOSED_SUPPORTED {
+            self.publish_summary();
+            return;
         }
 
         // 3. Evaluate debounced lid transitions.
@@ -2043,10 +2126,22 @@ impl AwakeManager {
 
     fn build_snapshot(&self) -> AwakeSnapshot {
         let config = crate::tool_config::awake_settings();
-        let live = platform_sleep_guard().probe_status().ok();
-        let throttled_browsers = scan_throttled_browsers(&PlatformBrowserControl::default());
+        let live = if LID_CLOSED_SUPPORTED {
+            platform_sleep_guard().probe_status().ok()
+        } else {
+            None
+        };
+        let throttled_browsers = if LID_CLOSED_SUPPORTED {
+            scan_throttled_browsers(&PlatformBrowserControl::default())
+        } else {
+            Vec::new()
+        };
         let backstop_status = backstop::status();
-        let live_lid = read_current_lid();
+        let live_lid = if LID_CLOSED_SUPPORTED {
+            read_current_lid()
+        } else {
+            None
+        };
 
         let mut inner = self.lock_inner();
         let live_or_default = live.unwrap_or_default();
@@ -2111,7 +2206,7 @@ impl AwakeManager {
 
         let sample = inner.last_sample.unwrap_or_default();
         AwakeSnapshot {
-            supported: cfg!(target_os = "macos"),
+            supported: BASIC_SUPPORTED,
             active,
             tier,
             session_id,
@@ -2148,11 +2243,15 @@ impl AwakeManager {
     }
 
     fn build_summary(&self) -> Option<AwakeSummary> {
-        if !cfg!(target_os = "macos") {
+        if !BASIC_SUPPORTED {
             return None;
         }
         let config = crate::tool_config::awake_settings();
-        let sudoers_installed = self.cached_sudoers_installed();
+        let sudoers_installed = if LID_CLOSED_SUPPORTED {
+            self.cached_sudoers_installed()
+        } else {
+            false
+        };
         let inner = self.lock_inner();
         let sample = inner.last_sample.unwrap_or_default();
         let warning = inner
@@ -2413,7 +2512,7 @@ pub fn status_from_disk() -> AwakeSnapshot {
     let now_ms = now_unix_ms();
     match session {
         Some(s) => AwakeSnapshot {
-            supported: cfg!(target_os = "macos"),
+            supported: BASIC_SUPPORTED,
             active: true,
             tier: s.tier,
             session_id: Some(s.session_id.clone()),
@@ -2439,7 +2538,7 @@ pub fn status_from_disk() -> AwakeSnapshot {
             ..AwakeSnapshot::default()
         },
         None => AwakeSnapshot {
-            supported: cfg!(target_os = "macos"),
+            supported: BASIC_SUPPORTED,
             tier: if sudoers.installed {
                 AwakeTier::LidClosedPmset
             } else {
@@ -2561,13 +2660,23 @@ fn platform_sleep_guard() -> NoopSleepGuard {
 }
 
 #[cfg(target_os = "macos")]
-fn platform_screen_awake() -> ScreenAwake<MacAssertionBackend> {
-    ScreenAwake::<MacAssertionBackend>::live()
+fn platform_screen_awake() -> ScreenAwake<Box<dyn AssertionBackend>> {
+    ScreenAwake::new(Box::new(MacAssertionBackend))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn platform_screen_awake() -> ScreenAwake<NoopAssertionBackend> {
-    ScreenAwake::<NoopAssertionBackend>::noop()
+#[cfg(target_os = "windows")]
+fn platform_screen_awake() -> ScreenAwake<Box<dyn AssertionBackend>> {
+    ScreenAwake::new(Box::new(WindowsAssertionBackend::default()))
+}
+
+#[cfg(target_os = "linux")]
+fn platform_screen_awake() -> ScreenAwake<Box<dyn AssertionBackend>> {
+    ScreenAwake::new(Box::new(LinuxAssertionBackend::default()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn platform_screen_awake() -> ScreenAwake<Box<dyn AssertionBackend>> {
+    ScreenAwake::new(Box::new(NoopAssertionBackend))
 }
 
 #[cfg(target_os = "macos")]
@@ -2659,5 +2768,71 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn basic_keep_awake_session_starts_extends_and_releases_on_shutdown() {
+        use std::sync::atomic::AtomicU32;
+
+        #[derive(Default)]
+        struct CountingBackend {
+            created: Arc<AtomicU32>,
+            renewed: Arc<AtomicU32>,
+            released: Arc<AtomicU32>,
+        }
+
+        impl AssertionBackend for CountingBackend {
+            fn create(
+                &self,
+                _kind: ScreenAssertionKind,
+                _timeout_secs: u64,
+            ) -> Result<u32, String> {
+                let id = self.created.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(id)
+            }
+            fn renew(&self, _id: u32, _timeout_secs: u64) -> Result<(), String> {
+                self.renewed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn release(&self, _id: u32) -> Result<(), String> {
+                self.released.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(AwakeManager::new(dir.path().to_path_buf()));
+        let created = Arc::new(AtomicU32::new(0));
+        let renewed = Arc::new(AtomicU32::new(0));
+        let released = Arc::new(AtomicU32::new(0));
+        {
+            let c = Arc::clone(&created);
+            let r = Arc::clone(&renewed);
+            let rel = Arc::clone(&released);
+            mgr.lock_inner().assertion_factory = Arc::new(move || {
+                ScreenAwake::new(Box::new(CountingBackend {
+                    created: Arc::clone(&c),
+                    renewed: Arc::clone(&r),
+                    released: Arc::clone(&rel),
+                }))
+            });
+        }
+
+        let started = mgr.start(Some(3600), Some(false), Some(false)).unwrap();
+        assert!(started.supported);
+        assert!(started.active);
+        assert_eq!(created.load(Ordering::SeqCst), 1);
+
+        let extended = mgr.extend(1800).unwrap();
+        assert!(extended.active);
+        assert!(extended.remaining_secs.unwrap_or(0) > 3600);
+        assert_eq!(renewed.load(Ordering::SeqCst), 1);
+
+        mgr.shutdown_manager();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        let after = mgr.status().unwrap();
+        assert!(!after.active);
+        assert_eq!(after.last_end_reason, Some(EndReason::Quit));
+        assert_eq!(after.last_end_outcome, Some(EndOutcome::Restored));
     }
 }

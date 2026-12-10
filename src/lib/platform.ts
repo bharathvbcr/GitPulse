@@ -60,6 +60,11 @@ export interface HostPlatform {
   readonly native_material: boolean;
   readonly liquid_glass: boolean;
   readonly high_refresh: boolean;
+  readonly keep_awake_basic: boolean;
+  readonly keep_awake_lid_closed: boolean;
+  readonly desktop_notifications: boolean;
+  readonly terminal_host_daemon: boolean;
+  readonly agent_op_hooks: boolean;
 }
 
 /** The same facts with `os` narrowed to a host this app knows how to address. */
@@ -75,7 +80,20 @@ export interface HostProfile {
   readonly liquid_glass: boolean;
   /** Whether this build can lift the webview's 60 Hz frame-rate cap; WebKit's answer comes when it is applied. */
   readonly high_refresh: boolean;
+  /** Whether unprivileged Keep Awake (preventing idle sleep while lid is open) is built in. */
+  readonly keep_awake_basic: boolean;
+  /** Whether macOS lid-closed Keep Awake (`pmset`, CoreAudio, display/app freeze) is built in. */
+  readonly keep_awake_lid_closed: boolean;
+  /** Whether native OS desktop notifications are wired on this host. */
+  readonly desktop_notifications: boolean;
+  /** Whether persistent terminal sessions can attach to an out-of-process `waylode-ptyd` daemon. */
+  readonly terminal_host_daemon: boolean;
+  /** Whether agent op-hook capture (Reflog Agent ops) is supported on this host. */
+  readonly agent_op_hooks: boolean;
 }
+
+/** Semantic alias for capability-driven UI checks. */
+export type PlatformCapabilities = HostProfile;
 
 export function isHostOS(value: unknown): value is HostOS {
   return value === "macos" || value === "windows" || value === "linux" || value === "unknown";
@@ -118,6 +136,11 @@ export function fallbackHostPlatform(): HostProfile {
     native_material: false,
     liquid_glass: false,
     high_refresh: false,
+    keep_awake_basic: false,
+    keep_awake_lid_closed: false,
+    desktop_notifications: false,
+    terminal_host_daemon: false,
+    agent_op_hooks: false,
   };
 }
 
@@ -136,5 +159,10 @@ export function parseHostPlatform(value: unknown): HostProfile {
     native_material: raw.native_material === true,
     liquid_glass: raw.liquid_glass === true,
     high_refresh: raw.high_refresh === true,
+    keep_awake_basic: raw.keep_awake_basic === true,
+    keep_awake_lid_closed: raw.keep_awake_lid_closed === true,
+    desktop_notifications: raw.desktop_notifications === true,
+    terminal_host_daemon: raw.terminal_host_daemon === true,
+    agent_op_hooks: raw.agent_op_hooks === true,
   };
 }

@@ -6,6 +6,7 @@
  * bulk / selective Terminal and Copy command paths in the setup wizard.
  */
 import type { InstallRung } from "./externalTools";
+import type { HostOS } from "../platform";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
@@ -89,6 +90,73 @@ export const PREREQ_REMEDIATION: Record<string, PrereqRemediation> = {
     installHint: "Required only when fetching prebuilt GitHub release archives.",
   },
 };
+
+/**
+ * OS-specific prerequisite remediation for the setup wizard preflight step.
+ * Avoids showing macOS-only commands (`brew`, `xcode-select`, Unix curl pipes)
+ * on Windows or Linux hosts.
+ */
+export function prereqRemediationFor(
+  name: string,
+  os: HostOS = "macos",
+): PrereqRemediation | undefined {
+  if (os === "windows") {
+    switch (name) {
+      case "cargo":
+        return {
+          label: "Rust / Cargo",
+          installHint:
+            "Install Rust & Cargo via winget or rustup-init.exe, then restart Waylode so PATH refreshes.",
+          command: "winget install --id Rustlang.Rustup -e",
+        };
+      case "c_compiler":
+        return {
+          label: "C compiler",
+          installHint:
+            "Required to compile tree-sitter grammars for DevMap. Install Visual Studio Build Tools with the C++ desktop workload.",
+          command: "winget install --id Microsoft.VisualStudio.2022.BuildTools -e",
+        };
+      case "go":
+        return {
+          label: "Go toolchain",
+          installHint:
+            "Install Go (matching go.mod) via winget or go.dev/dl/, then reopen Waylode.",
+          command: "winget install --id GoLang.Go -e",
+        };
+      case "curl":
+        return {
+          label: "curl",
+          installHint:
+            "Windows includes curl.exe in System32; ensure it is available on PATH if fetching release archives.",
+        };
+      default:
+        return PREREQ_REMEDIATION[name];
+    }
+  }
+  if (os === "linux") {
+    switch (name) {
+      case "cargo":
+        return PREREQ_REMEDIATION.cargo;
+      case "c_compiler":
+        return {
+          label: "C compiler",
+          installHint:
+            "Required to compile tree-sitter grammars for DevMap. Install gcc/clang and standard build tools via your package manager.",
+          command: "sudo apt-get install -y build-essential",
+        };
+      case "go":
+        return {
+          label: "Go toolchain",
+          installHint:
+            "Install Go (matching go.mod) via your package manager or go.dev/dl/, then reopen Waylode.",
+          command: "sudo apt-get install -y golang-go",
+        };
+      default:
+        return PREREQ_REMEDIATION[name];
+    }
+  }
+  return PREREQ_REMEDIATION[name];
+}
 
 export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }> = {
   already_on_path: {

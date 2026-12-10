@@ -31,6 +31,7 @@
   } from "../desktop/permissions";
   import {
     nonMacPermissionsSummary,
+    osDisplayName,
     repoTrustBoundaryCopy,
     repositoryAccessGuidance,
     systemSettingsName,
@@ -73,14 +74,14 @@
   };
 
   const bundle = $derived(snapshot?.bundle ?? null);
-  const signing = $derived(bundle ? signingGuidance(bundle) : null);
+  const nonMacHost = $derived(isTauri() && $hostPlatform.os !== "macos");
+  const signing = $derived(bundle ? signingGuidance(bundle, $hostPlatform.os) : null);
   const permissions = $derived<SystemPermissionEntry[]>(snapshot?.permissions ?? []);
   const neverRequested = $derived(
     snapshot?.never_requested.length
       ? snapshot.never_requested
       : DEFAULT_NEVER_REQUESTED_PERMISSIONS,
   );
-  const nonMacHost = $derived(isTauri() && $hostPlatform.os !== "macos");
 
   async function refreshPermissions(): Promise<void> {
     try {
@@ -186,10 +187,14 @@
   >
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <h3 class="gp-label">App install &amp; signing identity</h3>
+        <h3 class="gp-label">
+          {nonMacHost ? "App executable & host environment" : "App install & signing identity"}
+        </h3>
         {#if !filtering}
           <p class="text-textMuted text-micro mt-1">
-            Where Waylode is running from and whether operating system privacy grants persist across launches.
+            {nonMacHost
+              ? `Where Waylode is running from on ${osDisplayName($hostPlatform.os)}.`
+              : "Where Waylode is running from and whether operating system privacy grants persist across launches."}
           </p>
         {/if}
       </div>
@@ -230,24 +235,30 @@
             <ShieldCheck size={10} />
             {signing.label}
           </span>
-          <span
-            class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
-            data-testid="permissions-applications-badge"
-          >
-            {bundle.in_applications
-              ? "In /Applications"
-              : bundle.is_bundled
-                ? "Outside /Applications"
-                : "Unbundled"}
-          </span>
+          {#if !nonMacHost}
+            <span
+              class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
+              data-testid="permissions-applications-badge"
+            >
+              {bundle.in_applications
+                ? "In /Applications"
+                : bundle.is_bundled
+                  ? "Outside /Applications"
+                  : "Unbundled"}
+            </span>
+          {/if}
           {#if bundle.bundle_id}
             <span class="font-mono text-micro text-textMuted">{bundle.bundle_id}</span>
           {/if}
         </div>
         <p class="text-meta text-textPrimary">{signing.summary}</p>
-        <p class="text-micro text-textMuted">{signing.persistenceNote}</p>
-        <p class="text-micro text-textMuted">{signing.locationNote}</p>
-        {#if bundle.signing_detail && (bundle.signing_kind === "unknown" || bundle.signing_detail.includes("Could not") || bundle.signing_detail.includes("not valid UTF-8"))}
+        {#if signing.persistenceNote}
+          <p class="text-micro text-textMuted">{signing.persistenceNote}</p>
+        {/if}
+        {#if signing.locationNote}
+          <p class="text-micro text-textMuted">{signing.locationNote}</p>
+        {/if}
+        {#if !nonMacHost && bundle.signing_detail && (bundle.signing_kind === "unknown" || bundle.signing_detail.includes("Could not") || bundle.signing_detail.includes("not valid UTF-8"))}
           <p class="text-micro text-textMuted">{bundle.signing_detail}</p>
         {/if}
         <div class="font-mono text-micro text-textMuted break-all">
@@ -289,8 +300,19 @@
     {/if}
 
     {#if nonMacHost}
-      <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-1.5">
-        <p class="text-meta text-textPrimary">{nonMacPermissionsSummary($hostPlatform.os)}</p>
+      <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2" data-testid="permissions-nonmac-summary">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-meta font-medium text-textPrimary">Desktop notifications</span>
+          <span
+            class="gp-pill {badgeClass($hostPlatform.desktop_notifications ? 'ok' : 'muted')}"
+            data-testid="permissions-notifications-status"
+          >
+            {$hostPlatform.desktop_notifications ? "Native OS alerts enabled" : "In-app inbox only"}
+          </span>
+        </div>
+        <p class="text-meta text-textPrimary">
+          {nonMacPermissionsSummary($hostPlatform.os, $hostPlatform.desktop_notifications)}
+        </p>
         <p class="text-micro text-textMuted leading-relaxed">
           {repositoryAccessGuidance($hostPlatform.os)}
         </p>
