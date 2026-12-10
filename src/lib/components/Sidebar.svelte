@@ -101,7 +101,11 @@
     PinOff,
     Plus,
     Search,
+    Undo2,
   } from "@lucide/svelte";
+  import { askConfirm } from "../stores/modalStore";
+  import { reportFailure } from "../stores/mutationOutcome";
+  import { discardFileConfirmOptions } from "../files/discardConfirm";
   import ScrollCue from "./ScrollCue.svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
@@ -458,6 +462,14 @@
   }
   function unstageAll() {
     void repoStore.unstageAll();
+  }
+
+  async function discardFile(path: string) {
+    const target = repoStore.captureTarget();
+    const confirmed = await askConfirm(discardFileConfirmOptions(path, $currentRepoPath));
+    if (!confirmed) return;
+    const outcome = await repoStore.discardChanges(path, target);
+    reportFailure(outcome, "Couldn't discard the changes");
   }
 
   function pathClass(conflicted: boolean): string {
@@ -900,6 +912,19 @@
                             <span class="text-faint text-micro">{parts.dir}</span>
                           {/if}
                           <span class="text-textPrimary font-medium">{parts.name}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void discardFile(f.path);
+                          }}
+                          title="Discard file changes"
+                          aria-label="Discard file changes"
+                          data-testid="sidebar-discard-file"
+                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+                        >
+                          <Undo2 size={12} />
                         </button>
                         <button
                           type="button"

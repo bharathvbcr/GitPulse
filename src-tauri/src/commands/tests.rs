@@ -2124,3 +2124,265 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
 }
+
+#[test]
+fn cmd_discard_selective_patch_reverts_only_selected_hunk_or_lines() {
+    use crate::diff::{DiffLineType, UnifiedDiffHunk, UnifiedDiffLine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_in(root, &["init", "-b", "main"]);
+    crate::test_support::trust_repo(root);
+    let base = "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\n";
+    std::fs::write(root.join("notes.txt"), base).unwrap();
+    git_in(root, &["add", "notes.txt"]);
+    git_in(root, &["commit", "-m", "initial"]);
+
+    // Modify two separate regions (hunk 1 near top, hunk 2 near bottom).
+    let edited = "alpha\nbeta-edit\ngamma\ndelta\nepsilon\nzeta\neta-edit\ntheta\n";
+    std::fs::write(root.join("notes.txt"), edited).unwrap();
+
+    // Discard ONLY the first hunk (beta-edit -> beta); keep eta-edit.
+    let hunk_one_patch = FilePatch {
+        old_path: "notes.txt".into(),
+        new_path: "notes.txt".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 1,
+            old_lines: 3,
+            new_start: 1,
+            new_lines: 3,
+            header: "@@ -1,3 +1,3 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(1),
+                    new_line_no: Some(1),
+                    content: "alpha".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(2),
+                    new_line_no: None,
+                    content: "beta".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(2),
+                    content: "beta-edit".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(3),
+                    new_line_no: Some(3),
+                    content: "gamma".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+            ],
+        }],
+    };
+    let root_str = root.to_string_lossy().to_string();
+    tauri::async_runtime::block_on(cmd_discard_selective_patch(
+        root_str.clone(),
+        hunk_one_patch,
+    ))
+    .expect("discarding first hunk should succeed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta-edit\ntheta\n",
+        "first hunk reverted while second hunk remained"
+    );
+
+    // Now add two lines at the end of the file and discard ONLY the first added line.
+    let two_adds =
+        "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta-edit\ntheta\nfirst-add\nsecond-add\n";
+    std::fs::write(root.join("notes.txt"), two_adds).unwrap();
+    let single_line_patch = FilePatch {
+        old_path: "notes.txt".into(),
+        new_path: "notes.txt".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 7,
+            old_lines: 2,
+            new_start: 7,
+            new_lines: 4,
+            header: "@@ -7,2 +7,4 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(7),
+                    new_line_no: None,
+                    content: "eta".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(7),
+                    content: "eta-edit".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(8),
+                    new_line_no: Some(8),
+                    content: "theta".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(9),
+                    content: "first-add".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(10),
+                    content: "second-add".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+            ],
+        }],
+    };
+    tauri::async_runtime::block_on(cmd_discard_selective_patch(root_str, single_line_patch))
+        .expect("discarding a single selected line should succeed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\neta-edit\ntheta\nsecond-add\n",
+        "only the selected addition was reverted"
+    );
+}
+
+#[test]
+fn cmd_discard_selective_patch_handles_missing_trailing_newline() {
+    use crate::diff::{DiffLineType, UnifiedDiffHunk, UnifiedDiffLine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_in(root, &["init", "-b", "main"]);
+    crate::test_support::trust_repo(root);
+    // File without a trailing newline on its final line.
+    std::fs::write(root.join("eof.txt"), "first\nsecond").unwrap();
+    git_in(root, &["add", "eof.txt"]);
+    git_in(root, &["commit", "-m", "initial"]);
+
+    // Edit final line, still without a trailing newline.
+    std::fs::write(root.join("eof.txt"), "first\nsecond-edited").unwrap();
+
+    let patch = FilePatch {
+        old_path: "eof.txt".into(),
+        new_path: "eof.txt".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 1,
+            old_lines: 2,
+            new_start: 1,
+            new_lines: 2,
+            header: "@@ -1,2 +1,2 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(1),
+                    new_line_no: Some(1),
+                    content: "first".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(2),
+                    new_line_no: None,
+                    content: "second".into(),
+                    is_selected: true,
+                    no_newline: true,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(2),
+                    content: "second-edited".into(),
+                    is_selected: true,
+                    no_newline: true,
+                },
+            ],
+        }],
+    };
+    let root_str = root.to_string_lossy().to_string();
+    tauri::async_runtime::block_on(cmd_discard_selective_patch(root_str, patch))
+        .expect("discarding a hunk without trailing newline should succeed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("eof.txt")).unwrap(),
+        "first\nsecond",
+        "original content without trailing newline restored verbatim"
+    );
+}
+
+#[test]
+fn cmd_discard_selective_patch_refuses_restricted_path_via_guard_file() {
+    use crate::diff::{DiffLineType, UnifiedDiffHunk, UnifiedDiffLine};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    git_in(root, &["init", "-b", "main"]);
+    crate::test_support::trust_repo(root);
+    std::fs::write(root.join(".mcp.json"), "{\"servers\":{}}\n").unwrap();
+    git_in(root, &["add", ".mcp.json"]);
+    git_in(root, &["commit", "-m", "initial"]);
+
+    let modified = "{\"servers\":{\"local\":true}}\n";
+    std::fs::write(root.join(".mcp.json"), modified).unwrap();
+
+    let patch = FilePatch {
+        old_path: ".mcp.json".into(),
+        new_path: ".mcp.json".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 1,
+            header: "@@ -1,1 +1,1 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(1),
+                    new_line_no: None,
+                    content: "{\"servers\":{}}".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(1),
+                    content: "{\"servers\":{\"local\":true}}".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+            ],
+        }],
+    };
+    let root_str = root.to_string_lossy().to_string();
+    let err = tauri::async_runtime::block_on(cmd_discard_selective_patch(root_str, patch))
+        .expect_err("restricted path .mcp.json must be refused by guard_file");
+    assert!(
+        !err.message.is_empty(),
+        "refusal should carry a clear error message"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+        modified,
+        "restricted file must remain untouched on disk"
+    );
+}

@@ -38,6 +38,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { debounce } from "../../async/debounce";
   import { formatError } from "../../ui/formatError";
+  import { discardFileConfirmOptions } from "../../files/discardConfirm";
   import { describeError } from "../../ui/copy/describeFailure";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { highlightMatches } from "../../branches/groupBranches";
@@ -1249,11 +1250,7 @@
     closeContextMenu();
     // The repository this file belongs to, held across the confirm.
     const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
+    const confirmed = await askConfirm(discardFileConfirmOptions(path, $currentRepoPath));
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");

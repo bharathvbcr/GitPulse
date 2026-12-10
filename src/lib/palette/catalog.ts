@@ -1,9 +1,11 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Undo2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { askText } from "../stores/modalStore";
+import { askConfirm, askText } from "../stores/modalStore";
+import { discardFileConfirmOptions } from "../files/discardConfirm";
+import { hasUnstagedChanges } from "../files/fileStatus";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
@@ -359,6 +361,20 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     ...agentSendCommands(state, unavailable, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
+    { id: "discard_file", label: "Discard changes in selected file…", description: state.selectedFilePath ? `Revert uncommitted changes to ${state.selectedFilePath}` : "Revert uncommitted working-tree changes in the selected file", keywords: "discard revert reset restore file working tree", category: "Git actions", icon: Undo2, closeBefore: true, disabledReason: worktree ?? (() => {
+      const file = state.selectedFilePath;
+      if (!file) return "Select a changed file first.";
+      const entry = state.statuses.find((s) => s.path === file);
+      if (!entry || !hasUnstagedChanges(entry)) return "The selected file has no unstaged changes to discard.";
+      return undefined;
+    })(), action: async () => {
+      checkOrigin();
+      const file = state.selectedFilePath;
+      if (!file) return { ok: false };
+      const confirmed = await askConfirm(discardFileConfirmOptions(file, state.currentPath));
+      if (!confirmed) return { ok: false };
+      return repoStore.discardChanges(file, target);
+    } },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
       if (!name?.trim()) return { ok: false };

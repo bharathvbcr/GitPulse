@@ -4854,6 +4854,7 @@ describe("repoStore mutation targets", () => {
       };
     const invoke = makeInvoke({
       cmd_discard_changes: track("cmd_discard_changes"),
+      cmd_discard_selective_patch: track("cmd_discard_selective_patch"),
       cmd_reset: track("cmd_reset"),
       cmd_delete_branch: track("cmd_delete_branch"),
       cmd_create_branch: track("cmd_create_branch"),
@@ -4923,8 +4924,10 @@ describe("repoStore mutation targets", () => {
   });
 
   type Mutating = ReturnType<typeof makeStore>["store"];
+  const samplePatch = { old_path: "f", new_path: "f", hunks: [] };
   it.each([
     ["discardChanges", (s: Mutating, t: never) => s.discardChanges("f", t), "cmd_discard_changes"],
+    ["discardSelectivePatch", (s: Mutating, t: never) => s.discardSelectivePatch(samplePatch, t), "cmd_discard_selective_patch"],
     ["resetTo", (s: Mutating, t: never) => s.resetTo("keep", "abc", t), "cmd_reset"],
     ["deleteBranch", (s: Mutating, t: never) => s.deleteBranch("x", false, t), "cmd_delete_branch"],
     ["renameBranch", (s: Mutating, t: never) => s.renameBranch("x", "y", t), "cmd_rename_branch"],

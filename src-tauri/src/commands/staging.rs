@@ -98,6 +98,29 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
+/// Discards selected hunks or lines from a tracked file in the working tree.
+///
+/// Validates the patch payload, checks both the file write gate (so restricted
+/// paths cannot be modified through selective patches) and the command gate for
+/// `git apply`, then applies the reverse patch directly to the working tree.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        PatchBuilder::validate_file_patch(&file_patch)?;
+        let patch = PatchBuilder::build_selective_patch(&file_patch, false);
+        guard_file(&repo_path, &file_patch.new_path, "modify")?;
+        if file_patch.old_path != "/dev/null" && file_patch.old_path != file_patch.new_path {
+            guard_file(&repo_path, &file_patch.old_path, "modify")?;
+        }
+        guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        GitWriter::apply_patch_to_worktree(&repo_path, &patch)
+    })
+    .await
+}
+
 /// The secret gate's policy for a commit or push the webview asked for.
 /// `allow_secrets` is sent only by the commit view's "Commit anyway" button
 /// and the "Push anyway" / "Publish anyway" actions on a push refusal, which

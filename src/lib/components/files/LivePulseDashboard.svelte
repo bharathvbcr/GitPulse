@@ -24,6 +24,7 @@
   import { formatAge } from "../../storage/format";
   import { askConfirm } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
+  import { discardFileConfirmOptions } from "../../files/discardConfirm";
   import { promptQuickCommit } from "../../commit/quickCommit";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
@@ -157,14 +158,9 @@
   async function discardFile(path: string) {
     // The repository this file belongs to, held across the confirm.
     const target = repoStore.captureTarget();
-    const agent = agentByPath.get(path);
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: agent?.working
-        ? `The Mavi thread "${agent.title}" is editing ${path} right now. Discard all uncommitted changes to it anyway? This cannot be undone, and the agent may write to it again.`
-        : `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
+    const confirmed = await askConfirm(
+      discardFileConfirmOptions(path, $currentRepoPath, agentByPath.get(path) ?? null),
+    );
     if (!confirmed) return;
     const outcome = await repoStore.discardChanges(path, target);
     reportFailure(outcome, "Couldn't discard the changes");
