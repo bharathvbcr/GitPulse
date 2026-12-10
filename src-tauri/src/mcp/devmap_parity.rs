@@ -45,32 +45,56 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 
 fn depth_spec() -> Spec {
-    Spec::int(
+    Spec::int_default(
         "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         1,
-        64,
+        devmap_query::params::MAX_TRAVERSAL_DEPTH as u64,
+        devmap_query::params::DEFAULT_WALK_DEPTH as i64,
     )
 }
 
 fn confidence_spec() -> Spec {
-    Spec::Num {
-        desc: "Minimum edge confidence in [0,1] (default 0.0)",
-        min: 0.0,
-        max: 1.0,
-    }
+    Spec::num_default(
+        "Minimum edge confidence in [0,1] (default 0.0)",
+        0.0,
+        1.0,
+        f64::from(devmap_query::params::DEFAULT_MIN_CONFIDENCE),
+    )
+}
+
+fn ask_confidence_spec() -> Spec {
+    Spec::num_default(
+        "Minimum edge confidence in [0,1] (default 1.0, deterministic rung)",
+        0.0,
+        1.0,
+        f64::from(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
+    )
+}
+
+fn fan_out_budget_spec() -> Spec {
+    Spec::int_default(
+        "Token budget per target, per direction — not for the answer as a whole. Walks callers and callees separately for each target, so up to 16 targets can expand up to 32x the budget (32 x 2000 tokens at the default).",
+        1,
+        u64::from(devmap_query::params::MAX_TOKEN_BUDGET),
+        i64::from(devmap_query::params::DEFAULT_TOKEN_BUDGET),
+    )
 }
 
 fn min_rung_spec() -> Spec {
-    path_spec("Optional minimum resolution rung")
+    Spec::one_of(
+        "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        devmap_query::params::RUNG_LABELS,
+    )
 }
 
 fn targets_spec() -> Spec {
     Spec::StrArray {
-        desc: "Symbols or file paths (max 16)",
+        desc: "Symbols, file paths, or `file::symbol` IDs to disambiguate common names (max 16)",
         min_items: 1,
         max_items: crate::codeintel::MAX_NEIGHBOR_TARGETS,
         item_min: 1,
         item_max: MAX_ARG_CHARS as usize,
+        item_enum: None,
         unit: Unit::Chars,
     }
 }
@@ -82,7 +106,7 @@ fn targets_spec() -> Spec {
 tool_args! {
     pub(super) struct DependenciesArgs {
         repo_path: String = repo_spec(),
-        target: String = path_spec("File or symbol whose dependencies to read"),
+        target: String = path_spec("File path, symbol name, or `file::symbol` to disambiguate a common name"),
         budget: Option<u32> = budget_spec(),
         min_confidence: Option<f32> = confidence_spec(),
         min_rung: Option<String> = min_rung_spec(),
@@ -92,7 +116,7 @@ tool_args! {
 tool_args! {
     pub(super) struct ImpactArgs {
         repo_path: String = repo_spec(),
-        target: String = path_spec("Symbol or file path"),
+        target: String = path_spec("Symbol name, file path, or `file::symbol` to disambiguate a common name"),
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
@@ -103,8 +127,8 @@ tool_args! {
 tool_args! {
     pub(super) struct TraceArgs {
         repo_path: String = repo_spec(),
-        from: String = path_spec("Origin symbol or file"),
-        to: String = path_spec("Destination symbol or file"),
+        from: String = path_spec("Origin symbol, file path, or `file::symbol` to disambiguate a common name"),
+        to: String = path_spec("Destination symbol, file path, or `file::symbol` to disambiguate a common name"),
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
@@ -116,9 +140,10 @@ tool_args! {
     pub(super) struct NeighborsArgs {
         repo_path: String = repo_spec(),
         targets: Vec<String> = targets_spec(),
-        budget: Option<u32> = budget_spec(),
+        budget: Option<u32> = fan_out_budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
     }
 }
 
@@ -151,10 +176,20 @@ fn languages_spec() -> Spec {
 }
 
 fn kinds_spec() -> Spec {
-    Spec::chars_array(
+    Spec::chars_array_enum(
         "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed",
+        1,
         devmap_query::MAX_SCOPE_KINDS,
+        1,
         64,
+        devmap_query::params::SYMBOL_KIND_LABELS,
+    )
+}
+
+fn kind_spec() -> Spec {
+    Spec::one_of(
+        "One symbol kind, ignoring case; same as a single entry of kinds",
+        devmap_query::params::SYMBOL_KIND_LABELS,
     )
 }
 
@@ -168,7 +203,7 @@ tool_args! {
         languages: Option<Vec<String>> = languages_spec(),
         language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
         kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+        kind: Option<String> = kind_spec(),
     }
 }
 
@@ -177,15 +212,21 @@ tool_args! {
         repo_path: String = repo_spec(),
         query: String = path_spec("Symbol name or fragment"),
         budget: Option<u32> = budget_spec(),
-        limit: Option<u32> = Spec::int("Maximum definitions to return (default 20)", 1, 100),
+        limit: Option<u32> = Spec::int_default(
+            "Maximum definitions to return (default 20)",
+            1,
+            u64::from(devmap_query::params::MAX_EXPLORE_LIMIT),
+            i64::from(devmap_query::params::DEFAULT_EXPLORE_LIMIT),
+        ),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
         language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
         kinds: Option<Vec<String>> = kinds_spec(),
-        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+        kind: Option<String> = kind_spec(),
     }
 }
 
@@ -219,6 +260,7 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
     }
 }
 
@@ -227,9 +269,12 @@ tool_args! {
         repo_path: String = repo_spec(),
         query: String = path_spec("A plain-language question or description of behaviour."),
         budget: Option<u32> = budget_spec(),
-        min_confidence: Option<f32> = confidence_spec(),
+        min_confidence: Option<f32> = ask_confidence_spec(),
+        min_rung: Option<String> = min_rung_spec(),
         paths: Option<Vec<String>> = paths_spec(),
+        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
         languages: Option<Vec<String>> = languages_spec(),
+        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
     }
 }
 
@@ -690,7 +735,7 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                     &a.repo_path,
                     &a.targets,
                     a.budget,
-                    None,
+                    a.min_rung.as_deref(),
                     bounds(a.depth, a.min_confidence)
                 )
             )))
@@ -717,6 +762,11 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_explore" => {
             let a: ExploreArgs = parse(name, arguments)?;
+            let effective_confidence = crate::codeintel::resolve_min_rung_confidence(
+                a.min_confidence,
+                a.min_rung.as_deref(),
+                devmap_query::params::DEFAULT_MIN_CONFIDENCE,
+            )?;
             let options = name_query_options(
                 a.paths,
                 a.path,
@@ -731,28 +781,43 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 &a.query,
                 a.budget,
                 a.limit,
-                bounds(a.depth, a.min_confidence),
+                bounds(a.depth, effective_confidence),
                 &options
             )))
         }
         "devmap_affected_tests" => {
             let a: AffectedTestsArgs = parse(name, arguments)?;
+            let effective_confidence = crate::codeintel::resolve_min_rung_confidence(
+                a.min_confidence,
+                a.min_rung.as_deref(),
+                devmap_query::params::DEFAULT_MIN_CONFIDENCE,
+            )?;
             Ok(json!(crate::codeintel::affected_tests(
                 &a.repo_path,
                 &a.targets,
                 a.budget,
-                bounds(a.depth, a.min_confidence)
+                bounds(a.depth, effective_confidence)
             )))
         }
         "devmap_ask_evidence" => {
             let a: AskEvidenceArgs = parse(name, arguments)?;
-            let paths = a.paths.unwrap_or_default();
-            let languages = a.languages.unwrap_or_default();
+            let effective_confidence = crate::codeintel::resolve_min_rung_confidence(
+                a.min_confidence,
+                a.min_rung.as_deref(),
+                devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE,
+            )?;
+            let paths: Vec<String> = a.paths.into_iter().flatten().chain(a.path).collect();
+            let languages: Vec<String> = a
+                .languages
+                .into_iter()
+                .flatten()
+                .chain(a.language)
+                .collect();
             Ok(json!(crate::codeintel::ask_evidence_with(
                 &a.repo_path,
                 &a.query,
                 a.budget,
-                a.min_confidence,
+                effective_confidence,
                 &paths,
                 &languages,
                 true,
@@ -1647,5 +1712,141 @@ mod tests {
             "expected delta_caller.rs in ask_evidence files: {out}"
         );
         assert!(out["related_tests"]["available"].is_boolean(), "{out}");
+    }
+
+    #[test]
+    fn parameter_contracts_match_devmap_query_and_validate_enums() {
+        let defs = tool_definitions();
+        let find = |name: &str| {
+            defs.iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"))
+                .clone()
+        };
+
+        // 1. Every tool's inputSchema uses only SUPPORTED_KEYWORDS.
+        for def in &defs {
+            let unsupported = crate::mcp::validate::unsupported_keywords(&def["inputSchema"]);
+            assert!(
+                unsupported.is_empty(),
+                "{} has unsupported keywords: {unsupported:?}",
+                def["name"]
+            );
+        }
+
+        // 2. ask_evidence advertises min_confidence default 1.0, min_rung enum, and singular path/language aliases.
+        let ask_props = &find("devmap_ask_evidence")["inputSchema"]["properties"];
+        assert_eq!(
+            ask_props["min_confidence"]["default"],
+            json!(f64::from(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE))
+        );
+        assert_eq!(
+            ask_props["min_rung"]["enum"],
+            json!(devmap_query::params::RUNG_LABELS)
+        );
+        assert!(ask_props["path"].is_object());
+        assert!(ask_props["language"].is_object());
+
+        // 3. neighbors advertises 100,000 budget cap, 2,000 default, 32x fan-out warning, and min_rung.
+        let neighbors_props = &find("devmap_neighbors")["inputSchema"]["properties"];
+        assert_eq!(
+            neighbors_props["budget"]["default"],
+            json!(devmap_query::params::DEFAULT_TOKEN_BUDGET)
+        );
+        assert_eq!(
+            neighbors_props["budget"]["maximum"],
+            json!(devmap_query::params::MAX_TOKEN_BUDGET)
+        );
+        assert!(
+            neighbors_props["budget"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("32x"),
+            "neighbors budget must warn about 32x fan-out"
+        );
+        assert_eq!(
+            neighbors_props["min_rung"]["enum"],
+            json!(devmap_query::params::RUNG_LABELS)
+        );
+
+        // 4. search and explore publish canonical lowercase SYMBOL_KIND_LABELS on kind and kinds.items.
+        for tool_name in ["devmap_search", "devmap_explore"] {
+            let props = &find(tool_name)["inputSchema"]["properties"];
+            assert_eq!(
+                props["kind"]["enum"],
+                json!(devmap_query::params::SYMBOL_KIND_LABELS)
+            );
+            assert_eq!(
+                props["kinds"]["items"]["enum"],
+                json!(devmap_query::params::SYMBOL_KIND_LABELS)
+            );
+        }
+
+        // 5. All traversal tools document file::symbol and reject invalid min_rung with the allowed list.
+        for (tool_name, target_key, sample_args) in [
+            (
+                "devmap_dependencies",
+                "target",
+                json!({"repo_path": "/tmp/r", "target": "foo", "min_rung": "bogus"}),
+            ),
+            (
+                "devmap_impact",
+                "target",
+                json!({"repo_path": "/tmp/r", "target": "foo", "min_rung": "bogus"}),
+            ),
+            (
+                "devmap_trace",
+                "from",
+                json!({"repo_path": "/tmp/r", "from": "a", "to": "b", "min_rung": "bogus"}),
+            ),
+            (
+                "devmap_neighbors",
+                "targets",
+                json!({"repo_path": "/tmp/r", "targets": ["foo"], "min_rung": "bogus"}),
+            ),
+            (
+                "devmap_affected_tests",
+                "targets",
+                json!({"repo_path": "/tmp/r", "targets": ["foo"], "min_rung": "bogus"}),
+            ),
+        ] {
+            let schema = &find(tool_name)["inputSchema"];
+            let desc = schema["properties"][target_key]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                desc.contains("file::symbol"),
+                "{tool_name}.{target_key} must mention file::symbol: {desc}"
+            );
+            let violations = crate::mcp::validate::validate(&sample_args, schema);
+            assert!(
+                !violations.is_empty(),
+                "{tool_name} must reject bogus min_rung"
+            );
+            let rendered = crate::mcp::validate::refusal(tool_name, &violations);
+            for label in devmap_query::params::RUNG_LABELS {
+                assert!(
+                    rendered.contains(label),
+                    "{tool_name} refusal should list {label}: {rendered}"
+                );
+            }
+        }
+
+        // 6. Case-insensitive kind/kinds still pass validate_arguments while unknown kinds fail.
+        assert!(crate::mcp::validate_arguments(
+            "devmap_search",
+            &json!({"repo_path": "/tmp/r", "query": "foo", "kind": "Function"})
+        )
+        .is_ok());
+        assert!(crate::mcp::validate_arguments(
+            "devmap_search",
+            &json!({"repo_path": "/tmp/r", "query": "foo", "kinds": ["Struct", "function"]})
+        )
+        .is_ok());
+        assert!(crate::mcp::validate_arguments(
+            "devmap_search",
+            &json!({"repo_path": "/tmp/r", "query": "foo", "kinds": ["not_a_kind"]})
+        )
+        .is_err());
     }
 }

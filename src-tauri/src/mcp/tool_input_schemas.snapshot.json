@@ -3,22 +3,35 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -27,7 +40,7 @@
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
+        "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names (max 16) (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
           "minLength": 1,
@@ -48,10 +61,17 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
+      },
+      "language": {
+        "description": "One language; same as a single entry of languages (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
       },
       "languages": {
         "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
@@ -63,10 +83,27 @@
         "type": "array"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 1.0,
+        "description": "Minimum edge confidence in [0,1] (default 1.0, deterministic rung)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "path": {
+        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "paths": {
         "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
@@ -100,8 +137,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -121,8 +159,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -142,21 +181,27 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -166,7 +211,7 @@
         "type": "string"
       },
       "target": {
-        "description": "File or symbol whose dependencies to read (at most 4096 characters)",
+        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -182,30 +227,77 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
-        "maxLength": 64,
-        "minLength": 1,
+        "description": "One symbol kind, ignoring case; same as a single entry of kinds",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "kinds": {
         "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
         "items": {
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
@@ -224,16 +316,28 @@
         "type": "array"
       },
       "limit": {
+        "default": 20,
         "description": "Maximum definitions to return (default 20)",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "path": {
         "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
@@ -273,27 +377,34 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -303,7 +414,7 @@
         "type": "string"
       },
       "target": {
-        "description": "Symbol or file path (at most 4096 characters)",
+        "description": "Symbol name, file path, or `file::symbol` to disambiguate a common name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -319,22 +430,35 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
-        "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "default": 2000,
+        "description": "Token budget per target, per direction \u2014 not for the answer as a whole. Walks callers and callees separately for each target, so up to 16 targets can expand up to 32x the budget (32 x 2000 tokens at the default).",
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -343,7 +467,7 @@
         "type": "string"
       },
       "targets": {
-        "description": "Symbols or file paths (max 16) (each item at most 4096 characters)",
+        "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names (max 16) (each item at most 4096 characters)",
         "items": {
           "maxLength": 4096,
           "minLength": 1,
@@ -364,8 +488,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -398,24 +523,70 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "kind": {
-        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
-        "maxLength": 64,
-        "minLength": 1,
+        "description": "One symbol kind, ignoring case; same as a single entry of kinds",
+        "enum": [
+          "file",
+          "module",
+          "class",
+          "struct",
+          "enum",
+          "interface",
+          "trait",
+          "function",
+          "method",
+          "field",
+          "variable",
+          "route",
+          "endpoint",
+          "eventsubscriber",
+          "markupanchor",
+          "stylerule",
+          "macro",
+          "dependency",
+          "subsystem",
+          "community"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "kinds": {
         "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
         "items": {
+          "enum": [
+            "file",
+            "module",
+            "class",
+            "struct",
+            "enum",
+            "interface",
+            "trait",
+            "function",
+            "method",
+            "field",
+            "variable",
+            "route",
+            "endpoint",
+            "eventsubscriber",
+            "markupanchor",
+            "stylerule",
+            "macro",
+            "dependency",
+            "subsystem",
+            "community"
+          ],
           "maxLength": 64,
+          "minLength": 1,
           "type": "string"
         },
         "maxItems": 16,
+        "minItems": 1,
         "type": "array"
       },
       "language": {
@@ -486,33 +657,40 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "from": {
-        "description": "Origin symbol or file (at most 4096 characters)",
+        "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "min_confidence": {
+        "default": 0.0,
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung (`deterministic`, `high`, or `speculative`)",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -522,7 +700,7 @@
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
+        "description": "Destination symbol, file path, or `file::symbol` to disambiguate a common name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -1791,8 +1969,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -1812,8 +1991,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -1840,8 +2020,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -1868,8 +2049,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -1914,7 +2096,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -1931,8 +2113,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },

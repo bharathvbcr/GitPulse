@@ -35,7 +35,7 @@ pub use worktree_overlay::{
     MAX_OVERLAY_FILE_BYTES,
 };
 
-pub const DEFAULT_CODEINTEL_BUDGET: u32 = 2000;
+pub const DEFAULT_CODEINTEL_BUDGET: u32 = devmap_query::params::DEFAULT_TOKEN_BUDGET;
 
 /// Hard cap on symbols returned for one file. A megabyte of generated source
 /// can declare thousands of symbols; the collision and diff callers need a
@@ -563,6 +563,21 @@ fn from_engine<S, T>(response: Response<S>, map: impl Fn(S) -> T) -> CodeintelRe
     out.source_freshness = source_freshness;
     out.scope = scope;
     out
+}
+
+pub fn resolve_min_rung_confidence(
+    min_confidence: Option<f32>,
+    min_rung: Option<&str>,
+    default_confidence: f32,
+) -> Result<Option<f32>, String> {
+    let rung = parse_min_rung(min_rung)?;
+    let rung_floor = rung.map(|r| r.floor_millis() as f32 / 1000.0);
+    Ok(match (min_confidence, rung_floor) {
+        (Some(conf), Some(floor)) => Some(conf.max(floor)),
+        (Some(conf), None) => Some(conf),
+        (None, Some(floor)) => Some(floor),
+        (None, None) => Some(default_confidence),
+    })
 }
 
 fn parse_min_rung(min_rung: Option<&str>) -> Result<Option<Rung>, String> {
@@ -2101,7 +2116,7 @@ const DEFAULT_WALK_DEPTH: usize = 10;
 /// their schema advertises and what the standalone `devmap mcp` server and the
 /// CLI walk. The app commands keep [`DEFAULT_WALK_DEPTH`]; the MCP surface
 /// resolves its own default before it builds a [`WalkBounds`].
-pub const MCP_DEFAULT_WALK_DEPTH: usize = 3;
+pub const MCP_DEFAULT_WALK_DEPTH: usize = devmap_query::params::DEFAULT_WALK_DEPTH;
 
 /// How far and how confidently a graph walk may reach.
 ///

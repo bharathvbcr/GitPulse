@@ -12,10 +12,14 @@ import {
   contractRow,
   devmapReading,
   gitpulseToolNames,
+  inspectDevmapServeParamContract,
+  inspectWaylodeParamContract,
   jarvisPin,
   judge,
   manviPin,
+  parameterContractRow,
   parseArgs,
+  parseParamsModule,
   pinReading,
   protocolManifestReading,
   readSchemas,
@@ -606,4 +610,80 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("devmap parameter contract parity", () => {
+  const vendoredRoot = fileURLToPath(new URL("../src-tauri/vendored", import.meta.url));
+  const readVendored = (rel: string) => readFileSync(path.join(vendoredRoot, rel), "utf8");
+  const realParitySrc = readFileSync(
+    fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)),
+    "utf8",
+  );
+  const realModSrc = readFileSync(
+    fileURLToPath(new URL("../src-tauri/src/mcp/mod.rs", import.meta.url)),
+    "utf8",
+  );
+
+  it("parses vendored devmap-query/src/params.rs and validates waylode-mcp wiring", () => {
+    const parsed = parseParamsModule(readVendored);
+    expect("error" in parsed).toBe(false);
+    if (!("error" in parsed)) {
+      expect(parsed.ints.DEFAULT_TOKEN_BUDGET).toBe(2000);
+      expect(parsed.ints.MAX_TOKEN_BUDGET).toBe(100000);
+      expect(parsed.ints.DEFAULT_WALK_DEPTH).toBe(3);
+      expect(parsed.ints.MAX_TRAVERSAL_DEPTH).toBe(64);
+      expect(parsed.ints.NEIGHBOR_FAN_OUT_MULTIPLIER).toBe(32);
+      expect(parsed.floats.DEFAULT_MIN_CONFIDENCE).toBe(0);
+      expect(parsed.floats.ASK_DEFAULT_MIN_CONFIDENCE).toBe(1);
+      expect(parsed.lists.RUNG_LABELS).toEqual(["deterministic", "high", "speculative"]);
+      expect(parsed.lists.SYMBOL_KIND_LABELS.length).toBeGreaterThan(10);
+    }
+    expect(inspectWaylodeParamContract(realParitySrc, realModSrc).issues).toEqual([]);
+  });
+
+  it("matches when upstream and vendored params and server contracts align", () => {
+    const parsed = parseParamsModule(readVendored);
+    const waylode = inspectWaylodeParamContract(realParitySrc, realModSrc);
+    const row = parameterContractRow(parsed, parsed, { issues: [] }, waylode);
+    expect(row.verdict).toBe("match");
+    expect(row.detail).toContain("budget 2000/100000");
+    expect(row.detail).toContain("depth 3/64");
+  });
+
+  it("fails as stale when a parameter default, bound, or enum diverges", () => {
+    const upstream = parseParamsModule(readVendored);
+    const drifted = parseParamsModule((rel: string) => {
+      const text = readVendored(rel);
+      if (rel === "devmap-query/src/engine.rs") {
+        return text.replace("pub const MAX_TOKEN_BUDGET: u32 = 100_000;", "pub const MAX_TOKEN_BUDGET: u32 = 200_000;");
+      }
+      if (rel === "devmap-query/src/params.rs") {
+        return text.replace("Rung::Speculative.label(),", "");
+      }
+      return text;
+    });
+    const row = parameterContractRow(upstream, drifted, { issues: [] }, { issues: [] });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("MAX_TOKEN_BUDGET vendored=200000 vs upstream=100000");
+    expect(row.detail).toContain("RUNG_LABELS");
+    expect(summarize([row]).ok).toBe(false);
+  });
+
+  it("fails as stale when waylode-mcp or devmap-serve drops a canonical contract reference", () => {
+    const upstream = parseParamsModule(readVendored);
+    const brokenWaylode = inspectWaylodeParamContract(
+      realParitySrc.replace(/ask_confidence_spec\(\)/g, "confidence_spec()"),
+      realModSrc,
+    );
+    expect(brokenWaylode.issues.length).toBeGreaterThan(0);
+    const row = parameterContractRow(upstream, upstream, { issues: [] }, brokenWaylode);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("AskEvidenceArgs missing ask_confidence_spec()");
+
+    const brokenServe = inspectDevmapServeParamContract("fn empty() {}");
+    expect(brokenServe.issues.length).toBeGreaterThan(0);
+    const serveRow = parameterContractRow(upstream, upstream, brokenServe, { issues: [] });
+    expect(serveRow.verdict).toBe("stale");
+    expect(serveRow.detail).toContain("devmap-serve missing devmap_query::params::DEFAULT_TOKEN_BUDGET");
+  });
 });
