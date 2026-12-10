@@ -4,7 +4,11 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
-import { SETTINGS_SECTIONS } from "../ui/settingsSections";
+import {
+  ADVANCED_SETTINGS_SECTIONS,
+  PRIMARY_SETTINGS_SECTIONS,
+  SETTINGS_SECTIONS,
+} from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
@@ -166,8 +170,8 @@ describe("SettingsModal", () => {
 describe("SettingsModal category rail", () => {
   const body = open();
 
-  it.each(SETTINGS_SECTIONS.map((entry) => [entry.id, entry.label] as const))(
-    "gives %s a rail tab and a panel it controls",
+  it.each(PRIMARY_SETTINGS_SECTIONS.map((entry) => [entry.id, entry.label] as const))(
+    "gives primary category %s a rail tab and a panel it controls",
     (id, label) => {
       // Derived from the catalog, so adding a category without its panel
       // fails here instead of rendering an empty pane.
@@ -178,6 +182,28 @@ describe("SettingsModal category rail", () => {
       expect(body).toContain(asRendered(label));
     },
   );
+
+  it("keeps Advanced categories collapsed by default with a disclosure toggle and count", () => {
+    expect(body).toContain('data-testid="settings-advanced-toggle"');
+    expect(body).toContain('aria-expanded="false"');
+    expect(body).toContain('data-testid="settings-advanced-count"');
+    for (const entry of ADVANCED_SETTINGS_SECTIONS) {
+      expect(body).not.toContain(`id="settings-tab-${entry.id}"`);
+      expect(body).toContain(`id="settings-panel-${entry.id}"`);
+    }
+  });
+
+  it("expands Advanced categories when opened with an advanced requestedSection", () => {
+    const expanded = render(SettingsModal, {
+      props: { isOpen: true, requestedSection: "awake" },
+    }).body;
+    expect(expanded).toContain('aria-expanded="true"');
+    for (const entry of ADVANCED_SETTINGS_SECTIONS) {
+      expect(expanded).toContain(`id="settings-tab-${entry.id}"`);
+      expect(expanded).toContain(`aria-controls="settings-panel-${entry.id}"`);
+      expect(expanded).toContain(asRendered(entry.label));
+    }
+  });
 
   it("shows exactly one panel at a time", () => {
     const visible = SETTINGS_SECTIONS.filter((entry) => {
@@ -198,7 +224,7 @@ describe("SettingsModal layout options", () => {
   const body = open();
 
   it("offers the chrome the main window can drop", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain('aria-label="Status bar detail"');
     expect(layout).toContain('aria-label="Diagnostics button visibility"');
     // Header button labels: Automatic follows the header's width, Icons only
@@ -218,23 +244,17 @@ describe("SettingsModal layout options", () => {
   it("says a hidden status bar still comes back for anything that needs attention", () => {
     // The setting would otherwise read as "never show me this again", which
     // is not what it does — and must not be what a user believes it does.
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     expect(layout).toContain("parked merge or rebase");
     expect(layout).toContain("unresolved");
     expect(layout).toContain("watcher");
   });
 
   it("offers every status-bar and diagnostics choice, with the defaults selected", () => {
-    const layout = panel(body, "layout");
+    const layout = panel(body, "workspace");
     for (const label of ["Full", "Compact", "Hidden", "Always", "When recorded", "Automatic", "Icons only"]) {
       expect(layout, `missing option ${label}`).toContain(`>${label}`);
     }
-    // *Which* options are pressed, not how many. A bare count agreed just as
-    // readily when the wrong ones were selected — "Compact" and "When
-    // recorded" would have satisfied `toHaveLength(2)` — and then broke, with
-    // nothing in the failure naming the cause, the first time this panel grew
-    // another segment. Reading the label out of each pressed button checks the
-    // thing the test is named for and survives a fourth one being added.
     const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
@@ -246,7 +266,7 @@ describe("SettingsModal view visibility", () => {
   const body = open();
 
   it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     for (const tab of VIEW_TABS) {
       const label = viewNavItemFor(tab)?.label;
       expect(label, `no nav item for ${tab}`).toBeTruthy();
@@ -256,10 +276,11 @@ describe("SettingsModal view visibility", () => {
     }
     // Nothing is hidden by default, so every box renders checked.
     expect(views).not.toContain('type="checkbox" checked={false}');
+    expect(views).toContain('data-setting="features-hide"');
   });
 
   it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
+    const views = panel(body, "workspace");
     expect(views).toContain("command palette");
     expect(views).toContain("View menu");
     expect(views).toContain("Work reappears");
@@ -268,7 +289,7 @@ describe("SettingsModal view visibility", () => {
 
 describe("SettingsModal automatic GitHub alerts", () => {
   it("checks GitHub alerts on launch by default and names the gh CLI cost", () => {
-    const analysis = panel(open(), "analysis");
+    const analysis = panel(open(), "git-code");
     expect(analysis).toContain(
       'aria-label="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"',
     );
@@ -308,9 +329,9 @@ describe("SettingsModal automatic coverage toggle", () => {
   it("states the cost before the user turns it on", () => {
     // Running a repository's test suites and writing artifacts into its
     // working tree is not what a settings toggle is normally assumed to do.
-    // Scoped to the Analysis panel: the Updates panel also opens "Off by
+    // Scoped to the Git & Code panel: the Keybindings & Sync panel also opens "Off by
     // default", and an unscoped assertion passed with this copy deleted.
-    const analysis = panel(open(), "analysis");
+    const analysis = panel(open(), "git-code");
     expect(analysis).not.toBe("");
     expect(analysis).toContain("Off by default");
     expect(analysis).toContain("writes coverage artifacts into the working tree");
@@ -473,9 +494,9 @@ describe("SettingsModal category rail keyboard support", () => {
       (target) => target.destination.kind === "settings",
     ).length;
     expect(body.match(/tabindex="-1"/g) ?? []).toHaveLength(
-      // Every unselected tab, the dialog container itself, and the Settings Manvi
+      // Every unselected visible primary tab, the dialog container itself, and the Settings Manvi
       // card anchors (programmatic focus targets for deep links, not tab stops).
-      SETTINGS_SECTIONS.length - 1 + 1 + settingsManviAnchors,
+      PRIMARY_SETTINGS_SECTIONS.length - 1 + 1 + settingsManviAnchors,
     );
   });
 
@@ -549,7 +570,7 @@ describe("SettingsModal appearance additions", () => {
 
 describe("SettingsModal diff and code panel", () => {
   const body = open();
-  const diff = panel(body, "diff");
+  const diff = panel(body, "git-code");
 
   it("says these are defaults, not a lock on the toolbar", () => {
     // Otherwise the panel reads as "force every diff unified", which would be
@@ -565,13 +586,17 @@ describe("SettingsModal diff and code panel", () => {
   });
 
   it("offers wrap, syntax and whitespace defaults in their shipped states", () => {
-    expect(diff).toContain('aria-label="Open diffs with word wrap on"');
-    expect(diff).toContain('aria-label="Open diffs with syntax highlighting on"');
-    expect(diff).toContain(
+    const diffCard = diff.slice(
+      diff.indexOf('data-setting="diff-layout"'),
+      diff.indexOf('data-setting="tab-width"'),
+    );
+    expect(diffCard).toContain('aria-label="Open diffs with word wrap on"');
+    expect(diffCard).toContain('aria-label="Open diffs with syntax highlighting on"');
+    expect(diffCard).toContain(
       'aria-label="Open repositories with whitespace-only changes ignored"',
     );
     // Wrap off, syntax on, whitespace off — one switch checked of the three.
-    const switches = diff.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
+    const switches = diffCard.match(/role="switch"[^>]*aria-checked="(true|false)"/g) ?? [];
     expect(switches).toHaveLength(3);
     expect(switches.filter((s) => s.includes('"true"'))).toHaveLength(1);
   });
@@ -765,18 +790,29 @@ describe("SettingsModal native rendering switches", () => {
   });
 });
 
-describe("SettingsModal Privacy & Permissions panel", () => {
+describe("SettingsModal System & Privacy panel", () => {
   const body = open();
-  const permissions = panel(body, "permissions");
+  const permissions = panel(body, "system-privacy");
+  const agents = panel(body, "agents");
+  const hostLoad = panel(body, "host-load");
 
-  it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
+  it("renders all four privacy and permissions catalog sections plus import/support inside system-privacy", () => {
     for (const id of [
       "permissions-environment",
       "permissions-macos",
       "permissions-repo-trust",
       "permissions-privacy-label",
+      "workspace-importer",
+      "diagnostics-bundle",
+      "crash-reports",
     ]) {
       expect(permissions, `missing ${id}`).toContain(`data-setting="${id}"`);
+    }
+    for (const movedId of ["workspace-importer", "diagnostics-bundle", "crash-reports", "lappi", "host-load", "watch-scope"]) {
+      expect(agents, `${movedId} should not remain in agents`).not.toContain(`data-setting="${movedId}"`);
+    }
+    for (const advancedId of ["lappi", "host-load", "watch-scope"]) {
+      expect(hostLoad, `missing ${advancedId} in host-load`).toContain(`data-setting="${advancedId}"`);
     }
     expect(permissions).toContain("App install &amp; signing identity");
     expect(permissions).toContain("Operating system permissions");
@@ -793,7 +829,7 @@ describe("SettingsModal Privacy & Permissions panel", () => {
     ] as const) {
       const result = matchSettings(query);
       expect(result.settings, query).toContain(expectedId);
-      expect(result.sections, query).toContain("permissions");
+      expect(result.sections, query).toContain("system-privacy");
     }
     expect(source).toContain('window.addEventListener("waylode:open-settings"');
     expect(source).toContain("requestedSection = null");
@@ -802,7 +838,7 @@ describe("SettingsModal Privacy & Permissions panel", () => {
 
 describe("SettingsModal Updates panel", () => {
   const body = open();
-  const updates = panel(body, "updates");
+  const updates = panel(body, "keybindings-sync");
 
   it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
     expect(updates).toContain("data-installed-version");
@@ -854,11 +890,6 @@ describe("SettingsModal Keep Awake panel", () => {
 
 describe("SettingsModal group pills and rail tooltips", () => {
   const body = open();
-  const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
-  /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
-  const stampedIn = (text: string) =>
-    [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
-  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
 
   it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
     "walks %s's groups in the order the page draws its rows",
@@ -866,7 +897,9 @@ describe("SettingsModal group pills and rail tooltips", () => {
       const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap(
         (group) => group.settings,
       );
-      const onPage = stampedOrder.filter((setting) => sectionOf.get(setting) === id);
+      const onPage = [
+        ...new Set([...panel(body, id).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1])),
+      ];
       expect(fromGroups).toEqual(onPage);
     },
   );
@@ -875,9 +908,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain("Terminal");
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
@@ -903,14 +937,14 @@ describe("SettingsModal group pills and rail tooltips", () => {
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "keybindings-sync")).toHaveLength(5);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
-    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tab = body.slice(body.indexOf('id="settings-tab-git-code"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
-      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+      asRendered("Git & Code\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
     );
   });
 
