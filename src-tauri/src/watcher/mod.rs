@@ -933,6 +933,11 @@ fn is_generated_state_dir(name: &OsStr) -> bool {
 ///   `git status` and `git diff` a refresh runs — touches the shared index's
 ///   mtime so it does not expire, even with optional locks off. A real index
 ///   change in split-index mode always rewrites `index` itself.
+/// - `objects/**`: loose objects and packfiles written by turn checkpoints
+///   (`engine::turn_checkpoint`), `git gc`, or sibling worktrees. Writing an
+///   object without moving a ref or the index changes nothing visible in the
+///   UI, and any real commit, fetch, or checkout also writes `refs/` or
+///   `index`.
 ///
 /// The filter is deliberately scoped to the git directories: identically
 /// named files in the worktree root are tracked content with different
@@ -965,7 +970,25 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
     if is_turn_checkpoint_ref(path, internal_roots) {
         return true;
     }
+    if is_git_objects_path(path, internal_roots) {
+        return true;
+    }
     is_noise_leaf_name(path)
+}
+
+/// A write under `objects/` directly below a git directory (the main git dir
+/// or the shared common dir of a linked worktree). Only the first component
+/// after stripping each root is checked, so a branch named
+/// `refs/heads/objects` is not mistakenly dropped.
+fn is_git_objects_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+    internal_roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "objects")
+        })
+    })
 }
 
 /// A write under `refs/gitpulse/turns/` (or its reflog): a turn checkpoint
