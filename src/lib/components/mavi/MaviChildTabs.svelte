@@ -10,6 +10,7 @@
   import { childTabs, type ChildCard } from "../../mavi/childTabs.svelte";
   import { sessionByNativeId, terminalSessions } from "../../terminal/sessionRegistry";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
+  import { describeError } from "../../ui/copy/describeFailure";
 
   let {
     threadKey,
@@ -44,7 +45,7 @@
       await onAsk(`Read terminal tab ${card.sessionId} with waylode_terminal_read and tell me what it needs.`);
       notes[card.sessionId] = "";
     } catch (e) {
-      notes[card.sessionId] = e instanceof Error ? e.message : String(e);
+      notes[card.sessionId] = describeError(e, "mavi:child-tab");
     }
   }
 </script>

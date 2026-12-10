@@ -149,6 +149,31 @@ export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
   cmd_devmap_status: 30_000,
 };
 
+/**
+ * Prefix-based default deadlines for command families that shell out to
+ * external CLIs or remote hosts (`gh`, `devmap`, `manvi`, `mavi`, `ssh`).
+ * Kept as unquoted keys rather than `"cmd_*"` string literals so the status
+ * popover's ACL grant scanner does not credit the popover with these commands.
+ * Exact entries in `COMMAND_DEADLINES_MS` and a caller's `deadlineMs` override.
+ */
+export const COMMAND_PREFIX_DEADLINES_MS: Readonly<Record<string, number>> = {
+  cmd_github_: 30_000,
+  cmd_devmap_: 30_000,
+  cmd_manvi_: 30_000,
+  cmd_mavi_: 30_000,
+  cmd_ssh_: 30_000,
+};
+
+/** Resolves the default deadline for `cmd`, checking exact overrides before prefix rules. */
+export function defaultDeadlineMs(cmd: string): number | undefined {
+  const exact = COMMAND_DEADLINES_MS[cmd];
+  if (exact !== undefined) return exact;
+  for (const [prefix, ms] of Object.entries(COMMAND_PREFIX_DEADLINES_MS)) {
+    if (cmd.startsWith(prefix)) return ms;
+  }
+  return undefined;
+}
+
 export type DeferralRetryOptions = {
   /** Stand-in for `setTimeout`-based sleeping, for tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -613,12 +638,12 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
   }
 
   function invoke<T>(cmd: string, ...given: Given): Promise<T> {
-    if (given.length < 2) return bound(cmd, given.length === 0 ? [] : [given[0]], COMMAND_DEADLINES_MS[cmd], undefined);
+    if (given.length < 2) return bound(cmd, given.length === 0 ? [] : [given[0]], defaultDeadlineMs(cmd), undefined);
     const [args, options] = given;
-    if (options === undefined) return bound(cmd, [args], COMMAND_DEADLINES_MS[cmd], undefined);
+    if (options === undefined) return bound(cmd, [args], defaultDeadlineMs(cmd), undefined);
     const { deadlineMs, signal, headers } = options;
     const rest: Rest = headers !== undefined ? [args, { headers }] : args === undefined ? [] : [args];
-    return bound(cmd, rest, deadlineMs ?? COMMAND_DEADLINES_MS[cmd], signal);
+    return bound(cmd, rest, deadlineMs ?? defaultDeadlineMs(cmd), signal);
   }
 
   /**
@@ -649,7 +674,7 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
     if (signal) signalled.add(interest);
     const answer = withDeadline(() => dispatch<T>(cmd, rest, interest), limited ? deadlineMs : Infinity, {
       signal,
-      message: `${cmd} timed out after ${Math.round((deadlineMs ?? 0) / 1000)} s without an answer`,
+      message: `The request timed out after ${Math.round((deadlineMs ?? 0) / 1000)} s without an answer`,
     });
     if (signal) {
       // An abort is this caller leaving. When it was the last one waiting on a
