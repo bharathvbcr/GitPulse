@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import {
     Bot,
     Check,
@@ -1888,12 +1889,17 @@
             </div>
 
             <!-- Question/Prompt -->
-            <p class="ask-prompt">
-              {currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
-            </p>
+            <div class="ask-prompt">
+              <MarkdownBody
+                source={currentAsk.question || currentAsk.prompt || currentAsk.title || selectedThread.title}
+                class="text-sm text-textPrimary select-text"
+              />
+            </div>
 
             {#if currentAsk.summary && currentAsk.ask_type !== "review"}
-              <p class="text-xs text-textMuted mb-3">{currentAsk.summary}</p>
+              <div class="mb-3">
+                <MarkdownBody source={currentAsk.summary} class="text-xs text-textMuted select-text" />
+              </div>
             {/if}
 
             <!-- Case 1: DECIDE -->
@@ -1962,7 +1968,9 @@
               </div>
 
               {#if currentAsk.notes}
-                <p class="text-xs text-textMuted italic mt-2">{currentAsk.notes}</p>
+                <div class="italic mt-2">
+                  <MarkdownBody source={currentAsk.notes} class="text-xs text-textMuted select-text" />
+                </div>
               {/if}
 
               <div class="ask-actions">
@@ -2016,7 +2024,7 @@
                 {#if currentAsk.summary}
                   <div class="review-summary">
                     <span class="field-label">Summary:</span>
-                    <p class="text-xs">{currentAsk.summary}</p>
+                    <MarkdownBody source={currentAsk.summary} class="text-xs text-textPrimary select-text" />
                   </div>
                 {/if}
                 {#if currentAsk.diff}
@@ -2118,7 +2126,9 @@
                       {/if}
                     </div>
                   {:else}
-                    <p class="message-text">{msg.body}</p>
+                    <div class="message-text">
+                      <MarkdownBody source={msg.body} class="text-xs text-textPrimary select-text" />
+                    </div>
                   {/if}
                 </div>
               </div>

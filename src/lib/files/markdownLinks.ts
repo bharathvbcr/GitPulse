@@ -282,8 +282,19 @@ function namespaceFootnotes(root: ParentNode): void {
  * The work happens in an inert `<template>`, where nothing loads or runs.
  * Idempotent: preparing prepared HTML changes nothing.
  */
-export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
+export function prepareRenderedMarkdown(
+  html: string,
+  note: MarkdownNote | null,
+  doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
+): string {
   if (!html) return "";
+  if (!doc) {
+    // SSR/Node fallback (no DOM): still namespace every id attribute so
+    // rendered markup stays isolated before client hydration.
+    return html.replace(/\bid="([^"]+)"/g, (_full, id: string) =>
+      id.startsWith(MARKDOWN_ID_PREFIX) ? `id="${id}"` : `id="${MARKDOWN_ID_PREFIX}${id}"`,
+    );
+  }
   const template = doc.createElement("template");
   template.innerHTML = html;
   const root = template.content;

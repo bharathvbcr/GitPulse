@@ -25,6 +25,7 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import MarkdownBody from "../MarkdownBody.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -375,7 +376,9 @@
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-48 overflow-auto">
+        <MarkdownBody source={detail.body} class="text-textPrimary/90 font-sans leading-relaxed select-text" />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}

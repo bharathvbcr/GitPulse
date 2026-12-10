@@ -9,6 +9,8 @@
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import TaskVerification from "./TaskVerification.svelte";
   import TaskRefine from "./TaskRefine.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
+  import { observeResize } from "../dom/observeResize";
   import { repoStore } from "../stores/repoStore";
   import TaskRepositoryPicker from "./TaskRepositoryPicker.svelte";
   import TaskDuePicker from "./TaskDuePicker.svelte";
@@ -53,6 +55,36 @@
   // A mounted editor owns one snapshot. Background board updates never replace it.
   const initial = untrack(() => ({ value, seed, primary, home, initialStatus }));
   let current = $state(initial.value);
+  type DescriptionPaneMode = "write" | "split" | "preview";
+  const DESCRIPTION_SPLIT_MIN_WIDTH = 520;
+  let descriptionMode = $state<DescriptionPaneMode>("split");
+  let descriptionContainerEl: HTMLDivElement | undefined = $state();
+  let descriptionTextareaEl: HTMLTextAreaElement | undefined = $state();
+  let descriptionPreviewEl: HTMLDivElement | undefined = $state();
+  let descriptionWidth = $state(DESCRIPTION_SPLIT_MIN_WIDTH);
+  const descriptionNarrow = $derived(descriptionWidth > 0 && descriptionWidth < DESCRIPTION_SPLIT_MIN_WIDTH);
+  const effectiveDescriptionMode = $derived<DescriptionPaneMode>(
+    descriptionNarrow && descriptionMode === "split" ? "write" : descriptionMode,
+  );
+
+  $effect(() => {
+    const el = descriptionContainerEl;
+    if (!el) return;
+    descriptionWidth = el.clientWidth || DESCRIPTION_SPLIT_MIN_WIDTH;
+    return observeResize(el, () => {
+      descriptionWidth = el.clientWidth || DESCRIPTION_SPLIT_MIN_WIDTH;
+    });
+  });
+
+  function syncDescriptionPreviewScroll() {
+    const ta = descriptionTextareaEl;
+    const preview = descriptionPreviewEl;
+    if (!ta || !preview) return;
+    const maxTa = ta.scrollHeight - ta.clientHeight;
+    const maxPrev = preview.scrollHeight - preview.clientHeight;
+    if (maxTa <= 0 || maxPrev <= 0) return;
+    preview.scrollTop = (ta.scrollTop / maxTa) * maxPrev;
+  }
   let draft = $state<TaskDraft>((() => {
     const base = initial.value ? taskDraft(initial.value) : {
       title: "", description: "", kind: "feature", status: initial.initialStatus, priority: DEFAULT_PRIORITY, severity: null,
@@ -935,9 +967,74 @@
                   <label class:flash={flash.includes("title")}>Title
                     <input class="gp-field" name="task-title" bind:value={draft.title} disabled={enhancementBusy} required maxlength="300" placeholder={current ? "What needs doing" : `A short name, or paste notes above and let them fill it`} />
                   </label>
-                  <label class:flash={flash.includes("description")}>Description
-                    <textarea class="gp-field-multi" bind:value={draft.description} disabled={enhancementBusy} rows="6" maxlength="65536" placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."></textarea>
-                  </label>
+                  <div
+                    bind:this={descriptionContainerEl}
+                    class="description-editor"
+                    class:flash={flash.includes("description")}
+                    data-testid="task-description-editor"
+                    data-mode={effectiveDescriptionMode}
+                  >
+                    <div class="description-head">
+                      <span class="description-label" aria-hidden="true">Description</span>
+                      <div class="gp-segmented" role="group" aria-label="Description view mode">
+                        <button
+                          type="button"
+                          class="gp-seg-btn"
+                          data-testid="task-description-mode-write"
+                          data-active={effectiveDescriptionMode === "write" ? "true" : "false"}
+                          aria-pressed={effectiveDescriptionMode === "write"}
+                          onclick={() => { descriptionMode = "write"; }}
+                        >Write</button>
+                        {#if !descriptionNarrow}
+                          <button
+                            type="button"
+                            class="gp-seg-btn"
+                            data-testid="task-description-mode-split"
+                            data-active={effectiveDescriptionMode === "split" ? "true" : "false"}
+                            aria-pressed={effectiveDescriptionMode === "split"}
+                            onclick={() => { descriptionMode = "split"; }}
+                          >Split</button>
+                        {/if}
+                        <button
+                          type="button"
+                          class="gp-seg-btn"
+                          data-testid="task-description-mode-preview"
+                          data-active={effectiveDescriptionMode === "preview" ? "true" : "false"}
+                          aria-pressed={effectiveDescriptionMode === "preview"}
+                          onclick={() => { descriptionMode = "preview"; }}
+                        >Preview</button>
+                      </div>
+                    </div>
+                    <div class="description-panes" class:split={effectiveDescriptionMode === "split"}>
+                      {#if effectiveDescriptionMode === "write" || effectiveDescriptionMode === "split"}
+                        <label class="description-write-label"><span class="sr-only">Description</span><textarea
+                          id="task-description-{id}"
+                          bind:this={descriptionTextareaEl}
+                          class="gp-field-multi description-input"
+                          bind:value={draft.description}
+                          disabled={enhancementBusy}
+                          rows="7"
+                          maxlength="65536"
+                          onscroll={syncDescriptionPreviewScroll}
+                          placeholder="Context, reproduction steps, links. A “- [ ] item” checklist here can move into Acceptance criteria."
+                        ></textarea></label>
+                      {/if}
+                      {#if effectiveDescriptionMode === "preview" || effectiveDescriptionMode === "split"}
+                        <div
+                          bind:this={descriptionPreviewEl}
+                          class="description-preview"
+                          data-testid="task-description-preview"
+                          aria-label="Markdown preview"
+                        >
+                          {#if draft.description.trim()}
+                            <MarkdownBody source={draft.description} class="text-xs text-textPrimary select-text" />
+                          {:else}
+                            <p class="description-preview-empty">Live Markdown preview appears here as you type.</p>
+                          {/if}
+                        </div>
+                      {/if}
+                    </div>
+                  </div>
                 </fieldset>
               {:else if section.id === "criteria"}
                 <fieldset disabled={enhancementBusy} class="criteria" data-testid="task-criteria-section">
@@ -1273,4 +1370,13 @@
   .notes-preview dd{margin:0;min-width:0;overflow-wrap:anywhere;font-size:var(--text-meta);display:flex;flex-wrap:wrap;gap:4px;align-items:center}
   .preview-title{font-weight:600}
   .preview-excerpt{flex-basis:100%;color:rgb(var(--c-text-muted));white-space:pre-line;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-  .notes-preview > button{align-self:flex-start}</style>
+  .notes-preview > button{align-self:flex-start}
+  .description-editor{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;min-width:0}
+  .description-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .description-label{margin:0;flex:0 1 auto;font-size:var(--text-xs);color:inherit}
+  .description-write-label{margin:0;gap:0;min-width:0}
+  .description-panes{display:grid;grid-template-columns:1fr;gap:8px;min-width:0}
+  .description-panes.split{grid-template-columns:minmax(0,1fr) minmax(0,1fr);align-items:stretch}
+  .description-input{min-height:11rem}
+  .description-preview{min-height:11rem;max-height:22rem;overflow:auto;padding:8px 10px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.45);min-width:0}
+  .description-preview-empty{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));font-style:italic}</style>
