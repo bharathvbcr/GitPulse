@@ -72,6 +72,7 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 8;
 pub const MAX_EXTERNAL_ORCHESTRATED_CHILDREN: usize = 16;
 pub const MAX_ORCHESTRATE_DEPTH: usize = 2;
 pub const MAX_TOTAL_ORCHESTRATED_CHILDREN: usize = 24;
+pub const MAX_LIFETIME_SPAWNS_PER_OWNER: usize = 32;
 /// A child's grid when its caller names none and has no pane of its own.
 const DEFAULT_CHILD_ROWS: u16 = 28;
 const DEFAULT_CHILD_COLS: u16 = 100;
@@ -976,6 +977,7 @@ struct RegistryInner {
     sessions: HashMap<String, OrchestratedRecord>,
     ended_children: VecDeque<String>,
     pool_hashes: HashMap<(String, String), [u8; 32]>,
+    lifetime_spawns_by_owner: HashMap<String, usize>,
 }
 
 /// Thread-safe registry of session capability tokens, Option A parent->child
@@ -1240,6 +1242,13 @@ impl OrchestrationRegistry {
         let host_scanner = track_screen.then(host_scanner);
         let blocks = track_screen.then(CommandBlockRecorder::default);
         let mut inner = self.lock();
+        if let Some(ref owner_key) = parent_session_id {
+            let count = inner
+                .lifetime_spawns_by_owner
+                .entry(owner_key.clone())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
         inner.sessions.insert(
             session_id.to_owned(),
             OrchestratedRecord {
@@ -3936,6 +3945,17 @@ fn spawn_child_internal(
         if active_children >= MAX_CHILDREN_PER_PARENT {
             return Err(format!(
                 "parent terminal session already has {active_children} active child sessions (limit {MAX_CHILDREN_PER_PARENT}); wait for or close an existing child before spawning another"
+            ));
+        }
+        let lifetime_spawns = inner
+            .lifetime_spawns_by_owner
+            .get(caller.parent_key())
+            .copied()
+            .unwrap_or(0);
+        if lifetime_spawns >= MAX_LIFETIME_SPAWNS_PER_OWNER {
+            return Err(format!(
+                "owner '{}' reached lifetime child spawn limit ({lifetime_spawns}/{MAX_LIFETIME_SPAWNS_PER_OWNER}); start a new session to spawn more children",
+                caller.parent_key()
             ));
         }
         if caller.is_external() {
@@ -10348,6 +10368,84 @@ pub(crate) mod tests {
         assert_eq!(
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
+    }
+
+    #[test]
+    fn owner_cannot_exceed_lifetime_spawn_cap_by_closing_and_respawning() {
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+
+        let parent = "term-91102-1";
+        let token = state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+
+        // Simulate spawning and immediately ending MAX_LIFETIME_SPAWNS_PER_OWNER children
+        // so active children stays 0 while lifetime spawns reaches the ceiling.
+        for idx in 0..MAX_LIFETIME_SPAWNS_PER_OWNER {
+            let child_id = format!("term-91102-{}", idx + 2);
+            let child_token = format!("{SESSION_TOKEN_PREFIX}{:064x}", idx + 1);
+            state
+                .orchestration
+                .register_session(
+                    &child_id,
+                    &child_token,
+                    Path::new(&repo),
+                    Path::new(&repo),
+                    "shell",
+                    24,
+                    80,
+                    Arc::new((
+                        Mutex::new(crate::terminal::SessionTelemetry::default()),
+                        Condvar::new(),
+                    )),
+                    Some(ChildSpawnMeta {
+                        parent_session_id: parent.to_owned(),
+                        launcher: "shell".into(),
+                        title: Some(format!("ephemeral-{idx}")),
+                        name: None,
+                        labels: BTreeMap::new(),
+                        outlive_parent: false,
+                        pool_id: None,
+                        pool_token_hash: None,
+                    }),
+                )
+                .expect("register child within lifetime cap");
+            state.orchestration.mark_ended(&child_id, Some(0));
+        }
+
+        // Active children is 0, yet the next spawn must be refused by the lifetime cap.
+        let err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("over-lifetime-cap".into()),
+                split: Some(false),
+                rows: Some(24),
+                cols: Some(80),
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect_err("spawn past lifetime cap must be refused");
+        assert!(
+            err.contains("reached lifetime child spawn limit"),
+            "unexpected error: {err}"
         );
     }
 }

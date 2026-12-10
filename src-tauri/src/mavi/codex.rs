@@ -15,7 +15,16 @@ use crate::remote::codex_app_server::{
 };
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use waylode_protocol::wire::ApprovalDecisionKind;
+
+/// Default wall-clock ceiling for a single Codex or ACP turn before the driver
+/// interrupts or cancels it.
+pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Bounded wait when sending an interrupt/cancel RPC after a turn times out so
+/// a wedged backend cannot hold the timeout task forever.
+const TIMEOUT_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// Maps a Mavi permission mode onto immutable Codex host-owned policy settings.
 ///
@@ -543,7 +552,25 @@ pub(crate) fn spawn_codex_driver(
     model: Option<String>,
     resume_thread_id: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
+) -> Result<(), String> {
+    spawn_codex_driver_with_timeout(
+        config,
+        model,
+        resume_thread_id,
+        msg_tx,
+        ctrl_rx,
+        DEFAULT_TURN_TIMEOUT,
+    )
+}
+
+pub(crate) fn spawn_codex_driver_with_timeout(
+    config: CodexLaunchConfig,
+    model: Option<String>,
+    resume_thread_id: Option<String>,
+    msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
+    turn_timeout: Duration,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-codex", "mavi", move || {
@@ -602,9 +629,12 @@ pub(crate) fn spawn_codex_driver(
             ));
 
             let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let active_turn_timer: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
             let notif_client = Arc::clone(&client);
             let notif_tx = msg_tx.clone();
             let notif_turn = Arc::clone(&active_turn_id);
+            let notif_timer = Arc::clone(&active_turn_timer);
             let notif_task = tokio::spawn(async move {
                 while let Some(notif) = notif_client.next_notification().await {
                     let translated = translate_codex_notification(&notif);
@@ -613,6 +643,11 @@ pub(crate) fn spawn_codex_driver(
                     }
                     if notif.method == "turn/completed" {
                         *notif_turn.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                        if let Some(handle) =
+                            notif_timer.lock().unwrap_or_else(|p| p.into_inner()).take()
+                        {
+                            handle.abort();
+                        }
                     }
                     for line in translated.lines {
                         if notif_tx.send(super::session::Msg::Line(line)).is_err() {
@@ -640,7 +675,68 @@ pub(crate) fn spawn_codex_driver(
                         match client.turn_start(&thread_id, &text, None).await {
                             Ok(tid) => {
                                 *active_turn_id.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some(tid);
+                                    Some(tid.clone());
+                                if let Some(prev) = active_turn_timer
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .take()
+                                {
+                                    prev.abort();
+                                }
+                                let timer_client = Arc::clone(&client);
+                                let timer_thread = thread_id.clone();
+                                let timer_turn_id = tid;
+                                let timer_active = Arc::clone(&active_turn_id);
+                                let timer_tx = msg_tx.clone();
+                                let handle = tokio::spawn(async move {
+                                    tokio::time::sleep(turn_timeout).await;
+                                    let still_active = {
+                                        let mut guard =
+                                            timer_active.lock().unwrap_or_else(|p| p.into_inner());
+                                        if guard.as_deref() == Some(timer_turn_id.as_str()) {
+                                            *guard = None;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if !still_active {
+                                        return;
+                                    }
+                                    let _ = timer_tx.send(super::session::Msg::Stderr(format!(
+                                        "Codex turn {timer_turn_id} timed out after {}s; interrupting.",
+                                        turn_timeout.as_secs()
+                                    )));
+                                    match tokio::time::timeout(
+                                        TIMEOUT_CANCEL_GRACE,
+                                        timer_client.turn_interrupt(&timer_thread, &timer_turn_id),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => {
+                                            let _ = timer_tx
+                                                .send(super::session::Msg::Stderr(err.to_string()));
+                                        }
+                                        Err(_) => {
+                                            let _ = timer_tx.send(super::session::Msg::Stderr(
+                                                "Codex turn interrupt timed out.".into(),
+                                            ));
+                                        }
+                                    }
+                                    let _ = timer_tx.send(super::session::Msg::Line(
+                                        json!({
+                                            "type": "result",
+                                            "subtype": "interrupted",
+                                            "is_error": true,
+                                            "backend": "codex",
+                                            "reason": "turn_timeout"
+                                        })
+                                        .to_string(),
+                                    ));
+                                });
+                                *active_turn_timer.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(handle);
                             }
                             Err(err) => {
                                 let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
@@ -668,6 +764,13 @@ pub(crate) fn spawn_codex_driver(
                         }
                     }
                     BackendControl::Interrupt => {
+                        if let Some(handle) = active_turn_timer
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            handle.abort();
+                        }
                         let turn_id = active_turn_id
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -680,12 +783,26 @@ pub(crate) fn spawn_codex_driver(
                         }
                     }
                     BackendControl::Stop => {
+                        if let Some(handle) = active_turn_timer
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take()
+                        {
+                            handle.abort();
+                        }
                         stopped = true;
                         break;
                     }
                 }
             }
 
+            if let Some(handle) = active_turn_timer
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+            {
+                handle.abort();
+            }
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
@@ -708,7 +825,18 @@ pub(crate) fn spawn_acp_driver(
     cwd: String,
     model: Option<String>,
     msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
+    ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
+) -> Result<(), String> {
+    spawn_acp_driver_with_timeout(config, cwd, model, msg_tx, ctrl_rx, DEFAULT_TURN_TIMEOUT)
+}
+
+pub(crate) fn spawn_acp_driver_with_timeout(
+    config: AcpLaunchConfig,
+    cwd: String,
+    model: Option<String>,
+    msg_tx: std::sync::mpsc::Sender<super::session::Msg>,
     mut ctrl_rx: tokio::sync::mpsc::UnboundedReceiver<BackendControl>,
+    turn_timeout: Duration,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     crate::supervisor::spawn_one_of_many("mavi-acp", "mavi", move || {
@@ -789,8 +917,13 @@ pub(crate) fn spawn_acp_driver(
                         let sid = session_id.clone();
                         let tx = msg_tx.clone();
                         tokio::spawn(async move {
-                            let line = match c.prompt(sid, vec![ContentBlock::text(text)]).await {
-                                Ok(res) => {
+                            let line = match tokio::time::timeout(
+                                turn_timeout,
+                                c.prompt(sid.clone(), vec![ContentBlock::text(text)]),
+                            )
+                            .await
+                            {
+                                Ok(Ok(res)) => {
                                     let is_error = !matches!(res.stop_reason, StopReason::EndTurn);
                                     let subtype = match res.stop_reason {
                                         StopReason::EndTurn => "success",
@@ -808,13 +941,32 @@ pub(crate) fn spawn_acp_driver(
                                     }
                                     obj.to_string()
                                 }
-                                Err(err) => {
+                                Ok(Err(err)) => {
                                     let _ = tx.send(super::session::Msg::Stderr(err.to_string()));
                                     json!({
                                         "type": "result",
                                         "subtype": "failed",
                                         "is_error": true,
                                         "backend": "acp",
+                                    })
+                                    .to_string()
+                                }
+                                Err(_) => {
+                                    let _ = tx.send(super::session::Msg::Stderr(format!(
+                                        "ACP turn timed out after {}s; cancelling.",
+                                        turn_timeout.as_secs()
+                                    )));
+                                    let _ = tokio::time::timeout(
+                                        TIMEOUT_CANCEL_GRACE,
+                                        c.cancel(&sid),
+                                    )
+                                    .await;
+                                    json!({
+                                        "type": "result",
+                                        "subtype": "interrupted",
+                                        "is_error": true,
+                                        "backend": "acp",
+                                        "reason": "turn_timeout",
                                     })
                                     .to_string()
                                 }
@@ -1099,6 +1251,193 @@ mod tests {
             Signal::PermissionRequest {
                 request_id: "tc-9".into()
             }
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_mock_script(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_driver_interrupts_stalled_turn_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("codex-rpc.log");
+        let script = write_mock_script(
+            dir.path(),
+            "mock-codex.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+log_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    rpc_id = msg.get("id")
+    with open(log_path, "a") as f:
+        f.write(method + "\n")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"serverInfo": {"name": "mock"}}}), flush=True)
+    elif method == "thread/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"thread": {"id": "thr-1"}}}), flush=True)
+    elif method == "turn/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"turn": {"id": "turn-stalled"}}}), flush=True)
+    elif method == "turn/interrupt":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {}}), flush=True)
+"#,
+        );
+
+        let config = CodexLaunchConfig {
+            program: script,
+            args: vec![log_path.to_string_lossy().into_owned()],
+            cwd: dir.path().to_path_buf(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_codex_driver_with_timeout(
+            config,
+            None,
+            None,
+            msg_tx,
+            ctrl_rx,
+            Duration::from_millis(120),
+        )
+        .expect("spawn mock codex driver");
+
+        ctrl_tx
+            .send(BackendControl::SendTurn {
+                text: "hang forever".into(),
+            })
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_interrupted_result = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = msg_rx.recv_timeout(Duration::from_millis(50)) {
+                if let super::super::session::Msg::Line(line) = msg {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if v["type"] == "result"
+                            && v["subtype"] == "interrupted"
+                            && v["reason"] == "turn_timeout"
+                        {
+                            saw_interrupted_result = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ctrl_tx.send(BackendControl::Stop);
+        assert!(
+            saw_interrupted_result,
+            "expected timed-out Codex turn to emit an interrupted result"
+        );
+        let rpc_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            rpc_log.lines().any(|l| l == "turn/interrupt"),
+            "expected turn/interrupt RPC to be sent, got: {rpc_log:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acp_driver_cancels_stalled_turn_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("acp-rpc.log");
+        let script = write_mock_script(
+            dir.path(),
+            "mock-acp.py",
+            r#"#!/usr/bin/env python3
+import json, sys
+
+log_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method", "")
+    rpc_id = msg.get("id")
+    with open(log_path, "a") as f:
+        f.write(method + "\n")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": "acp-sess-1"}}), flush=True)
+    elif method == "session/prompt":
+        # Deliberately never respond to simulate a stalled turn.
+        pass
+    elif method == "session/cancel":
+        if rpc_id is not None:
+            print(json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": {}}), flush=True)
+"#,
+        );
+
+        let mut config = AcpLaunchConfig::new(script.to_string_lossy().into_owned(), dir.path());
+        config.args = vec![log_path.to_string_lossy().into_owned()];
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_acp_driver_with_timeout(
+            config,
+            dir.path().to_string_lossy().into_owned(),
+            None,
+            msg_tx,
+            ctrl_rx,
+            Duration::from_millis(120),
+        )
+        .expect("spawn mock acp driver");
+
+        ctrl_tx
+            .send(BackendControl::SendTurn {
+                text: "hang forever".into(),
+            })
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_interrupted_result = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(msg) = msg_rx.recv_timeout(Duration::from_millis(50)) {
+                if let super::super::session::Msg::Line(line) = msg {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        if v["type"] == "result"
+                            && v["subtype"] == "interrupted"
+                            && v["reason"] == "turn_timeout"
+                        {
+                            saw_interrupted_result = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_interrupted_result,
+            "expected timed-out ACP turn to emit an interrupted result"
+        );
+        let log_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut rpc_log = String::new();
+        while std::time::Instant::now() < log_deadline {
+            rpc_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if rpc_log.lines().any(|l| l == "session/cancel") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = ctrl_tx.send(BackendControl::Stop);
+        assert!(
+            rpc_log.lines().any(|l| l == "session/cancel"),
+            "expected session/cancel RPC to be sent, got: {rpc_log:?}"
         );
     }
 }

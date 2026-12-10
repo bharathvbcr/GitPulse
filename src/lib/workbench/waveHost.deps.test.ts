@@ -350,3 +350,24 @@ describe("starting and resuming the one wave", () => {
     expect(await resumeActiveWave()).toEqual({ runner: started, complete: true });
   });
 });
+
+describe("aggregate wave budget cap in waveDeps", () => {
+  it("blocks launching further members once reported spend reaches maxBudgetUsd", async () => {
+    mocks.getTask.mockResolvedValue({ id: "t1", revision: 1 });
+    mocks.prepareTaskRun.mockResolvedValue({ id: "prepared" });
+    mocks.startPreparedAttempt.mockResolvedValue({
+      ok: true,
+      run: { state: "exited", exit_code: 0, cwd: "/wt/a", reason: "", total_cost_usd: 5.5 },
+    });
+
+    const deps = await waveDeps("repo-1", async () => {}, undefined, 5.0);
+    const first = await deps.launch("t1", { runId: "run-1", requestId: "req-1" }, live());
+    expect(first.costUsd).toBe(5.5);
+
+    await expect(
+      deps.launch("t2", { runId: "run-2", requestId: "req-2" }, live()),
+    ).rejects.toThrow(/Wave budget cap reached/);
+    // prepareTaskRun must only have been called for the first member.
+    expect(mocks.prepareTaskRun).toHaveBeenCalledTimes(1);
+  });
+});

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { MergeTeardownFailure } from "../branches/mergeTeardown";
 import type { MergeTeardownError } from "../branches/types";
 import {
-  MAX_WAVE_SIZE, clampWaveSize, clampWaves, planBatch, resumeWave, scopesOverlap, startWave,
+  DEFAULT_WAVE_MAX_BUDGET_USD, MAX_WAVE_SIZE, MEMBER_DEADLINE_MS, clampWaveSize, clampWaves, planBatch, resumeWave, scopesOverlap, startWave,
   type Candidate, type MainState, type MergeRead, type PostMerge, type RunRead, type Suggestion, type VerdictRead, type WaveDeps, type WaveRecord,
 } from "./waveLaunch";
 
@@ -1095,5 +1095,34 @@ describe("DAG readiness ordering", () => {
     expect(done.members.find((m) => m.taskId === "a")?.phase).toBe("merged");
     expect(done.members.find((m) => m.taskId === "b")?.phase).toBe("held");
     expect(w.posts).toEqual([{ id: "a", post: { base: "t0", head: "t1" } }]);
+  });
+});
+
+describe("wave ceilings", () => {
+  it("uses a safer member deadline well below six hours", () => {
+    expect(MEMBER_DEADLINE_MS).toBeLessThanOrEqual(60 * 60_000);
+    expect(MEMBER_DEADLINE_MS).toBeGreaterThan(0);
+    expect(DEFAULT_WAVE_MAX_BUDGET_USD).toBeGreaterThan(0);
+  });
+
+  it("stops launching further members once reported aggregate spend reaches maxBudgetUsd", async () => {
+    const w = world({
+      candidates: [[task("a"), task("b"), task("c")]],
+      scopes: { a: ["src/a.ts"], b: ["src/b.ts"], c: ["src/c.ts"] },
+    });
+    const origLaunch = w.deps.launch;
+    w.deps.launch = async (taskId, ids, signal) => {
+      const res = await origLaunch(taskId, ids, signal);
+      const runWithCost: RunRead = { ...res, costUsd: 6.0 };
+      w.runs.set(ids.runId, runWithCost);
+      return runWithCost;
+    };
+
+    const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1, maxBudgetUsd: 10 }, w.deps)).finished;
+    // Task a ($6) + task b ($6) = $12 >= $10, so task c must not be launched.
+    expect(w.launched).toEqual(["a", "b"]);
+    const memberC = done.members.find((m) => m.taskId === "c");
+    expect(memberC?.phase).toBe("held");
+    expect(memberC?.detail).toContain("budget cap reached");
   });
 });
