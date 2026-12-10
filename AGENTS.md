@@ -100,6 +100,23 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local CI verification
+
+Run `bun run ci:local` from the repository root to execute the local CI gates without stopping at the first failure (it prints `Tested-tree: <id>` only when every gate passes on a stable working tree; pass `--list` to inspect the gates).
+
+Before running the subpackage suites on a fresh checkout, install their dependencies with `--frozen-lockfile`:
+
+- `bun install --frozen-lockfile --cwd packages/waylode-core`
+- `bun install --frozen-lockfile --cwd apps/mobile`
+
+To run the direct subpackage and portable E2E suites individually:
+
+- `bun --cwd packages/waylode-core typecheck`
+- `bun --cwd packages/waylode-core test`
+- `bun --cwd apps/mobile typecheck`
+- `bun --cwd apps/mobile test`
+- `bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts` (`tests/e2e/tier1-feature-coverage.test.ts` is excluded because it invokes Cargo and expects sibling local checkouts such as `DevCouncil`).
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

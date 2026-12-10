@@ -238,6 +238,55 @@ export const GATES = [
     covers: ["bun run build"],
   },
   {
+    id: "core-typecheck",
+    name: "Core package typecheck (waylode-core)",
+    program: "bun",
+    args: ["--cwd", "packages/waylode-core", "typecheck"],
+    covers: ["bun --cwd packages/waylode-core typecheck"],
+  },
+  {
+    id: "core-tests",
+    name: "Core package tests (waylode-core)",
+    program: "bun",
+    args: ["--cwd", "packages/waylode-core", "test"],
+    covers: ["bun --cwd packages/waylode-core test"],
+  },
+  {
+    id: "mobile-typecheck",
+    name: "Mobile app typecheck (apps/mobile)",
+    program: "bun",
+    args: ["--cwd", "apps/mobile", "typecheck"],
+    covers: ["bun --cwd apps/mobile typecheck"],
+  },
+  {
+    id: "mobile-tests",
+    name: "Mobile app tests (apps/mobile)",
+    program: "bun",
+    args: ["--cwd", "apps/mobile", "test"],
+    covers: ["bun --cwd apps/mobile test"],
+  },
+  {
+    // tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
+    // checkouts (DevCouncil), so portable CI and local parity run tier2..tier5.
+    id: "e2e-portable",
+    name: "E2E portable suites (Vitest)",
+    program: "bun",
+    args: [
+      "x",
+      "vitest",
+      "run",
+      "--config",
+      "vitest.e2e.config.ts",
+      "tests/e2e/tier2-boundary-corner.test.ts",
+      "tests/e2e/tier3-cross-feature.test.ts",
+      "tests/e2e/tier4-application-scenarios.test.ts",
+      "tests/e2e/tier5-adversarial-hardening.test.ts",
+    ],
+    covers: [
+      "bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts",
+    ],
+  },
+  {
     id: "cargo-fmt",
     name: "Rust format check",
     program: "cargo",
