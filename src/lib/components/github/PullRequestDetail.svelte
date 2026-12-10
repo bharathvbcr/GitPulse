@@ -365,6 +365,7 @@
         {/if}
         <UnifiedPatchView
           patch={diff.patch}
+          repoPath={repoPath}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."

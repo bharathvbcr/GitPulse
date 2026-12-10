@@ -1,10 +1,23 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import {
+    extractIdentifierFromPointerEvent,
+    resolveSymbolDefinitionDetailed,
+    type ResolvedSymbolPeek,
+    type SymbolDefinitionResult,
+  } from "../codeintel/inlineNavigation";
+  import { saveDiffReturnBookmark } from "../diff/returnBookmark";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { requestReveal } from "../files/revealRequests";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import type { PopoverAnchor } from "../ui/popover";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
 
   interface Props {
     patch: string;
+    repoPath?: string | null;
     truncated?: boolean;
     redacted?: boolean;
     totalBytes?: number;
@@ -17,6 +30,7 @@
 
   let {
     patch,
+    repoPath = null,
     truncated = false,
     redacted = false,
     totalBytes,
@@ -26,6 +40,92 @@
     onAddComment,
     onRemoveComment,
   }: Props = $props();
+
+  const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? "");
+
+  let peekOpen = $state(false);
+  let peekLoading = $state(false);
+  let peekSymbolName = $state("");
+  let peekFilePath = $state("");
+  let peekResult = $state<SymbolDefinitionResult | null>(null);
+  let peekAnchor = $state<PopoverAnchor | null>(null);
+  let peekGuard: AsyncGuard | null = null;
+
+  function closeSymbolPeek(): void {
+    peekGuard?.cancel();
+    peekGuard = null;
+    peekOpen = false;
+    peekLoading = false;
+  }
+
+  async function openSymbolPeek(
+    symbolName: string,
+    filePath: string,
+    anchor: PopoverAnchor,
+  ): Promise<void> {
+    const repo = activeRepoPath;
+    if (!repo || !symbolName) return;
+    peekGuard?.cancel();
+    const guard = createAsyncGuard();
+    peekGuard = guard;
+    peekSymbolName = symbolName;
+    peekFilePath = filePath;
+    peekAnchor = anchor;
+    peekResult = null;
+    peekLoading = true;
+    peekOpen = true;
+
+    const resolved = await resolveSymbolDefinitionDetailed(repo, symbolName, filePath);
+    if (!guard.isLive()) return;
+    peekResult = resolved;
+    peekLoading = false;
+  }
+
+  function retrySymbolPeek(): void {
+    if (!peekSymbolName || !peekAnchor) return;
+    void openSymbolPeek(peekSymbolName, peekFilePath, peekAnchor);
+  }
+
+  function handlePatchLineClick(event: MouseEvent, filePath: string): void {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (!activeRepoPath) return;
+    const extracted = extractIdentifierFromPointerEvent(event);
+    if (!extracted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void openSymbolPeek(extracted.name, filePath, {
+      kind: "point",
+      x: event.clientX,
+      y: event.clientY + 10,
+    });
+  }
+
+  function openPeekInCode(resolved: ResolvedSymbolPeek): void {
+    const repo = activeRepoPath;
+    const state = $repoStore;
+    if (repo) {
+      const activeTab = state.activeTab;
+      saveDiffReturnBookmark({
+        repoPath: repo,
+        sourceTab: activeTab,
+        sourceSection: state.viewSections[activeTab] ?? null,
+        filePath: peekFilePath || null,
+        commitId: null,
+        isStaged: false,
+        unifiedScroll: 0,
+        splitScroll: 0,
+        viewMode: "unified",
+      });
+    }
+    closeSymbolPeek();
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code", "explorer");
+  }
+
+  $effect(() => () => {
+    peekGuard?.cancel();
+  });
 
   let draftAnchor = $state<{
     filePath: string;
@@ -300,7 +400,13 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <!-- Justified: Cmd/Ctrl+click opens inline symbol definition peek without adding per-token tab stops. -->
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <!-- svelte-ignore a11y_click_events_have_key_events -->
+                        <span
+                          class="px-1.5 flex-1"
+                          onclick={(e) => handlePatchLineClick(e, file.path)}
+                        >{line.text}</span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
@@ -374,4 +480,16 @@
       {/each}
     </div>
   {/if}
+
+  <SymbolPeekPopover
+    open={peekOpen}
+    repoPath={activeRepoPath}
+    symbolName={peekSymbolName}
+    anchor={peekAnchor}
+    loading={peekLoading}
+    result={peekResult}
+    onClose={closeSymbolPeek}
+    onOpenInCode={openPeekInCode}
+    onRetry={retrySymbolPeek}
+  />
 </div>

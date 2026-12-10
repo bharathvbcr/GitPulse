@@ -362,11 +362,19 @@
     symbolsForFile,
   } from "../codeintel/client";
   import {
-    extractIdentifierAt,
+    extractIdentifierFromPointerEvent,
     pickIdentifierOnLine,
-    resolveSymbolDefinition,
+    resolveSymbolDefinitionDetailed,
+    type ResolvedSymbolPeek,
+    type SymbolDefinitionResult,
   } from "../codeintel/inlineNavigation";
   import { requestReveal } from "../files/revealRequests";
+  import {
+    consumeDiffReturnRestore,
+    saveDiffReturnBookmark,
+  } from "../diff/returnBookmark";
+  import SymbolPeekPopover from "./SymbolPeekPopover.svelte";
+  import type { PopoverAnchor } from "../ui/popover";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -1579,34 +1587,94 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async function jumpToDiffSymbol(symbolName: string): Promise<void> {
+  let peekOpen = $state(false);
+  let peekLoading = $state(false);
+  let peekSymbolName = $state("");
+  let peekResult = $state<SymbolDefinitionResult | null>(null);
+  let peekAnchor = $state<PopoverAnchor | null>(null);
+  let peekGuard: AsyncGuard | null = null;
+
+  function closeSymbolPeek(): void {
+    peekGuard?.cancel();
+    peekGuard = null;
+    peekOpen = false;
+    peekLoading = false;
+  }
+
+  function defaultKeyboardPeekAnchor(): PopoverAnchor {
+    const rect = bodyEl?.getBoundingClientRect();
+    if (rect) {
+      return {
+        kind: "point",
+        x: Math.round(rect.left + Math.min(220, rect.width * 0.25)),
+        y: Math.round(rect.top + Math.min(120, rect.height * 0.2)),
+      };
+    }
+    return { kind: "point", x: 160, y: 160 };
+  }
+
+  async function jumpToDiffSymbol(
+    symbolName: string,
+    anchor: PopoverAnchor = defaultKeyboardPeekAnchor(),
+  ): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
-    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
-    if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
-      return;
-    }
-    requestReveal(resolved.filePath, resolved.line, 1);
-    repoStore.selectFilePath(resolved.filePath);
-    repoStore.setActiveTab("code");
+    peekGuard?.cancel();
+    const guard = createAsyncGuard();
+    peekGuard = guard;
+    peekSymbolName = symbolName;
+    peekAnchor = anchor;
+    peekResult = null;
+    peekLoading = true;
+    peekOpen = true;
+
+    const resolved = await resolveSymbolDefinitionDetailed(repo, symbolName, currentPath);
+    if (!guard.isLive()) return;
+    peekResult = resolved;
+    peekLoading = false;
   }
 
-  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+  function retryDiffSymbolPeek(): void {
+    if (!peekSymbolName || !peekAnchor) return;
+    void jumpToDiffSymbol(peekSymbolName, peekAnchor);
+  }
+
+  function openPeekInCode(resolved: ResolvedSymbolPeek): void {
+    const repo = $currentRepoPath;
+    const state = $repoStore;
+    if (repo) {
+      const activeTab = state.activeTab;
+      const sourceSection = state.viewSections[activeTab] ?? (activeTab === "history" ? "diff" : null);
+      saveDiffReturnBookmark({
+        repoPath: repo,
+        sourceTab: activeTab,
+        sourceSection,
+        filePath: activeViewedPath ?? currentSection?.path ?? currentFilePath ?? state.selectedFilePath ?? null,
+        commitId: currentCommitId ?? state.selectedCommitId ?? null,
+        isStaged,
+        unifiedScroll,
+        splitScroll,
+        viewMode,
+      });
+    }
+    closeSymbolPeek();
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code", "explorer");
+  }
+
+  function handleDiffTokenClick(event: MouseEvent): void {
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const body =
-      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
-        ? line.content.slice(1)
-        : line.content;
-    const ident =
-      pickIdentifierOnLine(spanText, 1) ??
-      extractIdentifierAt(body, 1)?.name ??
-      pickIdentifierOnLine(body, 1);
-    if (!ident) return;
+    const extracted = extractIdentifierFromPointerEvent(event);
+    if (!extracted) return;
     event.preventDefault();
     event.stopPropagation();
-    void jumpToDiffSymbol(ident);
+    void jumpToDiffSymbol(extracted.name, {
+      kind: "point",
+      x: event.clientX,
+      y: event.clientY + 10,
+    });
   }
 
   function activeDiffIdentifier(): string | null {
@@ -1621,6 +1689,7 @@
   }
 
   $effect(() => () => {
+    peekGuard?.cancel();
     if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
   });
 
@@ -2224,13 +2293,25 @@
   $effect(() => {
     void viewSelectionKey;
     untrack(() => {
+      const restored = consumeDiffReturnRestore(
+        $currentRepoPath,
+        $repoStore.selectedFilePath,
+        $repoStore.selectedCommitId,
+      );
       selectedLines = new Set();
       isDragging = false;
       dragAnchor = null;
-      unifiedScroll = 0;
-      splitScroll = 0;
+      if (restored) {
+        viewMode = restored.viewMode;
+        unifiedScroll = restored.unifiedScroll;
+        splitScroll = restored.splitScroll;
+      } else {
+        unifiedScroll = 0;
+        splitScroll = 0;
+      }
       forceWrapOverride = false;
       commentComposer = null;
+      closeSymbolPeek();
     });
   });
 
@@ -3247,6 +3328,18 @@
       </div>
     </div>
   {/if}
+
+  <SymbolPeekPopover
+    open={peekOpen}
+    repoPath={$currentRepoPath ?? ""}
+    symbolName={peekSymbolName}
+    anchor={peekAnchor}
+    loading={peekLoading}
+    result={peekResult}
+    onClose={closeSymbolPeek}
+    onOpenInCode={openPeekInCode}
+    onRetry={retryDiffSymbolPeek}
+  />
 </div>
 
 <!-- ---------------------------------------------------------------------- -->
@@ -3269,7 +3362,7 @@
             ? 'rounded-sm bg-warn text-onWarn'
             : 'rounded-sm bg-warn/30'
           : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
+        onclick={(e) => handleDiffTokenClick(e)}>{span.text}</span
       >{/each}</span
   >
 {/snippet}

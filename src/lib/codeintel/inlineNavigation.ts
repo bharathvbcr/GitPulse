@@ -3,10 +3,12 @@ import {
   searchSymbols,
   symbolsForFile,
 } from "./client";
-import type {
-  CodeintelEdge,
-  CodeintelFileSymbol,
-  CodeintelNeighbors,
+import {
+  unverifiedSourceFreshness,
+  type CodeintelEdge,
+  type CodeintelFileSymbol,
+  type CodeintelNeighbors,
+  type SourceFreshness,
 } from "./types";
 
 export interface ResolvedDefinition {
@@ -15,6 +17,39 @@ export interface ResolvedDefinition {
   line: number;
   kind: string;
 }
+
+export interface ResolvedSymbolPeek extends ResolvedDefinition {
+  status: "resolved";
+  endLine: number;
+  sourceSpan: string;
+  sourceUnavailableReason: string | null;
+  sourceSpanOmittedBytes: number;
+  sourceFreshness: SourceFreshness;
+  overlayNote?: string;
+}
+
+export interface NotFoundSymbolPeek {
+  status: "not_found";
+  symbolName: string;
+  sourceFreshness: SourceFreshness;
+}
+
+export interface UnavailableSymbolPeek {
+  status: "unavailable";
+  symbolName: string;
+  reason: string;
+  sourceFreshness: SourceFreshness;
+}
+
+/**
+ * Discriminated result of resolving a symbol definition for inline diff peeks.
+ * Preserves DevMap unavailability reasons, freshness verdicts, and source spans
+ * so callers never collapse missing or stale indexes into a generic not-found toast.
+ */
+export type SymbolDefinitionResult =
+  | ResolvedSymbolPeek
+  | NotFoundSymbolPeek
+  | UnavailableSymbolPeek;
 
 export interface SymbolIntelligenceEntry {
   symbol: CodeintelFileSymbol;
@@ -141,6 +176,122 @@ export function pickIdentifierOnLine(lineText: string, preferredCol = 1): string
   return null;
 }
 
+/**
+ * Extracts the identifier strictly at a 0-based character `offset` inside a
+ * text node without stepping back onto a neighbouring identifier when the
+ * pointer landed on punctuation or whitespace.
+ */
+export function extractIdentifierAtCaret(
+  text: string,
+  offset: number,
+  allowTrailingEdge = false,
+): { name: string; startCol: number; endCol: number } | null {
+  if (!text) return null;
+  if (!Number.isInteger(offset) || offset < 0 || offset > text.length) return null;
+  if (offset < text.length && IDENT_CHAR.test(text[offset])) {
+    return extractIdentifierAt(text, offset, true);
+  }
+  if (allowTrailingEdge && offset > 0 && IDENT_CHAR.test(text[offset - 1])) {
+    return extractIdentifierAt(text, offset - 1, true);
+  }
+  return null;
+}
+
+interface CaretPositionLike {
+  offsetNode: Node | null;
+  offset: number;
+}
+
+interface DocumentWithCaretApis {
+  caretPositionFromPoint?: (x: number, y: number) => CaretPositionLike | null;
+  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+  createRange?: () => Range;
+}
+
+function resolveCaretHit(
+  doc: DocumentWithCaretApis,
+  x: number,
+  y: number,
+): { node: Node; offset: number } | null {
+  if (typeof doc.caretPositionFromPoint === "function") {
+    const pos = doc.caretPositionFromPoint(x, y);
+    if (pos?.offsetNode) {
+      return { node: pos.offsetNode, offset: pos.offset };
+    }
+  }
+  if (typeof doc.caretRangeFromPoint === "function") {
+    const range = doc.caretRangeFromPoint(x, y);
+    if (range?.startContainer) {
+      return { node: range.startContainer, offset: range.startOffset };
+    }
+  }
+  return null;
+}
+
+function pointInsideCharRect(
+  doc: DocumentWithCaretApis,
+  node: Node,
+  charIndex: number,
+  x: number,
+): boolean {
+  if (typeof doc.createRange !== "function") return false;
+  try {
+    const range = doc.createRange();
+    range.setStart(node, charIndex);
+    range.setEnd(node, charIndex + 1);
+    const rect = range.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return false;
+    return x >= rect.left && x <= rect.right;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts the exact identifier under a pointer event using
+ * `document.caretPositionFromPoint` or `document.caretRangeFromPoint` and
+ * passes the character offset to `extractIdentifierAt`.
+ *
+ * Returns `null` when the pointer lands on whitespace, punctuation, an ignored
+ * keyword, or outside the clicked element's text node rather than falling back
+ * to column 1.
+ */
+export function extractIdentifierFromPointerEvent(
+  event: Pick<MouseEvent, "clientX" | "clientY" | "target" | "currentTarget">,
+  doc: DocumentWithCaretApis | null = typeof document !== "undefined"
+    ? (document as unknown as DocumentWithCaretApis)
+    : null,
+): { name: string; startCol: number; endCol: number } | null {
+  if (!doc) return null;
+  const hit = resolveCaretHit(doc, event.clientX, event.clientY);
+  if (!hit) return null;
+
+  // Text node (nodeType === 3) only; element nodes mean the caret landed on
+  // container chrome or padding rather than code text.
+  if (hit.node.nodeType !== 3) return null;
+
+  const container = (event.currentTarget ?? event.target) as Node | null;
+  if (container && typeof container.contains === "function" && !container.contains(hit.node)) {
+    return null;
+  }
+
+  const text = hit.node.textContent ?? "";
+  if (!text) return null;
+
+  const { offset } = hit;
+  // Caret APIs snap to the nearest character boundary: clicking the right half
+  // of the last letter of `foo(` reports offset=3 (the `(`), while clicking the
+  // left half of `(` also reports offset=3. Disambiguate using character bounds
+  // when `createRange` is available so clicking punctuation returns null.
+  if (offset < text.length && pointInsideCharRect(doc, hit.node, offset, event.clientX)) {
+    return extractIdentifierAtCaret(text, offset, false);
+  }
+  if (offset > 0 && pointInsideCharRect(doc, hit.node, offset - 1, event.clientX)) {
+    return extractIdentifierAtCaret(text, offset - 1, false);
+  }
+  return extractIdentifierAtCaret(text, offset, offset === text.length);
+}
+
 function symbolTail(name: string): string {
   const parts = name.split(/::|\./);
   return parts[parts.length - 1] ?? name;
@@ -161,40 +312,93 @@ function rankDefinitionMatch(
 }
 
 /**
- * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
- * refining a hit that carries no start line through the file's symbol list.
+ * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`
+ * and returns a structured discriminated union preserving unavailability
+ * reasons, `source_freshness`, `source_span`, and `source_unavailable_reason`.
  */
-export async function resolveSymbolDefinition(
+export async function resolveSymbolDefinitionDetailed(
   repoPath: string,
   symbolName: string,
   currentFilePath = "",
-): Promise<ResolvedDefinition | null> {
+): Promise<SymbolDefinitionResult> {
   const query = symbolName.trim();
-  if (!repoPath || !query) return null;
+  if (!repoPath || !query) {
+    return {
+      status: "not_found",
+      symbolName: query,
+      sourceFreshness: unverifiedSourceFreshness("no repository or symbol query"),
+    };
+  }
 
-  const searchRes = await searchSymbols(repoPath, query).catch(() => null);
+  let searchRes;
+  try {
+    searchRes = await searchSymbols(repoPath, query);
+  } catch (err) {
+    const reason =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : "DevMap symbol search failed.";
+    return {
+      status: "unavailable",
+      symbolName: query,
+      reason,
+      sourceFreshness: unverifiedSourceFreshness(reason),
+    };
+  }
 
-  const candidates: Array<ResolvedDefinition & { score: number }> = [];
+  const sourceFreshness = searchRes.source_freshness ?? unverifiedSourceFreshness();
 
-  if (searchRes?.available) {
-    for (const hit of searchRes.items) {
-      if (
-        hit.symbol_name === query ||
-        symbolTail(hit.symbol_name) === query ||
-        hit.symbol_name.toLowerCase() === query.toLowerCase()
-      ) {
-        candidates.push({
-          symbolName: hit.symbol_name,
-          filePath: hit.file_path,
-          line: Math.max(1, hit.span_start_line || 1),
-          kind: hit.kind,
-          score: rankDefinitionMatch(hit.symbol_name, hit.file_path, query, currentFilePath) + 10,
-        });
-      }
+  if (!searchRes.available) {
+    return {
+      status: "unavailable",
+      symbolName: query,
+      reason: searchRes.reason?.trim() || "DevMap index is unavailable for this repository.",
+      sourceFreshness,
+    };
+  }
+
+  const candidates: Array<{
+    symbolName: string;
+    filePath: string;
+    line: number;
+    endLine: number;
+    kind: string;
+    sourceSpan: string;
+    sourceUnavailableReason: string | null;
+    sourceSpanOmittedBytes: number;
+    score: number;
+  }> = [];
+
+  for (const hit of searchRes.items) {
+    if (
+      hit.symbol_name === query ||
+      symbolTail(hit.symbol_name) === query ||
+      hit.symbol_name.toLowerCase() === query.toLowerCase()
+    ) {
+      const startLine = Math.max(1, hit.span_start_line || 1);
+      const endLine = Math.max(startLine, hit.span_end_line || startLine);
+      candidates.push({
+        symbolName: hit.symbol_name,
+        filePath: hit.file_path,
+        line: startLine,
+        endLine,
+        kind: hit.kind,
+        sourceSpan: hit.source_span ?? "",
+        sourceUnavailableReason: hit.source_unavailable_reason ?? null,
+        sourceSpanOmittedBytes: hit.source_span_omitted_bytes ?? 0,
+        score: rankDefinitionMatch(hit.symbol_name, hit.file_path, query, currentFilePath) + 10,
+      });
     }
   }
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) {
+    return {
+      status: "not_found",
+      symbolName: query,
+      sourceFreshness,
+    };
+  }
+
   candidates.sort((a, b) => b.score - a.score);
   const best = candidates[0];
 
@@ -210,10 +414,17 @@ export async function resolveSymbolDefinition(
       );
       if (matched && matched.span_start_line >= 1) {
         return {
+          status: "resolved",
           symbolName: best.symbolName,
           filePath: best.filePath,
           line: matched.span_start_line,
+          endLine: Math.max(matched.span_start_line, matched.span_end_line || matched.span_start_line),
           kind: matched.kind || best.kind,
+          sourceSpan: best.sourceSpan,
+          sourceUnavailableReason: best.sourceUnavailableReason,
+          sourceSpanOmittedBytes: best.sourceSpanOmittedBytes,
+          sourceFreshness,
+          ...(searchRes.overlay_note ? { overlayNote: searchRes.overlay_note } : {}),
         };
       }
     } catch {
@@ -222,10 +433,36 @@ export async function resolveSymbolDefinition(
   }
 
   return {
+    status: "resolved",
     symbolName: best.symbolName,
     filePath: best.filePath,
     line: best.line,
+    endLine: best.endLine,
     kind: best.kind,
+    sourceSpan: best.sourceSpan,
+    sourceUnavailableReason: best.sourceUnavailableReason,
+    sourceSpanOmittedBytes: best.sourceSpanOmittedBytes,
+    sourceFreshness,
+    ...(searchRes.overlay_note ? { overlayNote: searchRes.overlay_note } : {}),
+  };
+}
+
+/**
+ * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
+ * refining a hit that carries no start line through the file's symbol list.
+ */
+export async function resolveSymbolDefinition(
+  repoPath: string,
+  symbolName: string,
+  currentFilePath = "",
+): Promise<ResolvedDefinition | null> {
+  const result = await resolveSymbolDefinitionDetailed(repoPath, symbolName, currentFilePath);
+  if (result.status !== "resolved") return null;
+  return {
+    symbolName: result.symbolName,
+    filePath: result.filePath,
+    line: result.line,
+    kind: result.kind,
   };
 }
 
