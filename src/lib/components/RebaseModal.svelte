@@ -118,7 +118,7 @@
       items = [];
       rangeTruncated = false;
       rangeHasMerges = false;
-      const reported = reportPanelError("rebase-range", err);
+      const reported = reportPanelError("rebase", err);
       rangeError = `Couldn't load commits for ${trimmed}..HEAD. ${reported}`;
     } finally {
       if (seq === loadSeq) {
