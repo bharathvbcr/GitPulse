@@ -436,12 +436,14 @@ describe("CreateWorktreeModal DevMap seeding, folder picker, and sparse-cone pro
   });
 
   it("uses CloneModal accessibility patterns, cmd_pick_folder, sibling path preview, and collapsible advanced options", () => {
-    expect(createModalSource).toContain("use:trapFocus");
-    expect(createModalSource).toContain("guardedDismiss(isCreating || hooksBusy, onClose)");
-    expect(createModalSource).toContain("LAYERS.MODAL");
-    expect(createModalSource).toContain('role="dialog"');
-    expect(createModalSource).toContain('aria-modal="true"');
-    expect(createModalSource).toContain('e.key === "Escape" && requestClose()');
+    // The shared Dialog shell owns the focus trap, Escape, scrim dismiss and
+    // the modal layer (design-lint rule 20); the modal only gates dismissal
+    // while a create, hooks read/approve or competitor import is in flight.
+    expect(createModalSource).toContain('import Dialog from "./Dialog.svelte";');
+    expect(createModalSource).toContain("guardedDismiss(isCreating || hooksBusy || competitorBusy, onClose)");
+    expect(createModalSource).toContain("dismissable={!(isCreating || hooksBusy || competitorBusy)}");
+    expect(createModalSource).toContain("onclose={requestClose}");
+    expect(createModalSource).not.toContain('role="dialog"');
     expect(createModalSource).toContain('invoke<string | null>("cmd_pick_folder")');
     expect(createModalSource).toContain("suggestWorktreePath(");
     expect(createModalSource).toContain("defaultWorktreeParentDir(");
@@ -473,12 +475,10 @@ describe("WorktreeLandReportModal and persistent Land Queue state", () => {
   });
 
   it("renders all WorktreeMergeBatchOutcome fields and modal lifecycle guards in WorktreeLandReportModal", () => {
-    expect(landReportSource).toContain("use:trapFocus");
+    expect(landReportSource).toContain('import Dialog from "./Dialog.svelte";');
     expect(landReportSource).toContain("guardedDismiss(false, onClose)");
-    expect(landReportSource).toContain("LAYERS.MODAL");
-    expect(landReportSource).toContain('role="dialog"');
-    expect(landReportSource).toContain('aria-modal="true"');
-    expect(landReportSource).toContain('e.key === "Escape" && requestClose()');
+    expect(landReportSource).toContain("onclose={requestClose}");
+    expect(landReportSource).not.toContain('role="dialog"');
     for (const field of [
       "out.error",
       "out.conflict_paths",
