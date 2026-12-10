@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_lib::engine::cow_clone::reflink_copy_file;
@@ -49,6 +49,26 @@ pub const LEGACY_ENV_WORKTREE_ROOT: &str = "GITPULSE_WORKTREE_ROOT";
 
 /// Default maximum cache size used by `cache-stats --prune` when `--max-bytes` is omitted (4 GiB).
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Environment variable overriding the maximum build-cache size in bytes.
+pub const ENV_BUILD_CACHE_MAX_BYTES: &str = "WAYLODE_BUILD_CACHE_MAX_BYTES";
+/// Legacy environment variable for [`ENV_BUILD_CACHE_MAX_BYTES`].
+pub const LEGACY_ENV_BUILD_CACHE_MAX_BYTES: &str = "GITPULSE_BUILD_CACHE_MAX_BYTES";
+
+/// Target low-watermark percentage of the byte cap after eviction (80%).
+const LOW_WATERMARK_PERCENT: u64 = 80;
+
+/// Safety grace window for cache entries (blobs and manifests) during pruning (60 seconds).
+const ENTRY_SAFETY_GRACE_AGE: Duration = Duration::from_secs(60);
+
+/// Minimum age before an orphaned `.gp-tmp-*` staging file may be swept (10 minutes).
+const TEMP_FILE_STALE_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Minimum age before a cache hit refreshes a blob or manifest modification time (1 hour).
+const HIT_MTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// Maximum stored-byte interval between background prune checks triggered by `waylode-rustc` (64 MiB).
+const DEFAULT_PRUNE_CHECK_INTERVAL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum size of a single JSON manifest or state file read from the cache (4 MiB).
 const MAX_JSON_STATE_BYTES: u64 = 4 * 1024 * 1024;
@@ -122,6 +142,7 @@ const IMPURE_MACRO_FACADE_DENYLIST: &[&str] = &[
 const BUILD_CACHE_SUBDIR: &str = "gitpulse/build-cache";
 const STATS_FILE: &str = "stats.json";
 const STATS_LOCK_FILE: &str = ".stats.lock";
+const CACHE_LOCK_FILE: &str = ".cache.lock";
 const COMPILERS_FILE: &str = "compilers.json";
 
 /// Persistent hit/miss/reflink counters stored in `<cache_dir>/stats.json`.
@@ -135,6 +156,9 @@ pub struct BuildCacheCounters {
     pub stage2_invalidations: u64,
     pub bytes_saved: u64,
     pub bytes_stored: u64,
+    /// Bytes stored since the last background prune check was triggered by `waylode-rustc`.
+    #[serde(default)]
+    pub bytes_stored_since_prune_check: u64,
     /// Successful compiles whose outputs were NOT cached (a dependency changed while
     /// rustc ran, a file could not be hashed, the manifest would exceed the read cap,
     /// ...). Counted so a refused store never reads like a normal miss.
@@ -158,9 +182,21 @@ pub struct BuildCacheReport {
     pub blob_count: usize,
     pub manifest_count: usize,
     pub total_blob_bytes: u64,
+    #[serde(default)]
+    pub total_manifest_bytes: u64,
+    #[serde(default)]
+    pub temp_file_count: usize,
+    #[serde(default)]
+    pub total_temp_bytes: u64,
+    #[serde(default)]
+    pub total_cache_bytes: u64,
     pub pruned_blobs: usize,
     pub pruned_manifests: usize,
+    #[serde(default)]
+    pub pruned_temp_files: usize,
     pub pruned_bytes: u64,
+    #[serde(default)]
+    pub prune_skipped_locked: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -384,39 +420,205 @@ fn update_counters(cache_dir: &Path, f: impl FnOnce(&mut BuildCacheCounters)) {
     }
 }
 
-/// Reads current build-cache statistics (and optionally prunes blobs exceeding `max_bytes`).
+/// Resolves the maximum build-cache byte cap from an explicit override,
+/// `WAYLODE_BUILD_CACHE_MAX_BYTES` / `GITPULSE_BUILD_CACHE_MAX_BYTES`, or
+/// [`DEFAULT_MAX_CACHE_BYTES`] (4 GiB).
+pub fn resolve_max_cache_bytes(explicit: Option<u64>) -> u64 {
+    if let Some(limit) = explicit {
+        return limit;
+    }
+    if let Some(raw) = waylode_lib::env_compat::var_compat(
+        ENV_BUILD_CACHE_MAX_BYTES,
+        LEGACY_ENV_BUILD_CACHE_MAX_BYTES,
+    ) {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            return parsed;
+        }
+    }
+    DEFAULT_MAX_CACHE_BYTES
+}
+
+/// Computes the 80% low watermark target for eviction given a byte cap.
+fn low_watermark_bytes(limit: u64) -> u64 {
+    ((u128::from(limit) * u128::from(LOW_WATERMARK_PERCENT)) / 100) as u64
+}
+
+/// Computes the stored-byte threshold between background prune checks triggered by
+/// `waylode-rustc`, scaling down with small `WAYLODE_BUILD_CACHE_MAX_BYTES` overrides.
+fn prune_check_interval_bytes(limit: u64) -> u64 {
+    (limit / 10).clamp(1, DEFAULT_PRUNE_CHECK_INTERVAL_BYTES)
+}
+
+/// Returns true if `name` is an orphaned `.gp-tmp-*` staging file created by [`unique_temp_path`].
+fn is_temp_staging_file(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".gp-tmp-")
+}
+
+/// Guard holding a shared (`LOCK_SH`) or exclusive (`LOCK_EX`) advisory file lock on
+/// `<cache_dir>/.cache.lock`. The lock is released automatically when the file closes.
+struct CacheLockGuard {
+    _file: fs::File,
+}
+
+enum ExclusiveLockAttempt {
+    Acquired(Option<CacheLockGuard>),
+    Contended,
+}
+
+fn open_cache_lock_file(cache_dir: &Path) -> std::io::Result<fs::File> {
+    let lock_path = cache_dir.join(CACHE_LOCK_FILE);
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(lock_path)
+}
+
+/// Acquires a cross-process shared lock (`LOCK_SH`) on `<cache_dir>/.cache.lock` for
+/// concurrent cache restores and stores. Falls back gracefully if locking is unsupported.
+fn acquire_cache_shared_lock(cache_dir: &Path) -> Option<CacheLockGuard> {
+    if fs::create_dir_all(cache_dir).is_err() {
+        return None;
+    }
+    let file = open_cache_lock_file(cache_dir).ok()?;
+    match file.lock_shared() {
+        Ok(()) => Some(CacheLockGuard { _file: file }),
+        Err(_) => None,
+    }
+}
+
+/// Attempts a non-blocking cross-process exclusive lock (`LOCK_EX | LOCK_NB`) on
+/// `<cache_dir>/.cache.lock` for pruning. Returns [`ExclusiveLockAttempt::Contended`]
+/// immediately when any `waylode-rustc` restore or store holds `LOCK_SH`.
+fn try_acquire_cache_exclusive_lock(cache_dir: &Path) -> Result<ExclusiveLockAttempt, String> {
+    if !cache_dir.is_dir() {
+        return Ok(ExclusiveLockAttempt::Acquired(None));
+    }
+    let file = match open_cache_lock_file(cache_dir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExclusiveLockAttempt::Acquired(None));
+        }
+        Err(e) => {
+            return Err(format!(
+                "cannot open cache lock in {}: {e}",
+                cache_dir.display()
+            ));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(ExclusiveLockAttempt::Acquired(Some(CacheLockGuard {
+            _file: file,
+        }))),
+        Err(fs::TryLockError::WouldBlock) => Ok(ExclusiveLockAttempt::Contended),
+        // Platforms or filesystems without advisory locking fall back to grace-window protection.
+        Err(fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {
+            Ok(ExclusiveLockAttempt::Acquired(None))
+        }
+        Err(fs::TryLockError::Error(e)) => Err(format!(
+            "cannot lock build cache {}: {e}",
+            cache_dir.display()
+        )),
+    }
+}
+
+/// Refreshes a file's modification time to `now` when its current mtime is at least
+/// `min_age` old, so hot cache entries survive LRU eviction ahead of cold entries.
+fn refresh_mtime_if_stale(path: &Path, now: SystemTime, min_age: Duration) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return;
+    };
+    if now.duration_since(mtime).unwrap_or_default() >= min_age {
+        if let Ok(file) = OpenOptions::new().write(true).open(path) {
+            let _ = file.set_modified(now);
+        }
+    }
+}
+
+fn is_older_than(mtime: SystemTime, now: SystemTime, threshold: Duration) -> bool {
+    now.duration_since(mtime).unwrap_or_default() >= threshold
+}
+
+/// Reads current build-cache statistics (and optionally prunes entries exceeding the byte cap).
 pub fn inspect_or_prune_cache(
     cache_dir: &Path,
     prune: bool,
     max_bytes: Option<u64>,
 ) -> Result<BuildCacheReport, String> {
-    let _guard = acquire_stats_lock(cache_dir);
-    // A corrupt or oversize stats file is an error, never an all-zero report: zero
-    // counters would read as "an empty cache that never hit".
-    let counters: BuildCacheCounters = read_json_bounded(&cache_dir.join(STATS_FILE))?;
+    let (prune_active, prune_skipped_locked, _cache_lock) = if prune {
+        match try_acquire_cache_exclusive_lock(cache_dir)? {
+            ExclusiveLockAttempt::Acquired(guard) => (true, false, guard),
+            ExclusiveLockAttempt::Contended => (false, true, None),
+        }
+    } else {
+        (false, false, None)
+    };
+
+    let counters: BuildCacheCounters = {
+        let _guard = acquire_stats_lock(cache_dir);
+        // A corrupt or oversize stats file is an error, never an all-zero report: zero
+        // counters would read as "an empty cache that never hit".
+        read_json_bounded(&cache_dir.join(STATS_FILE))?
+    };
 
     let mut blobs: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
+    let mut manifests: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut temp_files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
     let blobs_root = cache_dir.join("blobs");
     if blobs_root.is_dir() {
         for shard in fs::read_dir(&blobs_root).map_err(|e| e.to_string())? {
             let shard = shard.map_err(|e| e.to_string())?;
-            if !shard.path().is_dir() {
+            let shard_path = shard.path();
+            let Ok(shard_ft) = shard.file_type() else {
+                continue;
+            };
+            if shard_ft.is_symlink() {
                 continue;
             }
-            for entry in fs::read_dir(shard.path()).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
+            if shard_ft.is_file() {
+                if let Some(name) = shard_path.file_name().and_then(|s| s.to_str()) {
+                    if is_temp_staging_file(name) {
+                        if let Ok(meta) = fs::symlink_metadata(&shard_path) {
+                            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                            temp_files.push((shard_path, meta.len(), mtime));
+                        }
+                    }
+                }
+                continue;
+            }
+            if !shard_ft.is_dir() {
+                continue;
+            }
+            let Ok(shard_entries) = fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for entry in shard_entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
                 let path = entry.path();
                 let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if name.starts_with('.') {
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("cannot stat blob {}: {e}", path.display())),
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
                     continue;
                 }
-                let meta = entry
-                    .metadata()
-                    .map_err(|e| format!("cannot stat blob {}: {e}", path.display()))?;
-                if meta.is_file() {
-                    let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                if is_temp_staging_file(name) {
+                    temp_files.push((path, meta.len(), mtime));
+                } else if !name.starts_with('.') {
                     let name_owned = name.to_string();
                     blobs.push((path, name_owned, meta.len(), mtime));
                 }
@@ -424,66 +626,201 @@ pub fn inspect_or_prune_cache(
         }
     }
 
-    let mut manifests: Vec<PathBuf> = Vec::new();
     let direct_root = cache_dir.join("direct");
     if direct_root.is_dir() {
         for shard in fs::read_dir(&direct_root).map_err(|e| e.to_string())? {
             let shard = shard.map_err(|e| e.to_string())?;
-            if !shard.path().is_dir() {
+            let shard_path = shard.path();
+            let Ok(shard_ft) = shard.file_type() else {
+                continue;
+            };
+            if shard_ft.is_symlink() {
                 continue;
             }
-            for entry in fs::read_dir(shard.path()).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
+            if shard_ft.is_file() {
+                if let Some(name) = shard_path.file_name().and_then(|s| s.to_str()) {
+                    if is_temp_staging_file(name) {
+                        if let Ok(meta) = fs::symlink_metadata(&shard_path) {
+                            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                            temp_files.push((shard_path, meta.len(), mtime));
+                        }
+                    }
+                }
+                continue;
+            }
+            if !shard_ft.is_dir() {
+                continue;
+            }
+            let Ok(shard_entries) = fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for entry in shard_entries {
+                let Ok(entry) = entry else {
+                    continue;
+                };
                 let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("json") {
-                    manifests.push(path);
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let meta = match fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(format!("cannot stat manifest {}: {e}", path.display())),
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                if is_temp_staging_file(name) {
+                    temp_files.push((path, meta.len(), mtime));
+                } else if !name.starts_with('.')
+                    && path.extension().and_then(|s| s.to_str()) == Some("json")
+                {
+                    manifests.push((path, meta.len(), mtime));
                 }
             }
         }
     }
 
     let mut total_blob_bytes: u64 = blobs.iter().map(|(_, _, sz, _)| *sz).sum();
+    let mut total_manifest_bytes: u64 = manifests.iter().map(|(_, sz, _)| *sz).sum();
+    let mut total_temp_bytes: u64 = temp_files.iter().map(|(_, sz, _)| *sz).sum();
     let mut pruned_blobs = 0usize;
     let mut pruned_manifests = 0usize;
+    let mut pruned_temp_files = 0usize;
     let mut pruned_bytes = 0u64;
 
-    if prune {
-        let limit = max_bytes.unwrap_or(DEFAULT_MAX_CACHE_BYTES);
-        if total_blob_bytes > limit {
-            blobs.sort_by_key(|(_, _, _, mtime)| *mtime);
-            let mut evicted_hashes = BTreeSet::new();
-            let mut kept = Vec::with_capacity(blobs.len());
-            for (path, digest, sz, mtime) in blobs {
-                if total_blob_bytes > limit {
-                    if fs::remove_file(&path).is_ok() {
-                        total_blob_bytes = total_blob_bytes.saturating_sub(sz);
-                        pruned_blobs += 1;
-                        pruned_bytes += sz;
-                        evicted_hashes.insert(digest);
-                    } else {
-                        kept.push((path, digest, sz, mtime));
+    if prune_active {
+        let now = SystemTime::now();
+
+        // Phase 1: Sweep orphaned `.gp-tmp-*` staging files past the 10-minute grace age.
+        let mut kept_temps = Vec::with_capacity(temp_files.len());
+        for (path, sz, mtime) in temp_files {
+            if is_older_than(mtime, now, TEMP_FILE_STALE_AGE) && fs::remove_file(&path).is_ok() {
+                total_temp_bytes = total_temp_bytes.saturating_sub(sz);
+                pruned_temp_files += 1;
+                pruned_bytes += sz;
+            } else {
+                kept_temps.push((path, sz, mtime));
+            }
+        }
+        temp_files = kept_temps;
+
+        let limit = resolve_max_cache_bytes(max_bytes);
+        let low_watermark = low_watermark_bytes(limit);
+        let mut total_cache_bytes = total_blob_bytes
+            .saturating_add(total_manifest_bytes)
+            .saturating_add(total_temp_bytes);
+
+        // Phase 2: High-watermark trigger (100% of cap), pruning down to 80% low watermark.
+        if total_cache_bytes > limit {
+            let mut live_blob_digests: BTreeSet<String> = blobs
+                .iter()
+                .map(|(_, digest, _, _)| digest.clone())
+                .collect();
+
+            // 2a. Remove corrupt or orphaned manifests (older than the 60s safety grace window)
+            //     and retain each surviving manifest's referenced blob digests so Step 2b can
+            //     reclaim invalidated manifests in lockstep without double-reading JSON files.
+            let mut tracked_manifests: Vec<(PathBuf, u64, SystemTime, Vec<String>)> =
+                Vec::with_capacity(manifests.len());
+            for (mpath, msz, mtime) in manifests {
+                let eligible = is_older_than(mtime, now, ENTRY_SAFETY_GRACE_AGE);
+                match read_direct_manifest(&mpath) {
+                    Ok(Some(m)) => {
+                        let refs: Vec<String> =
+                            m.artifacts.into_iter().map(|a| a.blob_blake3).collect();
+                        let orphaned = refs.iter().any(|d| !live_blob_digests.contains(d));
+                        if eligible && orphaned && fs::remove_file(&mpath).is_ok() {
+                            total_manifest_bytes = total_manifest_bytes.saturating_sub(msz);
+                            total_cache_bytes = total_cache_bytes.saturating_sub(msz);
+                            pruned_manifests += 1;
+                            pruned_bytes += msz;
+                        } else {
+                            tracked_manifests.push((mpath, msz, mtime, refs));
+                        }
                     }
-                } else {
-                    kept.push((path, digest, sz, mtime));
+                    Ok(None) => {}
+                    Err(_) => {
+                        if eligible && fs::remove_file(&mpath).is_ok() {
+                            total_manifest_bytes = total_manifest_bytes.saturating_sub(msz);
+                            total_cache_bytes = total_cache_bytes.saturating_sub(msz);
+                            pruned_manifests += 1;
+                            pruned_bytes += msz;
+                        } else {
+                            tracked_manifests.push((mpath, msz, mtime, Vec::new()));
+                        }
+                    }
                 }
             }
-            blobs = kept;
 
-            if !evicted_hashes.is_empty() {
-                let mut kept_manifests = Vec::with_capacity(manifests.len());
-                for mpath in manifests {
-                    let remove_manifest = match read_direct_manifest(&mpath) {
-                        Ok(Some(m)) => m
-                            .artifacts
-                            .iter()
-                            .any(|a| evicted_hashes.contains(&a.blob_blake3)),
-                        Ok(None) => false,
-                        Err(_) => true,
-                    };
-                    if remove_manifest && fs::remove_file(&mpath).is_ok() {
-                        pruned_manifests += 1;
+            // 2b. Evict oldest eligible blobs until total cache size <= 80% low watermark,
+            //     immediately removing eligible manifests referencing each evicted blob so
+            //     their reclaimed bytes count toward the low watermark before the next blob.
+            if total_cache_bytes > low_watermark {
+                blobs.sort_by_key(|(_, _, _, mtime)| *mtime);
+                let mut kept_blobs = Vec::with_capacity(blobs.len());
+                for (path, digest, sz, mtime) in blobs {
+                    if total_cache_bytes > low_watermark
+                        && is_older_than(mtime, now, ENTRY_SAFETY_GRACE_AGE)
+                    {
+                        if fs::remove_file(&path).is_ok() {
+                            total_blob_bytes = total_blob_bytes.saturating_sub(sz);
+                            total_cache_bytes = total_cache_bytes.saturating_sub(sz);
+                            pruned_blobs += 1;
+                            pruned_bytes += sz;
+                            live_blob_digests.remove(&digest);
+
+                            let mut remaining_manifests =
+                                Vec::with_capacity(tracked_manifests.len());
+                            for (mpath, msz, mtime, refs) in tracked_manifests {
+                                let references_evicted = refs.iter().any(|d| d == &digest);
+                                if references_evicted
+                                    && is_older_than(mtime, now, ENTRY_SAFETY_GRACE_AGE)
+                                    && fs::remove_file(&mpath).is_ok()
+                                {
+                                    total_manifest_bytes = total_manifest_bytes.saturating_sub(msz);
+                                    total_cache_bytes = total_cache_bytes.saturating_sub(msz);
+                                    pruned_manifests += 1;
+                                    pruned_bytes += msz;
+                                } else {
+                                    remaining_manifests.push((mpath, msz, mtime, refs));
+                                }
+                            }
+                            tracked_manifests = remaining_manifests;
+                        } else {
+                            kept_blobs.push((path, digest, sz, mtime));
+                        }
                     } else {
-                        kept_manifests.push(mpath);
+                        kept_blobs.push((path, digest, sz, mtime));
+                    }
+                }
+                blobs = kept_blobs;
+            }
+
+            manifests = tracked_manifests
+                .into_iter()
+                .map(|(mpath, msz, mtime, _)| (mpath, msz, mtime))
+                .collect();
+
+            // 2c. If manifests alone still exceed the low watermark, evict oldest eligible manifests.
+            if total_cache_bytes > low_watermark {
+                manifests.sort_by_key(|(_, _, mtime)| *mtime);
+                let mut kept_manifests = Vec::with_capacity(manifests.len());
+                for (mpath, msz, mtime) in manifests {
+                    if total_cache_bytes > low_watermark
+                        && is_older_than(mtime, now, ENTRY_SAFETY_GRACE_AGE)
+                    {
+                        if fs::remove_file(&mpath).is_ok() {
+                            total_manifest_bytes = total_manifest_bytes.saturating_sub(msz);
+                            total_cache_bytes = total_cache_bytes.saturating_sub(msz);
+                            pruned_manifests += 1;
+                            pruned_bytes += msz;
+                        } else {
+                            kept_manifests.push((mpath, msz, mtime));
+                        }
+                    } else {
+                        kept_manifests.push((mpath, msz, mtime));
                     }
                 }
                 manifests = kept_manifests;
@@ -491,15 +828,25 @@ pub fn inspect_or_prune_cache(
         }
     }
 
+    let total_cache_bytes = total_blob_bytes
+        .saturating_add(total_manifest_bytes)
+        .saturating_add(total_temp_bytes);
+
     Ok(BuildCacheReport {
         cache_dir: cache_dir.to_string_lossy().into_owned(),
         counters,
         blob_count: blobs.len(),
         manifest_count: manifests.len(),
         total_blob_bytes,
+        total_manifest_bytes,
+        temp_file_count: temp_files.len(),
+        total_temp_bytes,
+        total_cache_bytes,
         pruned_blobs,
         pruned_manifests,
+        pruned_temp_files,
         pruned_bytes,
+        prune_skipped_locked,
     })
 }
 
@@ -2572,6 +2919,8 @@ fn store_blob_from(src_path: &Path, cache_dir: &Path) -> Result<(String, u64, bo
     let (digest, size) = hash_file_blake3(src_path)?;
     let blob_path = blob_path_for(cache_dir, &digest)?;
     if blob_path.is_file() {
+        // Keep deduplicated blobs fresh past the safety grace window when a new manifest references them.
+        refresh_mtime_if_stale(&blob_path, SystemTime::now(), ENTRY_SAFETY_GRACE_AGE);
         return Ok((digest, size, false));
     }
     if let Some(parent) = blob_path.parent() {
@@ -2793,36 +3142,42 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
     // An entry that exists but cannot be used is a counted failure, not a plain miss.
     let mut restore_failure: Option<String> = None;
 
-    match read_direct_manifest(&manifest_path) {
-        Ok(Some(manifest)) => {
-            if verify_stage2_manifest(
-                &manifest,
-                cargo_out_dir.as_deref(),
-                worktree_root_canon.as_deref(),
-                worktree_root_raw.as_deref(),
-                cargo_manifest_dir.as_deref(),
-            ) {
-                match try_restore_cached_outputs(
-                    &cache_dir,
+    {
+        // Hold a shared cache lock across manifest lookup, verification, and blob restore
+        // so a concurrent pruner cannot evict referenced blobs mid-restore.
+        let _cache_lock = acquire_cache_shared_lock(&cache_dir);
+        match read_direct_manifest(&manifest_path) {
+            Ok(Some(manifest)) => {
+                if verify_stage2_manifest(
                     &manifest,
-                    &inv.out_dir,
                     cargo_out_dir.as_deref(),
                     worktree_root_canon.as_deref(),
                     worktree_root_raw.as_deref(),
+                    cargo_manifest_dir.as_deref(),
                 ) {
-                    Ok(()) => return 0,
-                    Err(e) => restore_failure = Some(e),
+                    match try_restore_cached_outputs(
+                        &cache_dir,
+                        &manifest_path,
+                        &manifest,
+                        &inv.out_dir,
+                        cargo_out_dir.as_deref(),
+                        worktree_root_canon.as_deref(),
+                        worktree_root_raw.as_deref(),
+                    ) {
+                        Ok(()) => return 0,
+                        Err(e) => restore_failure = Some(e),
+                    }
+                } else {
+                    stage2_invalidated = true;
                 }
-            } else {
-                stage2_invalidated = true;
             }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            restore_failure = Some(format!(
-                "unreadable manifest {}: {e}",
-                manifest_path.display()
-            ));
+            Ok(None) => {}
+            Err(e) => {
+                restore_failure = Some(format!(
+                    "unreadable manifest {}: {e}",
+                    manifest_path.display()
+                ));
+            }
         }
     }
     if let Some(e) = &restore_failure {
@@ -2894,9 +3249,22 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
         }
     };
 
+    let max_cache_bytes = resolve_max_cache_bytes(None);
+    let prune_interval = prune_check_interval_bytes(max_cache_bytes);
+    let mut should_spawn_prune = false;
+
     update_counters(&cache_dir, |c| {
         c.misses += 1;
         c.bytes_stored += new_blob_bytes;
+        if new_blob_bytes > 0 {
+            c.bytes_stored_since_prune_check = c
+                .bytes_stored_since_prune_check
+                .saturating_add(new_blob_bytes);
+            if c.bytes_stored_since_prune_check >= prune_interval {
+                c.bytes_stored_since_prune_check = 0;
+                should_spawn_prune = true;
+            }
+        }
         if stage2_invalidated {
             c.stage2_invalidations += 1;
         }
@@ -2907,6 +3275,10 @@ pub fn run_rustc_wrapper(wrapper_args: &[String]) -> i32 {
             c.restore_failures += 1;
         }
     });
+
+    if should_spawn_prune {
+        spawn_background_prune(&cache_dir, None);
+    }
 
     0
 }
@@ -2945,12 +3317,14 @@ fn recheck_key_unchanged(
 
 fn try_restore_cached_outputs(
     cache_dir: &Path,
+    manifest_path: &Path,
     manifest: &DirectManifest,
     current_out_dir: &Path,
     current_cargo_out_dir: Option<&Path>,
     current_worktree_root_canon: Option<&Path>,
     current_worktree_root_raw: Option<&Path>,
 ) -> Result<(), String> {
+    let _cache_lock = acquire_cache_shared_lock(cache_dir);
     validate_manifest_names(manifest)?;
     if manifest.artifacts.is_empty() {
         return Err("empty artifact list".to_string());
@@ -3041,6 +3415,14 @@ fn try_restore_cached_outputs(
 
     let rewritten_stderr = rewrite_stderr_for_worktree(&manifest.stderr_bytes, &replacements);
     let _ = std::io::stderr().write_all(&rewritten_stderr);
+
+    let now = SystemTime::now();
+    refresh_mtime_if_stale(manifest_path, now, HIT_MTIME_REFRESH_INTERVAL);
+    for art in &manifest.artifacts {
+        if let Ok(bp) = blob_path_for(cache_dir, &art.blob_blake3) {
+            refresh_mtime_if_stale(&bp, now, HIT_MTIME_REFRESH_INTERVAL);
+        }
+    }
 
     update_counters(cache_dir, |c| {
         c.hits += 1;
@@ -3151,6 +3533,8 @@ fn store_successful_compile(
         }
     }
 
+    let _cache_lock = acquire_cache_shared_lock(cache_dir);
+
     let mut recorded_artifacts = Vec::with_capacity(emitted.len());
     let mut new_blob_bytes = 0u64;
     for (file_name, path) in emitted {
@@ -3212,6 +3596,73 @@ fn store_successful_compile(
     write_atomic(manifest_path, &encoded).map_err(|e| e.to_string())?;
 
     Ok(new_blob_bytes)
+}
+
+/// Resolves the path to the sibling `waylode-worktree` binary next to `waylode-rustc`
+/// (or via `WAYLODE_WORKTREE_BIN` / `GITPULSE_WORKTREE_BIN` / sibling fallback).
+pub fn resolve_waylode_worktree_bin() -> Result<PathBuf, String> {
+    if let Some(explicit) =
+        waylode_lib::env_compat::var_compat("WAYLODE_WORKTREE_BIN", "GITPULSE_WORKTREE_BIN")
+    {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["waylode-worktree.exe", "gitpulse-worktree.exe"]
+    } else {
+        &["waylode-worktree", "gitpulse-worktree"]
+    };
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for exe_name in exe_names {
+                if let Some(found) = find_uplifted_bin(dir, exe_name) {
+                    return Ok(found);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "cannot locate `{}` binary beside current executable (build `{}` or set WAYLODE_WORKTREE_BIN)",
+        exe_names[0], exe_names[0]
+    ))
+}
+
+/// Spawns a detached background `waylode-worktree cache-stats --prune` process so cache
+/// eviction never blocks builds or compiler wrapper execution. Logs a diagnostic note on
+/// failure and returns `true` when the background process was spawned.
+pub fn spawn_background_prune(cache_dir: &Path, repo: Option<&Path>) -> bool {
+    let bin = match resolve_waylode_worktree_bin() {
+        Ok(b) => b,
+        Err(e) => {
+            note(&format!("background cache prune skipped: {e}"));
+            return false;
+        }
+    };
+    let mut cmd = Command::new(&bin);
+    cmd.arg("cache-stats");
+    if let Some(repo_path) = repo {
+        cmd.arg("--repo").arg(repo_path);
+    } else {
+        cmd.arg("--cache-dir").arg(cache_dir);
+    }
+    cmd.arg("--prune")
+        .arg("--json")
+        .env(ENV_BUILD_CACHE_DIR, cache_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(_child) => true,
+        Err(e) => {
+            note(&format!(
+                "failed to spawn background cache prune ({}): {e}",
+                bin.display()
+            ));
+            false
+        }
+    }
 }
 
 /// Resolves the path to the sibling `waylode-rustc` binary next to `waylode-worktree`
@@ -4146,5 +4597,468 @@ mod tests {
         fs::create_dir_all(&stray_out).unwrap();
         fs::write(home.join("waylode-rustc"), b"stray").unwrap();
         assert_eq!(find_uplifted_bin(&stray_out, "waylode-rustc"), None);
+    }
+
+    fn set_file_age(path: &Path, age: Duration) {
+        let target_time = SystemTime::now().checked_sub(age).unwrap_or(UNIX_EPOCH);
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(target_time).unwrap();
+    }
+
+    fn write_test_blob_and_manifest(
+        cache_dir: &Path,
+        key_seed: &str,
+        blob_bytes: &[u8],
+        age: Duration,
+    ) -> (PathBuf, PathBuf, String, DirectManifest) {
+        let digest = blake3_hash(blob_bytes);
+        let blob_path = blob_path_for(cache_dir, &digest).unwrap();
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(&blob_path, blob_bytes).unwrap();
+        set_file_age(&blob_path, age);
+
+        let key = blake3_hash(key_seed.as_bytes());
+        let manifest_path = manifest_path_for(cache_dir, &key);
+        fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+        let manifest = DirectManifest {
+            schema_version: 1,
+            crate_name: format!("crate_{key_seed}"),
+            recorded_out_dir: "/tmp/out".to_string(),
+            recorded_out_dir_canon: None,
+            recorded_worktree_root: None,
+            recorded_worktree_root_raw: None,
+            recorded_cargo_out_dir: None,
+            recorded_cargo_out_dir_canon: None,
+            dep_file_name: format!("crate_{key_seed}.d"),
+            dep_info_text: format!("/tmp/out/libcrate_{key_seed}.rlib: /tmp/src/lib.rs\n"),
+            deps: Vec::new(),
+            env_deps: BTreeMap::new(),
+            artifacts: vec![RecordedArtifact {
+                file_name: format!("libcrate_{key_seed}.rlib"),
+                blob_blake3: digest.clone(),
+                size_bytes: blob_bytes.len() as u64,
+            }],
+            stderr_bytes: Vec::new(),
+        };
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        fs::write(&manifest_path, &encoded).unwrap();
+        set_file_age(&manifest_path, age);
+        (blob_path, manifest_path, digest, manifest)
+    }
+
+    #[test]
+    fn prune_enforces_high_and_low_watermarks_across_blobs_manifests_and_temps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path();
+        let old = Duration::from_secs(3600);
+
+        // Create 4 blobs of 1000 bytes each with staggered ages (oldest first: e1 < e2 < e3 < e4).
+        let (b1, m1, _, _) = write_test_blob_and_manifest(
+            cache_dir,
+            "e1",
+            &vec![b'1'; 1000],
+            old + Duration::from_secs(300),
+        );
+        let (b2, m2, _, _) = write_test_blob_and_manifest(
+            cache_dir,
+            "e2",
+            &vec![b'2'; 1000],
+            old + Duration::from_secs(200),
+        );
+        let (b3, m3, _, _) = write_test_blob_and_manifest(
+            cache_dir,
+            "e3",
+            &vec![b'3'; 1000],
+            old + Duration::from_secs(100),
+        );
+        let (b4, m4, _, _) = write_test_blob_and_manifest(cache_dir, "e4", &vec![b'4'; 1000], old);
+
+        let before = inspect_or_prune_cache(cache_dir, false, None).unwrap();
+        assert_eq!(before.blob_count, 4);
+        assert_eq!(before.manifest_count, 4);
+        assert_eq!(before.total_blob_bytes, 4000);
+        assert!(before.total_manifest_bytes > 0);
+        assert_eq!(
+            before.total_cache_bytes,
+            before.total_blob_bytes + before.total_manifest_bytes + before.total_temp_bytes
+        );
+
+        // At or below 100% high watermark: no eviction happens.
+        let at_cap =
+            inspect_or_prune_cache(cache_dir, true, Some(before.total_cache_bytes)).unwrap();
+        assert_eq!(at_cap.pruned_blobs, 0);
+        assert_eq!(at_cap.pruned_manifests, 0);
+        assert!(b1.is_file() && m1.is_file());
+
+        // Above 100% high watermark: evict down to <= 80% low watermark, oldest entries first.
+        let cap = before.total_cache_bytes - 1;
+        let low = low_watermark_bytes(cap);
+        let pruned = inspect_or_prune_cache(cache_dir, true, Some(cap)).unwrap();
+        assert!(!pruned.prune_skipped_locked);
+        assert!(
+            pruned.total_cache_bytes <= low,
+            "expected total_cache_bytes ({}) <= 80% low watermark ({low})",
+            pruned.total_cache_bytes
+        );
+        assert!(pruned.pruned_blobs >= 1);
+        assert!(pruned.pruned_manifests >= 1);
+        // Oldest entry (e1) must be evicted while newest (e4) survives.
+        assert!(!b1.exists() && !m1.exists());
+        assert!(b4.is_file() && m4.is_file());
+        // Silence unused warnings if e2/e3 were kept or evicted depending on manifest size.
+        let _ = (b2, m2, b3, m3);
+    }
+
+    #[test]
+    fn prune_sweeps_stale_temp_files_and_preserves_fresh_staging_and_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path();
+
+        // Fresh blob/manifest within 60s grace window must NOT be evicted even under 1-byte cap.
+        let (fresh_blob, fresh_manifest, _, _) =
+            write_test_blob_and_manifest(cache_dir, "fresh", b"fresh-data", Duration::from_secs(5));
+
+        // Stale and fresh `.gp-tmp-*` files in both `blobs/` and `direct/`.
+        let stale_blob_tmp = unique_temp_path(&fresh_blob);
+        fs::write(&stale_blob_tmp, b"stale-blob-tmp").unwrap();
+        set_file_age(&stale_blob_tmp, Duration::from_secs(15 * 60));
+
+        let fresh_blob_tmp = unique_temp_path(&fresh_blob);
+        fs::write(&fresh_blob_tmp, b"fresh-blob-tmp").unwrap();
+
+        let stale_manifest_tmp = unique_temp_path(&fresh_manifest);
+        fs::write(&stale_manifest_tmp, b"stale-manifest-tmp").unwrap();
+        set_file_age(&stale_manifest_tmp, Duration::from_secs(15 * 60));
+
+        let fresh_manifest_tmp = unique_temp_path(&fresh_manifest);
+        fs::write(&fresh_manifest_tmp, b"fresh-manifest-tmp").unwrap();
+
+        let before = inspect_or_prune_cache(cache_dir, false, None).unwrap();
+        assert_eq!(before.temp_file_count, 4);
+        assert!(before.total_temp_bytes > 0);
+
+        let after = inspect_or_prune_cache(cache_dir, true, Some(1)).unwrap();
+        assert_eq!(after.pruned_temp_files, 2);
+        assert_eq!(after.temp_file_count, 2);
+        assert!(!stale_blob_tmp.exists());
+        assert!(!stale_manifest_tmp.exists());
+        assert!(fresh_blob_tmp.is_file());
+        assert!(fresh_manifest_tmp.is_file());
+        // Fresh blob and manifest (< 60s) must survive the 1-byte cap.
+        assert_eq!(after.pruned_blobs, 0);
+        assert_eq!(after.pruned_manifests, 0);
+        assert!(fresh_blob.is_file());
+        assert!(fresh_manifest.is_file());
+    }
+
+    #[test]
+    fn prune_removes_corrupt_orphaned_and_excess_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path();
+        let old = Duration::from_secs(3600);
+
+        // Corrupt manifest (>60s old).
+        let corrupt_path = manifest_path_for(cache_dir, &blake3_hash(b"corrupt"));
+        fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+        fs::write(&corrupt_path, b"{ not valid json").unwrap();
+        set_file_age(&corrupt_path, old);
+
+        // Orphaned manifest referencing a missing blob (>60s old).
+        let (orphan_blob, orphan_manifest, _, _) =
+            write_test_blob_and_manifest(cache_dir, "orphan", b"gone", old);
+        fs::remove_file(&orphan_blob).unwrap();
+
+        // Two valid manifests with tiny blobs so manifests alone exceed a small cap.
+        let (_b_old, m_old, _, _) =
+            write_test_blob_and_manifest(cache_dir, "m_old", b"a", old + Duration::from_secs(120));
+        let (_b_new, m_new, _, _) = write_test_blob_and_manifest(cache_dir, "m_new", b"b", old);
+
+        // Cap of 100 bytes is smaller than a single manifest (~350 bytes).
+        let report = inspect_or_prune_cache(cache_dir, true, Some(100)).unwrap();
+        assert!(!corrupt_path.exists());
+        assert!(!orphan_manifest.exists());
+        assert!(!m_old.exists());
+        assert!(!m_new.exists());
+        assert_eq!(report.manifest_count, 0);
+        assert!(report.total_cache_bytes <= 80);
+    }
+
+    #[test]
+    fn hit_refreshes_stale_blob_and_manifest_mtimes_so_hot_entries_survive_eviction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let out_dir = tmp.path().join("out");
+
+        // Entry A is older (3 hours) than Entry B (2 hours).
+        let (blob_a, manifest_a_path, _, manifest_a) = write_test_blob_and_manifest(
+            &cache_dir,
+            "hot_a",
+            &vec![b'a'; 2000],
+            Duration::from_secs(3 * 3600),
+        );
+        let (blob_b, manifest_b_path, _, _) = write_test_blob_and_manifest(
+            &cache_dir,
+            "cold_b",
+            &vec![b'b'; 2000],
+            Duration::from_secs(2 * 3600),
+        );
+
+        let mtime_before = fs::metadata(&blob_a).unwrap().modified().unwrap();
+
+        // Restore Entry A (cache hit): because it is > 1 hour old, its blob and manifest mtimes refresh.
+        try_restore_cached_outputs(
+            &cache_dir,
+            &manifest_a_path,
+            &manifest_a,
+            &out_dir,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let blob_a_mtime_after = fs::metadata(&blob_a).unwrap().modified().unwrap();
+        let manifest_a_mtime_after = fs::metadata(&manifest_a_path).unwrap().modified().unwrap();
+        assert!(
+            blob_a_mtime_after > mtime_before + Duration::from_secs(3600),
+            "expected hit to refresh stale blob mtime"
+        );
+        assert!(
+            manifest_a_mtime_after > mtime_before + Duration::from_secs(3600),
+            "expected hit to refresh stale manifest mtime"
+        );
+
+        // Backdate A slightly past the 60s grace window (2 minutes) while B stays 2 hours old,
+        // and prune to a cap that fits only one entry: cold B must be evicted and hot A must survive.
+        set_file_age(&blob_a, Duration::from_secs(120));
+        set_file_age(&manifest_a_path, Duration::from_secs(120));
+        let cap = 3500; // Fits A (~2350 bytes) under 80% low watermark (2800 bytes), not A+B (~4700 bytes).
+        let report = inspect_or_prune_cache(&cache_dir, true, Some(cap)).unwrap();
+        assert!(report.total_cache_bytes <= low_watermark_bytes(cap));
+        assert!(
+            blob_a.is_file() && manifest_a_path.is_file(),
+            "hot entry A must survive"
+        );
+        assert!(
+            !blob_b.exists() && !manifest_b_path.exists(),
+            "cold entry B must be evicted"
+        );
+    }
+
+    #[test]
+    fn prune_skips_immediately_when_shared_lock_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path();
+        let (blob, manifest, _, _) = write_test_blob_and_manifest(
+            cache_dir,
+            "locked",
+            &vec![b'x'; 2000],
+            Duration::from_secs(3600),
+        );
+
+        let _shared = acquire_cache_shared_lock(cache_dir).expect("shared lock");
+        let report = inspect_or_prune_cache(cache_dir, true, Some(1)).unwrap();
+        assert!(report.prune_skipped_locked);
+        assert_eq!(report.pruned_blobs, 0);
+        assert_eq!(report.pruned_manifests, 0);
+        assert!(blob.is_file());
+        assert!(manifest.is_file());
+    }
+
+    #[test]
+    fn prune_never_touches_sibling_git_common_dir_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_common = tmp.path();
+        let objects_file = git_common.join("objects/ab/cdef");
+        let refs_file = git_common.join("refs/heads/main");
+        let worktrees_file = git_common.join("worktrees/lane1/HEAD");
+        let lanes_file = git_common.join("gitpulse/lanes/lane1.json");
+        for f in [&objects_file, &refs_file, &worktrees_file, &lanes_file] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"precious-git-state").unwrap();
+            set_file_age(f, Duration::from_secs(7200));
+        }
+
+        let cache_dir = git_common.join("gitpulse/build-cache");
+        let (blob, manifest, _, _) = write_test_blob_and_manifest(
+            &cache_dir,
+            "evictme",
+            &vec![b'z'; 1000],
+            Duration::from_secs(7200),
+        );
+
+        let report = inspect_or_prune_cache(&cache_dir, true, Some(1)).unwrap();
+        assert_eq!(report.pruned_blobs, 1);
+        assert_eq!(report.pruned_manifests, 1);
+        assert!(!blob.exists() && !manifest.exists());
+
+        for f in [&objects_file, &refs_file, &worktrees_file, &lanes_file] {
+            assert_eq!(
+                fs::read(f).unwrap(),
+                b"precious-git-state",
+                "sibling file {} must never be modified or deleted by pruning",
+                f.display()
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_restores_stores_and_prunes_have_zero_failures() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = Arc::new(tmp.path().join("cache"));
+        let work_root = Arc::new(tmp.path().join("work"));
+        fs::create_dir_all(&*work_root).unwrap();
+
+        // Seed a valid entry that restore workers will repeatedly restore.
+        let (seed_blob, seed_manifest_path, _, seed_manifest) = write_test_blob_and_manifest(
+            &cache_dir,
+            "concurrent_seed",
+            &vec![b's'; 4096],
+            Duration::from_secs(5),
+        );
+        assert!(seed_blob.is_file());
+
+        // Also seed some old entries (>60s) so the pruner has real eviction work to perform.
+        for i in 0..8 {
+            write_test_blob_and_manifest(
+                &cache_dir,
+                &format!("old_evict_{i}"),
+                &vec![i as u8; 2048],
+                Duration::from_secs(3600 + i * 10),
+            );
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let restore_errors = Arc::new(AtomicUsize::new(0));
+        let store_errors = Arc::new(AtomicUsize::new(0));
+
+        // Spawn 2 parallel restore workers.
+        let mut handles = Vec::new();
+        for worker_id in 0..2 {
+            let cache_dir = Arc::clone(&cache_dir);
+            let work_root = Arc::clone(&work_root);
+            let manifest_path = seed_manifest_path.clone();
+            let manifest = seed_manifest.clone();
+            let stop = Arc::clone(&stop);
+            let restore_errors = Arc::clone(&restore_errors);
+            handles.push(std::thread::spawn(move || {
+                let mut iter = 0usize;
+                while !stop.load(Ordering::Relaxed) && iter < 40 {
+                    let out_dir = work_root.join(format!("restore_{worker_id}_{iter}"));
+                    if try_restore_cached_outputs(
+                        &cache_dir,
+                        &manifest_path,
+                        &manifest,
+                        &out_dir,
+                        None,
+                        None,
+                        None,
+                    )
+                    .is_err()
+                    {
+                        restore_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+
+        // Spawn 2 parallel store workers calling `store_successful_compile`.
+        for worker_id in 0..2 {
+            let cache_dir = Arc::clone(&cache_dir);
+            let work_root = Arc::clone(&work_root);
+            let stop = Arc::clone(&stop);
+            let store_errors = Arc::clone(&store_errors);
+            handles.push(std::thread::spawn(move || {
+                let mut iter = 0usize;
+                while !stop.load(Ordering::Relaxed) && iter < 25 {
+                    let crate_dir = work_root.join(format!("store_{worker_id}_{iter}"));
+                    let out_dir = crate_dir.join("out");
+                    fs::create_dir_all(&out_dir).unwrap();
+                    let src_rs = crate_dir.join("lib.rs");
+                    fs::write(&src_rs, format!("pub fn v() -> usize {{ {iter} }}\n")).unwrap();
+                    set_file_age(&src_rs, Duration::from_secs(10));
+                    let cname = format!("w{worker_id}_i{iter}");
+                    let rlib = out_dir.join(format!("lib{cname}.rlib"));
+                    fs::write(&rlib, vec![(iter & 0xff) as u8; 1024]).unwrap();
+                    let dep_path = out_dir.join(format!("{cname}.d"));
+                    fs::write(
+                        &dep_path,
+                        format!("{}: {}\n", rlib.display(), src_rs.display()),
+                    )
+                    .unwrap();
+
+                    let inv = CacheableInvocation {
+                        crate_name: cname.clone(),
+                        extra_filename: String::new(),
+                        out_dir: out_dir.clone(),
+                        input_rs: src_rs,
+                        normalized_flags: Vec::new(),
+                        extern_files: Vec::new(),
+                        bare_externs: Vec::new(),
+                        native_libs: Vec::new(),
+                        native_search_dirs: Vec::new(),
+                        dep_search_dirs: Vec::new(),
+                    };
+                    let key = blake3_hash(cname.as_bytes());
+                    let mpath = manifest_path_for(&cache_dir, &key);
+                    let compile_started = SystemTime::now();
+                    if store_successful_compile(
+                        &cache_dir,
+                        &mpath,
+                        &inv,
+                        &crate_dir,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        compile_started,
+                    )
+                    .is_err()
+                    {
+                        store_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    iter += 1;
+                }
+            }));
+        }
+
+        // Spawn a pruner thread running repeated non-blocking prunes.
+        let pruner_cache = Arc::clone(&cache_dir);
+        let pruner_stop = Arc::clone(&stop);
+        let pruner = std::thread::spawn(move || {
+            for _ in 0..40 {
+                let res = inspect_or_prune_cache(&pruner_cache, true, Some(4096));
+                assert!(
+                    res.is_ok(),
+                    "prune must never error under concurrency: {res:?}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            pruner_stop.store(true, Ordering::Relaxed);
+        });
+
+        pruner.join().unwrap();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            restore_errors.load(Ordering::Relaxed),
+            0,
+            "expected zero restore failures under concurrent pruning"
+        );
+        assert_eq!(
+            store_errors.load(Ordering::Relaxed),
+            0,
+            "expected zero store failures under concurrent pruning"
+        );
+        let final_report = inspect_or_prune_cache(&cache_dir, false, None).unwrap();
+        assert_eq!(final_report.counters.restore_failures, 0);
+        assert_eq!(final_report.counters.store_failures, 0);
     }
 }
