@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
+  import { refsByCommitStore } from "../stores/graphRefsStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
@@ -24,7 +25,6 @@
   import {
     authorCountFor as authorCountIn,
     buildCloseTargets,
-    buildRefsByCommit,
     countCommitsByAuthor,
   } from "../graph/graphDecorations";
   import { formatTimestamp } from "../ui/timestampStyle";
@@ -182,8 +182,6 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   const graphRowsStore = graphStore.rows;
-  const graphRefsStore = graphStore.refs;
-  const repoTagsStore = repoStore.tags;
 
   let filteredRows = $derived($graphRowsStore);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
@@ -345,7 +343,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
+  let refsByCommit = $derived($refsByCommitStore);
 
   let totalCommits = $derived(filteredRows.length);
   let paneState = $derived(

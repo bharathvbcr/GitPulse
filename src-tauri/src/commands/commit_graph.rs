@@ -216,10 +216,30 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
-    mut raw_commits: Vec<RawCommitNode>,
+    raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
     refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_listing(
+        raw_commits,
+        max_commits,
+        filter,
+        &crate::graph::RefListing::from_decorations(refs),
+        default_branch,
+        head_id,
+        notes,
+    )
+}
+
+fn assemble_commit_graph_with_listing(
+    mut raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    ref_listing: &crate::graph::RefListing,
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
@@ -229,7 +249,8 @@ pub fn assemble_commit_graph(
         raw_commits.truncate(max_commits);
     }
 
-    let mainline = resolve_mainline_hint(&refs, default_branch, head_id.as_deref());
+    let mainline =
+        resolve_mainline_hint(&ref_listing.decorations, default_branch, head_id.as_deref());
     let mut hint = mainline.hint.clone();
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
@@ -265,16 +286,21 @@ pub fn assemble_commit_graph(
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
     let mainline_name = mainline_id.as_deref().and_then(|id| {
-        mainline.name_for(id, &refs).or_else(|| {
+        mainline.name_for(id, &ref_listing.decorations).or_else(|| {
             label_tip
                 .as_deref()
-                .and_then(|tip| mainline.name_for(tip, &refs))
+                .and_then(|tip| mainline.name_for(tip, &ref_listing.decorations))
         })
     });
+    let page_ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    let scoped = ref_listing.scope_to_window(&page_ids);
+    if let Some(note) = scoped.truncation_warning() {
+        notes.notices.push(note);
+    }
     CommitGraphPayload {
         rows,
         head_id,
-        refs,
+        refs: scoped.decorations,
         has_more,
         warnings: notes.warnings,
         notices: notes.notices,
@@ -718,24 +744,14 @@ pub(super) fn commit_graph_page(
                 None
             }
         };
-        let refs = match refs {
-            Ok(Ok(listing)) => {
-                // A capped label set must not pass for a complete one: the
-                // rows are still drawn, so silence here would leave a chip
-                // missing with nothing to explain it. A notice rather than a
-                // warning — the listing succeeded and the cap is ours, so
-                // there is nothing here for anyone to fix.
-                if let Some(note) = listing.truncation_warning() {
-                    notes.notices.push(note);
-                }
-                listing.decorations
-            }
+        let ref_listing = match refs {
+            Ok(Ok(listing)) => listing,
             Ok(Err(err)) => {
                 notes.warnings.push(format!(
                     "ref decorations unavailable ({err}); branches/tags will not be labeled",
                     err = err.message()
                 ));
-                Vec::new()
+                crate::graph::RefListing::default()
             }
             Err(_) => {
                 notes.warnings.push(
@@ -743,7 +759,7 @@ pub(super) fn commit_graph_page(
                      branches/tags will not be labeled"
                         .into(),
                 );
-                Vec::new()
+                crate::graph::RefListing::default()
             }
         };
         // The default-branch probe only picks WHICH branch is kept straight;
@@ -798,8 +814,12 @@ pub(super) fn commit_graph_page(
         let current = tokenable
             .then(|| {
                 let stamp = stamp_before?;
-                let content =
-                    content_key(head_id.as_deref(), &refs, default_branch.as_deref(), &notes)?;
+                let content = content_key(
+                    head_id.as_deref(),
+                    &ref_listing.decorations,
+                    default_branch.as_deref(),
+                    &notes,
+                )?;
                 Some((stamp, content))
             })
             .flatten();
@@ -840,7 +860,7 @@ pub(super) fn commit_graph_page(
         let window = filter.is_empty().then(|| {
             window_key(
                 &raw_commits,
-                &refs,
+                &ref_listing.decorations,
                 default_branch.as_deref(),
                 head_id.as_deref(),
             )
@@ -864,10 +884,16 @@ pub(super) fn commit_graph_page(
                     }
                     _ => None,
                 };
+                let page_commits = &raw_commits[..raw_commits.len().min(max_commits)];
+                let page_ids: HashSet<&str> = page_commits.iter().map(|c| c.id.as_str()).collect();
+                let scoped = ref_listing.scope_to_window(&page_ids);
+                if let Some(note) = scoped.truncation_warning() {
+                    notes.notices.push(note);
+                }
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
-                    refs,
+                    refs: scoped.decorations,
                     has_more: false,
                     warnings: notes.warnings,
                     notices: notes.notices,
@@ -879,11 +905,11 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let mut payload = assemble_commit_graph_with_listing(
             raw_commits,
             max_commits,
             &filter,
-            refs,
+            &ref_listing,
             default_branch.as_deref(),
             head_id,
             notes,

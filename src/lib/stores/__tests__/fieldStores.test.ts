@@ -208,7 +208,7 @@ describe("graphStore.rows and graphStore.refs field stores", () => {
 });
 
 describe("CommitGraphRail field-store contract", () => {
-  it("binds graphStore.rows, graphStore.refs, and repoStore.tags instead of reading them from the whole stores", () => {
+  it("binds graphStore.rows and the field-scoped shared ref index instead of reading the whole stores", () => {
     const railPath = join(
       dirname(fileURLToPath(import.meta.url)),
       "..",
@@ -218,12 +218,16 @@ describe("CommitGraphRail field-store contract", () => {
     );
     const source = readFileSync(railPath, "utf8");
     expect(source).toContain("const graphRowsStore = graphStore.rows;");
-    expect(source).toContain("const graphRefsStore = graphStore.refs;");
-    expect(source).toContain("const repoTagsStore = repoStore.tags;");
     expect(source).toContain("const rows = $derived($graphRowsStore);");
-    expect(source).toContain("const refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));");
+    expect(source).toContain("const refsByCommit = $derived($refsByCommitStore);");
     expect(source).not.toContain("$graphStore.rows");
     expect(source).not.toContain("$graphStore.refs");
     expect(source).not.toContain("$repoStore.tags");
+
+    // The shared ref index the rail reads is itself bound to the field stores.
+    const sharedPath = join(dirname(fileURLToPath(import.meta.url)), "..", "graphRefsStore.ts");
+    const shared = readFileSync(sharedPath, "utf8");
+    expect(shared).toContain("derived(graphStore.refs,");
+    expect(shared).toContain("derived(repoStore.tags,");
   });
 });
