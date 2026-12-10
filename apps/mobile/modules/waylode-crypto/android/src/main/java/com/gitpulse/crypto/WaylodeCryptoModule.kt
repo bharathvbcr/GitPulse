@@ -213,6 +213,7 @@ class WaylodeCryptoModule : Module() {
                 nonce = nonce,
                 issuedAt = issuedAt,
                 expiresAt = expiresAt,
+                stepUpConfirmed = false,
             )
 
             activity.runOnUiThread {
@@ -237,6 +238,7 @@ class WaylodeCryptoModule : Module() {
                                         "issued_at" to issuedAt,
                                         "expires_at" to expiresAt,
                                         "device_id" to deviceId,
+                                        "step_up_confirmed" to false,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),
                                 )

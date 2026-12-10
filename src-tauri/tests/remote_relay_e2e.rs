@@ -1283,6 +1283,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
         "nonce-e2e-approval-001",
         decision_now - 5,
         decision_now + 120,
+        true,
     )
     .expect("sign P-256 approval decision");
 
@@ -1571,6 +1572,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
         "nonce-e2e-after-revoke-002",
         rev_now - 5,
         rev_now + 120,
+        true,
     )
     .expect("sign decision after revoke");
     assert_eq!(

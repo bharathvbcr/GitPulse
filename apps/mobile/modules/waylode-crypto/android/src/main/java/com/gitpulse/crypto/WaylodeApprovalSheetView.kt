@@ -151,6 +151,7 @@ object WaylodeApprovalSheetPresenter {
                 nonce = nonce,
                 issuedAt = issuedAt,
                 expiresAt = expiresAtSecs,
+                stepUpConfirmed = true,
             )
 
             val signature = prepareSignature()
@@ -178,6 +179,7 @@ object WaylodeApprovalSheetPresenter {
                                         "issued_at" to issuedAt,
                                         "expires_at" to expiresAtSecs,
                                         "device_id" to deviceId,
+                                        "step_up_confirmed" to true,
                                         "sig_p256_der_b64" to Base64.encodeToString(sigDer, Base64.NO_WRAP),
                                     ),
                                 ),

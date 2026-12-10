@@ -1925,6 +1925,7 @@ mod tests {
             nonce,
             now,
             now + 120,
+            false,
         )
         .unwrap()
     }
@@ -2360,6 +2361,7 @@ mod tests {
             "nonce-rev-1",
             now,
             now + 120,
+            false,
         )
         .unwrap();
 

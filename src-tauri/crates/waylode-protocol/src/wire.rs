@@ -304,6 +304,9 @@ pub struct SignedApprovalDecision {
     pub expires_at: i64,
     /// Mobile signer device identifier (must match verified `DeviceCertificate`).
     pub device_id: String,
+    /// True when the mobile device performed biometric step-up verification.
+    #[serde(default)]
+    pub step_up_confirmed: bool,
     /// Standard base64-encoded ASN.1 DER ECDSA-P256-SHA256 signature from hardware key.
     pub sig_p256_der_b64: String,
 }

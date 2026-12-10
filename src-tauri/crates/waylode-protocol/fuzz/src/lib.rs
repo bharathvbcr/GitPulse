@@ -118,6 +118,7 @@ fn build() -> Fixture {
         "nonce_1",
         NOW - 5,
         NOW + 120,
+        false,
     )
     .expect("signed decision");
     let steering_text = "please run the tests";

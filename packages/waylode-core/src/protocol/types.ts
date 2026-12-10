@@ -128,6 +128,7 @@ export interface SignedApprovalDecision {
   issued_at: number;
   expires_at: number;
   device_id: string;
+  step_up_confirmed?: boolean;
   sig_p256_der_b64: string;
 }
 
@@ -140,6 +141,7 @@ const ALLOWED_DECISION_KEYS = new Set<string>([
   "issued_at",
   "expires_at",
   "device_id",
+  "step_up_confirmed",
   "sig_p256_der_b64",
 ]);
 
@@ -171,6 +173,9 @@ export function assertCleanSignedApprovalDecision(
   }
   if (!isValidApprovalDecisionKind(obj.decision)) {
     throw new Error(`Invalid ApprovalDecisionKind: ${String(obj.decision)}`);
+  }
+  if (obj.step_up_confirmed !== undefined && typeof obj.step_up_confirmed !== "boolean") {
+    throw new Error("Invalid SignedApprovalDecision: step_up_confirmed must be a boolean");
   }
 }
 

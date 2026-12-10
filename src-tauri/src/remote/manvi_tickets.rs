@@ -32,7 +32,7 @@ use waylode_protocol::wire::{ApprovalDecisionKind, DeviceCertificate, SignedAppr
 /// Maximum TTL for a remotely issued Manvi single-use grant (5 minutes).
 pub const MAX_MANVI_GRANT_TTL_SECS: i64 = 5 * 60;
 
-const MANVI_ACTION_DOMAIN: &[u8] = b"gitpulse-manvi-action/v1\0";
+const MANVI_ACTION_DOMAIN: &[u8] = b"gitpulse-manvi-action/v2\0";
 
 fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
     static SEVERITIES: OnceLock<Result<HashMap<String, String>, String>> = OnceLock::new();
@@ -67,11 +67,29 @@ pub fn compute_manvi_action_sha256(
     rule: &str,
     target: &str,
 ) -> String {
-    let mut payload = Vec::with_capacity(256);
-    payload.extend_from_slice(MANVI_ACTION_DOMAIN);
+    let mut map = serde_json::Map::with_capacity(4);
+    map.insert(
+        "repo_root".to_string(),
+        serde_json::Value::String(repo_root.to_string()),
+    );
+    map.insert(
+        "rule".to_string(),
+        serde_json::Value::String(rule.to_string()),
+    );
+    map.insert(
+        "target".to_string(),
+        serde_json::Value::String(target.to_string()),
+    );
+    map.insert(
+        "task_id".to_string(),
+        serde_json::Value::String(task_id.to_string()),
+    );
     let canonical =
-        format!("repo_root={repo_root}\ntask_id={task_id}\nrule={rule}\ntarget={target}\n");
-    payload.extend_from_slice(canonical.as_bytes());
+        waylode_protocol::canonical::canonical_json_bytes(&serde_json::Value::Object(map))
+            .expect("flat string map is always canonical JSON");
+    let mut payload = Vec::with_capacity(MANVI_ACTION_DOMAIN.len() + canonical.len());
+    payload.extend_from_slice(MANVI_ACTION_DOMAIN);
+    payload.extend_from_slice(&canonical);
     sha256_hex(&payload)
 }
 
@@ -99,9 +117,6 @@ pub struct ManviMobileDecision {
     /// Must always be `false`; mobile is forbidden from caching Manvi grants.
     #[serde(default)]
     pub cache_requested: bool,
-    /// True when the mobile device performed biometric step-up verification.
-    #[serde(default)]
-    pub step_up_confirmed: bool,
 }
 
 /// Single-use, hash-bound, TTL'd Manvi override grant minted from a verified
@@ -396,7 +411,7 @@ impl ManviTicketBridge {
         }
         if self.policy == RemoteApprovalPolicy::StepUp
             && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
+            && !decision.signed.step_up_confirmed
         {
             self.record_audit(
                 now_secs,
@@ -576,7 +591,12 @@ impl ManviTicketBridge {
         if now_secs >= grant.expires_at {
             return Err(ManviTicketError::GrantExpired(grant_id.to_string()));
         }
-        if grant.action_sha256 != candidate_hash {
+        if grant.action_sha256 != candidate_hash
+            || grant.repo_root != repo_root
+            || grant.task_id != task_id
+            || grant.rule != rule
+            || grant.target != target
+        {
             return Err(ManviTicketError::ActionHashMismatch);
         }
 
