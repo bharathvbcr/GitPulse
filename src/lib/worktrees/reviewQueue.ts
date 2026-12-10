@@ -7,6 +7,28 @@ import type { WorktreeInfo } from "../branches/types";
 import type { WorktreeMergeBatchLane } from "../workbench/attemptWorktree";
 import { squashesByDefault } from "../workbench/attemptBranch";
 
+export interface WorktreeScanSummary {
+  scanned: number;
+  unscanned: number;
+  total: number;
+}
+
+/**
+ * Counts dirty-scan coverage across non-bare worktrees.
+ * Bare entries have no working tree to scan, so they are excluded from `total`
+ * and never trigger a partial-scan warning.
+ */
+export function worktreeScanSummary(worktrees: readonly WorktreeInfo[]): WorktreeScanSummary {
+  let scanned = 0;
+  let unscanned = 0;
+  for (const wt of worktrees) {
+    if (wt.is_bare) continue;
+    if (typeof wt.dirty_files === "number") scanned += 1;
+    else unscanned += 1;
+  }
+  return { scanned, unscanned, total: scanned + unscanned };
+}
+
 /** Worktrees with uncommitted changes, in stable listing order. */
 export function dirtyReviewQueue(worktrees: readonly WorktreeInfo[]): WorktreeInfo[] {
   return worktrees.filter((wt) => (wt.dirty_files ?? 0) > 0);
