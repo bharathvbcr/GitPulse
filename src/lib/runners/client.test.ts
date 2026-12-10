@@ -8,6 +8,7 @@ vi.mock("../ipc/invoke", () => ({
 import {
   addRunner,
   bringBackRunnerSession,
+  checkRunnerTarget,
   cleanupRunnerSession,
   createProvisionedVm,
   discoverRunnerHosts,
@@ -245,7 +246,18 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });
   });
 
-  it("binds OutputChannel on cmd_runner_start & cmd_runner_reconnect and releases on error", async () => {
+  it("checks target readiness with cmd_runner_check_target", async () => {
+    invokeMock.mockResolvedValueOnce("Dev Box");
+    const label = await checkRunnerTarget("r-1", "claude", "ask");
+    expect(label).toBe("Dev Box");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_check_target", {
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+    });
+  });
+
+  it("releases temporary OutputChannel on cmd_runner_start & cmd_runner_reconnect (both success and error) and forwards attemptId", async () => {
     const channel = { id: "chan" };
     const bind = vi.fn();
     const release = vi.fn();
@@ -262,6 +274,7 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       permissionMode: "ask",
       acknowledged: false,
       prompt: " fix tests ",
+      attemptId: " run-42 ",
       rows: 40,
       cols: 120,
       bus,
@@ -275,12 +288,13 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       acknowledged: false,
       prompt: "fix tests",
       signinAccount: null,
+      attemptId: "run-42",
       rows: 40,
       cols: 120,
       onOutput: channel,
     });
-    expect(bind).toHaveBeenCalledWith("term-9");
-    expect(release).not.toHaveBeenCalled();
+    expect(bind).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
 
     invokeMock.mockRejectedValueOnce(new Error("ssh failed"));
     await expect(
@@ -292,7 +306,8 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       cols: 100,
       onOutput: channel,
     });
-    expect(release).toHaveBeenCalledTimes(1);
+    expect(bind).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(2);
   });
 
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {

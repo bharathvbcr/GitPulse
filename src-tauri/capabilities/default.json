@@ -554,6 +554,7 @@
     "allow-cmd-runner-approval-set-mac-signin",
     "allow-cmd-runner-mac-signin-token-save",
     "allow-cmd-runner-mac-signin-token-remove",
+    "allow-cmd-runner-check-target",
     "allow-cmd-runner-start",
     "allow-cmd-runner-reconnect",
     "allow-cmd-runner-sessions",

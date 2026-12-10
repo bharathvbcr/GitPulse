@@ -95,6 +95,7 @@ describe("RunnersPanel", () => {
     expect(source).toContain("removeRunner");
     expect(source).toContain("startRunnerSession");
     expect(source).toContain("reconnectRunnerSession");
+    expect(source).toContain("openRunnerTerminalTab");
     expect(source).toContain("stopRunnerSession");
     expect(source).toContain("bringBackRunnerSession");
     expect(source).toContain("cleanupRunnerSession");

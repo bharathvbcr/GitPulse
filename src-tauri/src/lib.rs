@@ -1462,6 +1462,7 @@ pub fn run() {
             cmd_runner_approval_set_mac_signin,
             cmd_runner_mac_signin_token_save,
             cmd_runner_mac_signin_token_remove,
+            cmd_runner_check_target,
             cmd_runner_start,
             cmd_runner_reconnect,
             cmd_runner_sessions,
