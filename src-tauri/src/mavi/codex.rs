@@ -322,11 +322,148 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 result_obj["total_cost_usd"] = json!(c);
             }
             out.lines.push(result_obj.to_string());
+            if is_error && is_codex_rate_limit_payload(params) {
+                out.lines.push(synthetic_codex_rate_limit(params));
+            }
+        }
+        "account/rateLimits/updated" => {
+            if is_codex_rate_limit_exhausted(params) {
+                out.lines.push(synthetic_codex_rate_limit(params));
+            }
+        }
+        "rateLimit" | "rate_limit" | "codex/event/rate_limit" => {
+            out.lines.push(synthetic_codex_rate_limit(params));
+        }
+        "error" => {
+            if is_codex_rate_limit_payload(params) {
+                out.lines.push(synthetic_codex_rate_limit(params));
+            }
         }
         _ => {}
     }
 
     out
+}
+
+fn is_rate_limit_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit")
+        || lower.contains("usage limit")
+        || lower.contains("usage_limit")
+        || lower.contains("too many requests")
+        || lower.contains("quota exceeded")
+        || lower.contains("429")
+}
+
+fn is_codex_rate_limit_payload(params: &Value) -> bool {
+    let candidates = [
+        params.get("error"),
+        params.pointer("/turn/error"),
+        Some(params),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if candidate
+            .get("httpStatusCode")
+            .or_else(|| candidate.get("http_status_code"))
+            .or_else(|| candidate.get("statusCode"))
+            .and_then(Value::as_u64)
+            == Some(429)
+        {
+            return true;
+        }
+        for key in ["code", "type", "codexErrorInfo", "codex_error_info", "reason", "message"] {
+            if let Some(val) = candidate.get(key) {
+                if let Some(s) = val.as_str() {
+                    if is_rate_limit_text(s) {
+                        return true;
+                    }
+                } else if let Some(obj) = val.as_object() {
+                    for nested_key in ["type", "code", "message", "httpStatusCode"] {
+                        if let Some(nv) = obj.get(nested_key) {
+                            if nv.as_u64() == Some(429) {
+                                return true;
+                            }
+                            if let Some(ns) = nv.as_str() {
+                                if is_rate_limit_text(ns) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_codex_rate_limit_exhausted(params: &Value) -> bool {
+    let primary = params
+        .pointer("/rateLimits/primary")
+        .or_else(|| params.pointer("/rate_limits/primary"))
+        .or_else(|| params.get("primary"))
+        .unwrap_or(params);
+    if let Some(status) = primary
+        .get("status")
+        .or_else(|| params.get("status"))
+        .and_then(Value::as_str)
+    {
+        if matches!(
+            status,
+            "rejected" | "rate_limited" | "exhausted" | "exceeded" | "limited"
+        ) {
+            return true;
+        }
+    }
+    if primary
+        .get("isLimited")
+        .or_else(|| primary.get("is_limited"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    primary
+        .get("usedPercent")
+        .or_else(|| primary.get("used_percent"))
+        .and_then(Value::as_f64)
+        .is_some_and(|pct| pct >= 100.0)
+}
+
+fn extract_codex_rate_limit_message(params: &Value) -> Option<String> {
+    for ptr in [
+        "/error/message",
+        "/turn/error/message",
+        "/message",
+        "/reason",
+    ] {
+        if let Some(msg) = params.pointer(ptr).and_then(Value::as_str) {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(300).collect());
+            }
+        }
+    }
+    None
+}
+
+fn synthetic_codex_rate_limit(params: &Value) -> String {
+    let (reset_at_ms, retry_after_ms) = super::wire::extract_rate_limit_timing(params);
+    let mut fields = json!({
+        "backend": "codex",
+    });
+    if let Some(reset) = reset_at_ms {
+        fields["reset_at_ms"] = json!(reset);
+    }
+    if let Some(retry) = retry_after_ms {
+        fields["retry_after_ms"] = json!(retry);
+    }
+    if let Some(msg) = extract_codex_rate_limit_message(params) {
+        fields["message"] = json!(msg);
+    }
+    super::wire::synthetic("mavi_rate_limit", fields)
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)
@@ -643,7 +780,8 @@ pub(crate) fn spawn_codex_driver(
                                     Some(tid);
                             }
                             Err(err) => {
-                                let _ = msg_tx.send(super::session::Msg::Stderr(err.to_string()));
+                                let err_text = err.to_string();
+                                let _ = msg_tx.send(super::session::Msg::Stderr(err_text.clone()));
                                 let _ = msg_tx.send(super::session::Msg::Line(
                                     json!({
                                         "type": "result",
@@ -653,6 +791,17 @@ pub(crate) fn spawn_codex_driver(
                                     })
                                     .to_string(),
                                 ));
+                                if is_rate_limit_text(&err_text) {
+                                    let _ = msg_tx.send(super::session::Msg::Line(
+                                        super::wire::synthetic(
+                                            "mavi_rate_limit",
+                                            json!({
+                                                "backend": "codex",
+                                                "message": err_text.chars().take(300).collect::<String>(),
+                                            }),
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1100,5 +1249,82 @@ mod tests {
                 request_id: "tc-9".into()
             }
         );
+    }
+
+    #[test]
+    fn translates_codex_rate_limit_notifications_and_failed_turns() {
+        let failed_turn = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "status": "failed",
+                "error": {
+                    "code": "rate_limit_exceeded",
+                    "httpStatusCode": 429,
+                    "message": "Usage limit reached. Try again later.",
+                    "resetsAt": 1_800_000_000u64,
+                    "retryAfter": 360
+                }
+            }),
+        };
+        let translated = translate_codex_notification(&failed_turn);
+        assert_eq!(translated.lines.len(), 2);
+        assert_eq!(wire::classify(&translated.lines[0]).0, Signal::TurnEnded);
+        assert_eq!(
+            wire::classify(&translated.lines[1]).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_800_000_000_000),
+                retry_after_ms: Some(360_000),
+            }
+        );
+
+        let exhausted_notif = CodexNotification {
+            method: "account/rateLimits/updated".into(),
+            params: json!({
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 100.0,
+                        "resetsAt": 1_800_001_000u64
+                    }
+                }
+            }),
+        };
+        let exhausted_out = translate_codex_notification(&exhausted_notif);
+        assert_eq!(exhausted_out.lines.len(), 1);
+        assert_eq!(
+            wire::classify(&exhausted_out.lines[0]).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_800_001_000_000),
+                retry_after_ms: None,
+            }
+        );
+
+        // Healthy rate-limit update (< 100%) must not emit a cooldown event.
+        let healthy_notif = CodexNotification {
+            method: "account/rateLimits/updated".into(),
+            params: json!({
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 42.0,
+                        "resetsAt": 1_800_001_000u64
+                    }
+                }
+            }),
+        };
+        assert!(translate_codex_notification(&healthy_notif).lines.is_empty());
+
+        // Non-rate-limit failed turn must only emit result.
+        let normal_fail = CodexNotification {
+            method: "turn/completed".into(),
+            params: json!({
+                "status": "failed",
+                "error": {
+                    "code": "internal_error",
+                    "message": "something broke"
+                }
+            }),
+        };
+        let normal_out = translate_codex_notification(&normal_fail);
+        assert_eq!(normal_out.lines.len(), 1);
+        assert_eq!(wire::classify(&normal_out.lines[0]).0, Signal::TurnEnded);
     }
 }

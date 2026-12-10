@@ -62,6 +62,7 @@ describe("mavi prefs clamping and parsing", () => {
         textSize: "lg",
         autoScroll: false,
         autoOpenChanges: "yes",
+        autoResume: false,
         showThinking: 0,
         expandTools: true,
         showTurnMeta: false,
@@ -80,6 +81,7 @@ describe("mavi prefs clamping and parsing", () => {
       textSize: "lg",
       autoScroll: false,
       autoOpenChanges: true,
+      autoResume: false,
       showThinking: true,
       expandTools: true,
       showTurnMeta: false,
@@ -161,6 +163,7 @@ describe("mavi prefs storage round-trip", () => {
         textSize: "sm",
         autoScroll: false,
         autoOpenChanges: false,
+        autoResume: false,
         showThinking: false,
         expandTools: true,
         showTurnMeta: false,
@@ -182,6 +185,7 @@ describe("mavi prefs storage round-trip", () => {
       textSize: "sm",
       autoScroll: false,
       autoOpenChanges: false,
+      autoResume: false,
       showThinking: false,
       expandTools: true,
       showTurnMeta: false,
@@ -203,6 +207,7 @@ describe("mavi prefs storage round-trip", () => {
     prefs.textSize = "lg";
     prefs.autoScroll = true;
     prefs.autoOpenChanges = true;
+    prefs.autoResume = true;
     prefs.showThinking = true;
     prefs.expandTools = false;
     prefs.showTurnMeta = true;
@@ -218,6 +223,7 @@ describe("mavi prefs storage round-trip", () => {
     expect(prefs.textSize).toBe("lg");
     expect(prefs.autoScroll).toBe(true);
     expect(prefs.autoOpenChanges).toBe(true);
+    expect(prefs.autoResume).toBe(true);
     expect(prefs.showThinking).toBe(true);
     expect(prefs.expandTools).toBe(false);
     expect(prefs.showTurnMeta).toBe(true);
@@ -228,7 +234,7 @@ describe("mavi prefs storage round-trip", () => {
     expect(prefs.summaryEngine).toBe("claude");
     expect(prefs.summaryModel).toBe("claude-haiku-5-5");
 
-    expect(storage.writes).toBe(writesBefore + 16);
+    expect(storage.writes).toBe(writesBefore + 17);
     const reloaded = createMaviPrefs(storage);
     expect(reloaded.snapshot()).toEqual({
       railWidth: 380,
@@ -238,6 +244,7 @@ describe("mavi prefs storage round-trip", () => {
       textSize: "lg",
       autoScroll: true,
       autoOpenChanges: true,
+      autoResume: true,
       showThinking: true,
       expandTools: false,
       showTurnMeta: true,

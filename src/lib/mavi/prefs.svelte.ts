@@ -38,6 +38,7 @@ export interface MaviPrefs {
   textSize: MaviTextSize;
   autoScroll: boolean;
   autoOpenChanges: boolean;
+  autoResume: boolean;
   showThinking: boolean;
   expandTools: boolean;
   showTurnMeta: boolean;
@@ -57,6 +58,7 @@ export const MAVI_PREF_DEFAULTS: Readonly<MaviPrefs> = {
   textSize: "md",
   autoScroll: true,
   autoOpenChanges: true,
+  autoResume: true,
   showThinking: true,
   expandTools: false,
   showTurnMeta: true,
@@ -168,6 +170,7 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     textSize: isTextSize(obj.textSize) ? obj.textSize : MAVI_PREF_DEFAULTS.textSize,
     autoScroll: parseBool(obj.autoScroll, MAVI_PREF_DEFAULTS.autoScroll),
     autoOpenChanges: parseBool(obj.autoOpenChanges, MAVI_PREF_DEFAULTS.autoOpenChanges),
+    autoResume: parseBool(obj.autoResume, MAVI_PREF_DEFAULTS.autoResume),
     showThinking: parseBool(obj.showThinking, MAVI_PREF_DEFAULTS.showThinking),
     expandTools: parseBool(obj.expandTools, MAVI_PREF_DEFAULTS.expandTools),
     showTurnMeta: parseBool(obj.showTurnMeta, MAVI_PREF_DEFAULTS.showTurnMeta),
@@ -264,6 +267,14 @@ export class MaviPrefsStore {
   }
   set autoOpenChanges(value: boolean) {
     this.#state.autoOpenChanges = Boolean(value);
+    this.#persist();
+  }
+
+  get autoResume(): boolean {
+    return this.#state.autoResume;
+  }
+  set autoResume(value: boolean) {
+    this.#state.autoResume = Boolean(value);
     this.#persist();
   }
 

@@ -60,6 +60,7 @@
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
+  import MaviCooldownBanner from "./MaviCooldownBanner.svelte";
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviProgress from "./MaviProgress.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
@@ -67,6 +68,7 @@
   import MaviShareContext from "./MaviShareContext.svelte";
   import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
   import Checkbox from "../Checkbox.svelte";
+  import Toggle from "../Toggle.svelte";
 
   let {
     paneId,
@@ -116,6 +118,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
+  let cooldownBusy = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
@@ -451,6 +454,18 @@
   let movable = $derived(record ? canContinueInTerminal(record) : { ok: false as const, reason: "" });
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let running = $derived(!!summary && summary.phase !== "ended");
+  let activeCooldown = $derived.by(() => {
+    if (summary?.phase === "cooldown" && summary.cooldown) {
+      return {
+        resetAtMs: summary.cooldown.reset_at_ms,
+        attempt: summary.cooldown.attempt,
+        maxAttempts: summary.cooldown.max_attempts,
+        autoResume: summary.cooldown.auto_resume,
+        exhausted: summary.cooldown.exhausted,
+      };
+    }
+    return thread?.cooldown ?? null;
+  });
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -534,6 +549,30 @@
       paneEl.querySelector<HTMLElement>(".mavi-approval");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
+  }
+
+  async function handleResumeCooldown() {
+    if (!record || cooldownBusy) return;
+    cooldownBusy = true;
+    try {
+      await maviStore.resumeCooldown(record.key);
+    } catch (e) {
+      toastStore.warning(e instanceof Error ? e.message : String(e));
+    } finally {
+      cooldownBusy = false;
+    }
+  }
+
+  async function handleCancelCooldown() {
+    if (!record || cooldownBusy) return;
+    cooldownBusy = true;
+    try {
+      await maviStore.cancelCooldown(record.key);
+    } catch (e) {
+      toastStore.warning(e instanceof Error ? e.message : String(e));
+    } finally {
+      cooldownBusy = false;
+    }
   }
 
   async function resume() {
@@ -641,6 +680,16 @@
             {/if}
           {/if}
           {#if running}
+            <div class="flex items-center gap-1.5 shrink-0 px-1" data-testid="mavi-auto-resume-toggle">
+              <span class="mavi-head-label text-micro text-textMuted whitespace-nowrap">
+                Auto-resume: <span class={maviPrefs.autoResume ? "text-textPrimary font-medium" : "text-textMuted"}>{maviPrefs.autoResume ? "On" : "Off"}</span>
+              </span>
+              <Toggle
+                ariaLabel="Auto-resume after usage limits"
+                checked={maviPrefs.autoResume}
+                onchange={(next) => void maviStore.setAutoResume(next)}
+              />
+            </div>
             <button
               class="gp-btn"
               data-variant="ghost"
@@ -774,6 +823,15 @@
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}
+        {#if activeCooldown}
+          <MaviCooldownBanner
+            cooldown={activeCooldown}
+            backend={summary?.backend ?? "claude"}
+            busy={cooldownBusy}
+            onResumeNow={handleResumeCooldown}
+            onCancel={handleCancelCooldown}
+          />
+        {/if}
         <MaviSharedContextBar threadKey={record.key} />
         {#key record.key}
           <MaviComposer

@@ -57,6 +57,16 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum consecutive rate-limited auto-resume retries before requiring user
+/// intervention.
+pub(crate) const MAX_COOLDOWN_RETRIES: u32 = 3;
+/// Conservative default wait (10 minutes) when a rate-limit event provides no
+/// explicit reset timestamp or retry-after duration.
+pub(crate) const DEFAULT_COOLDOWN_WAIT_MS: u64 = 10 * 60 * 1000;
+/// Upper bound on random jitter added to the default 10-minute wait (15s).
+const COOLDOWN_JITTER_MAX_MS: u64 = 15_000;
+/// Continuation prompt dispatched automatically when a cooldown expires.
+const CONTINUATION_PROMPT: &str = "Continue from where you left off.";
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -90,7 +100,28 @@ pub enum MaviPhase {
     Working,
     /// Waiting for the person to answer a permission request.
     Approval,
+    /// Waiting for a provider usage/rate-limit cooldown window to clear.
+    Cooldown,
     Ended,
+}
+
+/// Active rate-limit cooldown metadata surfaced in [`MaviSummary`].
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct MaviCooldown {
+    /// Unix epoch timestamp (ms) when auto-resume is scheduled / window resets.
+    pub reset_at_ms: u64,
+    /// 1-based consecutive retry attempt number (`1..=max_attempts`).
+    pub attempt: u32,
+    /// Maximum consecutive auto-resume attempts (`MAX_COOLDOWN_RETRIES`).
+    pub max_attempts: u32,
+    /// Whether automatic continuation is armed for this cooldown.
+    pub auto_resume: bool,
+    /// True once `max_attempts` consecutive rate limits were hit without a
+    /// successful turn, pausing auto-resume until the user intervenes.
+    pub exhausted: bool,
+    /// True when the provider omitted an explicit reset timestamp and the
+    /// conservative 10-minute default wait (+ jitter) was used.
+    pub estimated: bool,
 }
 
 /// What the rail, the Live pulse strip and a reloaded page read without
@@ -121,6 +152,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Active rate-limit cooldown state when `phase == MaviPhase::Cooldown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<MaviCooldown>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +180,7 @@ struct PendingModeSwitch {
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
+    extra_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
@@ -189,6 +224,15 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Whether automatic resume after usage limits is enabled for this session.
+    auto_resume: bool,
+    /// Active rate-limit cooldown metadata when in `MaviPhase::Cooldown`.
+    cooldown: Option<MaviCooldown>,
+    /// Monotonic deadline at which the processor dispatches the continuation turn.
+    cooldown_deadline: Option<std::time::Instant>,
+    /// Consecutive rate-limited attempts on the current turn (resets on success
+    /// or manual user message).
+    cooldown_attempts: u32,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -255,6 +299,8 @@ pub(crate) enum Msg {
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
     Drained(mpsc::Sender<()>),
+    /// Wakes the processor to re-evaluate a newly armed cooldown deadline.
+    Wake,
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
 }
@@ -356,6 +402,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                auto_resume: true,
+                cooldown: None,
+                cooldown_deadline: None,
+                cooldown_attempts: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -497,6 +547,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                auto_resume: true,
+                cooldown: None,
+                cooldown_deadline: None,
+                cooldown_attempts: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
@@ -729,6 +783,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            cooldown: core.cooldown.clone(),
         }
     }
 
@@ -885,7 +940,7 @@ impl Session {
                 MaviPhase::Working | MaviPhase::Approval => {
                     return Err("A turn is still running; send this when it ends.".into())
                 }
-                MaviPhase::Ready | MaviPhase::Idle => {
+                MaviPhase::Ready | MaviPhase::Idle | MaviPhase::Cooldown => {
                     if core.reconnecting {
                         return Err("Reconnecting SSH session; try again in a moment.".into());
                     }
@@ -900,7 +955,7 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
-        let turn = {
+        let (turn, cancelled_cooldown) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
                 core.phase,
@@ -908,14 +963,21 @@ impl Session {
             ) {
                 return Err("The thread changed state; try again.".into());
             }
+            let was_cooldown = core.phase == MaviPhase::Cooldown || core.cooldown.is_some();
+            core.cooldown = None;
+            core.cooldown_deadline = None;
+            core.cooldown_attempts = 0;
             core.turns += 1;
             core.phase = MaviPhase::Working;
             core.baseline = baseline;
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
-            core.turns
+            (core.turns, was_cooldown)
         };
+        if cancelled_cooldown {
+            self.note("mavi_cooldown_cancelled", json!({"reason": "user_message"}));
+        }
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -1001,7 +1063,25 @@ impl Session {
 
     /// Asks the agent to stop the running turn. Open permission requests are
     /// void: the agent will not act on an answer to an interrupted turn.
+    /// If the session is in cooldown, cancels the scheduled auto-resume.
     pub(crate) fn interrupt(&self) -> Result<(), String> {
+        let was_cooldown = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Cooldown {
+                core.cooldown = None;
+                core.cooldown_deadline = None;
+                core.cooldown_attempts = 0;
+                core.phase = MaviPhase::Idle;
+                true
+            } else {
+                false
+            }
+        };
+        if was_cooldown {
+            self.note("mavi_cooldown_cancelled", json!({"reason": "interrupt"}));
+            self.emit_status();
+            return Ok(());
+        }
         let request_id = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if !matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
@@ -1053,7 +1133,7 @@ impl Session {
                     .into(),
             );
         }
-        let (request_id, rx) = {
+        let (request_id, rx, cancelled_cooldown) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if core.phase == MaviPhase::Ended {
                 return Err("The agent has ended. Choose the mode and resume.".into());
@@ -1061,8 +1141,23 @@ impl Session {
             if core.pending_mode_switch.is_some() {
                 return Err("A permission mode change is already in progress.".into());
             }
+            let was_cooldown = core.phase == MaviPhase::Cooldown || core.cooldown.is_some();
+            if was_cooldown {
+                core.cooldown = None;
+                core.cooldown_deadline = None;
+                core.cooldown_attempts = 0;
+                if core.phase == MaviPhase::Cooldown {
+                    core.phase = MaviPhase::Idle;
+                }
+            }
             if core.mode == mavi_mode {
-                return Ok(self.summary_of(&core));
+                let summary = self.summary_of(&core);
+                drop(core);
+                if was_cooldown {
+                    self.note("mavi_cooldown_cancelled", json!({"reason": "mode_change"}));
+                    self.emit_status();
+                }
+                return Ok(summary);
             }
             core.mode_requests += 1;
             let request_id = format!("mavi-mode-{}", core.mode_requests);
@@ -1073,8 +1168,12 @@ impl Session {
                 requested_wire: wire_mode,
                 tx,
             });
-            (request_id, rx)
+            (request_id, rx, was_cooldown)
         };
+        if cancelled_cooldown {
+            self.note("mavi_cooldown_cancelled", json!({"reason": "mode_change"}));
+            self.emit_status();
+        }
         let clear_if_matching = || {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if core
@@ -1102,11 +1201,181 @@ impl Session {
         }
     }
 
+    /// Updates whether automatic resume after usage limits is enabled for this
+    /// session. If a cooldown is currently active and not exhausted, arms or
+    /// disarms the timer immediately.
+    pub(crate) fn set_auto_resume(&self, enabled: bool) -> MaviSummary {
+        let (summary, updated_cooldown) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.auto_resume = enabled;
+            let mut updated = None;
+            if core.phase == MaviPhase::Cooldown {
+                if let Some(cd) = core.cooldown.as_mut() {
+                    let armed = enabled && !cd.exhausted;
+                    cd.auto_resume = armed;
+                    if armed {
+                        let remaining_ms = cd.reset_at_ms.saturating_sub(now_ms());
+                        core.cooldown_deadline =
+                            Some(std::time::Instant::now() + Duration::from_millis(remaining_ms));
+                    } else {
+                        core.cooldown_deadline = None;
+                    }
+                    updated = Some(cd.clone());
+                }
+            }
+            (self.summary_of(&core), updated)
+        };
+        if let Some(cd) = updated_cooldown {
+            self.note("mavi_cooldown", cooldown_event_fields(&cd, self.backend));
+            self.wake_processor();
+            self.emit_status();
+        }
+        summary
+    }
+
+    /// Cancels an active rate-limit cooldown timer and returns the session to
+    /// `Idle` so the user can take over manually.
+    pub(crate) fn cancel_cooldown(&self) -> Result<(), String> {
+        let changed = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended.".into());
+            }
+            let was = core.phase == MaviPhase::Cooldown || core.cooldown.is_some();
+            core.cooldown = None;
+            core.cooldown_deadline = None;
+            core.cooldown_attempts = 0;
+            if core.phase == MaviPhase::Cooldown {
+                core.phase = MaviPhase::Idle;
+            }
+            was
+        };
+        if changed {
+            self.note("mavi_cooldown_cancelled", json!({"reason": "cancelled"}));
+            self.emit_status();
+        }
+        Ok(())
+    }
+
+    /// Immediately dispatches a continuation turn for a session in cooldown
+    /// without duplicating a user message in the timeline.
+    pub(crate) fn resume_cooldown_now(&self) -> Result<(), String> {
+        self.dispatch_continuation(true)
+    }
+
+    fn wake_processor(&self) {
+        if let Some(tx) = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = tx.send(Msg::Wake);
+        }
+    }
+
+    /// Sends a continuation prompt to resume a rate-limited session without
+    /// appending a duplicate `mavi_user` entry to the timeline.
+    fn dispatch_continuation(&self, manual: bool) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        loop {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::Cooldown {
+                return Err("The thread is not in a rate-limit cooldown.".into());
+            }
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
+            if !manual {
+                let armed = core
+                    .cooldown
+                    .as_ref()
+                    .is_some_and(|cd| cd.auto_resume && !cd.exhausted);
+                if !armed {
+                    return Ok(());
+                }
+            }
+            if !core.finishing || started.elapsed() > FINISH_WAIT {
+                break;
+            }
+            drop(core);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let wire_line = if self.has_backend_ctrl() {
+            None
+        } else {
+            Some(wire::user_message(CONTINUATION_PROMPT)?)
+        };
+        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let attempt = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase != MaviPhase::Cooldown {
+                return Err("The thread changed state; try again.".into());
+            }
+            if !manual
+                && !core
+                    .cooldown
+                    .as_ref()
+                    .is_some_and(|cd| cd.auto_resume && !cd.exhausted)
+            {
+                return Ok(());
+            }
+            let attempt = core
+                .cooldown
+                .as_ref()
+                .map(|cd| cd.attempt)
+                .unwrap_or(core.cooldown_attempts.max(1));
+            core.cooldown = None;
+            core.cooldown_deadline = None;
+            if manual {
+                core.cooldown_attempts = 0;
+            }
+            core.phase = MaviPhase::Working;
+            core.baseline = baseline;
+            core.no_repo = baseline_note == Some("no_repo");
+            core.interrupting = false;
+            core.last_activity_ms = now_ms();
+            attempt
+        };
+        self.note(
+            "mavi_cooldown_resumed",
+            json!({
+                "attempt": attempt,
+                "manual": manual,
+                "at": now_ms(),
+            }),
+        );
+        let deliver = if self.has_backend_ctrl() {
+            self.send_backend(super::codex::BackendControl::SendTurn {
+                text: CONTINUATION_PROMPT.to_owned(),
+            })
+        } else {
+            self.write(wire_line.expect("built for claude"))
+        };
+        if let Err(e) = deliver {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Working {
+                core.phase = MaviPhase::Idle;
+            }
+            drop(core);
+            self.emit_status();
+            return Err(e);
+        }
+        self.emit_status();
+        Ok(())
+    }
+
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.cooldown = None;
+            core.cooldown_deadline = None;
+        }
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(tx) = self
             .backend_ctrl
@@ -1184,20 +1453,45 @@ impl Session {
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
         loop {
-            let wait = window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
-            let msg = match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
+            let cooldown_wait = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.cooldown_deadline.map(|dl| {
+                    dl.saturating_duration_since(std::time::Instant::now())
+                })
+            };
+            let batch_wait =
+                window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
+            let wait = match cooldown_wait {
+                Some(cw) if cw.is_zero() => Duration::ZERO,
+                Some(cw) => batch_wait.min(cw),
+                None => batch_wait,
+            };
+            let msg = if wait.is_zero() {
+                match rx.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             };
             let window_closed = msg.is_none();
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.mode_entry.is_some()
+                        || outcome.extra_entry.is_some()
+                        || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
+                    }
+                    if let Some(extra_entry) = outcome.extra_entry {
+                        batch.push(extra_entry);
                     }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
@@ -1313,6 +1607,8 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        core.cooldown = None;
+                        core.cooldown_deadline = None;
                         core.pending.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
@@ -1357,7 +1653,23 @@ impl Session {
                 Some(Msg::Drained(taken)) => {
                     let _ = taken.send(());
                 }
+                Some(Msg::Wake) => {}
                 None => {}
+            }
+            // Check whether an armed per-session cooldown timer has expired.
+            let should_resume_cooldown = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                core.phase == MaviPhase::Cooldown
+                    && !core.reconnecting
+                    && !core.finishing
+                    && core
+                        .cooldown_deadline
+                        .is_some_and(|dl| std::time::Instant::now() >= dl)
+            };
+            if should_resume_cooldown {
+                self.flush(&mut batch, &mut status_dirty);
+                window_opened = None;
+                let _ = self.dispatch_continuation(false);
             }
             if window_opened.is_none() && !batch.is_empty() {
                 window_opened = Some(std::time::Instant::now());
@@ -1417,6 +1729,7 @@ impl Session {
         let mut dirty = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
+        let mut extra_entry: Option<MaviEntry> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
         match &prepared.signal {
@@ -1434,9 +1747,6 @@ impl Session {
             }
             Signal::TurnEnded => {
                 core.turn_ends += 1;
-                if core.phase != MaviPhase::Ended {
-                    core.phase = MaviPhase::Idle;
-                }
                 core.pending.clear();
                 let value = prepared.value.as_ref();
                 let succeeded = value.and_then(|v| v.get("subtype")).and_then(Value::as_str)
@@ -1445,11 +1755,23 @@ impl Session {
                         .and_then(|v| v.get("is_error"))
                         .and_then(Value::as_bool)
                         != Some(true);
+                if succeeded {
+                    core.cooldown = None;
+                    core.cooldown_deadline = None;
+                    core.cooldown_attempts = 0;
+                    if core.phase != MaviPhase::Ended {
+                        core.phase = MaviPhase::Idle;
+                    }
+                } else if core.phase != MaviPhase::Ended && core.cooldown.is_none() {
+                    core.phase = MaviPhase::Idle;
+                }
                 core.last_turn = Some(
                     if succeeded {
                         "ok"
                     } else if core.interrupting {
                         "interrupted"
+                    } else if core.cooldown.is_some() {
+                        "rate_limited"
                     } else {
                         "failed"
                     }
@@ -1470,6 +1792,46 @@ impl Session {
                     core.cost_usd = cost;
                 }
                 dirty = true;
+            }
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
+            } => {
+                if core.phase != MaviPhase::Ended {
+                    let now = now_ms();
+                    let (target_reset_ms, wait_ms, estimated) =
+                        compute_cooldown_wait(now, *reset_at_ms, *retry_after_ms);
+                    core.cooldown_attempts = core.cooldown_attempts.saturating_add(1);
+                    let exhausted = core.cooldown_attempts > MAX_COOLDOWN_RETRIES;
+                    let attempt = core.cooldown_attempts.min(MAX_COOLDOWN_RETRIES);
+                    let armed = core.auto_resume && !exhausted;
+                    let cd = MaviCooldown {
+                        reset_at_ms: target_reset_ms,
+                        attempt,
+                        max_attempts: MAX_COOLDOWN_RETRIES,
+                        auto_resume: armed,
+                        exhausted,
+                        estimated,
+                    };
+                    core.phase = MaviPhase::Cooldown;
+                    core.cooldown = Some(cd.clone());
+                    core.cooldown_deadline = if armed {
+                        Some(std::time::Instant::now() + Duration::from_millis(wait_ms))
+                    } else {
+                        None
+                    };
+                    let kind = if exhausted {
+                        "mavi_cooldown_exhausted"
+                    } else {
+                        "mavi_cooldown"
+                    };
+                    extra_entry = Some(Self::push(
+                        &mut core,
+                        wire::synthetic(kind, cooldown_event_fields(&cd, self.backend)),
+                        true,
+                    ));
+                    dirty = true;
+                }
             }
             Signal::Init { session_id } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
@@ -1564,6 +1926,7 @@ impl Session {
         LineOutcome {
             entry,
             mode_entry,
+            extra_entry,
             dirty,
             turn_ended,
             mode_reply,
@@ -1689,6 +2052,48 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Deterministic-shape random jitter in `0..COOLDOWN_JITTER_MAX_MS` using OS-seeded
+/// `RandomState` so we avoid adding any extra crate dependency.
+fn cooldown_jitter_ms(seed: u64) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    RandomState::new().hash_one(seed) % COOLDOWN_JITTER_MAX_MS
+}
+
+/// Computes `(target_reset_at_ms, wait_ms, estimated)` from optional provider timing.
+/// Falls back to a conservative 10-minute wait with small random jitter when no
+/// explicit reset timestamp or retry-after duration is provided.
+pub(crate) fn compute_cooldown_wait(
+    now: u64,
+    reset_at_ms: Option<u64>,
+    retry_after_ms: Option<u64>,
+) -> (u64, u64, bool) {
+    if let Some(reset) = reset_at_ms {
+        if reset > now {
+            return (reset, reset - now, false);
+        }
+    }
+    if let Some(retry) = retry_after_ms {
+        if retry > 0 {
+            return (now.saturating_add(retry), retry, false);
+        }
+    }
+    let wait = DEFAULT_COOLDOWN_WAIT_MS.saturating_add(cooldown_jitter_ms(now));
+    (now.saturating_add(wait), wait, true)
+}
+
+fn cooldown_event_fields(cd: &MaviCooldown, backend: MaviBackend) -> Value {
+    json!({
+        "reset_at_ms": cd.reset_at_ms,
+        "attempt": cd.attempt,
+        "max_attempts": cd.max_attempts,
+        "auto_resume": cd.auto_resume,
+        "exhausted": cd.exhausted,
+        "estimated": cd.estimated,
+        "backend": backend,
+    })
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3320,6 +3725,179 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn default_cooldown_wait_uses_ten_minutes_plus_jitter_when_no_timestamp() {
+        let now = 1_800_000_000_000u64;
+        let (reset, wait, estimated) = compute_cooldown_wait(now, None, None);
+        assert!(estimated);
+        assert!(wait >= DEFAULT_COOLDOWN_WAIT_MS);
+        assert!(wait < DEFAULT_COOLDOWN_WAIT_MS + COOLDOWN_JITTER_MAX_MS);
+        assert_eq!(reset, now + wait);
+
+        let (reset2, wait2, estimated2) = compute_cooldown_wait(now, Some(now + 45_000), None);
+        assert!(!estimated2);
+        assert_eq!(wait2, 45_000);
+        assert_eq!(reset2, now + 45_000);
+
+        let (reset3, wait3, estimated3) = compute_cooldown_wait(now, None, Some(30_000));
+        assert!(!estimated3);
+        assert_eq!(wait3, 30_000);
+        assert_eq!(reset3, now + 30_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cooldown_auto_resumes_without_duplicating_user_messages_and_caps_at_three_retries() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-cooldown.sh");
+        let log_file = dir.path().join("stdin.log");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  count=$((count + 1))
+  printf '%s\n' "$line" >> "{}"
+  if [ "$count" -eq 1 ]; then
+    printf '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","retryAfterMs":120}}}}\n'
+    printf '{{"type":"result","subtype":"error_during_execution","is_error":true}}\n'
+  elif [ "$count" -eq 2 ]; then
+    printf '{{"type":"assistant","message":{{"id":"m2","role":"assistant","content":[{{"type":"text","text":"Resumed!"}}]}}}}\n'
+    printf '{{"type":"result","subtype":"success","is_error":false}}\n'
+  else
+    printf '{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","retryAfterMs":80}}}}\n'
+    printf '{{"type":"result","subtype":"error_during_execution","is_error":true}}\n'
+  fi
+done
+"#,
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-cd-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        // Turn 1 hits rate limit -> auto-resumes after 120ms -> succeeds on continuation.
+        session.send("Refactor auth").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.last_turn.as_deref() == Some("ok")
+            }
+        ));
+
+        // Verify continuation did not emit a second mavi_user entry.
+        let (entries, _) = session.replay(0);
+        let user_entries: Vec<_> = entries
+            .iter()
+            .filter(|e| e.line.contains("\"mavi_user\""))
+            .collect();
+        assert_eq!(user_entries.len(), 1, "auto-resume must not duplicate mavi_user");
+        assert!(
+            entries.iter().any(|e| e.line.contains("\"mavi_cooldown_resumed\"")),
+            "expected mavi_cooldown_resumed entry"
+        );
+
+        // Turn 2 hits rate limit repeatedly -> stops after 3 consecutive retries (exhausted).
+        session.send("Keep going").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Cooldown
+                    && s.cooldown.as_ref().is_some_and(|cd| cd.exhausted && !cd.auto_resume)
+            }
+        ));
+
+        // Cancel cooldown returns to Idle.
+        session.cancel_cooldown().unwrap();
+        assert_eq!(session.summary().phase, MaviPhase::Idle);
+        assert!(session.summary().cooldown.is_none());
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cooldown_cancels_immediately_on_manual_message_or_cancel() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-claude-cancel.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+count=0
+while IFS= read -r line; do
+  count=$((count + 1))
+  if [ "$count" -eq 1 ]; then
+    printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","retryAfter":600}}\n'
+    printf '{"type":"result","subtype":"error_during_execution","is_error":true}\n'
+  else
+    printf '{"type":"result","subtype":"success","is_error":false}\n'
+  fi
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-cd-cancel".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("Start work").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Cooldown }
+        ));
+
+        // Sending a manual message cancels the cooldown immediately and runs the new turn.
+        session.send("Manual override").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.cooldown.is_none() && s.turns == 2
+            }
+        ));
 
         session.stop();
         assert!(crate::test_support::wait_until(

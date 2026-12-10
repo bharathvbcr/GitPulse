@@ -67,6 +67,14 @@ vi.mock("./client", () => ({
       return summary(id, { mode, phase: "idle" });
     }),
     interrupt: vi.fn(async () => {}),
+    resumeCooldown: vi.fn(async (id: string) => summary(id, { phase: "working" })),
+    cancelCooldown: vi.fn(async (id: string) => summary(id, { phase: "idle" })),
+    setAutoResume: vi.fn(async (id: string, enabled: boolean) =>
+      summary(id, {
+        phase: "cooldown",
+        cooldown: { reset_at_ms: 9999, attempt: 1, max_attempts: 3, auto_resume: enabled, exhausted: false },
+      }),
+    ),
     stop: vi.fn(async () => {}),
   },
 }));
@@ -874,5 +882,28 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("wires resumeCooldown, cancelCooldown, and setAutoResume across live sessions", async () => {
+    const store = await freshStore();
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "go" });
+    expect(host.started.at(-1)).toMatchObject({ autoResume: true });
+
+    host.status!(
+      summary("s1", {
+        phase: "cooldown",
+        cooldown: { reset_at_ms: 9999, attempt: 1, max_attempts: 3, auto_resume: true, exhausted: false },
+      }),
+    );
+    expect(store.status(store.record(key)!)).toBe("rate_limited");
+
+    await store.setAutoResume(false);
+    expect(store.summaryOf(store.record(key)!)?.cooldown?.auto_resume).toBe(false);
+
+    await store.cancelCooldown(key);
+    expect(store.summaryOf(store.record(key)!)?.phase).toBe("idle");
+
+    await store.resumeCooldown(key);
+    expect(store.summaryOf(store.record(key)!)?.phase).toBe("working");
   });
 });

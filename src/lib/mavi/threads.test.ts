@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  readThreadRecords,
+  STATUS_LABEL,
+  STATUS_PRIORITY,
+  statusTone,
+  targetLabel,
+  THREADS_STORAGE_KEY,
+  threadStatus,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -94,9 +105,10 @@ describe("labels", () => {
   });
 
   it("gives every status a tone", () => {
-    expect(["needs_you", "working", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
+    expect(["needs_you", "working", "rate_limited", "background", "failed", "review", "done", "idle", "not_running"].map((s) => statusTone(s as never))).toEqual([
       "warn",
       "accent",
+      "warn",
       "accent",
       "danger",
       "ok",
@@ -104,5 +116,21 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("maps cooldown phase to rate_limited sorted below needs_you and working", () => {
+    const rec = record("r1");
+    expect(
+      threadStatus(
+        rec,
+        { phase: "cooldown", last_activity_ms: 10, background_tasks: 0, exit_ok: true },
+        null,
+        false,
+      ),
+    ).toBe("rate_limited");
+    expect(STATUS_LABEL.rate_limited).toBe("Rate limited");
+    expect(STATUS_PRIORITY.indexOf("needs_you")).toBeLessThan(STATUS_PRIORITY.indexOf("working"));
+    expect(STATUS_PRIORITY.indexOf("working")).toBeLessThan(STATUS_PRIORITY.indexOf("rate_limited"));
+    expect(STATUS_PRIORITY.indexOf("rate_limited")).toBeLessThan(STATUS_PRIORITY.indexOf("failed"));
   });
 });

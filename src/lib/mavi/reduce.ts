@@ -23,6 +23,7 @@ import type {
   MaviAttachmentKind,
   MaviHunk,
   ThinkingItem,
+  ThreadCooldown,
   ThreadState,
   TimelineItem,
   ToolItem,
@@ -46,6 +47,7 @@ export function emptyThread(): ThreadState {
     activity: null,
     costUsd: 0,
     backgroundTasks: [],
+    cooldown: null,
     lineAt: null,
     turnFiles: {},
     stderr: [],
@@ -148,6 +150,7 @@ export function continueInNewSession(state: ThreadState): void {
   state.ended = null;
   // The old process's background tasks went with it.
   state.backgroundTasks = [];
+  state.cooldown = null;
 }
 
 function find<T extends TimelineItem["kind"]>(
@@ -448,6 +451,7 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   };
   s.summary = null;
   state.activity = null;
+  if (end.ok) state.cooldown = null;
   push(state, end);
 }
 
@@ -529,6 +533,7 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      state.cooldown = null;
       const sent = num(line.turn);
       const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
       state.turn = Math.max(state.turn, turn);
@@ -576,6 +581,7 @@ function onMavi(state: ThreadState, line: Json): void {
       break;
     }
     case "mavi_interrupt":
+      state.cooldown = null;
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
@@ -602,6 +608,7 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.cooldown = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -655,6 +662,82 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_rate_limit": {
+      const resetAtMs = num(line.reset_at_ms);
+      const retryAfterMs = num(line.retry_after_ms);
+      const computedReset =
+        resetAtMs !== null
+          ? resetAtMs
+          : retryAfterMs !== null && state.lineAt !== null
+            ? state.lineAt + retryAfterMs
+            : null;
+      if (!state.cooldown) {
+        state.cooldown = {
+          resetAtMs: computedReset,
+          attempt: 1,
+          maxAttempts: 3,
+          autoResume: true,
+          exhausted: false,
+        };
+      } else if (computedReset !== null && state.cooldown.resetAtMs === null) {
+        state.cooldown = { ...state.cooldown, resetAtMs: computedReset };
+      }
+      break;
+    }
+    case "mavi_cooldown": {
+      const cooldown: ThreadCooldown = {
+        resetAtMs: num(line.reset_at_ms),
+        attempt: num(line.attempt) ?? 1,
+        maxAttempts: num(line.max_attempts) ?? 3,
+        autoResume: line.auto_resume !== false,
+        exhausted: line.exhausted === true,
+      };
+      state.cooldown = cooldown;
+      break;
+    }
+    case "mavi_cooldown_resumed": {
+      state.cooldown = null;
+      const sent = num(line.turn);
+      const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
+      state.turn = Math.max(state.turn, turn);
+      push(state, {
+        kind: "notice",
+        id: `cooldown-resume:${turn}:${uid(state)}`,
+        turn,
+        tone: "info",
+        text: line.manual === true ? "Resumed after usage limit." : "Resumed automatically after usage limit.",
+      });
+      break;
+    }
+    case "mavi_cooldown_cancelled":
+      state.cooldown = null;
+      push(state, {
+        kind: "notice",
+        id: `cooldown-cancel:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: "Auto-resume cancelled.",
+      });
+      break;
+    case "mavi_cooldown_exhausted": {
+      const attempt = num(line.attempt) ?? 3;
+      const maxAttempts = num(line.max_attempts) ?? 3;
+      state.cooldown = {
+        resetAtMs: num(line.reset_at_ms),
+        attempt,
+        maxAttempts,
+        autoResume: false,
+        exhausted: true,
+      };
+      push(state, {
+        kind: "notice",
+        id: `cooldown-exhausted:${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: `Auto-resume paused after ${attempt} rate-limited attempts. Resume manually when ready.`,
+      });
+      break;
+    }
     default:
       break;
   }
@@ -701,9 +784,20 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
       if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        const rawReset = num(info?.resetsAt) ?? num(info?.resets_at) ?? num(info?.reset_at_ms);
+        const resetAtMs = rawReset !== null ? (rawReset < 10_000_000_000 ? rawReset * 1000 : rawReset) : null;
+        if (!state.cooldown) {
+          state.cooldown = {
+            resetAtMs,
+            attempt: 1,
+            maxAttempts: 3,
+            autoResume: true,
+            exhausted: false,
+          };
+        }
       }
       return;
     }

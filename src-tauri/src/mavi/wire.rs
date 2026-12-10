@@ -87,11 +87,238 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent hit a provider usage or rate limit (`rate_limit_event` or `mavi_rate_limit`).
+    RateLimited {
+        reset_at_ms: Option<u64>,
+        retry_after_ms: Option<u64>,
+    },
     /// Nothing for the host to do.
     None,
 }
 
 const MAX_CONTROL_ERROR_CHARS: usize = 500;
+
+/// Minimum threshold distinguishing Unix milliseconds from Unix seconds
+/// (~year 2286 in seconds, ~1970-04-26 in milliseconds).
+const UNIX_MS_THRESHOLD: u64 = 10_000_000_000;
+
+/// Parses a minimal RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`)
+/// into Unix epoch milliseconds without external date crates.
+pub(crate) fn parse_rfc3339_ms(input: &str) -> Option<u64> {
+    let s = input.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: i64 = s[5..7].parse().ok()?;
+    let day: i64 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut ms_str = String::with_capacity(3);
+        for (i, ch) in frac.chars().enumerate() {
+            if i < 3 {
+                ms_str.push(ch);
+            }
+        }
+        while ms_str.len() < 3 {
+            ms_str.push('0');
+        }
+        millis = ms_str.parse().ok()?;
+        rest = &after_dot[digits_len..];
+    }
+
+    let offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('+') { 1 } else { -1 };
+        let oh: i64 = rest[1..3].parse().ok()?;
+        let om: i64 = rest[4..6].parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-from-days inverse (days since 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m_adj = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m_adj + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(offset_secs)?;
+    if total_secs < 0 {
+        return None;
+    }
+    let total_ms = total_secs.checked_mul(1000)?.checked_add(millis)?;
+    u64::try_from(total_ms).ok()
+}
+
+fn parse_epoch_ms(value: &Value) -> Option<u64> {
+    if let Some(n) = value.as_u64() {
+        if n == 0 {
+            return None;
+        }
+        return Some(if n < UNIX_MS_THRESHOLD {
+            n.saturating_mul(1000)
+        } else {
+            n
+        });
+    }
+    if let Some(f) = value.as_f64() {
+        if !f.is_finite() || f <= 0.0 {
+            return None;
+        }
+        let n = f as u64;
+        return Some(if n < UNIX_MS_THRESHOLD {
+            (f * 1000.0) as u64
+        } else {
+            n
+        });
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            if n == 0 {
+                return None;
+            }
+            return Some(if n < UNIX_MS_THRESHOLD {
+                n.saturating_mul(1000)
+            } else {
+                n
+            });
+        }
+        return parse_rfc3339_ms(trimmed);
+    }
+    None
+}
+
+fn parse_duration_ms(value: &Value, is_ms: bool) -> Option<u64> {
+    let raw = if let Some(n) = value.as_u64() {
+        Some(n as f64)
+    } else if let Some(f) = value.as_f64() {
+        Some(f)
+    } else if let Some(s) = value.as_str() {
+        s.trim().parse::<f64>().ok()
+    } else {
+        None
+    }?;
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let ms = if is_ms { raw } else { raw * 1000.0 };
+    if ms > (u64::MAX as f64) {
+        None
+    } else {
+        Some(ms.round() as u64)
+    }
+}
+
+/// Extracts `(reset_at_ms, retry_after_ms)` from a structured rate-limit payload
+/// (Claude Code `rate_limit_info`, Codex error/notification params, or `mavi_rate_limit`).
+pub(crate) fn extract_rate_limit_timing(value: &Value) -> (Option<u64>, Option<u64>) {
+    let containers = [
+        value.get("rate_limit_info"),
+        value.get("rateLimits").and_then(|v| v.get("primary")),
+        value.get("rate_limits").and_then(|v| v.get("primary")),
+        value.get("error"),
+        value.pointer("/turn/error"),
+        Some(value),
+    ];
+
+    let mut reset_at_ms = None;
+    for container in containers.iter().flatten() {
+        for key in [
+            "reset_at_ms",
+            "resets_at_ms",
+            "resetAtMs",
+            "resetsAtMs",
+            "resetsAt",
+            "resetAt",
+            "resets_at",
+            "reset_at",
+        ] {
+            if let Some(parsed) = container.get(key).and_then(parse_epoch_ms) {
+                reset_at_ms = Some(parsed);
+                break;
+            }
+        }
+        if reset_at_ms.is_some() {
+            break;
+        }
+    }
+
+    let mut retry_after_ms = None;
+    for container in containers.iter().flatten() {
+        for key in ["retry_after_ms", "retryAfterMs"] {
+            if let Some(parsed) = container.get(key).and_then(|v| parse_duration_ms(v, true)) {
+                retry_after_ms = Some(parsed);
+                break;
+            }
+        }
+        if retry_after_ms.is_some() {
+            break;
+        }
+        for key in [
+            "retry_after",
+            "retryAfter",
+            "retry_after_seconds",
+            "retryAfterSeconds",
+            "resets_in_seconds",
+            "resetsInSeconds",
+        ] {
+            if let Some(parsed) = container.get(key).and_then(|v| parse_duration_ms(v, false)) {
+                retry_after_ms = Some(parsed);
+                break;
+            }
+        }
+        if retry_after_ms.is_some() {
+            break;
+        }
+    }
+
+    (reset_at_ms, retry_after_ms)
+}
 
 fn sanitize_control_error(raw: &str) -> Option<String> {
     let redacted = dc_redact::redact_secrets(raw);
@@ -208,6 +435,28 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             {
                 Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
                 None => Signal::None,
+            }
+        }
+        "rate_limit_event" => {
+            let status = value
+                .pointer("/rate_limit_info/status")
+                .or_else(|| value.get("status"))
+                .and_then(Value::as_str);
+            if matches!(status, Some("allowed" | "allowed_warning")) {
+                Signal::None
+            } else {
+                let (reset_at_ms, retry_after_ms) = extract_rate_limit_timing(&value);
+                Signal::RateLimited {
+                    reset_at_ms,
+                    retry_after_ms,
+                }
+            }
+        }
+        "mavi_rate_limit" => {
+            let (reset_at_ms, retry_after_ms) = extract_rate_limit_timing(&value);
+            Signal::RateLimited {
+                reset_at_ms,
+                retry_after_ms,
             }
         }
         _ => Signal::None,
@@ -1996,5 +2245,46 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn classifies_rate_limit_events_and_ignores_allowed_statuses() {
+        let allowed = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1800000000}}"#;
+        assert_eq!(classify(allowed).0, Signal::None);
+
+        let warning = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800000000}}"#;
+        assert_eq!(classify(warning).0, Signal::None);
+
+        let rejected_secs = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800000000,"retryAfter":120}}"#;
+        assert_eq!(
+            classify(rejected_secs).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_800_000_000_000),
+                retry_after_ms: Some(120_000),
+            }
+        );
+
+        let rejected_iso = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rate_limited","resetsAt":"2026-12-09T18:45:00Z"}}"#;
+        assert_eq!(
+            classify(rejected_iso).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_796_841_900_000),
+                retry_after_ms: None,
+            }
+        );
+
+        let codex_synthetic =
+            r#"{"type":"mavi_rate_limit","backend":"codex","reset_at_ms":1800000500000,"retry_after_ms":300000}"#;
+        assert_eq!(
+            classify(codex_synthetic).0,
+            Signal::RateLimited {
+                reset_at_ms: Some(1_800_000_500_000),
+                retry_after_ms: Some(300_000),
+            }
+        );
+
+        // Plain tool output mentioning "rate limit" must never trigger Signal::RateLimited.
+        let tool_output = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Error 429: rate limit exceeded"}]}}"#;
+        assert_eq!(classify(tool_output).0, Signal::None);
     }
 }

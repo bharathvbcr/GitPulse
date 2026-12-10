@@ -22,6 +22,7 @@ import {
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
+import { maviPrefs } from "./prefs.svelte";
 import {
   readThreadRecords,
   threadStatus,
@@ -583,6 +584,7 @@ class MaviStore {
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
+    request.autoResume = maviPrefs.autoResume;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
@@ -632,6 +634,7 @@ class MaviStore {
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
+    base.autoResume = maviPrefs.autoResume;
     delete this.errors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
@@ -686,6 +689,7 @@ class MaviStore {
     );
     const mintedKey = known?.key ?? newKey();
     request.threadKey = mintedKey;
+    request.autoResume = maviPrefs.autoResume;
     const summary = await maviClient.start(request);
     const startedIn = summary.target.kind === "local" ? summary.target.root : null;
     const existing = this.records.find(
@@ -900,6 +904,33 @@ class MaviStore {
   async interrupt(key: string): Promise<void> {
     const record = this.record(key);
     if (record?.sessionId) await maviClient.interrupt(record.sessionId);
+  }
+
+  async resumeCooldown(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.resumeCooldown(record.sessionId);
+    this.#onSummary(updated);
+  }
+
+  async cancelCooldown(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    const updated = await maviClient.cancelCooldown(record.sessionId);
+    this.#onSummary(updated);
+  }
+
+  async setAutoResume(enabled: boolean): Promise<void> {
+    maviPrefs.autoResume = enabled;
+    const liveIds = Object.values(this.summaries)
+      .filter((s) => s.phase !== "ended")
+      .map((s) => s.id);
+    await Promise.allSettled(
+      liveIds.map(async (id) => {
+        const updated = await maviClient.setAutoResume(id, enabled);
+        this.#onSummary(updated);
+      }),
+    );
   }
 
   async stop(key: string): Promise<void> {

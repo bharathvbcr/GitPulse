@@ -132,6 +132,18 @@
     void now;
     return ms ? formatAge(ms) : "";
   }
+
+  function cooldownRemainingLabel(record: ThreadRecord): string {
+    const resetAt =
+      maviStore.summaryOf(record)?.cooldown?.reset_at_ms ??
+      maviStore.timelines[record.key]?.cooldown?.resetAtMs ??
+      null;
+    if (resetAt === null) return "";
+    const remainingMs = Math.max(0, resetAt - now);
+    if (remainingMs <= 0) return "";
+    const mins = Math.max(1, Math.ceil(remainingMs / 60_000));
+    return `${mins}m`;
+  }
 </script>
 
 <!-- Justified: ArrowUp/ArrowDown and j/k rove between the thread buttons and
@@ -206,6 +218,7 @@
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const cooldownLeft = status === "rate_limited" ? cooldownRemainingLabel(record) : ""}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -249,8 +262,8 @@
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span class="block text-micro tabular-nums" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                    {STATUS_LABEL[status]}{cooldownLeft ? ` · ${cooldownLeft}` : record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
                   </span>
                 </span>
               </button>
