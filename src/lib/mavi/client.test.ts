@@ -41,7 +41,9 @@ describe("maviClient", () => {
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
+    const filePatch = { old_path: "a.ts", new_path: "a.ts", hunks: [] };
     await maviClient.fileDiff("s", "a.ts");
+    await maviClient.revertHunk("s", filePatch);
     await maviClient.sshHosts();
     await maviClient.sshProbe("gpu", "~/x");
     await maviClient.conversationCheck("/r", "c");
@@ -62,6 +64,7 @@ describe("maviClient", () => {
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
+      ["cmd_mavi_revert_hunk", { id: "s", filePatch }],
       ["cmd_mavi_ssh_hosts", undefined],
       ["cmd_mavi_ssh_probe", { host: "gpu", dir: "~/x" }],
       ["cmd_mavi_conversation_check", { repoPath: "/r", conversationId: "c" }],

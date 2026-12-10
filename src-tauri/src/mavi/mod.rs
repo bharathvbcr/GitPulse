@@ -885,6 +885,103 @@ pub async fn cmd_mavi_file_diff(
     .await
 }
 
+/// Validates and reverse-applies one selective hunk patch against a local
+/// worktree, enforcing [`PatchBuilder::validate_file_patch`], header/line-type
+/// agreement, `guard_file` with the effective file operation, `guard_command`
+/// for `git apply`, and [`crate::engine::git_writer::GitWriter::apply_patch_to_worktree`].
+///
+/// Remote (`MaviTarget::Ssh`) sessions are explicitly refused so local
+/// worktree revert controls cannot target remote checkouts.
+fn revert_hunk_for_target(
+    target: &MaviTarget,
+    file_patch: &crate::diff::patch_builder::FilePatch,
+) -> Result<crate::commands::Guarded<()>, CommandError> {
+    use crate::diff::patch_builder::{DiffLineType, PatchBuilder};
+    use crate::engine::git_writer::GitWriter;
+
+    let root = match target {
+        MaviTarget::Local { root } => root.as_str(),
+        MaviTarget::Ssh { .. } => {
+            return Err(CommandError::plain(
+                "Reverting hunks is only supported for local worktree threads.",
+            ));
+        }
+    };
+
+    PatchBuilder::validate_file_patch(file_patch)?;
+
+    // Determine the effective file operation for the reverse patch and verify
+    // that path headers agree with the selected hunk line types so a crafted
+    // patch cannot delete or create a file under a weaker "modify" verdict.
+    let (primary_path, file_op) = match (file_patch.old_path.as_str(), file_patch.new_path.as_str())
+    {
+        ("/dev/null", "/dev/null") => {
+            return Err(CommandError::plain(
+                "Patch must reference a concrete repository file.",
+            ));
+        }
+        (old, "/dev/null") => {
+            let only_additions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Addition)
+            });
+            if !only_additions {
+                return Err(CommandError::plain(
+                    "Deletion revert patch may only select added lines.",
+                ));
+            }
+            (old, "delete")
+        }
+        ("/dev/null", new) => {
+            let only_deletions = file_patch.hunks.iter().all(|h| {
+                h.lines
+                    .iter()
+                    .all(|l| !l.is_selected || l.line_type == DiffLineType::Deletion)
+            });
+            if !only_deletions {
+                return Err(CommandError::plain(
+                    "Creation revert patch may only select deleted lines.",
+                ));
+            }
+            (new, "create")
+        }
+        (old, new) if old == new => (new, "modify"),
+        _ => {
+            return Err(CommandError::plain(
+                "Hunk revert patch must target a single file path.",
+            ));
+        }
+    };
+
+    // Enforce both the file write gate (with the exact operation) and the
+    // command gate for `git apply` before mutating the worktree.
+    crate::engine::process::mark_user_action(root);
+    let file_policy = crate::harness::guard_file(root, primary_path, file_op)?;
+    let cmd_policy =
+        crate::harness::guard_command(root, &GitWriter::apply_patch_to_worktree_argv())?;
+    let policy = crate::commands::strictest_verdict(file_policy, cmd_policy);
+
+    let reverse_patch = PatchBuilder::build_selective_patch(file_patch, false);
+    GitWriter::apply_patch_to_worktree(root, &reverse_patch)?;
+    Ok(crate::commands::Guarded { policy, output: () })
+}
+
+/// Reverts a single validated hunk in a local Mavi thread's worktree.
+#[tauri::command(async)]
+pub async fn cmd_mavi_revert_hunk(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    file_patch: crate::diff::patch_builder::FilePatch,
+) -> Result<crate::commands::Guarded<()>, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let session = state.get(&id)?;
+        revert_hunk_for_target(&session.target, &file_patch)
+    })
+    .await
+}
+
 /// A path the page holds (absolute, from a tool call, or relative, from the
 /// turn's fingerprint) as a path relative to the worktree root.
 fn relative_to(root: &Path, path: &str) -> String {
@@ -1233,5 +1330,177 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn revert_hunk_rejects_ssh_targets_and_invalid_patches() {
+        use crate::diff::patch_builder::{
+            DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine,
+        };
+
+        let valid_patch = FilePatch {
+            old_path: "src/app.ts".into(),
+            new_path: "src/app.ts".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 2,
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(1),
+                        new_line_no: Some(1),
+                        content: "line1".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(2),
+                        content: "added".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let ssh_target = MaviTarget::Ssh {
+            host: "gpu".into(),
+            dir: "/repo".into(),
+        };
+        let err = revert_hunk_for_target(&ssh_target, &valid_patch).unwrap_err();
+        assert!(err.to_string().contains("local worktree"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_target = MaviTarget::Local {
+            root: dir.path().to_string_lossy().into_owned(),
+        };
+        let traversal = FilePatch {
+            old_path: "../escape.txt".into(),
+            new_path: "../escape.txt".into(),
+            ..valid_patch.clone()
+        };
+        let err = revert_hunk_for_target(&local_target, &traversal).unwrap_err();
+        assert!(err.to_string().contains(".."));
+
+        let mismatched_delete = FilePatch {
+            old_path: "src/app.ts".into(),
+            new_path: "/dev/null".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 1,
+                new_start: 0,
+                new_lines: 0,
+                header: "@@ -1,1 +0,0 @@".into(),
+                lines: vec![UnifiedDiffLine {
+                    line_type: DiffLineType::Deletion,
+                    old_line_no: Some(1),
+                    new_line_no: None,
+                    content: "line1".into(),
+                    is_selected: true,
+                    no_newline: false,
+                }],
+            }],
+        };
+        let err = revert_hunk_for_target(&local_target, &mismatched_delete).unwrap_err();
+        assert!(err.to_string().contains("only select added lines"));
+    }
+
+    #[test]
+    fn revert_hunk_reverts_only_selected_hunk_in_local_worktree() {
+        use crate::diff::patch_builder::{
+            DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+
+        let file = root.join("sample.txt");
+        let original = (1..=12).map(|n| format!("line {n}\n")).collect::<String>();
+        std::fs::write(&file, &original).unwrap();
+        run_git(&["add", "sample.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Modify two separate regions of the file so we can revert only the second hunk.
+        let modified = "line 1\nfirst edit\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nsecond edit\nline 11\nline 12\n";
+        std::fs::write(&file, modified).unwrap();
+
+        let second_hunk_patch = FilePatch {
+            old_path: "sample.txt".into(),
+            new_path: "sample.txt".into(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 11,
+                old_lines: 4,
+                new_start: 10,
+                new_lines: 3,
+                header: "@@ -11,4 +10,3 @@".into(),
+                lines: vec![
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(10),
+                        new_line_no: Some(11),
+                        content: "line 10".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Addition,
+                        old_line_no: None,
+                        new_line_no: Some(12),
+                        content: "second edit".into(),
+                        is_selected: true,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(11),
+                        new_line_no: Some(13),
+                        content: "line 11".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                    UnifiedDiffLine {
+                        line_type: DiffLineType::Context,
+                        old_line_no: Some(12),
+                        new_line_no: Some(14),
+                        content: "line 12".into(),
+                        is_selected: false,
+                        no_newline: false,
+                    },
+                ],
+            }],
+        };
+
+        let target = MaviTarget::Local {
+            root: root.to_string_lossy().into_owned(),
+        };
+        revert_hunk_for_target(&target, &second_hunk_patch).expect("second hunk reverts cleanly");
+
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert!(after.contains("first edit\n"), "first hunk must remain");
+        assert!(
+            !after.contains("second edit\n"),
+            "second hunk must be reverted"
+        );
     }
 }
