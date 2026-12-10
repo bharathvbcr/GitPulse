@@ -390,6 +390,7 @@ fn spawn_request(session: &str) -> SpawnRequest {
         child_title: None,
         token_hash_hex: None,
         isolation: None,
+        env_remove: Vec::new(),
     }
 }
 

@@ -52,11 +52,31 @@ pub fn host_entry(host: &str, port: &str) -> String {
     }
 }
 
-/// `ssh-keyscan` and `ssh-keygen` sit beside the ssh GitPulse runs
-/// (`/usr/bin`), and a test that hands the service a fake ssh hands it fakes of
-/// these beside it. Never looked up on `PATH`.
+/// `ssh-keyscan` and `ssh-keygen` sit beside the ssh GitPulse runs, preserving
+/// `.exe` on Windows when `env.ssh` carries an `.exe` suffix, and a test that
+/// hands the service a fake ssh hands it fakes of these beside it. Never looked
+/// up on `PATH`.
 fn sibling(env: &SshEnv, name: &str) -> PathBuf {
-    env.ssh.with_file_name(name)
+    super::transport::sibling_ssh_tool(&env.ssh, name)
+}
+
+/// Expands a leading `~/` or `~\` against `HOME` (falling back to `USERPROFILE`
+/// on Windows). Returns `None` when a tilde-prefixed path has no home directory
+/// set.
+fn expand_user_home_path(
+    token: &str,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(tail) = token
+        .strip_prefix("~/")
+        .or_else(|| token.strip_prefix(r"~\"))
+    {
+        let base = home.or(userprofile)?;
+        Some(Path::new(base).join(tail))
+    } else {
+        Some(PathBuf::from(token))
+    }
 }
 
 /// `SHA256:` plus the unpadded base64 of the SHA-256 of the decoded key blob.
@@ -279,15 +299,15 @@ fn check_user_files(
 ) -> Result<UserRecord, RunnerRefusal> {
     let keygen = sibling(env, "ssh-keygen");
     let mut files: Vec<PathBuf> = Vec::new();
+    let home = std::env::var_os("HOME");
+    let userprofile = std::env::var_os("USERPROFILE");
     for line in String::from_utf8_lossy(config_stdout).lines() {
         if let Some(("userknownhostsfile", rest)) = line.split_once(' ') {
             for token in rest.split_whitespace() {
-                let path = match token.strip_prefix("~/") {
-                    Some(tail) => match std::env::var_os("HOME") {
-                        Some(home) => Path::new(&home).join(tail),
-                        None => continue,
-                    },
-                    None => PathBuf::from(token),
+                let Some(path) =
+                    expand_user_home_path(token, home.as_deref(), userprofile.as_deref())
+                else {
+                    continue;
                 };
                 if path.is_absolute() && path.is_file() {
                     files.push(path);
@@ -781,6 +801,71 @@ mod tests {
     fn a_scan_refusal_tells_the_person_to_paste_the_key() {
         let why = scan_refusal(b"user u\nproxyjump bastion\n").unwrap();
         assert!(why.contains("Paste its public key"), "{why}");
+    }
+
+    #[test]
+    fn sibling_preserves_windows_exe_suffix_for_keyscan_and_keygen() {
+        let win_env = SshEnv {
+            ssh: PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        assert_eq!(
+            sibling(&win_env, "ssh-keyscan"),
+            PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh-keyscan.exe")
+        );
+        assert_eq!(
+            sibling(&win_env, "ssh-keygen"),
+            PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh-keygen.exe")
+        );
+        let unix_env = SshEnv {
+            ssh: PathBuf::from("/usr/bin/ssh"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        assert_eq!(
+            sibling(&unix_env, "ssh-keyscan"),
+            PathBuf::from("/usr/bin/ssh-keyscan")
+        );
+    }
+
+    #[test]
+    fn expand_user_home_path_falls_back_to_userprofile_on_windows() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            expand_user_home_path(
+                "~/.ssh/known_hosts",
+                None,
+                Some(OsStr::new(r"C:\Users\Jane Doe"))
+            ),
+            Some(Path::new(r"C:\Users\Jane Doe").join(".ssh/known_hosts"))
+        );
+        assert_eq!(
+            expand_user_home_path(
+                r"~\.ssh\known_hosts",
+                None,
+                Some(OsStr::new(r"C:\Users\Jane Doe"))
+            ),
+            Some(Path::new(r"C:\Users\Jane Doe").join(r".ssh\known_hosts"))
+        );
+        assert_eq!(
+            expand_user_home_path(
+                "~/.ssh/known_hosts",
+                Some(OsStr::new("/home/jane")),
+                Some(OsStr::new(r"C:\Users\Jane Doe"))
+            ),
+            Some(Path::new("/home/jane").join(".ssh/known_hosts"))
+        );
+        assert_eq!(
+            expand_user_home_path("~/.ssh/known_hosts", None, None),
+            None
+        );
+        assert_eq!(
+            expand_user_home_path(r"C:\Users\Jane Doe\.ssh\known_hosts", None, None),
+            Some(PathBuf::from(r"C:\Users\Jane Doe\.ssh\known_hosts"))
+        );
     }
 }
 

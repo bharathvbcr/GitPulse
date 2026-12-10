@@ -28,7 +28,7 @@ use super::types::{
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
-use crate::engine::git_cli::{git_with_timeout, validate_repo};
+use crate::engine::git_cli::{git_with_timeout, git_with_timeout_scrubbing, validate_repo};
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
@@ -108,9 +108,11 @@ pub trait TabSpawner {
 pub struct TabSpec {
     /// The laptop repository.
     pub repo_path: String,
-    /// `/usr/bin/env`.
+    /// `/usr/bin/env` on Unix, or the OpenSSH binary path directly on Windows.
     pub program: String,
     pub args: Vec<String>,
+    /// Environment variable names to strip from the PTY child process.
+    pub env_remove: Vec<String>,
     /// `claude` or `codex`.
     pub launcher: String,
     pub mode: Option<String>,
@@ -118,6 +120,33 @@ pub struct TabSpec {
     pub runner: String,
     /// Where the session runs: the host, as it is pinned now.
     pub placement: Placement,
+}
+
+/// Builds `(program, args, env_remove)` for an interactive runner tab.
+///
+/// On Unix (`use_env_wrapper = true`), runs `/usr/bin/env -u <name> ... <ssh> <ssh_args>`
+/// while also returning `scrubbed` in `env_remove` for defense in depth.
+/// On Windows (`use_env_wrapper = false`), launches `ssh` directly without
+/// `/usr/bin/env` and relies on `env_remove` to strip all laptop session
+/// variables from the PTY child environment.
+pub(crate) fn build_tab_command(
+    ssh: &Path,
+    ssh_args: Vec<String>,
+    scrubbed: Vec<String>,
+    use_env_wrapper: bool,
+) -> (String, Vec<String>, Vec<String>) {
+    if use_env_wrapper {
+        let mut args: Vec<String> = Vec::with_capacity(scrubbed.len() * 2 + 1 + ssh_args.len());
+        for name in &scrubbed {
+            args.push("-u".into());
+            args.push(name.clone());
+        }
+        args.push(ssh.to_string_lossy().into_owned());
+        args.extend(ssh_args);
+        ("/usr/bin/env".into(), args, scrubbed)
+    } else {
+        (ssh.to_string_lossy().into_owned(), ssh_args, scrubbed)
+    }
 }
 
 /// The task attempt a session is started for (docs/remote-runners.md section 6).
@@ -179,14 +208,12 @@ pub struct RunnerService {
 
 static SERVICE: OnceLock<RunnerService> = OnceLock::new();
 
-/// Whether remote runners run on this OS: only on Unix, where their contract
-/// holds (an OpenSSH client, POSIX shell scripts on both ends, unix sockets for
-/// connection sharing, and local paths [`ssh::is_recorded_path`] accepts, which
-/// refuses a backslash). The one owner of the answer: [`RunnerService::status`]
-/// reports it and every entry point that would reach or create a runner is
-/// refused on it. Lift it here if Windows support lands.
+/// Whether remote runners run on this OS: supported on Unix (macOS, Linux) and
+/// Windows via the cross-OS OpenSSH transport helpers. The one owner of the
+/// answer: [`RunnerService::status`] reports it and every entry point that
+/// would reach or create a runner is refused when false.
 pub const fn platform_supported() -> bool {
-    cfg!(unix)
+    cfg!(any(unix, windows))
 }
 
 /// This OS as a person names it, for a refusal that says where it ran.
@@ -617,8 +644,8 @@ impl RunnerService {
         } else {
             Err(refuse(
                 Code::SshUnavailable,
-                "/usr/bin/ssh is not available here, so remote runners cannot be used. They \
-                 work from macOS and Linux.",
+                "OpenSSH (ssh) is not available here, so remote runners cannot be used. Install \
+                 the OpenSSH Client and try again.",
             ))
         }
     }
@@ -634,8 +661,8 @@ impl RunnerService {
         Err(refuse(
             Code::PlatformUnsupported,
             format!(
-                "Remote runners are not supported on {}: they work from Unix-like systems \
-                 such as macOS and Linux. Nothing was sent and nothing was created.",
+                "Remote runners are not supported on {}: they work on macOS, Linux, and Windows. \
+                 Nothing was sent and nothing was created.",
                 os_label()
             ),
         ))
@@ -1147,7 +1174,7 @@ impl RunnerService {
                 "Pinned known_hosts path is not valid UTF-8.",
             )
         })?;
-        if !ssh::is_recorded_path(path_str) {
+        if !ssh::is_valid_local_ssh_path(path_str) {
             return Err(refuse(
                 Code::InvalidConfig,
                 "Pinned known_hosts path contains characters Waylode will not pass to ssh.",
@@ -1220,18 +1247,25 @@ impl RunnerService {
                 "Provisioned ssh_config path is not valid UTF-8.",
             )
         })?;
-        if !ssh::is_recorded_path(path_str) {
+        if !ssh::is_valid_local_ssh_path(path_str) {
             return Err(refuse(
                 Code::InvalidConfig,
                 "Provisioned ssh_config path contains characters Waylode will not pass to ssh.",
             ));
         }
+        let normalized_identity = ssh::normalize_local_ssh_path(&reg.identity_file)
+            .unwrap_or_else(|| reg.identity_file.replace('\\', "/"));
+        let formatted_identity = if normalized_identity.contains(' ') {
+            format!("\"{normalized_identity}\"")
+        } else {
+            normalized_identity
+        };
         let body = format!(
             "Host {alias}\n  HostName {host}\n  User {user}\n  IdentityFile {identity}\n  IdentitiesOnly yes\n",
             alias = reg.alias,
             host = reg.host,
             user = reg.user,
-            identity = reg.identity_file,
+            identity = formatted_identity,
         );
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -2140,15 +2174,13 @@ impl RunnerService {
             TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
             TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
         };
-        let mut args: Vec<String> = Vec::new();
-        // `env -u` for every GITPULSE_* name the terminal sets and every one the
-        // laptop's own environment holds, not a fixed three.
-        for name in ssh::scrubbed_env_names() {
-            args.push("-u".into());
-            args.push(name);
-        }
-        args.push(env.ssh.to_string_lossy().into_owned());
-        args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
+        let ssh_args = ssh::tab_argv(&env, &runner.alias, &remote)?;
+        let (program, args, env_remove) = build_tab_command(
+            &env.ssh,
+            ssh_args,
+            ssh::scrubbed_env_names(),
+            !cfg!(windows),
+        );
         // Where the session runs: the host as it is pinned and resolved now, so
         // an identity minted for this tab says which host it was, not which
         // alias it was reached by.
@@ -2179,8 +2211,9 @@ impl RunnerService {
         };
         Ok(TabSpec {
             repo_path: session.repo_path.clone(),
-            program: "/usr/bin/env".into(),
+            program,
             args,
+            env_remove,
             launcher: session.launcher.clone(),
             mode: session.mode.clone(),
             runner: runner.alias.clone(),
@@ -3412,7 +3445,8 @@ impl RunnerService {
         // Git hands this string to the remote's shell as the program to run,
         // so a path with a space must arrive as one word.
         let receive = format!("--receive-pack={}", sh_quote(&tools.git_receive_pack)?);
-        git_with_timeout(
+        let scrubbed = ssh::scrubbed_env_names();
+        git_with_timeout_scrubbing(
             repo,
             &hardened(&[
                 "-c",
@@ -3432,6 +3466,7 @@ impl RunnerService {
                 "+refs/remotes/*:refs/remotes/*",
             ]),
             TRANSFER_TIMEOUT,
+            &scrubbed,
         )
         .map_err(|error| classify_git_transport(&error.into_message()))?;
         Ok(())

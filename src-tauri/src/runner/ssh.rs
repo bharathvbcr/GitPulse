@@ -61,6 +61,22 @@ pub fn is_recorded_path(text: &str) -> bool {
     transport::is_recorded_path(text)
 }
 
+/// Whether `text` is a valid local SSH filesystem path on Unix or Windows.
+pub fn is_valid_local_ssh_path(text: &str) -> bool {
+    transport::is_valid_local_ssh_path(text)
+}
+
+/// Whether `text` is an absolute local SSH filesystem path on Unix or Windows
+/// with no `..` traversal components.
+pub fn is_absolute_local_ssh_path(text: &str) -> bool {
+    transport::is_absolute_local_ssh_path(text)
+}
+
+/// Validates and normalizes a local SSH filesystem path (`\` -> `/`).
+pub fn normalize_local_ssh_path(text: &str) -> Option<String> {
+    transport::normalize_local_ssh_path(text)
+}
+
 /// Whether `text` can be one word on a remote command line (see
 /// [`transport::is_remote_text`]): anything but empty, over-long or multi-line.
 pub fn is_remote_text(text: &str) -> bool {
@@ -141,7 +157,9 @@ fn control_base(home: Option<PathBuf>, runtime: Option<PathBuf>) -> Option<PathB
 
 fn system_control_dir() -> Result<PathBuf, String> {
     let base = control_base(
-        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from),
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
     )
     .filter(|base| base.is_absolute())
@@ -299,12 +317,32 @@ pub fn git_ssh_command_scrubbing(
     env: &SshEnv,
     scrubbed: &[String],
 ) -> Result<String, RunnerRefusal> {
-    let mut words = vec![ENV_PROGRAM.to_string()];
-    for name in scrubbed {
-        words.push("-u".into());
-        words.push(name.clone());
+    git_ssh_command_for_platform(env, scrubbed, !cfg!(windows))
+}
+
+/// Builds `core.sshCommand`, optionally prefixing `/usr/bin/env -u ...` (Unix)
+/// or invoking `env.ssh` directly (Windows, where the spawned `git` child
+/// process scrubs `scrubbed_env_names()` directly).
+pub(crate) fn git_ssh_command_for_platform(
+    env: &SshEnv,
+    scrubbed: &[String],
+    use_env_wrapper: bool,
+) -> Result<String, RunnerRefusal> {
+    let mut words: Vec<String> = Vec::new();
+    if use_env_wrapper {
+        words.push(ENV_PROGRAM.to_string());
+        for name in scrubbed {
+            words.push("-u".into());
+            words.push(name.clone());
+        }
     }
-    words.push(env.ssh.to_string_lossy().into_owned());
+    let ssh_raw = env.ssh.to_string_lossy();
+    let ssh_word = if use_env_wrapper {
+        ssh_raw.into_owned()
+    } else {
+        transport::normalize_local_ssh_path(&ssh_raw).unwrap_or_else(|| ssh_raw.replace('\\', "/"))
+    };
+    words.push(ssh_word);
     words.extend(common_options(env, true)?);
     words.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
     words.extend(keepalive_args());
@@ -501,7 +539,7 @@ pub fn run(
     if !env.available() {
         return Err(RunnerRefusal::new(
             Code::SshUnavailable,
-            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+            "OpenSSH (ssh) is not available here, so remote runners cannot be used.",
         ));
     }
     let cmd = command(env, argv);
@@ -1134,6 +1172,41 @@ mod tests {
         for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
             assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
         }
+    }
+
+    #[test]
+    fn windows_git_ssh_command_omits_usr_bin_env_and_normalizes_paths() {
+        let win_env = SshEnv {
+            ssh: PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe"),
+            config_file: Some(PathBuf::from(r"C:\Users\Jane Doe\waylode\r-1.ssh_config")),
+            known_hosts_file: Some(PathBuf::from(r"C:\Users\Jane Doe\waylode\r-1.known_hosts")),
+            control_dir: None,
+        };
+        let cmd = git_ssh_command_for_platform(
+            &win_env,
+            &[
+                "GITPULSE_SESSION_TOKEN".into(),
+                "WAYLODE_SESSION_TOKEN".into(),
+            ],
+            false,
+        )
+        .unwrap();
+        assert!(!cmd.contains("/usr/bin/env"), "{cmd}");
+        assert!(!cmd.contains("'-u'"), "{cmd}");
+        assert!(
+            cmd.starts_with("'C:/Windows/System32/OpenSSH/ssh.exe' "),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("'-F' 'C:/Users/Jane Doe/waylode/r-1.ssh_config'"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("'-o' 'UserKnownHostsFile=\"C:/Users/Jane Doe/waylode/r-1.known_hosts\"'"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("'StrictHostKeyChecking=yes'"), "{cmd}");
+        assert!(cmd.contains("'BatchMode=yes'"), "{cmd}");
     }
 }
 

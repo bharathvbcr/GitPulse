@@ -1527,6 +1527,31 @@ pub fn git_with_timeout(
     git_timeout(Some(repo), args, timeout, None)
 }
 
+/// Like [`git_with_timeout`], but removes each environment variable in
+/// `env_remove` from the spawned `git` child process so sensitive laptop
+/// variables never reach a transport helper such as `core.sshCommand`.
+pub fn git_with_timeout_scrubbing(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env_remove: &[String],
+) -> Result<Vec<u8>, CommandError> {
+    let sub = subcommand(args);
+    let (stdout, incomplete) = git_run_inner(
+        Some(repo),
+        args,
+        timeout,
+        None,
+        MAX_OUTPUT_BYTES,
+        false,
+        env_remove,
+    )?;
+    if let Some(reason) = incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    Ok(stdout)
+}
+
 /// Like [`git_with_timeout`], but for repo-less global invocations.
 pub fn git_global_with_timeout(args: &[&str], timeout: Duration) -> Result<Vec<u8>, CommandError> {
     git_timeout(None, args, timeout, None)
@@ -1839,7 +1864,7 @@ fn git_run_capped(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
-    git_run_inner(repo, args, timeout, stdin_bytes, stdout_cap, false)
+    git_run_inner(repo, args, timeout, stdin_bytes, stdout_cap, false, &[])
 }
 
 /// [`git_text`] for a read-only command on a refresh path: identical reads
@@ -1854,6 +1879,7 @@ pub(crate) fn git_text_shared(repo: &Path, args: &[&str]) -> Result<String, Comm
         None,
         MAX_OUTPUT_BYTES,
         true,
+        &[],
     )?;
     if let Some(reason) = incomplete {
         return Err(incomplete_is_failure(sub, reason).into());
@@ -1870,7 +1896,8 @@ pub(crate) fn git_text_capped_shared(
     args: &[&str],
     cap: usize,
 ) -> Result<(String, Option<Incomplete>), CommandError> {
-    let (bytes, incomplete) = git_run_inner(Some(repo), args, DEFAULT_TIMEOUT, None, cap, true)?;
+    let (bytes, incomplete) =
+        git_run_inner(Some(repo), args, DEFAULT_TIMEOUT, None, cap, true, &[])?;
     Ok((text_from_bytes(bytes), incomplete))
 }
 
@@ -1881,6 +1908,7 @@ fn git_run_inner(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
     shared: bool,
+    env_remove: &[String],
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
     if let Some(repo) = repo {
         crate::repository_trust::require_git_safe(repo)?;
@@ -1914,7 +1942,10 @@ fn git_run_inner(
         {
             return Err(read_cancel::cancelled());
         }
-        let cmd = git_command(repo, args);
+        let mut cmd = git_command(repo, args);
+        for name in env_remove {
+            cmd.env_remove(name);
+        }
         let remaining = timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(format!("{label}{TIMEOUT_MARKER}{}s", timeout.as_secs_f64()).into());

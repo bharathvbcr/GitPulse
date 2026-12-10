@@ -4617,6 +4617,10 @@ pub struct SpawnRequest {
     /// Optional runtime isolation specification (`Native` / `Contained` / `Container`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+    /// Environment variable names to remove from the PTY child after Waylode
+    /// applies its own session variables (used by remote SSH runner tabs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_remove: Vec<String>,
 }
 
 /// Writes `payload` to the program on the session's input lane, as the
@@ -4952,6 +4956,7 @@ pub(crate) fn spawn_at_with_isolation(
         child_title,
         token_hash_hex: Some(token_hash_hex),
         isolation,
+        env_remove: hints.env_remove,
     };
     let ledger = (
         request
@@ -5118,6 +5123,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         child_title,
         token_hash_hex,
         isolation,
+        env_remove,
     } = request;
     if !is_session_id(&session_id) {
         return Err("Invalid terminal session id".into());
@@ -5490,6 +5496,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+    }
+    for name in &env_remove {
+        cmd.env_remove(name);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
@@ -9379,6 +9388,7 @@ mod tests {
                 child_title: None,
                 token_hash_hex: None,
                 isolation: None,
+                env_remove: Vec::new(),
             },
             sink,
             events,
@@ -9648,6 +9658,7 @@ mod tests {
                 child_title: None,
                 token_hash_hex: None,
                 isolation: None,
+                env_remove: Vec::new(),
             },
             sink,
             events,

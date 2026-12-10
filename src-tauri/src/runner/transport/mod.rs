@@ -289,6 +289,50 @@ pub fn scrubbed_env_names_from(vars: impl IntoIterator<Item = std::ffi::OsString
     names.into_iter().collect()
 }
 
+/// Validates and normalizes a local SSH filesystem path (`known_hosts`,
+/// `config_file`, `identity_file`) across Unix and Windows.
+///
+/// Accepts Unix paths and Windows drive-letter paths (including spaces),
+/// rejects UNC shares (`\\server\share`), verbatim prefixes (`\\?\...`), bare
+/// backslashes, quotes, NUL, CR, LF, control characters, and shell
+/// metacharacters, and normalizes Windows `\` separators to `/` for OpenSSH
+/// options and `core.sshCommand`.
+pub fn normalize_local_ssh_path(text: &str) -> Option<String> {
+    if text.is_empty()
+        || text.len() > 4096
+        || text.starts_with(r"\\")
+        || text == r"\"
+        || text
+            .chars()
+            .any(|c| matches!(c, '"' | '\'' | '\n' | '\r' | '\0') || c.is_control())
+    {
+        return None;
+    }
+    let normalized = text.replace('\\', "/");
+    is_recorded_path(&normalized).then_some(normalized)
+}
+
+/// Whether `text` is a valid local SSH filesystem path on Unix or Windows.
+pub fn is_valid_local_ssh_path(text: &str) -> bool {
+    normalize_local_ssh_path(text).is_some()
+}
+
+/// Whether `text` is an absolute local SSH filesystem path on Unix (`/…`) or
+/// Windows (`C:\…` / `C:/…`) with no `..` traversal components.
+pub fn is_absolute_local_ssh_path(text: &str) -> bool {
+    let Some(normalized) = normalize_local_ssh_path(text) else {
+        return false;
+    };
+    if normalized.split('/').any(|part| part == "..") {
+        return false;
+    }
+    let bytes = normalized.as_bytes();
+    let is_unix_abs = normalized.starts_with('/') && !normalized.starts_with("//");
+    let is_windows_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/';
+    is_unix_abs || is_windows_abs
+}
+
 /// Validates and quotes a pinned `known_hosts` path for OpenSSH's `-o
 /// UserKnownHostsFile="<path>"` option.
 pub fn format_known_hosts_option(known_hosts: &Path) -> Result<String, RunnerRefusal> {
@@ -298,18 +342,13 @@ pub fn format_known_hosts_option(known_hosts: &Path) -> Result<String, RunnerRef
             "Pinned known_hosts path is not valid UTF-8.",
         )
     })?;
-    if path_str.is_empty()
-        || path_str
-            .chars()
-            .any(|c| matches!(c, '"' | '\'' | '\n' | '\r' | '\0') || c.is_control())
-        || !is_recorded_path(path_str)
-    {
-        return Err(RunnerRefusal::new(
+    let normalized = normalize_local_ssh_path(path_str).ok_or_else(|| {
+        RunnerRefusal::new(
             Code::InvalidConfig,
             "Pinned known_hosts path contains characters Waylode will not pass to ssh.",
-        ));
-    }
-    Ok(format!("UserKnownHostsFile=\"{path_str}\""))
+        )
+    })?;
+    Ok(format!("UserKnownHostsFile=\"{normalized}\""))
 }
 
 /// Builds the common hardened OpenSSH option prefix shared across runner and
@@ -322,8 +361,10 @@ pub fn build_common_options(
 ) -> Result<Vec<String>, RunnerRefusal> {
     let mut args: Vec<String> = Vec::new();
     if let Some(config) = config_file {
+        let raw = config.to_string_lossy();
+        let normalized = normalize_local_ssh_path(&raw).unwrap_or_else(|| raw.into_owned());
         args.push("-F".into());
-        args.push(config.to_string_lossy().into_owned());
+        args.push(normalized);
     }
     if let Some(known_hosts) = known_hosts_file {
         args.push("-o".into());
@@ -902,5 +943,75 @@ mod tests {
             assert!(!is_recorded_path(bad), "{bad:?}");
             assert!(!crate::runner::ssh::is_recorded_path(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn local_ssh_path_helpers_accept_and_normalize_windows_paths_while_rejecting_unsafe_chars() {
+        assert_eq!(
+            normalize_local_ssh_path(r"C:\Users\Jane Doe\.ssh\known_hosts").as_deref(),
+            Some("C:/Users/Jane Doe/.ssh/known_hosts")
+        );
+        assert_eq!(
+            format_known_hosts_option(Path::new(r"C:\Users\Jane Doe\.ssh\known_hosts")).unwrap(),
+            "UserKnownHostsFile=\"C:/Users/Jane Doe/.ssh/known_hosts\""
+        );
+        assert!(is_absolute_local_ssh_path(
+            r"C:\Users\Jane Doe\.ssh\id_ed25519"
+        ));
+        assert!(is_absolute_local_ssh_path("D:/keys/id_ed25519"));
+        assert!(is_absolute_local_ssh_path("/Users/a/.ssh/id_ed25519"));
+
+        for bad in [
+            "",
+            r"\",
+            r"\\?\C:\Users\a\known_hosts",
+            r"\\server\share\known_hosts",
+            r#"C:\Users\a"b\known_hosts"#,
+            r"C:\Users\a'b\known_hosts",
+            "C:\\Users\\a\nb\\known_hosts",
+            "C:\\Users\\a\rb\\known_hosts",
+            "C:\\Users\\a\0b\\known_hosts",
+            r"C:\Users\a;b\known_hosts",
+            r"C:\Users\a$b\known_hosts",
+        ] {
+            assert!(!is_valid_local_ssh_path(bad), "{bad:?}");
+            assert!(!is_absolute_local_ssh_path(bad), "{bad:?}");
+            assert!(
+                format_known_hosts_option(Path::new(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+
+        // Relative paths and `..` traversal are rejected by is_absolute_local_ssh_path.
+        for non_abs in [
+            "relative/path",
+            r"C:relative\path",
+            r"C:\Users\..\secret\id_ed25519",
+            "/Users/../secret/id_ed25519",
+            "//server/share/id_ed25519",
+        ] {
+            assert!(!is_absolute_local_ssh_path(non_abs), "{non_abs:?}");
+        }
+
+        // build_common_options normalizes both -F and UserKnownHostsFile on Windows paths.
+        let opts = build_common_options(
+            Some(Path::new(r"C:\Users\Jane Doe\waylode\r-1.ssh_config")),
+            Some(Path::new(r"C:\Users\Jane Doe\waylode\r-1.known_hosts")),
+            None,
+            DEFAULT_CONTROL_PERSIST_SECS,
+        )
+        .unwrap();
+        assert!(
+            opts.windows(2)
+                .any(|w| w[0] == "-F" && w[1] == "C:/Users/Jane Doe/waylode/r-1.ssh_config"),
+            "{opts:?}"
+        );
+        assert!(
+            opts.windows(2).any(|w| {
+                w[0] == "-o"
+                    && w[1] == "UserKnownHostsFile=\"C:/Users/Jane Doe/waylode/r-1.known_hosts\""
+            }),
+            "{opts:?}"
+        );
     }
 }

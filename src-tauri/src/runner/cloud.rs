@@ -34,7 +34,7 @@
 use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Registration, Teardown};
 use super::registry;
 use super::service::plain;
-use super::ssh::{is_recorded_path, validate_alias};
+use super::ssh::{is_absolute_local_ssh_path, validate_alias};
 use crate::engine::process::run_bounded_capped;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -176,10 +176,7 @@ impl CloudConfig {
             return bad("the region is not a region name such as us-east-1");
         }
         if let Some(identity_file) = &self.identity_file {
-            if !identity_file.starts_with('/')
-                || !is_recorded_path(identity_file)
-                || identity_file.split('/').any(|part| part == "..")
-            {
+            if !is_absolute_local_ssh_path(identity_file) {
                 return bad("the identity file must be an absolute path of plain characters");
             }
         }

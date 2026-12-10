@@ -18,7 +18,7 @@
 
 use super::bundle::is_hex_oid;
 use super::provision::BudgetCapConfig;
-use super::ssh::{is_recorded_path, is_remote_text};
+use super::ssh::{is_remote_text, is_valid_local_ssh_path};
 use super::types::RunnerProbe;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -480,9 +480,11 @@ fn validate_session(session: &Session) -> Result<(), Unusable> {
 fn validate_ssh(ssh: &SshRef) -> Result<(), Unusable> {
     match (&ssh.config, &ssh.config_file, &ssh.known_hosts_file) {
         (Some(config), None, None) if config == "user" => Ok(()),
-        (Some(config), None, Some(known)) if config == "user" && is_recorded_path(known) => Ok(()),
+        (Some(config), None, Some(known)) if config == "user" && is_valid_local_ssh_path(known) => {
+            Ok(())
+        }
         (None, Some(config), Some(known))
-            if is_recorded_path(config) && is_recorded_path(known) =>
+            if is_valid_local_ssh_path(config) && is_valid_local_ssh_path(known) =>
         {
             Ok(())
         }
