@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalSession, {
   MAX_CROSS_REPO_PROBES,
@@ -9,9 +10,22 @@ import TerminalSession, {
   hexColor,
   isTranslucentHexColor,
   probeTerminalLinkTarget,
+  readRetainedOutput,
+  restoreEndedScrollback,
   shouldRefit,
 } from "./TerminalSession.svelte";
 import type { ResolvedPathTarget } from "../files/explorerFolder";
+import {
+  clipEndedTail,
+  endedTail,
+  releaseEndedScrollback,
+  rememberEndedTail,
+  resetEndedTails,
+} from "../terminal/endedBuffer";
+import {
+  createScrollbackSnapshots,
+  scrollbackSnapshots,
+} from "../terminal/scrollbackSnapshot";
 
 /**
  * These contracts moved here with the PTY itself when tabs arrived: they were
@@ -151,13 +165,10 @@ describe("TerminalSession PTY contracts", () => {
     const onceGuard = source.indexOf("if (endedReleased) return;");
     expect(onceGuard).toBeGreaterThan(-1);
     expect(onceGuard).toBeLessThan(source.indexOf(releaseCall));
-    // The trim keeps the last screen. Replaying the tail on top of it would
-    // duplicate the transcript, so the write is gated on an empty viewport.
-    expect(source).toContain("if (retainedOutput().trim()) return;");
-    // A restart or resume reset the screen before `exited` went false; the
-    // ended tail must not be written into the new session.
-    expect(source).toContain("if (!exited) { forgetEndedTail(id); return; }");
-    expect(source).toContain('current.write(tail.replace(/\\r?\\n/g, "\\r\\n"))');
+    // On return, restoration resets the trimmed viewport before replaying the
+    // saved snapshot or plain-text tail instead of bailing on a non-empty viewport.
+    expect(source).not.toContain("if (retainedOutput().trim()) return;");
+    expect(source).toContain("restoreEndedScrollback(current, id, exited);");
   });
 
   it("applies the Option-as-Meta setting to live sessions", () => {
@@ -954,5 +965,239 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+const requireFromHere = createRequire(import.meta.url);
+const { Terminal: HeadlessTerminal } = requireFromHere("@xterm/xterm") as {
+  Terminal: new (options: { cols: number; rows: number; scrollback: number; allowProposedApi: boolean }) => {
+    options: { scrollback?: number };
+    rows: number;
+    buffer: {
+      active: {
+        length: number;
+        getLine(y: number): {
+          isWrapped?: boolean;
+          translateToString(trimRight?: boolean): string;
+          getCell(x: number): {
+            getChars(): string;
+            getFgColor(): number;
+            isFgPalette(): boolean;
+          } | undefined;
+        } | undefined;
+      };
+    };
+    loadAddon(addon: unknown): void;
+    write(data: string, callback?: () => void): void;
+    reset(): void;
+    dispose(): void;
+  };
+};
+const { SerializeAddon: HeadlessSerializeAddon } = requireFromHere("@xterm/addon-serialize") as {
+  SerializeAddon: new () => { serialize(): string };
+};
+
+describe("TerminalSession ended scrollback snapshot restore", () => {
+  const touchedIds: string[] = [];
+
+  afterEach(() => {
+    resetEndedTails();
+    for (const id of touchedIds.splice(0)) scrollbackSnapshots.forget(id);
+  });
+
+  function writeAsync(term: { write(data: string, cb?: () => void): void }, data: string): Promise<void> {
+    return new Promise((resolve) => term.write(data, resolve));
+  }
+
+  function buildColoredSessionOutput(lineCount = 30): string {
+    const rows: string[] = [];
+    for (let i = 1; i <= lineCount; i += 1) {
+      rows.push(`\u001b[32mline-${i}\u001b[0m build step ${i}`);
+    }
+    return `${rows.join("\r\n")}\r\n\r\n\u001b[2m[session closed — exit 0]\u001b[0m\r\n`;
+  }
+
+  it("resets the trimmed viewport and replays the visual ANSI snapshot on return without duplicating lines", async () => {
+    const id = "ended-visual-restore";
+    touchedIds.push(id);
+    const term = new HeadlessTerminal({ cols: 80, rows: 10, scrollback: 1000, allowProposedApi: true });
+    const serializeAddon = new HeadlessSerializeAddon();
+    term.loadAddon(serializeAddon);
+
+    try {
+      await writeAsync(term, buildColoredSessionOutput(30));
+      const fullBefore = readRetainedOutput(term.buffer.active);
+      expect(fullBefore).toContain("line-1 build step 1");
+      expect(fullBefore).toContain("[session closed — exit 0]");
+
+      // Hide: capture visual snapshot + plain-text tail, then release scrollback.
+      expect(scrollbackSnapshots.capture(id, () => serializeAddon.serialize())).toBe(true);
+      rememberEndedTail(id, clipEndedTail(fullBefore));
+      releaseEndedScrollback(term, 1000);
+
+      const trimmed = readRetainedOutput(term.buffer.active);
+      expect(trimmed).not.toContain("line-1 build step 1");
+      expect(trimmed).toContain("[session closed — exit 0]");
+
+      // Return: reset and replay visual snapshot.
+      let result: string | null = null;
+      await new Promise<void>((resolve) => {
+        result = restoreEndedScrollback(term, id, true, { onComplete: resolve });
+      });
+      expect(result).toBe("visual");
+      expect(scrollbackSnapshots.peek(id)).toBeNull();
+
+      const restored = readRetainedOutput(term.buffer.active);
+      expect(restored).toBe(fullBefore);
+      // No duplicated exit banner or viewport lines.
+      expect(restored.match(/\[session closed — exit 0\]/g)?.length).toBe(1);
+      expect(restored.match(/line-30 build step 30/g)?.length).toBe(1);
+
+      // ANSI SGR green (palette index 2) is preserved on the earliest restored line.
+      const firstCell = term.buffer.active.getLine(0)?.getCell(0);
+      expect(firstCell?.getChars()).toBe("l");
+      expect(firstCell?.isFgPalette()).toBe(true);
+      expect(firstCell?.getFgColor()).toBe(2);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("preserves identical scrollback across repeated hide/return cycles without degradation", async () => {
+    const id = "ended-repeated-cycles";
+    touchedIds.push(id);
+    const term = new HeadlessTerminal({ cols: 80, rows: 10, scrollback: 1000, allowProposedApi: true });
+    const serializeAddon = new HeadlessSerializeAddon();
+    term.loadAddon(serializeAddon);
+
+    try {
+      await writeAsync(term, buildColoredSessionOutput(25));
+      const expected = readRetainedOutput(term.buffer.active);
+
+      for (let cycle = 0; cycle < 3; cycle += 1) {
+        expect(scrollbackSnapshots.capture(id, () => serializeAddon.serialize())).toBe(true);
+        rememberEndedTail(id, clipEndedTail(readRetainedOutput(term.buffer.active)));
+        releaseEndedScrollback(term, 1000);
+
+        await new Promise<void>((resolve) => {
+          const outcome = restoreEndedScrollback(term, id, true, { onComplete: resolve });
+          expect(outcome).toBe("visual");
+        });
+        expect(readRetainedOutput(term.buffer.active)).toBe(expected);
+      }
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("falls back to the CRLF-normalized plain-text tail when the visual snapshot was evicted", async () => {
+    const id = "ended-tail-fallback";
+    touchedIds.push(id);
+    const term = new HeadlessTerminal({ cols: 80, rows: 10, scrollback: 1000, allowProposedApi: true });
+
+    try {
+      await writeAsync(term, buildColoredSessionOutput(24));
+      const fullBefore = readRetainedOutput(term.buffer.active);
+
+      // Only plain-text tail exists (simulating visual snapshot eviction).
+      rememberEndedTail(id, clipEndedTail(fullBefore));
+      releaseEndedScrollback(term, 1000);
+      expect(readRetainedOutput(term.buffer.active)).not.toContain("line-1 build step 1");
+
+      let result: string | null = null;
+      await new Promise<void>((resolve) => {
+        result = restoreEndedScrollback(term, id, true, { onComplete: resolve });
+      });
+      expect(result).toBe("tail");
+
+      const restored = readRetainedOutput(term.buffer.active);
+      expect(restored).toBe(fullBefore);
+      expect(restored.match(/\[session closed — exit 0\]/g)?.length).toBe(1);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("skips buffer reset and keeps the last viewport screen when both caches evicted the tab", async () => {
+    const id = "ended-both-evicted";
+    touchedIds.push(id);
+    const term = new HeadlessTerminal({ cols: 80, rows: 10, scrollback: 1000, allowProposedApi: true });
+
+    try {
+      await writeAsync(term, buildColoredSessionOutput(24));
+      releaseEndedScrollback(term, 1000);
+      const keptViewport = readRetainedOutput(term.buffer.active);
+      expect(keptViewport).toContain("[session closed — exit 0]");
+
+      let resetCalled = false;
+      const originalReset = term.reset.bind(term);
+      term.reset = () => {
+        resetCalled = true;
+        originalReset();
+      };
+
+      const result = restoreEndedScrollback(term, id, true);
+      expect(result).toBe("kept");
+      expect(resetCalled).toBe(false);
+      expect(readRetainedOutput(term.buffer.active)).toBe(keptViewport);
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("forgets both caches and never replays stale output when the session restarted or resumed", async () => {
+    const id = "ended-restarted-session";
+    touchedIds.push(id);
+    const term = new HeadlessTerminal({ cols: 80, rows: 10, scrollback: 1000, allowProposedApi: true });
+    const serializeAddon = new HeadlessSerializeAddon();
+    term.loadAddon(serializeAddon);
+
+    try {
+      await writeAsync(term, buildColoredSessionOutput(20));
+      expect(scrollbackSnapshots.capture(id, () => serializeAddon.serialize())).toBe(true);
+      rememberEndedTail(id, clipEndedTail(readRetainedOutput(term.buffer.active)));
+      releaseEndedScrollback(term, 1000);
+
+      // Restart cleared the buffer and started a new live session.
+      term.reset();
+      await writeAsync(term, "fresh live session prompt\r\n");
+
+      const result = restoreEndedScrollback(term, id, false);
+      expect(result).toBe("discarded");
+      expect(scrollbackSnapshots.peek(id)).toBeNull();
+      expect(endedTail(id)).toBeUndefined();
+      expect(readRetainedOutput(term.buffer.active)).toBe("fresh live session prompt");
+    } finally {
+      term.dispose();
+    }
+  });
+
+  it("does not discard a stored visual snapshot if restoration aborts before writing", () => {
+    const store = createScrollbackSnapshots();
+    expect(store.capture("tab-abort", () => "\u001b[32mkept\u001b[0m\r\n")).toBe(true);
+
+    expect(() =>
+      restoreEndedScrollback(
+        {
+          reset() {
+            throw new Error("terminal disposed mid-restore");
+          },
+          write() {
+            throw new Error("should not reach write");
+          },
+        },
+        "tab-abort",
+        true,
+        {
+          peekVisual: (key: string) => store.peek(key),
+          takeVisual: (key: string) => store.take(key),
+          forgetVisual: (key: string) => store.forget(key),
+          readTail: () => undefined,
+          forgetTail: () => {},
+        },
+      ),
+    ).toThrow("terminal disposed mid-restore");
+
+    expect(store.peek("tab-abort")).toBe("\u001b[32mkept\u001b[0m\r\n");
   });
 });
