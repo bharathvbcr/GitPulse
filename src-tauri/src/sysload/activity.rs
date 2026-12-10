@@ -628,6 +628,227 @@ pub fn park_session(
     )
 }
 
+/// Live snapshot of every precondition required to auto-park one detached
+/// agent session.
+#[derive(Debug, Clone)]
+pub struct AutoParkCandidate {
+    pub session: IdleSession,
+    pub detached: bool,
+    pub ending: bool,
+    pub protected: bool,
+    pub holds_lease: bool,
+    pub lease_unreadable: bool,
+    pub repo: String,
+}
+
+/// Checks whether `candidate` satisfies every safety precondition for automated
+/// parking at `min_idle_ms`. Any missing or failed check refuses (fail closed).
+pub fn auto_park_ready(candidate: &AutoParkCandidate, min_idle_ms: u64) -> Result<(), String> {
+    if candidate.session.terminal_session.is_none() {
+        return Err("observed session is not owned by Waylode".into());
+    }
+    if candidate.ending {
+        return Err("session is already ending".into());
+    }
+    if !candidate.detached {
+        return Err("session is attached to a tab".into());
+    }
+    if candidate.protected {
+        return Err("session is protected".into());
+    }
+    if candidate.lease_unreadable {
+        return Err("build-lease state is unreadable".into());
+    }
+    if candidate.holds_lease {
+        return Err("session holds or waits for a build slot".into());
+    }
+    if let Some(why) = &candidate.session.park_blocked {
+        return Err(format!("session cannot be parked: {why}"));
+    }
+    match &candidate.session.activity {
+        SessionActivity::Idle { since_ms, .. } if *since_ms >= min_idle_ms => Ok(()),
+        SessionActivity::Idle { since_ms, .. } => Err(format!(
+            "session has been idle for {} s, under the {} s set for parking",
+            since_ms / 1000,
+            min_idle_ms / 1000
+        )),
+        SessionActivity::Busy { why } => Err(format!("session is busy: {why}")),
+        SessionActivity::Unknown { why } => Err(format!("session activity is unknown: {why}")),
+    }
+}
+
+/// Evaluates and auto-parks one candidate session with double-checked
+/// preconditions: checks initial state, immediately re-verifies every
+/// precondition before acting, and aborts without calling `act` if any
+/// precondition changed (such as re-attaching, toggling protection, or
+/// disabling `auto_park_detached`).
+pub fn auto_park_one(
+    enabled: impl Fn() -> bool,
+    check: impl Fn() -> Result<AutoParkCandidate, String>,
+    act: impl FnOnce(&AutoParkCandidate) -> Result<(), String>,
+    min_idle_ms: u64,
+) -> Result<bool, String> {
+    if !enabled() {
+        return Ok(false);
+    }
+    let first = check()?;
+    if auto_park_ready(&first, min_idle_ms).is_err() {
+        return Ok(false);
+    }
+    // Immediate TOCTOU re-verification before marking parked or closing.
+    if !enabled() {
+        return Ok(false);
+    }
+    let now = check()?;
+    if auto_park_ready(&now, min_idle_ms).is_err() {
+        return Ok(false);
+    }
+    act(&now)?;
+    Ok(true)
+}
+
+fn candidate_for_session(
+    state: &crate::terminal::TerminalSessions,
+    session_id: &str,
+) -> Result<AutoParkCandidate, String> {
+    let rep = report(state);
+    if let Some(err) = rep.error {
+        return Err(err);
+    }
+    let session = rep
+        .sessions
+        .into_iter()
+        .find(|s| s.terminal_session.as_deref() == Some(session_id))
+        .ok_or_else(|| "that session is not running any more".to_string())?;
+    let listed = crate::terminal::list_sessions(state)?;
+    let listing = listed
+        .into_iter()
+        .find(|l| l.id == session_id)
+        .ok_or_else(|| "that terminal is no longer listed".to_string())?;
+    let (held_leases, lease_unreadable) = lease_sessions();
+    let protected = listing.protected || state.session_ledger().is_protected(session_id);
+    Ok(AutoParkCandidate {
+        session,
+        detached: listing.detached,
+        ending: listing.ending,
+        protected,
+        holds_lease: held_leases.iter().any(|h| h == session_id),
+        lease_unreadable,
+        repo: listing.repo,
+    })
+}
+
+/// Evaluates all detached idle agent sessions and automatically parks those
+/// that satisfy every safety precondition when `host_load_idle.auto_park_detached`
+/// is enabled. Returns the number of sessions parked.
+pub fn auto_park_detached_sessions(state: &crate::terminal::TerminalSessions) -> usize {
+    let settings = crate::tool_config::host_load_idle();
+    if !settings.auto_park_detached {
+        return 0;
+    }
+    let min_idle_ms = settings.park_after_s.saturating_mul(1000);
+    let initial = report(state);
+    if initial.error.is_some() {
+        return 0;
+    }
+    let Ok(listed) = crate::terminal::list_sessions(state) else {
+        return 0;
+    };
+    let (held_leases, lease_unreadable) = lease_sessions();
+    if lease_unreadable {
+        return 0;
+    }
+
+    let mut candidate_ids = Vec::new();
+    for session in initial.sessions {
+        let Some(session_id) = session.terminal_session.clone() else {
+            continue;
+        };
+        let Some(listing) = listed.iter().find(|l| l.id == session_id) else {
+            continue;
+        };
+        let protected = listing.protected || state.session_ledger().is_protected(&session_id);
+        let candidate = AutoParkCandidate {
+            session,
+            detached: listing.detached,
+            ending: listing.ending,
+            protected,
+            holds_lease: held_leases.iter().any(|h| h == &session_id),
+            lease_unreadable,
+            repo: listing.repo.clone(),
+        };
+        if auto_park_ready(&candidate, min_idle_ms).is_ok() {
+            candidate_ids.push(session_id);
+        }
+    }
+
+    let mut parked_count = 0usize;
+    for session_id in candidate_ids {
+        let current_settings = crate::tool_config::host_load_idle();
+        if !current_settings.auto_park_detached {
+            break;
+        }
+        let current_min_idle_ms = current_settings.park_after_s.saturating_mul(1000);
+        let result = auto_park_one(
+            || crate::tool_config::host_load_idle().auto_park_detached,
+            || candidate_for_session(state, &session_id),
+            |seen| {
+                let ledger = state.session_ledger();
+                let (marked, close_error) = close_parked(
+                    || match crate::terminal::kill_session(
+                        state,
+                        &session_id,
+                        crate::terminal::KillOrigin::LoadGovernor,
+                    )? {
+                        crate::terminal::KillOutcome::Killed => Ok(()),
+                        crate::terminal::KillOutcome::SkippedProtected => {
+                            Err(crate::terminal::lifecycle::skipped_protected_message(
+                                &session_id,
+                                crate::terminal::KillOrigin::LoadGovernor,
+                            ))
+                        }
+                    },
+                    || ledger.mark_parked(&session_id),
+                );
+                ledger.record_lifecycle(
+                    "auto_park",
+                    serde_json::json!({
+                        "session_id": session_id,
+                        "origin": crate::terminal::KillOrigin::LoadGovernor,
+                        "marked": marked,
+                        "error": close_error,
+                    }),
+                );
+                let _ = crate::ledger::record(crate::ledger::Draft {
+                    repo_path: seen.repo.clone(),
+                    worktree_path: seen.session.cwd.clone(),
+                    actor_kind: Some(crate::ledger::ActorKind::System),
+                    session_id: Some(session_id.clone()),
+                    action: "host_load.auto_park".to_string(),
+                    object: Some(session_id.clone()),
+                    outcome: Some(if close_error.is_none() {
+                        crate::ledger::Outcome::Ok
+                    } else {
+                        crate::ledger::Outcome::Failed
+                    }),
+                    ..Default::default()
+                });
+                log::info!(
+                    target: "host_load",
+                    "auto-parked detached idle {} session '{session_id}' (marked={marked}, error={close_error:?})",
+                    seen.session.kind.name()
+                );
+                Ok(())
+            },
+            current_min_idle_ms,
+        );
+        if matches!(result, Ok(true)) {
+            parked_count += 1;
+        }
+    }
+    parked_count
+}
+
 #[cfg(test)]
 #[path = "activity_tests.rs"]
 mod tests;

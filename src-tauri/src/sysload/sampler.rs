@@ -36,6 +36,10 @@ use std::time::{Duration, Instant};
 /// retain ample margin under `STALE_RECENT_MS`.
 pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
+/// How often the elected writer evaluates opt-in detached auto-parking on a
+/// background worker thread (never blocking the sampler tick).
+const AUTO_PARK_EVAL_EVERY: Duration = Duration::from_secs(30);
+
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
@@ -435,6 +439,10 @@ pub struct SamplerOptions {
     /// sampler a test or the soak starts must never stop or slow the agents
     /// running on the machine. Only [`start_app`] sets it.
     pub(crate) relief: Option<Box<dyn Fn() -> super::relief::Relief + Send>>,
+    /// Periodic opt-in auto-parking hook for detached idle agent sessions,
+    /// dispatched off the sampler tick when `host_load_idle.auto_park_detached`
+    /// is enabled. `None` by default so test/soak samplers never close sessions.
+    pub auto_park: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl SamplerOptions {
@@ -462,6 +470,7 @@ impl SamplerOptions {
             sensor_factory: None,
             watch_webcontent: false,
             relief: None,
+            auto_park: None,
         }
     }
 }
@@ -892,6 +901,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut drops_seen: u64 = 0;
     let mut last_drop: Option<Instant> = None;
     let mut last_webcontent: Option<Instant> = None;
+    let mut last_auto_park: Option<Instant> = None;
+    let auto_park_in_flight = Arc::new(AtomicBool::new(false));
     *shared
         .previous_boot
         .lock()
@@ -1117,6 +1128,44 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             relief.tick(Instant::now(), input, refuses, &|| {
                 scanner.relief_table(me_pid)
             });
+        }
+
+        // Non-blocking periodic auto-parking evaluation for detached idle agent
+        // sessions when explicitly opted in via `host_load_idle.auto_park_detached`.
+        if enabled && writer.is_some() {
+            if let Some(hook) = options.auto_park.as_ref() {
+                let due = last_auto_park.is_none_or(|at| at.elapsed() >= AUTO_PARK_EVAL_EVERY);
+                if due
+                    && crate::tool_config::host_load_idle().auto_park_detached
+                    && auto_park_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    last_auto_park = Some(Instant::now());
+                    let hook = hook.clone();
+                    let in_flight = auto_park_in_flight.clone();
+                    if let Err(error) = crate::supervisor::spawn_one_of_many(
+                        "host-load-auto-park",
+                        "host load auto-park",
+                        move || {
+                            struct Clear<'a>(&'a AtomicBool);
+                            impl Drop for Clear<'_> {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::Release);
+                                }
+                            }
+                            let _clear = Clear(&in_flight);
+                            hook();
+                        },
+                    ) {
+                        auto_park_in_flight.store(false, Ordering::Release);
+                        log::debug!(
+                            target: "host_load",
+                            "auto-park evaluation skipped: {error}"
+                        );
+                    }
+                }
+            }
         }
 
         // One record every fifth tick (10 s), from the elected writer only.

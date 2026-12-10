@@ -156,7 +156,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 /// logs why and runs without one; Health then reports the sensor dead.
 #[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    use tauri::Emitter as _;
+    use tauri::{Emitter as _, Manager as _};
     let Some(dir) = tool_config::default_config_dir() else {
         log::warn!(target: "host_load", "no per-user config directory; the host-load sampler is not running");
         return;
@@ -166,6 +166,16 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.govern_launches = Box::new(|| tool_config::host_load_settings().govern_launches);
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
+    if let Some(terminals) = app.try_state::<terminal::TerminalSessions>() {
+        let sessions = terminals.inner().clone();
+        let ledger_app = app.clone();
+        options.auto_park = Some(std::sync::Arc::new(move || {
+            let parked = sysload::activity::auto_park_detached_sessions(&sessions);
+            if parked > 0 {
+                sessions.session_ledger().emit_view(&ledger_app);
+            }
+        }));
+    }
     let emitter = app.clone();
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
@@ -505,6 +515,7 @@ pub fn run() {
                         }
                         if terminals.backend() == "host" {
                             terminals.reconcile_session_ledger();
+                            terminal::sync_protected_sessions(&terminals);
                             // Always, whether it completed or not: the ledger
                             // opened unreconciled, so a window that read it
                             // before now shows "could not check" until it is

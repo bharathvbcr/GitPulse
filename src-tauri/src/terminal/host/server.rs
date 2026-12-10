@@ -21,7 +21,7 @@ use crate::terminal::{
     TranscriptRead,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -47,6 +47,11 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
+/// The default TTL before `waylode-ptyd` reaps a detached, provably idle plain
+/// shell (unprotected, `busy == Some(false)`, `jobs == Some(false)`).
+pub const DEFAULT_DETACHED_SHELL_TTL: Duration = Duration::from_secs(300);
+/// Upper bound on how often the host sweeps for detached idle plain shells.
+const MAX_REAP_SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
@@ -57,6 +62,9 @@ pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
     pub dir: PathBuf,
     pub idle_exit: Duration,
+    /// How long a detached plain shell must remain idle and quiet before
+    /// `waylode-ptyd` reaps it.
+    pub detached_shell_ttl: Duration,
     /// When set, counts every time the accept loop wakes, so a test can say
     /// what an idle host costs. The binary passes `None`.
     pub wakeups: Option<Arc<AtomicU64>>,
@@ -392,11 +400,33 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// Protected session ids mirrored from the app's session ledger. Persisted
+    /// across disconnects so the detached idle shell reaper never closes a
+    /// protected session.
+    protected: Mutex<HashSet<String>>,
+    /// Guards against overlapping detached-shell reap sweeps on the control pool.
+    reap_in_flight: AtomicBool,
 }
 
 impl Host {
     fn session_count(&self) -> usize {
         self.engine.lock_sessions().len()
+    }
+
+    fn is_protected(&self, session_id: &str) -> bool {
+        self.protected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session_id)
+    }
+
+    fn set_protected(&self, sessions: &[String]) {
+        let mut guard = self
+            .protected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+        guard.extend(sessions.iter().cloned());
     }
 
     fn sink(&self) -> OutputSink {
@@ -553,6 +583,7 @@ impl Host {
             | Request::Resize { .. }
             | Request::Ack { .. }
             | Request::Background { .. }
+            | Request::Protected { .. }
             | Request::Limit { .. }
             | Request::Stall { .. } => Err("not a control request".into()),
         }
@@ -579,6 +610,10 @@ impl Host {
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
+                conn.reply(id, json(()));
+            }
+            Request::Protected { sessions } => {
+                self.set_protected(&sessions);
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
@@ -929,6 +964,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        protected: Mutex::default(),
+        reap_in_flight: AtomicBool::new(false),
     });
     if install_shutdown_hook {
         let host = host.clone();
@@ -954,6 +991,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         since: Some(Instant::now()),
         visits_seen: 0,
     };
+    let reap_ttl = config.detached_shell_ttl;
+    let reap_sweep_every = (reap_ttl / 2)
+        .max(Duration::from_millis(50))
+        .min(MAX_REAP_SWEEP_EVERY);
+    let mut last_reap_sweep = Instant::now();
     let code = loop {
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::Relaxed);
@@ -961,6 +1003,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         if host.retire.load(Ordering::Acquire) {
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
+        }
+        if !reap_ttl.is_zero()
+            && host.session_count() > 0
+            && last_reap_sweep.elapsed() >= reap_sweep_every
+        {
+            last_reap_sweep = Instant::now();
+            spawn_detached_shell_reap(&host, reap_ttl);
         }
         let idle = host.link.is_idle() && host.session_count() == 0;
         let idle_for = clock.look(
@@ -972,7 +1021,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
             break exit_code::IDLE;
         }
-        let wait = accept_wait(idle_for, config.idle_exit);
+        let wait = if idle_for.is_none() && !reap_ttl.is_zero() && host.session_count() > 0 {
+            accept_wait(idle_for, config.idle_exit).min(reap_sweep_every)
+        } else {
+            accept_wait(idle_for, config.idle_exit)
+        };
         let ready = crate::local_socket::wait_readable_or_woken_within(
             listener.as_raw_fd(),
             host.wake.reader_fd(),
@@ -1024,6 +1077,95 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // while the lock is held.
     let _ = std::fs::remove_file(&socket);
     code
+}
+
+/// Schedules a non-blocking detached idle plain-shell reap sweep on the host's
+/// control pool so the accept loop never blocks on process inspection or kills.
+fn spawn_detached_shell_reap(host: &Arc<Host>, ttl: Duration) {
+    if host
+        .reap_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let task_host = host.clone();
+    if let Err(error) = host.engine.control.spawn("host_reap_idle_shells", move || {
+        struct ClearInFlight<'a>(&'a AtomicBool);
+        impl Drop for ClearInFlight<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _clear = ClearInFlight(&task_host.reap_in_flight);
+        reap_idle_detached_shells(&task_host, ttl);
+        Ok(())
+    }) {
+        host.reap_in_flight.store(false, Ordering::Release);
+        log::debug!(
+            target: "terminal_host",
+            "detached idle shell reap sweep skipped: {error}"
+        );
+    }
+}
+
+/// Fail-closed reaper for detached plain shells in `waylode-ptyd`.
+///
+/// Only reaps a session when every check succeeds positively:
+/// 1. detached, non-ending plain shell (no agent launcher, task run, or child lineage),
+/// 2. detached and quiet for at least `ttl`,
+/// 3. not marked protected in `host.protected`,
+/// 4. `session_context` succeeds with `busy == Some(false)`, `jobs == Some(false)`,
+///    and `agent.is_none()`,
+/// 5. still detached, unprotected, and past `ttl` immediately before `kill_session`.
+///
+/// Closing through `engine::kill_session` runs the normal `HostEvents::exit`
+/// path, which syncs a durable exit receipt to disk before notifying any app.
+fn reap_idle_detached_shells(host: &Arc<Host>, ttl: Duration) {
+    let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+    let candidates = engine::detached_plain_shell_candidates(&host.engine, ttl_ms);
+    let mut reaped_any = false;
+    for id in candidates {
+        if host.is_protected(&id) {
+            continue;
+        }
+        let Ok(ctx) = engine::session_context(&host.engine, &id) else {
+            continue;
+        };
+        if ctx.busy != Some(false) || ctx.jobs != Some(false) || ctx.agent.is_some() {
+            continue;
+        }
+        // Re-verify immediately before closing to guard against a concurrent
+        // re-attach or protection toggle.
+        if host.is_protected(&id)
+            || !engine::is_detached_plain_shell_ready(&host.engine, &id, ttl_ms)
+        {
+            continue;
+        }
+        log::info!(
+            target: "terminal_host",
+            "reaping detached idle plain shell '{id}' after {:?}",
+            ttl
+        );
+        match engine::kill_session(&host.engine, &id) {
+            Ok(()) => {
+                reaped_any = true;
+                host.protected
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "terminal_host",
+                    "failed to reap detached idle plain shell '{id}': {error}"
+                );
+            }
+        }
+    }
+    if reaped_any {
+        host.wake.notify();
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1255,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit: Duration::from_millis(1500),
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: Some(wakeups.clone()),
         };
         let (done, exited) = mpsc::channel();
@@ -1153,6 +1296,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit,
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
@@ -1304,6 +1448,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit: Duration::from_secs(120),
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
@@ -1368,6 +1513,7 @@ mod tests {
         let config = super::ServeConfig {
             dir: dir.path().to_path_buf(),
             idle_exit,
+            detached_shell_ttl: super::DEFAULT_DETACHED_SHELL_TTL,
             wakeups,
         };
         let (done, exited) = std::sync::mpsc::channel();
@@ -1496,5 +1642,287 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    fn start_host_with_reap_ttl(
+        idle_exit: std::time::Duration,
+        detached_shell_ttl: std::time::Duration,
+    ) -> TestHost {
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit,
+            detached_shell_ttl,
+            wakeups: None,
+        };
+        let (done, exited) = std::sync::mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-reap-ptyd", "unit test reap host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+        TestHost {
+            _dir: dir,
+            socket,
+            exited,
+        }
+    }
+
+    fn host_call(
+        stream: &mut std::os::unix::net::UnixStream,
+        id: u64,
+        request: crate::terminal::host::proto::Request,
+        payload: &[u8],
+    ) -> serde_json::Value {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope};
+        write_frame(stream, &Envelope { id, request }, payload).unwrap();
+        loop {
+            let (raw, _) = read_frame(stream).unwrap().expect("host closed connection");
+            let value = decode::<serde_json::Value>(&raw).unwrap();
+            if value.get("kind").and_then(|k| k.as_str()) == Some("reply")
+                && value.get("id").and_then(|r| r.as_u64()) == Some(id)
+            {
+                return value;
+            }
+        }
+    }
+
+    fn list_ids(stream: &mut std::os::unix::net::UnixStream, id: u64) -> Vec<String> {
+        let reply = host_call(stream, id, crate::terminal::host::proto::Request::List, &[]);
+        reply
+            .pointer("/ok")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("id").and_then(|s| s.as_str()).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn spawn_plain_shell(
+        stream: &mut std::os::unix::net::UnixStream,
+        req_id: u64,
+        session_id: &str,
+        cwd: &std::path::Path,
+    ) -> String {
+        let repo_dir = cwd.join("repo");
+        if !repo_dir.exists() {
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            let status = std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .current_dir(&repo_dir)
+                .status()
+                .expect("git init");
+            assert!(status.success(), "git init failed");
+            crate::test_support::trust_repo(&repo_dir);
+        }
+        let reply = host_call(
+            stream,
+            req_id,
+            crate::terminal::host::proto::Request::Spawn {
+                request: crate::terminal::SpawnRequest {
+                    session_id: session_id.to_owned(),
+                    place: crate::terminal::Place::Repo {
+                        repo_path: repo_dir.to_string_lossy().into_owned(),
+                        start_dir: None,
+                    },
+                    rows: 24,
+                    cols: 80,
+                    program: Some("/bin/sh".into()),
+                    args: None,
+                    env: None,
+                    run_id: None,
+                    parent_session_id: None,
+                    child_launcher: None,
+                    child_title: None,
+                    token_hash_hex: None,
+                    isolation: None,
+                },
+            },
+            &[],
+        );
+        assert!(reply.get("ok").is_some(), "spawn failed: {reply}");
+        session_id.to_owned()
+    }
+
+    #[test]
+    fn detached_idle_plain_shell_is_reaped_and_records_durable_exit_receipt() {
+        use crate::terminal::host::proto::Request;
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+
+        let host = start_host_with_reap_ttl(Duration::from_millis(300), Duration::from_millis(250));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream);
+        assert!(read_reply(&mut stream).unwrap().get("ok").is_some());
+
+        let id = spawn_plain_shell(&mut stream, 2, "term-1-1", host._dir.path());
+        let detach = host_call(
+            &mut stream,
+            3,
+            Request::Detach {
+                session: id.clone(),
+            },
+            &[],
+        );
+        assert!(detach.get("ok").is_some(), "detach failed: {detach}");
+
+        let mut next_id = 4u64;
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                next_id += 1;
+                !list_ids(&mut stream, next_id).contains(&id)
+            }),
+            "detached idle plain shell '{id}' was not reaped"
+        );
+
+        let mut receipt = None;
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                next_id += 1;
+                let receipts = host_call(&mut stream, next_id, Request::Receipts, &[]);
+                if let Some(arr) = receipts.pointer("/ok").and_then(|v| v.as_array()) {
+                    receipt = arr
+                        .iter()
+                        .find(|r| {
+                            r.pointer("/payload/id").and_then(|v| v.as_str()) == Some(id.as_str())
+                        })
+                        .cloned();
+                }
+                receipt.is_some()
+            }),
+            "expected durable exit receipt for reaped shell"
+        );
+        let receipt = receipt.unwrap();
+        assert_eq!(
+            receipt.pointer("/ended_by_gitpulse"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            receipt.pointer("/payload/reaped"),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        drop(stream);
+        assert!(wait_until(Duration::from_secs(10), || {
+            host.exited.try_recv().is_ok()
+        }));
+    }
+
+    #[test]
+    fn protected_detached_plain_shell_is_not_reaped_even_after_disconnect() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+
+        let host = start_host_with_reap_ttl(Duration::from_millis(300), Duration::from_millis(200));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream);
+        assert!(read_reply(&mut stream).unwrap().get("ok").is_some());
+
+        let id = spawn_plain_shell(&mut stream, 2, "term-1-2", host._dir.path());
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 3,
+                request: Request::Protected {
+                    sessions: vec![id.clone()],
+                },
+            },
+            &[],
+        )
+        .unwrap();
+        let detach = host_call(
+            &mut stream,
+            4,
+            Request::Detach {
+                session: id.clone(),
+            },
+            &[],
+        );
+        assert!(detach.get("ok").is_some());
+        // Disconnect so protection must survive app disconnects.
+        drop(stream);
+
+        std::thread::sleep(Duration::from_millis(700));
+
+        let mut stream2 = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream2);
+        assert!(read_reply(&mut stream2).unwrap().get("ok").is_some());
+        let alive = list_ids(&mut stream2, 2);
+        assert!(
+            alive.contains(&id),
+            "protected detached shell '{id}' was unexpectedly reaped; listed={alive:?}"
+        );
+
+        // Clean up.
+        let _ = host_call(&mut stream2, 3, Request::Kill { session: id }, &[]);
+        drop(stream2);
+        assert!(wait_until(Duration::from_secs(10), || {
+            host.exited.try_recv().is_ok()
+        }));
+    }
+
+    #[test]
+    fn busy_detached_plain_shell_is_not_reaped() {
+        use crate::terminal::host::proto::Request;
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+
+        let host = start_host_with_reap_ttl(Duration::from_millis(300), Duration::from_millis(200));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream);
+        assert!(read_reply(&mut stream).unwrap().get("ok").is_some());
+
+        let id = spawn_plain_shell(&mut stream, 2, "term-1-3", host._dir.path());
+        let write = host_call(
+            &mut stream,
+            3,
+            Request::Write {
+                session: id.clone(),
+            },
+            b"sleep 30\n",
+        );
+        assert!(write.get("ok").is_some());
+        // Give the shell a moment to spawn `sleep 30` as a foreground child.
+        std::thread::sleep(Duration::from_millis(200));
+        let detach = host_call(
+            &mut stream,
+            4,
+            Request::Detach {
+                session: id.clone(),
+            },
+            &[],
+        );
+        assert!(detach.get("ok").is_some());
+
+        std::thread::sleep(Duration::from_millis(700));
+        let alive = list_ids(&mut stream, 5);
+        assert!(
+            alive.contains(&id),
+            "busy detached shell '{id}' running sleep was unexpectedly reaped; listed={alive:?}"
+        );
+
+        let _ = host_call(&mut stream, 6, Request::Kill { session: id }, &[]);
+        drop(stream);
+        assert!(wait_until(Duration::from_secs(10), || {
+            host.exited.try_recv().is_ok()
+        }));
     }
 }

@@ -165,7 +165,10 @@ fn serve(
             return;
         };
         let ok = match request {
-            Request::Limit { .. } | Request::Stall { .. } | Request::Forget { .. } => continue,
+            Request::Limit { .. }
+            | Request::Stall { .. }
+            | Request::Forget { .. }
+            | Request::Protected { .. } => continue,
             Request::Hello { .. } => {
                 calls.fetch_add(1, Ordering::AcqRel);
                 serde_json::to_value(Hello {

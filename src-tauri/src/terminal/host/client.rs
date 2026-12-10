@@ -523,6 +523,9 @@ struct Inner {
     adopted: AtomicBool,
     limit: AtomicUsize,
     stall_ms: AtomicU64,
+    /// Protected terminal session ids mirrored to `waylode-ptyd` on change and
+    /// re-sent on every connect/reconnect.
+    protected: Mutex<Vec<String>>,
     /// The app is quitting and has let the host go: no reconnecting.
     leaving: AtomicBool,
     /// What is wrong with the host, said plainly, when something is.
@@ -598,6 +601,7 @@ impl HostClient {
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
+                protected: Mutex::default(),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::default(),
                 legacy: Mutex::default(),
@@ -639,6 +643,7 @@ impl HostClient {
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
+                protected: Mutex::default(),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::new(vec![reason.clone()]),
                 legacy: Mutex::default(),
@@ -677,6 +682,7 @@ impl HostClient {
                 adopted: AtomicBool::new(false),
                 limit: AtomicUsize::new(0),
                 stall_ms: AtomicU64::new(0),
+                protected: Mutex::default(),
                 leaving: AtomicBool::new(false),
                 trouble: Mutex::default(),
                 legacy: Mutex::default(),
@@ -1372,6 +1378,16 @@ impl HostClient {
         }
     }
 
+    pub fn set_protected(&self, sessions: &[String]) {
+        let next = sessions.to_vec();
+        *lock(&self.inner.protected) = next.clone();
+        if let Some(conn) = self.inner.current() {
+            if let Err(error) = conn.send(Request::Protected { sessions: next }, &[], None) {
+                log::warn!(target: "terminal", "protected sessions were not reported to the terminal host: {error}");
+            }
+        }
+    }
+
     pub fn set_limit(&self, limit: usize) {
         self.inner.limit.store(limit, Ordering::Release);
         if let Some(conn) = self.inner.current() {
@@ -1621,6 +1637,16 @@ impl Inner {
         let ms = self.stall_ms.load(Ordering::Acquire);
         if ms > 0 {
             let _ = conn.send(Request::Stall { ms }, &[], None);
+        }
+        let protected = lock(&self.protected).clone();
+        if !protected.is_empty() {
+            let _ = conn.send(
+                Request::Protected {
+                    sessions: protected,
+                },
+                &[],
+                None,
+            );
         }
         if let Err(error) = self.adopt(&conn) {
             let trouble = format!("The terminal host's sessions could not be listed: {error}");

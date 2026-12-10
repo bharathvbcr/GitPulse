@@ -297,6 +297,10 @@ export function createSessionLifecycle(options: {
     }
     // Not kept: it had already ended, and its exit (still subscribed) releases.
     if (id !== target || !kept) return;
+    // The host has detached the session and stopped sending output to this view.
+    // Always tear down the view's output listener so it cannot leak when
+    // `options.keep` fails, throws, or returns null.
+    subscription?.(); subscription = null;
     const handed = slot;
     if (adopt && handed) {
       try {
@@ -308,6 +312,20 @@ export function createSessionLifecycle(options: {
     }
     slot?.setPlacement({ isActive: false, splitSlot: null, attention: null });
     slot?.update("Still running — its tab was closed");
+    // Keep only an exit-only watcher for the retained fallback slot, with no
+    // view/output closures attached, so the slot still releases when the
+    // detached process eventually exits.
+    if (id === target && slot) {
+      subscription = bus.subscribe(target, {
+        onOutput() {},
+        onExit() {
+          if (id !== target) return;
+          attemptEnded = true;
+          release();
+        },
+      });
+      if (!id) { subscription(); subscription = null; }
+    }
   }
   async function launch(reconnect: boolean) {
     lastLaunch = "failed";
