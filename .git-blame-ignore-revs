@@ -1,0 +1,5 @@
+# Revisions to ignore in `git blame` (formatting-only passes).
+# Configure locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Initial Prettier formatting pass across frontend and script files
+5cdeba710cd1ab2cba73d939447dca40cb0f2f87
