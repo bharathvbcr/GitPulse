@@ -188,6 +188,16 @@ pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    fetch_linear_issues_since(team_key, None, limit)
+}
+
+/// Fetches issues from Linear's GraphQL API filtered by optional team key and
+/// optional ISO-8601 `updated_after` cursor (`updatedAt: { gt: $updatedAfter }`).
+pub fn fetch_linear_issues_since(
+    team_key: Option<&str>,
+    updated_after: Option<&str>,
+    limit: usize,
+) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
         .ok_or_else(|| {
             CommandError::from(
@@ -197,8 +207,22 @@ pub fn fetch_linear_issues(
     let url = validate_https_api_base(LINEAR_API_URL)?;
     let cap = limit.clamp(1, 50);
 
-    let (query, variables) = if let Some(team) = team_key.map(str::trim).filter(|t| !t.is_empty()) {
-        (
+    let team = team_key.map(str::trim).filter(|t| !t.is_empty());
+    let since = updated_after
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control));
+
+    let (query, variables) = match (team, since) {
+        (Some(team), Some(after)) => (
+            "query WaylodeLinearIssues($team: String!, $after: DateTimeOrDuration!, $first: Int!) { \
+               issues(first: $first, filter: { team: { key: { eq: $team } }, updatedAt: { gt: $after } }) { \
+                 nodes { id identifier title description priorityLabel url updatedAt \
+                   state { name type } assignee { name } labels { nodes { name } } } \
+               } \
+             }",
+            serde_json::json!({ "team": team, "after": after, "first": cap }),
+        ),
+        (Some(team), None) => (
             "query WaylodeLinearIssues($team: String!, $first: Int!) { \
                issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
                  nodes { id identifier title description priorityLabel url updatedAt \
@@ -206,9 +230,17 @@ pub fn fetch_linear_issues(
                } \
              }",
             serde_json::json!({ "team": team, "first": cap }),
-        )
-    } else {
-        (
+        ),
+        (None, Some(after)) => (
+            "query WaylodeLinearIssues($after: DateTimeOrDuration!, $first: Int!) { \
+               issues(first: $first, filter: { updatedAt: { gt: $after } }) { \
+                 nodes { id identifier title description priorityLabel url updatedAt \
+                   state { name type } assignee { name } labels { nodes { name } } } \
+               } \
+             }",
+            serde_json::json!({ "after": after, "first": cap }),
+        ),
+        (None, None) => (
             "query WaylodeLinearIssues($first: Int!) { \
                issues(first: $first) { \
                  nodes { id identifier title description priorityLabel url updatedAt \
@@ -216,7 +248,7 @@ pub fn fetch_linear_issues(
                } \
              }",
             serde_json::json!({ "first": cap }),
-        )
+        ),
     };
 
     let payload = serde_json::json!({ "query": query, "variables": variables });

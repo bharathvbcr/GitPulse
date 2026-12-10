@@ -66,13 +66,13 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
 
     invokeMock.mockResolvedValueOnce([]);
     await importJiraIssues({
-      siteBaseUrl: "https://acme.atlassian.net",
+      siteBaseUrl: "https://example.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
     });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
-      siteBaseUrl: "https://acme.atlassian.net",
+      siteBaseUrl: "https://example.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
@@ -109,9 +109,26 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(payload.primary_repository_id).toBe("repo-1");
     expect(payload.description).toContain("https://linear.app/acme/issue/ENG-1");
 
-    const putTaskFn = vi.fn().mockResolvedValue({ id: imported.id });
+    const putTaskFn = vi.fn().mockResolvedValue({ id: imported.id, revision: 1 });
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+
+    // Repeat sync resolves the existing task revision to avoid revision_conflict.
+    const getExisting = vi.fn().mockResolvedValue({ id: imported.id, revision: 3 });
+    const repeat = await importTasksToWorkbench(
+      [imported],
+      "repo-1",
+      putTaskFn,
+      () => "req-2",
+      getExisting,
+    );
+    expect(repeat.failed).toEqual([]);
+    expect(putTaskFn).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: imported.id,
+        expected_revision: 3,
+      }),
+    );
   });
 });

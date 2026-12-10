@@ -20,6 +20,7 @@ use std::collections::HashSet;
 const MAX_ATTEMPTS_CEILING: i64 = 10;
 const DEFAULT_MAX_ATTEMPTS: i64 = 5;
 const SYNC_FIELDS: &[&str] = &["title", "body", "state", "labels"];
+const SOURCE_KINDS: &[&str] = &["github", "jira", "linear", "trello"];
 const OUTBOX_STATES: &[&str] = &[
     "pending",
     "delivering",
@@ -122,6 +123,44 @@ fn validate_repo_slug(slug: &str) -> Result<()> {
     if repo.contains('/') || !valid_part(owner) || !valid_part(repo) {
         return Err(Error::invalid(
             "repo_slug must have valid owner/repo format",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source_kind(raw: Option<String>) -> Result<String> {
+    let kind = raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("github")
+        .to_ascii_lowercase();
+    if !SOURCE_KINDS.contains(&kind.as_str()) {
+        return Err(Error::invalid(
+            "source_kind must be github, jira, linear, or trello",
+        ));
+    }
+    Ok(kind)
+}
+
+fn validate_tracker_scope(source_kind: &str, scope: &str) -> Result<()> {
+    if source_kind == "github" {
+        return validate_repo_slug(scope);
+    }
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+        return Err(Error::invalid(
+            "repo_slug/scope must be 1..=256 printable characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_external_id(ext: &str) -> Result<()> {
+    let trimmed = ext.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(Error::invalid(
+            "external_id must be 1..=128 printable characters",
         ));
     }
     Ok(())
@@ -398,20 +437,41 @@ fn sync_link(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Result<()>
         "id",
         "expected_revision",
         "task_id",
+        "source_kind",
         "repo_slug",
         "issue_number",
+        "external_id",
         "issue_url",
         "outbound_opt_in",
         "last_seen",
     ])?;
     let task_id = input.id("task_id")?;
     let _ = require_live_task(input.conn, &task_id)?;
+    let source_kind = validate_source_kind(input.text("source_kind", 32)?)?;
     let repo_slug = input.required_text("repo_slug", 256)?;
-    validate_repo_slug(&repo_slug)?;
-    let issue_number = input.integer("issue_number", None, MAX_INTEGER)?;
-    if issue_number < 1 {
-        return Err(Error::invalid("issue_number must be at least 1"));
-    }
+    validate_tracker_scope(&source_kind, &repo_slug)?;
+    let (issue_number, external_id): (Option<i64>, Option<String>) = if source_kind == "github" {
+        let num = input.integer("issue_number", None, MAX_INTEGER)?;
+        if num < 1 {
+            return Err(Error::invalid("issue_number must be at least 1"));
+        }
+        let ext = input
+            .text("external_id", 128)?
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some(format!("{repo_slug}#{num}")));
+        (Some(num), ext)
+    } else {
+        let ext = input.required_text("external_id", 128)?;
+        validate_external_id(&ext)?;
+        let num = if input.kind("issue_number")?.is_some()
+            && input.kind("issue_number")?.as_deref() != Some("null")
+        {
+            Some(input.integer("issue_number", None, MAX_INTEGER)?)
+        } else {
+            None
+        };
+        (num, Some(ext))
+    };
     let issue_url = input.text("issue_url", 2048)?;
     let outbound_opt_in = input.boolean("outbound_opt_in", false)?;
     let last_seen_raw: Option<String> =
@@ -437,28 +497,38 @@ fn sync_link(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Result<()>
         if task_taken {
             return Err(refuse(
                 "already_linked",
-                format!("task {task_id} is already linked to a GitHub issue"),
+                format!("task {task_id} is already linked to an external issue"),
             ));
         }
-        let issue_taken: bool = input.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE repo_slug=?1 AND issue_number=?2)",
-            params![repo_slug, issue_number],
-            |r| r.get(0),
-        )?;
+        let issue_taken: bool = if source_kind == "github" {
+            input.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE source_kind='github' AND repo_slug=?1 AND issue_number=?2)",
+                params![repo_slug, issue_number],
+                |r| r.get(0),
+            )?
+        } else {
+            input.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE source_kind=?1 AND repo_slug=?2 AND external_id=?3)",
+                params![source_kind, repo_slug, external_id],
+                |r| r.get(0),
+            )?
+        };
         if issue_taken {
             return Err(refuse(
                 "already_linked",
-                format!("{repo_slug}#{issue_number} is already linked to another task"),
+                format!("{source_kind}:{repo_slug} is already linked to another task"),
             ));
         }
         let body: String = input.conn.query_row(
-            "SELECT json_object('id',?1,'revision',?2,'task_id',?3,'repo_slug',?4,'issue_number',?5,'issue_url',?6,'outbound_opt_in',json(CASE WHEN ?7 THEN 'true' ELSE 'false' END),'last_seen',CASE WHEN ?8 IS NULL THEN NULL ELSE json(?8) END,'pending_proposal',NULL,'last_dismissed_digest',NULL,'created_at',?9,'updated_at',?9)",
+            "SELECT json_object('id',?1,'revision',?2,'task_id',?3,'source_kind',?4,'repo_slug',?5,'issue_number',?6,'external_id',?7,'issue_url',?8,'outbound_opt_in',json(CASE WHEN ?9 THEN 'true' ELSE 'false' END),'last_seen',CASE WHEN ?10 IS NULL THEN NULL ELSE json(?10) END,'pending_proposal',NULL,'last_dismissed_digest',NULL,'created_at',?11,'updated_at',?11)",
             params![
                 id,
                 revision,
                 task_id,
+                source_kind,
                 repo_slug,
                 issue_number,
+                external_id,
                 issue_url,
                 outbound_opt_in,
                 last_seen_json,
@@ -487,24 +557,34 @@ fn sync_link(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Result<()>
         if prior_task != task_id {
             return Err(Error::invalid("sync link task_id cannot change"));
         }
-        let dup_issue: bool = input.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE repo_slug=?1 AND issue_number=?2 AND id<>?3)",
-            params![repo_slug, issue_number, id],
-            |r| r.get(0),
-        )?;
+        let dup_issue: bool = if source_kind == "github" {
+            input.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE source_kind='github' AND repo_slug=?1 AND issue_number=?2 AND id<>?3)",
+                params![repo_slug, issue_number, id],
+                |r| r.get(0),
+            )?
+        } else {
+            input.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_issue_sync WHERE source_kind=?1 AND repo_slug=?2 AND external_id=?3 AND id<>?4)",
+                params![source_kind, repo_slug, external_id, id],
+                |r| r.get(0),
+            )?
+        };
         if dup_issue {
             return Err(refuse(
                 "already_linked",
-                format!("{repo_slug}#{issue_number} is already linked to another task"),
+                format!("{source_kind}:{repo_slug} is already linked to another task"),
             ));
         }
         let body: String = input.conn.query_row(
-            "SELECT json_set(?1,'$.revision',?2,'$.repo_slug',?3,'$.issue_number',?4,'$.issue_url',coalesce(?5,json_extract(?1,'$.issue_url')),'$.outbound_opt_in',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END),'$.last_seen',coalesce(CASE WHEN ?7 IS NULL THEN NULL ELSE json(?7) END,json_extract(?1,'$.last_seen')),'$.updated_at',?8)",
+            "SELECT json_set(?1,'$.revision',?2,'$.source_kind',?3,'$.repo_slug',?4,'$.issue_number',?5,'$.external_id',?6,'$.issue_url',coalesce(?7,json_extract(?1,'$.issue_url')),'$.outbound_opt_in',json(CASE WHEN ?8 THEN 'true' ELSE 'false' END),'$.last_seen',coalesce(CASE WHEN ?9 IS NULL THEN NULL ELSE json(?9) END,json_extract(?1,'$.last_seen')),'$.updated_at',?10)",
             params![
                 prior,
                 revision,
+                source_kind,
                 repo_slug,
                 issue_number,
+                external_id,
                 issue_url,
                 outbound_opt_in,
                 last_seen_json,
@@ -773,25 +853,28 @@ fn sync_dismiss(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Result<
     put_body(input.conn, Entity::IssueSync, id, revision, &next_body)
 }
 
-#[allow(clippy::type_complexity)]
+struct OutboundBuild {
+    sync_id: Option<String>,
+    outbound_opt_in: bool,
+    source_kind: String,
+    repo_slug: String,
+    issue_number: Option<i64>,
+    external_id: Option<String>,
+    payload_json: String,
+    digest: String,
+    conflict_fields: Vec<String>,
+    conflicts_json: String,
+}
+
 fn build_outbound_payload(
     conn: &Connection,
     task_id: &str,
     op: &str,
     repo_slug_input: Option<String>,
+    source_kind_input: Option<String>,
     fields_input: Vec<String>,
     remote_override: Option<&IssueSnapshot>,
-) -> Result<(
-    Option<String>,
-    bool,
-    String,
-    Option<i64>,
-    Vec<String>,
-    String,
-    String,
-    Vec<String>,
-    String,
-)> {
+) -> Result<OutboundBuild> {
     let (_, task_body) = require_live_task(conn, task_id)?;
     let local = IssueSnapshot::from_task_body(conn, &task_body)?;
     let existing_sync = load_sync_for_task(conn, task_id)?;
@@ -799,12 +882,13 @@ fn build_outbound_payload(
         if existing_sync.is_some() {
             return Err(refuse(
                 "already_linked",
-                format!("task {task_id} already has a linked GitHub issue"),
+                format!("task {task_id} already has a linked external issue"),
             ));
         }
+        let source_kind = validate_source_kind(source_kind_input)?;
         let repo_slug = repo_slug_input
             .ok_or_else(|| Error::invalid("repo_slug is required for create_issue"))?;
-        validate_repo_slug(&repo_slug)?;
+        validate_tracker_scope(&source_kind, &repo_slug)?;
         let selected: Vec<String> = if fields_input.is_empty() {
             SYNC_FIELDS.iter().map(|s| (*s).to_string()).collect()
         } else {
@@ -813,9 +897,10 @@ fn build_outbound_payload(
         let labels_json = encode_string_array(conn, &local.labels)?;
         let fields_json = encode_string_array(conn, &selected)?;
         let payload_json: String = conn.query_row(
-            "SELECT json_object('op','create_issue','task_id',?1,'repo_slug',?2,'issue_number',NULL,'fields',json(?3),'title',?4,'body',?5,'state',?6,'labels',json(?7))",
+            "SELECT json_object('op','create_issue','task_id',?1,'source_kind',?2,'repo_slug',?3,'issue_number',NULL,'external_id',NULL,'fields',json(?4),'title',?5,'body',?6,'state',?7,'labels',json(?8))",
             params![
                 task_id,
+                source_kind,
                 repo_slug,
                 fields_json,
                 local.title,
@@ -826,42 +911,55 @@ fn build_outbound_payload(
             |r| r.get(0),
         )?;
         let digest = sha256_hex(payload_json.as_bytes());
-        return Ok((
-            None,
-            true,
+        return Ok(OutboundBuild {
+            sync_id: None,
+            outbound_opt_in: true,
+            source_kind,
             repo_slug,
-            None,
-            selected,
+            issue_number: None,
+            external_id: None,
             payload_json,
             digest,
-            Vec::new(),
-            "[]".into(),
-        ));
+            conflict_fields: Vec::new(),
+            conflicts_json: "[]".into(),
+        });
     }
 
     // update_issue
     let Some((sync_id, _, sync_body)) = existing_sync else {
         return Err(refuse(
             "not_linked",
-            format!("task {task_id} is not linked to a GitHub issue"),
+            format!("task {task_id} is not linked to an external issue"),
         ));
     };
-    let (link_slug, issue_number, opt_in, base_raw, pending_remote_raw): (
+    let (link_kind, link_slug, issue_number, external_id, opt_in, base_raw, pending_remote_raw): (
         String,
-        i64,
+        String,
+        Option<i64>,
+        Option<String>,
         bool,
         Option<String>,
         Option<String>,
     ) = conn.query_row(
-        "SELECT json_extract(?1,'$.repo_slug'), json_extract(?1,'$.issue_number'), json_extract(?1,'$.outbound_opt_in'), json_extract(?1,'$.last_seen'), json_extract(?1,'$.pending_proposal.remote')",
+        "SELECT coalesce(json_extract(?1,'$.source_kind'),'github'), json_extract(?1,'$.repo_slug'), json_extract(?1,'$.issue_number'), json_extract(?1,'$.external_id'), json_extract(?1,'$.outbound_opt_in'), json_extract(?1,'$.last_seen'), json_extract(?1,'$.pending_proposal.remote')",
         [&sync_body],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
     )?;
     if let Some(supplied) = repo_slug_input {
-        validate_repo_slug(&supplied)?;
+        validate_tracker_scope(&link_kind, &supplied)?;
         if supplied != link_slug {
             return Err(Error::invalid(
-                "repo_slug does not match the task's linked GitHub issue",
+                "repo_slug does not match the task's linked external issue",
             ));
         }
     }
@@ -889,11 +987,13 @@ fn build_outbound_payload(
     let labels_json = encode_string_array(conn, &local.labels)?;
     let fields_json = encode_string_array(conn, &selected)?;
     let payload_json: String = conn.query_row(
-        "SELECT json_object('op','update_issue','task_id',?1,'repo_slug',?2,'issue_number',?3,'fields',json(?4),'title',?5,'body',?6,'state',?7,'labels',json(?8))",
+        "SELECT json_object('op','update_issue','task_id',?1,'source_kind',?2,'repo_slug',?3,'issue_number',?4,'external_id',?5,'fields',json(?6),'title',?7,'body',?8,'state',?9,'labels',json(?10))",
         params![
             task_id,
+            link_kind,
             link_slug,
             issue_number,
+            external_id,
             fields_json,
             local.title,
             local.body,
@@ -903,27 +1003,29 @@ fn build_outbound_payload(
         |r| r.get(0),
     )?;
     let digest = sha256_hex(payload_json.as_bytes());
-    Ok((
-        Some(sync_id),
-        opt_in,
-        link_slug,
-        Some(issue_number),
-        selected,
+    Ok(OutboundBuild {
+        sync_id: Some(sync_id),
+        outbound_opt_in: opt_in,
+        source_kind: link_kind,
+        repo_slug: link_slug,
+        issue_number,
+        external_id,
         payload_json,
         digest,
         conflict_fields,
         conflicts_json,
-    ))
+    })
 }
 
-/// Pure read-only preview of an outbound GitHub issue operation. Writes nothing.
+/// Pure read-only preview of an outbound issue operation. Writes nothing.
 pub(super) fn preview(input: &Input<'_>) -> Result<String> {
-    input.fields(&["task_id", "op", "repo_slug", "fields", "remote"])?;
+    input.fields(&["task_id", "op", "source_kind", "repo_slug", "fields", "remote"])?;
     let task_id = input.id("task_id")?;
     let op = input.required_text("op", 32)?;
     if !matches!(op.as_str(), "create_issue" | "update_issue") {
         return Err(Error::invalid("op must be create_issue or update_issue"));
     }
+    let source_kind = input.text("source_kind", 32)?;
     let repo_slug = input.text("repo_slug", 256)?;
     let fields = normalize_sync_fields(input, "fields", true)?;
     let remote_override = match input.kind("remote")?.as_deref() {
@@ -940,37 +1042,30 @@ pub(super) fn preview(input: &Input<'_>) -> Result<String> {
         _ => return Err(Error::invalid("remote must be an object")),
     };
 
-    let (
-        sync_id,
-        outbound_opt_in,
-        resolved_slug,
-        issue_number,
-        _,
-        payload_json,
-        digest,
-        conflict_fields,
-        conflicts_json,
-    ) = build_outbound_payload(
+    let built = build_outbound_payload(
         input.conn,
         &task_id,
         &op,
         repo_slug,
+        source_kind,
         fields,
         remote_override.as_ref(),
     )?;
-    let can_enqueue = outbound_opt_in && conflict_fields.is_empty();
+    let can_enqueue = built.outbound_opt_in && built.conflict_fields.is_empty();
     Ok(input.conn.query_row(
-        "SELECT json_object('ok',json('true'),'preview',json_object('sync_id',?1,'op',?2,'repo_slug',?3,'issue_number',?4,'outbound_opt_in',json(CASE WHEN ?5 THEN 'true' ELSE 'false' END),'can_enqueue',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END),'payload',json(?7),'payload_digest',?8,'conflicts',json(?9)))",
+        "SELECT json_object('ok',json('true'),'preview',json_object('sync_id',?1,'op',?2,'source_kind',?3,'repo_slug',?4,'issue_number',?5,'external_id',?6,'outbound_opt_in',json(CASE WHEN ?7 THEN 'true' ELSE 'false' END),'can_enqueue',json(CASE WHEN ?8 THEN 'true' ELSE 'false' END),'payload',json(?9),'payload_digest',?10,'conflicts',json(?11)))",
         params![
-            sync_id,
+            built.sync_id,
             op,
-            resolved_slug,
-            issue_number,
-            outbound_opt_in,
+            built.source_kind,
+            built.repo_slug,
+            built.issue_number,
+            built.external_id,
+            built.outbound_opt_in,
             can_enqueue,
-            payload_json,
-            digest,
-            conflicts_json
+            built.payload_json,
+            built.digest,
+            built.conflicts_json
         ],
         |r| r.get(0),
     )?)
@@ -983,6 +1078,7 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
         "expected_revision",
         "task_id",
         "op",
+        "source_kind",
         "repo_slug",
         "fields",
         "confirmed",
@@ -1000,7 +1096,7 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
     if input.kind("confirmed")?.as_deref() != Some("true") {
         return Err(refuse(
             "confirmation_required",
-            "outbound GitHub writes require explicit user confirmation (confirmed=true)",
+            "outbound tracker writes require explicit user confirmation (confirmed=true)",
         ));
     }
     let task_id = input.id("task_id")?;
@@ -1008,6 +1104,7 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
     if !matches!(op.as_str(), "create_issue" | "update_issue") {
         return Err(Error::invalid("op must be create_issue or update_issue"));
     }
+    let source_kind_in = input.text("source_kind", 32)?;
     let repo_slug = input.text("repo_slug", 256)?;
     let fields = normalize_sync_fields(input, "fields", true)?;
     let confirm_digest = input.text("confirm_payload_digest", 64)?;
@@ -1031,38 +1128,36 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
         return Err(Error::invalid("max_attempts must be at least 1"));
     }
 
-    let (
-        sync_id,
-        link_opt_in,
-        resolved_slug,
-        issue_number,
-        _,
-        payload_json,
-        digest,
-        conflict_fields,
-        _,
-    ) = build_outbound_payload(input.conn, &task_id, &op, repo_slug, fields, None)?;
+    let built = build_outbound_payload(
+        input.conn,
+        &task_id,
+        &op,
+        repo_slug,
+        source_kind_in,
+        fields,
+        None,
+    )?;
 
-    if op == "update_issue" && !link_opt_in {
+    if op == "update_issue" && !built.outbound_opt_in {
         return Err(refuse(
             "outbound_disabled",
-            "outbound GitHub sync is disabled on this link; opt in explicitly before enqueueing updates",
+            "outbound sync is disabled on this link; opt in explicitly before enqueueing updates",
         ));
     }
     if let Some(expected) = confirm_digest
-        && expected != digest
+        && expected != built.digest
     {
         return Err(refuse(
             "payload_changed",
             "the task changed after preview; re-preview and re-confirm before sending",
         ));
     }
-    if !conflict_fields.is_empty() {
+    if !built.conflict_fields.is_empty() {
         return Err(refuse(
             "sync_conflict",
             format!(
-                "task conflicts with pending inbound GitHub changes on {}; resolve before pushing",
-                conflict_fields.join(", ")
+                "task conflicts with pending inbound changes on {}; resolve before pushing",
+                built.conflict_fields.join(", ")
             ),
         ));
     }
@@ -1076,7 +1171,7 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
         )
         .optional()?
     {
-        if existing_digest != digest {
+        if existing_digest != built.digest {
             return Err(refuse(
                 "idempotency_conflict",
                 "idempotency_key was already used with a different outbound payload",
@@ -1094,19 +1189,21 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
         true
     };
     let body: String = input.conn.query_row(
-        "SELECT json_object('id',?1,'revision',?2,'sync_id',?3,'task_id',?4,'op',?5,'repo_slug',?6,'issue_number',?7,'state','pending','confirmed',json('true'),'outbound_opt_in',json(CASE WHEN ?8 THEN 'true' ELSE 'false' END),'idempotency_key',?9,'payload_digest',?10,'payload',json(?11),'attempts',0,'max_attempts',?12,'next_attempt_at',?13,'created_at',?13,'updated_at',?13,'claimed_at',NULL,'delivered_at',NULL,'last_preflight_at',NULL,'last_error',NULL,'conflict',NULL)",
+        "SELECT json_object('id',?1,'revision',?2,'sync_id',?3,'task_id',?4,'source_kind',?5,'op',?6,'repo_slug',?7,'issue_number',?8,'external_id',?9,'state','pending','confirmed',json('true'),'outbound_opt_in',json(CASE WHEN ?10 THEN 'true' ELSE 'false' END),'idempotency_key',?11,'payload_digest',?12,'payload',json(?13),'attempts',0,'max_attempts',?14,'next_attempt_at',?15,'created_at',?15,'updated_at',?15,'claimed_at',NULL,'delivered_at',NULL,'last_preflight_at',NULL,'last_error',NULL,'conflict',NULL)",
         params![
             id,
             revision,
-            sync_id,
+            built.sync_id,
             task_id,
+            built.source_kind,
             op,
-            resolved_slug,
-            issue_number,
+            built.repo_slug,
+            built.issue_number,
+            built.external_id,
             effective_opt_in,
             idempotency_key,
-            digest,
-            payload_json,
+            built.digest,
+            built.payload_json,
             max_attempts,
             now
         ],
@@ -1119,10 +1216,10 @@ fn outbox_enqueue(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resul
             id,
             revision,
             body,
-            sync_id,
+            built.sync_id,
             task_id,
             idempotency_key,
-            digest
+            built.digest
         ],
     )?;
     Ok(())
@@ -1224,15 +1321,22 @@ fn upsert_sync_from_delivery(
     conn: &Connection,
     outbox_id: &str,
     prior_outbox: &str,
-    issue_number: i64,
+    issue_number: Option<i64>,
+    external_id: Option<&str>,
     issue_url: Option<&str>,
     remote: &IssueSnapshot,
     now: i64,
 ) -> Result<String> {
-    let (sync_id, task_id, repo_slug, opt_in): (Option<String>, String, String, bool) = conn.query_row(
-        "SELECT json_extract(?1,'$.sync_id'), json_extract(?1,'$.task_id'), json_extract(?1,'$.repo_slug'), json_extract(?1,'$.outbound_opt_in')",
+    let (sync_id, task_id, source_kind, repo_slug, opt_in): (
+        Option<String>,
+        String,
+        String,
+        String,
+        bool,
+    ) = conn.query_row(
+        "SELECT json_extract(?1,'$.sync_id'), json_extract(?1,'$.task_id'), coalesce(json_extract(?1,'$.source_kind'),'github'), json_extract(?1,'$.repo_slug'), json_extract(?1,'$.outbound_opt_in')",
         [prior_outbox],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let resolved_sync_id = sync_id.or_else(|| {
         conn.query_row(
@@ -1253,8 +1357,16 @@ fn upsert_sync_from_delivery(
         )?;
         let next_rev = s_rev + 1;
         let next_s_body: String = conn.query_row(
-            "SELECT json_set(?1,'$.revision',?2,'$.issue_number',?3,'$.issue_url',coalesce(?4,json_extract(?1,'$.issue_url')),'$.last_seen',json(?5),'$.pending_proposal',NULL,'$.last_dismissed_digest',NULL,'$.updated_at',?6)",
-            params![s_body, next_rev, issue_number, issue_url, remote_canon, now],
+            "SELECT json_set(?1,'$.revision',?2,'$.issue_number',coalesce(?3,json_extract(?1,'$.issue_number')),'$.external_id',coalesce(?4,json_extract(?1,'$.external_id')),'$.issue_url',coalesce(?5,json_extract(?1,'$.issue_url')),'$.last_seen',json(?6),'$.pending_proposal',NULL,'$.last_dismissed_digest',NULL,'$.updated_at',?7)",
+            params![
+                s_body,
+                next_rev,
+                issue_number,
+                external_id,
+                issue_url,
+                remote_canon,
+                now
+            ],
             |r| r.get(0),
         )?;
         put_body(conn, Entity::IssueSync, &sid, next_rev, &next_s_body)?;
@@ -1271,12 +1383,14 @@ fn upsert_sync_from_delivery(
     }
     let sid = format!("ghsync-{outbox_id}");
     let next_s_body: String = conn.query_row(
-        "SELECT json_object('id',?1,'revision',1,'task_id',?2,'repo_slug',?3,'issue_number',?4,'issue_url',?5,'outbound_opt_in',json(CASE WHEN ?6 THEN 'true' ELSE 'false' END),'last_seen',json(?7),'pending_proposal',NULL,'last_dismissed_digest',NULL,'created_at',?8,'updated_at',?8)",
+        "SELECT json_object('id',?1,'revision',1,'task_id',?2,'source_kind',?3,'repo_slug',?4,'issue_number',?5,'external_id',?6,'issue_url',?7,'outbound_opt_in',json(CASE WHEN ?8 THEN 'true' ELSE 'false' END),'last_seen',json(?9),'pending_proposal',NULL,'last_dismissed_digest',NULL,'created_at',?10,'updated_at',?10)",
         params![
             sid,
             task_id,
+            source_kind,
             repo_slug,
             issue_number,
+            external_id,
             issue_url,
             opt_in,
             remote_canon,
@@ -1381,7 +1495,8 @@ fn outbox_preflight(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Res
                 input.conn,
                 id,
                 &prior,
-                issue_number,
+                Some(issue_number),
+                None,
                 issue_url.as_deref(),
                 snap,
                 now,
@@ -1439,8 +1554,13 @@ fn outbox_preflight(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Res
             .iter()
             .all(|f| !snapshot_field_differs(&payload_snap, remote_snap, f));
         if state == "outcome_unknown" && all_payload_match {
-            let issue_number: i64 = input.conn.query_row(
+            let issue_number: Option<i64> = input.conn.query_row(
                 "SELECT json_extract(?1,'$.issue_number')",
+                [&prior],
+                |r| r.get(0),
+            )?;
+            let external_id: Option<String> = input.conn.query_row(
+                "SELECT json_extract(?1,'$.external_id')",
                 [&prior],
                 |r| r.get(0),
             )?;
@@ -1449,6 +1569,7 @@ fn outbox_preflight(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Res
                 id,
                 &prior,
                 issue_number,
+                external_id.as_deref(),
                 issue_url.as_deref(),
                 remote_snap,
                 now,
@@ -1503,14 +1624,20 @@ fn outbox_complete(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resu
         "id",
         "expected_revision",
         "issue_number",
+        "external_id",
         "issue_url",
         "remote",
     ])?;
     let prior = load_outbox_body(input.conn, id)?;
-    let (state, payload_raw): (String, String) = input.conn.query_row(
-        "SELECT json_extract(?1,'$.state'), json_extract(?1,'$.payload')",
+    let (state, source_kind, prior_external_id, payload_raw): (
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = input.conn.query_row(
+        "SELECT json_extract(?1,'$.state'), coalesce(json_extract(?1,'$.source_kind'),'github'), json_extract(?1,'$.external_id'), json_extract(?1,'$.payload')",
         [&prior],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if !matches!(state.as_str(), "delivering" | "outcome_unknown") {
         return Err(refuse(
@@ -1518,10 +1645,29 @@ fn outbox_complete(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resu
             format!("cannot complete outbox entry in state {state}"),
         ));
     }
-    let issue_number = input.integer("issue_number", None, MAX_INTEGER)?;
-    if issue_number < 1 {
-        return Err(Error::invalid("issue_number must be at least 1"));
-    }
+    let (issue_number, external_id): (Option<i64>, Option<String>) = if source_kind == "github" {
+        let num = input.integer("issue_number", None, MAX_INTEGER)?;
+        if num < 1 {
+            return Err(Error::invalid("issue_number must be at least 1"));
+        }
+        let ext = input.text("external_id", 128)?.or(prior_external_id);
+        (Some(num), ext)
+    } else {
+        let num = if input.kind("issue_number")?.is_some()
+            && input.kind("issue_number")?.as_deref() != Some("null")
+        {
+            Some(input.integer("issue_number", None, MAX_INTEGER)?)
+        } else {
+            None
+        };
+        let ext = input
+            .text("external_id", 128)?
+            .filter(|s| !s.trim().is_empty())
+            .or(prior_external_id)
+            .ok_or_else(|| Error::invalid("external_id is required for non-GitHub completion"))?;
+        validate_external_id(&ext)?;
+        (num, Some(ext))
+    };
     let issue_url = input.text("issue_url", 2048)?;
     let remote = match input.kind("remote")?.as_deref() {
         Some("object") => {
@@ -1548,13 +1694,14 @@ fn outbox_complete(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Resu
         id,
         &prior,
         issue_number,
+        external_id.as_deref(),
         issue_url.as_deref(),
         &remote,
         now,
     )?;
     let next_body: String = input.conn.query_row(
-        "SELECT json_set(?1,'$.revision',?2,'$.sync_id',?3,'$.issue_number',?4,'$.state','delivered','$.delivered_at',?5,'$.last_error',NULL,'$.conflict',NULL,'$.updated_at',?5)",
-        params![prior, revision, sid, issue_number, now],
+        "SELECT json_set(?1,'$.revision',?2,'$.sync_id',?3,'$.issue_number',coalesce(?4,json_extract(?1,'$.issue_number')),'$.external_id',coalesce(?5,json_extract(?1,'$.external_id')),'$.state','delivered','$.delivered_at',?6,'$.last_error',NULL,'$.conflict',NULL,'$.updated_at',?6)",
+        params![prior, revision, sid, issue_number, external_id, now],
         |r| r.get(0),
     )?;
     update_outbox_body(input.conn, id, revision, &next_body, Some(&sid))
@@ -1786,6 +1933,7 @@ pub(super) fn list_outbox(input: &Input<'_>, now: i64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::sha256_hex;
+    use crate::Store;
 
     #[test]
     fn sha256_matches_nist_vectors() {
@@ -1797,5 +1945,72 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn non_github_trackers_record_sync_links_and_confirmed_outbox_entries() {
+        let store = Store::open_in_memory().unwrap();
+
+        let repo_resp = store
+            .workbench_request(
+                "repositories.put",
+                r#"{"id":"repo-1","request_id":"req-repo-1","expected_revision":0,"name":"app","identity_key":"git:app","remote_url":null}"#,
+            )
+            .unwrap();
+        assert!(repo_resp.contains(r#""ok":true"#));
+
+        let item_resp = store
+            .workbench_request(
+                "items.put",
+                r#"{"id":"ext-jira-1","request_id":"req-item-1","expected_revision":0,"title":"[GP-12] Fix sync","description":"Details","kind":"task","status":"done","priority":1,"severity":null,"owner":null,"due_at":null,"labels":["tracker:jira"],"repository_ids":["repo-1"],"primary_repository_id":"repo-1","home_workspace_id":null,"position":0,"archived":false,"acceptance_criteria":[],"checklist":[],"links":[]}"#,
+            )
+            .unwrap();
+        assert!(item_resp.contains(r#""ok":true"#));
+
+        let link_resp = store
+            .workbench_request(
+                "github_sync.link",
+                r#"{"id":"sync-jira-1","request_id":"req-link-1","expected_revision":0,"task_id":"ext-jira-1","source_kind":"jira","repo_slug":"jira-acct-1:GP","external_id":"GP-12","issue_url":"https://org.atlassian.net/browse/GP-12","outbound_opt_in":true}"#,
+            )
+            .unwrap();
+        assert!(link_resp.contains(r#""source_kind":"jira""#));
+        assert!(link_resp.contains(r#""external_id":"GP-12""#));
+
+        // Unconfirmed outbox write must be refused.
+        let unconfirmed = store
+            .workbench_request(
+                "outbox.enqueue",
+                r#"{"id":"ob-1","request_id":"req-ob-0","expected_revision":0,"task_id":"ext-jira-1","op":"update_issue","fields":["state"],"confirmed":false,"idempotency_key":"tracker:jira:GP-12:done1"}"#,
+            )
+            .unwrap_err();
+        assert_eq!(unconfirmed.code, "confirmation_required");
+
+        // Confirmed outbox write succeeds and transitions pending -> delivering -> delivered.
+        let enqueued = store
+            .workbench_request(
+                "outbox.enqueue",
+                r#"{"id":"ob-1","request_id":"req-ob-1","expected_revision":0,"task_id":"ext-jira-1","op":"update_issue","fields":["state"],"confirmed":true,"idempotency_key":"tracker:jira:GP-12:done1"}"#,
+            )
+            .unwrap();
+        assert!(enqueued.contains(r#""ok":true"#));
+        assert!(enqueued.contains(r#""source_kind":"jira""#));
+        assert!(enqueued.contains(r#""state":"pending""#));
+
+        let claimed = store
+            .workbench_request(
+                "outbox.claim",
+                r#"{"id":"ob-1","request_id":"req-ob-2","expected_revision":1}"#,
+            )
+            .unwrap();
+        assert!(claimed.contains(r#""state":"delivering""#));
+
+        let completed = store
+            .workbench_request(
+                "outbox.complete",
+                r#"{"id":"ob-1","request_id":"req-ob-3","expected_revision":2,"external_id":"GP-12","issue_url":"https://org.atlassian.net/browse/GP-12"}"#,
+            )
+            .unwrap();
+        assert!(completed.contains(r#""ok":true"#));
+        assert!(completed.contains(r#""state":"delivered""#));
     }
 }

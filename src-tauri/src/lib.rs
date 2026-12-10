@@ -376,6 +376,14 @@ pub fn run() {
             // opens the migrated `terminal-sessions.v1.jsonl` rather than
             // caching an empty ledger from before migration.
             app.manage(crate::terminal::TerminalSessions::from_settings());
+            {
+                let wb_state = app.state::<workbench::WorkbenchState>().inner().clone();
+                let worker = crate::task_source::outbox_worker::OutboxWorkerHandle::start(
+                    wb_state,
+                    tool_config::default_config_dir(),
+                );
+                app.manage(worker);
+            }
             // This launch owns the app now: read how the last one ended, then
             // mark this one as running (cleared by `teardown::run`).
             logging::crash::begin_session();
@@ -1091,6 +1099,10 @@ pub fn run() {
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            task_source::commands::cmd_task_source_list,
+            task_source::commands::cmd_task_source_save_config,
+            task_source::commands::cmd_task_source_sync,
+            task_source::commands::cmd_task_source_enqueue_status_sync,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,

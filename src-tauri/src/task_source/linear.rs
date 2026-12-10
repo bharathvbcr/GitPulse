@@ -5,7 +5,7 @@ use super::{
     sanitize_title, unix_now_secs, NormalizedExternalTask, SourceAvailability, SourceCursor,
     SourceSyncReport, TaskFilter, TaskSource, TaskSourceError, TaskSourceKind,
 };
-use crate::github::forge::trackers::{fetch_linear_issues, TrackerIssue};
+use crate::github::forge::trackers::TrackerIssue;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
@@ -67,10 +67,20 @@ impl LinearTransport for LiveLinearTransport {
         filter: &TaskFilter,
     ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
         let limit = filter.limit.unwrap_or(25).clamp(1, 50);
-        let tasks = fetch_linear_issues(config.team_key.as_deref(), limit)
-            .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
+        let since = filter
+            .since_cursor
+            .as_ref()
+            .map(|c| c.cursor.trim())
+            .filter(|s| !s.is_empty());
+        let tasks = crate::github::forge::trackers::fetch_linear_issues_since(
+            config.team_key.as_deref(),
+            since,
+            limit,
+        )
+        .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
         Ok(tasks
             .into_iter()
+            .filter(|t| since.is_none_or(|s| t.updated_at.as_str() > s))
             .map(|t| TrackerIssue {
                 tracker: crate::github::forge::trackers::TrackerKind::Linear,
                 external_id: t.external_id,
