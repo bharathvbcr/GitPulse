@@ -1984,8 +1984,20 @@ fn claim_write_incomplete(target: &str, error: &str) -> HookOutput {
     ))
 }
 
+fn claim_write_untrusted(root: &Path, target: &str) -> HookOutput {
+    HookOutput::notice(format!(
+        "Waylode did not record an observed claim for {} because this repository is untrusted. \
+         To enable claim tracking, the person who owns this host can run {} in their own \
+         terminal (an agent must not run it).",
+        or_unknown(target),
+        crate::repository_trust::trust_command(root),
+    ))
+}
+
 /// Records the observed claim only after bypass has been applied, and only
-/// when the write is going to happen. A failed append is said out loud.
+/// when the write is going to happen. A failed append is said out loud, and a
+/// skipped write on an untrusted inert repository emits a concise notice so
+/// the caller knows claim tracking is inactive.
 fn record_let_through(
     input: &HookInput,
     pending: Option<PendingClaim>,
@@ -2005,7 +2017,14 @@ fn record_let_through(
         crate::insights::claims::now_ms(),
         pending.repair,
     ) {
-        Ok(()) => output,
+        Ok(crate::insights::claims::RecordOutcome::Recorded) => output,
+        Ok(crate::insights::claims::RecordOutcome::SkippedUntrusted) => {
+            if crate::repository_trust::require_git_safe(&pending.root).is_ok() {
+                merge_outputs(output, claim_write_untrusted(&pending.root, &pending.path))
+            } else {
+                output
+            }
+        }
         Err(error) => merge_outputs(output, claim_write_incomplete(&pending.path, &error)),
     }
 }
@@ -16738,6 +16757,37 @@ done
             ctx.matches("</waylode-untrusted-content>").count(),
             1,
             "{ctx}"
+        );
+    }
+
+    #[test]
+    fn record_let_through_warns_on_untrusted_inert_repo_without_writing_gitpulse() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["--no-pager", "init", "-q"]);
+        let root = dir.path().canonicalize().unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+        let input = HookInput {
+            host: HostKind::Claude,
+            session_id: "session-inert-untrusted".to_string(),
+            cwd: root_str,
+            ..Default::default()
+        };
+        let out = record_let_through(
+            &input,
+            Some(pending_claim(&root, "src/lib.rs")),
+            HookOutput::silent(),
+        );
+        let msg = out
+            .system_message
+            .as_deref()
+            .expect("expected untrusted-claim notice on inert untrusted repo");
+        assert!(msg.contains("src/lib.rs"), "{msg}");
+        assert!(msg.contains("untrusted"), "{msg}");
+        assert!(msg.contains("waylode-mcp trust"), "{msg}");
+        assert!(!msg.contains("--yes"), "{msg}");
+        assert!(
+            !root.join(".git").join("gitpulse").exists(),
+            "an untrusted inert repository's .git/gitpulse must not be created"
         );
     }
 }

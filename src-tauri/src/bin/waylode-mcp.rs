@@ -1148,30 +1148,26 @@ const TRUST_FORMS_AGENT: &str = "    waylode-mcp trust --list | --revoke <path>"
 
 const TRUST_PARAGRAPH_PERSON: &str = "\
 `trust` grants a repository the trust that running code in it requires (Git and
-the read tools already work in a repository whose own Git setup runs nothing),
-on a host with no Waylode desktop (a Linux cloud or SSH machine); it exists only
-in this headless build. It is for the person who owns the host, in a terminal:
-it shows the repository and asks them to type its folder name, and it refuses
-without a terminal on stdin and stderr, and inside an agent session.
-`trust --folder <dir>` trusts every repository inside <dir>, including ones
-added later (not the home folder or what contains it, temporary or shared
-folders, or a folder another account can write). `trust --yes <path>` skips the
-terminal for a setup script and records the grant as scripted; it is refused
-inside an agent session like every other form. `trust --list` shows each grant,
-trusted folder and \"always ask\", when it was recorded and by which surface;
-`trust --revoke <path>` removes one and makes it always ask. The desktop build grants in the Waylode app instead, and
-its `trust` says so and exits 1. This server never grants trust itself.";
+the read tools already work in a repository whose own Git setup runs nothing).
+It is for the person who owns the host, in a terminal: it shows the repository
+and asks them to type its folder name, and it refuses without a terminal on
+stdin and stderr, and inside an agent session. `trust --folder <dir>` trusts
+every repository inside <dir>, including ones added later (not the home folder
+or what contains it, temporary or shared folders, or a folder another account
+can write). `trust --yes <path>` skips the terminal for a setup script and
+records the grant as scripted; it is refused inside an agent session like every
+other form. `trust --list` shows each grant, trusted folder and \"always ask\",
+when it was recorded and by which surface; `trust --revoke <path>` removes one
+and makes it always ask. This server never grants trust itself.";
 
 const TRUST_PARAGRAPH_AGENT: &str = "\
-`trust` exists only in the headless build, for a host with no Waylode desktop (a
-Linux cloud or SSH machine). Granting a repository the trust that running code
-in it requires is the person's step: the person who owns the host runs it in
-their own terminal, where it asks them to type the repository's folder name. It
-refuses inside an agent session, so do not run it; ask that person.
-`trust --list` shows each grant, trusted folder and \"always ask\", when it was
-recorded and by which surface; `trust --revoke <path>` removes one and makes it
-always ask. The desktop build grants in the Waylode app instead, and its `trust`
-says so and exits 1. This server never grants trust itself.";
+`trust` manages repository trust from a terminal. Granting a repository the
+trust that running code in it requires is the person's step: the person who owns
+the host runs it in their own terminal, where it asks them to type the
+repository's folder name. It refuses inside an agent session, so do not run it;
+ask that person. `trust --list` shows each grant, trusted folder and \"always
+ask\", when it was recorded and by which surface; `trust --revoke <path>`
+removes one and makes it always ask. This server never grants trust itself.";
 
 /// The help text for `agent` (whether this process runs under an agent marker).
 fn usage(agent: bool) -> String {
@@ -1444,40 +1440,8 @@ fn run_one_shot(args: &[String]) -> i32 {
     }
 }
 
-/// What `trust` says in the desktop build. Trust there is granted in the app,
-/// and a second way to grant is not shipped in it, so this refuses rather than
-/// reading as an unknown command.
-#[cfg(feature = "gui")]
-fn desktop_trust_notice() -> CliOutput {
-    desktop_trust_notice_for(cfg!(target_os = "macos"))
-}
-
-/// [`desktop_trust_notice`] for a given platform: a Linux or Windows desktop build names
-/// "this computer", not "this Mac".
-#[cfg(feature = "gui")]
-fn desktop_trust_notice_for(is_macos: bool) -> CliOutput {
-    let place = if is_macos { "Mac" } else { "computer" };
-    CliOutput {
-        code: exit_status::TOOL_ERROR,
-        stdout: String::new(),
-        stderr: format!(
-            "waylode-mcp: grant trust in the Waylode app on this {place}: open the repository \
-             and choose Trust and Open. `waylode-mcp trust` exists only in the headless Linux \
-             build, which has no app to open.\n"
-        ),
-    }
-}
-
-#[cfg(feature = "gui")]
-fn run_trust(_args: &[String]) -> i32 {
-    let output = desktop_trust_notice();
-    eprint!("{}", output.stderr);
-    output.code
-}
-
-/// `trust` on a host with no desktop: [`waylode_lib::trust_cli`] with this
-/// process's own terminals, environment and streams.
-#[cfg(not(feature = "gui"))]
+/// `trust`: dispatches to [`waylode_lib::trust_cli`] with this process's own
+/// terminals, environment and streams across both desktop and headless builds.
 fn run_trust(args: &[String]) -> i32 {
     use std::io::IsTerminal;
     use waylode_lib::trust_cli;
@@ -3416,50 +3380,6 @@ mod cli_tests {
             format!("{}{}{}", &text[..a], &text[b..c], &text[d..])
         };
         assert_eq!(strip(&person), strip(&agent));
-    }
-
-    /// The desktop build grants in the app. `trust` there says so and fails,
-    /// where it used to be exit 2 and "unexpected argument".
-    #[cfg(feature = "gui")]
-    #[test]
-    fn trust_on_the_desktop_build_points_at_the_app_and_exits_1() {
-        let notice = desktop_trust_notice();
-        assert_eq!(notice.code, 1);
-        assert!(notice.stdout.is_empty());
-        assert!(
-            notice.stderr.contains(&format!(
-                "Waylode app on this {}",
-                if cfg!(target_os = "macos") {
-                    "Mac"
-                } else {
-                    "computer"
-                }
-            )),
-            "{}",
-            notice.stderr
-        );
-        assert!(
-            notice.stderr.contains("Trust and Open"),
-            "{}",
-            notice.stderr
-        );
-        assert!(!notice.stderr.contains("unexpected argument"));
-    }
-
-    /// The wording follows the platform, not the one the notice was first written on.
-    #[cfg(feature = "gui")]
-    #[test]
-    fn the_desktop_trust_notice_names_the_computer_off_macos() {
-        let mac = desktop_trust_notice_for(true).stderr;
-        let other = desktop_trust_notice_for(false).stderr;
-        assert!(mac.contains("Waylode app on this Mac:"), "{mac}");
-        assert!(other.contains("Waylode app on this computer:"), "{other}");
-        assert!(!other.contains("Mac"), "{other}");
-        for text in [&mac, &other] {
-            assert!(text.contains("Trust and Open"), "{text}");
-            assert!(text.contains("headless Linux build"), "{text}");
-        }
-        assert_eq!(desktop_trust_notice_for(false).code, 1);
     }
 
     #[cfg(unix)]

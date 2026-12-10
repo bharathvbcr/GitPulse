@@ -574,6 +574,26 @@ pub(crate) fn plain_nick(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '@' | '+'))
 }
 
+/// A valid HTTP or HTTPS URL prefix for `http.<url>.extraheader`: requires an
+/// `http://` or `https://` scheme, a non-empty host, and no control or
+/// whitespace characters.
+#[cfg(unix)]
+fn is_http_url_prefix(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    !host.is_empty() && !host.starts_with(':')
+}
+
 #[cfg(unix)]
 /// The allowlist: whether `section.[subsection.]key = value` names no program.
 /// `value` is `None` for a bare `key` (boolean true). Section and key compare
@@ -688,6 +708,24 @@ pub(crate) fn allowed(
             _ => fail(),
         },
         ("lfs", Some(_)) if key == "access" => Ok(()),
+        // CI checkouts such as GitHub Actions `actions/checkout` write
+        // `http.<url>.extraheader` for bearer/basic auth; the header is data
+        // sent over HTTP, never a program path. Keep all other `http.*` keys
+        // (such as `cookieFile`) off the allowlist.
+        ("http", sub) if key == "extraheader" => {
+            if let Some(url) = sub {
+                if !is_http_url_prefix(url) {
+                    return no(format!(
+                        "http.{url}.extraheader does not name a valid HTTP or HTTPS URL prefix"
+                    ));
+                }
+            }
+            match value {
+                Some(v) if !v.chars().any(char::is_control) => Ok(()),
+                Some(_) => no("http.extraheader contains control characters or multiple lines"),
+                None => no("http.extraheader has no value"),
+            }
+        }
         _ => fail(),
     }
 }
@@ -803,6 +841,46 @@ mod tests {
             assess_config(&format!("[core]\n\tfsmonitor = {value}\n")).expect(value);
         }
         assess_config("[core]\n\tfsmonitor\n").expect("a bare key is the boolean true");
+    }
+
+    #[test]
+    fn http_extraheader_is_inert_for_single_line_values_and_http_prefixes() {
+        assess_config("[http \"https://github.com/\"]\n\textraheader = AUTHORIZATION: basic ***\n")
+            .expect("actions/checkout https extraheader is inert");
+        assess_config("[http \"http://localhost:8080/org/\"]\n\textraheader = X-CI: 1\n")
+            .expect("http prefix extraheader is inert");
+        assess_config("[http]\n\textraheader = X-Test: value\n")
+            .expect("unscoped http.extraheader is inert");
+        assess_config("[http]\n\textraheader =\n").expect("empty http.extraheader reset is inert");
+
+        // Multi-line values, control characters, and bare keys are rejected.
+        refused("[http \"https://github.com/\"]\n\textraheader = \"X-A: 1\\nX-B: 2\"\n");
+        refused("[http]\n\textraheader = \"X-A: 1\\t2\"\n");
+        refused("[http \"https://github.com/\"]\n\textraheader\n");
+
+        // Non-HTTP(S) or malformed URL subsections are rejected.
+        for bad_sub in [
+            "ssh://github.com/",
+            "file:///etc/passwd",
+            "ext::sh -c x",
+            "https://",
+            "https:///path",
+            "https://:8080/",
+            "https://github.com/ with space",
+            "github.com",
+            "",
+        ] {
+            refused(&format!(
+                "[http \"{bad_sub}\"]\n\textraheader = AUTHORIZATION: basic ***\n"
+            ));
+        }
+
+        // Other http.* keys remain rejected.
+        assert!(
+            refused("[http \"https://github.com/\"]\n\tcookieFile = /tmp/cookies\n")
+                .contains("cookiefile")
+        );
+        assert!(refused("[http]\n\tcookieFile = /tmp/cookies\n").contains("http.cookiefile"));
     }
 
     #[test]
