@@ -74,6 +74,7 @@
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { reportPanelError } from "../diagnostics/report";
+  import { keyboardScrollable } from "../dom/keyboardScrollable";
   import { formatError } from "../ui/formatError";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
@@ -1112,7 +1113,10 @@
     </div>
     <details class="mt-1">
       <summary class="cursor-pointer text-micro text-textMuted">Diagnostics</summary>
-      <pre class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll">{diagnosticsPreview}</pre>
+      <pre
+        use:keyboardScrollable={{ ariaLabel: "Firebase diagnostics" }}
+        class="mt-1 max-h-72 overflow-auto whitespace-pre-wrap wrap-break-word rounded-lg bg-background p-2 font-mono text-micro leading-relaxed text-textPrimary select-text gp-scroll"
+      >{diagnosticsPreview}</pre>
     </details>
   {/if}
 </section>

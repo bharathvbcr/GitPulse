@@ -29,6 +29,7 @@
   import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { observeResize } from "../../dom/observeResize";
+  import { keyboardScrollable } from "../../dom/keyboardScrollable";
   import { openInDefaultApp } from "../../desktop/openInShell";
   import { copyImageBlob, copyText } from "../../desktop/clipboard";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -1093,8 +1094,8 @@
     <!-- Preview Stage (`m-auto` inside `overflow-auto` keeps top-left reachable when zoomed) -->
     <div
       bind:this={stageEl}
-      tabindex="-1"
-      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 focus:outline-none {isPanning
+      use:keyboardScrollable={{ ariaLabel: filePath ? `SVG preview for ${filePath}` : "SVG preview" }}
+      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 {isPanning
         ? 'cursor-grabbing select-none'
         : canPan
           ? 'cursor-grab'

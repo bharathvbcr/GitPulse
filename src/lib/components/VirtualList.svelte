@@ -6,6 +6,7 @@
     ensureNonEmptyWindow,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
+  import { keyboardScrollable as keyboardScrollableAction } from "../dom/keyboardScrollable";
   import ScrollCue from "./ScrollCue.svelte";
 
   interface Props {
@@ -61,6 +62,18 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /**
+     * Accessible label applied alongside `role="region"` only while the scroll
+     * container is dynamically made keyboard-focusable (overflowing with no
+     * focusable descendants).
+     */
+    ariaLabel?: string;
+    /**
+     * Dynamically make the scroll container keyboard-focusable when it
+     * overflows without focusable descendants. Lists with custom roving focus
+     * or `aria-activedescendant` (such as `FileTreePanel`) opt out with `false`.
+     */
+    keyboardScrollable?: boolean;
   }
 
   let {
@@ -75,6 +88,8 @@
     row,
     class: className = "",
     scrollCue = false,
+    ariaLabel,
+    keyboardScrollable = true,
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -163,13 +178,23 @@
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
-    <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
+    <div
+      bind:this={scroller}
+      onscroll={handleScroll}
+      use:keyboardScrollableAction={{ enabled: keyboardScrollable, ariaLabel }}
+      class="overflow-auto gp-scroll h-full"
+    >
       {@render body()}
     </div>
     <ScrollCue target={scroller} axis="y" />
   </div>
 {:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+  <div
+    bind:this={scroller}
+    onscroll={handleScroll}
+    use:keyboardScrollableAction={{ enabled: keyboardScrollable, ariaLabel }}
+    class="overflow-auto gp-scroll relative {className}"
+  >
     {@render body()}
   </div>
 {/if}

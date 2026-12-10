@@ -13,6 +13,7 @@
   import { bytesFromBase64Prefix, hexDumpRows } from "../../files/hexDump";
   import { isHtmlFile } from "../../files/htmlPreview";
   import { isSvgFile } from "../../files/svgPreview";
+  import { keyboardScrollable } from "../../dom/keyboardScrollable";
   import CodeViewer from "./CodeViewer.svelte";
   import LazyMount from "../LazyMount.svelte";
   import ScrollCue from "../ScrollCue.svelte";
@@ -204,7 +205,11 @@
     </div>
 
     <!-- Image Canvas Area with Transparency Grid (`m-auto` keeps top-left reachable when zoomed) -->
-    <div class="flex-1 min-h-0 flex p-8 overflow-auto gp-scroll bg-background/80 relative" data-raster-stage>
+    <div
+      use:keyboardScrollable={{ ariaLabel: filePath ? `Image preview for ${filePath}` : "Image preview" }}
+      class="flex-1 min-h-0 flex p-8 overflow-auto gp-scroll bg-background/80 relative"
+      data-raster-stage
+    >
       <div
         class="m-auto shrink-0 rounded-xl border border-edgeStrong shadow-card p-2 bg-[radial-gradient(rgb(var(--c-border)/0.6)_1px,transparent_1px)] bg-size-[16px_16px] flex items-center justify-center {imageFit
           ? 'max-w-full max-h-full overflow-hidden'
@@ -294,7 +299,10 @@
       <ScrollCue target={binaryBar} axis="x" />
     </div>
 
-    <div class="flex-1 min-h-0 p-4 overflow-auto gp-scroll font-mono text-meta leading-5">
+    <div
+      use:keyboardScrollable={{ ariaLabel: filePath ? `Binary hex dump for ${filePath}` : "Binary hex dump" }}
+      class="flex-1 min-h-0 p-4 overflow-auto gp-scroll font-mono text-meta leading-5"
+    >
       <div class="space-y-1">
         <div class="flex items-center gap-4 text-faint pb-1 select-none font-semibold min-w-max">
           <span class="w-20">Offset</span>

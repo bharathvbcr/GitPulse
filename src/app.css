@@ -2511,6 +2511,21 @@ html.macos .gp-glass.gp-status-bar {
   overscroll-behavior: contain;
 }
 
+/* Keyboard-scrollable panes dynamically receive tabindex="0" when they overflow
+   without focusable descendants. Draw an inset outline so the focus ring stays
+   visible without clipping at pane edges (WCAG 2.2 SC 2.4.7 / G195). */
+.gp-scroll[tabindex="0"]:focus-visible {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: -2px;
+}
+
+@media (forced-colors: active) {
+  .gp-scroll[tabindex="0"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 /* Title-bar clusters must scroll without a 8px track eating the 40px header. */
 .gp-header-scroll {
   overflow-x: auto;

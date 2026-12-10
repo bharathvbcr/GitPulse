@@ -835,6 +835,7 @@
           bind:scrollTop={listScroll}
           rowHeight={ROW}
           overscan={15}
+          ariaLabel={filePath ? `Git blame for ${filePath}` : "Git blame"}
           class="flex-1 min-w-0 h-full px-1.5"
         >
           {#snippet row(line, index)}

@@ -1886,6 +1886,7 @@
           contentWidth
           bind:scrollTop
           scrollCue
+          keyboardScrollable={false}
           class="h-full"
         >
           {#snippet row(r, index)}
