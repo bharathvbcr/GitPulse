@@ -43,11 +43,14 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME: usize = 64 * 1024;
-/// Default wait for the Mac's verdict (the spec's lid-close hold).
-pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(30);
+/// Default wait for the Mac's verdict: strictly shorter than the 10 s
+/// `PreToolUse` hook timeout in `plugins/waylode/hooks/hooks.json` so a timed-out
+/// remote deny is emitted before Claude Code fails open (spec 004 T-38).
+pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(8);
 /// Upper bound on a configured deadline; a larger value is clamped.
 pub const MAX_DEADLINE: Duration = Duration::from_secs(600);
 /// Domain separator prefixed to every signed verdict.
@@ -157,6 +160,42 @@ fn is_hex32(s: &str) -> bool {
     s.len() == HEX32_LEN && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Computes lowercase hex SHA-256 over raw hook input bytes.
+#[must_use]
+pub fn sha256_hex(input: &[u8]) -> String {
+    hex::encode(Sha256::digest(input))
+}
+
+/// Raw hook metadata supplied by the remote hook caller before the proxy mints
+/// a fresh random nonce and computes `input_sha256` locally (spec 004 T-22).
+///
+/// Deliberately carries no `nonce` or `input_sha256` fields (`deny_unknown_fields`
+/// rejects them) so a caller cannot replay a previously signed `no_opinion`
+/// request/verdict pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawHookRequest {
+    pub session_id: String,
+    pub tool: String,
+    pub cwd: String,
+    /// Raw hook tool input payload; hashed locally by the proxy into `input_sha256`.
+    #[serde(default)]
+    pub raw_input: String,
+}
+
+impl RawHookRequest {
+    /// Mints a [`GateRequest`] with a fresh random nonce and locally computed
+    /// `input_sha256` from `raw_input`.
+    pub fn into_gate_request(&self) -> Result<GateRequest, String> {
+        GateRequest::from_raw(
+            &self.session_id,
+            &self.tool,
+            &self.cwd,
+            self.raw_input.as_bytes(),
+        )
+    }
+}
+
 /// What the remote hook asks the Mac to judge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,6 +210,18 @@ pub struct GateRequest {
 }
 
 impl GateRequest {
+    /// Builds a request with a fresh random nonce and locally computed
+    /// `input_sha256` from `raw_input`.
+    pub fn from_raw(
+        session_id: &str,
+        tool: &str,
+        cwd: &str,
+        raw_input: &[u8],
+    ) -> Result<Self, String> {
+        let digest = sha256_hex(raw_input);
+        Self::new(session_id, tool, cwd, &digest)
+    }
+
     /// Builds a request with a fresh random nonce.
     pub fn new(
         session_id: &str,
@@ -416,8 +467,32 @@ pub fn decide<R: Read + Send + 'static>(
     }
 }
 
-/// Stream form used by the binary: frame 1 is the hook's [`GateRequest`],
-/// frame 2 is the Mac's [`Verdict`]. `deadline` bounds both together.
+/// Relay form used by the binary (spec 004 T-22): mints a fresh random nonce
+/// and hashes `raw.raw_input` locally via [`GateRequest::from_raw`], emits the
+/// [`GateRequest`] frame on `writer` so the Mac can sign a verdict bound to
+/// that fresh nonce, then waits up to `deadline` for the signed [`Verdict`]
+/// frame on `reader` and verifies it. Any failure is a deny.
+#[must_use]
+pub fn decide_relay<R: Read + Send + 'static, W: Write>(
+    raw: &RawHookRequest,
+    writer: &mut W,
+    reader: R,
+    mac_public_key: &VerifyingKey,
+    deadline: Duration,
+) -> Outcome {
+    let request = match raw.into_gate_request() {
+        Ok(req) => req,
+        Err(e) => return deny(format!("invalid gate request: {e}")),
+    };
+    if let Err(e) = write_json_frame(writer, &request) {
+        return deny(format!("failed to send gate request to the Mac: {e}"));
+    }
+    decide(&request, reader, mac_public_key, deadline)
+}
+
+/// Stream form used for testing or pre-framed readers: frame 1 is the hook's
+/// [`GateRequest`], frame 2 is the Mac's [`Verdict`]. `deadline` bounds both
+/// together.
 #[must_use]
 pub fn decide_stream<R: Read + Send + 'static>(
     reader: R,

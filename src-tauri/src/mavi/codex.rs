@@ -20,38 +20,57 @@ use waylode_protocol::wire::ApprovalDecisionKind;
 /// Maps a Mavi permission mode onto immutable Codex host-owned policy settings.
 ///
 /// Mirrors `workbench::terminal_command::apply_permission_mode`: `bypass` is
-/// refused without explicit `acknowledged == true`.
+/// refused without explicit `acknowledged == true`, and is always refused under
+/// any non-`Native` isolation posture so `DangerFullAccess` is never granted
+/// when `Contained` or `Container` isolation is active.
 pub fn codex_policy_for_mode(
     mode: &str,
     acknowledged: bool,
+    posture: crate::isolation::policy::IsolationPosture,
 ) -> Result<(CodexApprovalPolicy, CodexSandboxMode), String> {
+    use crate::isolation::policy::IsolationPosture;
+
+    let mode = mode.trim();
+    if mode == "bypass" && posture != IsolationPosture::Native {
+        return Err(format!(
+            "Bypass mode and DangerFullAccess are prohibited under '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
+    }
     if mode == "bypass" && !acknowledged {
         return Err("Bypass mode requires explicit acknowledgement.".into());
     }
     if mode != "bypass" && acknowledged {
         return Err("Only bypass mode takes an acknowledgement.".into());
     }
-    match mode {
-        "inspect" => Ok((CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly)),
-        "ask" => Ok((
+    let (approval, sandbox) = match mode {
+        "inspect" => (CodexApprovalPolicy::Never, CodexSandboxMode::ReadOnly),
+        "ask" => (
             CodexApprovalPolicy::OnRequest,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "plan" => Ok((CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)),
-        "edit" => Ok((
+        ),
+        "plan" => (CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly),
+        "edit" => (
             CodexApprovalPolicy::OnFailure,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "preapproved" | "auto_review" => Ok((
+        ),
+        "preapproved" | "auto_review" => (
             CodexApprovalPolicy::OnRequest,
             CodexSandboxMode::WorkspaceWrite,
-        )),
-        "bypass" => Ok((
+        ),
+        "bypass" => (
             CodexApprovalPolicy::Never,
             CodexSandboxMode::DangerFullAccess,
-        )),
-        other => Err(format!("Unsupported permission mode for Codex: {other}")),
+        ),
+        other => return Err(format!("Unsupported permission mode for Codex: {other}")),
+    };
+    if posture != IsolationPosture::Native && sandbox == CodexSandboxMode::DangerFullAccess {
+        return Err(format!(
+            "Codex DangerFullAccess sandbox is prohibited under '{}' runtime isolation posture.",
+            posture.as_str()
+        ));
     }
+    Ok((approval, sandbox))
 }
 
 /// Maps Mavi's `allow`/`deny` decision onto Codex's P0-4 decision surface.
@@ -975,8 +994,17 @@ pub(crate) fn spawn_codex_driver(
                                         continue;
                                     }
                                 }
+                                // Re-read the effective posture so a floor that tightened
+                                // since start still refuses bypass (fail closed on error).
+                                let posture = match crate::isolation::effective::effective_isolation_policy_with_floor() {
+                                    Ok(enforced) => enforced.policy.posture,
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err));
+                                        continue;
+                                    }
+                                };
                                 let (approval_policy, sandbox_mode) =
-                                    match codex_policy_for_mode(&mode, acknowledged) {
+                                    match codex_policy_for_mode(&mode, acknowledged, posture) {
                                         Ok(pair) => pair,
                                         Err(err) => {
                                             let _ = reply.send(Err(err));
@@ -1539,33 +1567,66 @@ mod tests {
 
     #[test]
     fn codex_policy_mapping_enforces_bypass_acknowledgement() {
+        use crate::isolation::policy::IsolationPosture;
+
         assert_eq!(
-            codex_policy_for_mode("ask", false).unwrap(),
+            codex_policy_for_mode("ask", false, IsolationPosture::Native).unwrap(),
             (
                 CodexApprovalPolicy::OnRequest,
                 CodexSandboxMode::WorkspaceWrite
             )
         );
         assert_eq!(
-            codex_policy_for_mode("plan", false).unwrap(),
+            codex_policy_for_mode("plan", false, IsolationPosture::Native).unwrap(),
             (CodexApprovalPolicy::Untrusted, CodexSandboxMode::ReadOnly)
         );
         assert_eq!(
-            codex_policy_for_mode("edit", false).unwrap(),
+            codex_policy_for_mode("edit", false, IsolationPosture::Native).unwrap(),
             (
                 CodexApprovalPolicy::OnFailure,
                 CodexSandboxMode::WorkspaceWrite
             )
         );
-        assert!(codex_policy_for_mode("bypass", false).is_err());
-        assert!(codex_policy_for_mode("ask", true).is_err());
+        assert!(codex_policy_for_mode("bypass", false, IsolationPosture::Native).is_err());
+        assert!(codex_policy_for_mode("ask", true, IsolationPosture::Native).is_err());
         assert_eq!(
-            codex_policy_for_mode("bypass", true).unwrap(),
+            codex_policy_for_mode("bypass", true, IsolationPosture::Native).unwrap(),
             (
                 CodexApprovalPolicy::Never,
                 CodexSandboxMode::DangerFullAccess
             )
         );
+    }
+
+    #[test]
+    fn codex_policy_rejects_bypass_and_danger_full_access_under_non_native_posture() {
+        use crate::isolation::policy::IsolationPosture;
+
+        for posture in [IsolationPosture::Contained, IsolationPosture::Container] {
+            for acknowledged in [false, true] {
+                let err = codex_policy_for_mode("bypass", acknowledged, posture)
+                    .expect_err("bypass must be rejected under non-Native posture");
+                assert!(err.contains("prohibited"), "{posture:?}: {err}");
+            }
+            for mode in [
+                "inspect",
+                "ask",
+                "plan",
+                "edit",
+                "preapproved",
+                "auto_review",
+            ] {
+                let (_, sandbox) = codex_policy_for_mode(mode, false, posture)
+                    .unwrap_or_else(|e| panic!("{mode} under {posture:?} should succeed: {e}"));
+                assert!(
+                    matches!(
+                        sandbox,
+                        CodexSandboxMode::ReadOnly | CodexSandboxMode::WorkspaceWrite
+                    ),
+                    "expected ReadOnly or WorkspaceWrite for {mode} under {posture:?}, got {sandbox:?}"
+                );
+            }
+        }
     }
 
     #[test]

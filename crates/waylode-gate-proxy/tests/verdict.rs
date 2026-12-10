@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use waylode_gate_proxy::{
-    decide, decide_stream, decode_body, parse_public_key_hex, read_frame, verify, write_frame,
-    write_json_frame, Decision, FrameError, GateRequest, Outcome, Verdict, MAX_FRAME,
-    SIGNING_DOMAIN,
+    decide, decide_stream, decode_body, parse_public_key_hex, read_frame, sha256_hex, verify,
+    write_frame, write_json_frame, Decision, FrameError, GateRequest, Outcome, RawHookRequest,
+    Verdict, DEFAULT_DEADLINE, MAX_FRAME, SIGNING_DOMAIN,
 };
 
 const HASH: &str = "11111111111111111111111111111111111111111111111111111111111111aa";
@@ -586,7 +586,7 @@ fn public_key_parsing_rejects_bad_input() {
 
 // ---- the binary ------------------------------------------------------------
 
-fn run_bin(args: &[&str], stdin_bytes: &[u8], hold_open: bool) -> (Option<i32>, serde_json::Value) {
+fn run_bin_raw_error(args: &[&str], stdin_bytes: &[u8]) -> (Option<i32>, serde_json::Value) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_waylode-gate-proxy"))
         .args(args)
         .env_remove("WAYLODE_GATE_MAC_PUBKEY")
@@ -596,37 +596,143 @@ fn run_bin(args: &[&str], stdin_bytes: &[u8], hold_open: bool) -> (Option<i32>, 
         .spawn()
         .expect("spawn");
     let mut stdin = child.stdin.take().expect("stdin");
-    // The child may exit before reading everything; a broken pipe is fine.
     let _ = stdin.write_all(stdin_bytes);
-    let kept = if hold_open { Some(stdin) } else { None };
+    drop(stdin);
     let out = child.wait_with_output().expect("wait");
-    drop(kept);
     let body = read_frame(&mut Cursor::new(out.stdout)).expect("outcome frame");
     let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
     (out.status.code(), v)
+}
+
+fn run_bin_relay(
+    args: &[&str],
+    initial_stdin: Option<&[u8]>,
+    respond: impl FnOnce(&GateRequest) -> Option<Vec<u8>>,
+    hold_open: bool,
+) -> (Option<i32>, GateRequest, serde_json::Value) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_waylode-gate-proxy"))
+        .args(args)
+        .env_remove("WAYLODE_GATE_MAC_PUBKEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = child.stdout.take().expect("stdout");
+    if let Some(bytes) = initial_stdin {
+        stdin.write_all(bytes).expect("write raw hook frame");
+        stdin.flush().expect("flush raw hook frame");
+    }
+    let req_body = read_frame(&mut stdout).expect("proxy-minted GateRequest frame");
+    let minted: GateRequest = decode_body(&req_body).expect("decode GateRequest");
+    if let Some(verdict_bytes) = respond(&minted) {
+        let _ = stdin.write_all(&verdict_bytes);
+        let _ = stdin.flush();
+    }
+    let kept = if hold_open { Some(stdin) } else { None };
+    let outcome_body = read_frame(&mut stdout).expect("outcome frame");
+    let status = child.wait().expect("wait");
+    drop(kept);
+    let v: serde_json::Value = serde_json::from_slice(&outcome_body).expect("json");
+    (status.code(), minted, v)
+}
+
+#[test]
+fn proxy_mints_fresh_nonce_hashes_raw_input_and_rejects_replay() {
+    let (sk, vk) = pinned();
+    let key = hex::encode(vk.to_bytes());
+    let raw_input = r#"{"command":"git status"}"#;
+    let expected_hash = sha256_hex(raw_input.as_bytes());
+    assert_eq!(expected_hash.len(), 64);
+
+    // Default deadline must stay strictly under the 10s hook timeout.
+    assert!(DEFAULT_DEADLINE < Duration::from_secs(10));
+
+    // Two runs with identical raw input mint distinct nonces and identical local SHA-256.
+    let raw_req = RawHookRequest {
+        session_id: "sess-replay".into(),
+        tool: "Bash".into(),
+        cwd: "/srv/work".into(),
+        raw_input: raw_input.into(),
+    };
+    let (code1, minted1, out1) = run_bin_relay(
+        &["--mac-pubkey", &key],
+        Some(&frame_of(&raw_req)),
+        |minted| Some(frame_of(&sign(&sk, minted, Decision::NoOpinion, ""))),
+        false,
+    );
+    assert_eq!(
+        (code1, out1["outcome"].as_str()),
+        (Some(0), Some("no_decision"))
+    );
+    assert_eq!(minted1.input_sha256, expected_hash);
+
+    // Replaying the signed no_opinion verdict from run 1 against run 2 MUST fail closed.
+    let captured_verdict = sign(&sk, &minted1, Decision::NoOpinion, "");
+    let (code2, minted2, out2) = run_bin_relay(
+        &["--mac-pubkey", &key],
+        Some(&frame_of(&raw_req)),
+        |_minted| Some(frame_of(&captured_verdict)),
+        false,
+    );
+    assert_ne!(minted1.nonce, minted2.nonce);
+    assert_eq!(minted2.input_sha256, expected_hash);
+    assert_eq!((code2, out2["outcome"].as_str()), (Some(2), Some("deny")));
+    assert!(out2["reason"].as_str().unwrap_or("").contains("nonce"));
+
+    // Attempting to inject a caller-supplied nonce/input_sha256 frame is rejected.
+    let (code_inject, out_inject) =
+        run_bin_raw_error(&["--mac-pubkey", &key], &frame_of(&request()));
+    assert_eq!(
+        (code_inject, out_inject["outcome"].as_str()),
+        (Some(2), Some("deny"))
+    );
 }
 
 #[test]
 fn binary_exit_codes_follow_the_outcome() {
     let (sk, vk) = pinned();
     let key = hex::encode(vk.to_bytes());
-    let req = request();
-    let stream = |d: Decision| {
-        let mut w = frame_of(&req);
-        w.extend(frame_of(&sign(&sk, &req, d, "why")));
-        w
-    };
+    let cli_args = [
+        "--mac-pubkey",
+        &key,
+        "--session-id",
+        "sess-1",
+        "--tool",
+        "Bash",
+        "--cwd",
+        "/srv/work",
+        "--raw-input",
+        r#"{"command":"ls"}"#,
+    ];
 
-    let (code, out) = run_bin(&["--mac-pubkey", &key], &stream(Decision::NoOpinion), false);
+    let (code, minted, out) = run_bin_relay(
+        &cli_args,
+        None,
+        |req| Some(frame_of(&sign(&sk, req, Decision::NoOpinion, "why"))),
+        false,
+    );
+    assert_eq!(minted.input_sha256, sha256_hex(br#"{"command":"ls"}"#));
     assert_eq!(
         (code, out["outcome"].as_str()),
         (Some(0), Some("no_decision"))
     );
 
-    let (code, out) = run_bin(&["--mac-pubkey", &key], &stream(Decision::Ask), false);
+    let (code, _, out) = run_bin_relay(
+        &cli_args,
+        None,
+        |req| Some(frame_of(&sign(&sk, req, Decision::Ask, "why"))),
+        false,
+    );
     assert_eq!((code, out["outcome"].as_str()), (Some(3), Some("ask")));
 
-    let (code, out) = run_bin(&["--mac-pubkey", &key], &stream(Decision::Deny), false);
+    let (code, _, out) = run_bin_relay(
+        &cli_args,
+        None,
+        |req| Some(frame_of(&sign(&sk, req, Decision::Deny, "why"))),
+        false,
+    );
     assert_eq!((code, out["outcome"].as_str()), (Some(2), Some("deny")));
 }
 
@@ -637,7 +743,7 @@ fn binary_denies_on_bad_config_garbage_and_silence() {
 
     // No key, bad key, unknown flag: all deny with exit 2.
     for args in [vec![], vec!["--mac-pubkey", "zz"], vec!["--bogus"]] {
-        let (code, out) = run_bin(&args, b"", false);
+        let (code, out) = run_bin_raw_error(&args, b"");
         assert_eq!(
             (code, out["outcome"].as_str()),
             (Some(2), Some("deny")),
@@ -646,14 +752,21 @@ fn binary_denies_on_bad_config_garbage_and_silence() {
     }
 
     // Garbage on stdin.
-    let (code, out) = run_bin(&["--mac-pubkey", &key], b"not a frame at all", false);
+    let (code, out) = run_bin_raw_error(&["--mac-pubkey", &key], b"not a frame at all");
     assert_eq!((code, out["outcome"].as_str()), (Some(2), Some("deny")));
 
     // The Mac never answers and the pipe stays open: deadline fires.
     let started = Instant::now();
-    let (code, out) = run_bin(
+    let raw_req = RawHookRequest {
+        session_id: "sess-1".into(),
+        tool: "Bash".into(),
+        cwd: "/srv/work".into(),
+        raw_input: "{}".into(),
+    };
+    let (code, _, out) = run_bin_relay(
         &["--mac-pubkey", &key, "--deadline-secs", "1"],
-        &frame_of(&request()),
+        Some(&frame_of(&raw_req)),
+        |_| None,
         true,
     );
     assert_eq!((code, out["outcome"].as_str()), (Some(2), Some("deny")));

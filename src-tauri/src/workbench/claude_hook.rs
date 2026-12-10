@@ -415,6 +415,75 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
     Ok(Value::Object(out))
 }
 
+/// Minimum Claude Code version documented to support `"onFailure": "block"` on
+/// `PreToolUse` hooks (spec 004 research: Claude Code v2.1.295+).
+pub const MIN_ON_FAILURE_BLOCK_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 295);
+
+/// Parses a `claude --version` string (e.g. `"2.1.295 (Claude Code)"`) and
+/// returns `true` iff the probed version supports `"onFailure": "block"`.
+#[must_use]
+pub fn claude_version_supports_on_failure_block(version_output: &str) -> bool {
+    let token = version_output
+        .split_whitespace()
+        .find(|part| part.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let Some(raw) = token else {
+        return false;
+    };
+    let core = raw.split(['-', '+']).next().unwrap_or(raw);
+    let mut parts = core.split('.');
+    let (Some(maj), Some(min), Some(patch)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(maj), Ok(min), Ok(patch)) =
+        (maj.parse::<u32>(), min.parse::<u32>(), patch.parse::<u32>())
+    else {
+        return false;
+    };
+    (maj, min, patch) >= MIN_ON_FAILURE_BLOCK_CLAUDE_VERSION
+}
+
+/// Builds remote `PreToolUse` hook entries from the canonical plugin manifest,
+/// setting `"onFailure": "block"` on deciding hooks (`collision-guard`,
+/// `command-gate`) ONLY when `remote_claude_version` proves the remote Claude
+/// binary supports it (spec 004 T-38).
+pub fn remote_pre_tool_use_hooks(
+    hook_binary: &str,
+    remote_claude_version: Option<&str>,
+) -> Result<Value, String> {
+    let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
+        .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
+    let mut groups = manifest
+        .pointer("/hooks/PreToolUse")
+        .cloned()
+        .ok_or("the plugin hook manifest has no PreToolUse hooks")?;
+    let add_on_failure =
+        remote_claude_version.is_some_and(claude_version_supports_on_failure_block);
+    let prefix = format!("{HOOK_NAME} ");
+    let quoted = shell_quote(hook_binary);
+    for group in groups.as_array_mut().into_iter().flatten() {
+        for hook in group
+            .get_mut("hooks")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let command = hook
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if let Some(rest) = command.strip_prefix(&prefix) {
+                hook["command"] = json!(format!("{quoted} {rest}"));
+                let subcommand = rest.split_whitespace().next().unwrap_or("");
+                if add_on_failure && matches!(subcommand, "collision-guard" | "command-gate") {
+                    hook["onFailure"] = json!("block");
+                }
+            }
+        }
+    }
+    Ok(groups)
+}
+
 /// Lays `addition` (a `hooks` object) over `existing` event by event: a hook
 /// the user's own `--settings` already defines stays, ours is added after it.
 pub(crate) fn merge_hooks(existing: Option<&Value>, addition: Value) -> Value {
@@ -1198,5 +1267,38 @@ mod tests {
             );
         }
         assert!(settings_hooks_for(Path::new(""), true).is_err());
+    }
+
+    #[test]
+    fn remote_pre_tool_use_sets_on_failure_block_only_when_probed_claude_supports_it() {
+        assert!(!claude_version_supports_on_failure_block(""));
+        assert!(!claude_version_supports_on_failure_block(
+            "2.1.294 (Claude Code)"
+        ));
+        assert!(claude_version_supports_on_failure_block(
+            "2.1.295 (Claude Code)"
+        ));
+        assert!(claude_version_supports_on_failure_block("claude 2.1.332"));
+        assert!(claude_version_supports_on_failure_block("3.0.0-beta.1"));
+
+        let supported =
+            remote_pre_tool_use_hooks("waylode-hook", Some("2.1.295 (Claude Code)")).unwrap();
+        for group in supported.as_array().unwrap() {
+            for hook in group["hooks"].as_array().unwrap() {
+                assert_eq!(hook["onFailure"], json!("block"), "{hook}");
+            }
+        }
+
+        for old_or_unknown in [None, Some("2.1.294 (Claude Code)"), Some("unknown")] {
+            let unsupported = remote_pre_tool_use_hooks("waylode-hook", old_or_unknown).unwrap();
+            for group in unsupported.as_array().unwrap() {
+                for hook in group["hooks"].as_array().unwrap() {
+                    assert!(
+                        hook.get("onFailure").is_none(),
+                        "older/unknown Claude ({old_or_unknown:?}) must not receive onFailure: {hook}"
+                    );
+                }
+            }
+        }
     }
 }
