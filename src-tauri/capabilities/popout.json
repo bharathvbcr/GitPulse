@@ -249,6 +249,7 @@
     "allow-cmd-mavi-stop",
     "allow-cmd-mavi-summarize",
     "allow-cmd-markdown-render",
+    "allow-cmd-read-markdown-media",
     "allow-cmd-mcp-info",
     "allow-cmd-merge-branch",
     "allow-cmd-move-path",

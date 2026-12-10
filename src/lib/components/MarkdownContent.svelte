@@ -17,8 +17,10 @@
     handleMarkdownClick,
     handleMarkdownKeydown,
     prepareRenderedMarkdown,
+    type MarkdownClickContext,
     type MarkdownNote,
   } from "../files/markdownLinks";
+  import { decodeBase64ToBlobUrl, readMarkdownMedia } from "../files/markdevRender";
 
   let {
     html,
@@ -35,11 +37,44 @@
   let notice = $state<string | null>(null);
   const prepared = $derived(prepareRenderedMarkdown(html, note));
 
+  const activeBlobUrls = new Set<string>();
+  let renderGeneration = 0;
+
+  function revokeBlobUrl(url: string) {
+    activeBlobUrls.delete(url);
+    URL.revokeObjectURL(url);
+  }
+
+  function revokeAllBlobUrls() {
+    for (const url of activeBlobUrls) {
+      URL.revokeObjectURL(url);
+    }
+    activeBlobUrls.clear();
+  }
+
   $effect(() => {
-    // A notice describes the document it was raised on.
+    // A notice and any local media blob URLs belong to the document they were raised on.
     void prepared;
+    renderGeneration += 1;
     notice = null;
+    revokeAllBlobUrls();
+    return () => {
+      renderGeneration += 1;
+      revokeAllBlobUrls();
+    };
   });
+
+  async function loadLocalMedia(repoPath: string, filePath: string): Promise<string> {
+    const startedGeneration = renderGeneration;
+    const media = await readMarkdownMedia(repoPath, filePath);
+    const url = decodeBase64ToBlobUrl(media);
+    if (startedGeneration !== renderGeneration) {
+      URL.revokeObjectURL(url);
+      return "";
+    }
+    activeBlobUrls.add(url);
+    return url;
+  }
 
   function openFile(path: string, fragment: string | null) {
     if (!note || !container) return;
@@ -61,19 +96,33 @@
     repoStore.setActiveTab("code");
   }
 
-  function onActivate(event: MouseEvent) {
-    // Middle click would open a link in a new webview window; claim it too.
-    if (event.type === "auxclick" && event.button !== 1) return;
-    if (!container) return;
-    notice = null;
-    handleMarkdownClick(event, {
+  function clickContext(): MarkdownClickContext | null {
+    if (!container) return null;
+    return {
       container,
       note,
       openExternal,
       openFile,
       copy: copyText,
       report: (message) => (notice = message),
-    });
+      loadLocalMedia,
+      revokeBlobUrl,
+    };
+  }
+
+  function onActivate(event: MouseEvent) {
+    // Middle click would open a link in a new webview window; claim it too.
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const ctx = clickContext();
+    if (!ctx) return;
+    notice = null;
+    handleMarkdownClick(event, ctx);
+  }
+
+  function onKeydown(event: KeyboardEvent) {
+    const ctx = clickContext();
+    if (!ctx) return;
+    handleMarkdownKeydown(event, ctx);
   }
 
   $effect(() => {
@@ -81,11 +130,11 @@
     if (!el) return;
     el.addEventListener("click", onActivate);
     el.addEventListener("auxclick", onActivate);
-    el.addEventListener("keydown", handleMarkdownKeydown);
+    el.addEventListener("keydown", onKeydown);
     return () => {
       el.removeEventListener("click", onActivate);
       el.removeEventListener("auxclick", onActivate);
-      el.removeEventListener("keydown", handleMarkdownKeydown);
+      el.removeEventListener("keydown", onKeydown);
     };
   });
 </script>

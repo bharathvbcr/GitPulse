@@ -57,6 +57,13 @@ export interface FrontmatterField {
   value: string;
 }
 
+/** A sandboxed local audio or video file returned by `cmd_read_markdown_media`. */
+export interface MarkdownMedia {
+  base64: string;
+  mime: string;
+  sizeBytes: number;
+}
+
 /**
  * Ceiling on how much markdown is rendered in one pass.
  * Mirrored in Rust (`markdown::MAX_RENDER_BYTES`).
@@ -79,6 +86,27 @@ export async function renderMarkDevMarkdown(
     repoPath: location?.repoPath ?? null,
     filePath: location?.filePath ?? null,
   });
+}
+
+/**
+ * Reads a verified local audio or video file confined to a trusted repository
+ * or registered browsed folder via `cmd_read_markdown_media`.
+ */
+export async function readMarkdownMedia(repoPath: string, filePath: string): Promise<MarkdownMedia> {
+  return invoke<MarkdownMedia>("cmd_read_markdown_media", {
+    repoPath,
+    filePath,
+  });
+}
+
+/** Decodes a base64 media payload into a `blob:` URL owned by the caller. */
+export function decodeBase64ToBlobUrl(media: Pick<MarkdownMedia, "base64" | "mime">): string {
+  const binary = atob(media.base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: media.mime }));
 }
 
 /** Calculates reading metrics and structural stats for a Markdown document. */

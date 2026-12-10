@@ -7,6 +7,7 @@ import {
   handleMarkdownClick,
   handleMarkdownKeydown,
   MARKDOWN_ID_PREFIX,
+  prepareRenderedMarkdown,
   resolveMarkdownLink,
   type MarkdownClickContext,
   type MarkdownNote,
@@ -259,5 +260,301 @@ describe("footnote ids", () => {
     expect(source.indexOf("namespaceFootnotes(root);")).toBeLessThan(
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
+  });
+});
+
+interface MockDomElement {
+  tagName: string;
+  attrs: Record<string, string>;
+  className: string;
+  textContent: string;
+  children: MockDomElement[];
+  parentNode: MockDomElement | null;
+  ownerDocument: MockDocument;
+  isConnected: boolean;
+  getAttribute: (name: string) => string | null;
+  setAttribute: (name: string, value: string) => void;
+  removeAttribute: (name: string) => void;
+  hasAttribute: (name: string) => boolean;
+  append: (...nodes: MockDomElement[]) => void;
+  replaceWith: (replacement: MockDomElement) => void;
+  closest: (selector: string) => MockDomElement | null;
+  toHtml: () => string;
+}
+
+interface MockDocument {
+  createElement: (tag: string) => MockDomElement & { innerHTML?: string; content?: unknown };
+}
+
+function createMockDocument(): MockDocument {
+  const escapeAttr = (value: string) =>
+    value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const escapeText = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const unescapeAttr = (value: string) =>
+    value.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+
+  const doc: MockDocument = {
+    createElement(tag: string) {
+      const lower = tag.toLowerCase();
+      const el: MockDomElement & { innerHTML?: string; content?: unknown } = {
+        tagName: lower.toUpperCase(),
+        attrs: {},
+        get className() {
+          return this.attrs.class ?? "";
+        },
+        set className(v: string) {
+          this.attrs.class = v;
+        },
+        textContent: "",
+        children: [],
+        parentNode: null,
+        ownerDocument: doc,
+        isConnected: true,
+        getAttribute(name: string) {
+          return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+        },
+        setAttribute(name: string, value: string) {
+          this.attrs[name] = value;
+        },
+        removeAttribute(name: string) {
+          delete this.attrs[name];
+        },
+        hasAttribute(name: string) {
+          return Object.prototype.hasOwnProperty.call(this.attrs, name);
+        },
+        append(...nodes: MockDomElement[]) {
+          for (const node of nodes) {
+            node.parentNode = this;
+            this.children.push(node);
+          }
+        },
+        replaceWith(replacement: MockDomElement) {
+          if (!this.parentNode) return;
+          const idx = this.parentNode.children.indexOf(this);
+          if (idx >= 0) {
+            replacement.parentNode = this.parentNode;
+            this.parentNode.children.splice(idx, 1, replacement);
+            this.parentNode = null;
+          }
+        },
+        closest(selector: string) {
+          const classes = (this.attrs.class ?? "").split(/\s+/).filter(Boolean);
+          if (selector.startsWith(".") && classes.includes(selector.slice(1))) return this;
+          return null;
+        },
+        toHtml() {
+          const attrStr = Object.entries(this.attrs)
+            .map(([k, v]) => ` ${k}="${escapeAttr(v)}"`)
+            .join("");
+          const inner = this.children.length > 0 ? this.children.map((c) => c.toHtml()).join("") : escapeText(this.textContent);
+          return `<${lower}${attrStr}>${inner}</${lower}>`;
+        },
+      };
+
+      if (lower === "template") {
+        const root = doc.createElement("div");
+        const content = {
+          ownerDocument: doc,
+          querySelectorAll(selector: string) {
+            if (selector === "audio, video") {
+              return root.children.filter((c) => c.tagName === "AUDIO" || c.tagName === "VIDEO");
+            }
+            return [];
+          },
+        };
+        Object.defineProperty(el, "content", { value: content });
+        Object.defineProperty(el, "innerHTML", {
+          get() {
+            return root.children.map((c) => c.toHtml()).join("");
+          },
+          set(markup: string) {
+            root.children = [];
+            const tagRe = /<(audio|video)\b([^>]*)><\/\1>/gi;
+            let match: RegExpExecArray | null;
+            while ((match = tagRe.exec(markup)) !== null) {
+              const node = doc.createElement(match[1]);
+              const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
+              let attrMatch: RegExpExecArray | null;
+              while ((attrMatch = attrRe.exec(match[2])) !== null) {
+                node.setAttribute(attrMatch[1], attrMatch[2] !== undefined ? unescapeAttr(attrMatch[2]) : "");
+              }
+              root.append(node);
+            }
+          },
+        });
+      }
+      return el;
+    },
+  };
+  return doc;
+}
+
+describe("prepareRenderedMarkdown — audio and video sanitization", () => {
+  it("replaces withheld remote audio and video with accessible click-to-load cards", () => {
+    const doc = createMockDocument() as unknown as Document;
+    const html = [
+      '<audio class="media-embed" controls src="#" data-withheld-src="https://cdn.example.com/song.mp3"></audio>',
+      '<video class="media-embed" controls src="#" data-withheld-src="https://media.example.org/demo.mp4" width="640" height="360"></video>',
+      '<video class="media-embed" controls src="https://raw.example.net/clip.webm"></video>',
+    ].join("");
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).not.toContain("<audio");
+    expect(out).not.toContain("<video");
+    expect(out).toContain('class="gp-md-withheld-media"');
+    expect(out).toContain('data-withheld-media-src="https://cdn.example.com/song.mp3"');
+    expect(out).toContain("cdn.example.com");
+    expect(out).toContain("Load remote audio");
+    expect(out).toContain('data-withheld-media-src="https://media.example.org/demo.mp4"');
+    expect(out).toContain('data-media-width="640"');
+    expect(out).toContain('data-media-height="360"');
+    expect(out).toContain("Load remote video");
+    expect(out).toContain('data-withheld-media-src="https://raw.example.net/clip.webm"');
+  });
+
+  it("replaces local repository audio and video with click-to-load cards when note is present", () => {
+    const doc = createMockDocument() as unknown as Document;
+    const html = [
+      '<audio class="media-embed" controls src="#" data-local-media-src="voice.mp3"></audio>',
+      '<video class="media-embed" controls src="#" data-local-media-src="../assets/demo.mp4" width="480"></video>',
+    ].join("");
+    const out = prepareRenderedMarkdown(html, note, doc);
+    expect(out).not.toContain("<audio");
+    expect(out).not.toContain("<video");
+    expect(out).toContain('class="gp-md-local-media"');
+    expect(out).toContain('data-local-media-path="docs/guide/voice.mp3"');
+    expect(out).toContain("Play local audio");
+    expect(out).toContain('data-local-media-path="docs/assets/demo.mp4"');
+    expect(out).toContain("Play local video");
+    expect(out).toContain("demo.mp4");
+  });
+
+  it("replaces disallowed, escaping, unsupported, and unplaced media with missing-media notices", () => {
+    const doc = createMockDocument() as unknown as Document;
+    const cases = [
+      { html: '<video controls src="#" data-withheld-src="http://plain.example/a.mp4"></video>', currentNote: note, expectText: "plain http" },
+      { html: '<video controls src="#" data-local-media-src="../../../secret.mp4"></video>', currentNote: note, expectText: "outside this repository" },
+      { html: '<video controls src="#" data-local-media-src="file:///etc/passwd.mp4"></video>', currentNote: note, expectText: "unsupported media source scheme" },
+      { html: '<video controls src="#"></video>', currentNote: note, expectText: "no allowed source" },
+      { html: '<audio controls src="#" data-local-media-src="notes.txt"></audio>', currentNote: note, expectText: "not a supported audio or video format" },
+      { html: '<video controls src="#" data-local-media-src="demo.mp4"></video>', currentNote: null, expectText: "not a file in the repository" },
+    ];
+    for (const c of cases) {
+      const out = prepareRenderedMarkdown(c.html, c.currentNote, doc);
+      expect(out, c.html).not.toContain("<audio");
+      expect(out, c.html).not.toContain("<video");
+      expect(out, c.html).toContain('class="gp-md-missing-media"');
+      expect(out, c.html).toContain(c.expectText);
+    }
+  });
+});
+
+describe("media card click and keyboard loading", () => {
+  it("mounts a remote media player with referrerpolicy=no-referrer on click and keyboard activation", () => {
+    for (const trigger of ["click", "Enter", " "] as const) {
+      const doc = createMockDocument();
+      const parent = doc.createElement("div");
+      const card = doc.createElement("button");
+      card.className = "gp-md-withheld-media";
+      card.setAttribute("data-media-kind", "video");
+      card.setAttribute("data-withheld-media-src", "https://cdn.example.com/demo.mp4");
+      card.setAttribute("data-media-width", "640");
+      card.setAttribute("data-media-title", "Demo");
+      parent.append(card);
+
+      const ctx = context();
+      if (trigger === "click") {
+        const click = event(card);
+        handleMarkdownClick(click, ctx);
+        expect(click.preventDefault).toHaveBeenCalled();
+      } else {
+        const press = { key: trigger, target: card, preventDefault: vi.fn() };
+        handleMarkdownKeydown(press as unknown as KeyboardEvent, ctx);
+        expect(press.preventDefault).toHaveBeenCalled();
+      }
+
+      expect(parent.children).toHaveLength(1);
+      const player = parent.children[0];
+      expect(player.tagName).toBe("VIDEO");
+      expect(player.className).toBe("media-embed");
+      expect(player.getAttribute("controls")).toBe("");
+      expect(player.getAttribute("referrerpolicy")).toBe("no-referrer");
+      expect(player.getAttribute("src")).toBe("https://cdn.example.com/demo.mp4");
+      expect(player.getAttribute("width")).toBe("640");
+      expect(player.getAttribute("title")).toBe("Demo");
+    }
+  });
+
+  it("loads a local media card into a blob URL on click and keyboard, and reports errors inline", async () => {
+    const doc = createMockDocument();
+    const parent = doc.createElement("div");
+    const card = doc.createElement("button");
+    card.className = "gp-md-local-media";
+    card.setAttribute("data-media-kind", "audio");
+    card.setAttribute("data-local-media-path", "docs/guide/voice.mp3");
+    parent.append(card);
+
+    const loadLocalMedia = vi.fn(async () => "blob:waylode/1");
+    const revokeBlobUrl = vi.fn();
+    const ctx = context({ loadLocalMedia, revokeBlobUrl });
+
+    const press = { key: "Enter", target: card, preventDefault: vi.fn() };
+    handleMarkdownKeydown(press as unknown as KeyboardEvent, ctx);
+    expect(press.preventDefault).toHaveBeenCalled();
+
+    await vi.waitFor(() => expect(parent.children[0]?.tagName).toBe("AUDIO"));
+    expect(loadLocalMedia).toHaveBeenCalledWith("/work/repo", "docs/guide/voice.mp3");
+    expect(parent.children[0].getAttribute("src")).toBe("blob:waylode/1");
+    expect(parent.children[0].getAttribute("controls")).toBe("");
+    expect(revokeBlobUrl).not.toHaveBeenCalled();
+
+    // Oversized / missing error clears loading state and reports inline.
+    const errCard = doc.createElement("button");
+    errCard.className = "gp-md-local-media";
+    errCard.setAttribute("data-media-kind", "video");
+    errCard.setAttribute("data-local-media-path", "docs/guide/huge.mp4");
+    parent.append(errCard);
+
+    const failingCtx = context({
+      loadLocalMedia: vi.fn(async () => Promise.reject(new Error("exceeds the 16 MB media size limit"))),
+    });
+    handleMarkdownClick(event(errCard), failingCtx);
+    await vi.waitFor(() =>
+      expect(failingCtx.report).toHaveBeenCalledWith(expect.stringContaining("16 MB media size limit")),
+    );
+    expect(errCard.hasAttribute("data-loading")).toBe(false);
+    expect(errCard.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("revokes a newly created blob URL if the media card detached while loading", async () => {
+    const doc = createMockDocument();
+    const parent = doc.createElement("div");
+    const card = doc.createElement("button");
+    card.className = "gp-md-local-media";
+    card.setAttribute("data-media-kind", "video");
+    card.setAttribute("data-local-media-path", "docs/guide/demo.mp4");
+    parent.append(card);
+
+    let resolveLoad!: (url: string) => void;
+    const loadLocalMedia = vi.fn(() => new Promise<string>((resolve) => (resolveLoad = resolve)));
+    const revokeBlobUrl = vi.fn();
+    const ctx = context({ loadLocalMedia, revokeBlobUrl });
+
+    handleMarkdownClick(event(card), ctx);
+    card.isConnected = false;
+    resolveLoad("blob:waylode/detached");
+
+    await vi.waitFor(() => expect(revokeBlobUrl).toHaveBeenCalledWith("blob:waylode/detached"));
+    expect(parent.children[0]).toBe(card);
+  });
+
+  it("wires blob URL revocation on document change and unmount in MarkdownContent.svelte", () => {
+    const svelteSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../components/MarkdownContent.svelte"),
+      "utf8",
+    );
+    expect(svelteSource).toContain("activeBlobUrls");
+    expect(svelteSource).toContain("URL.revokeObjectURL");
+    expect(svelteSource).toContain("revokeAllBlobUrls()");
+    expect(svelteSource).toContain("startedGeneration !== renderGeneration");
   });
 });
