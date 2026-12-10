@@ -1,17 +1,21 @@
 //! The hooks' side of turn checkpoints (`engine::turn_checkpoint`): at the two
-//! turn boundaries, ask the running app to take one.
+//! turn boundaries, record a checkpoint when `turn_checkpoints.enabled` is set
+//! in `tools.json` ([`crate::tool_config::TurnCheckpointSettings`]).
 //!
-//! This process only decides to ask and only sends a request over the
-//! UID-authenticated mailbox; the app writes the ref and the ledger row. It
-//! asks only when `turn_checkpoints.enabled` is set in `tools.json`
-//! ([`crate::tool_config::TurnCheckpointSettings`]), and when it is not, this
-//! returns before any connection, process or ledger row.
+//! On macOS, this process only decides to ask and sends a request over the
+//! UID-authenticated mailbox; the desktop app writes the ref and the ledger
+//! row. Off macOS (Linux and Windows), there is no desktop mailbox, so this
+//! process verifies repository trust and `turn_checkpoints.enabled` and invokes
+//! `engine::turn_checkpoint::capture_turn_checkpoint` and
+//! `ledger::record_turn_checkpoint_event` directly under a cross-process
+//! per-worktree lock file. When the setting is off (or unreadable) or the
+//! repository is untrusted, this returns before any connection, Git process,
+//! or ledger row.
 //!
 //! It never fails the hook, never waits past [`TURN_CHECKPOINT_APP_DEADLINE`],
 //! and never prints to the agent: a turn boundary happens every turn, and a
 //! warning each time is noise the person cannot act on. What happened is the
-//! returned [`Outcome`] (logged at debug) and, for every attempt that reaches
-//! the app, the app's ledger row.
+//! returned [`Outcome`] (logged at debug) and the ledger row.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,24 +27,23 @@ use crate::engine::turn_checkpoint::TurnEvent;
 /// capture that outlasts it finishes in the app and is recorded there.
 pub(super) const TURN_CHECKPOINT_APP_DEADLINE: Duration = Duration::from_millis(1000);
 
-/// The longest label sent to the app.
-#[cfg(target_os = "macos")]
+/// The longest label kept from the agent's last message.
 const MAX_LABEL_BYTES: usize = 1000;
 
 /// What one boundary call came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// The setting is off (or unreadable): nothing was attempted.
+    /// The setting is off (or unreadable) or the repository is untrusted:
+    /// nothing was attempted.
     Disabled,
-    /// The app answered: `captured`, `unchanged`, `coalesced`, `skipped` or
-    /// `failed`, with its reason. Built only where the app-side recorder exists.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// The recorder answered: `captured`, `unchanged`, `coalesced`, `skipped`
+    /// or `failed`, with its reason.
     Answered {
         outcome: String,
         reason: Option<String>,
     },
     /// The request did not reach a checkpoint: no app, no deadline met, an
-    /// older app, an unsupported platform. The reason says which.
+    /// older app, or a local capture error. The reason says which.
     NotCaptured(String),
 }
 
@@ -101,13 +104,41 @@ where
     let Some(dir) = dir else {
         return Outcome::Disabled;
     };
-    if !crate::tool_config::turn_checkpoint_settings_in(&dir).any_enabled() {
+    let settings = crate::tool_config::turn_checkpoint_settings_in(&dir);
+    if !settings.any_enabled() {
         return Outcome::Disabled;
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (root, input, event, deadline, reach);
-        Outcome::NotCaptured("not captured: the app-side recorder is unavailable off macOS".into())
+        if crate::repository_trust::require(Path::new(root)).is_err() {
+            return Outcome::Disabled;
+        }
+        // Off macOS the hook is the recorder, so it applies the same
+        // per-repository override the macOS app applies in
+        // `serve_turn_checkpoint` before any capture runs.
+        if !crate::engine::turn_checkpoint::turn_checkpoint_enabled_for_cwd(
+            Path::new(root),
+            &settings,
+        ) {
+            return Outcome::Disabled;
+        }
+        let label = (event == TurnEvent::TurnEnd)
+            .then(|| label_of(&input.last_assistant_message))
+            .filter(|l| !l.is_empty());
+        let request = LocalCaptureRequest {
+            root: root.to_string(),
+            session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
+            event,
+            label,
+        };
+        let answer = super::within_budget(deadline, move || reach(dir, request, deadline));
+        match answer {
+            Some(Ok(reply)) => answered(&reply),
+            Some(Err(why)) => Outcome::NotCaptured(format!("not captured: {why}")),
+            None => Outcome::NotCaptured(
+                "not captured: local checkpoint capture missed its deadline".into(),
+            ),
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -130,12 +161,21 @@ where
     }
 }
 
-/// What the hook sends the app. `desktop::instance` exists on macOS only, so
-/// elsewhere there is no request to build, and this says so in the type.
+/// What the hook passes to the recorder. On macOS it is the mailbox
+/// [`crate::desktop::instance::Request`]; off macOS it is the local capture
+/// request run in-process by `waylode-hook`.
 #[cfg(target_os = "macos")]
 type AppRequest = crate::desktop::instance::Request;
 #[cfg(not(target_os = "macos"))]
-type AppRequest = std::convert::Infallible;
+#[derive(Debug, Clone)]
+struct LocalCaptureRequest {
+    root: String,
+    session_id: Option<String>,
+    event: TurnEvent,
+    label: Option<String>,
+}
+#[cfg(not(target_os = "macos"))]
+type AppRequest = LocalCaptureRequest;
 
 #[cfg(target_os = "macos")]
 fn reach_app(
@@ -151,14 +191,21 @@ fn reach_app(
 #[cfg(not(target_os = "macos"))]
 fn reach_app(
     _dir: PathBuf,
-    _request: AppRequest,
+    request: AppRequest,
     _deadline: Duration,
 ) -> Result<serde_json::Value, String> {
-    Err("the app-side recorder is unavailable off macOS".into())
+    let result = crate::engine::turn_checkpoint::capture_and_record_turn_checkpoint(
+        &request.root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: request.event,
+            session_id: request.session_id.as_deref(),
+            label: request.label.as_deref(),
+        },
+    );
+    serde_json::to_value(&result).map_err(|e| e.to_string())
 }
 
 /// One redacted, control-free line of the agent's last words, bounded.
-#[cfg(target_os = "macos")]
 fn label_of(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let clean: String = crate::ledger::redact::text(line)
@@ -172,7 +219,6 @@ fn label_of(text: &str) -> String {
     clean[..end].to_string()
 }
 
-#[cfg(target_os = "macos")]
 fn answered(reply: &serde_json::Value) -> Outcome {
     match reply.get("outcome").and_then(serde_json::Value::as_str) {
         Some(outcome) => Outcome::Answered {
@@ -197,6 +243,6 @@ fn not_captured_reason(why: &str) -> String {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "turn_checkpoint_tests.rs"]
 mod tests;

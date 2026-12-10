@@ -7156,15 +7156,31 @@ fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str)
 /// consume anything later, so the messages are still pending and the next hook
 /// call delivers them: a human-confirmed message has no copy on the bus.
 pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
+    // Cursor's `beforeSubmitPrompt` cannot carry `additional_context` (only
+    // allow/block), so it must never claim peer-inbox messages; it is wired
+    // solely to capture the turn-start checkpoint.
+    if input.is_cursor && input.hook_event_name == "beforeSubmitPrompt" {
+        let _ = turn_checkpoint::at_turn_start(input);
+        return HookOutput::silent();
+    }
     let owned = input.clone();
     let output = deliver_within(PEER_INBOX_BUDGET, input, move || {
         peer_inbox_in_default(&owned)
     });
     let output = split_notice::attach(output, input);
-    if input.hook_event_name == "UserPromptSubmit" {
+    if is_turn_start_event(input) {
         let _ = turn_checkpoint::at_turn_start(input);
     }
     output
+}
+
+fn is_turn_start_event(input: &HookInput) -> bool {
+    match input.hook_event_name.as_str() {
+        "UserPromptSubmit" => true,
+        "PreInvocation" => input.invocation_num.unwrap_or(1) <= 1,
+        "beforeSubmitPrompt" => input.is_cursor,
+        _ => false,
+    }
 }
 
 fn trusted_hook_root(input: &HookInput) -> Option<PathBuf> {
@@ -7490,6 +7506,13 @@ fn stop_notify_target(input: &HookInput) -> (&'static str, HookInput) {
 /// `turn_finished` (or `error` on failure terminations) with `fully_idle` and
 /// `provider_session_id`.
 pub fn run_stop_or_notify(input: &HookInput) -> Result<HookOutput, HookError> {
+    // Cursor's `stop` cannot carry a peer continuation (only a
+    // `followup_message`), so it stays pull-only for peer messages and is
+    // wired here to capture the turn-end checkpoint silently.
+    if input.is_cursor {
+        let _ = turn_checkpoint::at_turn_end(input);
+        return Ok(HookOutput::silent());
+    }
     if trusted_hook_root(input).is_some() {
         if let Ok(mailbox) = crate::agent_mailbox::Mailbox::at_default() {
             if let Some(cont) = stop_continue_in(&mailbox, input) {

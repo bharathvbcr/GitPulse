@@ -111,11 +111,17 @@ describe("Cursor peer-inbox push delivery", () => {
     expect(existsSync(resolved)).toBe(true);
   });
 
-  it("registers preToolUse safety guards, peer-inbox at sessionStart and postToolUse, and post-tool claim recording", () => {
+  it("registers preToolUse safety guards, peer-inbox at sessionStart and postToolUse, post-tool claim recording, and turn-boundary hooks for checkpoints", () => {
     const file = readJson(path.join(PLUGIN, "hooks", "cursor-hooks.json")) as {
       hooks: Record<string, Array<{ command: string; matcher?: string; timeout?: number }>>;
     };
-    expect(Object.keys(file.hooks).sort()).toEqual(["postToolUse", "preToolUse", "sessionStart"]);
+    expect(Object.keys(file.hooks).sort()).toEqual([
+      "beforeSubmitPrompt",
+      "postToolUse",
+      "preToolUse",
+      "sessionStart",
+      "stop",
+    ]);
 
     expect(file.hooks.sessionStart.map((e) => e.command)).toEqual([
       "waylode-hook peer-inbox",
@@ -124,7 +130,10 @@ describe("Cursor peer-inbox push delivery", () => {
       "waylode-hook peer-inbox",
       "waylode-hook notify tool_finished",
     ]);
-    for (const event of ["sessionStart", "postToolUse"]) {
+    expect(file.hooks.beforeSubmitPrompt.map((e) => e.command)).toEqual([
+      "waylode-hook peer-inbox",
+    ]);
+    for (const event of ["sessionStart", "postToolUse", "beforeSubmitPrompt"]) {
       for (const entry of file.hooks[event]) {
         // No `--host=`: waylode-hook knows Cursor from `cursor_version` in the payload.
         expect(entry.command, event).not.toContain("--host=");
@@ -157,6 +166,9 @@ describe("Cursor peer-inbox push delivery", () => {
       expect(entry.timeout, entry.command).toBeGreaterThanOrEqual(10);
       expect(entry.command).not.toContain("--allow");
     }
+    expect(file.hooks.stop).toHaveLength(1);
+    expect(file.hooks.stop[0].command).toBe("waylode-hook stop-or-notify");
+    expect(file.hooks.stop[0].timeout).toBeLessThanOrEqual(5);
   });
 });
 

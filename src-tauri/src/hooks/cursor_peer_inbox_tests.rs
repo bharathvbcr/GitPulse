@@ -57,6 +57,14 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
             "is_background_agent": false,
             "composer_mode": "agent",
         }),
+        "beforeSubmitPrompt" => json!({
+            "prompt": "fix the bug",
+            "attachments": [],
+        }),
+        "stop" => json!({
+            "status": "completed",
+            "loop_count": 0,
+        }),
         _ => json!({
             "tool_name": "Shell",
             "tool_input": { "command": "npm test" },
@@ -76,7 +84,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert_eq!(commands.len(), 7, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -94,15 +102,27 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
         assert_eq!(words[0], "waylode-hook", "{event}: {command}");
+        // `beforeSubmitPrompt` and `stop` are turn-boundary hooks for checkpoints.
+        let boundary = matches!(event.as_str(), "beforeSubmitPrompt" | "stop");
+        if boundary {
+            let expected_sub = if event == "stop" {
+                "stop-or-notify"
+            } else {
+                "peer-inbox"
+            };
+            assert_eq!(words, ["waylode-hook", expected_sub], "{event}: {command}");
+        }
         assert!(
             SUBCOMMANDS.contains(&words[1]),
             "{event}: waylode-hook does not know {}",
             words[1]
         );
-        if words[1] != "peer-inbox" {
-            continue;
+        if !boundary {
+            if words[1] != "peer-inbox" {
+                continue;
+            }
+            peer_inbox_events.push(event.clone());
         }
-        peer_inbox_events.push(event.clone());
 
         let mailbox = Mailbox::at_default().unwrap();
         mailbox
@@ -119,22 +139,36 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             HostKind::Cursor,
             "{event}: the payload alone names the host"
         );
-        let output = peer_inbox_in(&mailbox, &input);
-        let rendered = output
-            .render_for_host_kind(input.host, &event)
-            .unwrap_or_else(|| panic!("{event}: Cursor got no output"));
-        let answer: Value = serde_json::from_str(&rendered).unwrap();
-        assert!(
-            answer["additional_context"]
-                .as_str()
-                .is_some_and(|text| text.contains("rebase before pushing")),
-            "{event}: Cursor reads additional_context, got {rendered}"
-        );
-        assert_eq!(
-            mailbox.pending(SESSION),
-            0,
-            "{event}: the delivered message is claimed"
-        );
+        if matches!(event.as_str(), "sessionStart" | "postToolUse") {
+            let output = peer_inbox_in(&mailbox, &input);
+            let rendered = output
+                .render_for_host_kind(input.host, &event)
+                .unwrap_or_else(|| panic!("{event}: Cursor got no output"));
+            let answer: Value = serde_json::from_str(&rendered).unwrap();
+            assert!(
+                answer["additional_context"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("rebase before pushing")),
+                "{event}: Cursor reads additional_context, got {rendered}"
+            );
+            assert_eq!(
+                mailbox.pending(SESSION),
+                0,
+                "{event}: the delivered message is claimed"
+            );
+        } else {
+            // `beforeSubmitPrompt` and `stop` cannot inject `additional_context`:
+            // they must stay silent and leave peer messages pending.
+            let output = dispatch(words[1], None, &input).unwrap();
+            assert!(
+                output.is_silent(),
+                "{event}: Cursor turn boundary hook must be silent, got {output:?}"
+            );
+            assert!(
+                mailbox.pending(SESSION) >= 1,
+                "{event}: turn boundary hook must not consume peer messages"
+            );
+        }
     }
     peer_inbox_events.sort();
     assert_eq!(peer_inbox_events, ["postToolUse", "sessionStart"]);
