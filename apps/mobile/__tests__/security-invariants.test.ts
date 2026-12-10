@@ -66,6 +66,7 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async pinHostKey() {},
     async hashCanonical() {
       return "a".repeat(64);
     },

@@ -1,7 +1,12 @@
-import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
+import {
+  WaylodeCrypto,
+  type DenyOnlyDecisionKind,
+  type NativeApprovalSheetOutcome,
+} from "@waylode/crypto";
+import { isApprovalTicketSyncing } from "@/notifications/notificationResponseHandler";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
@@ -16,15 +21,147 @@ import { colors, radii, spacing } from "@/theme/tokens";
  * - NEVER allows `updatedInput` or `updatedPermissions`.
  */
 export default function ApprovalTicketScreen() {
-  const { ticketId } = useLocalSearchParams<{ ticketId: string }>();
+  const params = useLocalSearchParams<{
+    ticketId: string;
+    quick_deny?: string;
+    host_id?: string;
+    input_sha256?: string;
+    expires_at?: string;
+  }>();
+  const ticketId = params.ticketId;
+  const quickDenyDecision: DenyOnlyDecisionKind | null =
+    params.quick_deny === "deny" || params.quick_deny === "deny_and_interrupt"
+      ? params.quick_deny
+      : null;
+
   const router = useRouter();
-  const { state, launchNativeApprovalSheet } = useControlPlane();
+  const { state, client, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
+  const [quickDenyStatus, setQuickDenyStatus] = useState<
+    "idle" | "signing" | "queued" | "delivered" | "error"
+  >("idle");
+  const [quickDenyError, setQuickDenyError] = useState<string | null>(null);
+  const quickDenyTriggeredRef = useRef(false);
 
   const ticket = state.openTickets.find((t) => t.ticket_id === ticketId);
+  const resolvedHostId = ticket?.host_id ?? params.host_id ?? "";
+  const resolvedInputSha256 = ticket?.input_sha256 ?? params.input_sha256 ?? "";
+  const parsedExpiresAt =
+    ticket?.expires_at ??
+    (params.expires_at && Number.isFinite(Number(params.expires_at)) && Number(params.expires_at) > 0
+      ? Math.floor(Number(params.expires_at))
+      : Math.floor(Date.now() / 1000) + 300);
+
+  const executeQuickDeny = async () => {
+    if (!quickDenyDecision || !ticketId || !resolvedHostId || !resolvedInputSha256) {
+      return;
+    }
+    setQuickDenyStatus("signing");
+    setQuickDenyError(null);
+    try {
+      const signed = await WaylodeCrypto.signDenyWithoutApprove({
+        host_id: resolvedHostId,
+        ticket_id: ticketId,
+        input_sha256: resolvedInputSha256,
+        decision: quickDenyDecision,
+        expires_at: parsedExpiresAt,
+      });
+      client.submitApprovalDecision(signed);
+      setOutcome({ status: "signed", signed_decision: signed });
+      setQuickDenyStatus(
+        state.connectionState === "connected" ? "delivered" : "queued",
+      );
+    } catch (err) {
+      setQuickDenyStatus("error");
+      setQuickDenyError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (
+      !quickDenyDecision ||
+      quickDenyTriggeredRef.current ||
+      !ticketId ||
+      !resolvedHostId ||
+      !resolvedInputSha256
+    ) {
+      return;
+    }
+    quickDenyTriggeredRef.current = true;
+    void executeQuickDeny();
+  }, [quickDenyDecision, ticketId, resolvedHostId, resolvedInputSha256]);
+
+  useEffect(() => {
+    if (quickDenyStatus === "queued" && state.connectionState === "connected") {
+      setQuickDenyStatus("delivered");
+    }
+  }, [quickDenyStatus, state.connectionState]);
+
+  if (quickDenyDecision && !ticket) {
+    return (
+      <View style={styles.emptyWrap}>
+        <Text style={styles.kicker}>HARDWARE-SIGNED QUICK DENY</Text>
+        <Text style={styles.emptyTitle}>
+          {quickDenyDecision === "deny_and_interrupt" ? "Deny & Stop" : "Deny"} Ticket
+        </Text>
+        <Text style={styles.metaRow}>Ticket: {ticketId}</Text>
+        {quickDenyStatus === "signing" && (
+          <View style={styles.syncRow}>
+            <ActivityIndicator color={colors.accent} />
+            <Text style={styles.emptyBody}>
+              Waiting for biometric confirmation to sign with hardware P-256 key…
+            </Text>
+          </View>
+        )}
+        {quickDenyStatus === "queued" && (
+          <Text style={styles.emptyBody}>
+            Signed `{quickDenyDecision}` with hardware P-256 key. Queued for encrypted delivery as
+            soon as the Noise IK tunnel connects…
+          </Text>
+        )}
+        {quickDenyStatus === "delivered" && (
+          <Text style={styles.emptyBody}>
+            Signed `{quickDenyDecision}` with hardware P-256 key and delivered to host{" "}
+            {resolvedHostId}.
+          </Text>
+        )}
+        {quickDenyStatus === "error" && (
+          <>
+            <Text style={styles.errorText}>
+              {quickDenyError ?? "Biometric signing failed or was cancelled."}
+            </Text>
+            <Pressable style={styles.launchBtn} onPress={() => void executeQuickDeny()}>
+              <Text style={styles.btnText}>Retry Biometric Deny</Text>
+            </Pressable>
+          </>
+        )}
+        <Pressable style={styles.backBtn} onPress={() => router.back()}>
+          <Text style={styles.btnText}>Return to Inbox</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   if (!ticket) {
+    if (isApprovalTicketSyncing(state)) {
+      return (
+        <View style={styles.emptyWrap}>
+          <View style={styles.syncRow}>
+            <ActivityIndicator color={colors.accent} />
+            <Text style={styles.emptyTitle}>Syncing Approval Ticket…</Text>
+          </View>
+          <Text style={styles.emptyBody}>
+            Connecting to the encrypted Noise IK tunnel and awaiting the latest inbox snapshot from
+            your desktop host.
+          </Text>
+          <Pressable style={styles.backBtn} onPress={() => router.back()}>
+            <Text style={styles.btnText}>Return to Inbox</Text>
+          </Pressable>
+        </View>
+      );
+    }
+
     return (
       <View style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
@@ -126,6 +263,12 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bg,
     justifyContent: "center",
     padding: spacing.xl,
+  },
+  syncRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: spacing.sm,
   },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },

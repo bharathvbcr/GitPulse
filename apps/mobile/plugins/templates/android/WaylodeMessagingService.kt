@@ -12,9 +12,15 @@ import androidx.core.app.NotificationCompat
 import com.gitpulse.crypto.WaylodeRustBridge
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Waylode Android FCM Service (Opus M1, M2, M5, R8, board #18).
@@ -42,6 +48,46 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         const val EXTRA_TICKET_ID = "ticket_id"
         const val EXTRA_HOST_ID = "host_id"
         const val EXTRA_INPUT_SHA256 = "input_sha256"
+        const val EXTRA_EXPIRES_AT = "expires_at"
+
+        const val PUSH_TOKEN_PREFS = "gitpulse_push_token"
+        const val KEY_FCM_TOKEN = "fcm_token"
+        const val KEY_FCM_TOKEN_UPDATED_AT_MS = "fcm_token_updated_at_ms"
+        const val KEY_FCM_TOKEN_SYNCED = "fcm_token_synced"
+        const val DEVICE_META_PREFS = "gitpulse_device_meta"
+        const val KEY_DEVICE_ID = "device_id"
+        const val KEY_RELAY_HTTP_BASE_URL = "relay_http_base_url"
+        const val DEFAULT_RELAY_HTTP_BASE_URL = "https://relay.gitpulse.dev"
+        const val PUSH_TOKEN_UPLOAD_PATH = "/v1/devices/me/push-token"
+    }
+
+    private val decryptExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "waylode-fcm-decrypt").apply { isDaemon = true }
+    }
+
+    private val tokenUploadExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "waylode-fcm-token-upload").apply { isDaemon = true }
+    }
+
+    override fun onDestroy() {
+        decryptExecutor.shutdownNow()
+        tokenUploadExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onNewToken(token: String) {
+        super.onNewToken(token)
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) return
+
+        val prefs = applicationContext.getSharedPreferences(PUSH_TOKEN_PREFS, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_FCM_TOKEN, trimmed)
+            .putLong(KEY_FCM_TOKEN_UPDATED_AT_MS, System.currentTimeMillis())
+            .putBoolean(KEY_FCM_TOKEN_SYNCED, false)
+            .apply()
+
+        enqueueSignedTokenUpload(trimmed)
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
@@ -51,15 +97,16 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         val ticketId = data["ticket_id"].orEmpty()
         val hostDevice = data["host_device"] ?: data["host_id"].orEmpty()
         val inputSha256 = data["input_sha256"].orEmpty()
+        val expiresAt = data["expires_at"]?.toLongOrNull() ?: 0L
         val previewCtB64 = data["preview_ct_b64"] ?: data["preview_ct"]
 
-        val preview = runBlocking {
-            withTimeoutOrNull(DECRYPT_BUDGET_MS) {
-                tryDecryptPreview(previewCtB64, hostDevice)
-            }
-        }
+        val preview = decryptPreviewWithBudget(previewCtB64, hostDevice)
 
         val resolvedTicketId = preview?.optString("ticket_id")?.takeIf { it.isNotEmpty() } ?: ticketId
+        val resolvedHostId = preview?.optString("host_id")?.takeIf { it.isNotEmpty() } ?: hostDevice
+        val resolvedInputSha256 =
+            preview?.optString("input_sha256")?.takeIf { it.isNotEmpty() } ?: inputSha256
+        val resolvedExpiresAt = preview?.optLong("expires_at", 0L)?.takeIf { it > 0L } ?: expiresAt
         val title = preview?.optString("title")?.takeIf { it.isNotEmpty() }
             ?: "Waylode Approval Required"
         val body = preview?.optString("body")?.takeIf { it.isNotEmpty() }
@@ -67,11 +114,97 @@ class WaylodeMessagingService : FirebaseMessagingService() {
 
         postVisibleApprovalNotification(
             ticketId = resolvedTicketId,
-            hostId = hostDevice,
-            inputSha256 = inputSha256,
+            hostId = resolvedHostId,
+            inputSha256 = resolvedInputSha256,
+            expiresAt = resolvedExpiresAt,
             title = title,
             body = body,
         )
+    }
+
+    private fun decryptPreviewWithBudget(previewCtB64: String?, hostDevice: String): JSONObject? {
+        if (previewCtB64.isNullOrBlank() || hostDevice.isBlank()) return null
+        val future = decryptExecutor.submit(Callable {
+            tryDecryptPreview(previewCtB64, hostDevice)
+        })
+        return try {
+            future.get(DECRYPT_BUDGET_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            null
+        } catch (_: Throwable) {
+            future.cancel(true)
+            null
+        }
+    }
+
+    private fun enqueueSignedTokenUpload(fcmToken: String) {
+        tokenUploadExecutor.execute {
+            try {
+                val metaPrefs = applicationContext.getSharedPreferences(
+                    DEVICE_META_PREFS,
+                    Context.MODE_PRIVATE,
+                )
+                val deviceId = metaPrefs.getString(KEY_DEVICE_ID, null)?.trim().orEmpty()
+                if (deviceId.isEmpty()) return@execute
+
+                val rawBase = metaPrefs.getString(KEY_RELAY_HTTP_BASE_URL, null)
+                    ?.trim()
+                    ?.trimEnd('/')
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: DEFAULT_RELAY_HTTP_BASE_URL
+                val parsedUrl = URL("$rawBase$PUSH_TOKEN_UPLOAD_PATH")
+                val protocol = parsedUrl.protocol.lowercase()
+                val host = parsedUrl.host.lowercase()
+                val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+                if (protocol != "https" && !(protocol == "http" && isLoopback)) {
+                    return@execute
+                }
+
+                val payloadJson = JSONObject()
+                    .put("device_id", deviceId)
+                    .put("platform", "fcm")
+                    .put("push_token", fcmToken)
+                    .toString()
+                val bodyBytes = payloadJson.toByteArray(Charsets.UTF_8)
+
+                val authHeaders = WaylodeRustBridge.signRelayRequestWithStoredKey(
+                    context = applicationContext,
+                    deviceId = deviceId,
+                    method = "PUT",
+                    requestUri = PUSH_TOKEN_UPLOAD_PATH,
+                    timestampMs = System.currentTimeMillis(),
+                    bodyBytes = bodyBytes,
+                )
+
+                val conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    for ((k, v) in authHeaders) {
+                        setRequestProperty(k, v)
+                    }
+                }
+                try {
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(payloadJson)
+                    }
+                    if (conn.responseCode in 200..299) {
+                        val pushPrefs = applicationContext.getSharedPreferences(
+                            PUSH_TOKEN_PREFS,
+                            Context.MODE_PRIVATE,
+                        )
+                        pushPrefs.edit().putBoolean(KEY_FCM_TOKEN_SYNCED, true).apply()
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                // Leave KEY_FCM_TOKEN_SYNCED = false so the foreground app retries on next launch.
+            }
+        }
     }
 
     private fun tryDecryptPreview(previewCtB64: String?, hostDevice: String): JSONObject? {
@@ -112,6 +245,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         ticketId: String,
         hostId: String,
         inputSha256: String,
+        expiresAt: Long,
         title: String,
         body: String,
     ) {
@@ -136,6 +270,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             ticketId = ticketId,
             hostId = hostId,
             inputSha256 = inputSha256,
+            expiresAt = expiresAt,
         )
         val denyStopPendingIntent = buildActionPendingIntent(
             action = ACTION_DENY_AND_INTERRUPT,
@@ -143,6 +278,7 @@ class WaylodeMessagingService : FirebaseMessagingService() {
             ticketId = ticketId,
             hostId = hostId,
             inputSha256 = inputSha256,
+            expiresAt = expiresAt,
         )
 
         // Opus M1: Expose ONLY Deny and Deny & Stop on notifications — NEVER Approve.
@@ -171,12 +307,14 @@ class WaylodeMessagingService : FirebaseMessagingService() {
         ticketId: String,
         hostId: String,
         inputSha256: String,
+        expiresAt: Long,
     ): PendingIntent {
         val intent = Intent(this, WaylodeNotificationActionReceiver::class.java).apply {
             this.action = action
             putExtra(EXTRA_TICKET_ID, ticketId)
             putExtra(EXTRA_HOST_ID, hostId)
             putExtra(EXTRA_INPUT_SHA256, inputSha256)
+            putExtra(EXTRA_EXPIRES_AT, expiresAt)
         }
         return PendingIntent.getBroadcast(
             this,

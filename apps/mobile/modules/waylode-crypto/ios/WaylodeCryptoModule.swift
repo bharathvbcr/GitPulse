@@ -33,6 +33,10 @@ public final class WaylodeCryptoModule: Module {
             return try self.ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("pinHostKey") { (hostId: String, ed25519PubB64: String) throws in
+            try self.storePinnedHostEd25519Pub(hostId: hostId, ed25519PubB64: ed25519PubB64)
+        }
+
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in
             return try WaylodeRustBridge.shared.hashCanonical(
                 toolName: toolName,
@@ -205,7 +209,7 @@ public final class WaylodeCryptoModule: Module {
                 let hostId = request["host_id"] as? String,
                 let ticketId = request["ticket_id"] as? String,
                 let inputSha256 = request["input_sha256"] as? String,
-                let expiresAt = request["expires_at"] as? Int64
+                let expiresAt = (request["expires_at"] as? NSNumber)?.int64Value
             else {
                 throw NSError(domain: "WaylodeCrypto", code: 1003, userInfo: [
                     NSLocalizedDescriptionKey: "Opus M1: signDenyDecision accepts ONLY deny or deny_and_interrupt.",
@@ -425,6 +429,47 @@ public final class WaylodeCryptoModule: Module {
             throw NSError(domain: "WaylodeCrypto", code: Int(status))
         }
         return rawPublic
+    }
+
+    private func storePinnedHostEd25519Pub(hostId: String, ed25519PubB64: String) throws {
+        let trimmedHostId = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHostId.isEmpty else {
+            throw NSError(domain: "WaylodeCrypto", code: 2010, userInfo: [
+                NSLocalizedDescriptionKey: "pinHostKey requires a non-empty hostId",
+            ])
+        }
+        guard
+            let pubData = Data(base64Encoded: ed25519PubB64.trimmingCharacters(in: .whitespacesAndNewlines)),
+            pubData.count == 32
+        else {
+            throw NSError(domain: "WaylodeCrypto", code: 2011, userInfo: [
+                NSLocalizedDescriptionKey: "pinHostKey requires a valid base64-encoded 32-byte Ed25519 public key",
+            ])
+        }
+
+        let account = "gitpulse.host.\(trimmedHostId).ed25519_pub"
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.appGroup,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: pubData,
+        ]
+        let status = SecItemAdd(addQuery as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Failed to persist pinned host Ed25519 key in shared Keychain (status \(status))",
+            ])
+        }
     }
 
     private func loadSharedKeychainSecret(account: String) throws -> Data {
