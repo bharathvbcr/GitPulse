@@ -1236,9 +1236,18 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
-      runMutating("rebase", ontoCommit, (path) =>
-        invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),
+      runMutating(
+        "rebase",
+        ontoCommit,
+        (path) => invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),
+        { expected: (err) => ipcErrorKind(err) === "operation_cancelled" },
       ),
+    cancelRebase: async (repoPath?: string): Promise<boolean> => {
+      const path = repoPath ?? activeSession()?.path;
+      if (!path) return false;
+      const stopped = await invokeFn<unknown>("cmd_cancel_rebase", { repoPath: path });
+      return stopped === true;
+    },
     mergeBranch: async (branchName: string, mode: MergeMode = "default") =>
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),

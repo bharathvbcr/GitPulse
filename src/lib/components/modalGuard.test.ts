@@ -40,3 +40,67 @@ describe("every modal with an in-flight operation uses this owner", () => {
     }
   });
 });
+
+describe("locked modal forms and cooperative cancellation", () => {
+  const readModal = (name: string) =>
+    readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
+
+  it("CloneModal locks all editable inputs inside a disabled fieldset and offers Stop clone", () => {
+    const source = readModal("CloneModal");
+    const fieldsetStart = source.indexOf("<fieldset disabled={isCloning}");
+    const fieldsetEnd = source.indexOf("</fieldset>", fieldsetStart);
+    expect(fieldsetStart).toBeGreaterThan(-1);
+    expect(fieldsetEnd).toBeGreaterThan(fieldsetStart);
+
+    const lockedRegion = source.slice(fieldsetStart, fieldsetEnd);
+    for (const control of [
+      'id="clone-url"',
+      'id="clone-dest"',
+      "onclick={pickTargetDir}",
+      'id="clone-branch"',
+      'id="clone-depth"',
+      "<Checkbox",
+    ]) {
+      expect(lockedRegion).toContain(control);
+    }
+
+    // Stop button lives outside the disabled fieldset so it remains interactive.
+    const footerRegion = source.slice(fieldsetEnd);
+    expect(footerRegion).toContain("onclick={stopClone}");
+    expect(footerRegion).toContain("Stop clone");
+    expect(footerRegion).toContain("Stopping…");
+    expect(source).toContain('"cmd_cancel_clone"');
+    expect(source).toContain('ipcErrorKind(err) === "operation_cancelled"');
+  });
+
+  it("RebaseModal locks target branch and commit rows, guards Alt+Arrow shortcuts, and offers Stop rebase", () => {
+    const source = readModal("RebaseModal");
+    const fieldsetStart = source.indexOf("<fieldset disabled={isExecuting}");
+    const fieldsetEnd = source.indexOf("</fieldset>", fieldsetStart);
+    expect(fieldsetStart).toBeGreaterThan(-1);
+    expect(fieldsetEnd).toBeGreaterThan(fieldsetStart);
+
+    const lockedRegion = source.slice(fieldsetStart, fieldsetEnd);
+    for (const control of [
+      'id="rebase-onto"',
+      "bind:value={commit.action}",
+      "bind:value={commit.summary}",
+      "onclick={() => reorderCommit(idx, -1)}",
+      "onclick={() => reorderCommit(idx, 1)}",
+    ]) {
+      expect(lockedRegion).toContain(control);
+    }
+
+    // Keyboard reorder shortcut must be ignored while isExecuting is true.
+    expect(lockedRegion).toMatch(/onkeydown=\{\(e\)\s*=>\s*\{\s*if \(isExecuting\) return;/);
+
+    // Stop button lives outside the disabled fieldset so it remains interactive.
+    const footerRegion = source.slice(fieldsetEnd);
+    expect(footerRegion).toContain("onclick={stopRebase}");
+    expect(footerRegion).toContain("Stop rebase");
+    expect(footerRegion).toContain("Stopping…");
+    expect(source).toContain("repoStore.cancelRebase(");
+    expect(source).toContain('ipcErrorKind(result.cause) === "operation_cancelled"');
+    expect(source).toContain("repoStore.refresh(repoPath)");
+  });
+});
