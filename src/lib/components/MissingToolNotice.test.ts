@@ -89,8 +89,8 @@ describe("MissingToolNotice", () => {
     expect(body).not.toContain(">no such file");
   });
 
-  it("opens the setup wizard on the devmap tool, after the host's own cleanup", () => {
+  it("navigates to Code -> Map for inline devmap setup, after the host's own cleanup", () => {
     expect(source).toContain("await onBeforeSetup?.();");
-    expect(source).toContain('openSetupWizard("devmap", "explain")');
+    expect(source).toContain('repoStore.setActiveTab("code", "map")');
   });
 });

@@ -29,7 +29,7 @@
     presetSummary,
     versionText,
   } from "../tools/devcouncilSuite";
-  import { openSetupWizard, setWizardPreset } from "../tools/onboardingStore";
+  import { onboardingStore, runInstallStack } from "../tools/onboardingStore";
   import type { SuiteReport } from "../codeintel/types";
 
   let {
@@ -42,6 +42,7 @@
   let loadError = $state<string | null>(null);
   let loading = $state(false);
 
+  const installing = onboardingStore.installing;
   const health = $derived(report ? healthSummary(report) : null);
 
   async function refresh() {
@@ -82,13 +83,13 @@
           type="button"
           class="gp-btn"
           data-size="sm"
+          disabled={$installing !== null}
           onclick={() => {
-            openSetupWizard("devmap", "install");
-            setWizardPreset("analysis");
+            void runInstallStack({ devcouncilPreset: "analysis" }).then(() => refresh());
           }}
         >
           <Wrench size={10} />
-          Set up missing
+          {$installing !== null ? "Installing…" : "Install missing"}
         </button>
       {/if}
       <button

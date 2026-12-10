@@ -48,7 +48,9 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
+  import InlineToolSetupPanel from "./onboarding/InlineToolSetupPanel.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
+  import { ensureToolsStatus, onboardingStore } from "../tools/onboardingStore";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
   import { formatAge } from "../storage/format";
@@ -418,6 +420,16 @@
     if (!row.sessionId) return;
     sessionActivity.dismiss(row.sessionId);
   }
+
+  const toolsStatus = onboardingStore.status;
+  const toolsInstalling = onboardingStore.installing;
+  const showManviSetup = $derived(
+    ($toolsStatus !== null && !$toolsStatus.manvi.installed) || $toolsInstalling === "manvi",
+  );
+
+  $effect(() => {
+    if (showing && $toolsStatus === null) void ensureToolsStatus();
+  });
 
   function collectInformational(roots: readonly AgentRow[], out: AgentRow[] = []): AgentRow[] {
     for (const row of roots) {
@@ -1299,6 +1311,11 @@
           <div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div>
         {:else}
           <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
+          {#if showManviSetup}
+            <div class="mt-4 max-w-xl mx-auto" data-width-cap="inline tool setup card in empty state">
+              <InlineToolSetupPanel tool="manvi" />
+            </div>
+          {/if}
         {/if}
       </div>
     {:else if visible.length > 0}

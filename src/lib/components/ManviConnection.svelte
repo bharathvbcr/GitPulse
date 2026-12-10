@@ -23,7 +23,7 @@
     Percent,
     Gauge,
   } from "@lucide/svelte";
-  import { openSetupWizard } from "../tools/onboardingStore";
+  import { onboardingStore, runInstall } from "../tools/onboardingStore";
   import BrandMark from "./BrandMark.svelte";
 
   let {
@@ -36,6 +36,7 @@
     onNavigate?: () => void;
   } = $props();
 
+  const installing = onboardingStore.installing;
   let harness = $derived($harnessStore.harness);
   let harnessError = $derived($harnessStore.error);
   let permissionMode = $derived(harnessPermissionMode(harness));
@@ -137,9 +138,10 @@
             type="button"
             class="gp-btn"
             data-size="sm"
-            onclick={() => openSetupWizard("manvi", "explain")}
+            disabled={$installing !== null}
+            onclick={() => void runInstall("manvi").then((res) => { if (res?.ok) void harnessStore.reconnect(); })}
           >
-            Set up Manvi
+            {$installing === "manvi" ? "Installing Manvi…" : "Install Manvi"}
           </button>
         </div>
       </div>

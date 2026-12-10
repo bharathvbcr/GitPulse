@@ -8,7 +8,6 @@ import type { MountLoader } from "./LazyMount.svelte";
  * it these very functions, or a "warmed" chunk would be fetched again as a
  * second, separately cached copy.
  */
-export const loadProductTour: MountLoader = () => import("./onboarding/ProductTour.svelte");
 export const loadMergeBranchDialog: MountLoader = () => import("./MergeBranchDialog.svelte");
 export const loadNativeNotificationBridge: MountLoader = () => import("./NativeNotificationBridgeView.svelte");
 /**

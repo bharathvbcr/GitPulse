@@ -902,13 +902,13 @@
       class="flex items-center justify-between gap-3"
     >
       <div class="min-w-0">
-        <div class="text-meta font-medium text-textPrimary">Guided walkthrough</div>
+        <div class="text-meta font-medium text-textPrimary">Keyboard shortcuts &amp; guide</div>
         <div class="text-micro text-textMuted">
-          Replay the six-step tour. It starts from where you left off, or from the beginning once finished.
+          Open the quick workspace guide and keyboard shortcut reference.
         </div>
       </div>
       <button type="button" onclick={onReplayTour} class="gp-btn shrink-0" data-variant="secondary" data-size="sm">
-        Replay tour
+        Open guide
       </button>
     </div>
   </section>

@@ -337,10 +337,10 @@ describe("bundleInstallTip", () => {
     }
   });
 
-  it("keeps the macOS wording out of the Setup wizard itself", async () => {
+  it("keeps the macOS wording out of the inline tool setup panel itself", async () => {
     const { readFileSync } = await import("node:fs");
-    const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
-    expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
-    expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
+    const panel = readFileSync(new URL("../components/onboarding/InlineToolSetupPanel.svelte", import.meta.url), "utf8");
+    expect(panel).toContain("bundleInstallTip($hostPlatform.os)");
+    expect(panel).not.toMatch(/\bon macOS\b|macOS tip/);
   });
 });

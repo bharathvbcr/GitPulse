@@ -72,9 +72,6 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
-  // The gate loads the tour's component only while the tour is open.
-  import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
@@ -95,15 +92,9 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
-    dismissFirstRun,
-    onboardingStore,
-    openSetupWizard,
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
-
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
-  const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
@@ -170,9 +161,6 @@
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
-  // Opened from the first-run card, the tools panels and the palette, never
-  // at startup; it renders nothing until `onboardingStore.wizard.open`.
-  const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
@@ -271,7 +259,6 @@
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
-  let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -302,7 +289,6 @@
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
-    if ($setupWizard.open) setupWizardMounted = true;
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -811,10 +797,13 @@
     track(repoStore.startAutoFetch());
 
     const openShortcuts = () => {
+      isSettingsModalOpen = false;
       isShortcutsOpen = true;
     };
     window.addEventListener("gitpulse:shortcuts", openShortcuts);
     track(() => window.removeEventListener("gitpulse:shortcuts", openShortcuts));
+    window.addEventListener("waylode:open-walkthrough", openShortcuts);
+    track(() => window.removeEventListener("waylode:open-walkthrough", openShortcuts));
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
@@ -849,7 +838,7 @@
     track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
     window.addEventListener("gitpulse:rebase", openRebaseDialog);
     track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
-    const openToolsSetup = () => openSetupWizard("devmap", "explain");
+    const openToolsSetup = () => void openSettingsSection("agents");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
     void refreshToolsStatus();
@@ -1876,55 +1865,76 @@
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
   {#if !$repoStore.currentPath}
-    <!-- Welcome & Open Repository Screen -->
-    <div class="gp-welcome flex-1 flex flex-col items-center justify-center p-8 bg-background select-none relative overflow-hidden">
-      <!-- Ambient brand glow behind the hero card. -->
+    <!-- Two-column Welcome & Open Repository Screen -->
+    <div class="gp-welcome flex-1 flex items-center justify-center px-6 py-8 bg-background select-none relative overflow-y-auto">
+      <!-- Ambient brand glow behind the start workspace. -->
       <div
         aria-hidden="true"
-        class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
+        class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-20 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
-
-        <div>
-          <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
-          <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
-        </div>
-
-        <div class="w-full flex gap-3">
-          <button
-            onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
-          >
-            <FolderOpen size={15} />
-            <span>Open repository</span>
-          </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
-            <Download size={15} />
-            <span>Clone repository</span>
-          </button>
-        </div>
-
-        {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
-            <div class="flex items-center gap-1.5 gp-label mb-2">
-              <Clock size={12} />
-              <span>Recent repositories</span>
-            </div>
-            <div class="space-y-1.5">
-              {#each $repoStore.recentRepos as repo}
-                <button
-                  onclick={() => repoStore.openRepo(repo)}
-                  class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
-                >
-                  <span class="font-medium truncate">{displayName(repo)}</span>
-                  <span class="text-micro text-textMuted font-mono truncate max-w-xs">{repo}</span>
-                </button>
-              {/each}
-            </div>
+      <div class="gp-view gp-welcome-card w-full max-w-4xl grid grid-cols-1 md:grid-cols-12 gap-8 md:gap-12 items-start relative">
+        <!-- Left column: repository entry and recent repositories -->
+        <section aria-labelledby="welcome-heading" class="md:col-span-6 flex flex-col text-left">
+          <div class="mb-5">
+            <Logo size={44} variant="badge" animated />
           </div>
-        {/if}
+
+          <h1 id="welcome-heading" class="text-lg font-semibold text-textPrimary tracking-tight">
+            Welcome to Waylode
+          </h1>
+          <p class="mt-2 text-sm text-textMuted leading-relaxed">
+            Open a local repository to begin. Core Git works with zero extra setup.
+          </p>
+
+          <div class="mt-6 flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onclick={() => repoStore.pickAndOpenRepo()}
+              class="gp-btn-primary py-2.5! px-4! text-xs! inline-flex items-center gap-2"
+            >
+              <FolderOpen size={15} />
+              <span>Open repository</span>
+            </button>
+            <button
+              type="button"
+              onclick={openCloneDialog}
+              class="gp-btn py-2.5! px-4! text-xs! inline-flex items-center gap-2"
+            >
+              <Download size={15} />
+              <span>Clone repository</span>
+            </button>
+          </div>
+
+          {#if $repoStore.recentRepos.length > 0}
+            <div class="mt-8 w-full text-left">
+              <div class="flex items-center gap-1.5 gp-label mb-3">
+                <Clock size={12} />
+                <span>Recent repositories</span>
+              </div>
+              <div class="space-y-2 max-h-60 overflow-y-auto pr-1">
+                {#each $repoStore.recentRepos as repo (repo)}
+                  <button
+                    type="button"
+                    onclick={() => repoStore.openRepo(repo)}
+                    class="w-full px-3.5 py-2.5 rounded-xl bg-surface/70 hover:bg-surfaceHover border border-edge hover:border-accent/65 flex items-center gap-3 text-left transition-colors group"
+                  >
+                    <FolderOpen size={15} class="text-textMuted group-hover:text-accent shrink-0 transition-colors" />
+                    <div class="min-w-0 flex-1">
+                      <div class="text-xs font-medium text-textPrimary truncate">{displayName(repo)}</div>
+                      <div class="text-micro text-textMuted font-mono truncate">{repo}</div>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </section>
+
+        <!-- Right column: inline workspace preset picker -->
+        <div class="md:col-span-6 w-full">
+          <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+        </div>
       </div>
     </div>
   {:else}
@@ -2011,76 +2021,8 @@
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
       {/if}
-
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
-    />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
-
-  <!-- The gate reads the saved tour at launch and loads the tour's own chunk
-       (lazyLoaders' loadProductTour) only once it is open. -->
-  <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
-    onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
-    onTasks={() => interfaceStore.setTasksOpen(true)}
-    onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
-    onFleet={() => interfaceStore.setFleetOpen(true)}
-    onAgents={() => interfaceStore.setAgentsOpen(true)}
-    onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
-    onPalette={openCommandPalette}
-    onShortcuts={() => (isShortcutsOpen = true)}
-    onPermissions={() => void openSettingsSection("permissions")}
-    onAgentSettings={() => void openSettingsSection("agents")}
-    repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
-    repositoryVisible={$interfaceStore.globalSurface === "repository"}
-    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
-    {fleetOpen}
-    agentsOpen={$interfaceStore.globalSurface === "agents"}
-    terminalOpen={terminalDockOpen} />
-  {#if setupWizardMounted}
-    <LazyMount load={loadSetupWizard} name="The setup wizard" />
-  {/if}
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>

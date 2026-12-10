@@ -10,7 +10,6 @@ import { PALETTE_MODES, rankItems } from "./model";
 import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
 import { completePrompt, cancelPrompt, promptState } from "../stores/modalStore";
-import { openSetupWizard } from "../tools/onboardingStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { LAUNCHERS } from "../terminal/tabs";
 import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -18,7 +17,6 @@ import { explorerLens, resetExplorerLens } from "../files/explorerLens";
 import { takeManviFocus } from "../ui/manviFocus";
 import { harnessStore } from "../stores/harnessStore";
 
-vi.mock("../tools/onboardingStore", () => ({ openSetupWizard: vi.fn() }));
 vi.mock("../commit/quickCommit", () => ({ promptQuickCommit: vi.fn().mockResolvedValue({ ok: true }) }));
 
 const snapshot = (patch: Partial<RepoState> = {}): RepoState => ({ ...get(repoStore), ...patch });
@@ -341,7 +339,10 @@ describe("command catalog and context", () => {
     await helpCommands(() => {}).find(command => command.id === "help_shortcuts")?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:shortcuts");
     await commands.find(command => command.id === "optional_tools_setup")?.action();
-    expect(openSetupWizard).toHaveBeenCalledWith("devmap", "explain");
+    expect(dispatchEvent.mock.lastCall?.[0].type).toBe("waylode:open-settings");
+    expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
+      section: "agents",
+    });
   });
   it("prompts before branch changes, propagates outcomes, and hands the store the repository the palette was built for", async () => {
     let current = ready();

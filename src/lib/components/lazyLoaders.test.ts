@@ -5,9 +5,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   WARMED_LOADERS,
   loadMergeBranchDialog,
-  loadProductTour,
   loadRepoLogoBrowser,
   loadViewGuideArt,
+  loadWorkspacePresetPicker,
   warmLazyChunks,
 } from "./lazyLoaders";
 
@@ -53,13 +53,11 @@ describe("one loader per deferred component", () => {
     // would fetch a chunk the call site then loads and caches again.
     expect(read("BranchList.svelte")).toContain('import { loadMergeBranchDialog } from "./lazyLoaders";');
     expect(read("ViewGuideCard.svelte")).toContain('import { loadViewGuideArt } from "./lazyLoaders";');
-    // The tour mounts through its gate (onboarding/ProductTourGate.svelte),
-    // which App and the onboarding harness both render.
-    expect(read("onboarding/ProductTourGate.svelte")).toContain('import { loadProductTour } from "../lazyLoaders";');
-    for (const file of ["BranchList.svelte", "ViewGuideCard.svelte", "../../App.svelte", "onboarding/ProductTourGate.svelte"]) {
-      expect(read(file)).not.toMatch(/=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|ProductTour)\.svelte/);
+    expect(read("../../App.svelte")).toContain("loadWorkspacePresetPicker");
+    for (const file of ["BranchList.svelte", "ViewGuideCard.svelte", "../../App.svelte"]) {
+      expect(read(file)).not.toMatch(/=>\s*import\(\s*["'][^"']*\/(MergeBranchDialog|ViewGuideArt|WorkspacePresetPicker)\.svelte/);
     }
-    expect(read("../../../harness/OnboardingHost.svelte")).toContain("onboarding/ProductTourGate.svelte");
-    expect(loadProductTour).toBeTypeOf("function");
+    expect(read("../../../harness/OnboardingHost.svelte")).toContain("loadWorkspacePresetPicker");
+    expect(loadWorkspacePresetPicker).toBeTypeOf("function");
   });
 });

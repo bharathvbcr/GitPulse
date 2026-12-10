@@ -21,7 +21,6 @@
     type ToolStatus,
     type ToolsStatus,
   } from "../tools/externalTools";
-  import { openSetupWizard } from "../tools/onboardingStore";
   import { confirmAndUninstall } from "../tools/confirmUninstall";
   import BrandMark from "./BrandMark.svelte";
 
@@ -149,13 +148,6 @@
             {/if}
           </div>
           <div class="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              class="gp-btn px-2! text-micro" data-size="sm"
-              onclick={() => openSetupWizard(row.tool, "explain")}
-            >
-              Setup
-            </button>
             {#if installing === row.tool}
               <button
                 type="button"
