@@ -1265,6 +1265,9 @@ pub fn resolve_binary_uncached() -> Option<String> {
     {
         return Some(saved);
     }
+    if let Some(bundled) = crate::tool_install::bundled_sidecar_binary("manvi") {
+        return Some(bundled.display().to_string());
+    }
     let bin_name = if cfg!(windows) { "manvi.exe" } else { "manvi" };
     if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
         let candidate = app_bin.join(bin_name);

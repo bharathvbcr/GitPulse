@@ -33,6 +33,7 @@ function usage() {
     summary: "Pin vendored CURRENT_SCHEMA_VERSION against the installed devmap CLI.",
     flags: [
       { flag: "--allow-missing-cli", description: "Pass when `devmap` is not installed (CI without the CLI)" },
+      { flag: "--bin <path>", description: "Check a specific devmap binary instead of searching PATH" },
       { flag: "--json", description: "Machine-readable output" },
       { flag: "--help, -h", description: "Show this message" },
     ],
@@ -141,15 +142,37 @@ export function main(argv = process.argv.slice(2)) {
     console.log(usage());
     return 0;
   }
-  const allowMissing = argv.includes("--allow-missing-cli");
-  const asJson = argv.includes("--json");
-  const unknown = argv.find(
-    (a) => a !== "--allow-missing-cli" && a !== "--json" && a !== "--help" && a !== "-h",
-  );
-  if (unknown) {
-    console.error(`FAIL: unknown option ${JSON.stringify(unknown)}\n`);
-    console.error(usage());
-    return 2;
+  let allowMissing = false;
+  let asJson = false;
+  let binPath = "devmap";
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--allow-missing-cli") {
+      allowMissing = true;
+    } else if (arg === "--json") {
+      asJson = true;
+    } else if (arg === "--bin") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        console.error("FAIL: --bin requires a path argument\n");
+        console.error(usage());
+        return 2;
+      }
+      binPath = next;
+      i += 1;
+    } else if (arg.startsWith("--bin=")) {
+      const value = arg.slice("--bin=".length);
+      if (!value) {
+        console.error("FAIL: --bin requires a path argument\n");
+        console.error(usage());
+        return 2;
+      }
+      binPath = value;
+    } else if (arg !== "--help" && arg !== "-h") {
+      console.error(`FAIL: unknown option ${JSON.stringify(arg)}\n`);
+      console.error(usage());
+      return 2;
+    }
   }
 
   let vendored;
@@ -162,7 +185,7 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
 
-  const cli = readCliSchema();
+  const cli = readCliSchema(binPath);
   const result = {
     ok: false,
     vendored,

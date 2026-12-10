@@ -273,7 +273,9 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
             Some(choice.to_string_lossy().into_owned())
         }
         Some(choice) => process::find_external_tool(&choice.to_string_lossy()),
-        None => process::find_external_tool(id),
+        None => super::bundled_sidecar_binary(id)
+            .map(|p| p.display().to_string())
+            .or_else(|| process::find_external_tool(id)),
     }
 }
 

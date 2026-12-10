@@ -22,6 +22,7 @@
   import {
     cancelInstall,
     onboardingStore,
+    openSetupWizard,
     refreshSuiteStatus,
     refreshToolsStatus,
     runInstall,
@@ -144,7 +145,14 @@
       : Boolean($toolStatus?.devmap?.installed),
   );
   const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
+  const devmapBundled = $derived(
+    Boolean($toolStatus?.devmap?.installed && $toolStatus?.devmap?.lookup === "bundled"),
+  );
+  const manviBundled = $derived(
+    Boolean($toolStatus?.manvi?.installed && $toolStatus?.manvi?.lookup === "bundled"),
+  );
   const stackReady = $derived(devcouncilReady && manviReady);
+  const bothBundled = $derived(devmapBundled && manviBundled && stackReady);
   const anyInstallable = $derived(
     (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
       (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
@@ -630,7 +638,9 @@
           </p>
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <span class="text-xs font-semibold text-textPrimary">
+                {bothBundled ? "Optional tools included with Waylode" : "Install DevCouncil & Manvi"}
+              </span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
                   <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
@@ -659,9 +669,21 @@
                 <p class="font-mono text-meta text-textMuted truncate">{$installProgress}</p>
               {/if}
             {:else if stackReady}
-              <p role="status" class="tour-success text-xs">
-                <Check size={15} /> DevCouncil and Manvi are installed and ready.
-              </p>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p role="status" class="tour-success text-xs">
+                  <Check size={15} />
+                  {bothBundled
+                    ? "Bundled DevCouncil and Manvi binaries are ready offline."
+                    : "DevCouncil and Manvi are installed and ready."}
+                </p>
+                <button
+                  type="button"
+                  class="gp-btn gp-btn-primary"
+                  onclick={() => openSetupWizard("devmap", "connect")}
+                >
+                  Connect agent
+                </button>
+              </div>
             {:else}
               <div class="flex flex-wrap items-center gap-2">
                 <button
@@ -684,6 +706,7 @@
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
               {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
+              {@const isBundled = isDevcouncil ? devmapBundled : isManvi ? manviBundled : false}
               {@const canInstallSingle = isDevcouncil
                 ? !devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
                 : isManvi
@@ -703,7 +726,13 @@
                   </span>
                   <div class="flex items-center gap-1.5">
                     <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
-                      {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
+                      {(isDevcouncil || isManvi) && $toolStatus
+                        ? isBundled
+                          ? "Bundled · Ready"
+                          : isReady
+                            ? "Ready"
+                            : "Not installed"
+                        : tool.badge}
                     </span>
                     {#if (isDevcouncil || isManvi) && !isReady}
                       <button
@@ -728,7 +757,9 @@
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
+            <button type="button" class="gp-btn" onclick={onTools}>
+              {bothBundled ? "Advanced override…" : "Advanced setup…"}
+            </button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings
             </button>
