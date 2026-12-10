@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus } from "./explorer";
+import {
+  coverageDirectoryKey,
+  filterCoverageFiles,
+  rollupCoverageDirectories,
+  missedLineBlocks,
+  moveMissedBlock,
+  coverageScanReasons,
+  coverageScanStatus,
+} from "./explorer";
 import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary, CoverageReport } from "./types";
 
 const artifact = (skipped: boolean): CoverageArtifact =>
@@ -115,5 +123,47 @@ describe("coverage exploration", () => {
     }
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
+  });
+
+  it("groups file paths into depth-two directories and rolls up coverage sorted worst-first", () => {
+    expect(coverageDirectoryKey("src-tauri/src/analyzer/coverage.rs")).toBe("src-tauri/src");
+    expect(coverageDirectoryKey("src/lib/coverage/explorer.ts")).toBe("src/lib");
+    expect(coverageDirectoryKey("src/App.svelte")).toBe("src");
+    expect(coverageDirectoryKey("vitest.config.ts")).toBe(".");
+    expect(coverageDirectoryKey("src\\lib\\coverage\\types.ts")).toBe("src/lib");
+
+    const sample = [
+      file("src/lib/coverage/explorer.ts", 8, 10),
+      file("src/lib/components/CoverageViewer.svelte", 2, 10),
+      file("src-tauri/src/analyzer/coverage.rs", 1, 10, "Rust"),
+      file("src/App.svelte", 10, 10),
+      file("vitest.config.ts", 0, 0),
+    ];
+    expect(rollupCoverageDirectories(sample)).toEqual([
+      { directory: "src-tauri/src", files: 1, lines_found: 10, lines_hit: 1, percentage: 10 },
+      { directory: "src/lib", files: 2, lines_found: 20, lines_hit: 10, percentage: 50 },
+      { directory: "src", files: 1, lines_found: 10, lines_hit: 10, percentage: 100 },
+      { directory: ".", files: 1, lines_found: 0, lines_hit: 0, percentage: 0 },
+    ]);
+  });
+
+  it("filters coverage files by depth-two directory without matching sibling prefixes", () => {
+    const sample = [
+      file("src/lib/a.ts", 5, 10),
+      file("src/lib/nested/b.ts", 2, 10),
+      file("src/library/c.ts", 1, 10),
+      file("src/App.svelte", 9, 10),
+      file("root.ts", 4, 10),
+    ];
+    expect(filterCoverageFiles(sample, "", "", "all", "path", "src/lib").map(f => f.path)).toEqual([
+      "src/lib/a.ts",
+      "src/lib/nested/b.ts",
+    ]);
+    expect(filterCoverageFiles(sample, "", "", "all", "path", "src").map(f => f.path)).toEqual([
+      "src/App.svelte",
+    ]);
+    expect(filterCoverageFiles(sample, "", "", "all", "path", ".").map(f => f.path)).toEqual([
+      "root.ts",
+    ]);
   });
 });

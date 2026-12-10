@@ -689,6 +689,84 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- LCOV branch/function summary metrics & By directory filter strip ---
+    knobs.customReport = () => ({
+      families: [family("rust", "Rust", { found: true }), family("javascript", "TypeScript", { found: true })],
+      languages: [
+        { language: "Rust", color_hex: "#f74c00", files: 2, lines_found: 100, lines_hit: 50, percentage: 50.0 },
+        { language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 100, lines_hit: 90, percentage: 90.0 },
+      ],
+      artifacts: [
+        {
+          path: "coverage/lcov.info",
+          format: "lcov",
+          family: "rust",
+          skipped: false,
+          skip_reason: null,
+          totals: {
+            lines_found: 200, lines_hit: 140, percentage: 70.0,
+            branches_found: 40, branches_hit: 34, functions_found: 20, functions_hit: 19,
+          },
+        },
+      ],
+      files: [
+        {
+          path: "src-tauri/src/analyzer/coverage.rs", language: "Rust", color_hex: "#f74c00",
+          lines_found: 60, lines_hit: 24, percentage: 40.0,
+          branches_found: 20, branches_hit: 15, functions_found: 10, functions_hit: 9,
+        },
+        {
+          path: "src-tauri/src/analyzer/git.rs", language: "Rust", color_hex: "#f74c00",
+          lines_found: 40, lines_hit: 26, percentage: 65.0,
+          branches_found: 10, branches_hit: 9, functions_found: 5, functions_hit: 5,
+        },
+        {
+          path: "src/lib/coverage/explorer.ts", language: "TypeScript", color_hex: "#3178c6",
+          lines_found: 60, lines_hit: 54, percentage: 90.0,
+          branches_found: 6, branches_hit: 6, functions_found: 3, functions_hit: 3,
+        },
+        {
+          path: "src/lib/components/CoverageViewer.svelte", language: "TypeScript", color_hex: "#3178c6",
+          lines_found: 40, lines_hit: 36, percentage: 90.0,
+          branches_found: 4, branches_hit: 4, functions_found: 2, functions_hit: 2,
+        },
+      ],
+      overall: {
+        lines_found: 200, lines_hit: 140, percentage: 70.0,
+        branches_found: 40, branches_hit: 34, functions_found: 20, functions_hit: 19,
+      },
+      truncated: false,
+    });
+    setMode("custom");
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => !!document.querySelector("[data-coverage-branches]") && idle());
+    ok("header shows LCOV branch and function summary badges when counters are present",
+      () => flat(document.querySelector("[data-coverage-branches]")).includes("85.0%")
+        && flat(document.querySelector("[data-coverage-functions]")).includes("95.0%"),
+      () => [flat(document.querySelector("[data-coverage-branches]")), flat(document.querySelector("[data-coverage-functions]"))]);
+    const dirStrip = () => document.querySelector("[data-coverage-directory-strip]");
+    const dirButtons = () => [...(dirStrip()?.querySelectorAll("button") ?? [])];
+    ok("By directory strip lists depth-two directories sorted by lowest coverage on uniform tracks", () => {
+      const btns = dirButtons();
+      const bars = [...document.querySelectorAll("[data-coverage-dir-bar]")];
+      const widths = bars.map(bar => Math.round(bar.getBoundingClientRect().width));
+      return btns.length === 2
+        && flat(btns[0]).includes("src-tauri/src") && flat(btns[0]).includes("50.0%")
+        && flat(btns[1]).includes("src/lib") && flat(btns[1]).includes("90.0%")
+        && widths.length === 2 && widths[0] > 0 && widths[0] === widths[1];
+    }, () => dirButtons().map(flat));
+    dirButtons()[0].click();
+    await tick(); await wait();
+    ok("clicking a directory bar filters the file list to that directory",
+      () => dirButtons()[0].getAttribute("aria-pressed") === "true"
+        && region().textContent.includes("Showing 2 of 4 scanned files"));
+    dirButtons()[0].click();
+    await tick(); await wait();
+    ok("clicking the active directory bar again clears the directory filter",
+      () => dirButtons()[0].getAttribute("aria-pressed") === "false"
+        && region().textContent.includes("Showing 4 of 4 scanned files"));
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

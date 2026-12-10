@@ -169,6 +169,21 @@ export function formatCoverageReport(
   if (marks.length > 0) overall += ` [RECOVERED RUN — ${marks.join("; ")}]`;
   out.push("", "OVERALL", overall);
 
+  const branchesFound = safeCount(data.overall?.branches_found);
+  const branchesHit = Math.min(safeCount(data.overall?.branches_hit), branchesFound);
+  if (branchesFound > 0) {
+    out.push(
+      `Branches: ${safePercent((branchesHit / branchesFound) * 100)} (${branchesHit}/${branchesFound} branches)`,
+    );
+  }
+  const functionsFound = safeCount(data.overall?.functions_found);
+  const functionsHit = Math.min(safeCount(data.overall?.functions_hit), functionsFound);
+  if (functionsFound > 0) {
+    out.push(
+      `Functions: ${safePercent((functionsHit / functionsFound) * 100)} (${functionsHit}/${functionsFound} functions)`,
+    );
+  }
+
   if (recovered.length > 0) {
     out.push("", "RECOVERED RUNS (the totals above do not cover the following)");
     for (const notice of recovered) {

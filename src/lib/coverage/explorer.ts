@@ -4,9 +4,68 @@ export type CoverageFilter = "all" | "missed" | "below80";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+export interface CoverageDirectorySplit {
+  directory: string;
+  files: number;
+  lines_found: number;
+  lines_hit: number;
+  percentage: number;
+}
+
+/**
+ * Groups a repository-relative file path into its directory bucket up to depth
+ * two (`a/b/c/file.ts` -> `a/b`, `src/app.ts` -> `src`, `index.ts` -> `.`).
+ */
+export function coverageDirectoryKey(path: string): string {
+  const parts = path.replace(/\\/g, "/").replace(/^\/+/, "").split("/").filter(Boolean);
+  const dirs = parts.slice(0, -1);
+  if (dirs.length === 0) return ".";
+  return dirs.slice(0, 2).join("/");
+}
+
+/**
+ * Rolls per-file coverage summaries up to depth-two directories, sorted by
+ * lowest line coverage first (unmeasured directories last, alphabetical tie-break).
+ */
+export function rollupCoverageDirectories(files: readonly FileCoverageSummary[]): CoverageDirectorySplit[] {
+  const buckets = new Map<string, { files: number; lines_found: number; lines_hit: number }>();
+  for (const file of files) {
+    const dir = coverageDirectoryKey(file.path);
+    const entry = buckets.get(dir) ?? { files: 0, lines_found: 0, lines_hit: 0 };
+    entry.files += 1;
+    entry.lines_found += file.lines_found;
+    entry.lines_hit += file.lines_hit;
+    buckets.set(dir, entry);
+  }
+  return [...buckets.entries()]
+    .map(([directory, stats]) => ({
+      directory,
+      files: stats.files,
+      lines_found: stats.lines_found,
+      lines_hit: stats.lines_hit,
+      percentage: stats.lines_found > 0 ? Math.round((stats.lines_hit / stats.lines_found) * 1000) / 10 : 0,
+    }))
+    .sort((a, b) => {
+      const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);
+      if (unmeasured) return unmeasured;
+      const delta = a.percentage - b.percentage;
+      if (delta) return delta;
+      return a.directory.localeCompare(b.directory);
+    });
+}
+
+export function filterCoverageFiles(
+  files: readonly FileCoverageSummary[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+  directory = "",
+): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
-  return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
+  return files.filter(file => file.path.toLowerCase().includes(needle)
+    && (!language || file.language === language)
+    && (!directory || coverageDirectoryKey(file.path) === directory)
     && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
     .sort((a, b) => {
       if (sort !== "path") {

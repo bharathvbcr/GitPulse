@@ -169,6 +169,18 @@ pub struct CoverageTotals {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    /// Branch count reported by LCOV `BRF:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub branches_found: usize,
+    /// Branch hits reported by LCOV `BRH:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub branches_hit: usize,
+    /// Function count reported by LCOV `FNF:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub functions_found: usize,
+    /// Function hits reported by LCOV `FNH:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub functions_hit: usize,
 }
 
 impl CoverageTotals {
@@ -182,13 +194,79 @@ impl CoverageTotals {
             lines_found: found,
             lines_hit: hit,
             percentage,
+            branches_found: 0,
+            branches_hit: 0,
+            functions_found: 0,
+            functions_hit: 0,
         }
+    }
+
+    fn with_lcov_summary(mut self, summary: LcovSummary) -> Self {
+        self.branches_found = summary.branches_found;
+        self.branches_hit = summary.branches_hit.min(summary.branches_found);
+        self.functions_found = summary.functions_found;
+        self.functions_hit = summary.functions_hit.min(summary.functions_found);
+        self
     }
 
     fn from_map(lines: &BTreeMap<usize, u64>) -> Self {
         let found = lines.len();
         let hit = lines.values().filter(|h| **h > 0).count();
         Self::from_counts(found, hit)
+    }
+}
+
+/// Per-file LCOV summary counters (`BRF:`, `BRH:`, `FNF:`, `FNH:`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LcovSummary {
+    branches_found: usize,
+    branches_hit: usize,
+    functions_found: usize,
+    functions_hit: usize,
+}
+
+impl LcovSummary {
+    fn is_empty(self) -> bool {
+        self.branches_found == 0
+            && self.branches_hit == 0
+            && self.functions_found == 0
+            && self.functions_hit == 0
+    }
+
+    /// Clamps hit counts to their corresponding found counts so malformed
+    /// LCOV records cannot produce ratios above 100%.
+    fn normalized(self) -> Self {
+        Self {
+            branches_found: self.branches_found,
+            branches_hit: self.branches_hit.min(self.branches_found),
+            functions_found: self.functions_found,
+            functions_hit: self.functions_hit.min(self.functions_found),
+        }
+    }
+
+    /// Merges two summary records for the same file by taking the maximum of
+    /// each counter and clamping hit <= found. This mirrors line-hit max-merge
+    /// without double-counting totals when a file appears in multiple records.
+    fn merge_max(&mut self, other: Self) {
+        let other = other.normalized();
+        self.branches_found = self.branches_found.max(other.branches_found);
+        self.branches_hit = self
+            .branches_hit
+            .max(other.branches_hit)
+            .min(self.branches_found);
+        self.functions_found = self.functions_found.max(other.functions_found);
+        self.functions_hit = self
+            .functions_hit
+            .max(other.functions_hit)
+            .min(self.functions_found);
+    }
+
+    fn add_assign(&mut self, other: Self) {
+        let other = other.normalized();
+        self.branches_found = self.branches_found.saturating_add(other.branches_found);
+        self.branches_hit = self.branches_hit.saturating_add(other.branches_hit);
+        self.functions_found = self.functions_found.saturating_add(other.functions_found);
+        self.functions_hit = self.functions_hit.saturating_add(other.functions_hit);
     }
 }
 
@@ -261,6 +339,18 @@ pub struct FileCoverageSummary {
     pub lines_found: usize,
     pub lines_hit: usize,
     pub percentage: f64,
+    /// Branch count reported by LCOV `BRF:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub branches_found: usize,
+    /// Branch hits reported by LCOV `BRH:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub branches_hit: usize,
+    /// Function count reported by LCOV `FNF:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub functions_found: usize,
+    /// Function hits reported by LCOV `FNH:` summary records (0 when unavailable).
+    #[serde(default)]
+    pub functions_hit: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -663,6 +753,7 @@ impl CoverageScanner {
 
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
+        let mut merged_summaries: HashMap<String, LcovSummary> = HashMap::new();
         let mut budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
@@ -714,13 +805,15 @@ impl CoverageScanner {
                     // Reusing the global budget for both phases charged every
                     // unique line twice and could drop an exact-fit artifact.
                     let mut artifact_budget = EntryBudget::new(limits.max_total_entries);
-                    let parsed = parse_artifact(
+                    let mut artifact_summaries: HashMap<String, LcovSummary> = HashMap::new();
+                    let parsed = parse_artifact_with_summaries(
                         cand.format,
                         &text,
                         &repo,
                         module_dir_of(&cand.rel),
                         &mut artifact_budget,
                         &mut go_expansion_capped,
+                        &mut artifact_summaries,
                     );
                     // Probes refused at the memo cap answered "absent" without
                     // looking: files that exist may be missing from this
@@ -742,6 +835,7 @@ impl CoverageScanner {
                             // disk, before they can be merged by max.
                             let (map, stale_files, lines_past_eof) =
                                 drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                            artifact_summaries.retain(|path, _| map.contains_key(path));
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -769,8 +863,17 @@ impl CoverageScanner {
                             // parse time; budget-driven drops during merge are
                             // reported via `truncated` instead of rewriting
                             // per-artifact rows retroactively.
-                            let totals = totals_of(&map);
+                            let mut artifact_summary = LcovSummary::default();
+                            for summary in artifact_summaries.values() {
+                                artifact_summary.add_assign(*summary);
+                            }
+                            let totals = totals_of(&map).with_lcov_summary(artifact_summary);
                             let exhausted = merge_into(&mut merged, map, &mut budget);
+                            for (path, summary) in artifact_summaries {
+                                if merged.contains_key(&path) {
+                                    merged_summaries.entry(path).or_default().merge_max(summary);
+                                }
+                            }
                             artifacts.push(CoverageArtifact {
                                 path: cand.rel,
                                 format: cand.format.as_str().to_string(),
@@ -857,6 +960,11 @@ impl CoverageScanner {
             .map(|(path, lines)| {
                 let lang = LanguageDetector::detect_from_path(path);
                 let totals = CoverageTotals::from_map(lines);
+                let summary = merged_summaries
+                    .get(path)
+                    .copied()
+                    .unwrap_or_default()
+                    .normalized();
                 FileCoverageSummary {
                     path: path.clone(),
                     language: lang.name.to_string(),
@@ -864,6 +972,10 @@ impl CoverageScanner {
                     lines_found: totals.lines_found,
                     lines_hit: totals.lines_hit,
                     percentage: totals.percentage,
+                    branches_found: summary.branches_found,
+                    branches_hit: summary.branches_hit,
+                    functions_found: summary.functions_found,
+                    functions_hit: summary.functions_hit,
                 }
             })
             .collect();
@@ -888,7 +1000,16 @@ impl CoverageScanner {
         let overall = {
             let found = files.iter().map(|f| f.lines_found).sum();
             let hit = files.iter().map(|f| f.lines_hit).sum();
-            CoverageTotals::from_counts(found, hit)
+            let mut summary = LcovSummary::default();
+            for file in &files {
+                summary.add_assign(LcovSummary {
+                    branches_found: file.branches_found,
+                    branches_hit: file.branches_hit,
+                    functions_found: file.functions_found,
+                    functions_hit: file.functions_hit,
+                });
+            }
+            CoverageTotals::from_counts(found, hit).with_lcov_summary(summary)
         };
 
         let mut family_list: Vec<CoverageFamilyStatus> = families.into_values().collect();
@@ -3252,6 +3373,7 @@ fn read_artifact(repo: &Path, rel: &str, max_bytes: u64) -> ArtifactRead {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_artifact(
     format: CoverageFormat,
     text: &str,
@@ -3260,10 +3382,36 @@ fn parse_artifact(
     budget: &mut EntryBudget,
     go_expansion_capped: &mut bool,
 ) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
+    let mut ignored_summaries = HashMap::new();
+    parse_artifact_with_summaries(
+        format,
+        text,
+        repo,
+        module_dir,
+        budget,
+        go_expansion_capped,
+        &mut ignored_summaries,
+    )
+}
+
+fn parse_artifact_with_summaries(
+    format: CoverageFormat,
+    text: &str,
+    repo: &Path,
+    module_dir: &str,
+    budget: &mut EntryBudget,
+    go_expansion_capped: &mut bool,
+    lcov_summaries: &mut HashMap<String, LcovSummary>,
+) -> Result<HashMap<String, BTreeMap<usize, u64>>, String> {
     begin_resolution(module_dir);
     let text = text.trim_start_matches('\u{feff}');
     match format {
-        CoverageFormat::Lcov => Ok(parse_lcov(text, repo, budget)),
+        CoverageFormat::Lcov => Ok(parse_lcov_with_summaries(
+            text,
+            repo,
+            budget,
+            Some(lcov_summaries),
+        )),
         CoverageFormat::Cobertura => Ok(parse_cobertura(text, repo, budget)),
         CoverageFormat::GoCover => Ok(parse_go_cover(text, repo, budget, go_expansion_capped)),
         CoverageFormat::Istanbul | CoverageFormat::SimpleCov => {
@@ -3275,19 +3423,39 @@ fn parse_artifact(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_lcov(
     text: &str,
     repo: &Path,
     budget: &mut EntryBudget,
 ) -> HashMap<String, BTreeMap<usize, u64>> {
+    parse_lcov_with_summaries(text, repo, budget, None)
+}
+
+fn parse_lcov_with_summaries(
+    text: &str,
+    repo: &Path,
+    budget: &mut EntryBudget,
+    mut summaries: Option<&mut HashMap<String, LcovSummary>>,
+) -> HashMap<String, BTreeMap<usize, u64>> {
     fn flush_record(
         out: &mut HashMap<String, BTreeMap<usize, u64>>,
+        summaries: &mut Option<&mut HashMap<String, LcovSummary>>,
         current: &mut Option<String>,
         lines: &mut BTreeMap<usize, u64>,
+        summary: &mut LcovSummary,
         budget: &mut EntryBudget,
     ) {
+        let record_summary = std::mem::take(summary).normalized();
         if let Some(path) = current.take() {
             if !lines.is_empty() {
+                if !record_summary.is_empty() {
+                    if let Some(map) = summaries.as_deref_mut() {
+                        map.entry(path.clone())
+                            .or_default()
+                            .merge_max(record_summary);
+                    }
+                }
                 merge_file(out, path, std::mem::take(lines), budget);
             } else {
                 lines.clear();
@@ -3299,12 +3467,27 @@ fn parse_lcov(
     let mut out = HashMap::new();
     let mut current: Option<String> = None;
     let mut lines = BTreeMap::new();
+    let mut summary = LcovSummary::default();
     for raw in text.lines() {
         if let Some(sf) = raw.strip_prefix("SF:") {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(
+                &mut out,
+                &mut summaries,
+                &mut current,
+                &mut lines,
+                &mut summary,
+                budget,
+            );
             current = relativize_or_suffix(repo, sf.trim());
         } else if raw.trim() == "end_of_record" {
-            flush_record(&mut out, &mut current, &mut lines, budget);
+            flush_record(
+                &mut out,
+                &mut summaries,
+                &mut current,
+                &mut lines,
+                &mut summary,
+                budget,
+            );
         } else if let Some(da) = raw.strip_prefix("DA:") {
             // DA:<line>,<hits>[,<checksum>] — the optional checksum must be
             // ignored rather than glued onto the hits field.
@@ -3315,9 +3498,32 @@ fn parse_lcov(
                     record_hit_unbudgeted(&mut lines, ln, hits);
                 }
             }
+        } else if let Some(brf) = raw.strip_prefix("BRF:") {
+            if let Ok(val) = brf.trim().parse::<usize>() {
+                summary.branches_found = val;
+            }
+        } else if let Some(brh) = raw.strip_prefix("BRH:") {
+            if let Ok(val) = brh.trim().parse::<usize>() {
+                summary.branches_hit = val;
+            }
+        } else if let Some(fnf) = raw.strip_prefix("FNF:") {
+            if let Ok(val) = fnf.trim().parse::<usize>() {
+                summary.functions_found = val;
+            }
+        } else if let Some(fnh) = raw.strip_prefix("FNH:") {
+            if let Ok(val) = fnh.trim().parse::<usize>() {
+                summary.functions_hit = val;
+            }
         }
     }
-    flush_record(&mut out, &mut current, &mut lines, budget);
+    flush_record(
+        &mut out,
+        &mut summaries,
+        &mut current,
+        &mut lines,
+        &mut summary,
+        budget,
+    );
     out
 }
 
@@ -4984,6 +5190,131 @@ end_of_record
         assert_eq!(totals.lines_found, 3);
         assert_eq!(totals.lines_hit, 2);
         assert_eq!(totals.percentage, 66.7);
+    }
+
+    #[test]
+    fn parse_lcov_reads_branch_and_function_summary_counters_and_clamps_malformed() {
+        let repo = git_repo();
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(repo.path(), "src/util.rs", "fn c() {}\n");
+        let text = "\
+TN:
+SF:src/lib.rs
+DA:1,1
+DA:2,0
+FNF:4
+FNH:3
+BRF:10
+BRH:7
+end_of_record
+SF:src/lib.rs
+DA:2,2
+FNF:4
+FNH:99
+BRF:10
+BRH:12
+end_of_record
+SF:src/util.rs
+DA:1,1
+FNF:2
+FNH:2
+BRF:0
+BRH:5
+end_of_record
+";
+        let mut summaries = HashMap::new();
+        let map = parse_lcov_with_summaries(
+            text,
+            repo.path(),
+            &mut EntryBudget::new(usize::MAX),
+            Some(&mut summaries),
+        );
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            summaries.get("src/lib.rs"),
+            Some(&LcovSummary {
+                branches_found: 10,
+                branches_hit: 10,
+                functions_found: 4,
+                functions_hit: 4,
+            })
+        );
+        assert_eq!(
+            summaries.get("src/util.rs"),
+            Some(&LcovSummary {
+                branches_found: 0,
+                branches_hit: 0,
+                functions_found: 2,
+                functions_hit: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn scan_lcov_populates_branch_and_function_totals_across_files_and_overall() {
+        let repo = git_repo();
+        write(
+            repo.path(),
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        );
+        write(repo.path(), "src/lib.rs", "fn a() {}\nfn b() {}\n");
+        write(repo.path(), "src/sub.rs", "fn c() {}\nfn d() {}\n");
+        // Ensure lcov.info is written after source files so it is not treated as stale.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(
+            repo.path(),
+            "coverage/lcov.info",
+            "\
+SF:src/lib.rs
+DA:1,1
+DA:2,0
+FNF:2
+FNH:1
+BRF:4
+BRH:3
+end_of_record
+SF:src/sub.rs
+DA:1,1
+DA:2,1
+FNF:3
+FNH:3
+BRF:6
+BRH:5
+end_of_record
+",
+        );
+        let (report, _) = CoverageAnalyzer::scan_with_limits(
+            repo.path().to_str().unwrap(),
+            ScanLimits::default(),
+        )
+        .expect("scan");
+        assert_eq!(report.overall.lines_found, 4);
+        assert_eq!(report.overall.lines_hit, 3);
+        assert_eq!(report.overall.branches_found, 10);
+        assert_eq!(report.overall.branches_hit, 8);
+        assert_eq!(report.overall.functions_found, 5);
+        assert_eq!(report.overall.functions_hit, 4);
+
+        let lib = report
+            .files
+            .iter()
+            .find(|f| f.path == "src/lib.rs")
+            .expect("lib.rs");
+        assert_eq!(lib.branches_found, 4);
+        assert_eq!(lib.branches_hit, 3);
+        assert_eq!(lib.functions_found, 2);
+        assert_eq!(lib.functions_hit, 1);
+
+        let lcov_artifact = report
+            .artifacts
+            .iter()
+            .find(|a| a.path == "coverage/lcov.info")
+            .expect("lcov artifact");
+        assert_eq!(lcov_artifact.totals.branches_found, 10);
+        assert_eq!(lcov_artifact.totals.branches_hit, 8);
+        assert_eq!(lcov_artifact.totals.functions_found, 5);
+        assert_eq!(lcov_artifact.totals.functions_hit, 4);
     }
 
     #[test]

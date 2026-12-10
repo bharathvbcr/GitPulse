@@ -1101,3 +1101,39 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageReport — LCOV branch and function summaries", () => {
+  it("includes Branches and Functions lines under OVERALL when counters are present", () => {
+    const report = representativeReport();
+    report.overall = {
+      ...report.overall,
+      branches_found: 200,
+      branches_hit: 171,
+      functions_found: 80,
+      functions_hit: 76,
+    };
+    const text = formatCoverageReport(report, "/repos/acme");
+    expect(text).toContain("OVERALL\n82.0% (410/500 lines)\nBranches: 85.5% (171/200 branches)\nFunctions: 95.0% (76/80 functions)");
+  });
+
+  it("omits branch and function lines when counters are absent or zero", () => {
+    const report = representativeReport();
+    const text = formatCoverageReport(report, "/repos/acme");
+    expect(text).not.toContain("Branches:");
+    expect(text).not.toContain("Functions:");
+  });
+
+  it("clamps malformed hit counts exceeding found counts", () => {
+    const report = representativeReport();
+    report.overall = {
+      ...report.overall,
+      branches_found: 10,
+      branches_hit: 25,
+      functions_found: 4,
+      functions_hit: 9,
+    };
+    const text = formatCoverageReport(report, "/repos/acme");
+    expect(text).toContain("Branches: 100.0% (10/10 branches)");
+    expect(text).toContain("Functions: 100.0% (4/4 functions)");
+  });
+});

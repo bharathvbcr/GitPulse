@@ -15,7 +15,11 @@
       a.language === b.language &&
       a.lines_found === b.lines_found &&
       a.lines_hit === b.lines_hit &&
-      a.percentage === b.percentage
+      a.percentage === b.percentage &&
+      (a.branches_found ?? 0) === (b.branches_found ?? 0) &&
+      (a.branches_hit ?? 0) === (b.branches_hit ?? 0) &&
+      (a.functions_found ?? 0) === (b.functions_found ?? 0) &&
+      (a.functions_hit ?? 0) === (b.functions_hit ?? 0)
     );
   }
 </script>
@@ -95,7 +99,7 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import { filterCoverageFiles, rollupCoverageDirectories, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -119,6 +123,7 @@
   let lastScanAt = $state<number | null>(null);
   let fileQuery = $state("");
   let languageFilter = $state("");
+  let directoryFilter = $state("");
   let coverageFilter = $state<CoverageFilter>("all");
   let fileSort = $state<CoverageSort>("missed");
   let fileScrollTop = $state(0);
@@ -127,6 +132,7 @@
   let selectedScope = $state(false);
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
+  let directoryStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
   let artifactsExpanded = $state(false);
   // A derived compares by value, so the reset runs on a repository switch and
@@ -135,8 +141,10 @@
   $effect(() => {
     void artifactsRepo;
     artifactsExpanded = false;
+    directoryFilter = "";
   });
-  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
+  const directorySplits = $derived.by(() => rollupCoverageDirectories(report?.files ?? []));
+  const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort, directoryFilter));
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
   const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
@@ -157,7 +165,36 @@
   function clearFileFilters() {
     fileQuery = "";
     languageFilter = "";
+    directoryFilter = "";
     coverageFilter = "all";
+  }
+
+  function metricPercent(hit: number | undefined, found: number | undefined): number {
+    if (!found || !Number.isFinite(found) || found <= 0) return 0;
+    const safeHit = typeof hit === "number" && Number.isFinite(hit) ? Math.min(Math.max(0, hit), found) : 0;
+    return (safeHit / found) * 100;
+  }
+
+  function fileMetricTitle(file: FileCoverageSummary): string {
+    const missed = Math.max(0, file.lines_found - file.lines_hit);
+    const parts = [
+      `${file.lines_hit.toLocaleString()}/${file.lines_found.toLocaleString()} lines (${missed.toLocaleString()} missed)`,
+    ];
+    if ((file.branches_found ?? 0) > 0) {
+      const brFound = file.branches_found ?? 0;
+      const brHit = Math.min(file.branches_hit ?? 0, brFound);
+      parts.push(
+        `${brHit.toLocaleString()}/${brFound.toLocaleString()} branches (${formatCoveragePercent(metricPercent(brHit, brFound))})`,
+      );
+    }
+    if ((file.functions_found ?? 0) > 0) {
+      const fnFound = file.functions_found ?? 0;
+      const fnHit = Math.min(file.functions_hit ?? 0, fnFound);
+      parts.push(
+        `${fnHit.toLocaleString()}/${fnFound.toLocaleString()} functions (${formatCoveragePercent(metricPercent(fnHit, fnFound))})`,
+      );
+    }
+    return parts.join(" · ");
   }
 
   function jumpMissed(direction: 1 | -1) {
@@ -1493,6 +1530,36 @@
             {report.overall.lines_hit.toLocaleString()} / {report.overall.lines_found.toLocaleString()} lines
           </span>
         </div>
+        {#if (report.overall.branches_found ?? 0) > 0}
+          {@const brFound = report.overall.branches_found ?? 0}
+          {@const brHit = Math.min(report.overall.branches_hit ?? 0, brFound)}
+          {@const brPct = metricPercent(brHit, brFound)}
+          <span
+            data-coverage-branches
+            class="gp-chip shrink-0 tabular-nums"
+            data-tone="neutral"
+            data-kind="label"
+            title={`${brHit.toLocaleString()} / ${brFound.toLocaleString()} branches`}
+          >
+            <span class="text-textMuted">Branches</span>
+            <span class="font-semibold" style="color: {coverageBarColor(brPct)}">{formatCoveragePercent(brPct)}</span>
+          </span>
+        {/if}
+        {#if (report.overall.functions_found ?? 0) > 0}
+          {@const fnFound = report.overall.functions_found ?? 0}
+          {@const fnHit = Math.min(report.overall.functions_hit ?? 0, fnFound)}
+          {@const fnPct = metricPercent(fnHit, fnFound)}
+          <span
+            data-coverage-functions
+            class="gp-chip shrink-0 tabular-nums"
+            data-tone="neutral"
+            data-kind="label"
+            title={`${fnHit.toLocaleString()} / ${fnFound.toLocaleString()} functions`}
+          >
+            <span class="text-textMuted">Functions</span>
+            <span class="font-semibold" style="color: {coverageBarColor(fnPct)}">{formatCoveragePercent(fnPct)}</span>
+          </span>
+        {/if}
       {:else if report}
         <!-- No artifact contributed a line record. Painting a red 0.0% here
              states a measurement the scan never made — the same badge a repo
@@ -1831,6 +1898,38 @@
     </div>
   {/if}
 
+  {#if report && directorySplits.length > 0}
+    <div class="relative">
+    <div bind:this={directoryStrip} data-coverage-directory-strip class="px-4 py-1.5 flex items-center gap-3 overflow-x-auto font-sans">
+      <span class="gp-label shrink-0">By directory</span>
+      {#each directorySplits as dir (dir.directory)}
+        <button
+          type="button"
+          aria-pressed={directoryFilter === dir.directory}
+          onclick={() => { directoryFilter = directoryFilter === dir.directory ? "" : dir.directory; }}
+          class="shrink-0 w-44 text-left rounded-md px-1.5 py-1 transition-colors {directoryFilter === dir.directory ? 'bg-accent/15 ring-1 ring-inset ring-accent/40' : 'hover:bg-surfaceHover'}"
+          title={`${dir.directory}: ${dir.lines_hit.toLocaleString()} of ${dir.lines_found.toLocaleString()} lines across ${dir.files} ${dir.files === 1 ? "file" : "files"} (click to ${directoryFilter === dir.directory ? "clear" : "filter"})`}
+        >
+          <div class="flex items-center justify-between gap-2 mb-1">
+            <span class="flex items-center gap-1.5 min-w-0">
+              <span class="truncate font-mono text-textPrimary/80">{dir.directory}</span>
+              <span class="text-micro text-faint shrink-0">{dir.files}</span>
+            </span>
+            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(dir.percentage)}">{dir.lines_found > 0 ? formatCoveragePercent(dir.percentage) : "—"}</span>
+          </div>
+          <div data-coverage-dir-bar={dir.directory} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
+            <div
+              class="h-full rounded-full"
+              style="width: {Math.min(100, Math.max(0, dir.percentage))}%; background-color: {coverageBarColor(dir.percentage)};"
+            ></div>
+          </div>
+        </button>
+      {/each}
+    </div>
+    <ScrollCue target={directoryStrip} axis="x" />
+    </div>
+  {/if}
+
   <!-- Moved below the summary: this is the act-on-it bar, and it now sits
        against the file list it sends the agent into rather than pushing the
        measurement down the page. -->
@@ -1864,7 +1963,7 @@
           </select>
           <div class="flex flex-wrap items-center justify-between gap-1 px-1 text-micro text-textMuted">
             <span role="status">Showing {visibleFiles.length} of {report.files.length} scanned files{report.truncated ? " · partial scan" : ""}</span>
-            {#if fileQuery || languageFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
+            {#if fileQuery || languageFilter || directoryFilter || coverageFilter !== "all"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={clearFileFilters}>Clear filters</button>{/if}
           </div>
         </div>
         {#if visibleFiles.length === 0}
@@ -1879,6 +1978,7 @@
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
+                title={fileMetricTitle(file)}
                 aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
                 aria-current={selectedPath === file.path ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
@@ -1890,7 +1990,7 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                <span class="tabular-nums shrink-0" title={fileMetricTitle(file)} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
               </button>
             {/if}
           {/snippet}

@@ -2,6 +2,14 @@ export interface CoverageTotals {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  /** Branch count reported by LCOV `BRF:` summary records. Absent on older reports. */
+  branches_found?: number;
+  /** Branch hits reported by LCOV `BRH:` summary records. Absent on older reports. */
+  branches_hit?: number;
+  /** Function count reported by LCOV `FNF:` summary records. Absent on older reports. */
+  functions_found?: number;
+  /** Function hits reported by LCOV `FNH:` summary records. Absent on older reports. */
+  functions_hit?: number;
 }
 
 export interface CoverageFamilyStatus {
@@ -40,6 +48,14 @@ export interface FileCoverageSummary {
   lines_found: number;
   lines_hit: number;
   percentage: number;
+  /** Branch count reported by LCOV `BRF:` summary records. Absent on older reports. */
+  branches_found?: number;
+  /** Branch hits reported by LCOV `BRH:` summary records. Absent on older reports. */
+  branches_hit?: number;
+  /** Function count reported by LCOV `FNF:` summary records. Absent on older reports. */
+  functions_found?: number;
+  /** Function hits reported by LCOV `FNH:` summary records. Absent on older reports. */
+  functions_hit?: number;
 }
 
 export interface CoveredLine {
