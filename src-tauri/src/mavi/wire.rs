@@ -87,6 +87,13 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent hit a provider usage/rate limit (`rate_limit_event` or 429 error).
+    RateLimit {
+        status: String,
+        retry_after_secs: Option<u64>,
+        reset_at_ms: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -208,6 +215,58 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             {
                 Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
                 None => Signal::None,
+            }
+        }
+        "rate_limit_event" => {
+            let info = value.get("rate_limit_info").unwrap_or(&value);
+            let status = info
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("rejected")
+                .trim()
+                .to_owned();
+            if status == "allowed" || status == "allowed_warning" {
+                Signal::None
+            } else {
+                let message = info
+                    .get("message")
+                    .or_else(|| value.get("message"))
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_control_error);
+                let retry_after_secs = info
+                    .get("retry_after_seconds")
+                    .or_else(|| info.get("retryAfterSeconds"))
+                    .or_else(|| info.get("retry_after"))
+                    .or_else(|| value.get("retry_after_seconds"))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        message.as_deref().and_then(|msg| {
+                            crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(
+                                msg,
+                            )
+                            .and_then(|d| (!d.is_zero()).then(|| d.as_secs()))
+                        })
+                    });
+                let raw_reset = info
+                    .get("resetsAt")
+                    .or_else(|| info.get("resets_at"))
+                    .or_else(|| info.get("reset_at"))
+                    .or_else(|| value.get("resetsAt"))
+                    .and_then(Value::as_u64);
+                // Normalize Unix seconds (< 10^12) vs Unix milliseconds (>= 10^12).
+                let reset_at_ms = raw_reset.map(|ts| {
+                    if ts < 1_000_000_000_000 {
+                        ts.saturating_mul(1000)
+                    } else {
+                        ts
+                    }
+                });
+                Signal::RateLimit {
+                    status,
+                    retry_after_secs,
+                    reset_at_ms,
+                    message,
+                }
             }
         }
         _ => Signal::None,

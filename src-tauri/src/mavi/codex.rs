@@ -302,6 +302,11 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 }),
             ));
         }
+        "rateLimit/exceeded" | "codex/event/rate_limit" | "error" => {
+            if let Some(rl_line) = translate_codex_rate_limit(notif.method.as_str(), params) {
+                out.lines.push(rl_line);
+            }
+        }
         "turn/completed" => {
             let status = params
                 .get("status")
@@ -309,6 +314,11 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
             let is_error = matches!(status, "failed" | "interrupted" | "cancelled");
+            if is_error {
+                if let Some(rl_line) = translate_codex_rate_limit("turn/completed", params) {
+                    out.lines.push(rl_line);
+                }
+            }
             let subtype = if is_error { status } else { "success" };
             let cost = extract_cost_usd(params);
             out.cost_usd = cost;
@@ -327,6 +337,73 @@ pub fn translate_codex_notification(notif: &CodexNotification) -> TranslatedCode
     }
 
     out
+}
+
+/// Translates Codex rate-limit / usage-limit notifications or error payloads
+/// into Mavi's normalized `rate_limit_event` wire format so `wire::classify`
+/// and `CooldownQueue` handle Claude Code and Codex uniformly.
+fn translate_codex_rate_limit(method: &str, params: &Value) -> Option<String> {
+    let message = params
+        .get("message")
+        .or_else(|| params.pointer("/error/message"))
+        .or_else(|| params.pointer("/turn/error/message"))
+        .or_else(|| params.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code = params
+        .get("code")
+        .or_else(|| params.pointer("/error/code"))
+        .or_else(|| params.pointer("/turn/error/code"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let explicit_method = matches!(method, "rateLimit/exceeded" | "codex/event/rate_limit");
+    let text_hint =
+        message.and_then(crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal);
+    let code_is_rl = code.eq_ignore_ascii_case("rate_limit_exceeded")
+        || code.eq_ignore_ascii_case("usage_limit_reached")
+        || code == "429";
+    if !explicit_method && text_hint.is_none() && !code_is_rl {
+        return None;
+    }
+
+    let retry_after_secs = params
+        .get("retryAfterSeconds")
+        .or_else(|| params.get("retry_after_seconds"))
+        .or_else(|| params.get("retryAfter"))
+        .or_else(|| params.get("retry_after"))
+        .or_else(|| params.pointer("/error/retry_after"))
+        .and_then(Value::as_u64)
+        .or_else(|| text_hint.and_then(|d| (!d.is_zero()).then(|| d.as_secs())));
+
+    let reset_at = params
+        .get("resetsAt")
+        .or_else(|| params.get("resets_at"))
+        .or_else(|| params.get("resetAt"))
+        .or_else(|| params.get("reset_at"))
+        .and_then(Value::as_u64);
+
+    let mut info = json!({
+        "status": "rejected",
+        "backend": "codex",
+    });
+    if let Some(secs) = retry_after_secs {
+        info["retry_after_seconds"] = json!(secs);
+    }
+    if let Some(ts) = reset_at {
+        info["resetsAt"] = json!(ts);
+    }
+    if let Some(msg) = message {
+        info["message"] = json!(msg);
+    }
+    Some(
+        json!({
+            "type": "rate_limit_event",
+            "backend": "codex",
+            "rate_limit_info": info,
+        })
+        .to_string(),
+    )
 }
 
 /// Translates a `CodexApprovalRequest` into Mavi's `control_request` (`can_use_tool`)

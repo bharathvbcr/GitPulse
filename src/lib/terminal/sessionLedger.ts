@@ -360,13 +360,13 @@ export async function reopenSessionLedgerOffer(
     const error = latest.last_error ?? latest.reason ?? "Session cannot be reopened.";
     return { reopened: false, offer: latest, error };
   }
-  if (latest.launcher !== "claude" && latest.launcher !== "agy") {
+  if (latest.launcher !== "claude" && latest.launcher !== "agy" && latest.launcher !== "codex") {
     const error = latest.reason ?? "not restorable";
     const updated = recordOfferError(latest.row_id, error) ?? { ...latest, last_error: error };
     return { reopened: false, offer: updated, error };
   }
 
-  const provider: "claude" | "agy" = latest.launcher;
+  const provider: "claude" | "agy" | "codex" = latest.launcher;
   const mode: PermissionMode | null = isPermissionMode(latest.mode) ? latest.mode : null;
   const repo = deps.repo ?? repoStoreFocus;
   const enqueue = deps.enqueue ?? enqueueTaskTerminal;

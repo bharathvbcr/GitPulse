@@ -203,6 +203,11 @@ pub enum TelemetryEvent {
     AgentPrompt {
         detail: String,
     },
+    /// A provider rate-limit / usage-limit line was observed in PTY output.
+    RateLimit {
+        retry_after_secs: Option<u64>,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +432,20 @@ impl Scanner {
                 if self.last_loopback_url.as_deref() != Some(url.as_str()) {
                     self.last_loopback_url = Some(url.clone());
                     self.record_telemetry(TelemetryEvent::LoopbackUrl(url));
+                }
+            }
+            let line = String::from_utf8_lossy(&self.line_buf);
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Some(hint) =
+                    crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(trimmed)
+                {
+                    let detail: String = trimmed.chars().take(240).collect();
+                    let retry_after_secs = (!hint.is_zero()).then(|| hint.as_secs());
+                    self.record_telemetry(TelemetryEvent::RateLimit {
+                        retry_after_secs,
+                        detail,
+                    });
                 }
             }
         }

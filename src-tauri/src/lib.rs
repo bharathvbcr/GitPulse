@@ -25,6 +25,7 @@ pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod cooldown;
 pub(crate) mod coverage_toolchain;
 pub mod daemon;
 pub mod daemon_lock;
@@ -586,6 +587,15 @@ pub fn run() {
             }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
+            {
+                use tauri::Emitter;
+                let handle = app.handle().clone();
+                let queue = crate::cooldown::CooldownQueue::shared();
+                queue.set_emitter(std::sync::Arc::new(move |event, payload| {
+                    let _ = handle.emit(event, payload);
+                }));
+                queue.start_wakeup_loop();
+            }
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
@@ -1146,6 +1156,12 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            cooldown::commands::cmd_cooldown_list,
+            cooldown::commands::cmd_cooldown_enqueue,
+            cooldown::commands::cmd_cooldown_cancel,
+            cooldown::commands::cmd_cooldown_resume_now,
+            cooldown::commands::cmd_cooldown_update_policy,
+            cooldown::commands::cmd_cooldown_mark_outcome,
         ])
         .build(context())
         .expect("error while building Waylode")

@@ -151,6 +151,7 @@
   import AgentShellReadsSetting from "./AgentShellReadsSetting.svelte";
   import AgentSettingSourcesSetting from "./AgentSettingSourcesSetting.svelte";
   import AgentModelSettings from "./AgentModelSettings.svelte";
+  import CooldownSettings from "./CooldownSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
@@ -1804,6 +1805,11 @@
                   </div>
                   <div data-setting="agent-models" hidden={!shown("agent-models")}>
                     <AgentModelSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["cooldown-queue"])}>
+                  <div data-setting="cooldown-queue" hidden={!shown("cooldown-queue")}>
+                    <CooldownSettings />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>

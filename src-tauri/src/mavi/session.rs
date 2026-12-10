@@ -1545,6 +1545,42 @@ impl Session {
                     confirmed_mode = Some(mapped.to_owned());
                 }
             }
+            Signal::RateLimit {
+                retry_after_secs,
+                reset_at_ms,
+                message,
+                ..
+            } => {
+                let provider = match self.backend {
+                    MaviBackend::Claude => "claude",
+                    MaviBackend::Codex => "codex",
+                    MaviBackend::Acp => "acp",
+                };
+                let hint = retry_after_secs.map(Duration::from_secs);
+                crate::workbench::rate_governor::RateGovernor::shared()
+                    .record_rate_limit(provider, hint);
+                let repo_path = match &self.target {
+                    MaviTarget::Local { root } => Some(root.clone()),
+                    MaviTarget::Ssh { dir, .. } => Some(dir.clone()),
+                };
+                crate::cooldown::CooldownQueue::shared().enqueue(
+                    crate::cooldown::CooldownEnqueueRequest {
+                        session_kind: crate::cooldown::CooldownSessionKind::Mavi,
+                        session_id: self.id.clone(),
+                        native_session_id: core.conversation_id.clone(),
+                        title: format!("Mavi thread ({provider})"),
+                        provider: provider.to_owned(),
+                        model: self.model.clone(),
+                        repo_path: repo_path.clone(),
+                        cwd: repo_path,
+                        permission_mode: Some(core.mode.clone()),
+                        retry_after_secs: *retry_after_secs,
+                        reset_at_ms: *reset_at_ms,
+                        reason: message.clone(),
+                    },
+                );
+                dirty = true;
+            }
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
