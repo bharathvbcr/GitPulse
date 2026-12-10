@@ -88,7 +88,7 @@ pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;
 pub mod runner;
-pub(crate) mod secitem;
+pub mod secitem;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;

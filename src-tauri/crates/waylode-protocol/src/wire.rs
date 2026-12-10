@@ -17,6 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 /// Current `GPTF` outer tunnel frame protocol version.
 pub const GPTF_VERSION: u8 = 1;
@@ -35,6 +36,18 @@ pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 
 /// Maximum total size of an encrypted `preview_ct` blob for APNs/FCM NSE wake pushes (2 KiB, Opus R8).
 pub const MAX_PREVIEW_CT_BYTES: usize = 2048;
+
+/// Maximum total plaintext size of a peer-to-peer `.env` secret transfer payload (256 KiB).
+pub const MAX_SECRET_TRANSFER_BYTES: usize = 256 * 1024;
+
+/// Maximum raw plaintext bytes carried in a single [`SecretTransferFrame`] chunk (32 KiB).
+///
+/// Base64-encoded (~43.7 KiB) plus JSON envelope stays comfortably under
+/// [`MAX_CONTROL_FRAME_BYTES`] (64 KiB) and the Noise `IK` 65,535-byte transport limit.
+pub const MAX_SECRET_TRANSFER_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Maximum number of chunks in a single [`SecretTransferFrame`] sequence (`8 * 32 KiB = 256 KiB`).
+pub const MAX_SECRET_TRANSFER_CHUNKS: u16 = 8;
 
 /// Traffic class carried by an opaque `GPTF` v1 [`OuterFrame`].
 ///
@@ -546,6 +559,70 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+/// Typed zero-knowledge peer-to-peer `.env` secret transfer chunk carried inside
+/// an encrypted `GPTF` v1 Noise `IK` [`ControlPlaneEvent::SecretTransfer`] frame.
+///
+/// Security invariants:
+/// - Carried strictly inside an authenticated Noise `IK` session (`OuterFrame` with
+///   `ttl_sec == 0`, so the relay never buffers or inspects plaintext).
+/// - Uses `#[serde(deny_unknown_fields)]` so extra keys fail closed at deserialization.
+/// - Redacts `chunk_b64` in [`std::fmt::Debug`] and zeroizes `chunk_b64` on drop so
+///   secret material never leaks into logs or lingers in heap memory.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretTransferFrame {
+    /// Unique correlation identifier for this secret transfer (UUID / ULID).
+    pub transfer_id: String,
+    /// Sender device identifier (must match verified [`DeviceCertificate::device_id`]).
+    pub sender_device_id: String,
+    /// Lowercase 64-char hex SHA-256 repository fingerprint keys the local OS keychain entry.
+    pub repo_fingerprint: String,
+    /// Optional human-readable repository label displayed during receiver confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_label: Option<String>,
+    /// Logical secret filename (e.g. `".env"`).
+    pub filename: String,
+    /// Lowercase 64-char hex SHA-256 of the complete assembled plaintext secret payload.
+    pub payload_sha256: String,
+    /// Total plaintext byte length across all chunks (`1..=MAX_SECRET_TRANSFER_BYTES`).
+    pub total_bytes: u32,
+    /// Zero-based chunk index (`0..total_chunks`).
+    pub chunk_index: u16,
+    /// Total chunk count (`1..=MAX_SECRET_TRANSFER_CHUNKS`).
+    pub total_chunks: u16,
+    /// Standard base64-encoded plaintext bytes for this chunk (encrypted by Noise `IK` on wire).
+    pub chunk_b64: String,
+    /// Unix epoch seconds when this transfer was created.
+    pub issued_at: i64,
+    /// Unix epoch seconds after which this transfer expires.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for SecretTransferFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretTransferFrame")
+            .field("transfer_id", &self.transfer_id)
+            .field("sender_device_id", &self.sender_device_id)
+            .field("repo_fingerprint", &self.repo_fingerprint)
+            .field("repo_label", &self.repo_label)
+            .field("filename", &self.filename)
+            .field("payload_sha256", &self.payload_sha256)
+            .field("total_bytes", &self.total_bytes)
+            .field("chunk_index", &self.chunk_index)
+            .field("total_chunks", &self.total_chunks)
+            .field("chunk_b64", &"<redacted>")
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+impl Drop for SecretTransferFrame {
+    fn drop(&mut self) {
+        self.chunk_b64.zeroize();
+    }
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -656,6 +733,14 @@ pub enum ControlPlaneEvent {
     RevocationListUpdate {
         /// Signed revocation list.
         list: SignedRevocationList,
+    },
+    /// Zero-knowledge peer-to-peer `.env` secret transfer chunk carried over Noise `IK`.
+    ///
+    /// Host handlers MUST fail closed behind the `[T-11]` crypto-audit gate until
+    /// external cryptography review signs off.
+    SecretTransfer {
+        /// Typed secret transfer chunk payload.
+        transfer: SecretTransferFrame,
     },
     /// Application-level keepalive ping.
     Ping {

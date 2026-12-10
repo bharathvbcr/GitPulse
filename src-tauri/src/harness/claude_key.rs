@@ -220,25 +220,30 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
-fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+/// The optional legacy `security` program (macOS only) and in-process OS
+/// keychain item store (macOS Keychain, Linux Secret Service, Windows Credential Manager).
+fn system_backend() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
         Some((
-            PathBuf::from("/usr/bin/security"),
+            Some(PathBuf::from("/usr/bin/security")),
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        Some((None, Arc::new(crate::secitem::SecItems)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
 }
 
-/// The login Keychain: the app-owned item through an in-process store, and the
-/// legacy items through one `security` program.
+/// The OS keychain: the app-owned item through an in-process store, and on macOS
+/// the legacy items through `/usr/bin/security`.
 pub(crate) struct Keychain {
-    program: PathBuf,
+    program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
 }
 
@@ -257,7 +262,7 @@ impl Keychain {
     /// flag. `backend` is not called for a refusal.
     fn system_as(
         owner: bool,
-        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
+        backend: impl FnOnce() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)>,
     ) -> Result<Self, String> {
         if !owner {
             return Err(NOT_OWNER.into());
@@ -268,10 +273,8 @@ impl Keychain {
                 "The Claude API key cannot use the login Keychain: {why}"
             ));
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
         let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+            backend().ok_or("Saving a Claude API key needs a supported OS keychain.")?;
         Ok(Self { program, items })
     }
 
@@ -283,12 +286,15 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((program, items)))
+        Self::system_as(owner, || Some((Some(program), items)))
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
-        Self { program, items }
+        Self {
+            program: Some(program),
+            items,
+        }
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
@@ -309,6 +315,9 @@ impl Keychain {
     }
 
     fn remove_legacy_items(&self, item: Item<'_>) {
+        if self.program.is_none() {
+            return;
+        }
         for legacy in item.legacy {
             if let Err(error) = self.remove(item, legacy) {
                 log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
@@ -353,6 +362,9 @@ impl Keychain {
     fn load_item(&self, item: Item<'_>) -> Result<Option<Zeroizing<String>>, CommandError> {
         if let Some(secret) = self.load_service(item, item.service)? {
             return Ok(Some(secret));
+        }
+        if self.program.is_none() {
+            return Ok(None);
         }
         for legacy in item.legacy {
             let Some(secret) = self.load_service(item, legacy)? else {
@@ -442,6 +454,9 @@ impl Keychain {
         if self.item_exists_in(item, item.service)? {
             return Ok(true);
         }
+        if self.program.is_none() {
+            return Ok(false);
+        }
         for legacy in item.legacy {
             if self.item_exists_in(item, legacy)? {
                 return Ok(true);
@@ -483,10 +498,12 @@ impl Keychain {
 
     fn delete_item(&self, item: Item<'_>) -> Result<(), CommandError> {
         let mut first_err = self.remove(item, item.service).err();
-        for legacy in item.legacy {
-            if let Err(err) = self.remove(item, legacy) {
-                if first_err.is_none() {
-                    first_err = Some(err);
+        if self.program.is_some() {
+            for legacy in item.legacy {
+                if let Err(err) = self.remove(item, legacy) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
@@ -584,7 +601,15 @@ impl Keychain {
         stdin: Option<&[u8]>,
         secret: &str,
     ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
-        let mut command = Command::new(&self.program);
+        let Some(program) = self.program.as_ref() else {
+            return Ok((
+                false,
+                Zeroizing::new(String::new()),
+                String::new(),
+                NOT_FOUND,
+            ));
+        };
+        let mut command = Command::new(program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {

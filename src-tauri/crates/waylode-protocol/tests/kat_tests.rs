@@ -1432,3 +1432,58 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     .unwrap();
     assert_eq!(re_signed, signed_steer);
 }
+
+#[test]
+fn kat_secret_transfer_frame_serde_deny_unknown_fields_and_redacted_debug() {
+    use waylode_protocol::wire::{
+        ControlPlaneEvent, SecretTransferFrame, MAX_SECRET_TRANSFER_BYTES,
+        MAX_SECRET_TRANSFER_CHUNKS, MAX_SECRET_TRANSFER_CHUNK_BYTES,
+    };
+
+    assert_eq!(MAX_SECRET_TRANSFER_BYTES, 256 * 1024);
+    assert_eq!(
+        MAX_SECRET_TRANSFER_CHUNK_BYTES * usize::from(MAX_SECRET_TRANSFER_CHUNKS),
+        MAX_SECRET_TRANSFER_BYTES
+    );
+
+    let secret_b64 = "U0VDUkVUX0tFWT1zdXBlci1zZWNyZXQtdmFsdWU=";
+    let frame = SecretTransferFrame {
+        transfer_id: "tx-01JABC".to_string(),
+        sender_device_id: "dev_host_01".to_string(),
+        repo_fingerprint: "a".repeat(64),
+        repo_label: Some("waylode".to_string()),
+        filename: ".env".to_string(),
+        payload_sha256: "b".repeat(64),
+        total_bytes: 29,
+        chunk_index: 0,
+        total_chunks: 1,
+        chunk_b64: secret_b64.to_string(),
+        issued_at: NOW,
+        expires_at: NOW + 120,
+    };
+
+    // Debug output MUST redact chunk_b64 so secret material never enters logs.
+    let dbg = format!("{frame:?}");
+    assert!(
+        !dbg.contains(secret_b64),
+        "Debug must redact chunk_b64: {dbg}"
+    );
+    assert!(dbg.contains("<redacted>"));
+
+    // ControlPlaneEvent::SecretTransfer serializes with tag "type": "secret_transfer".
+    let event = ControlPlaneEvent::SecretTransfer {
+        transfer: frame.clone(),
+    };
+    let val = serde_json::to_value(&event).unwrap();
+    assert_eq!(val["type"], "secret_transfer");
+    let decoded: ControlPlaneEvent = serde_json::from_value(val).unwrap();
+    assert_eq!(decoded, event);
+
+    // Unknown field smuggling fails closed on SecretTransferFrame.
+    let mut smuggled = serde_json::to_value(&frame).unwrap();
+    smuggled
+        .as_object_mut()
+        .unwrap()
+        .insert("smuggled".to_string(), json!(true));
+    assert!(serde_json::from_value::<SecretTransferFrame>(smuggled).is_err());
+}

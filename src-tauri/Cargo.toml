@@ -259,11 +259,19 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_System_Console",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
 ] }
+
+# Linux Secret Service D-Bus client (`org.freedesktop.secrets`) for OS keychain
+# custody in `secitem` and `remote::revocations` (`PlatformTrustAnchor`).
+# Already resolved in Cargo.lock at 5.19.0, so this adds a direct edge, not a
+# new crate to the graph.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
 
 # One GitPulse per machine, everywhere except macOS.
 #

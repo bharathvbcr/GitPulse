@@ -1705,16 +1705,21 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
 #[test]
 fn probe_keychain_status_matches_platform_trust_anchor_availability() {
     use super::config::probe_keychain_status;
-    let status = probe_keychain_status("com.gitpulse.remote.signing");
-    #[cfg(not(target_os = "macos"))]
+    let empty = probe_keychain_status("   ");
     assert!(
-        matches!(status, KeychainStatus::Unavailable { .. }),
-        "non-macOS platforms have no provisioned OS Secret Service trust anchor: {status:?}"
+        matches!(empty, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
+        "empty access group must return Unavailable: {empty:?}"
     );
-    #[cfg(target_os = "macos")]
+    let status = probe_keychain_status("com.gitpulse.remote.signing");
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     assert!(
         !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
         "unexpected empty access group error: {status:?}"
+    );
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    assert!(
+        matches!(status, KeychainStatus::Unavailable { .. }),
+        "unsupported platforms must fail closed: {status:?}"
     );
 }
 
@@ -1890,4 +1895,571 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(&target), 0o600);
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform OS keychain & Noise IK peer secret transfer tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn platform_trust_anchor_reads_from_keychain_and_fails_closed_when_locked_or_invalid() {
+    use super::revocations::{TrustAnchorError, IDENTITY_PUB_ACCOUNT};
+    use crate::secitem::MemGenericPasswords;
+
+    let store = MemGenericPasswords::default();
+    let anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.shared");
+    let scoped = anchor.scoped_service();
+    let expected = [0x5Au8; 32];
+    store.put_bytes(&scoped, IDENTITY_PUB_ACCOUNT, &expected);
+
+    let unlocked = KeychainStatus::Unlocked {
+        access_group: anchor.access_group().to_string(),
+    };
+    let loaded = PlatformTrustAnchor::read_fixed_32_from(
+        &store,
+        unlocked.clone(),
+        &scoped,
+        IDENTITY_PUB_ACCOUNT,
+    )
+    .expect("unlocked keychain must return 32-byte key");
+    assert_eq!(*loaded, expected);
+
+    // Locked keychain MUST fail closed as KeychainLocked without reading.
+    let locked = KeychainStatus::KeychainLocked {
+        reason: "Linux Secret Service default collection is locked".into(),
+    };
+    assert!(matches!(
+        PlatformTrustAnchor::read_fixed_32_from(&store, locked, &scoped, IDENTITY_PUB_ACCOUNT),
+        Err(TrustAnchorError::KeychainLocked(_))
+    ));
+
+    // Missing item MUST fail closed as Unavailable.
+    assert!(matches!(
+        PlatformTrustAnchor::read_fixed_32_from(&store, unlocked.clone(), &scoped, "missing-item"),
+        Err(TrustAnchorError::Unavailable(_))
+    ));
+
+    // Non-32-byte item MUST fail closed as InvalidKeyMaterial.
+    store.put_bytes(&scoped, "short-item", &[0x11; 16]);
+    assert!(matches!(
+        PlatformTrustAnchor::read_fixed_32_from(&store, unlocked, &scoped, "short-item"),
+        Err(TrustAnchorError::InvalidKeyMaterial(_))
+    ));
+}
+
+#[test]
+fn secret_transfer_fails_closed_by_default_behind_t11_crypto_audit_gate() {
+    use super::secret_transfer::{
+        prepare_secret_transfer_frames, SecretTransferError, SecretTransferPolicy,
+        SecretTransferReceiver, SecretTransferSendParams, CRYPTO_AUDIT_APPROVED,
+    };
+    use zeroize::Zeroizing;
+
+    assert!(
+        !CRYPTO_AUDIT_APPROVED,
+        "CRYPTO_AUDIT_APPROVED must remain false until [T-11] external sign-off"
+    );
+
+    let now = now_secs();
+    let (identity_seed, _identity_pub, _p256, _mob_x, sender_cert, cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let receiver_ed = ed25519_public_from_secret(&[0xD4u8; 32]);
+    let receiver_x = x25519_public_from_secret(&[0xE5u8; 32]);
+    let receiver_cert = issue_device_certificate(
+        &identity_seed,
+        "host-linux-1",
+        DeviceKind::Desktop,
+        "Linux Workstation",
+        &receiver_ed,
+        &receiver_x,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let mut mgr = HostNoiseManager::new("mob-iphone-1", 1);
+    let payload = Zeroizing::new(b"API_TOKEN=super-secret-value\n".to_vec());
+    let params = SecretTransferSendParams {
+        transfer_id: "tx-gate-1",
+        repo_fingerprint: &"a".repeat(64),
+        repo_label: Some("demo"),
+        filename: ".env",
+        payload: &payload,
+        now_secs: now,
+        ttl_secs: 60,
+    };
+
+    let err = prepare_secret_transfer_frames(
+        &SecretTransferPolicy::default(),
+        &mut mgr,
+        &sender_cert,
+        &receiver_cert,
+        &cache,
+        &params,
+    )
+    .unwrap_err();
+    assert_eq!(err, SecretTransferError::CryptoAuditGateActive);
+
+    let mut receiver = SecretTransferReceiver::new();
+    let frame = super::tunnel::SecretTransferFrame {
+        transfer_id: "tx-gate-1".into(),
+        sender_device_id: sender_cert.device_id.clone(),
+        repo_fingerprint: "a".repeat(64),
+        repo_label: Some("demo".into()),
+        filename: ".env".into(),
+        payload_sha256: "b".repeat(64),
+        total_bytes: 29,
+        chunk_index: 0,
+        total_chunks: 1,
+        chunk_b64: base64::engine::general_purpose::STANDARD.encode(payload.as_slice()),
+        issued_at: now,
+        expires_at: now + 60,
+    };
+    let rx_err = receiver
+        .ingest_frame(
+            &sender_cert.device_id,
+            &frame,
+            &receiver_cert,
+            &sender_cert,
+            &cache,
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(rx_err, SecretTransferError::CryptoAuditGateActive);
+}
+
+#[test]
+fn secret_transfer_e2ee_over_noise_ik_tunnel_with_zero_relay_plaintext_and_child_env_injection() {
+    use super::secret_transfer::{
+        inject_workspace_secrets_into_env, prepare_secret_transfer_frames, repo_fingerprint,
+        IngestOutcome, SecretTransferPolicy, SecretTransferReceiver, SecretTransferSendParams,
+        WORKSPACE_SECRETS_SERVICE,
+    };
+    use crate::secitem::{GenericPasswords, MemGenericPasswords};
+    use std::collections::HashMap;
+    use zeroize::Zeroizing;
+
+    let now = now_secs();
+    let identity_seed = [0x31u8; 32];
+    let identity_pub = ed25519_public_from_secret(&identity_seed);
+
+    let sender_ed_pub = ed25519_public_from_secret(&[0x32u8; 32]);
+    let sender_x_secret = [0x33u8; 32];
+    let sender_x_pub = x25519_public_from_secret(&sender_x_secret);
+    let sender_cert = issue_device_certificate(
+        &identity_seed,
+        "host-sender-1",
+        DeviceKind::Desktop,
+        "Sender MacBook",
+        &sender_ed_pub,
+        &sender_x_pub,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let receiver_ed_pub = ed25519_public_from_secret(&[0x34u8; 32]);
+    let receiver_x_secret = [0x35u8; 32];
+    let receiver_x_pub = x25519_public_from_secret(&receiver_x_secret);
+    let receiver_cert = issue_device_certificate(
+        &identity_seed,
+        "host-receiver-1",
+        DeviceKind::Desktop,
+        "Receiver Linux",
+        &receiver_ed_pub,
+        &receiver_x_pub,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 30, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(900));
+    rev_cache.update(rev_list, now).unwrap();
+
+    // Establish real Noise IK tunnel between sender (responder HostNoiseManager) and receiver (initiator).
+    let mut sender_mgr = HostNoiseManager::new(&sender_cert.device_id, 7);
+    let stream_id = sender_mgr.stream_id();
+    let mut rx_hs = NoiseHandshake::new_initiator(
+        &receiver_x_secret,
+        &sender_cert,
+        &identity_pub,
+        rev_cache.enforced_policy(now).unwrap(),
+        now,
+        &stream_id,
+        sender_mgr.host_epoch(),
+    )
+    .unwrap();
+    let msg1 = rx_hs.write_message(&[]).unwrap();
+    let msg2 = sender_mgr
+        .accept_mobile(&sender_x_secret, &receiver_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = rx_hs.read_message(&msg2).unwrap();
+    let mut rx_session = rx_hs.into_transport().unwrap();
+
+    let repo_dir = tempfile::tempdir().unwrap();
+    let fp = repo_fingerprint(repo_dir.path());
+    let db_secret = "pg_live_UltraSecretPassword_998123";
+    let stripe_secret = "sk_live_WaylodeZeroKnowledge_776655";
+    let env_text = format!(
+        "# workspace secrets\nDB_PASSWORD={db_secret}\nexport STRIPE_KEY=\"{stripe_secret}\"\n"
+    );
+    let payload = Zeroizing::new(env_text.into_bytes());
+
+    let audit_override = SecretTransferPolicy {
+        allow_unreviewed_crypto: true,
+    };
+    let outer_frames = prepare_secret_transfer_frames(
+        &audit_override,
+        &mut sender_mgr,
+        &sender_cert,
+        &receiver_cert,
+        &rev_cache,
+        &SecretTransferSendParams {
+            transfer_id: "tx-live-01",
+            repo_fingerprint: &fp,
+            repo_label: Some("waylode"),
+            filename: ".env",
+            payload: &payload,
+            now_secs: now,
+            ttl_secs: 120,
+        },
+    )
+    .expect("prepare encrypted GPTF v1 frames");
+
+    assert_eq!(outer_frames.len(), 1);
+    let outer = &outer_frames[0];
+    assert_eq!(outer.v, 1);
+    assert_eq!(outer.class, FrameClass::Control);
+    assert_eq!(
+        outer.ttl_sec, 0,
+        "relay must never buffer secret transfer frames"
+    );
+
+    // Relay wire capture check: zero plaintext leakage!
+    let relay_wire_json = serde_json::to_string(outer).unwrap();
+    assert!(
+        !relay_wire_json.contains(db_secret)
+            && !relay_wire_json.contains(stripe_secret)
+            && !relay_wire_json.contains("DB_PASSWORD")
+            && !relay_wire_json.contains("STRIPE_KEY"),
+        "relay wire capture must contain only opaque GPTF v1 ciphertext"
+    );
+
+    // Receiver decrypts GPTF v1 frame over Noise IK and ingests into SecretTransferReceiver.
+    let wire_ct = base64::engine::general_purpose::STANDARD
+        .decode(&outer.ciphertext_b64)
+        .unwrap();
+    let plain = Zeroizing::new(rx_session.decrypt(&wire_ct).unwrap());
+    let event: ControlPlaneEvent = serde_json::from_slice(&plain).unwrap();
+    let ControlPlaneEvent::SecretTransfer { transfer } = event else {
+        panic!("expected SecretTransfer control event");
+    };
+
+    let mut receiver = SecretTransferReceiver::with_policy(audit_override);
+    let outcome = receiver
+        .ingest_frame(
+            &outer.from_device,
+            &transfer,
+            &receiver_cert,
+            &sender_cert,
+            &rev_cache,
+            now,
+        )
+        .expect("verified transfer stages for confirmation");
+
+    let IngestOutcome::ReadyForConfirmation(summary) = outcome else {
+        panic!("expected ReadyForConfirmation");
+    };
+    assert_eq!(summary.sender_device_id, sender_cert.device_id);
+    assert_eq!(summary.repo_fingerprint, fp);
+    assert_eq!(summary.variable_count, 2);
+
+    // IPC summary MUST contain zero secret values.
+    let summary_json = serde_json::to_string(&summary).unwrap();
+    assert!(!summary_json.contains(db_secret));
+    assert!(!summary_json.contains(stripe_secret));
+
+    // Before confirmation, OS keychain MUST still be empty.
+    let keychain = MemGenericPasswords::default();
+    assert!(!keychain.exists(WORKSPACE_SECRETS_SERVICE, &fp).unwrap());
+
+    // Explicit receiver confirmation seals secrets into OS keychain.
+    let receipt = receiver
+        .confirm_and_seal("tx-live-01", &sender_cert.device_id, &fp, &keychain)
+        .expect("confirm and seal into OS keychain");
+    assert_eq!(receipt.variable_names, vec!["DB_PASSWORD", "STRIPE_KEY"]);
+    let receipt_json = serde_json::to_string(&receipt).unwrap();
+    assert!(!receipt_json.contains(db_secret));
+    assert!(!receipt_json.contains(stripe_secret));
+    assert!(keychain.exists(WORKSPACE_SECRETS_SERVICE, &fp).unwrap());
+
+    // No plaintext .env file was written to disk in the repository.
+    assert!(!repo_dir.path().join(".env").exists());
+
+    // Inject from OS keychain directly into child process environment.
+    let mut child_env = HashMap::new();
+    let injected = inject_workspace_secrets_into_env(&keychain, &fp, &mut child_env).unwrap();
+    assert_eq!(injected, vec!["DB_PASSWORD", "STRIPE_KEY"]);
+
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s|%s' \"$DB_PASSWORD\" \"$STRIPE_KEY\""])
+            .env_clear()
+            .envs(&child_env)
+            .output()
+            .expect("spawn child process");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{db_secret}|{stripe_secret}")
+        );
+    }
+    assert!(!repo_dir.path().join(".env").exists());
+}
+
+#[test]
+fn secret_transfer_rejects_revoked_unverified_and_mismatched_confirmation() {
+    use super::secret_transfer::{
+        SecretTransferError, SecretTransferPolicy, SecretTransferReceiver,
+    };
+
+    let now = now_secs();
+    let (identity_seed, _identity_pub, _p256, _mob_x, sender_cert, cache_with_revoked) =
+        build_verified_mobile_fixture(now, vec!["mob-iphone-1".to_string()]);
+
+    let receiver_ed = ed25519_public_from_secret(&[0x44u8; 32]);
+    let receiver_x = x25519_public_from_secret(&[0x45u8; 32]);
+    let receiver_cert = issue_device_certificate(
+        &identity_seed,
+        "host-rx-1",
+        DeviceKind::Desktop,
+        "Receiver",
+        &receiver_ed,
+        &receiver_x,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    let payload = b"TOKEN=abc123\n";
+    let frame = super::tunnel::SecretTransferFrame {
+        transfer_id: "tx-revoked".into(),
+        sender_device_id: sender_cert.device_id.clone(),
+        repo_fingerprint: "c".repeat(64),
+        repo_label: None,
+        filename: ".env".into(),
+        payload_sha256: "d".repeat(64),
+        total_bytes: payload.len() as u32,
+        chunk_index: 0,
+        total_chunks: 1,
+        chunk_b64: base64::engine::general_purpose::STANDARD.encode(payload),
+        issued_at: now,
+        expires_at: now + 60,
+    };
+
+    let mut receiver = SecretTransferReceiver::with_policy(SecretTransferPolicy {
+        allow_unreviewed_crypto: true,
+    });
+    let err = receiver
+        .ingest_frame(
+            &sender_cert.device_id,
+            &frame,
+            &receiver_cert,
+            &sender_cert,
+            &cache_with_revoked,
+            now,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, SecretTransferError::CertificateVerification(_)),
+        "revoked sender cert must be rejected before confirmation: {err:?}"
+    );
+    assert!(receiver.pending_summaries().is_empty());
+
+    // Unverified cert signed by a rogue IdentityKey is also rejected before confirmation.
+    let rogue_seed = [0x99u8; 32];
+    let rogue_cert = issue_device_certificate(
+        &rogue_seed,
+        "mob-rogue-1",
+        DeviceKind::Mobile,
+        "Rogue",
+        &ed25519_public_from_secret(&[0x98u8; 32]),
+        &x25519_public_from_secret(&[0x97u8; 32]),
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+    let mut rogue_frame = frame.clone();
+    rogue_frame.sender_device_id = rogue_cert.device_id.clone();
+    let rogue_err = receiver
+        .ingest_frame(
+            &rogue_cert.device_id,
+            &rogue_frame,
+            &receiver_cert,
+            &rogue_cert,
+            &cache_with_revoked,
+            now,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        rogue_err,
+        SecretTransferError::CertificateVerification(_)
+    ));
+    assert!(receiver.pending_summaries().is_empty());
+}
+
+#[test]
+fn secret_transfer_enforces_256_kib_cap_multi_chunk_and_reserved_env_vars() {
+    use super::secret_transfer::{
+        parse_dotenv, prepare_secret_transfer_frames, IngestOutcome, SecretTransferError,
+        SecretTransferPolicy, SecretTransferReceiver, SecretTransferSendParams,
+    };
+    use super::tunnel::MAX_SECRET_TRANSFER_BYTES;
+    use crate::secitem::MemGenericPasswords;
+    use zeroize::Zeroizing;
+
+    // Reserved environment variables are rejected and error never leaks secret value.
+    let secret_val = "DO_NOT_LEAK_ME_987654";
+    let bad_env = format!("LD_PRELOAD={secret_val}\n");
+    let err = parse_dotenv(bad_env.as_bytes()).unwrap_err();
+    assert!(matches!(err, SecretTransferError::InvalidDotenv(_)));
+    assert!(!err.to_string().contains(secret_val));
+
+    // > 256 KiB payload is rejected.
+    let oversized = vec![b'A'; MAX_SECRET_TRANSFER_BYTES + 1];
+    assert!(matches!(
+        parse_dotenv(&oversized),
+        Err(SecretTransferError::PayloadSizeInvalid(_))
+    ));
+
+    // Multi-chunk (~100 KiB -> 4 chunks) roundtrips cleanly over Noise IK.
+    let now = now_secs();
+    let identity_seed = [0x61u8; 32];
+    let identity_pub = ed25519_public_from_secret(&identity_seed);
+    let sender_x_secret = [0x62u8; 32];
+    let receiver_x_secret = [0x63u8; 32];
+    let sender_cert = issue_device_certificate(
+        &identity_seed,
+        "host-a",
+        DeviceKind::Desktop,
+        "Host A",
+        &ed25519_public_from_secret(&[0x64u8; 32]),
+        &x25519_public_from_secret(&sender_x_secret),
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+    let receiver_cert = issue_device_certificate(
+        &identity_seed,
+        "host-b",
+        DeviceKind::Desktop,
+        "Host B",
+        &ed25519_public_from_secret(&[0x65u8; 32]),
+        &x25519_public_from_secret(&receiver_x_secret),
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+    let rev_list = issue_revocation_list(&identity_seed, 1, now - 30, now + 3600, vec![]).unwrap();
+    let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(900));
+    rev_cache.update(rev_list, now).unwrap();
+
+    let mut sender_mgr = HostNoiseManager::new("host-a", 1);
+    let stream_id = sender_mgr.stream_id();
+    let mut rx_hs = NoiseHandshake::new_initiator(
+        &receiver_x_secret,
+        &sender_cert,
+        &identity_pub,
+        rev_cache.enforced_policy(now).unwrap(),
+        now,
+        &stream_id,
+        1,
+    )
+    .unwrap();
+    let m1 = rx_hs.write_message(&[]).unwrap();
+    let m2 = sender_mgr
+        .accept_mobile(&sender_x_secret, &receiver_cert, &rev_cache, &m1, now)
+        .unwrap();
+    let _ = rx_hs.read_message(&m2).unwrap();
+    let mut rx_session = rx_hs.into_transport().unwrap();
+
+    let mut big_env = String::new();
+    for i in 0..2000 {
+        big_env.push_str(&format!("SECRET_VAR_{i:04}=val_{:040}\n", i));
+    }
+    assert!(big_env.len() > 90_000 && big_env.len() <= MAX_SECRET_TRANSFER_BYTES);
+    let payload = Zeroizing::new(big_env.into_bytes());
+    let fp = "e".repeat(64);
+    let policy = SecretTransferPolicy {
+        allow_unreviewed_crypto: true,
+    };
+
+    let frames = prepare_secret_transfer_frames(
+        &policy,
+        &mut sender_mgr,
+        &sender_cert,
+        &receiver_cert,
+        &rev_cache,
+        &SecretTransferSendParams {
+            transfer_id: "tx-multi-1",
+            repo_fingerprint: &fp,
+            repo_label: Some("big-repo"),
+            filename: ".env",
+            payload: &payload,
+            now_secs: now,
+            ttl_secs: 60,
+        },
+    )
+    .unwrap();
+    assert!(
+        frames.len() >= 3,
+        "expected multi-chunk transfer, got {}",
+        frames.len()
+    );
+
+    let mut receiver = SecretTransferReceiver::with_policy(policy);
+    let mut final_outcome = None;
+    for outer in &frames {
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .unwrap();
+        let plain = rx_session.decrypt(&ct).unwrap();
+        let ControlPlaneEvent::SecretTransfer { transfer } =
+            serde_json::from_slice(&plain).unwrap()
+        else {
+            panic!("expected SecretTransfer");
+        };
+        final_outcome = Some(
+            receiver
+                .ingest_frame(
+                    &outer.from_device,
+                    &transfer,
+                    &receiver_cert,
+                    &sender_cert,
+                    &rev_cache,
+                    now,
+                )
+                .unwrap(),
+        );
+    }
+
+    let Some(IngestOutcome::ReadyForConfirmation(summary)) = final_outcome else {
+        panic!("expected ReadyForConfirmation on final chunk");
+    };
+    assert_eq!(summary.variable_count, 2000);
+
+    let keychain = MemGenericPasswords::default();
+    let receipt = receiver
+        .confirm_and_seal("tx-multi-1", "host-a", &fp, &keychain)
+        .unwrap();
+    assert_eq!(receipt.variable_names.len(), 2000);
 }

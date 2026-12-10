@@ -658,11 +658,15 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        crate::secitem::probe_keychain_status(access_group)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {
-            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            reason: "OS keychain trust anchor is not supported on this platform".into(),
         }
     }
 }

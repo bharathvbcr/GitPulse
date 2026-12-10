@@ -100,13 +100,17 @@ pub trait TrustAnchorProvider: Send + Sync {
 ///   scoped to `access_group` via Security.framework `SecItemCopyMatching`,
 ///   after a non-blocking `<1ms` lock check (`probe_keychain_status`). Never
 ///   reads keys from an agent-writable `0600` file and never prompts.
-/// - On Linux / other platforms: fails closed with `trust_anchor_unavailable`
-///   unless backed by an OS Secret Service integration.
+/// - On Linux: queries the FreeDesktop Secret Service (`org.freedesktop.secrets`)
+///   via `zbus` after checking the default collection is unlocked.
+/// - On Windows: queries Windows Credential Manager (`CredReadW`) after checking
+///   that the user's credential store is available.
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     service: String,
 }
 
@@ -122,8 +126,23 @@ impl PlatformTrustAnchor {
         &self.access_group
     }
 
-    fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
-        match self.keychain_status() {
+    /// Scoped service name used by Linux Secret Service and Windows Credential Manager
+    /// so distinct `access_group` values remain isolated.
+    pub fn scoped_service(&self) -> String {
+        format!("{}.{}", self.service, self.access_group)
+    }
+
+    /// Reads and validates a 32-byte key from a [`crate::secitem::GenericPasswords`]
+    /// store after verifying `status` is unlocked. Exposed internally so unit tests
+    /// can exercise unlocked, locked, unavailable, and invalid-length paths cleanly.
+    pub(crate) fn read_fixed_32_from(
+        store: &dyn crate::secitem::GenericPasswords,
+        status: KeychainStatus,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        use zeroize::Zeroize as _;
+        match status {
             KeychainStatus::Unlocked { .. } => {}
             KeychainStatus::KeychainLocked { reason } => {
                 return Err(TrustAnchorError::KeychainLocked(reason));
@@ -132,15 +151,58 @@ impl PlatformTrustAnchor {
                 return Err(TrustAnchorError::Unavailable(reason));
             }
         }
+        let mut raw = match store.read(service, account) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Err(TrustAnchorError::Unavailable(format!(
+                    "OS keychain trust anchor '{account}' not provisioned under '{service}'"
+                )));
+            }
+            Err(err) if err.starts_with("keychain_locked:") => {
+                return Err(TrustAnchorError::KeychainLocked(err));
+            }
+            Err(err) => {
+                return Err(TrustAnchorError::Unavailable(err));
+            }
+        };
+        if raw.len() != 32 {
+            let len = raw.len();
+            raw.zeroize();
+            return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                "Keychain item '{account}' expected 32 bytes, got {len}"
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&raw);
+        raw.zeroize();
+        Ok(key)
+    }
+
+    fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let status = self.keychain_status();
         #[cfg(target_os = "macos")]
         {
+            match status {
+                KeychainStatus::Unlocked { .. } => {}
+                KeychainStatus::KeychainLocked { reason } => {
+                    return Err(TrustAnchorError::KeychainLocked(reason));
+                }
+                KeychainStatus::Unavailable { reason } => {
+                    return Err(TrustAnchorError::Unavailable(reason));
+                }
+            }
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let _ = account;
+            let scoped = self.scoped_service();
+            Self::read_fixed_32_from(&crate::secitem::SecItems, status, &scoped, account)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (status, account);
             Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
+                "OS keychain trust anchor is not provisioned on this platform".into(),
             ))
         }
     }

@@ -27,9 +27,10 @@ pub use waylode_protocol::crypto::{
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
-    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame,
+    SecretTransferFrame, SessionSnapshot, SignedApprovalDecision, SignedSteeringConfirm,
+    SubagentSummary, WakePushFrame, GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    MAX_SECRET_TRANSFER_BYTES, MAX_SECRET_TRANSFER_CHUNKS, MAX_SECRET_TRANSFER_CHUNK_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -403,6 +404,49 @@ impl HostNoiseManager {
             self.sessions.remove(id);
         }
         revoked
+    }
+
+    /// Encrypts a [`ControlPlaneEvent`] into a single `GPTF` v1 [`OuterFrame`]
+    /// targeted at one verified peer session using `TunnelSession::encrypt`.
+    pub fn send_event_to_peer(
+        &mut self,
+        peer_device_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let mut plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self.sessions.get_mut(peer_device_id).ok_or_else(|| {
+            zeroize::Zeroize::zeroize(&mut plaintext);
+            ProtocolError::Noise(format!("no Noise session for '{peer_device_id}'"))
+        })?;
+        let encrypted = session.encrypt(&plaintext);
+        zeroize::Zeroize::zeroize(&mut plaintext);
+        let wire_ct = encrypted?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_device_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -895,6 +939,16 @@ pub async fn run_host_tunnel_once(
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
                                     if let Ok(event) = opened {
+                                        if matches!(event, ControlPlaneEvent::SecretTransfer { .. })
+                                            && !crate::remote::secret_transfer::CRYPTO_AUDIT_APPROVED
+                                        {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "refusing inbound SecretTransfer frame from '{}': crypto_audit_gate_active ([T-11])",
+                                                outer.from_device
+                                            );
+                                            continue;
+                                        }
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
                                             let _ = emit_inbox_snapshot(
