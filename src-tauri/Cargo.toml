@@ -183,6 +183,7 @@ devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
 # Keep `default-features = false` — this must not pull tree-sitter grammars.
 devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+devmap-wire-budget = { path = "vendored/devmap-wire-budget" }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on

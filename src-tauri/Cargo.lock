@@ -1186,6 +1186,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-wire-budget"
+version = "0.2.5"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6935,6 +6942,7 @@ dependencies = [
  "devmap-query",
  "devmap-resolve",
  "devmap-store",
+ "devmap-wire-budget",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
