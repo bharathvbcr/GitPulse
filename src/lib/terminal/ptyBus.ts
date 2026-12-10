@@ -24,9 +24,10 @@ import type { TerminalExitPayload } from "./runResult";
 import { describeError } from "../ui/copy/describeFailure";
 export type TerminalExitEvent = TerminalExitPayload;
 
-/** What a session's channel delivers: raw bytes, or the marker `"end"` after the last. */
+/** What a session's channel delivers: raw bytes, `"reset"` before a full-ring replay, or `"end"` after the last byte. */
 export type OutputMessage = ArrayBuffer | ArrayBufferView | string;
 const END_OF_OUTPUT = "end";
+const RESET_OUTPUT = "reset";
 
 /** Longest an exit waits for the end of the session's output before it is delivered anyway. */
 export const EXIT_FENCE_MS = 3000;
@@ -50,6 +51,12 @@ export interface PtyOutput {
 export interface PtySessionHandlers {
   /** The bytes of one output message. The credit Rust reserved for it is exactly their count. */
   onOutput: (bytes: Uint8Array) => void;
+  /**
+   * Ordered reset fence emitted ahead of a full-ring replay when offset
+   * continuity broke (e.g. ring wrapped while detached). Must reset xterm
+   * strictly before the output bytes that follow it are painted.
+   */
+  onReset?: () => void;
   onExit: (event: TerminalExitEvent) => void;
   onError?: (message: string) => void;
   /**
@@ -107,10 +114,11 @@ function withNotice(event: TerminalExitEvent, notice: string | null): TerminalEx
   return error === event.error ? event : { ...event, error };
 }
 
-interface HeldChunk {
+type HeldChunk =
   /** Held, not acknowledged: Rust reserved exactly `bytes.length` for it. */
-  bytes: Uint8Array;
-}
+  | { kind: "bytes"; bytes: Uint8Array }
+  /** Ordered reset fence ahead of a full-ring replay (carries 0 credit). */
+  | { kind: "reset" };
 
 interface Pending {
   chunks: HeldChunk[];
@@ -230,6 +238,10 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   }
 
   function deliverChunk(target: PtySessionHandlers, chunk: HeldChunk) {
+    if (chunk.kind === "reset") {
+      target.onReset?.();
+      return;
+    }
     target.onOutput(chunk.bytes);
   }
 
@@ -246,11 +258,26 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
   function handleOutput(id: string, bytes: Uint8Array) {
     const target = handlers.get(id);
     if (target) {
-      deliverChunk(target, { bytes });
+      deliverChunk(target, { kind: "bytes", bytes });
       return;
     }
     const held = pendingFor(id);
-    held.chunks.push({ bytes });
+    held.chunks.push({ kind: "bytes", bytes });
+    if (held.chunks.length > MAX_PENDING_CHUNKS_PER_ID) {
+      held.chunks.shift();
+      held.incomplete = true;
+    }
+  }
+
+  /** Ordered reset fence for session `id`: to its view, or queued in order until one subscribes. */
+  function handleReset(id: string) {
+    const target = handlers.get(id);
+    if (target) {
+      target.onReset?.();
+      return;
+    }
+    const held = pendingFor(id);
+    held.chunks.push({ kind: "reset" });
     if (held.chunks.length > MAX_PENDING_CHUNKS_PER_ID) {
       held.chunks.shift();
       held.incomplete = true;
@@ -367,14 +394,22 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
     let released = false;
     let ended = false;
     /** What arrived before the session's id did, oldest first, bounded. */
-    let early: Uint8Array[] = [];
+    let early: HeldChunk[] = [];
     let lostEarly = false;
     const channel = makeChannel((message) => {
       if (released && id === null) return;
       if (typeof message === "string") {
-        if (message !== END_OF_OUTPUT) return;
-        ended = true;
-        if (id !== null) outputFinished(id);
+        if (message === END_OF_OUTPUT) {
+          ended = true;
+          if (id !== null) outputFinished(id);
+          return;
+        }
+        if (message === RESET_OUTPUT) {
+          if (id !== null) { handleReset(id); return; }
+          early.push({ kind: "reset" });
+          if (early.length > MAX_EARLY_MESSAGES) { early.shift(); lostEarly = true; }
+          return;
+        }
         return;
       }
       const bytes = message instanceof ArrayBuffer
@@ -384,7 +419,7 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
           : null;
       if (!bytes) return;
       if (id !== null) { handleOutput(id, bytes); return; }
-      early.push(bytes);
+      early.push({ kind: "bytes", bytes });
       if (early.length > MAX_EARLY_MESSAGES) { early.shift(); lostEarly = true; }
     });
     return {
@@ -395,7 +430,10 @@ export function createPtyBus(listen: EventListen, makeChannel: ChannelFactory): 
         if (!ended) unfinished.add(session);
         const held = early;
         early = [];
-        for (const bytes of held) handleOutput(session, bytes);
+        for (const item of held) {
+          if (item.kind === "reset") handleReset(session);
+          else handleOutput(session, item.bytes);
+        }
         if (lostEarly) pendingFor(session).incomplete = true;
       },
       release() {

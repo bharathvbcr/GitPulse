@@ -4173,16 +4173,19 @@ impl Takeover {
         }
     }
 
-    /// Hands the session to `output` at `rows`×`cols`: the ring's newest bytes
-    /// first, on the new view's fresh window, then everything the program
-    /// prints from here on, then a resize nudge so a full-screen program also
-    /// redraws itself. `forced` takes it from a view that still holds it.
+    /// Hands the session to `output` at `rows`×`cols`: the ring's unseen
+    /// delta (when `since_offset` still falls within the ring) or a reset
+    /// fence followed by the full ring, on the new view's fresh window, then
+    /// everything the program prints from here on, then a resize nudge when
+    /// needed so a full-screen program redraws itself. `forced` takes it from
+    /// a view that still holds it.
     fn hand_to(
         self,
         output: OutputSink,
         rows: u16,
         cols: u16,
         forced: bool,
+        since_offset: Option<u64>,
         stall: Duration,
     ) -> Result<TerminalSpawned, String> {
         if forced {
@@ -4206,7 +4209,7 @@ impl Takeover {
             // The new view's channel, before anything is sent to it: the
             // replay and the repaint are what it is shown first.
             self.output.replace(output);
-            let replay = ring.attached();
+            let replay = ring.attached_since(since_offset);
             if replay.lost_while_detached > 0 {
                 self.events.loss(TerminalLossPayload {
                     id: self.spawned.id.clone(),
@@ -4214,18 +4217,39 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
+            // A contiguous delta resume preserves the live screen without
+            // needing a SIGWINCH redraw when dimensions are unchanged.
+            replay_is_whole = !replay.needs_reset
+                || (replay.complete && self.size_mark.all_drawn_at_current_size());
+            if replay.needs_reset && sink.reset(&self.spawned.id).is_err() {
+                replay_is_whole = false;
+            }
             // Without the queries in it (every one a view answers): each was
             // answered when it was printed, by the view shown it or by the
             // reader, and a view answering a replayed one would type a second
             // answer at the program (see `cursor_query`).
             let replayed = cursor_query::without_queries(&replay.bytes);
-            for chunk in replayed.chunks(OUTPUT_CHUNK_BYTES) {
+            let lengths_match = replayed.len() == replay.bytes.len();
+            let total_chunks = replayed.len().div_ceil(OUTPUT_CHUNK_BYTES);
+            let mut sent_bytes: u64 = 0;
+            for (idx, chunk) in replayed.chunks(OUTPUT_CHUNK_BYTES).enumerate() {
+                sent_bytes = sent_bytes.saturating_add(chunk.len() as u64);
+                let is_last = idx + 1 == total_chunks;
+                let chunk_end_offset = if is_last {
+                    Some(replay.end_offset)
+                } else if lengths_match {
+                    Some(replay.start_offset.saturating_add(sent_bytes))
+                } else {
+                    None
+                };
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
                 match self.flow.reserve(chunk.len(), stall) {
                     Ok(Route::Deliver | Route::Resume) => {
-                        if sink.bytes(&self.spawned.id, chunk).is_err() {
+                        if sink
+                            .bytes_at(&self.spawned.id, chunk, chunk_end_offset)
+                            .is_err()
+                        {
                             self.flow.shed(chunk.len());
                             replay_is_whole = false;
                             break;
@@ -4343,12 +4367,68 @@ pub(in crate::terminal) fn engine_attach_session(
         .filter(|s| !s.dead.load(Ordering::Acquire))
         .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
         .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
-    let out = takeover.hand_to(output, rows, cols, false, engine.output_stall());
+    let out = takeover.hand_to(output, rows, cols, false, None, engine.output_stall());
     if out.is_ok() {
         let size = bounded_pty_size(rows, cols);
         entry_rows.store(size.rows, Ordering::Release);
         entry_cols.store(size.cols, Ordering::Release);
         engine.orchestration.resize(session_id, rows, cols);
+    }
+    out
+}
+
+/// Reattaches a detached session in one step, reusing the PTY's current
+/// dimensions when `rows`/`cols` are omitted and streaming only the unseen
+/// delta when `since_offset` is still within the retained ring window.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(in crate::terminal) fn engine_reattach_session(
+    engine: &Engine,
+    session_id: &str,
+    rows: Option<u16>,
+    cols: Option<u16>,
+    since_offset: Option<u64>,
+    output: OutputSink,
+) -> Result<TerminalSpawned, String> {
+    let (takeover, entry_rows, entry_cols) = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| (Takeover::of(s), s.rows.clone(), s.cols.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    let (resolved_rows, resolved_cols) = match (rows, cols) {
+        (Some(r), Some(c)) => (r, c),
+        (r_opt, c_opt) => {
+            let current = takeover
+                .master
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|master| master.get_size().ok())
+                .map(|size| (size.rows, size.cols))
+                .unwrap_or_else(|| {
+                    (
+                        entry_rows.load(Ordering::Acquire),
+                        entry_cols.load(Ordering::Acquire),
+                    )
+                });
+            (r_opt.unwrap_or(current.0), c_opt.unwrap_or(current.1))
+        }
+    };
+    let out = takeover.hand_to(
+        output,
+        resolved_rows,
+        resolved_cols,
+        false,
+        since_offset,
+        engine.output_stall(),
+    );
+    if out.is_ok() {
+        let size = bounded_pty_size(resolved_rows, resolved_cols);
+        entry_rows.store(size.rows, Ordering::Release);
+        entry_cols.store(size.cols, Ordering::Release);
+        engine
+            .orchestration
+            .resize(session_id, resolved_rows, resolved_cols);
     }
     out
 }
@@ -4394,7 +4474,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
     takeover
-        .hand_to(output, rows, cols, true, engine.output_stall())
+        .hand_to(output, rows, cols, true, None, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
         .ok()
 }
@@ -5746,6 +5826,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
+                let end_offset = kept.written();
                 let delivery = output_flow.reserve(n, stall).map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
@@ -5777,7 +5858,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     // Recorded before it is sent: the view can answer as soon
                     // as it has the message.
                     let to_view = sink.answers_queries() && answer_wait.expect(data);
-                    match sink.bytes(&sid_for_thread, data) {
+                    match sink.bytes_at(&sid_for_thread, data, Some(end_offset)) {
                         Ok(()) => {
                             emit_failing = false;
                             if resumed {
@@ -7173,8 +7254,8 @@ pub(in crate::terminal) mod engine {
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
-        engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_reattach_session as reattach_session, engine_session_telemetry as session_telemetry,
+        engine_start_unobserved as start_unobserved, engine_write_pty_bytes as write_pty_bytes,
     };
 }
 

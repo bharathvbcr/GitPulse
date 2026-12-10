@@ -121,7 +121,7 @@ pub(super) struct Ring {
 /// What a view that takes a session over is shown first.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Replay {
-    /// The newest bytes, oldest first.
+    /// The bytes to send to the attaching view, oldest first.
     pub bytes: Vec<u8>,
     /// Bytes printed while no view held the session that are no longer kept.
     pub lost_while_detached: u64,
@@ -129,6 +129,15 @@ pub(super) struct Replay {
     /// ring never dropped a byte, so a screen rebuilt from it is the screen
     /// the program drew.
     pub complete: bool,
+    /// True when the attaching view must reset its screen before painting
+    /// `bytes` (either `since_offset` was absent, out of range, or older than
+    /// the retained ring window). False when `bytes` is a seamless delta
+    /// starting right at `since_offset`.
+    pub needs_reset: bool,
+    /// Monotonic `Ring::written` byte offset at the start of `bytes`.
+    pub start_offset: u64,
+    /// Monotonic `Ring::written` byte offset at the end of `bytes`.
+    pub end_offset: u64,
 }
 
 impl Default for Ring {
@@ -182,20 +191,65 @@ impl Ring {
     }
 
     /// A view takes the session over: what it is shown first.
+    #[cfg(test)]
     pub(super) fn attached(&mut self) -> Replay {
+        self.attached_since(None)
+    }
+
+    /// A view takes the session over, optionally naming the last monotonic
+    /// `Ring::written` byte offset it already painted (`since_offset`).
+    ///
+    /// When `since_offset` still falls within the retained ring window
+    /// `[oldest_retained, self.written]`, only the unseen tail slice is
+    /// returned with `needs_reset: false` so live views resume seamlessly
+    /// without clearing scrollback. Otherwise the full retained ring is
+    /// returned with `needs_reset: true`.
+    pub(super) fn attached_since(&mut self, since_offset: Option<u64>) -> Replay {
         let produced = self
             .detached_at
             .take()
             .map_or(0, |at| self.written.saturating_sub(at));
+        let retained = self.bytes.len() as u64;
+        let oldest_retained = self.written.saturating_sub(retained);
+        if let Some(since) = since_offset {
+            if since >= oldest_retained && since <= self.written {
+                let skip = (since - oldest_retained) as usize;
+                return Replay {
+                    bytes: self.bytes.iter().skip(skip).copied().collect(),
+                    lost_while_detached: 0,
+                    complete: self.written <= self.capacity as u64,
+                    needs_reset: false,
+                    start_offset: since,
+                    end_offset: self.written,
+                };
+            }
+            let lost = if since < oldest_retained {
+                oldest_retained
+                    .saturating_sub(since)
+                    .max(produced.saturating_sub(retained))
+            } else {
+                produced.saturating_sub(retained)
+            };
+            return Replay {
+                bytes: self.bytes.iter().copied().collect(),
+                lost_while_detached: lost,
+                complete: self.written <= self.capacity as u64,
+                needs_reset: true,
+                start_offset: oldest_retained,
+                end_offset: self.written,
+            };
+        }
         Replay {
             bytes: self.bytes.iter().copied().collect(),
-            lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
+            lost_while_detached: produced.saturating_sub(retained),
             complete: self.written <= self.capacity as u64,
+            needs_reset: true,
+            start_offset: oldest_retained,
+            end_offset: self.written,
         }
     }
 
     /// Every byte ever appended, kept or not.
-    #[cfg(test)]
     pub(super) fn written(&self) -> u64 {
         self.written
     }
@@ -324,5 +378,50 @@ mod tests {
         assert_eq!(RING_BYTES, OUTPUT_WINDOW);
         assert!(lost_notice(3 * 1024 * 1024).contains("3.0 MiB"));
         assert!(lost_notice(2048).contains("2 KiB"));
+    }
+
+    #[test]
+    fn attached_since_returns_only_unseen_delta_within_ring() {
+        let mut ring = Ring::with_capacity(16);
+        ring.push(b"hello ");
+        let seen = ring.written();
+        assert_eq!(seen, 6);
+
+        ring.detached();
+        ring.push(b"world!");
+        let replay = ring.attached_since(Some(seen));
+        assert!(!replay.needs_reset);
+        assert_eq!(replay.bytes, b"world!");
+        assert_eq!(replay.start_offset, 6);
+        assert_eq!(replay.end_offset, 12);
+        assert_eq!(replay.lost_while_detached, 0);
+
+        // Exact up-to-date offset yields empty delta and no reset.
+        let empty = ring.attached_since(Some(12));
+        assert!(!empty.needs_reset);
+        assert!(empty.bytes.is_empty());
+        assert_eq!(empty.start_offset, 12);
+        assert_eq!(empty.end_offset, 12);
+    }
+
+    #[test]
+    fn attached_since_requests_reset_when_ring_wraps_or_offset_invalid() {
+        let mut ring = Ring::with_capacity(8);
+        ring.push(b"abcd");
+        let seen = ring.written(); // 4
+        ring.detached();
+        // Push 10 bytes -> written = 14, oldest_retained = 6 > seen (4).
+        ring.push(b"0123456789");
+        let replay = ring.attached_since(Some(seen));
+        assert!(replay.needs_reset);
+        assert_eq!(replay.bytes, b"23456789");
+        assert_eq!(replay.start_offset, 6);
+        assert_eq!(replay.end_offset, 14);
+        assert_eq!(replay.lost_while_detached, 2);
+
+        // Future/invalid offset forces reset too.
+        let invalid = ring.attached_since(Some(999));
+        assert!(invalid.needs_reset);
+        assert_eq!(invalid.bytes, b"23456789");
     }
 }

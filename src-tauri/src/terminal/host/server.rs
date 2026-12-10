@@ -16,6 +16,7 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::terminal::sink::HostSinkFrame;
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -296,14 +297,21 @@ impl Link {
 /// views, as they did before the host existed, or the app itself for a
 /// request no view there was shown (`HostClient`'s `output`).
 fn link_sink(link: Arc<Link>) -> OutputSink {
-    OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
+    OutputSink::from_host_fn(move |session, frame| match frame {
+        HostSinkFrame::Bytes { data, end_offset } => link.send(
             &HostFrame::Output {
                 session: session.to_owned(),
+                end_offset,
             },
-            bytes,
+            data,
         ),
-        None => link.send(
+        HostSinkFrame::Reset => link.send(
+            &HostFrame::Reset {
+                session: session.to_owned(),
+            },
+            &[],
+        ),
+        HostSinkFrame::End => link.send(
             &HostFrame::End {
                 session: session.to_owned(),
             },
@@ -481,6 +489,19 @@ impl Host {
                 &session,
                 rows,
                 cols,
+                self.sink(),
+            )?),
+            Request::Reattach {
+                session,
+                rows,
+                cols,
+                since_offset,
+            } => json(engine::reattach_session(
+                &self.engine,
+                &session,
+                rows,
+                cols,
+                since_offset,
                 self.sink(),
             )?),
             Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
@@ -690,7 +711,9 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Spawn { .. } => "host_spawn",
         Request::Kill { .. } => "host_kill",
         Request::StopAll => "host_stop_all",
-        Request::Attach { .. } | Request::AttachTracked { .. } => "host_attach",
+        Request::Attach { .. } | Request::Reattach { .. } | Request::AttachTracked { .. } => {
+            "host_attach"
+        }
         Request::Context { .. } => "host_context",
         Request::Foreground { .. } => "host_foreground",
         Request::Transcript { .. } => "host_transcript",

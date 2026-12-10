@@ -1366,6 +1366,30 @@ impl OrchestrationRegistry {
         }
     }
 
+    /// Resets an orchestrated session's `vt100` screen in stream order when a
+    /// protocol-7 `HostFrame::Reset` fence arrives ahead of a full-ring replay,
+    /// preserving the session's current dimensions.
+    #[cfg(unix)]
+    pub(crate) fn reset_parser_for_reset_fence(&self, session_id: &str) {
+        let mut inner = self.lock();
+        if let Some(record) = inner.sessions.get_mut(session_id) {
+            let size = bounded_pty_size(record.rows, record.cols);
+            if record.parser.is_some() {
+                record.parser = Some(vt100::Parser::new(
+                    nz_u16(size.rows),
+                    nz_u16(size.cols),
+                    PARSER_SCROLLBACK_ROWS,
+                ));
+                if record.blocks.is_some() {
+                    record.blocks = Some(CommandBlockRecorder::default());
+                }
+                record.observed_bytes = 0;
+                self.feed.reset(session_id);
+                self.changed.notify_all();
+            }
+        }
+    }
+
     /// Restores parent/child lineage, RAM-only caller capability token digests,
     /// and OSC telemetry from `gitpulse-ptyd` across app restarts or socket
     /// reconnects.

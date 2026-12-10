@@ -901,3 +901,50 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("ordered channel reset fence", () => {
+  it("invokes hooks.reset with preserveWarning when onReset arrives on a live session", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const registry = createSessionRegistry();
+    const transport = {
+      spawn: vi.fn(async () => ({ id: "native-r", shell: "/bin/sh", cwd: "/repo" })),
+      write: vi.fn(async () => {}),
+      resize: vi.fn(async () => {}),
+      kill: vi.fn(async () => {}),
+      detach: vi.fn(async () => true),
+    };
+    const hooks = {
+      state: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
+      warning: vi.fn(),
+      skipped: vi.fn(),
+    };
+    const owner = createSessionLifecycle({
+      key: "tab-r",
+      repoPath: "/repo",
+      label: "Shell",
+      registry,
+      transport,
+      hooks,
+      bus: {
+        prepare: async () => () => {},
+        pendingCount: () => 0,
+        openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; return () => {}; },
+      },
+    });
+    await owner.start();
+    expect(hooks.reset).not.toHaveBeenCalled();
+
+    handlers?.onReset?.();
+    expect(hooks.reset).toHaveBeenCalledTimes(1);
+    expect(hooks.reset).toHaveBeenCalledWith({ preserveWarning: true });
+    expect(hooks.skipped).not.toHaveBeenCalled();
+
+    owner.dispose(); await flush();
+  });
+});
+
