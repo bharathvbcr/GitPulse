@@ -235,6 +235,68 @@ describe("handleMarkdownClick", () => {
     handleMarkdownClick(textNode, context());
     expect(textNode.preventDefault).not.toHaveBeenCalled();
   });
+
+  it("toggles Mermaid Diagram and Source views and copies preserved Mermaid source", async () => {
+    const frameAttrs: Record<string, string> = { "data-mermaid-mode": "diagram", "data-mermaid-state": "rendered" };
+    const canvasAttrs: Record<string, string> = {};
+    const sourceAttrs: Record<string, string> = { hidden: "" };
+    const diagramBtnAttrs: Record<string, string> = { "data-mermaid-view": "diagram", "aria-pressed": "true" };
+    const sourceBtnAttrs: Record<string, string> = { "data-mermaid-view": "source", "aria-pressed": "false" };
+
+    const canvasEl = element(canvasAttrs);
+    const sourceEl = element(sourceAttrs);
+    const preEl = { textContent: "flowchart LR\n  A --> B" };
+    const diagramBtn = element(diagramBtnAttrs, [".gp-md-mermaid-tab"]);
+    const sourceBtn = element(sourceBtnAttrs, [".gp-md-mermaid-tab"]);
+
+    const frame = {
+      ...element(frameAttrs, [".gp-md-mermaid"]),
+      querySelectorAll: (sel: string) => (sel === ".gp-md-mermaid-tab" ? [diagramBtn, sourceBtn] : []),
+      querySelector: (sel: string) =>
+        sel === ".gp-md-mermaid-canvas"
+          ? canvasEl
+          : sel === ".gp-md-mermaid-source"
+            ? sourceEl
+            : sel === "pre"
+              ? preEl
+              : null,
+    };
+
+    (sourceBtn as unknown as { closest: (s: string) => unknown }).closest = (s: string) =>
+      s === ".gp-md-mermaid-tab" ? sourceBtn : s === ".gp-md-mermaid" ? frame : null;
+    (diagramBtn as unknown as { closest: (s: string) => unknown }).closest = (s: string) =>
+      s === ".gp-md-mermaid-tab" ? diagramBtn : s === ".gp-md-mermaid" ? frame : null;
+
+    // Switch to Source
+    const clickSource = event(sourceBtn);
+    handleMarkdownClick(clickSource, context());
+    expect(clickSource.preventDefault).toHaveBeenCalled();
+    expect(frameAttrs["data-mermaid-mode"]).toBe("source");
+    expect(sourceBtnAttrs["aria-pressed"]).toBe("true");
+    expect(diagramBtnAttrs["aria-pressed"]).toBe("false");
+    expect("hidden" in canvasAttrs).toBe(true);
+    expect("hidden" in sourceAttrs).toBe(false);
+
+    // Switch back to Diagram
+    const clickDiagram = event(diagramBtn);
+    handleMarkdownClick(clickDiagram, context());
+    expect(frameAttrs["data-mermaid-mode"]).toBe("diagram");
+    expect(diagramBtnAttrs["aria-pressed"]).toBe("true");
+    expect("hidden" in canvasAttrs).toBe(false);
+    expect("hidden" in sourceAttrs).toBe(true);
+
+    // Copy source works from Mermaid toolbar
+    const copyAttrs: Record<string, string> = {};
+    const copyBtn = {
+      ...element(copyAttrs, [".gp-md-copy"]),
+      isConnected: true,
+      textContent: "Copy",
+      closest: (s: string) => (s === ".gp-md-copy" ? copyBtn : s === ".gp-md-mermaid" ? frame : null),
+    };
+    const ctx = context();
+    handleMarkdownClick(event(copyBtn), ctx);
+    await vi.waitFor(() => expect(ctx.copy).toHaveBeenCalledWith("flowchart LR\n  A --> B"));
+  });
 });
 
 describe("findFragmentTarget", () => {

@@ -188,6 +188,12 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
     loadWithheldImage(withheld);
     return;
   }
+  const mermaidTab = closest(event.target, `.${MERMAID_TAB_CLASS}`);
+  if (mermaidTab) {
+    event.preventDefault();
+    toggleMermaidView(mermaidTab);
+    return;
+  }
   const copyButton = closest(event.target, `.${COPY_CLASS}`);
   if (copyButton) {
     event.preventDefault();
@@ -220,10 +226,40 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
 
 const COPY_CLASS = "gp-md-copy";
 const CODE_FRAME_CLASS = "gp-md-code";
+const MERMAID_FRAME_CLASS = "gp-md-mermaid";
+const MERMAID_TAB_CLASS = "gp-md-mermaid-tab";
 const COPY_RESET_MS = 1800;
 
+function toggleMermaidView(tab: Element): void {
+  const frame = closest(tab, `.${MERMAID_FRAME_CLASS}`);
+  if (!frame) return;
+  const view = tab.getAttribute("data-mermaid-view") === "source" ? "source" : "diagram";
+  frame.setAttribute("data-mermaid-mode", view);
+  for (const btn of frame.querySelectorAll(`.${MERMAID_TAB_CLASS}`)) {
+    const active = btn.getAttribute("data-mermaid-view") === view;
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+  const canvas = frame.querySelector(".gp-md-mermaid-canvas");
+  const source = frame.querySelector(".gp-md-mermaid-source");
+  if (canvas) {
+    if (view === "diagram" && frame.getAttribute("data-mermaid-state") !== "error") {
+      canvas.removeAttribute("hidden");
+    } else {
+      canvas.setAttribute("hidden", "");
+    }
+  }
+  if (source) {
+    if (view === "source" || frame.getAttribute("data-mermaid-state") === "error") {
+      source.removeAttribute("hidden");
+    } else {
+      source.setAttribute("hidden", "");
+    }
+  }
+}
+
 async function copyCode(button: Element, context: MarkdownClickContext): Promise<void> {
-  const block = button.parentElement?.querySelector("pre");
+  const host = closest(button, `.${MERMAID_FRAME_CLASS}`) ?? closest(button, `.${CODE_FRAME_CLASS}`) ?? button.parentElement;
+  const block = host?.querySelector("pre");
   const text = block?.textContent ?? "";
   if (!text) return;
   if (!(await context.copy(text))) {
@@ -292,12 +328,31 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   for (const element of root.querySelectorAll("[id]")) {
     if (!element.id.startsWith(MARKDOWN_ID_PREFIX)) element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
   }
+  for (const fallback of root.querySelectorAll('.mermaid-fallback[data-mermaid-error="unavailable"]')) {
+    const pre = fallback.querySelector("pre");
+    if (!pre || !fallback.parentNode) continue;
+    const frame = buildMermaidFrame(owner);
+    fallback.parentNode.replaceChild(frame, fallback);
+    frame.querySelector(".gp-md-mermaid-source")?.append(pre);
+  }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
-    if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
+    if (
+      !parent ||
+      block.parentElement?.classList.contains(CODE_FRAME_CLASS) ||
+      block.closest(`.${MERMAID_FRAME_CLASS}, .mermaid-diagram, .mermaid-fallback`)
+    ) {
+      continue;
+    }
+    const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];
+    if (language?.toLowerCase() === "mermaid") {
+      const frame = buildMermaidFrame(owner);
+      parent.insertBefore(frame, block);
+      frame.querySelector(".gp-md-mermaid-source")?.append(block);
+      continue;
+    }
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
-    const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];
     if (language) frame.setAttribute("data-language", language);
     const button = owner.createElement("button");
     button.setAttribute("type", "button");
@@ -353,4 +408,66 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
     if (title) anchor.setAttribute("title", title);
   }
   return template.innerHTML;
+}
+
+function buildMermaidFrame(owner: Document): HTMLElement {
+  const frame = owner.createElement("section");
+  frame.className = MERMAID_FRAME_CLASS;
+  frame.setAttribute("data-mermaid-mode", "diagram");
+  frame.setAttribute("data-mermaid-state", "pending");
+
+  const bar = owner.createElement("div");
+  bar.className = "gp-md-mermaid-bar";
+
+  const label = owner.createElement("span");
+  label.className = "gp-md-mermaid-label";
+  label.textContent = "mermaid";
+
+  const actions = owner.createElement("div");
+  actions.className = "gp-md-mermaid-actions";
+
+  const toggle = owner.createElement("div");
+  toggle.className = "gp-md-mermaid-toggle";
+  toggle.setAttribute("role", "group");
+  toggle.setAttribute("aria-label", "Diagram view");
+
+  const diagramBtn = owner.createElement("button");
+  diagramBtn.setAttribute("type", "button");
+  diagramBtn.className = MERMAID_TAB_CLASS;
+  diagramBtn.setAttribute("data-mermaid-view", "diagram");
+  diagramBtn.setAttribute("aria-pressed", "true");
+  diagramBtn.textContent = "Diagram";
+
+  const sourceBtn = owner.createElement("button");
+  sourceBtn.setAttribute("type", "button");
+  sourceBtn.className = MERMAID_TAB_CLASS;
+  sourceBtn.setAttribute("data-mermaid-view", "source");
+  sourceBtn.setAttribute("aria-pressed", "false");
+  sourceBtn.textContent = "Source";
+
+  toggle.append(diagramBtn, sourceBtn);
+
+  const copyBtn = owner.createElement("button");
+  copyBtn.setAttribute("type", "button");
+  copyBtn.className = COPY_CLASS;
+  copyBtn.textContent = "Copy";
+  copyBtn.setAttribute("aria-label", "Copy Mermaid source");
+
+  actions.append(toggle, copyBtn);
+  bar.append(label, actions);
+
+  const errorBanner = owner.createElement("div");
+  errorBanner.className = "gp-md-mermaid-error";
+  errorBanner.setAttribute("role", "alert");
+  errorBanner.setAttribute("hidden", "");
+
+  const canvas = owner.createElement("div");
+  canvas.className = "gp-md-mermaid-canvas";
+
+  const sourceWrap = owner.createElement("div");
+  sourceWrap.className = "gp-md-mermaid-source";
+  sourceWrap.setAttribute("hidden", "");
+
+  frame.append(bar, errorBanner, canvas, sourceWrap);
+  return frame;
 }

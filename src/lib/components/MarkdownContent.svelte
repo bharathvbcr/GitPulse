@@ -19,6 +19,9 @@
     prepareRenderedMarkdown,
     type MarkdownNote,
   } from "../files/markdownLinks";
+  import { renderMermaidDiagram } from "../files/mermaidRender";
+
+  let mermaidSeq = 0;
 
   let {
     html,
@@ -86,6 +89,62 @@
       el.removeEventListener("click", onActivate);
       el.removeEventListener("auxclick", onActivate);
       el.removeEventListener("keydown", handleMarkdownKeydown);
+    };
+  });
+
+  $effect(() => {
+    const el = container;
+    void prepared;
+    if (!el) return;
+    const frames = Array.from(el.querySelectorAll<HTMLElement>(".gp-md-mermaid"));
+    if (frames.length === 0) return;
+
+    let cancelled = false;
+    const theme = document.documentElement.classList.contains("light") ? "light" : "dark";
+
+    void (async () => {
+      for (const frame of frames) {
+        if (cancelled) return;
+        const source = frame.querySelector("pre code")?.textContent ?? "";
+        const canvas = frame.querySelector<HTMLElement>(".gp-md-mermaid-canvas");
+        const sourceWrap = frame.querySelector<HTMLElement>(".gp-md-mermaid-source");
+        const errorBanner = frame.querySelector<HTMLElement>(".gp-md-mermaid-error");
+        if (!canvas || !sourceWrap || !errorBanner) continue;
+
+        const id = `gp-mermaid-${++mermaidSeq}`;
+        const result = await renderMermaidDiagram(source, id, { theme });
+        if (cancelled || !frame.isConnected) return;
+
+        if (result.ok) {
+          frame.setAttribute("data-mermaid-state", "rendered");
+          errorBanner.setAttribute("hidden", "");
+          errorBanner.textContent = "";
+          canvas.innerHTML = result.svg;
+          const isSourceMode = frame.getAttribute("data-mermaid-mode") === "source";
+          if (isSourceMode) {
+            canvas.setAttribute("hidden", "");
+            sourceWrap.removeAttribute("hidden");
+          } else {
+            canvas.removeAttribute("hidden");
+            sourceWrap.setAttribute("hidden", "");
+          }
+        } else {
+          frame.setAttribute("data-mermaid-state", "error");
+          frame.setAttribute("data-mermaid-mode", "source");
+          errorBanner.textContent = result.error;
+          errorBanner.removeAttribute("hidden");
+          canvas.innerHTML = "";
+          canvas.setAttribute("hidden", "");
+          sourceWrap.removeAttribute("hidden");
+          for (const tab of frame.querySelectorAll<HTMLElement>(".gp-md-mermaid-tab")) {
+            tab.setAttribute("aria-pressed", tab.getAttribute("data-mermaid-view") === "source" ? "true" : "false");
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
     };
   });
 </script>

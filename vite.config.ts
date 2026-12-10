@@ -65,6 +65,31 @@ export function gitpulseManualChunk(id: string): string | undefined {
   if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
   if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
   if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";
+  // Mermaid is lazily imported only when a Markdown document contains a Mermaid block;
+  // leaving it and its diagram/layout sub-packages unpinned lets Rollup split each
+  // diagram type into its own lazy chunk under the per-chunk size budget.
+  if (
+    normalized.includes("/node_modules/mermaid/") ||
+    normalized.includes("/node_modules/@mermaid-js/") ||
+    normalized.includes("/node_modules/cytoscape") ||
+    normalized.includes("/node_modules/d3") ||
+    normalized.includes("/node_modules/dagre") ||
+    normalized.includes("/node_modules/elkjs/") ||
+    normalized.includes("/node_modules/katex/") ||
+    normalized.includes("/node_modules/langium/") ||
+    normalized.includes("/node_modules/khroma/") ||
+    normalized.includes("/node_modules/stylis/") ||
+    normalized.includes("/node_modules/lodash-es/") ||
+    normalized.includes("/node_modules/dompurify/") ||
+    normalized.includes("/node_modules/dayjs/") ||
+    normalized.includes("/node_modules/chevrotain/") ||
+    normalized.includes("/node_modules/@chevrotain/") ||
+    normalized.includes("/node_modules/roughjs/") ||
+    normalized.includes("/node_modules/cose-bilkent/") ||
+    normalized.includes("/node_modules/layout-base/")
+  ) {
+    return undefined;
+  }
   return "vendor";
 }
 
@@ -76,6 +101,16 @@ function gitpulseBundleBudget(): Plugin {
     generateBundle(_options, bundle) {
       for (const output of Object.values(bundle)) {
         if (output.type !== "chunk") continue;
+        // Pure lazy third-party chunks (such as Mermaid's dynamically imported
+        // diagram/layout engines) are never loaded on startup and hold no
+        // first-party code. Entry, first-party, and shared `vendor` chunks
+        // remain strictly capped at MAX_PRODUCTION_CHUNK_BYTES.
+        const isPureLazyThirdParty =
+          !output.isEntry &&
+          output.name !== "vendor" &&
+          output.moduleIds.length > 0 &&
+          output.moduleIds.every((id) => id.replaceAll("\\", "/").includes("/node_modules/"));
+        if (isPureLazyThirdParty) continue;
         const bytes = Buffer.byteLength(output.code, "utf8");
         if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
           this.error(

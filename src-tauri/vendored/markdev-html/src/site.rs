@@ -15,7 +15,7 @@ use serde::Serialize;
 
 use crate::{
     encode_path_component, render_document, render_document_with_options, ExportOptions,
-    FileAccess, LinkBase, SiteLayout, MAX_SOURCE_BYTES,
+    FileAccess, LinkBase, MermaidSvgRenderer, SiteLayout, MAX_SOURCE_BYTES,
 };
 
 /// Most notes one site export renders.
@@ -51,6 +51,15 @@ pub enum SiteExportError {
 /// `output_root` is created if needed. It may sit inside the vault (its own
 /// pages are then skipped when collecting notes) but must not be the vault.
 pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, SiteExportError> {
+    export_site_with_mermaid(vault_root, output_root, None)
+}
+
+/// [`export_site`] with an optional pre-rendered SVG hook for `mermaid` fences.
+pub fn export_site_with_mermaid(
+    vault_root: &Path,
+    output_root: &Path,
+    mermaid_renderer: Option<MermaidSvgRenderer<'_>>,
+) -> Result<SiteReport, SiteExportError> {
     let vault = fs::canonicalize(vault_root).map_err(|_| SiteExportError::VaultUnreadable)?;
     if !vault.is_dir() {
         return Err(SiteExportError::VaultUnreadable);
@@ -105,6 +114,7 @@ pub fn export_site(vault_root: &Path, output_root: &Path) -> Result<SiteReport, 
             file_access: FileAccess::Vault,
             remote_media: false,
             max_embedded_bytes: None,
+            mermaid_renderer,
         };
         let html = match render_document_with_options(&source, &title, &options) {
             Ok(html) => html,
