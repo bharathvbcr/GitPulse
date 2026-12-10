@@ -621,8 +621,13 @@
     <!-- Content Workspace by View Mode -->
     {#if viewMode === "rendered"}
       <!-- Fully Rendered View -->
+      <!-- Justified: keyboard-scrollable Markdown preview region (WCAG 2.2 SC 2.1.1) for documents without focusable elements. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <div
         bind:this={previewContainerEl}
+        tabindex="0"
+        role="region"
+        aria-label={filePath ? `Markdown preview for ${filePath}` : "Markdown preview"}
         class="@container/md-preview flex-1 min-h-0 min-w-0 p-3 @md/md-preview:p-5 @2xl/md-preview:p-8 overflow-auto gp-scroll bg-background select-text {wordWrap ? 'wrap-break-word' : ''}"
       >
         <div class="gp-card min-w-0 p-3.5 @md/md-preview:p-6 @2xl/md-preview:p-8 max-w-4xl mx-auto shadow-card">
@@ -701,8 +706,13 @@
         </div>
 
         <!-- Live Rendered Preview Pane -->
+        <!-- Justified: keyboard-scrollable split Markdown preview region (WCAG 2.2 SC 2.1.1). -->
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <div
           bind:this={previewContainerEl}
+          tabindex="0"
+          role="region"
+          aria-label={filePath ? `Markdown preview for ${filePath}` : "Markdown preview"}
           class="@container/md-preview flex-1 basis-0 {layout.splitDirection === 'vertical'
             ? 'w-full min-w-0 min-h-0'
             : 'h-full min-h-0 min-w-[260px]'} p-2.5 @md/md-preview:p-4 @xl/md-preview:p-6 overflow-auto gp-scroll bg-background/60 select-text {wordWrap ? 'wrap-break-word' : ''}"

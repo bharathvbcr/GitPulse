@@ -61,6 +61,15 @@
      * otherwise silent.
      */
     scrollCue?: boolean;
+    /**
+     * Make the scroll container keyboard-focusable (`tabindex="0"`,
+     * `role="region"`). Off by default so interactive lists (`FileTreePanel`,
+     * `DiffFileRail`, `Sidebar`) do not gain extra Tab stops; read-only panes
+     * with non-interactive rows opt in so keyboard users can scroll them.
+     */
+    focusable?: boolean;
+    /** Accessible name applied to the scroll region when `focusable` is true. */
+    ariaLabel?: string;
   }
 
   let {
@@ -75,6 +84,8 @@
     row,
     class: className = "",
     scrollCue = false,
+    focusable = false,
+    ariaLabel,
   }: Props = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -163,13 +174,31 @@
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
-    <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll h-full">
+    <!-- Justified: opt-in keyboard-scrollable region (WCAG 2.2 SC 2.1.1 / Technique G202) for read-only panes without focusable rows. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div
+      bind:this={scroller}
+      onscroll={handleScroll}
+      tabindex={focusable ? 0 : undefined}
+      role={focusable ? "region" : undefined}
+      aria-label={focusable ? ariaLabel : undefined}
+      class="overflow-auto gp-scroll h-full"
+    >
       {@render body()}
     </div>
     <ScrollCue target={scroller} axis="y" />
   </div>
 {:else}
-  <div bind:this={scroller} onscroll={handleScroll} class="overflow-auto gp-scroll relative {className}">
+  <!-- Justified: opt-in keyboard-scrollable region (WCAG 2.2 SC 2.1.1 / Technique G202) for read-only panes without focusable rows. -->
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <div
+    bind:this={scroller}
+    onscroll={handleScroll}
+    tabindex={focusable ? 0 : undefined}
+    role={focusable ? "region" : undefined}
+    aria-label={focusable ? ariaLabel : undefined}
+    class="overflow-auto gp-scroll relative {className}"
+  >
     {@render body()}
   </div>
 {/if}

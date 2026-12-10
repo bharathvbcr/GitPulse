@@ -1091,10 +1091,14 @@
     {/if}
 
     <!-- Preview Stage (`m-auto` inside `overflow-auto` keeps top-left reachable when zoomed) -->
+    <!-- Justified: keyboard-scrollable SVG preview stage (WCAG 2.2 SC 2.1.1) so zoomed artwork can be scrolled by keyboard. -->
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
       bind:this={stageEl}
-      tabindex="-1"
-      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 focus:outline-none {isPanning
+      tabindex="0"
+      role="region"
+      aria-label={filePath ? `SVG preview for ${filePath}` : "SVG preview"}
+      class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll flex p-6 bg-background/80 {isPanning
         ? 'cursor-grabbing select-none'
         : canPan
           ? 'cursor-grab'

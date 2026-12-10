@@ -561,7 +561,9 @@
           </div>
 
           <!-- Content preview -->
-          <pre class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
+          <!-- Justified: keyboard-scrollable commit message preview region (WCAG 2.2 SC 2.1.1). -->
+          <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+          <pre tabindex="0" role="region" aria-label="Commit message preview" class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
         </div>
       {/if}
     </div>
