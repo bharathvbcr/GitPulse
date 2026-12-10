@@ -112,6 +112,14 @@ Run the full local contributor gate before opening a pull request or committing 
   - `cargo test --manifest-path src-tauri/Cargo.toml`
 - Shell scripts: run `bun run check:shell` after editing any tracked shell script (`.sh` files, `.githooks/*`, or extensionless shell wrappers such as `scripts/bin/codesign` and `scripts/bin/lipo`); it runs `shellcheck -x` and is enforced in both CI and `bun run ci:local`.
 
+To verify the standalone `waylode-protocol` crate directly (it uses its own `Cargo.lock` and is not a `src-tauri` Cargo workspace member):
+
+```bash
+cargo fmt --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml -- --check
+cargo clippy --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/crates/waylode-protocol/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+```
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the complete verification suite, contract checks, and environment details.
 
 ## Pull request review (Sourcery)

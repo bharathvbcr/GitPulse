@@ -246,6 +246,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-gate-proxy/Cargo.toml",
       "src-tauri/crates/waylode-vt/Cargo.toml",
+      "src-tauri/crates/waylode-protocol/Cargo.toml",
     ];
     for (const line of cargo) {
       expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
@@ -253,8 +254,14 @@ describe("ci:local mirrors the workflows it stands in for", () => {
   });
 
   // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt"])(
+  // cache (waylode-worktree), the remote verdict relay (waylode-gate-proxy),
+  // the terminal state core (waylode-vt), or the shared protocol crate (waylode-protocol).
+  it.each([
+    "crates/waylode-worktree",
+    "crates/waylode-gate-proxy",
+    "src-tauri/crates/waylode-vt",
+    "src-tauri/crates/waylode-protocol",
+  ])(
     "builds and tests %s, which is not a src-tauri workspace member",
     (crateDir) => {
       const manifest = `${crateDir}/Cargo.toml`;
@@ -275,6 +282,47 @@ describe("ci:local mirrors the workflows it stands in for", () => {
       }
     },
   );
+
+  it("discovers every standalone crate under crates/ and src-tauri/crates/ so none are silently omitted", () => {
+    const repoRoot = new URL("..", import.meta.url);
+    const EXCLUDED_STANDALONE_CRATES = new Set<string>([]);
+    const discovered: string[] = [];
+    for (const parent of ["crates", "src-tauri/crates"]) {
+      const parentUrl = new URL(`${parent}/`, repoRoot);
+      if (!existsSync(parentUrl)) continue;
+      for (const entry of readdirSync(parentUrl, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const manifest = `${parent}/${entry.name}/Cargo.toml`;
+        if (existsSync(new URL(manifest, repoRoot)) && !EXCLUDED_STANDALONE_CRATES.has(manifest)) {
+          discovered.push(manifest);
+        }
+      }
+    }
+    discovered.sort();
+    expect(discovered).toContain("src-tauri/crates/waylode-protocol/Cargo.toml");
+
+    const ci = workflow("ci.yml");
+    const release = workflow("release.yml");
+    const localCargo = GATES.filter((gate) => gate.program === "cargo").map(commandLine);
+
+    for (const manifest of discovered) {
+      const expectedCommands = [
+        `cargo fmt --manifest-path ${manifest} -- --check`,
+        `cargo clippy --manifest-path ${manifest} --locked --all-targets -- -D warnings`,
+        `cargo test --manifest-path ${manifest} --locked --no-fail-fast -- --test-threads=1`,
+      ];
+      for (const cmd of expectedCommands) {
+        expect(ci, `ci.yml missing standalone crate command: ${cmd}`).toContain(cmd);
+        expect(release, `release.yml missing standalone crate command: ${cmd}`).toContain(cmd);
+      }
+      for (const verb of ["fmt", "clippy", "test"]) {
+        expect(
+          localCargo.some((line) => line.startsWith(`cargo ${verb} `) && line.includes(manifest)),
+          `scripts/ci-local.mjs missing cargo ${verb} gate for ${manifest}`,
+        ).toBe(true);
+      }
+    }
+  });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");
