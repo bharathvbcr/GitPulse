@@ -57,6 +57,7 @@
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { formatError } from "../../ui/formatError";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -333,7 +334,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -356,7 +357,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -365,7 +366,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e, "mavi")}`);
     }
   }
 
@@ -552,7 +553,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = formatError(e, "mavi");
     } finally {
       resuming = false;
     }
@@ -738,7 +739,13 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {#if maviStore.errors[record.key]}
+        <div class="flex-1 flex flex-col min-h-0">
+          {@render threadErrorBanner(record.key)}
+        </div>
+      {:else}
+        <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {/if}
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -767,7 +774,7 @@
         />
       {/key}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        {@render threadErrorBanner(record.key)}
       {/if}
       {#if thread}
         <MaviProgress {thread} />
@@ -825,7 +832,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e, "mavi");
                     });
                   }}
                 />
@@ -858,7 +865,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e, "mavi");
                     });
                   }}
                 />
@@ -895,6 +902,36 @@
       {/if}
     {/if}
 </section>
+
+{#snippet threadErrorBanner(key: string)}
+  <div class="mavi-thread-error gp-notice text-meta" data-tone="danger" role="alert" data-testid="mavi-thread-error">
+    <span class="min-w-0 flex-1">{maviStore.errors[key]}</span>
+    <div class="flex items-center gap-1.5 shrink-0">
+      {#if maviStore.replayErrors[key]}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={!!maviStore.replaying[key]}
+          data-testid="mavi-thread-retry"
+          onclick={() => void maviStore.retryReplay(key)}
+        >
+          Try again
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        data-testid="mavi-thread-dismiss"
+        onclick={() => maviStore.clearError(key)}
+      >
+        Dismiss
+      </button>
+    </div>
+  </div>
+{/snippet}
 
 <style>
   .mavi-main {
@@ -943,5 +980,9 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-pane :global(.mavi-thread-error) {
+    margin: 8px 12px 0;
+    align-items: center;
   }
 </style>

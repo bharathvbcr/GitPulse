@@ -16,6 +16,9 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { reportPanelError } from "../../diagnostics/report";
+  import { describeFailure, type FailureCopy } from "../../ui/copy/describeFailure";
+  import { formatError } from "../../ui/formatError";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -59,7 +62,8 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
-  let initError = $state<string | null>(null);
+  let initFailure = $state<FailureCopy | null>(null);
+  let initRetrying = $state(false);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
 
@@ -164,8 +168,22 @@
     }
   }
 
+  async function connectHost() {
+    if (initRetrying) return;
+    initRetrying = true;
+    try {
+      await maviStore.init();
+      initFailure = null;
+    } catch (e) {
+      const detail = reportPanelError("mavi", e, { severity: "error" });
+      initFailure = describeFailure({ verb: "reach", object: "the Mavi host" }, detail);
+    } finally {
+      initRetrying = false;
+    }
+  }
+
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void connectHost();
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -290,7 +308,7 @@
     try {
       await maviStore.stop(key);
     } catch (e) {
-      toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't end the agent: ${formatError(e, "mavi")}`);
       return;
     }
     if (opts.summarize) {
@@ -340,8 +358,22 @@
 
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
-    {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+    {#if initFailure}
+      <div class="mavi-init-notice gp-notice text-meta" data-tone="danger" role="alert" data-testid="mavi-init-error">
+        <span class="min-w-0 flex-1">
+          <span class="font-medium">{initFailure.headline}</span>{#if initFailure.detail}{" "}{initFailure.detail}{/if}
+        </span>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={initRetrying}
+          data-testid="mavi-init-retry"
+          onclick={() => void connectHost()}
+        >
+          {initFailure.retryLabel}
+        </button>
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
@@ -450,5 +482,9 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-panes > .mavi-init-notice {
+    margin: 8px 12px 0;
+    align-items: center;
   }
 </style>

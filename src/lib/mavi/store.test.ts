@@ -22,7 +22,8 @@ const host = vi.hoisted(() => {
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
-    sendError: null as Error | null,
+    sendError: null as unknown,
+    eventsError: null as unknown,
     modes: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
@@ -50,10 +51,13 @@ vi.mock("./client", () => ({
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
       return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
-    events: vi.fn(async (id: string) => ({
-      entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
-    })),
+    events: vi.fn(async (id: string) => {
+      if (host.eventsError) throw host.eventsError;
+      return {
+        entries: host.replays.get(id)?.entries ?? [],
+        summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      };
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -138,6 +142,7 @@ beforeEach(() => {
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  host.eventsError = null;
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
@@ -874,5 +879,95 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("does not lock an initial replay failure into an empty timeline, and recovers via retryReplay or reopen", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const key = "replay-thread";
+    const sessionId = "mavi-replay-1";
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key,
+          sessionId,
+          title: "first",
+          target: { kind: "local", root: "/repo" },
+          mode: "ask",
+          model: null,
+          conversationId: null,
+          createdAt: 1,
+          lastActivityAt: 1,
+          seenAt: 1,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: [key], focused: 0 }));
+    host.live = [summary(sessionId, { phase: "idle" })];
+    host.replays.set(sessionId, {
+      entries: [{ seq: 1, line: line({ type: "mavi_user", text: "recovered turn", turn: 1 }) }],
+    });
+    host.eventsError = new Error("host temporarily busy");
+
+    const restarted = await freshStore();
+    // Initial restored pane replay failed: timeline must remain unset so retry and reopen work.
+    await vi.waitFor(() => expect(restarted.errors[key]).toBe("host temporarily busy"));
+    expect(restarted.timelines[key]).toBeUndefined();
+    expect(restarted.replayErrors[key]).toBe(true);
+    expect(restarted.replaying[key]).toBeUndefined();
+
+    // Retry succeeds via retryReplay(key).
+    host.eventsError = null;
+    await restarted.retryReplay(key);
+    expect(restarted.errors[key]).toBeUndefined();
+    expect(restarted.replayErrors[key]).toBeUndefined();
+    expect(restarted.timelines[key]?.items.map((i) => i.kind)).toEqual(["user"]);
+
+    // Also verify reopening via open(key) retries when initial replay failed.
+    host.eventsError = new Error("transient disconnect");
+    const third = await freshStore();
+    await vi.waitFor(() => expect(third.errors[key]).toBe("transient disconnect"));
+    expect(third.timelines[key]).toBeUndefined();
+    host.eventsError = null;
+    await third.open(key);
+    expect(third.errors[key]).toBeUndefined();
+    expect(third.timelines[key]?.items.map((i) => i.kind)).toEqual(["user"]);
+  });
+
+  it("renders INTERNAL_ERROR_COPY and logs once under 'mavi' for TypeError faults, and supports clearError", async () => {
+    const store = await freshStore();
+    const { get } = await import("svelte/store");
+    const { diagnostics } = await import("../diagnostics/diagnostics");
+    const { INTERNAL_ERROR_COPY } = await import("../ui/formatError");
+    diagnostics.clear();
+    try {
+      host.sendError = new TypeError("Cannot read properties of undefined (reading 'send')");
+      const key = await store.create({ target: local, mode: "ask", firstMessage: "boom" });
+      expect(store.errors[key]).toBe(INTERNAL_ERROR_COPY);
+      expect(store.replayErrors[key]).toBeUndefined();
+      const entries = get(diagnostics);
+      expect(entries).toHaveLength(1);
+      expect(entries[0]?.source).toBe("mavi");
+      expect(entries[0]?.message).toContain("reading 'send'");
+
+      store.clearError(key);
+      expect(store.errors[key]).toBeUndefined();
+      expect(store.replayErrors[key]).toBeUndefined();
+
+      // Also verify a TypeError during replay logs once under "mavi" and renders INTERNAL_ERROR_COPY.
+      diagnostics.clear();
+      delete store.timelines[key];
+      host.eventsError = new TypeError("Cannot read properties of null (reading 'events')");
+      await store.retryReplay(key);
+      expect(store.errors[key]).toBe(INTERNAL_ERROR_COPY);
+      expect(store.replayErrors[key]).toBe(true);
+      const replayEntries = get(diagnostics);
+      expect(replayEntries).toHaveLength(1);
+      expect(replayEntries[0]?.source).toBe("mavi");
+      expect(replayEntries[0]?.message).toContain("reading 'events'");
+    } finally {
+      diagnostics.clear();
+    }
   });
 });

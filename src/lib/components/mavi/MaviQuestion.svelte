@@ -11,6 +11,7 @@
    * chosen, so the conversation shows what the agent was told.
    */
   import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
+  import { formatError } from "../../ui/formatError";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 
@@ -59,7 +60,7 @@
     try {
       await action();
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e, "mavi");
     } finally {
       busy = false;
     }

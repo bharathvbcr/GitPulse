@@ -7,6 +7,8 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { reportPanelError } from "../diagnostics/report";
+import { formatError } from "../ui/formatError";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
@@ -223,6 +225,10 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
   errors = $state<Record<string, string>>({});
+  /** Threads whose current inline error came from a failed replay (retryable). */
+  replayErrors = $state<Record<string, boolean>>({});
+  /** Threads currently replaying from the host, so retry buttons disable while in flight. */
+  replaying = $state<Record<string, boolean>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -548,7 +554,9 @@ class MaviStore {
 
   async #replay(record: ThreadRecord): Promise<void> {
     if (!record.sessionId) return;
+    const hadTimeline = this.timelines[record.key] !== undefined;
     this.#loading.add(record.key);
+    this.replaying[record.key] = true;
     const timeline = this.timelines[record.key] ?? emptyThread();
     try {
       const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
@@ -557,18 +565,35 @@ class MaviStore {
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      delete this.errors[record.key];
+      delete this.replayErrors[record.key];
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      if (hadTimeline) this.timelines[record.key] = timeline;
+      this.errors[record.key] = reportPanelError("mavi", error);
+      this.replayErrors[record.key] = true;
     } finally {
       this.#loading.delete(record.key);
+      delete this.replaying[record.key];
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
       if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
     }
+  }
+
+  /** Retries replaying a thread's session from the host after a replay failure. */
+  async retryReplay(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record?.sessionId) return;
+    await this.#load(record);
+  }
+
+  /** Clears a thread's inline error banner. */
+  clearError(key: string): void {
+    delete this.errors[key];
+    delete this.replayErrors[key];
   }
 
   async create(options: NewThreadOptions): Promise<string> {
@@ -615,7 +640,8 @@ class MaviStore {
       if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
       if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = formatError(error, "mavi");
+      delete this.replayErrors[record.key];
     }
     return record.key;
   }
@@ -633,6 +659,7 @@ class MaviStore {
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
+    delete this.replayErrors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
@@ -854,6 +881,7 @@ class MaviStore {
       else await maviClient.send(record.sessionId, outgoing);
       this.#dropDelivered(key, shared);
       delete this.errors[key];
+      delete this.replayErrors[key];
       this.#saveUnsent();
     } catch (error) {
       // Not sent (a turn the agent started itself, say): the messages go back
@@ -862,7 +890,8 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      this.errors[key] = formatError(error, "mavi");
+      delete this.replayErrors[key];
     } finally {
       this.#flushing.delete(key);
     }
@@ -953,7 +982,7 @@ class MaviStore {
       return workSummary;
     } catch (error) {
       if (this.record(key)) {
-        this.summaryErrors[key] = error instanceof Error ? error.message : String(error);
+        this.summaryErrors[key] = formatError(error, "mavi");
       }
       return null;
     } finally {
@@ -987,6 +1016,8 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.replayErrors[key];
+    delete this.replaying[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
