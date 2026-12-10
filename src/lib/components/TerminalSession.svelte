@@ -395,6 +395,8 @@
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
   import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
+  import { trapFocus } from "../ui/focusTrap";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
@@ -2375,6 +2377,13 @@
     await handBackFocus();
   }
 
+  function onBypassKeydown(event: KeyboardEvent) {
+    if (!isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void declineBypass();
+  }
+
   export function restart() { void lifecycle?.restart(); }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
@@ -4009,42 +4018,54 @@
       <div
         data-terminal-acknowledge
         style="z-index: {LAYERS.MODAL}"
-        class="absolute inset-2 bg-surface/95 flex flex-col items-center justify-center gap-2 px-6 text-center"
-        role="alertdialog"
-        aria-labelledby="gp-bypass-title-{tabId}"
-        aria-describedby="gp-bypass-body-{tabId}"
+        class="absolute inset-2 bg-black/50 flex items-center justify-center p-4"
       >
-        <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
-        <span id="gp-bypass-title-{tabId}" class="text-textPrimary text-xs font-medium">
-          Start {launcherLabel(launcher)} with no permission checks?
-        </span>
-        <p id="gp-bypass-body-{tabId}" class="text-textMuted text-meta leading-snug max-w-sm">
-          Your saved default for {launcherLabel(launcher)} is
-          <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will
-          run without permission prompts and without a sandbox, in
-          <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time
-          rather than remembering the answer.
-        </p>
-        <div class="flex items-center gap-2 mt-1">
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="bypass-acknowledge"
-            onclick={acknowledgeBypass}
-          >
-            Start this session
-          </button>
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="bypass-decline"
-            bind:this={declineButton}
-            onclick={declineBypass}
-          >
-            Use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
-          </button>
+        <div
+          class="gp-card w-full max-w-md rounded-2xl p-6 shadow-float flex flex-col items-center justify-center gap-2 text-center"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="gp-bypass-title-{tabId}"
+          aria-describedby="gp-bypass-body-{tabId}"
+          tabindex="-1"
+          use:trapFocus={{ initial: () => declineButton }}
+          onkeydown={onBypassKeydown}
+        >
+          <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
+          <span id="gp-bypass-title-{tabId}" class="text-textPrimary text-xs font-medium">
+            Start {launcherLabel(launcher)} with no permission checks?
+          </span>
+          <p id="gp-bypass-body-{tabId}" class="text-textMuted text-meta leading-snug max-w-sm">
+            Your saved default for {launcherLabel(launcher)} is
+            <span class="text-textPrimary">{PERMISSION_LABELS.bypass.label}</span>. This session will
+            run without permission prompts and without a sandbox, in
+            <span class="font-mono">{workPath.split(/[\\/]/).pop()}</span>. Waylode asks every time
+            rather than remembering the answer.
+          </p>
+          <div class="flex items-center gap-2 mt-1">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="bypass-acknowledge"
+              onclick={acknowledgeBypass}
+            >
+              Start this session
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              data-testid="bypass-decline"
+              bind:this={declineButton}
+              onclick={declineBypass}
+            >
+              Use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
+            </button>
+          </div>
+          <p class="mt-2 text-micro text-textMuted">
+            Press Esc to use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
+          </p>
         </div>
       </div>
     {/if}

@@ -240,3 +240,22 @@ describe("PolicyActivity journal", () => {
     expect(source).toContain("harnessStore.clearActions()");
   });
 });
+
+describe("PolicyActivity capability grant modal safety", () => {
+  it("uses isDialogEscape, focus trapping, bg-black/50 scrim, drag guard, and transitions", () => {
+    expect(source).toContain('import { isDialogEscape } from "../keyboard/dialogEscape";');
+    expect(source).toContain('data-testid="policy-grant-modal"');
+    expect(source).toContain('role="dialog"');
+    expect(source).toContain('aria-modal="true"');
+    expect(source).toContain('tabindex="-1"');
+    expect(source).toContain("use:trapFocus");
+    expect(source).toContain("bg-black/50");
+    expect(source).toContain("if (grantSubmitting || !isDialogEscape(event)) return;");
+    expect(source).toContain("pressedOnGrantScrim = event.target === event.currentTarget;");
+    expect(source).toContain("const hit = pressedOnGrantScrim && event.target === event.currentTarget;");
+    expect(source).toContain("in:fade={backdropFade()}");
+    expect(source).toContain("out:fade={backdropFadeOut()}");
+    expect(source).toContain("in:scale={cardScale()}");
+    expect(source).toContain("out:scale={cardScaleOut()}");
+  });
+});

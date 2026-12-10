@@ -12,6 +12,7 @@
   } from "../ui/transitions";
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
@@ -111,6 +112,22 @@
     guardedDismiss(isExecuting, onClose);
   }
 
+  let pressedOnScrim = false;
+  function onScrimPointerDown(event: PointerEvent) {
+    pressedOnScrim = event.target === event.currentTarget;
+  }
+  function onScrimClick(event: MouseEvent) {
+    const hit = pressedOnScrim && event.target === event.currentTarget;
+    pressedOnScrim = false;
+    if (hit) requestClose();
+  }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (!isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestClose();
+  }
+
   let listEl: HTMLDivElement | undefined = $state();
 
   function reorderCommit(index: number, delta: -1 | 1) {
@@ -135,11 +152,12 @@
     aria-modal="true"
     aria-labelledby="rebase-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onpointerdown={onScrimPointerDown}
+    onclick={onScrimClick}
+    onkeydown={onDialogKeydown}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <!-- Modal Card -->

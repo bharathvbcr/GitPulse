@@ -48,6 +48,16 @@ describe("shortcutGuards", () => {
     expect(isSurfaceShortcutEligible(visibleRoot, el({ isContentEditable: true }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[data-terminal-dock]"] }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='dialog']"] }), cleanDoc)).toBe(false);
+    expect(isSurfaceShortcutEligible(visibleRoot, el({ matchesClosest: ["[role='alertdialog']"] }), cleanDoc)).toBe(false);
     expect(isSurfaceShortcutEligible(el({ matchesClosest: [".hidden"] }), el({ tagName: "BODY" }), cleanDoc)).toBe(false);
+  });
+
+  it("blocks surface shortcuts when a modal alertdialog is open", () => {
+    const alertDialogDoc: GuardDocumentLike = {
+      querySelector: (selector) =>
+        selector.includes('[role="alertdialog"][aria-modal="true"]') ? {} : null,
+    };
+    expect(isSurfaceShortcutVisible(el(), alertDialogDoc)).toBe(false);
+    expect(isSurfaceShortcutEligible(el(), el({ tagName: "BODY" }), alertDialogDoc)).toBe(false);
   });
 });

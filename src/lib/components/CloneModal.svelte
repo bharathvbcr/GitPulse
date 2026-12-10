@@ -12,6 +12,7 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
   import { Download, FolderOpen, Check } from "@lucide/svelte";
@@ -101,6 +102,22 @@
   function requestClose() {
     guardedDismiss(isCloning, onClose);
   }
+
+  let pressedOnScrim = false;
+  function onScrimPointerDown(event: PointerEvent) {
+    pressedOnScrim = event.target === event.currentTarget;
+  }
+  function onScrimClick(event: MouseEvent) {
+    const hit = pressedOnScrim && event.target === event.currentTarget;
+    pressedOnScrim = false;
+    if (hit) requestClose();
+  }
+  function onDialogKeydown(event: KeyboardEvent) {
+    if (!isDialogEscape(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    requestClose();
+  }
 </script>
 
 {#if isOpen}
@@ -109,11 +126,12 @@
     aria-modal="true"
     aria-labelledby="clone-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onpointerdown={onScrimPointerDown}
+    onclick={onScrimClick}
+    onkeydown={onDialogKeydown}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <div
@@ -158,8 +176,10 @@
               class="gp-field flex-1 min-w-0 font-mono"
             />
             <button
+              type="button"
               onclick={pickTargetDir}
               title="Choose directory"
+              aria-label="Choose directory"
               class="gp-btn px-2.5! shrink-0"
             >
               <FolderOpen size={14} />

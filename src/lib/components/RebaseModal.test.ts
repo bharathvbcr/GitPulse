@@ -45,3 +45,17 @@ describe("RebaseModal scroll edge", () => {
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });
 });
+
+describe("RebaseModal keyboard and focus safety", () => {
+  it("uses isDialogEscape, focus trapping, bg-black/50 scrim, and pressedOnScrim drag protection", () => {
+    expect(source).toContain('import { isDialogEscape } from "../keyboard/dialogEscape";');
+    expect(source).toContain("if (!isDialogEscape(event)) return;");
+    expect(source).not.toContain('e.key === "Escape"');
+    expect(source).toContain('aria-modal="true"');
+    expect(source).toContain("use:trapFocus");
+    expect(source).toContain("bg-black/50");
+    expect(source).not.toContain("bg-black/40");
+    expect(source).toContain("pressedOnScrim = event.target === event.currentTarget;");
+    expect(source).toContain("const hit = pressedOnScrim && event.target === event.currentTarget;");
+  });
+});
