@@ -481,36 +481,60 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(flatHtml).toContain("alpha");
   });
 
-  it("keeps repository grouping active in auto mode with an Attention & Done tray above, and omits redundant row repo labels", () => {
+  it("deduplicates expanded tray rows from repository groups, hides empty groups, and restores rows in flat/filtered views", () => {
     addTerminal({ key: "k-done", label: "Antigravity", launcher: "agy", title: "agy-done-1", sessionId: "s-done-1", repoPath: "/repo/alpha" });
     addTerminal({ key: "k-ask", label: "Claude Code", launcher: "claude", title: "claude-ask-1", sessionId: "s-ask-1", repoPath: "/repo/beta" });
     sessionActivity.announce({ session: "s-done-1", channel: "hook", event: "turn_finished", detail: "Plan complete" });
     sessionActivity.announce({ session: "s-ask-1", channel: "hook", event: "permission_prompt", detail: "Approve write" });
 
     interfaceStore.setAgentsGroupByRepo("auto");
-    const html = render(AgentsView).body;
-    expect(html).toContain('data-testid="agents-attention-tray"');
-    expect(html).toContain("Needs attention &amp; finished");
-    expect(html).toContain('data-testid="agents-attention-item"');
-    expect(html).toContain('data-testid="agents-repo-group"');
-    expect(html).toContain('data-testid="agents-repo-group-attention"');
-    expect(html).toContain('data-testid="agents-repo-group-done"');
-    expect(html).toContain("1 needs attention");
-    expect(html).toContain("1 done");
-    expect(html).toContain('data-testid="agents-dismiss-all"');
-    expect(html).toContain('data-testid="agents-search"');
-    expect(html).toContain('data-testid="agents-columns-toggle"');
+    // When every visible row is in the expanded tray, empty repository groups are hidden.
+    const allInTrayHtml = render(AgentsView).body;
+    expect(allInTrayHtml).toContain('data-testid="agents-attention-tray"');
+    expect(allInTrayHtml).toContain("Needs attention &amp; finished");
+    expect(allInTrayHtml).toContain('data-testid="agents-attention-item"');
+    expect(allInTrayHtml).not.toContain('data-testid="agents-repo-group"');
+    expect(allInTrayHtml).not.toContain('data-testid="agents-row"');
+    expect(allInTrayHtml).toContain('data-testid="agents-dismiss-all"');
+    expect(allInTrayHtml).toContain('data-testid="agents-search"');
+    expect(allInTrayHtml).toContain('data-testid="agents-columns-toggle"');
+
+    // Adding a non-tray running row keeps only its repository group in the table, without duplicating tray rows.
+    addTerminal({ key: "k-run", label: "Claude Code", launcher: "claude", title: "claude-run-1", sessionId: "s-run-1", repoPath: "/repo/alpha" });
+    sessionActivity.output("s-run-1");
+    const mixedHtml = render(AgentsView).body;
+    expect(mixedHtml).toContain('data-testid="agents-attention-tray"');
+    expect(mixedHtml).toContain('data-testid="agents-repo-group"');
+    expect(mixedHtml).toContain('data-testid="agents-repo-group-running"');
+    expect(mixedHtml).not.toContain('data-testid="agents-repo-group-attention"');
+    expect(mixedHtml).not.toContain('data-testid="agents-repo-group-done"');
+    const tablePart = mixedHtml.slice(mixedHtml.indexOf("<table"));
+    expect(tablePart).toContain("claude-run-1");
+    expect(tablePart).not.toContain("agy-done-1");
+    expect(tablePart).not.toContain("claude-ask-1");
+
+    // Flat mode restores all matching rows into the table without the tray.
+    interfaceStore.setAgentsGroupByRepo("flat");
+    const flatHtml = render(AgentsView).body;
+    expect(flatHtml).not.toContain('data-testid="agents-attention-tray"');
+    expect(flatHtml).not.toContain('data-testid="agents-repo-group"');
+    expect(flatHtml).toContain("agy-done-1");
+    expect(flatHtml).toContain("claude-ask-1");
+    expect(flatHtml).toContain("claude-run-1");
 
     // Filtered Needs action / Notifications views render ungrouped without the tray.
+    interfaceStore.setAgentsGroupByRepo("auto");
     interfaceStore.setAgentsFilter("attention");
     const attentionHtml = render(AgentsView).body;
     expect(attentionHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(attentionHtml).not.toContain('data-testid="agents-repo-group"');
+    expect(attentionHtml).toContain("claude-ask-1");
 
     interfaceStore.setAgentsFilter("notifications");
     const notifHtml = render(AgentsView).body;
     expect(notifHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(notifHtml).not.toContain('data-testid="agents-repo-group"');
+    expect(notifHtml).toContain("agy-done-1");
 
     // Reset filter and verify scoped view hides repo groups and tray, showing RepoLogo inside Only <repo> chip.
     interfaceStore.setAgentsFilter("all");
@@ -520,6 +544,36 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(scopedHtml).toContain('data-repo-logo');
     expect(scopedHtml).not.toContain('data-testid="agents-attention-tray"');
     expect(scopedHtml).not.toContain("Antigravity ·");
+  });
+
+  it("renders a right-aligned Actions column with incremented colspan and non-wrapping row actions", () => {
+    addTerminal({ key: "k-col", label: "Claude Code", launcher: "claude", title: "claude-col-1", sessionId: "s-col-1", repoPath: "/repo/alpha" });
+    sessionActivity.output("s-col-1");
+
+    interfaceStore.setAgentsGroupByRepo("auto");
+    const html = render(AgentsView).body;
+    // Header includes right-aligned Actions column; repo group spans all 7 columns (Agent + 5 optional + Actions).
+    expect(html).toMatch(/<th scope="col" class="[^"]*text-right[^"]*">Actions<\/th>/);
+    expect(html).toContain('colspan="7"');
+    // Row actions live in a trailing right-aligned non-wrapping td, not inside the Agent th.
+    const rowStart = html.indexOf('data-testid="agents-row"');
+    const rowHtml = html.slice(rowStart, html.indexOf("</tr>", rowStart));
+    const thPart = rowHtml.slice(0, rowHtml.indexOf("</th>"));
+    const tdPart = rowHtml.slice(rowHtml.indexOf("</th>"));
+    expect(thPart).not.toContain('data-testid="agents-row-actions"');
+    expect(tdPart).toContain('data-testid="agents-row-actions"');
+    expect(tdPart).toContain("whitespace-nowrap");
+  });
+
+  it("wires collapsed-tray restoration, visible rowsById lookup, and peer-bus error warning on the Inbox switch", () => {
+    expect(source).toContain("excludeAgentRootsById(visible, attentionTrayIds)");
+    expect(source).toContain("showAttentionTray && !trayCollapsed");
+    expect(source).toContain("visible.forEach(walk)");
+    expect(source).not.toContain(".catch(() => {})");
+    expect(source).toContain('peerBusError = failure("load", "agent peers", err)');
+    expect(source).toContain('data-testid="agents-peer-bus-error"');
+    expect(source).toContain('data-tone="warn"');
+    expect(source).toContain('peerBusError = ""');
   });
 
   it("wires search keyboard shortcuts, Columns popover, empty search recovery, and Enter primary action in AgentsView", () => {

@@ -6,6 +6,7 @@ import {
   attentionTrayHeading,
   collectAttentionAndDoneRows,
   countAgentFilters,
+  excludeAgentRootsById,
   groupAgentTreeByRepo,
   isAgentGroupMode,
   isMaviRowActivelyRunning,
@@ -394,5 +395,61 @@ describe("unified Mavi helpers in groupAgentTreeByRepo and countAgentFilters", (
       live: 5,
       parallel: 2,
     });
+  });
+});
+
+describe("excludeAgentRootsById", () => {
+  it("excludes root rows already shown in an expanded attention tray while keeping non-excluded roots", () => {
+    const childBlocked = makeRow({
+      id: "child-blocked",
+      parentId: "root-quiet",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+    });
+    const rootQuiet = makeRow({
+      id: "root-quiet",
+      repoPath: "/code/Alpha",
+      repoLabel: "Alpha",
+      children: [childBlocked],
+    });
+    const rootUrgent = makeRow({
+      id: "root-urgent",
+      repoPath: "/code/Alpha",
+      repoLabel: "Alpha",
+      attention: ["needs-you"],
+      attentionUrgency: "blocking",
+    });
+    const rootOnlyUrgentRepo = makeRow({
+      id: "root-beta-urgent",
+      repoPath: "/code/Beta",
+      repoLabel: "Beta",
+      attention: ["error"],
+      attentionUrgency: "error",
+    });
+
+    const roots = [rootQuiet, rootUrgent, rootOnlyUrgentRepo];
+    expect(excludeAgentRootsById(roots, new Set())).toEqual(roots);
+
+    const trayIds = new Set(collectAttentionAndDoneRows(roots).map((r) => r.id));
+    expect(trayIds.has("root-urgent")).toBe(true);
+    expect(trayIds.has("root-beta-urgent")).toBe(true);
+    expect(trayIds.has("child-blocked")).toBe(true);
+    expect(trayIds.has("root-quiet")).toBe(false);
+
+    const remaining = excludeAgentRootsById(roots, trayIds);
+    expect(remaining.map((r) => r.id)).toEqual(["root-quiet"]);
+
+    // Grouping remaining roots omits Beta completely rather than creating an empty repo group.
+    const groups = groupAgentTreeByRepo(remaining, { caseInsensitive: true });
+    expect(groups.map((g) => g.repoLabel)).toEqual(["Alpha"]);
+    expect(groups[0].roots.map((r) => r.id)).toEqual(["root-quiet"]);
+  });
+
+  it("returns an empty array when every root row is excluded", () => {
+    const r1 = makeRow({ id: "r1", attention: ["needs-you"], attentionUrgency: "blocking" });
+    const r2 = makeRow({ id: "r2", attention: ["finished"] });
+    const remaining = excludeAgentRootsById([r1, r2], new Set(["r1", "r2"]));
+    expect(remaining).toEqual([]);
+    expect(groupAgentTreeByRepo(remaining, { caseInsensitive: true })).toEqual([]);
   });
 });
