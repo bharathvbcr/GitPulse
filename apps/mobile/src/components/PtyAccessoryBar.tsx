@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { colors, radii, spacing } from "../theme/tokens";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, fonts, radii, spacing, touchTarget } from "../theme/tokens";
 
 export interface PtyAccessoryBarProps {
   readonly enabled: boolean;
@@ -18,10 +19,21 @@ const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
 ];
 
 export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
+  const insets = useSafeAreaInsets();
   const [ctrlArmed, setCtrlArmed] = useState(false);
 
   return (
-    <View style={[styles.bar, !enabled && styles.barDisabled]}>
+    <View
+      style={[
+        styles.bar,
+        {
+          paddingBottom: Math.max(spacing.sm, insets.bottom + spacing.xs),
+          paddingLeft: spacing.sm + insets.left,
+          paddingRight: spacing.sm + insets.right,
+        },
+        !enabled && styles.barDisabled,
+      ]}
+    >
       <Pressable
         style={[styles.key, ctrlArmed && styles.keyArmed]}
         disabled={!enabled}
@@ -65,8 +77,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.sm,
+    minHeight: touchTarget.minSize,
+    minWidth: touchTarget.minSize,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
+    justifyContent: "center",
+    alignItems: "center",
   },
   keyArmed: {
     borderColor: colors.accent,
@@ -74,7 +90,7 @@ const styles = StyleSheet.create({
   },
   keyText: {
     color: colors.text,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 12,
     fontWeight: "700",
   },

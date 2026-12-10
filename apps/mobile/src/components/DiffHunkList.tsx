@@ -1,14 +1,21 @@
 import { useMemo } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, useWindowDimensions, View } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import {
   parseUnifiedDiffToFlatLines,
   type AnnotatedDiffLine,
 } from "../diff/mobileDiff";
 import type { DiffHunkFile } from "../protocol/types";
-import { colors, radii, spacing } from "../theme/tokens";
+import { colors, fonts, radii, spacing } from "../theme/tokens";
+
+export function computeDiffPaneHeight(windowHeight: number): number {
+  return Math.round(Math.min(Math.max(windowHeight * 0.4, 220), 480));
+}
 
 export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
+  const { height: windowHeight } = useWindowDimensions();
+  const diffHeight = computeDiffPaneHeight(windowHeight);
+
   const rows = useMemo<AnnotatedDiffLine[]>(() => {
     const flattened: AnnotatedDiffLine[] = [];
     for (const file of files) {
@@ -31,11 +38,12 @@ export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
   }
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { height: diffHeight }]}>
       <FlashList
         data={rows}
         keyExtractor={(item: AnnotatedDiffLine) => item.id}
         renderItem={({ item }: { item: AnnotatedDiffLine }) => <DiffLineRow line={item} />}
+        nestedScrollEnabled
       />
     </View>
   );
@@ -83,7 +91,6 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
 
 const styles = StyleSheet.create({
   container: {
-    height: 360,
     backgroundColor: colors.bg,
     borderRadius: radii.md,
     borderWidth: 1,
@@ -108,13 +115,13 @@ const styles = StyleSheet.create({
   },
   gutter: {
     width: 56,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 11,
     color: colors.textDim,
   },
   code: {
     flex: 1,
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 12,
     color: colors.text,
   },

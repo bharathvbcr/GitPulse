@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTarget } from "@/theme/tokens";
 
 /**
  * Approval Queue Detail & Native Hardware-Signed Sheet Trigger (Opus M1, M2, M3, P0-4).
@@ -18,6 +19,7 @@ import { colors, radii, spacing } from "@/theme/tokens";
 export default function ApprovalTicketScreen() {
   const { ticketId } = useLocalSearchParams<{ ticketId: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { state, launchNativeApprovalSheet } = useControlPlane();
   const [outcome, setOutcome] = useState<NativeApprovalSheetOutcome | null>(null);
   const [busy, setBusy] = useState(false);
@@ -26,7 +28,16 @@ export default function ApprovalTicketScreen() {
 
   if (!ticket) {
     return (
-      <View style={styles.emptyWrap}>
+      <View
+        style={[
+          styles.emptyWrap,
+          {
+            paddingBottom: spacing.xl + insets.bottom,
+            paddingLeft: spacing.xl + insets.left,
+            paddingRight: spacing.xl + insets.right,
+          },
+        ]}
+      >
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
         <Text style={styles.emptyBody}>
           This approval request was already resolved locally on desktop, cancelled (user returned
@@ -52,7 +63,17 @@ export default function ApprovalTicketScreen() {
   const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScrollView
+      style={styles.screen}
+      contentContainerStyle={[
+        styles.content,
+        {
+          paddingBottom: Math.max(spacing.xl, insets.bottom + spacing.lg),
+          paddingLeft: spacing.lg + insets.left,
+          paddingRight: spacing.lg + insets.right,
+        },
+      ]}
+    >
       <View style={styles.card}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
@@ -86,7 +107,7 @@ export default function ApprovalTicketScreen() {
           disabled={busy}
           onPress={handleOpenNativeSheet}
         >
-          <Text style={styles.btnText}>
+          <Text style={styles.launchBtnText}>
             {busy
               ? "Waiting for Biometric Signature..."
               : "Inspect Full Payload & Decide (Native Sheet)"}
@@ -131,8 +152,11 @@ const styles = StyleSheet.create({
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
   backBtn: {
     backgroundColor: colors.surfaceElevated,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     borderRadius: radii.md,
+    justifyContent: "center",
     alignItems: "center",
   },
   card: {
@@ -152,7 +176,7 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: 4,
   },
-  metaRow: { color: colors.textMuted, fontFamily: "Courier", fontSize: 12 },
+  metaRow: { color: colors.textMuted, fontFamily: fonts.mono, fontSize: 12 },
   securityNotice: {
     marginTop: spacing.md,
     backgroundColor: colors.infoBg,
@@ -166,12 +190,16 @@ const styles = StyleSheet.create({
   launchBtn: {
     marginTop: spacing.lg,
     backgroundColor: colors.success,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.md + 2,
     borderRadius: radii.md,
+    justifyContent: "center",
     alignItems: "center",
   },
   disabled: { opacity: 0.5 },
   btnText: { color: colors.text, fontWeight: "800", fontSize: 15 },
+  launchBtnText: { color: colors.bg, fontWeight: "800", fontSize: 15 },
   outcomeBox: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,

@@ -1,4 +1,13 @@
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
@@ -7,11 +16,12 @@ import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTarget } from "@/theme/tokens";
 
 export default function SessionDetailScreen() {
   const { key } = useLocalSearchParams<{ key: string }>();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { state } = useControlPlane();
 
   const decodedKey = key ? decodeURIComponent(key) : "";
@@ -19,7 +29,16 @@ export default function SessionDetailScreen() {
 
   if (!session) {
     return (
-      <View style={styles.emptyWrap}>
+      <View
+        style={[
+          styles.emptyWrap,
+          {
+            paddingBottom: spacing.xl + insets.bottom,
+            paddingLeft: spacing.xl + insets.left,
+            paddingRight: spacing.xl + insets.right,
+          },
+        ]}
+      >
         <Text style={styles.emptyTitle}>Session Not Found</Text>
         <Text style={styles.emptyBody}>Session `{decodedKey}` is no longer active.</Text>
       </View>
@@ -32,12 +51,31 @@ export default function SessionDetailScreen() {
   );
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
-      <View style={styles.headerCard}>
-        <View style={styles.rowBetween}>
-          <Text style={styles.repoLabel}>{session.repo_label}</Text>
-          <Text style={styles.harness}>{session.harness.toUpperCase()}</Text>
-        </View>
+    <KeyboardAvoidingView
+      style={styles.screen}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? 88 : 0}
+    >
+      <ScrollView
+        style={styles.screen}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingBottom: Math.max(48, insets.bottom + spacing.xl),
+            paddingLeft: spacing.lg + insets.left,
+            paddingRight: spacing.lg + insets.right,
+          },
+        ]}
+        keyboardShouldPersistTaps="handled"
+        nestedScrollEnabled
+      >
+        <View style={styles.headerCard}>
+          <View style={styles.rowBetween}>
+            <Text style={styles.repoLabel} numberOfLines={1}>
+              {session.repo_label}
+            </Text>
+            <Text style={styles.harness}>{session.harness.toUpperCase()}</Text>
+          </View>
         <Text style={styles.title}>{session.title}</Text>
         <Text style={styles.meta}>
           {session.branch ?? "detached"} • {session.worktree_path}
@@ -97,7 +135,8 @@ export default function SessionDetailScreen() {
       </View>
 
       <SteeringBar session={session} />
-    </ScrollView>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -115,11 +154,16 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  repoLabel: { color: colors.text, fontSize: 17, fontWeight: "800" },
-  harness: { color: colors.accent, fontSize: 12, fontWeight: "800" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  repoLabel: { color: colors.text, fontSize: 17, fontWeight: "800", flexShrink: 1 },
+  harness: { color: colors.accent, fontSize: 12, fontWeight: "800", flexShrink: 0 },
   title: { color: colors.text, fontSize: 14, marginTop: 4 },
-  meta: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  meta: { color: colors.textDim, fontFamily: fonts.mono, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   ptyBtn: {
     marginTop: spacing.md,
@@ -127,7 +171,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: radii.sm,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm + 2,
+    justifyContent: "center",
     alignItems: "center",
   },
   ptyBtnText: { color: colors.accent, fontSize: 13, fontWeight: "700" },

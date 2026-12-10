@@ -1,14 +1,25 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
+import {
+  KeyboardAvoidingView,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import {
   parsePairingQrPayload,
   type PairingQrPayload,
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, fonts, radii, spacing, touchTarget } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
+  const insets = useSafeAreaInsets();
   const { state, deviceKeys, revokeDevice } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -29,7 +40,23 @@ export default function PairAndDevicesScreen() {
   };
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <KeyboardAvoidingView
+      style={styles.screen}
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      keyboardVerticalOffset={Platform.OS === "ios" ? 88 : 0}
+    >
+      <ScrollView
+        style={styles.screen}
+        contentContainerStyle={[
+          styles.content,
+          {
+            paddingBottom: Math.max(48, insets.bottom + spacing.xl),
+            paddingLeft: spacing.lg + insets.left,
+            paddingRight: spacing.lg + insets.right,
+          },
+        ]}
+        keyboardShouldPersistTaps="handled"
+      >
       {/* Hardware Key Identity Status (Public-Only — Opus M2) */}
       <View style={styles.card}>
         <Text style={styles.sectionTitle}>This Device Hardware Keys (Public Only)</Text>
@@ -71,7 +98,7 @@ export default function PairAndDevicesScreen() {
               setScannerOpen(true);
             }}
           >
-            <Text style={styles.btnText}>Scan Desktop Pairing QR</Text>
+            <Text style={styles.btnTextDark}>Scan Desktop Pairing QR</Text>
           </Pressable>
         ) : (
           <View style={styles.cameraWrap}>
@@ -81,7 +108,7 @@ export default function PairAndDevicesScreen() {
               onBarcodeScanned={(event: { data: string }) => handleParsedQr(event.data)}
             />
             <Pressable style={styles.cancelBtn} onPress={() => setScannerOpen(false)}>
-              <Text style={styles.btnText}>Close Scanner</Text>
+              <Text style={styles.btnTextDark}>Close Scanner</Text>
             </Pressable>
           </View>
         )}
@@ -116,7 +143,7 @@ export default function PairAndDevicesScreen() {
                 setPendingPair(null);
               }}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnTextDark}>Safety Code Matches — Complete Pairing</Text>
             </Pressable>
           </View>
         )}
@@ -156,7 +183,8 @@ export default function PairAndDevicesScreen() {
           ))
         )}
       </View>
-    </ScrollView>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -178,12 +206,15 @@ const styles = StyleSheet.create({
     textTransform: "uppercase",
     marginBottom: spacing.sm,
   },
-  mono: { fontFamily: "Courier", fontSize: 12, color: colors.text, marginBottom: 3 },
+  mono: { fontFamily: fonts.mono, fontSize: 12, color: colors.text, marginBottom: 3 },
   hint: { fontSize: 12, color: colors.textMuted, marginTop: 4, lineHeight: 17 },
   primaryBtn: {
     backgroundColor: colors.accent,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
     marginBottom: spacing.sm,
   },
@@ -191,26 +222,36 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm + 2,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
     marginTop: spacing.xs,
   },
   cancelBtn: {
     backgroundColor: colors.danger,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
     marginTop: spacing.xs,
   },
   confirmBtn: {
     backgroundColor: colors.success,
+    minHeight: touchTarget.minSize,
+    paddingHorizontal: spacing.md,
     paddingVertical: spacing.md,
     borderRadius: radii.sm,
+    justifyContent: "center",
     alignItems: "center",
     marginTop: spacing.sm,
   },
   btnText: { color: colors.text, fontWeight: "700", fontSize: 14 },
+  btnTextDark: { color: colors.bg, fontWeight: "700", fontSize: 14 },
   cameraWrap: { marginBottom: spacing.sm },
   camera: { height: 220, borderRadius: radii.md, overflow: "hidden" },
   input: {
@@ -232,7 +273,7 @@ const styles = StyleSheet.create({
   },
   safetyTitle: { color: colors.info, fontWeight: "800", fontSize: 13 },
   safetyCode: {
-    fontFamily: "Courier",
+    fontFamily: fonts.mono,
     fontSize: 26,
     fontWeight: "800",
     color: colors.text,
@@ -245,6 +286,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
     paddingVertical: spacing.sm,
     borderTopWidth: 1,
     borderTopColor: colors.border,
@@ -256,8 +298,11 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.danger,
     borderRadius: radii.sm,
+    minHeight: touchTarget.minSize,
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
+    paddingVertical: spacing.sm,
+    justifyContent: "center",
+    alignItems: "center",
   },
   revokeText: { color: colors.danger, fontWeight: "800", fontSize: 12 },
 });
