@@ -2,7 +2,8 @@
   import { openConflicts } from "../ui/workConflicts";
   import { onMount, tick, untrack } from "svelte";
   import { AlertTriangle, ArrowRight, Check, Cloud, GitBranch, GitMerge, Search, X } from "@lucide/svelte";
-  import { repoStore } from "../stores/repoStore";
+  import { repoStore, type BranchInfo } from "../stores/repoStore";
+  import { mergeBranchesByIdentity } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
@@ -23,9 +24,42 @@
   let searchInput: HTMLInputElement | undefined = $state();
   let choicesEl: HTMLDivElement | undefined = $state();
   const MAX_VISIBLE = 100;
-  let candidates = $derived(mergeCandidates($repoStore.branches, request.targetBranch));
+  let remoteMatches = $state<BranchInfo[]>([]);
+  let hasUnloadedRemotes = $derived(
+    Object.values($repoStore.remoteBranchPagination ?? {}).some((p) => p.hasMore)
+  );
+  $effect(() => {
+    const q = query.trim();
+    const activeScope = scope;
+    const path = request.repoPath;
+    if (!q || !hasUnloadedRemotes || activeScope === "local") {
+      remoteMatches = [];
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void repoStore
+        .searchBranches(q, { repoPath: path, scope: activeScope, limit: MAX_VISIBLE })
+        .then((page) => {
+          if (!cancelled) remoteMatches = page.branches;
+        })
+        .catch(() => {
+          if (!cancelled) remoteMatches = [];
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+  let allBranches = $derived(
+    remoteMatches.length > 0
+      ? mergeBranchesByIdentity($repoStore.branches, remoteMatches)
+      : $repoStore.branches
+  );
+  let candidates = $derived(mergeCandidates(allBranches, request.targetBranch));
   let localCount = $derived(candidates.filter(branch => !branch.is_remote).length);
-  let remoteCount = $derived(candidates.length - localCount);
+  let remoteCount = $derived($repoStore.branchCounts?.remote_total ?? (candidates.length - localCount));
   let scopedCandidates = $derived(scope === "all" ? candidates : candidates.filter(branch => branch.is_remote === (scope === "remote")));
   let matches = $derived(query.trim() ? mergeCandidates(scopedCandidates, request.targetBranch, query) : scopedCandidates);
   let visible = $derived(matches.slice(0, MAX_VISIBLE));
@@ -80,7 +114,7 @@
   async function submit() {
     // Read fresh state at the click boundary, including the captured destination.
     if (busy || mergeBlockedReason($repoStore, request)) return;
-    const chosen = mergeCandidates($repoStore.branches, request.targetBranch).find(branch => mergeRef(branch) === selectedRef);
+    const chosen = mergeCandidates(allBranches, request.targetBranch).find(branch => mergeRef(branch) === selectedRef);
     if (!chosen) return;
     busy = true;
     error = null;

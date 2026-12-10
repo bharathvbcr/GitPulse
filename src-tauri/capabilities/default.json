@@ -107,6 +107,7 @@
     "allow-cmd-config-export",
     "allow-cmd-config-import",
     "allow-cmd-conflict-snapshot",
+    "allow-cmd-count-branches",
     "allow-cmd-create-branch",
     "allow-cmd-create-tag",
     "allow-cmd-daemon-status",
