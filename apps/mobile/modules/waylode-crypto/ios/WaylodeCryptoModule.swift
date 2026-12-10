@@ -94,7 +94,6 @@ public final class WaylodeCryptoModule: Module {
         AsyncFunction("tunnelInitiatorNew") { (params: [String: Any]) throws -> [String: String] in
             guard
                 let remoteCertJson = params["remote_cert_json"] as? String,
-                let revocationsJson = params["revocations_json"] as? String,
                 let minRevVersion = params["min_revocation_version"] as? Int,
                 let nowSec = params["now_sec"] as? Int64,
                 let streamId = params["stream_id"] as? String,
@@ -104,6 +103,7 @@ public final class WaylodeCryptoModule: Module {
                     NSLocalizedDescriptionKey: "Malformed tunnelInitiatorNew params",
                 ])
             }
+            let revocationsJson = params["revocations_json"] as? String
 
             var xSecret = try self.loadSharedKeychainSecret(account: Self.x25519KeyAccount)
             defer { xSecret.resetBytes(in: 0..<xSecret.count) }
