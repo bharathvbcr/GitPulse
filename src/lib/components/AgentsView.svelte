@@ -35,6 +35,7 @@
     LayoutList,
     ListChecks,
     Loader2,
+    MessageSquare,
     Play,
     RefreshCw,
     Rows3,
@@ -520,6 +521,17 @@
     void repoStore.openRepo(row.checkoutPath);
   }
 
+  async function openAgentChat() {
+    const targetPath = activeRepoPath;
+    if (!targetPath) return;
+    if ($repoStore.currentPath !== targetPath) {
+      const opened = await repoStore.openRepo(targetPath, { activate: true });
+      if (!opened) return;
+    }
+    repoStore.setActiveTab("mavi");
+    interfaceStore.setGlobalSurface("repository");
+  }
+
   /** The row whose start is in flight; one at a time, as the launch channel holds one request. */
   let starting = $state<string | null>(null);
 
@@ -781,6 +793,18 @@
        Board/List. -->
   <PageHeader title="Agents" level={1} description={headline} descriptionTestId="agents-headline">
     {#snippet actions()}
+      <button
+        type="button"
+        class="gp-btn inline-flex items-center gap-1.5"
+        data-size="sm"
+        data-testid="agents-open-agent-chat"
+        disabled={!activeRepoPath}
+        title={activeRepoPath ? "Open Agent Chat for this repository" : "Open a repository to use Agent Chat"}
+        onclick={() => void openAgentChat()}
+      >
+        <MessageSquare size={12} aria-hidden="true" />
+        <span>Open Agent Chat</span>
+      </button>
       <div class="gp-segmented" class:gp-liquid-tabs={macos} role="group" aria-label="Agents view">
         <button
           type="button"

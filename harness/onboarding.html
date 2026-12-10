@@ -117,7 +117,7 @@
       check("mac shortcut", () => text().includes("⌘K"));
       resetHostPlatformForTests({ os: "windows", dock_hiding: false }); await settle();
       check("Windows shortcut", () => text().includes("Ctrl+K"));
-      for (const [label, id] of [["Mavi", "mavi"], ["Code", "code"], ["History", "history"], ["Insights", "insights"], ["Work", "work"]]) {
+      for (const [label, id] of [["Agent Chat", "mavi"], ["Code", "code"], ["History", "history"], ["Insights", "insights"], ["Work", "work"]]) {
         await click(label);
         check(`${label} changes the host view`, () => get(workspace).view === id);
         check(`${label} reports the actual selection`, () => body().querySelector('[aria-pressed="true"]')?.textContent.trim() === label);
@@ -125,7 +125,7 @@
       await click("Insights");
       check("active view shows its section lenses", () => text().includes("Pulse") && text().includes("Coverage") && text().includes("Health") && text().includes("Storage"));
       await click("Work");
-      check("Work view shows its section lenses", () => text().includes("Overview") && text().includes("Remote") && text().includes("Tasks"));
+      check("Work view shows its section lenses", () => text().includes("Overview") && text().includes("Remote") && text().includes("Repo Tasks"));
       const rect = spot().getBoundingClientRect();
       const views = document.querySelector('[data-tour="views"]');
       views.style.marginLeft = "45px"; window.dispatchEvent(new Event("resize")); await settle();
