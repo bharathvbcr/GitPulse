@@ -70,11 +70,12 @@
     type MobileTaskBreakdown,
   } from "../agents/collaboration";
   import { formatRelativeTime } from "../format";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import Skeleton from "./Skeleton.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
   import {
@@ -129,16 +130,27 @@
     embedded = false,
   }: Props = $props();
 
+  type InboxLoadState = "idle" | "loading" | "ready" | "error";
+
   let threads = $state<AgentInboxThread[]>(
     untrack(() => (initialThreads ? [...initialThreads] : []))
   );
   let lanes = $state<AgentLaneClaim[]>(
     untrack(() => (initialLanes ? [...initialLanes] : []))
   );
+  let loadState = $state<InboxLoadState>(
+    untrack(() => (initialThreads !== undefined ? "ready" : repoPath ? "loading" : "idle"))
+  );
+  let refreshing = $state<boolean>(false);
+  let readError = $state<FailureCopy | null>(null);
+  let errorFromRead = $state<boolean>(false);
 
   $effect(() => {
     if (initialThreads) {
       threads = initialThreads;
+      loadState = "ready";
+      readError = null;
+      errorFromRead = false;
     }
   });
 
@@ -164,6 +176,10 @@
       lastLoadedRepoPath = activeRepo;
       refreshEpoch += 1;
       inFlightRefreshRepo = null;
+      loadState = activeRepo ? "loading" : "idle";
+      refreshing = false;
+      readError = null;
+      errorFromRead = false;
       threads = [];
       lanes = [];
       peers = [];
@@ -282,6 +298,7 @@
   onMount(() => {
     if (!initialThreads && threads.length === 0 && repoPath && repoPath !== lastLoadedRepoPath) {
       lastLoadedRepoPath = repoPath;
+      loadState = "loading";
       void refreshInbox();
     }
   });
@@ -292,13 +309,36 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
 
+  /** Record a non-read (mutation or validation) error without triggering the read-error retry UI. */
+  function setError(message: string) {
+    errorFromRead = false;
+    error = message;
+  }
+
+  /** Clear the top alert banner error state. */
+  function clearError() {
+    errorFromRead = false;
+    error = "";
+  }
+
+  /** Reset search and status filters to show all loaded threads. */
+  function clearFilters() {
+    statusFilter = "all";
+    searchQuery = "";
+  }
+
   export async function refreshInbox(): Promise<void> {
     const requestedRepo = repoPath;
     if (!requestedRepo) return;
     const epoch = ++refreshEpoch;
     inFlightRefreshRepo = requestedRepo;
-    busy = true;
-    error = "";
+    refreshing = true;
+    if (threads.length === 0 && loadState !== "error") {
+      loadState = "loading";
+    }
+    if (!errorFromRead) {
+      error = "";
+    }
     try {
       const res = await invoke<InboxSnapshot>("cmd_inbox_read", {
         repoPath: requestedRepo,
@@ -321,15 +361,29 @@
         peersHidden = res?.peers_hidden;
       }
       handoffs = res?.handoffs ?? [];
+      readError = null;
+      errorFromRead = false;
+      error = "";
+      loadState = "ready";
     } catch (err: unknown) {
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
         return;
       }
-      error = failure("load", "inbox threads", err);
+      const copy = describeFailure({ verb: "load", object: "inbox threads" }, err);
+      readError = copy;
+      if (threads.length === 0) {
+        errorFromRead = false;
+        error = "";
+        loadState = "error";
+      } else {
+        errorFromRead = true;
+        error = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        loadState = "ready";
+      }
     } finally {
       if (epoch === refreshEpoch) {
         inFlightRefreshRepo = null;
-        busy = false;
+        refreshing = false;
       }
     }
   }
@@ -409,7 +463,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const targetKey = targetThread.thread_key;
@@ -462,7 +516,7 @@
       notice = "Response sent to agent";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("send", "the response", err);
+        setError(failure("send", "the response", err));
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -504,7 +558,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     busy = true;
-    error = "";
+    clearError();
     try {
       const targetKey = targetThread.thread_key;
       const reason = withdrawReason.trim() || "Withdrawn by developer";
@@ -551,7 +605,7 @@
       notice = "Ask withdrawn";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("withdraw", "the ask", err);
+        setError(failure("withdraw", "the ask", err));
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -563,13 +617,14 @@
   async function handlePostStructuredAsk() {
     const title = newAskTitle.trim();
     if (!title) {
-      error = "Ask title or question is required";
+      setError("Ask title or question is required");
       return;
     }
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "ask";
@@ -587,7 +642,7 @@
           .map((o) => o.trim())
           .filter(Boolean);
         if (opts.length < 2) {
-          error = "Decision asks require at least two choices (one per line)";
+          setError("Decision asks require at least two choices (one per line)");
           busy = false;
           return;
         }
@@ -601,7 +656,7 @@
           .map((s) => s.trim())
           .filter(Boolean);
         if (steps.length === 0) {
-          error = "Action checklist asks require at least one step";
+          setError("Action checklist asks require at least one step");
           busy = false;
           return;
         }
@@ -613,7 +668,6 @@
       const body = JSON.stringify(payload);
       const toAgent = newAskToAgent.trim() || null;
 
-      let expectedEpoch = startEpoch;
       if (targetRepo) {
         await invoke<InboxMessageReceipt>("cmd_inbox_post", {
           repoPath: targetRepo,
@@ -673,10 +727,10 @@
       notice = "Structured ask posted to coordination bus";
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("post", "the structured ask", err);
+        setError(failure("post", "the structured ask", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -685,17 +739,18 @@
   async function handleDecomposeTask() {
     const title = breakdownTitle.trim();
     if (!title || parsedBreakdownLines.length === 0) {
-      error = "Task title and at least one subtask line are required";
+      setError("Task title and at least one subtask line are required");
       return;
     }
     const targetRepo = repoPath;
     if (!targetRepo) {
-      error = "Select a repository before filing decomposed tasks";
+      setError("Select a repository before filing decomposed tasks");
       return;
     }
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const res = await invoke<InboxDecomposeReceipt>("cmd_inbox_decompose_task", {
@@ -710,9 +765,9 @@
       if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
         return;
       }
-      const expectedPostRefreshEpoch = refreshEpoch + 1;
+      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
         return;
       }
       if (res?.thread_key) {
@@ -725,10 +780,10 @@
       notice = `Filed parent task with ${previewPlan.subtasks.length} subtasks and posted agent handoff`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("break down", "the task", err);
+        setError(failure("break down", "the task", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -776,7 +831,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const res = await batchWithdrawOpenThreads({
@@ -793,13 +848,13 @@
       threads = res.updatedThreads;
       selectedKeys = new Set();
       if (res.errors.length > 0) {
-        error = `Withdrew ${res.withdrawnKeys.length}. Couldn't withdraw the rest: ${res.errors.join("; ")}`;
+        setError(`Withdrew ${res.withdrawnKeys.length}. Couldn't withdraw the rest: ${res.errors.join("; ")}`);
       } else {
         notice = `Withdrew ${res.withdrawnKeys.length} open ${res.withdrawnKeys.length === 1 ? "ask" : "asks"}${res.skippedCount > 0 ? ` (${res.skippedCount} already settled skipped)` : ""}`;
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("withdraw", "the selected asks", err);
+        setError(failure("withdraw", "the selected asks", err));
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -813,7 +868,7 @@
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const res = await batchResolveThreadsWithNote({
@@ -832,13 +887,13 @@
       selectedKeys = new Set();
       batchNote = "";
       if (res.errors.length > 0) {
-        error = `Resolved ${res.resolvedKeys.length}. Couldn't resolve the rest: ${res.errors.join("; ")}`;
+        setError(`Resolved ${res.resolvedKeys.length}. Couldn't resolve the rest: ${res.errors.join("; ")}`);
       } else {
         notice = `Posted resolution note across ${res.resolvedKeys.length} ${res.resolvedKeys.length === 1 ? "thread" : "threads"}`;
       }
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("resolve", "the selected threads", err);
+        setError(failure("resolve", "the selected threads", err));
       }
     } finally {
       if (startEpoch === refreshEpoch) {
@@ -852,10 +907,11 @@
     if (!targetThread || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     const provider = kickoffProvider;
     const mode = kickoffMode;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const res = await kickOffAgentFromInboxThread({
@@ -870,9 +926,9 @@
         return;
       }
       if (targetRepo) {
-        const expectedPostRefreshEpoch = refreshEpoch + 1;
+        expectedEpoch = refreshEpoch + 1;
         await refreshInbox();
-        if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+        if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
           return;
         }
       } else if (res.handoffMessage) {
@@ -887,10 +943,10 @@
           : `Opened interactive ${provider} terminal with thread handoff`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("kick off", "the agent session", err);
+        setError(failure("kick off", "the agent session", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -927,13 +983,13 @@
     kickoffMode = directive.mode;
     if (onkickoff) {
       busy = true;
-      error = "";
+      clearError();
       notice = "";
       try {
         await onkickoff(directive, targetThread);
       } catch (err: unknown) {
         if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-          error = failure("kick off", "the agent session", err);
+          setError(failure("kick off", "the agent session", err));
         }
         return;
       } finally {
@@ -956,8 +1012,9 @@
     if (!selectedThread || busy) return;
     const targetRepo = repoPath;
     const startEpoch = refreshEpoch;
+    let expectedEpoch = startEpoch;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       if (breakdown.taskId && onopenTask) {
@@ -986,18 +1043,18 @@
       if (targetRepo !== repoPath || startEpoch !== refreshEpoch) {
         return;
       }
-      const expectedPostRefreshEpoch = refreshEpoch + 1;
+      expectedEpoch = refreshEpoch + 1;
       await refreshInbox();
-      if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
+      if (targetRepo !== repoPath || refreshEpoch !== expectedEpoch) {
         return;
       }
       notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("apply", "the subtasks from mobile companion", err);
+        setError(failure("apply", "the subtasks from mobile companion", err));
       }
     } finally {
-      if (startEpoch === refreshEpoch) {
+      if (expectedEpoch === refreshEpoch) {
         busy = false;
       }
     }
@@ -1013,7 +1070,7 @@
       peersHidden = snap.peers_hidden;
       handoffs = snap.handoffs;
     } catch (err: unknown) {
-      error = failure("load", "live peers", err);
+      setError(failure("load", "live peers", err));
     }
   }
 
@@ -1025,11 +1082,11 @@
 
   async function handleOfferHandoff() {
     if (!repoPath || !handoffTitle.trim() || !handoffToPeer.trim()) {
-      error = "Target peer and handoff title are required";
+      setError("Target peer and handoff title are required");
       return;
     }
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const files = handoffFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
@@ -1053,7 +1110,7 @@
       notice = "Work handoff offered";
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("offer", "work handoff", err);
+      setError(failure("offer", "work handoff", err));
     } finally {
       busy = false;
     }
@@ -1065,7 +1122,7 @@
   ) {
     if (!repoPath) return;
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const res = await handoffWork({
@@ -1078,7 +1135,7 @@
       notice = `Handoff ${action} updated`;
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("update", "work handoff", err);
+      setError(failure("update", "work handoff", err));
     } finally {
       busy = false;
     }
@@ -1086,11 +1143,11 @@
 
   async function handleClaimTransfer() {
     if (!repoPath || !transferFromPeer.trim() || !transferToPeer.trim()) {
-      error = "Source peer and destination peer are required to transfer claims";
+      setError("Source peer and destination peer are required to transfer claims");
       return;
     }
     busy = true;
-    error = "";
+    clearError();
     notice = "";
     try {
       const files = transferFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
@@ -1104,7 +1161,7 @@
       transferFilesText = "";
       await refreshInbox();
     } catch (err: unknown) {
-      error = failure("transfer", "peer claims", err);
+      setError(failure("transfer", "peer claims", err));
     } finally {
       busy = false;
     }
@@ -1201,11 +1258,11 @@
         class="gp-icon-btn"
         data-size="sm"
         onclick={() => refreshInbox()}
-        disabled={busy}
+        disabled={busy || refreshing}
         aria-label="Refresh inbox"
         title="Refresh inbox"
       >
-        <RefreshCw class="w-3.5 h-3.5 {busy ? 'animate-spin' : ''}" />
+        <RefreshCw class="w-3.5 h-3.5 {busy || refreshing ? 'animate-spin' : ''}" />
       </button>
     </div>
   </header>
@@ -1543,7 +1600,20 @@
       <div class="gp-notice" data-tone="danger" role="alert">
         <AlertCircle class="w-4 h-4 shrink-0" style="color: var(--gp-notice-ink)" />
         <span class="min-w-0 flex-1">{error}</span>
-        <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (error = "")} aria-label="Dismiss error">
+        {#if errorFromRead}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={refreshing}
+            aria-busy={refreshing ? "true" : undefined}
+            onclick={() => void refreshInbox()}
+            data-testid="inbox-error-retry-btn"
+          >
+            {readError?.retryLabel ?? "Try again"}
+          </button>
+        {/if}
+        <button type="button" class="gp-icon-btn" data-size="sm" onclick={clearError} aria-label="Dismiss error">
           <X class="w-3.5 h-3.5" />
         </button>
       </div>
@@ -1633,16 +1703,52 @@
           />
         </div>
       {/if}
-      {#if filteredThreads.length === 0}
-        <div data-testid="empty-threads">
+      {#if loadState === "loading"}
+        <div class="p-3" data-testid="inbox-loading-skeleton">
+          <Skeleton variant="card" count={3} />
+        </div>
+      {:else if loadState === "error"}
+        <div data-testid="inbox-error-state">
           <EmptyState
             compact
-            icon={MessageSquare}
-            title="No threads found"
-            hint={statusFilter === "all" ? "No agent asks or messages recorded" : `No threads matching "${statusFilter}"`}
+            icon={AlertCircle}
+            title={readError?.headline ?? "Couldn't load inbox threads."}
+            hint={readError?.detail ?? ""}
+            action={{
+              label: readError?.retryLabel ?? "Try again",
+              icon: RefreshCw,
+              busy: refreshing,
+              disabled: refreshing,
+              onClick: () => void refreshInbox(),
+            }}
           />
         </div>
-      {:else}
+      {:else if loadState === "ready" && filteredThreads.length === 0}
+        {#if threads.length > 0}
+          <div data-testid="empty-filtered-threads">
+            <EmptyState
+              compact
+              icon={Search}
+              title="No matching threads"
+              hint="Active filters matched no threads."
+              action={{
+                label: "Clear filters",
+                variant: "secondary",
+                onClick: clearFilters,
+              }}
+            />
+          </div>
+        {:else}
+          <div data-testid="empty-threads">
+            <EmptyState
+              compact
+              icon={MessageSquare}
+              title="No threads found"
+              hint="No agent asks or messages recorded"
+            />
+          </div>
+        {/if}
+      {:else if filteredThreads.length > 0}
         <ul class="threads-list" role="list">
           {#each filteredThreads as thread (thread.thread_key)}
             {@const isSelected = selectedThread?.thread_key === thread.thread_key}

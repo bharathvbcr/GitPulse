@@ -561,5 +561,24 @@ describe("AgentInbox", () => {
     expect(replyHtml).toContain('data-testid="timeline-mobile-origin-badge"');
     expect(replyHtml).toContain("Selected option: Option A");
   });
+
+  it("renders card skeletons instead of 'No threads found' when repoPath is set without initialThreads", () => {
+    const html = render(AgentInbox, {
+      props: { repoPath: "/tmp/pending-repo" },
+    }).body;
+    expect(html).toContain('data-testid="inbox-loading-skeleton"');
+    expect(html).toContain('role="status"');
+    expect(html).toContain('data-skeleton-shown="false"');
+    expect(html).not.toContain("No threads found");
+    expect(html).not.toContain('data-testid="empty-threads"');
+  });
+
+  it("does not render 'No threads found' or a skeleton when neither repoPath nor initialThreads is provided", () => {
+    const html = render(AgentInbox, { props: {} }).body;
+    expect(html).not.toContain("No threads found");
+    expect(html).not.toContain('data-testid="empty-threads"');
+    expect(html).not.toContain('data-testid="inbox-loading-skeleton"');
+    expect(html).not.toContain('data-testid="inbox-error-state"');
+  });
 });
 
