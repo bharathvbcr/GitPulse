@@ -237,11 +237,29 @@ export interface PullRequestDiff {
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
+export type PrReviewCommentSide = "LEFT" | "RIGHT";
+
+/** One inline diff comment submitted with a pull request review. Mirrors `PrReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrReviewComment {
+  path: string;
+  line: number;
+  side: PrReviewCommentSide;
+  start_line?: number;
+  start_side?: PrReviewCommentSide;
+  body: string;
+}
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
-  | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "review";
+      number: number;
+      verdict: PrReviewVerdict;
+      body: string;
+      commit_id?: string;
+      comments?: PrReviewComment[];
+    }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
 /**

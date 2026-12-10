@@ -1,4 +1,5 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { PrAction, PrReviewComment, PrReviewCommentSide, PullRequestDetail } from "./types";
+import type { ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -136,6 +137,38 @@ const METHOD_LABEL = {
 } as const;
 
 /**
+ * Maps a local diff comment side (`old`, `new`, `ctx`) to the GitHub Pull
+ * Request Reviews REST API side (`LEFT` for deleted lines, `RIGHT` for added
+ * and context lines).
+ */
+export function mapReviewCommentSide(side: ReviewCommentSide): PrReviewCommentSide {
+  return side === "old" ? "LEFT" : "RIGHT";
+}
+
+/**
+ * Converts anchored local diff review comments into GitHub REST API inline
+ * review comments. Multi-line comments (`endLine > startLine`) set both
+ * `start_line` and `start_side`; single-line comments omit them because GitHub
+ * rejects `start_line === line`.
+ */
+export function toPrReviewComments(comments: readonly ReviewComment[]): PrReviewComment[] {
+  return comments.map((comment) => {
+    const side = mapReviewCommentSide(comment.side);
+    const mapped: PrReviewComment = {
+      path: comment.filePath,
+      line: comment.endLine,
+      side,
+      body: comment.note,
+    };
+    if (comment.endLine > comment.startLine) {
+      mapped.start_line = comment.startLine;
+      mapped.start_side = side;
+    }
+    return mapped;
+  });
+}
+
+/**
  * The confirmation every pull-request action shows before it is sent.
  *
  * Each of these is published on GitHub under the person's account and is
@@ -165,13 +198,31 @@ export function describePrAction(
       };
     case "review": {
       const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const inlineComments = action.comments ?? [];
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+        action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
+      ];
+      if (inlineComments.length > 0) {
+        const files = [...new Set(inlineComments.map((c) => c.path))];
+        const fileList =
+          files.length <= 3
+            ? files.join(", ")
+            : `${files.slice(0, 3).join(", ")} (+${files.length - 3} more)`;
+        lines.push(
+          `Inline comments: ${inlineComments.length} comment${inlineComments.length === 1 ? "" : "s"} across ${files.length} file${files.length === 1 ? "" : "s"} (${fileList}).`,
+        );
+        const pinned = action.commit_id ?? context.pr?.head_oid ?? "";
+        if (pinned) {
+          lines.push(
+            `Pinned to commit ${shortHash(pinned)} — if newer commits were pushed, GitHub will reject the review so comments never land on an unseen diff.`,
+          );
+        }
+      }
+      lines.push(published);
       return {
         title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
-        message: [
-          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
-          action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
-          published,
-        ].join("\n\n"),
+        message: lines.join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
         destructive: false,
       };

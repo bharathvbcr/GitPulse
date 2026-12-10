@@ -3,7 +3,9 @@ import {
   checkoutPullRequestInPlace,
   describePrAction,
   describePrWorktree,
+  mapReviewCommentSide,
   openPullRequestWorktree,
+  toPrReviewComments,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
@@ -74,6 +76,88 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("maps diff comment sides and converts single-line and multi-line comments for GitHub REST", () => {
+    expect(mapReviewCommentSide("old")).toBe("LEFT");
+    expect(mapReviewCommentSide("new")).toBe("RIGHT");
+    expect(mapReviewCommentSide("ctx")).toBe("RIGHT");
+
+    const mapped = toPrReviewComments([
+      {
+        id: "1",
+        scopeKey: "pr:/repo:7:ccc",
+        filePath: "src/auth.ts",
+        startLine: 11,
+        endLine: 11,
+        side: "new",
+        snippet: "+ if (!ok) throw new Error();",
+        note: "Use typed AuthError",
+        createdAt: 1,
+      },
+      {
+        id: "2",
+        scopeKey: "pr:/repo:7:ccc",
+        filePath: "src/legacy.ts",
+        startLine: 18,
+        endLine: 21,
+        side: "old",
+        snippet: "- oldCall();",
+        note: "Keep backwards compat",
+        createdAt: 2,
+      },
+      {
+        id: "3",
+        scopeKey: "pr:/repo:7:ccc",
+        filePath: "src/ctx.ts",
+        startLine: 5,
+        endLine: 5,
+        side: "ctx",
+        snippet: "  const x = 1;",
+        note: "Clarify invariant",
+        createdAt: 3,
+      },
+    ]);
+
+    expect(mapped).toEqual([
+      { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use typed AuthError" },
+      {
+        path: "src/legacy.ts",
+        line: 21,
+        side: "LEFT",
+        start_line: 18,
+        start_side: "LEFT",
+        body: "Keep backwards compat",
+      },
+      { path: "src/ctx.ts", line: 5, side: "RIGHT", body: "Clarify invariant" },
+    ]);
+  });
+
+  it("confirms inline comment count, affected files, and pinned commit SHA for batched reviews", () => {
+    const confirmation = describePrAction(
+      {
+        kind: "review",
+        number: 7,
+        verdict: "request_changes",
+        body: "",
+        commit_id: pr.head_oid,
+        comments: [
+          { path: "src/a.ts", line: 10, side: "RIGHT", body: "Fix null check" },
+          { path: "src/a.ts", line: 24, side: "LEFT", body: "Restore fallback" },
+          { path: "src/b.ts", line: 5, side: "RIGHT", body: "Add unit test" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+
+    expect(confirmation.title).toBe("Submit Review");
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("Request changes on #7 Add search?");
+    expect(confirmation.message).toContain("No review text.");
+    expect(confirmation.message).toContain("Inline comments: 3 comments across 2 files (src/a.ts, src/b.ts).");
+    expect(confirmation.message).toContain("Pinned to commit ccccccc");
+    expect(confirmation.message).toContain("published on GitHub (acme/gitpulse)");
   });
 });
 

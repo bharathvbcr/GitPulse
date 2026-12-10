@@ -11,6 +11,7 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    commentPlaceholder?: string;
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
   }
@@ -23,6 +24,7 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    commentPlaceholder = "Write a review comment…",
     onAddComment,
     onRemoveComment,
   }: Props = $props();
@@ -328,7 +330,7 @@
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder={commentPlaceholder}
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {

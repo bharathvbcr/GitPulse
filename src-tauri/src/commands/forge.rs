@@ -213,10 +213,10 @@ pub async fn cmd_github_pr_action(
             crate::github::PrAction::Create { .. } => GitReader::current_branch(&repo_path)?,
             _ => None,
         };
-        let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let prepared = crate::github::prepare_pr_action(&remote, &action, head.as_deref())?;
+        let refs: Vec<&str> = prepared.argv().iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        let output = crate::github::run_pr_action(&repo_path, prepared.argv())?;
         Ok(Guarded { policy, output })
     })
     .await
